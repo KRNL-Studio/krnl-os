@@ -58,7 +58,6 @@ pub const FUNCTIONS: Functions = &[
     // Parts of the issue pages that are empty in a local, offline workspace: no GitHub.
     ("github:forProject", Run::Query(github_for_project)),
     ("github:proposals", Run::Query(github_proposals)),
-    ("github:issueLinks", Run::Query(empty_for_issue)),
 ];
 
 const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
@@ -187,16 +186,20 @@ fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) 
 
 /// A project the caller may read issues in, with their membership, their perms there and their access
 /// (issues.ts readableProject).
-struct Readable<'a> {
+pub(super) struct Readable<'a> {
     viewer: Viewer,
     me: Visible<Doc>,
-    project: Visible<Doc>,
+    pub(super) project: Visible<Doc>,
     perms: Perms,
-    ac: Access<'a>,
+    pub(super) ac: Access<'a>,
 }
 
 // TS: hub/convex/issues.ts:53
-fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> AppResult<Option<Readable<'a>>> {
+pub(super) fn readable_project<'a>(
+    ctx: &'a Ctx<'a>,
+    r: &'a Read<'a>,
+    project_id: &str,
+) -> AppResult<Option<Readable<'a>>> {
     let Some(project) = r.get(Table::Projects, project_id)? else { return Ok(None) };
     let Some((viewer, me)) = seen_member(ctx, r, str_of(&project, "workspaceId"))? else { return Ok(None) };
     let ac = access(ctx, r, me.get());
@@ -211,7 +214,7 @@ fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> 
 /// An issue the caller may see: its project is readable and its folder lets them in (`readableProject`, then
 /// `r.ac.open(issue.folderId)`, as get, children and the rest ask it).
 // TS: hub/convex/issues.ts:250
-fn readable_issue<'a>(
+pub(super) fn readable_issue<'a>(
     ctx: &'a Ctx<'a>,
     r: &'a Read<'a>,
     issue_id: &str,
@@ -2398,16 +2401,6 @@ pub fn github_proposals(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
     let level = p.perms.issues;
     Ok(p.project.map(|_| json!({ "canAccept": level >= Level::Edit, "rows": [] })))
-}
-
-/// github:issueLinks: an issue's pull requests, which only a connected repository makes.
-// TS: hub/convex/github.ts:1352
-pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let issue_id = issue_args(a)?;
-    let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(issue.map(|_| json!([])))
 }
 
 #[cfg(test)]

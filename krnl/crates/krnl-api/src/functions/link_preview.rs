@@ -12,7 +12,7 @@
 //! half of a surrogate pair. The answer is then made well-formed, half a pair becoming U+FFFD, which
 //! is how a page shows one.
 
-mod fetch;
+pub(super) mod fetch;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

@@ -38,7 +38,7 @@ use crate::access::require_user;
 use crate::rpc::Ctx;
 use crate::App;
 
-pub(super) use ingest::{ingest, MessageIn, SessionIn, SESSIONS};
+pub(super) use ingest::{ingest, MessageIn, SessionIn, MESSAGES};
 pub(super) use reading::map_item;
 // The agent API's history actions (agent_api/history.rs) reach history through these.
 pub(crate) use keyed::history_owner;
@@ -113,36 +113,79 @@ impl<'a> Cut<'a> {
     }
 }
 
-/// Where a function's argument validator nests a `v.object`: in a field, or in each item of an array.
-pub(super) enum Nested {
-    Object(&'static [(&'static str, Nested)]),
-    Each(&'static Nested),
+/// A function's argument validator, as far as history's functions use one. An object's fields are in
+/// their declaration order, each marked when `v.optional`.
+pub(super) enum V {
+    String,
+    Number,
+    Boolean,
+    Null,
+    Id(Table),
+    Literal(&'static str),
+    Union(&'static [V]),
+    Array(&'static V),
+    Object(&'static [(&'static str, bool, V)]),
 }
 
-/// Refuses, as today's validator does (hub/server/engine/validate.ts:95), anything but an object where
-/// the validator nests `v.object`, before serde reads the arguments: serde takes an array for a struct.
-/// The arguments themselves are checked by `args`, so `shape` describes their fields.
-pub(super) fn objects_where(a: &Value, shape: &'static [(&'static str, Nested)]) -> AppResult<()> {
-    fn walk(v: &Value, nested: &Nested, path: &str) -> AppResult<()> {
-        match nested {
-            Nested::Object(fields) => {
-                let Value::Object(o) = v else {
-                    let shown = js_json(v).to_string();
-                    let shown = js_slice(&shown, 200);
-                    return Err(AppError::BadArgs(format!("Validator error at {path}: expected object, got {shown}")));
-                };
-                fields.iter().try_for_each(|(k, n)| o.get(*k).map_or(Ok(()), |x| walk(x, n, &format!("{path}.{k}"))))
-            }
-            Nested::Each(item) => match v {
-                Value::Array(items) => {
-                    items.iter().enumerate().try_for_each(|(i, x)| walk(x, item, &format!("{path}[{i}]")))
-                }
-                _ => Ok(()),
-            },
+impl V {
+    /// How `one of ...` names a union's member. TS: hub/server/engine/validate.ts:91
+    fn named(&self) -> String {
+        match self {
+            V::String => "string".into(),
+            V::Number => "number".into(),
+            V::Boolean => "boolean".into(),
+            V::Null => "null".into(),
+            V::Id(_) => "id".into(),
+            V::Literal(l) => json!(l).to_string(),
+            V::Union(_) => "union".into(),
+            V::Array(_) => "array".into(),
+            V::Object(_) => "object".into(),
         }
     }
-    let Value::Object(o) = a else { return Ok(()) };
-    shape.iter().try_for_each(|(k, n)| o.get(*k).map_or(Ok(()), |x| walk(x, n, &format!(".{k}"))))
+}
+
+/// Refuses arguments as today's engine does before a function runs (hub/server/engine/runtime.ts:1006
+/// checkArgs, validate.ts:25 with the value quoted), naming the first value that does not fit by its
+/// path. The text is the message of `AppError::BadArgs`; checkArgs adds the function's path to it.
+/// serde_json keeps an object's keys sorted, as convexToJson leaves them for the check.
+pub(super) fn validate(v: &V, value: &Value, path: &str) -> AppResult<()> {
+    let fail = |what: &str| {
+        let at = if path.is_empty() { String::new() } else { format!(" at {path}") };
+        let shown = js_json(value).to_string();
+        Err(AppError::BadArgs(format!("Validator error{at}: expected {what}, got {}", js_slice(&shown, 200))))
+    };
+    match v {
+        V::String if !value.is_string() => fail("string"),
+        V::Number if !value.is_number() => fail("number"),
+        V::Boolean if !value.is_boolean() => fail("boolean"),
+        V::Null if !value.is_null() => fail("null"),
+        V::Id(t) if !value.as_str().is_some_and(|id| krnl_core::id::is_id_of(id, *t)) => {
+            fail(&format!("an ID for {}", t.name()))
+        }
+        V::Literal(l) if value.as_str() != Some(*l) => fail(&json!(l).to_string()),
+        V::Union(members) if !members.iter().any(|m| validate(m, value, path).is_ok()) => {
+            fail(&format!("one of {}", members.iter().map(V::named).collect::<Vec<_>>().join(", ")))
+        }
+        V::Array(item) => {
+            let Value::Array(items) = value else { return fail("array") };
+            items.iter().enumerate().try_for_each(|(i, x)| validate(item, x, &format!("{path}[{i}]")))
+        }
+        V::Object(fields) => {
+            let Value::Object(o) = value else { return fail("object") };
+            for (k, optional, field) in fields.iter() {
+                match o.get(*k) {
+                    Some(x) => validate(field, x, &format!("{path}.{k}"))?,
+                    None if !optional => return fail(&format!("a value for required field \"{k}\"")),
+                    None => {}
+                }
+            }
+            match o.keys().find(|k| !fields.iter().any(|(f, ..)| f == k)) {
+                Some(k) => fail(&format!("no field \"{k}\"")),
+                None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A value as `JSON.stringify` writes it: a whole number without a fraction.
@@ -383,15 +426,32 @@ fn clear_batch(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
 // ------------------------------------------------------------ export my data
 
 /// The History tables a person's own export carries (convex/exports.ts). TS: history.ts:776
-#[allow(dead_code)] // Read by exports.ts's port, which is not in yet.
 pub(crate) const HISTORY_EXPORT: [Table; 3] = [Table::HistorySessions, Table::HistoryMessages, Table::HistoryItems];
 
-/// One page of the signed-in person's own History, for their export. It walks down from their user row
-/// by lib/purge.ts's cascade map with lib/exportWalk.ts, neither of which is ported yet.
-/// TS: history.ts:785 exportHistoryPage
-#[allow(dead_code)] // Called by exports.ts's port, which is not in yet.
-pub(crate) fn export_history_page(_r: &Read, _user: &Doc, _table: Table, _cursor: Option<&str>) -> AppResult<Value> {
-    krnl_core::unported!("history:exportHistoryPage");
+/// One page of the signed-in person's own History. TS: history.ts:785 exportHistoryPage.
+pub(crate) fn export_history_page(r: &Read, user: &Doc, table: Table, cursor: Option<&str>) -> AppResult<Value> {
+    use super::{export_map, export_rows::without, export_walk};
+    let hops = export_map::hops_from("users", table.name())?
+        .filter(|_| export_map::exportable(table.name()))
+        .ok_or_else(|| bad_request("That table is not exported"))?;
+    let scope = format!("personal:{}:{}", str_of(user, "_id"), table.name());
+    let page = export_walk::page_of(
+        r,
+        hops,
+        user.clone(),
+        export_walk::decode(cursor, &scope)?,
+        |_, _| Ok(true),
+        |step| {
+            if step.row.get("userId") != user.get("_id") {
+                return Ok(None);
+            }
+            let row = without(step.row.clone(), export_map::never(table.name()));
+            let chars = export_walk::chars(&row)?;
+            Ok(Some((row, chars)))
+        },
+    )?;
+    Ok(json!({ "rows": page.rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        "cursor": page.cursor.as_ref().map(|pos| export_walk::encode(&scope, pos)) }))
 }
 
 #[cfg(test)]

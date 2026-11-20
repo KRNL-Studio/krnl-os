@@ -15,6 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
+mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_dispatch;
@@ -37,11 +38,16 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
 mod database_computed;
+mod database_csv;
 mod database_export;
+mod database_form_html;
+mod database_form_http;
 mod database_form_limits;
 mod database_forms;
 mod database_formula;
 mod database_formulas;
+mod database_imports;
+mod database_linked;
 mod database_move_in;
 mod database_pages;
 mod database_query;
@@ -56,16 +62,27 @@ mod databases;
 mod delete_forever;
 mod deletions;
 mod devmode;
+mod devmode_http;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
 mod docs;
 mod docs_node;
+mod export_format;
+mod export_map;
+mod export_rows;
+mod export_walk;
+mod exports;
 pub(crate) mod files_access;
 mod folders;
+mod form_turnstile;
+mod github_issue_links;
+mod github_management;
+mod github_read;
 mod history;
 mod history_web;
 mod knowledge;
+mod knowledge_restore;
 mod knowledge_transport;
 mod many;
 mod mcp_oauth;
@@ -82,11 +99,14 @@ mod session_route;
 mod sessions;
 mod text_merge;
 mod users;
+mod what_changed;
+mod whats_true;
 mod work_queue;
 mod work_queue_state;
 mod working_rules;
 #[cfg(test)]
 mod working_rules_tests;
+mod workspace_deletion;
 mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
@@ -98,6 +118,8 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+pub(crate) use database_form_http::router as form_router;
+pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
 mod issue_bulk;
@@ -116,6 +138,7 @@ mod live_sessions;
 mod members;
 #[cfg(test)]
 mod messages_tests;
+mod move_knowledge;
 mod presence;
 mod prosemirror;
 mod reviews;
@@ -163,6 +186,7 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    account_deletion::FUNCTIONS,
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
@@ -172,17 +196,24 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     database_export::FUNCTIONS,
     database_forms::FUNCTIONS,
+    database_imports::FUNCTIONS,
     database_formulas::FUNCTIONS,
+    database_linked::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
+    database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,
     docs::FUNCTIONS,
+    exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github_issue_links::FUNCTIONS,
+    github_management::FUNCTIONS,
+    github_read::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
@@ -194,7 +225,9 @@ const MODULES: &[Functions] = &[
     knowledge::FUNCTIONS,
     link_preview::FUNCTIONS,
     live_sessions::FUNCTIONS,
+    mcp_oauth::FUNCTIONS,
     members::FUNCTIONS,
+    move_knowledge::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
@@ -204,16 +237,21 @@ const MODULES: &[Functions] = &[
     runs::FUNCTIONS,
     search::FUNCTIONS,
     users::FUNCTIONS,
+    what_changed::FUNCTIONS,
+    whats_true::FUNCTIONS,
     work_queue::FUNCTIONS,
     working_rules::FUNCTIONS,
+    workspace_deletion::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
 const MODULE_JOBS: &[Jobs] = &[
+    account_deletion::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,
+    database_imports::JOBS,
     database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,
@@ -222,9 +260,11 @@ const MODULE_JOBS: &[Jobs] = &[
     history::JOBS,
     inbox::JOBS,
     issue_bulk::JOBS,
+    move_knowledge::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
+    workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
 

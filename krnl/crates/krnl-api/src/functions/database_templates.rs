@@ -67,7 +67,7 @@ pub(crate) fn resolve_template_values(values: &Value, me: &Doc, now: f64) -> Val
     // TS: databaseTemplates.ts:20 replace
     fn replace(value: &Value, me: &Doc, today: &str, iso: &str) -> Value {
         match value {
-            Value::String(s) if s == "@me" => me["name"].clone(),
+            Value::String(s) if s == "@me" => me.get("name").cloned().unwrap_or(Value::Null),
             Value::String(s) if has_token(s) => {
                 let mut out = String::new();
                 let mut last = 0;
@@ -84,7 +84,15 @@ pub(crate) fn resolve_template_values(values: &Value, me: &Doc, now: f64) -> Val
                 json!(out)
             }
             Value::Array(a) => Value::Array(
-                a.iter().map(|v| if v == "@me" { me["_id"].clone() } else { replace(v, me, today, iso) }).collect(),
+                a.iter()
+                    .map(|v| {
+                        if v == "@me" {
+                            me.get("_id").cloned().unwrap_or(Value::Null)
+                        } else {
+                            replace(v, me, today, iso)
+                        }
+                    })
+                    .collect(),
             ),
             Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), replace(v, me, today, iso))).collect()),
             _ => value.clone(),
@@ -113,11 +121,11 @@ pub(crate) fn valid_presets(properties: &[Value], values: &Value, expand: impl F
 /// TS: databaseTemplates.ts:59 prunePresets
 pub(crate) fn prune_presets(w: &Write, me: &Doc, database_id: &str, properties: &Value) -> AppResult<()> {
     for template in templates(w, database_id)? {
-        let values =
-            valid_presets(properties.as_array().map(Vec::as_slice).unwrap_or_default(), &template["values"], |v| {
-                resolve_template_values(v, me, now_ms())
-            });
-        if values != template["values"] {
+        let before = template.get("values").unwrap_or(&Value::Null);
+        let values = valid_presets(properties.as_array().map(Vec::as_slice).unwrap_or_default(), before, |v| {
+            resolve_template_values(v, me, now_ms())
+        });
+        if values != *before {
             w.patch(Table::DatabaseTemplates, str_of(&template, "_id"), fields(json!({ "values": values })))?;
         }
     }

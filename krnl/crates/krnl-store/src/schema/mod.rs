@@ -88,6 +88,7 @@ mod boards;
 mod chat;
 mod client_errors;
 mod database_forms;
+mod database_imports;
 mod database_relations;
 mod databases;
 mod deletions;
@@ -106,6 +107,7 @@ mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
+mod people;
 mod projects;
 mod reviews;
 mod rooms;
@@ -145,6 +147,7 @@ impl Schema {
 /// modules whose tables its migrations touch.
 pub static SCHEMAS: &[&Schema] = &[
     &slice::SCHEMA,
+    &people::SCHEMA,
     &access::SCHEMA,
     &agent_api::SCHEMA,
     &scheduler::SCHEMA,
@@ -172,6 +175,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &databases::SCHEMA,
     &database_relations::SCHEMA,
     &database_forms::SCHEMA,
+    &database_imports::SCHEMA,
     &issues::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,
@@ -250,6 +254,148 @@ mod tests {
         // Convex keeps one namespace of index names per table, search indexes included.
         for index in search_indexes() {
             assert!(seen.insert((index.table(), index.name())), "{} is declared twice", index.sql_name());
+        }
+    }
+
+    #[test]
+    fn named_upgrade_adds_the_five_export_parent_indexes_without_rewriting_rows_or_migrations() {
+        use crate::{connect, rusqlite, temp_db, Doc, Order, Store};
+        use krnl_core::{Table, Viewer};
+        use serde_json::{json, Value};
+
+        fn rows(conn: &rusqlite::Connection, table: Table) -> Vec<(String, f64, String)> {
+            conn.prepare(&format!("select id,created,doc from {} order by id", table.name()))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+        fn ran(conn: &rusqlite::Connection) -> Vec<(String, f64)> {
+            conn.prepare("select name,at from migrations order by name")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        let added =
+            ["projects/002-export-parent-index", "chat/002-export-parent-indexes", "issues/002-export-parent-indexes"];
+        let tables: &[(Table, &[&str], bool)] = &[
+            (Table::Projects, &["workspaceId", "order"], false),
+            (Table::Channels, &["folderId"], true),
+            (Table::Messages, &["workspaceId"], false),
+            (Table::Issues, &["folderId"], true),
+            (Table::IssueActivity, &["issueId"], false),
+        ];
+        let indexes = [
+            (Table::Projects, "by_workspaceId_and_order"),
+            (Table::Channels, "by_folderId"),
+            (Table::Messages, "by_workspaceId"),
+            (Table::Issues, "by_folderId"),
+            (Table::IssueActivity, "by_issueId"),
+        ];
+        let path = temp_db("export-parent-index-upgrade");
+        let key = [73u8; 32];
+        let before;
+        let old_migrations;
+        {
+            let conn = connect(&path, &key).unwrap();
+            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+                .unwrap();
+            conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            for migration in migrations().filter(|m| !added.contains(&m.name)) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute("insert into migrations values (?1, 42.25)", [migration.name]).unwrap();
+            }
+            for &(table, fields, optional) in tables {
+                for (id, created) in [
+                    ("late", 4.75),
+                    ("tie-b", 2.5),
+                    ("tie-a", 2.5),
+                    ("early", 1.25),
+                    ("other", 0.5),
+                    ("higher", 0.25),
+                    ("absent", 90.0),
+                    ("null", 80.0),
+                ] {
+                    if (!optional && matches!(id, "absent" | "null")) || (table != Table::Projects && id == "higher") {
+                        continue;
+                    }
+                    let mut doc = json!({"label": id});
+                    for field in fields {
+                        if id != "absent" {
+                            doc[*field] = match (id, *field) {
+                                ("null", _) => Value::Null,
+                                ("higher", "order") => json!(10),
+                                (_, "order") => json!(2),
+                                ("other", _) => json!("z-other"),
+                                _ => json!("parent"),
+                            };
+                        }
+                    }
+                    conn.execute(
+                        &format!("insert into {} (id,created,doc) values (?1,?2,?3)", table.name()),
+                        rusqlite::params![id, created, format!(" {doc}\n")],
+                    )
+                    .unwrap();
+                }
+            }
+            before = tables.iter().map(|&(t, _, _)| rows(&conn, t)).collect::<Vec<_>>();
+            old_migrations = ran(&conn);
+        }
+        let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
+        let mut first_migrations = None;
+        for _ in 0..2 {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .read(|r| {
+                    for (i, &(table, _, _)) in tables.iter().enumerate() {
+                        assert_eq!(rows(r.conn(), table), before[i], "{} rows changed", table.name());
+                    }
+                    for (table, name) in indexes {
+                        let index = Index::get(table, name)?;
+                        let optional = tables.iter().find(|&&(t, _, _)| t == table).unwrap().2;
+                        let mut expected = vec!["early", "tie-a", "tie-b", "late"];
+                        if table == Table::Projects {
+                            expected.push("higher"); // Numeric order 2 precedes 10, regardless of creation time.
+                        }
+                        let range = index.eq(index.fields()[0], "parent");
+                        for order in [Order::Asc, Order::Desc] {
+                            let (page, _) =
+                                r.walk(&range, order, None)?.visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 20);
+                            let ids: Vec<_> = page.iter().map(|d| d.get()["_id"].as_str().unwrap()).collect();
+                            assert_eq!(ids, expected, "{} parent order", index.sql_name());
+                            expected.reverse();
+                        }
+                        expected.push("other");
+                        if optional {
+                            expected.splice(0..0, ["absent", "null"]);
+                        }
+                        let (page, _) = r.walk(&index.all(), Order::Asc, None)?.visible_page(
+                            &viewer,
+                            &|_: &Viewer, _: &Doc| true,
+                            20,
+                        );
+                        let ids: Vec<_> = page.iter().map(|d| d.get()["_id"].as_str().unwrap()).collect();
+                        assert_eq!(ids, expected, "{} typed order", index.sql_name());
+                    }
+                    let now = ran(r.conn());
+                    assert_eq!(now.len(), old_migrations.len() + added.len());
+                    for old in &old_migrations {
+                        assert!(now.contains(old), "old migration changed: {}", old.0);
+                    }
+                    for name in added {
+                        assert!(now.iter().any(|(n, at)| n == name && *at > 42.25));
+                    }
+                    if let Some(first) = &first_migrations {
+                        assert_eq!(&now, first, "reopen reran a migration");
+                    }
+                    first_migrations = Some(now);
+                    Ok(())
+                })
+                .unwrap();
         }
     }
 }

@@ -37,7 +37,7 @@ fn error(status: u16, code: &str, message: &str) -> Response {
 /// The address a request's per-client limit is keyed by. The core is reached on this machine only,
 /// with nothing in front of it, so only the socket address counts and forwarded headers are
 /// whatever the caller typed. TS: hub/server/clientAddress.ts:24 (not on Vercel)
-fn client_address(peer: Option<SocketAddr>) -> Option<String> {
+pub(crate) fn client_address(peer: Option<SocketAddr>) -> Option<String> {
     let address = peer?.ip().to_string();
     // `/^[0-9a-fA-F:.]{2,64}$/`
     let usable =

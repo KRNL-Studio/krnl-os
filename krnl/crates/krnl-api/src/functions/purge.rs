@@ -35,7 +35,7 @@ use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of};
 use crate::{scheduler, storage};
 
-/// What a purge can start from. TS: lib/purge.ts:22 ROOTS.
+/// What a purge can start from. TS: lib/purge.ts:23 ROOTS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RootKind {
@@ -83,7 +83,7 @@ impl RootKind {
     }
 }
 
-/// A root: its kind and its row's id. TS: lib/purge.ts:35 PurgeRoot
+/// A root: its kind and its row's id. TS: lib/purge.ts:36 PurgeRoot
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Root {
@@ -96,7 +96,7 @@ pub(crate) const PURGE_BATCH: i64 = 500;
 /// The most children read at once from a table that has none of its own.
 const READ_BATCH: i64 = 100;
 
-/// How a table's rows are found from a parent. TS: lib/purge.ts:49 Link
+/// How a table's rows are found from a parent. TS: lib/purge.ts:50 Link
 /// - `Under`: `eq` names the fields to fix, each with the parent field that supplies the value (`_id`
 ///   is the parent's own id). A link with `keep` is followed for reachability only: those rows stay
 ///   when the parent goes, and the reason is the text.
@@ -128,7 +128,7 @@ impl Link {
     }
 }
 
-/// One table of the map. TS: lib/purge.ts:76 Entry. What an export does with a table (`export`) is
+/// One table of the map. TS: lib/purge.ts:75 Entry. What an export does with a table (`export`) is
 /// krnl-import's and the export's, and is not repeated here.
 #[cfg_attr(not(test), allow(dead_code, reason = "roots, references and reasons are checked by the tests"))]
 pub(crate) struct Entry {
@@ -148,19 +148,19 @@ pub(crate) struct Entry {
 const ENTRY: Entry =
     Entry { table: Table::Workspaces, root: None, parents: &[], files: &[], references: &[], unowned: None };
 
-/// Rows whose `field` holds the parent's id. TS: lib/purge.ts:92 under
+/// Rows whose `field` holds the parent's id. TS: lib/purge.ts:91 under
 macro_rules! under {
     ($parent:ident, $index:literal, $field:literal) => {
         Link::Under { parent: Table::$parent, index: $index, eq: &[($field, "_id")], keep: None }
     };
 }
-/// TS: lib/purge.ts:93 inWorkspace
+/// TS: lib/purge.ts:92 inWorkspace
 macro_rules! in_workspace {
     ($index:literal) => {
         under!(Workspaces, $index, "workspaceId")
     };
 }
-/// Rows found through an index that starts with the workspace and then the project. TS: lib/purge.ts:95
+/// Rows found through an index that starts with the workspace and then the project. TS: lib/purge.ts:94
 macro_rules! in_project {
     ($index:literal) => {
         Link::Under {
@@ -171,7 +171,7 @@ macro_rules! in_project {
         }
     };
 }
-/// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:101
+/// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:100
 const IN_FOLDER: Link = under!(Folders, "by_folderId", "folderId");
 
 /// Every table of today's map, the ones the core lacks too, in today's order: the order a census meets the
@@ -265,7 +265,7 @@ fn position(table: &str) -> usize {
 
 /// Every table, in the order a walk visits them under one parent: today's order, the tables the core lacks left
 /// out, and the core's own (deviceSignIns) beside its nearest sibling. Ways in come first, so a purge cuts
-/// access before it removes what that access led to. TS: lib/purge.ts:107 cascade
+/// access before it removes what that access led to. TS: lib/purge.ts:106 cascade
 pub(crate) static CASCADE: &[Entry] = &[
     // Ways in: keys, connections, codes and grants.
     Entry {
@@ -437,7 +437,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Projects, "by_projectId_and_memberId", "projectId")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:259-266. Sites and pins export as workspace rows; connections are secrets only.
+    // TS: lib/purge.ts:259-267. Sites and pins export as workspace rows; connections are secrets only.
     Entry { table: Table::Sites, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
     Entry {
         table: Table::SiteConnections,
@@ -529,13 +529,20 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
-    // TS: hub/convex/lib/purge.ts:398-405
+    // TS: hub/convex/lib/purge.ts:398-406
     // Export leaves these out: the issues keep the changes after the job is forgotten.
     Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
         table: Table::IssueBulkPieces,
         parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
         references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
+        ..ENTRY
+    },
+    // TS: hub/convex/lib/purge.ts:407-414. Transient, export-leftOut rows.
+    Entry { table: Table::DatabaseImports, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    Entry {
+        table: Table::DatabaseImportChunks,
+        parents: &[under!(DatabaseImports, "by_importId_and_offset", "importId")],
         ..ENTRY
     },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
@@ -551,7 +558,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-436. Boards, ops and media export as workspaceRows, comments as sharedRows;
+    // TS: lib/purge.ts:426-437. Boards, ops and media export as workspaceRows, comments as sharedRows;
     // media carries its file.
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
@@ -634,9 +641,14 @@ pub(crate) static CASCADE: &[Entry] = &[
     // The core's own: who this device signs in as. Today's sign-ins name no one; a binding here names
     // the person it signs in, so it goes with them.
     Entry { table: Table::DeviceSignIns, parents: &[under!(Users, "by_userId", "userId")], ..ENTRY },
+    Entry {
+        table: Table::McpClients,
+        unowned: Some("apps registered to connect over MCP; a registration names no workspace and no person"),
+        ..ENTRY
+    },
 ];
 
-/// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:521
+/// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:531
 /// engineTables, with the editor component's text as the core keeps it.
 #[cfg(test)]
 pub(crate) const ENGINE_TABLES: &[(Table, &str)] = &[
@@ -658,7 +670,7 @@ pub(crate) fn entry(table: Table) -> Option<&'static Entry> {
     CASCADE.iter().find(|e| e.table == table)
 }
 
-/// What is found under a table: the links followed when a parent goes, in map order. TS: lib/purge.ts:534
+/// What is found under a table: the links followed when a parent goes, in map order. TS: lib/purge.ts:553
 pub(crate) fn edges_of(table: Table) -> Vec<(Table, &'static Link)> {
     CASCADE
         .iter()
@@ -672,7 +684,7 @@ fn is_leaf(table: Table) -> bool {
     edges_of(table).is_empty() && kept_under(table.name()).is_empty()
 }
 
-/// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:557
+/// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:558
 pub(crate) fn reachable_from(table: Table) -> Vec<Table> {
     let mut seen = vec![table];
     let mut i = 0;
@@ -720,7 +732,7 @@ fn cost(table: Table) -> i64 {
 }
 
 /// The rows a link finds under a frame, at most `take`. Purge is internal: no member is asking, so
-/// access refuses nothing, and it reads every row. TS: lib/purge.ts:586 children
+/// access refuses nothing, and it reads every row. TS: lib/purge.ts:588 children
 fn children(r: &Read, child: Table, eq: &[(&str, &str)], frame: &Frame, take: i64) -> AppResult<Vec<Doc>> {
     let mut fixed: Vec<(&str, Value)> = Vec::new();
     for (field, from) in eq {
@@ -743,7 +755,7 @@ fn id_of(row: &Doc) -> String {
 }
 
 /// A file goes when the last row that claims it does: a live media row, or one krnl-import kept aside, in any
-/// workspace. TS: lib/purge.ts:606 dropFile
+/// workspace. TS: lib/purge.ts:609 dropFile
 fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> {
     if claims_of(w, storage_id)?.count > 0 || kept_claim(w, storage_id)? {
         return Ok(());
@@ -790,7 +802,7 @@ fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// TS: lib/purge.ts:617 removeRow
+/// TS: lib/purge.ts:619 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
     w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
@@ -1114,7 +1126,7 @@ fn drop_kept_under(
 }
 
 /// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
-/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:631
+/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:632
 fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
     let files = storage::stored_files_in(w, workspace_id, room as f64)?;
     for file in &files {
@@ -1164,7 +1176,7 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
 /// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
 /// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
-/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:650 pass
+/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:649 pass
 fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bool> {
     let root_table = root.kind.table();
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: w.get(root_table, &root.id)?, edge: 0 }];
@@ -1479,7 +1491,7 @@ pub(crate) const LIVE_RUNS_SHOWN: usize = 100;
 /// Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
 /// the walk goes down: a link where the row holds its parent's id in a field. Links that point down
 /// from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
-/// since every row is in one. TS: lib/purge.ts:799 isBeneath
+/// since every row is in one. TS: lib/purge.ts:782 isBeneath
 fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet<(Table, String)>) -> AppResult<bool> {
     if !seen.insert((table, id_of(row))) {
         return Ok(false);
@@ -1506,7 +1518,7 @@ fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet
 /// The queued and running runs beneath the root, and whether there are more than were counted. Purge
 /// deletes runs with everything else, and a run that a device is working on would vanish under its
 /// runner. Reading every run of the workspace in those two states is bounded by what can be live at
-/// once; each is then placed under the root or not. TS: lib/purge.ts:823 liveRunsUnder
+/// once; each is then placed under the root or not. TS: lib/purge.ts:803 liveRunsUnder
 ///
 /// Decided: a run krnl-import kept aside because it had not ended does not refuse the purge as a live one
 /// does. It came in inert, nothing on this device runs or can stop it, so it goes with its issue or project.
@@ -1545,7 +1557,7 @@ fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
 }
 
 /// Why this root cannot be purged now, or None. Checked when a purge starts, before anything is
-/// written, so a refusal changes nothing. TS: lib/purge.ts:858 refusalFor
+/// written, so a refusal changes nothing. TS: lib/purge.ts:835 refusalFor
 /// - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
 ///   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
 /// - A live run beneath the root: stop it first.
@@ -1568,7 +1580,7 @@ fn replies_to(r: &Read, id: &str) -> AppResult<Vec<Doc>> {
 
 /* ------------------------------------------------------------------ calls */
 
-/// How far a purge got. TS: lib/purge.ts:873 PurgeProgress
+/// How far a purge got. TS: lib/purge.ts:850 PurgeProgress
 #[derive(Debug)]
 pub(crate) struct Progress {
     pub deletion_id: String,
@@ -1599,7 +1611,7 @@ fn number(d: &Doc, field: &str) -> f64 {
 /// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
-/// kind and id, who asked, and how much went. TS: lib/purge.ts:888 purge
+/// kind and id, who asked, and how much went. TS: lib/purge.ts:864 purge
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
     purge_within(w, root, options, None)
 }
@@ -1678,7 +1690,7 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
 }
 
 /// A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes
-/// too (KOB-35). TS: lib/purge.ts:917 replyGone
+/// too (KOB-35). TS: lib/purge.ts:919 replyGone
 fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
     let empty = is_deleted(&root) && replies_to(w, root_id)?.is_empty();
@@ -1692,7 +1704,7 @@ fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     Ok(())
 }
 
-/// The root a log row started from. TS: lib/purge.ts:932 rootOf
+/// The root a log row started from. TS: lib/purge.ts:933 rootOf
 pub(crate) fn root_of(log: &Doc) -> Option<Root> {
     let kind: RootKind = serde_json::from_value(log.get("kind")?.clone()).ok()?;
     let id = log.get("rootId").and_then(Value::as_str)?;

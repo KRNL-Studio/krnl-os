@@ -328,7 +328,6 @@ pub(crate) fn attach_file(
 
 /// Whether the agent or connection may upload to the page: its workspace and the member it uploads
 /// as. Only the server calls it. TS: hub/convex/filesAccess.ts:121 canUpload
-#[allow(dead_code, reason = "the attachment upload routes (/api/attachments, KOB-181) are its first caller")]
 pub(crate) fn can_upload(
     ctx: &Ctx,
     r: &Read,

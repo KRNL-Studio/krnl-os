@@ -643,6 +643,9 @@ pub fn validate_config(properties: &Value, config: &Value) -> AppResult<()> {
 
 pub fn clean_config(properties: &Value, config: &Value) -> AppResult<Value> {
     let props = properties_array(properties)?;
+    if config.is_null() {
+        return Err(runtime("Cannot read properties of null (reading 'settings')"));
+    }
     let known = |id: &Value| props.iter().any(|p| field(p, "id") == id);
     fn clean_filter(properties: &Value, f: &Value) -> AppResult<Option<Value>> {
         if f.is_null() {

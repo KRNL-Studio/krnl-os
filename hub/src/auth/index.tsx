@@ -13,6 +13,8 @@ type Auth = {
   isLoading: boolean;
   user: User | null;
   getAccessToken: () => Promise<string | null>;
+  /** Native builds can request OS authentication for the current local profile. */
+  reauthenticate?: (signal?: AbortSignal) => Promise<void>;
   /** Opens the sign-in page, coming back here afterwards. */
   signIn: () => void;
   signOut: () => Promise<void>;

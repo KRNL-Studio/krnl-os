@@ -391,6 +391,40 @@ fn opening_cursor_can_continue_through_the_regular_view_query() {
     assert_eq!(d.view(request)["rows"].as_array().unwrap().len(), 1);
 }
 
+// DatabasePage and its nested ImportExport mount these reads together. The missing latest
+// handler used to fail the whole page even after databases:open had succeeded.
+#[tokio::test]
+async fn database_detail_startup_queries_resolve_with_imports() {
+    let w = World::new("detail-startup");
+    let db = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Untitled database" }));
+    for populated in [false, true] {
+        if populated {
+            w.ok(&w.owner, "databases:rowsAdd", json!({ "databaseId": db, "rows": [{ "title": "Acme" }] }));
+        }
+        let paths = [
+            ("databases:open", json!({ "databaseId": db })),
+            ("databaseImports:latest", json!({ "databaseId": db })),
+            ("members:list", json!({ "workspaceId": w.ws })),
+            ("agents:archivedNames", json!({ "workspaceId": w.ws })),
+            ("databaseTemplates:list", json!({ "databaseId": db })),
+            ("databaseRelations:targets", json!({ "databaseId": db })),
+            ("workspaces:get", json!({ "workspaceId": w.ws })),
+        ];
+        let calls: Vec<_> =
+            paths.iter().map(|(path, args)| json!({ "kind": "query", "path": path, "args": args })).collect();
+        let reply = crate::rpc::handle(w.app.clone(), json!({ "calls": calls })).await;
+        for (i, (path, _)) in paths.iter().enumerate() {
+            assert_eq!(reply["results"][i]["status"], "success", "{path}: {}", reply["results"][i]);
+        }
+        let open = &reply["results"][0]["value"];
+        assert_eq!(open["initial"]["total"], usize::from(populated));
+        assert_eq!(reply["results"][1]["value"], Value::Null);
+        assert_eq!(titles(&open["initial"]), if populated { vec![json!("Acme")] } else { vec![] });
+        let view = w.ok(&w.owner, "databases:view", json!({ "databaseId": db, "request": open["request"] }));
+        assert_eq!(titles(&view), titles(&open["initial"]));
+    }
+}
+
 #[test]
 fn row_attachment_pages_are_lazy_idempotent_scoped_and_follow_row_archival() {
     let d = fixture("row-pages");

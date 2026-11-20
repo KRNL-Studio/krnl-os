@@ -6,8 +6,11 @@
 pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
+mod attachments;
 pub mod functions;
+mod history_http;
 pub mod live;
+pub mod native_auth;
 mod pair;
 pub mod presence;
 pub mod realtime;
@@ -116,6 +119,8 @@ pub struct App {
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
     pub(crate) stored_total: storage::StoredTotal,
+    /// Fresh OS authentication belongs only to this running native profile.
+    native_auth: native_auth::NativeAuth,
 }
 
 impl App {
@@ -137,7 +142,14 @@ impl App {
             errors: Default::default(),
             scheduler: Default::default(),
             stored_total: Default::default(),
+            native_auth: Default::default(),
         }
+    }
+
+    /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
+    /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
+    pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
+        self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
     }
 }
 
@@ -268,8 +280,19 @@ async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: a
     realtime::rest_broadcast(&app, bearer(&headers), &body).into_response()
 }
 
-/// The headers today's site sends (hub/shared/securityHeaders.ts), with the websocket on this port
-/// allowed in `connect-src` and no Supabase.
+/// What every response carries, whatever else it says about itself. TS: hub/shared/securityHeaders.ts:81
+/// BASELINE_HEADERS, which the form pages and the dev mode frame add to their own narrower policy.
+pub(crate) const BASELINE_HEADERS: [(header::HeaderName, &str); 3] = [
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (
+        header::HeaderName::from_static("permissions-policy"),
+        "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()",
+    ),
+    (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000; includeSubDomains"),
+];
+
+/// The headers today's site sends (hub/shared/securityHeaders.ts:92 vercelHeaderRules), with the
+/// websocket on this port allowed in `connect-src` and no Supabase.
 fn security_headers(port: u16) -> Vec<(header::HeaderName, String)> {
     let csp = [
         "default-src 'self'".to_string(),
@@ -288,16 +311,23 @@ fn security_headers(port: u16) -> Vec<(header::HeaderName, String)> {
         "frame-ancestors 'self'".into(),
     ]
     .join("; ");
-    vec![
+    let mut headers = vec![
         (header::CONTENT_SECURITY_POLICY, csp),
         (header::X_FRAME_OPTIONS, "SAMEORIGIN".into()),
         (header::REFERRER_POLICY, "strict-origin-when-cross-origin".into()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-        (
-            header::HeaderName::from_static("permissions-policy"),
-            "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()".into(),
-        ),
-    ]
+    ];
+    headers.extend(BASELINE_HEADERS.map(|(name, value)| (name, value.to_owned())));
+    headers
+}
+
+/// An /api path no route answers. TS: hub/server/handler.ts:482, with its `json` (:78-79).
+pub(crate) fn no_route() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")],
+        "{\"error\":\"not_found\"}",
+    )
+        .into_response()
 }
 
 fn content_type(path: &Path) -> &'static str {
@@ -371,8 +401,16 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
         return no_such_person();
     }
-    if req.method() == Method::HEAD && req.uri().path().starts_with("/api/") {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    // TS: hub/server/handler.ts:259-263, for the paths today's server sends its handler
+    // (hub/server/vite.ts:24) that this core serves.
+    let path = req.uri().path();
+    if req.method() == Method::HEAD && (path.starts_with("/api/") || path.starts_with("/.well-known/devmode-jwks.json"))
+    {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -381,15 +419,20 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
+        .route(native_auth::PATH, post(native_auth::reauthenticate))
         .route("/api/config", any(config))
         .route("/api/client-error", post(functions::client_errors::handle))
         // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
+        .route("/api/attachments/{*path}", any(attachments::handle))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(functions::form_router())
+        .merge(functions::devmode_router())
+        .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())
         .fallback(static_ui)

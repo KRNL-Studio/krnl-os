@@ -1,17 +1,15 @@
 //! hub/convex/devmode.ts: sites, browser approval and frame calls.
 //!
 //! The frame's own routes (`/api/devmode/frame`, `/api/devmode/call`, `/.well-known/devmode-jwks.json`)
-//! are not mounted in the core yet, and stay off in the desktop app for now. Their functions
-//! (`frame_site`, `frame_read`, `frame_pass`, `frame_write`) are here, internal as in the TS, for
-//! those routes to call.
+//! run on the existing private loopback listener. Their helpers remain internal, as in the TS.
 pub(super) mod lib;
-mod pass;
+pub(super) mod pass;
 #[cfg(test)]
 mod tests;
 
 use self::lib::*;
-use super::agent_limits::{self, Limit};
 use super::args::{args, id_arg, optional};
+use super::database_form_limits::{limit, DEVMODE_CONNECT, DEVMODE_FILE, DEVMODE_PASS};
 use super::database_shared::number_text;
 use super::files_access::claims_of;
 use super::issues::{create_issue, CreateIssueArgs};
@@ -132,11 +130,7 @@ pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option
 // TS: hub/convex/devmode.ts:110 (signing)
 fn signing(_: &Ctx, _: &Read, a: Value) -> Reply {
     super::args::no_args(a)?;
-    let raw = std::env::var("ATLAS_DEVMODE_KEYS").ok();
-    shown(json!(pass::devmode_keys(raw.as_deref())
-        .ok()
-        .flatten()
-        .is_some_and(|k| !k.signing.0.is_empty() && k.jwks["keys"].as_array().is_some_and(|xs| !xs.is_empty()))))
+    shown(json!(pass::signs(std::env::var("ATLAS_DEVMODE_KEYS").ok().as_deref())))
 }
 // TS: hub/convex/devmode.ts:119 (manager)
 fn manager(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {
@@ -298,7 +292,7 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Err(fail("forbidden", "You need edit access to issues where this site files them"));
     }
-    if agent_limits::limit_in(w, Limit::DevmodeConnect, id(&me)).is_err() {
+    if limit(w, &DEVMODE_CONNECT, id(&me), 1.0, now_ms())?.is_err() {
         return Err(fail("rate_limited", "Too many connections. Wait a minute and try again."));
     }
     let rows = take(
@@ -319,10 +313,6 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(token))
 }
 // TS: hub/convex/devmode.ts:305 (frameSite)
-#[allow(
-    dead_code,
-    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
-)]
 pub(crate) fn frame_site(r: &Read, site_id: &str) -> AppResult<Value> {
     let site = if is_id_of(site_id, Table::Sites) { r.get(Table::Sites, site_id)? } else { None };
     Ok(site.filter(live).map(|s| json!({"id":id(&s),"name":s["name"],"origins":s["origins"]})).unwrap_or(Value::Null))
@@ -337,10 +327,6 @@ fn unknown() -> Value {
     json!({"error":{"code":"bad_request","message":"Unknown action"}})
 }
 // TS: hub/convex/devmode.ts:316 (caller)
-#[allow(
-    dead_code,
-    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
-)]
 fn caller(ctx: &Ctx, r: &Read, hash: &str, origin: &str, need: Level) -> AppResult<Option<(Doc, Doc, Doc)>> {
     let c = unique(r, Table::SiteConnections, &[("tokenHash", json!(hash))])?;
     let Some(c) = c.filter(|c| {
@@ -363,10 +349,6 @@ fn caller(ctx: &Ctx, r: &Read, hash: &str, origin: &str, need: Level) -> AppResu
     Ok(Some((c, site, me)))
 }
 // TS: hub/convex/devmode.ts:334 (frameRead)
-#[allow(
-    dead_code,
-    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
-)]
 pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
     let Some((_, site, me)) = caller(ctx, r, hash, origin, Level::View)? else { return Ok(signed_out()) };
     let Some(project) = r.get(Table::Projects, str_of(&site, "projectId"))? else { return Ok(signed_out()) };
@@ -410,28 +392,20 @@ pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: 
     Ok(unknown())
 }
 // TS: hub/convex/devmode.ts:403 (framePass)
-#[allow(
-    dead_code,
-    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
-)]
 pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppResult<Value> {
     let Some((c, site, me)) = caller(ctx, w, hash, origin, Level::View)? else { return Ok(signed_out()) };
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Ok(forbidden("You can see pins here but not test as other accounts"));
     }
-    if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodePass, id(&me)) {
+    if let Err(retry) = limit(w, &DEVMODE_PASS, id(&me), 1.0, now_ms())? {
         return Ok(
             json!({"error":{"code":"rate_limited","message":"Too many passes in a minute. Wait a moment."},"retryAfter":retry}),
         );
     }
     w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())})))?;
-    Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c["origin"]}}))
+    Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c.get("origin")}}))
 }
 // TS: hub/convex/devmode.ts:432 (frameWrite)
-#[allow(
-    dead_code,
-    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
-)]
 pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
     if action == "disconnect" {
         if let Some(c) =
@@ -455,7 +429,7 @@ pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action
         );
     }
     if action == "file" {
-        if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodeFile, id(&me)) {
+        if let Err(retry) = limit(w, &DEVMODE_FILE, id(&me), 1.0, now_ms())? {
             return Ok(
                 json!({"error":{"code":"rate_limited","message":"Too many pins in a minute. Wait a moment."},"retryAfter":retry}),
             );

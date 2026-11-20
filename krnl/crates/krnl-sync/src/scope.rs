@@ -74,6 +74,7 @@ impl Scope {
             | Table::DeviceSignIns
             | Table::ErrorDigests
             | Table::LiveSessions
+            | Table::McpClients
             | Table::McpGrants
             | Table::McpTokens
             // Each is for one person, and every member's device opens the workspace's scopes
@@ -87,6 +88,9 @@ impl Scope {
             // device opens the workspace's scopes, so these stay on the device until a scope of
             // one person's own exists.
             Table::HistoryItems | Table::HistoryMessages | Table::HistoryNodes | Table::HistorySessions => None,
+            // Import jobs and the rows uploaded for them stay on the device that runs them
+            // (Table::is_local). The rows an import adds travel as changes of their own.
+            Table::DatabaseImportChunks | Table::DatabaseImports => None,
             // The log of what this device deleted for good, and the job carrying each deletion on. The
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).

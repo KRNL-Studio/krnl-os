@@ -9,7 +9,7 @@ use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Op, Store, Write};
 use serde_json::{json, Value};
 
-use super::{cancel, purge, recover, run_after, run_at, run_due, start, JOB_RETENTION_MS};
+use super::{cancel, purge, recover, run_after, run_at, run_due, run_periodic, start, JOB_RETENTION_MS};
 use crate::functions::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::rpc::{ActionCtx, Ctx, Identity};
 use crate::App;
@@ -462,4 +462,36 @@ async fn the_loop_runs_a_job_a_call_schedules_as_soon_as_it_is_due() {
     assert_eq!(kind(&done), "success");
     let (due_at, ran_at) = (done["scheduledTime"].as_f64().unwrap(), done["completedTime"].as_f64().unwrap());
     assert!(ran_at >= due_at, "it ran {} ms before it was due", due_at - ran_at);
+}
+
+// TS: hub/server/handler.ts:419 and files.test.ts:309-310: the jobs tick deletes an expired upload
+// session, and its chunks go with it; one still open stays.
+#[test]
+fn the_periodic_tick_deletes_expired_upload_sessions() {
+    let app = app("uploads");
+    app.store
+        .write(|w| {
+            for (id, expires) in [("expired", 1_i64), ("open", 9_999_999_999_999)] {
+                w.conn().execute(
+                    "insert into fileUploads(id,key_hash,owner_hash,doc_id,member_id,workspace_id,name,content_type,size,sha256,expires_at) \
+                     values(?1,'k','o','d','m','w','n','text/plain',1,'s',?2)",
+                    krnl_store::rusqlite::params![id, expires],
+                )?;
+                w.conn().execute("insert into fileUploadChunks values(?1,0,x'00','s')", [id])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    run_periodic(&app);
+    let left = |sql: &str| {
+        app.store
+            .read(|r| {
+                let mut stmt = r.conn().prepare(sql)?;
+                let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(ids.collect::<krnl_store::rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(left("select id from fileUploads"), ["open"]);
+    assert_eq!(left("select upload_id from fileUploadChunks"), ["open"]);
 }

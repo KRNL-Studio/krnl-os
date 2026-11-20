@@ -3464,6 +3464,7 @@ dependencies = [
  "krnl-keys",
  "krnl-mcp",
  "krnl-store",
+ "nix 0.31.3",
  "p256 0.13.2",
  "rand 0.8.8",
  "regex",
@@ -3500,10 +3501,14 @@ name = "krnl-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2",
  "krnl-api",
  "krnl-import",
  "krnl-keys",
  "krnl-store",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
  "serde_json",
  "tauri",
  "tauri-build",
@@ -4645,6 +4650,17 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

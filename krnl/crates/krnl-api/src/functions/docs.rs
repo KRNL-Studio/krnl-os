@@ -561,7 +561,7 @@ fn revision_content(mut row: Doc) -> AppResult<Doc> {
 fn revisions(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DocIdArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), None)?;
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", a.doc_id);
     let viewer = viewer_for(&allowed.me);
     let mut out = Vec::new();
@@ -585,7 +585,7 @@ struct RevisionArgs {
 fn revision(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: RevisionArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), None)?;
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?
         .eq("docId", a.doc_id)
         .eq("revision", js_number(a.revision));

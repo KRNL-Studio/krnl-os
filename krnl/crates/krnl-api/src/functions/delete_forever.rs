@@ -11,8 +11,7 @@
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::OptionalExtension;
-use krnl_store::{kept_field, Doc, Read, Write};
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -25,6 +24,7 @@ use super::issues::leave_family;
 use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::many::{each_once, MANY_MAX};
 use super::purge::{census, purge_within, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
+use super::what_changed::links_of;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, assert_can_at, decider_for, is_admin, require_member, seen_member, visible_project_ids, Decision, Feature,
@@ -209,7 +209,7 @@ fn sees(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<boo
 
 /// Whether a job that was to carry on a batched deletion has stopped: it failed, was cancelled, or is
 /// gone. TS: lib/moves.ts:11 stalled
-fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
+pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
     let job = match job.and_then(Value::as_str) {
         Some(id) => r.get(Table::ScheduledFunctions, id)?,
         None => None,
@@ -218,35 +218,11 @@ fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
     Ok(!matches!(state, Some("pending" | "inProgress")))
 }
 
-/// A project's what changed? links: none, one saved before a project could hold several, or a list.
-/// TS: whatChanged.ts:74 linksOf
-fn links_of(project: &Doc) -> Vec<Value> {
-    match project.get("whatChanged") {
-        None => Vec::new(),
-        Some(Value::Array(links)) => links.clone(),
-        Some(link) => vec![link.clone()],
-    }
-}
-
-/// The project's what's true? link: any link row of the project, as `linkOf` takes the first by `by_projectId`.
-/// TS: whatsTrue.ts:45 linkOf. The core has no `whatsTrueLinks` table yet, but an export carries those rows
-/// (without their credential) and krnl-import keeps them aside, so an imported project's link is there. The
-/// lookup reads the kept links of the project's workspace, at most one a project. Decided: such a project
-/// stays refused until what's true? is ported with its unlink, which revokes the token (tracked).
-fn link_of(r: &Read, project: &Doc) -> AppResult<Option<String>> {
-    let found = r
-        .conn()
-        .query_row(
-            &format!(
-                "select id from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?2 limit 1",
-                kept_field("projectId")
-            ),
-            [str_of(project, "workspaceId"), id_of(project)],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?;
-    Ok(found)
+/// The project's what's true? link (TS: whatsTrue.ts:45 linkOf), from the rows krnl-import kept aside.
+/// Decided: such a project stays refused until what's true? is ported with its unlink, which revokes the
+/// token (tracked).
+fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
+    super::whats_true::link_of(r, str_of(project, "workspaceId"), id_of(project))
 }
 
 /// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23

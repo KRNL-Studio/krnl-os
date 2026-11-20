@@ -39,6 +39,13 @@
 //! The file is checked from its header to its footer: its format, version and time, each row once,
 //! no field the export never carries, each table's count against the footer's, each file's bytes. Then
 //! each row is looked for where it went. Anything wrong rolls the whole import back.
+//!
+//! A row of a table the hosted app validates must match that table's validator as this build has it
+//! (`row_schema`, from hub/convex/schema.ts): every required field, no undeclared one, each of the right
+//! type, its id of its table. A row the hosted app reads with `.unique()` (a person's membership, a
+//! page's source, a file's claim) is the only one with its key in the file. An export names the
+//! validators it was made under (its header's `schemaDigest`): one made under others, by a different
+//! version of the app, is refused before any row is read.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -56,6 +63,8 @@ use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::{Op, Store, Write};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+
+mod row_schema;
 
 const FORMAT: &str = "krnl-os-workspace";
 const VERSION: u64 = 1;
@@ -174,6 +183,8 @@ struct Header {
     tables: HashSet<String>,
     /// The fields the export left out of each table (its header's `removed`).
     removed: HashMap<String, HashSet<String>>,
+    /// Whether the header named this build's validators (`schemaDigest`). An older exporter names none.
+    digested: bool,
     millis: u64,
 }
 
@@ -197,6 +208,7 @@ struct Run<'a, 'c> {
     seq: u64,
     /// Each row of the file so far, and its table.
     ids: HashMap<String, String>,
+    identities: row_schema::Identities,
     placed: Vec<(Place, String, String)>,
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
@@ -233,6 +245,7 @@ impl<'a, 'c> Run<'a, 'c> {
             footer: None,
             seq: 0,
             ids: HashMap::new(),
+            identities: row_schema::Identities::default(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
@@ -280,6 +293,14 @@ impl<'a, 'c> Run<'a, 'c> {
             h["version"].as_u64() == Some(VERSION),
             "the export is of version {}, and this app reads version {VERSION}",
             h["version"]
+        );
+        // The validators its rows were made under (export.mts SCHEMA_DIGEST). An export made under
+        // others is refused whole, before its first row, not row by row.
+        let digest = h.get("schemaDigest");
+        ensure!(
+            digest.is_none_or(row_schema::same_schema),
+            "This export was made by a different version of KRNL OS than this app. Update the app, export again, \
+             and import again."
         );
         let exported = text(h, "exportedAt")?;
         let millis = millis_of(exported).with_context(|| format!("exportedAt {exported} is not a time"))?;
@@ -333,6 +354,7 @@ impl<'a, 'c> Run<'a, 'c> {
             workspace,
             tables: tables.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             removed: removed.collect(),
+            digested: digest.is_some(),
             millis: millis.min(self.now),
         });
         Ok(())
@@ -344,7 +366,7 @@ impl<'a, 'c> Run<'a, 'c> {
         let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;
         let Some(Value::Object(mut doc)) = r.get("doc").cloned() else { bail!("{table} {id} has no fields") };
         let header = self.header.as_ref().expect("checked in take");
-        let workspace = header.workspace.clone();
+        let (workspace, digested) = (header.workspace.clone(), header.digested);
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
         ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");
         ensure!(!doc.keys().any(|k| k.starts_with('_')), "{table} {id} has a field whose name starts with _");
@@ -380,6 +402,8 @@ impl<'a, 'c> Run<'a, 'c> {
             }
         }
         self.ensure_points_inside(&table, &id, &doc)?;
+        row_schema::validate(&table, &id, &doc, digested)?;
+        self.identities.check(self.w, &table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
         if !person_here {
             ensure!(!self.here(&id)?, "{table} {id} is in this database already: an import only adds rows");
@@ -855,10 +879,11 @@ fn table_of(table: &str) -> Result<Option<Table>> {
 
 /// The core's tables a workspace export carries: those of the hosted app's cascade map whose rows go
 /// in a workspace's export (TS: hub/convex/lib/purge.ts:106 `cascade`, `in: ['workspace']`), and the
-/// members' people and stored files (TS: krnl/tools/export/export.mts:276 the header's `tables`). A
+/// members' people and stored files (TS: krnl/tools/export/export.mts:230 the header's `tables`). A
 /// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
 /// table the export starts to carry goes here too: `carried_follows_the_cascade_maps_export_rules` fails
-/// until it does.
+/// until it does. MCP client registrations name no workspace or person and are left out, so they
+/// never enter a native table through an export (purge.ts:505-509).
 fn carried(t: Table) -> bool {
     matches!(
         t,

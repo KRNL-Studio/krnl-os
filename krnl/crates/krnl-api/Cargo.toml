@@ -44,6 +44,10 @@ brotli-decompressor = "6"
 regex = "1"
 url = "2"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# Existing locked dependency; native proof needs a clock that includes system sleep.
+nix = { version = "=0.31.3", default-features = false, features = ["time"] }
+
 [features]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
 # Off by default; krnl-desktop refuses to compile with it.

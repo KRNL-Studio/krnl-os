@@ -1,0 +1,1749 @@
+[
+  {
+    "name": "negative-zero",
+    "validator": {
+      "type": "number"
+    },
+    "encoded": {
+      "$float": "AAAAAAAAAIA="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$float": "AAAAAAAAAIA="
+    }
+  },
+  {
+    "name": "negative-zero-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$float": "AAAAAAAAAIA="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$float": "AAAAAAAAAIA="
+        }
+      ]
+    }
+  },
+  {
+    "name": "negative-zero-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$float": "AAAAAAAAAIA="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$float": "AAAAAAAAAIA="
+    }
+  },
+  {
+    "name": "infinity",
+    "validator": {
+      "type": "number"
+    },
+    "encoded": {
+      "$float": "AAAAAAAA8H8="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$float": "AAAAAAAA8H8="
+    }
+  },
+  {
+    "name": "infinity-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA8H8="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA8H8="
+        }
+      ]
+    }
+  },
+  {
+    "name": "infinity-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$float": "AAAAAAAA8H8="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$float": "AAAAAAAA8H8="
+    }
+  },
+  {
+    "name": "negative-infinity",
+    "validator": {
+      "type": "number"
+    },
+    "encoded": {
+      "$float": "AAAAAAAA8P8="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$float": "AAAAAAAA8P8="
+    }
+  },
+  {
+    "name": "negative-infinity-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA8P8="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA8P8="
+        }
+      ]
+    }
+  },
+  {
+    "name": "negative-infinity-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$float": "AAAAAAAA8P8="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$float": "AAAAAAAA8P8="
+    }
+  },
+  {
+    "name": "nan",
+    "validator": {
+      "type": "number"
+    },
+    "encoded": {
+      "$float": "AAAAAAAA+H8="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$float": "AAAAAAAA+H8="
+    }
+  },
+  {
+    "name": "nan-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA+H8="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$float": "AAAAAAAA+H8="
+        }
+      ]
+    }
+  },
+  {
+    "name": "nan-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$float": "AAAAAAAA+H8="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$float": "AAAAAAAA+H8="
+    }
+  },
+  {
+    "name": "int64-min",
+    "validator": {
+      "type": "bigint"
+    },
+    "encoded": {
+      "$integer": "AAAAAAAAAIA="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$integer": "AAAAAAAAAIA="
+    }
+  },
+  {
+    "name": "int64-min-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$integer": "AAAAAAAAAIA="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$integer": "AAAAAAAAAIA="
+        }
+      ]
+    }
+  },
+  {
+    "name": "int64-min-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$integer": "AAAAAAAAAIA="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$integer": "AAAAAAAAAIA="
+    }
+  },
+  {
+    "name": "int64-max",
+    "validator": {
+      "type": "bigint"
+    },
+    "encoded": {
+      "$integer": "/////////38="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$integer": "/////////38="
+    }
+  },
+  {
+    "name": "int64-max-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$integer": "/////////38="
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$integer": "/////////38="
+        }
+      ]
+    }
+  },
+  {
+    "name": "int64-max-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$integer": "/////////38="
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$integer": "/////////38="
+    }
+  },
+  {
+    "name": "bytes",
+    "validator": {
+      "type": "bytes"
+    },
+    "encoded": {
+      "$bytes": "AP8R"
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$bytes": "AP8R"
+    }
+  },
+  {
+    "name": "bytes-in-any",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": [
+        {
+          "$bytes": "AP8R"
+        }
+      ]
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "nested": [
+        {
+          "$bytes": "AP8R"
+        }
+      ]
+    }
+  },
+  {
+    "name": "bytes-is-not-object",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "$bytes": "AP8R"
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "$bytes": "AP8R"
+    }
+  },
+  {
+    "name": "short-float",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$float": "AA=="
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "ordinary-float",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$float": "AAAAAAAA8D8="
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "short-int",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$integer": ""
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "bad-tag-type",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": 4
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "unknown-tag",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$no": ""
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "two-tags",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "",
+      "other": 0
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "unsupported-set",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$set": []
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "bad-length",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "A"
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "url-safe",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "__8="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$bytes": "//8="
+    }
+  },
+  {
+    "name": "sdk-nonalphabet",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "!!!!"
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$bytes": "AAAA"
+    }
+  },
+  {
+    "name": "commit-ts",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$commitTs": null
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$commitTs": null
+    }
+  },
+  {
+    "name": "commit-ts-wrong",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$commitTs": 1
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "padding-start",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "===="
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "padding-extra",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "AA==junk"
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$bytes": "AA=="
+    }
+  },
+  {
+    "name": "padding-odd",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "$bytes": "A==="
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "$bytes": ""
+    }
+  },
+  {
+    "name": "nested-key-control",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": {
+        "bad\u0000key": 1
+      }
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "nested-key-unicode",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "nested": {
+        "é": 1
+      }
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "nested-malformed",
+    "validator": {
+      "type": "any"
+    },
+    "encoded": {
+      "items": [
+        {
+          "$float": null
+        }
+      ]
+    },
+    "decoded": false,
+    "accepted": false,
+    "roundtrip": null
+  },
+  {
+    "name": "nul-string",
+    "validator": {
+      "type": "string"
+    },
+    "encoded": "a\u0000b",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "a\u0000b"
+  },
+  {
+    "name": "required-any-null",
+    "validator": {
+      "type": "object",
+      "value": {
+        "x": {
+          "fieldType": {
+            "type": "any"
+          },
+          "optional": false
+        }
+      }
+    },
+    "encoded": {
+      "x": null
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "x": null
+    }
+  },
+  {
+    "name": "required-any-absent",
+    "validator": {
+      "type": "object",
+      "value": {
+        "x": {
+          "fieldType": {
+            "type": "any"
+          },
+          "optional": false
+        }
+      }
+    },
+    "encoded": {},
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {}
+  },
+  {
+    "name": "optional-absent",
+    "validator": {
+      "type": "object",
+      "value": {
+        "x": {
+          "fieldType": {
+            "type": "string"
+          },
+          "optional": true
+        }
+      }
+    },
+    "encoded": {},
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {}
+  },
+  {
+    "name": "optional-null",
+    "validator": {
+      "type": "object",
+      "value": {
+        "x": {
+          "fieldType": {
+            "type": "string"
+          },
+          "optional": true
+        }
+      }
+    },
+    "encoded": {
+      "x": null
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "x": null
+    }
+  },
+  {
+    "name": "nullable",
+    "validator": {
+      "type": "union",
+      "value": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "encoded": null,
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": null
+  },
+  {
+    "name": "closed",
+    "validator": {
+      "type": "object",
+      "value": {}
+    },
+    "encoded": {
+      "x": 1
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "x": 1
+    }
+  },
+  {
+    "name": "array-nested",
+    "validator": {
+      "type": "array",
+      "value": {
+        "type": "object",
+        "value": {
+          "x": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          }
+        }
+      }
+    },
+    "encoded": [
+      {
+        "x": "no"
+      }
+    ],
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": [
+      {
+        "x": "no"
+      }
+    ]
+  },
+  {
+    "name": "record",
+    "validator": {
+      "type": "record",
+      "keys": {
+        "type": "string"
+      },
+      "values": {
+        "fieldType": {
+          "type": "number"
+        },
+        "optional": false
+      }
+    },
+    "encoded": {
+      "x": 1
+    },
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": {
+      "x": 1
+    }
+  },
+  {
+    "name": "record-wrong",
+    "validator": {
+      "type": "record",
+      "keys": {
+        "type": "string"
+      },
+      "values": {
+        "fieldType": {
+          "type": "number"
+        },
+        "optional": false
+      }
+    },
+    "encoded": {
+      "x": "no"
+    },
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": {
+      "x": "no"
+    }
+  },
+  {
+    "name": "id-_scheduled_functions",
+    "validator": {
+      "type": "id",
+      "tableName": "_scheduled_functions"
+    },
+    "encoded": "52kg0gq8nb3d49f0sj34ex9ppm1fvzp118",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "52kg0gq8nb3d49f0sj34ex9ppm1fvzp118"
+  },
+  {
+    "name": "id-_storage",
+    "validator": {
+      "type": "id",
+      "tableName": "_storage"
+    },
+    "encoded": "kg20q8nb3d49f0sj34ex9ppm1fvzps29",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "kg20q8nb3d49f0sj34ex9ppm1fvzps29"
+  },
+  {
+    "name": "id-agentSessions",
+    "validator": {
+      "type": "id",
+      "tableName": "agentSessions"
+    },
+    "encoded": "ys70q8nb3d49f0sj34ex9ppm1fvzp2cj",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "ys70q8nb3d49f0sj34ex9ppm1fvzp2cj"
+  },
+  {
+    "name": "id-agentStatus",
+    "validator": {
+      "type": "id",
+      "tableName": "agentStatus"
+    },
+    "encoded": "j570q8nb3d49f0sj34ex9ppm1fvzq8vh",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "j570q8nb3d49f0sj34ex9ppm1fvzq8vh"
+  },
+  {
+    "name": "id-apiKeys",
+    "validator": {
+      "type": "id",
+      "tableName": "apiKeys"
+    },
+    "encoded": "m970q8nb3d49f0sj34ex9ppm1fvzqd54",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m970q8nb3d49f0sj34ex9ppm1fvzqd54"
+  },
+  {
+    "name": "id-boardComments",
+    "validator": {
+      "type": "id",
+      "tableName": "boardComments"
+    },
+    "encoded": "js8gq8nb3d49f0sj34ex9ppm1fvzqazy",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "js8gq8nb3d49f0sj34ex9ppm1fvzqazy"
+  },
+  {
+    "name": "id-boardMedia",
+    "validator": {
+      "type": "id",
+      "tableName": "boardMedia"
+    },
+    "encoded": "md70q8nb3d49f0sj34ex9ppm1fvzqddp",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "md70q8nb3d49f0sj34ex9ppm1fvzqddp"
+  },
+  {
+    "name": "id-boardOps",
+    "validator": {
+      "type": "id",
+      "tableName": "boardOps"
+    },
+    "encoded": "mh70q8nb3d49f0sj34ex9ppm1fvzqdp8",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "mh70q8nb3d49f0sj34ex9ppm1fvzqdp8"
+  },
+  {
+    "name": "id-boards",
+    "validator": {
+      "type": "id",
+      "tableName": "boards"
+    },
+    "encoded": "jd70q8nb3d49f0sj34ex9ppm1fvzq9cn",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jd70q8nb3d49f0sj34ex9ppm1fvzq9cn"
+  },
+  {
+    "name": "id-changelogEntries",
+    "validator": {
+      "type": "id",
+      "tableName": "changelogEntries"
+    },
+    "encoded": "s17gq8nb3d49f0sj34ex9ppm1fvzqpv4",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "s17gq8nb3d49f0sj34ex9ppm1fvzqpv4"
+  },
+  {
+    "name": "id-channels",
+    "validator": {
+      "type": "id",
+      "tableName": "channels"
+    },
+    "encoded": "jh70q8nb3d49f0sj34ex9ppm1fvzq9n7",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jh70q8nb3d49f0sj34ex9ppm1fvzq9n7"
+  },
+  {
+    "name": "id-clientErrors",
+    "validator": {
+      "type": "id",
+      "tableName": "clientErrors"
+    },
+    "encoded": "v17gq8nb3d49f0sj34ex9ppm1fvzqtw5",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "v17gq8nb3d49f0sj34ex9ppm1fvzqtw5"
+  },
+  {
+    "name": "id-databaseChanges",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseChanges"
+    },
+    "encoded": "g57gq8nb3d49f0sj34ex9ppm1fvzq531",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "g57gq8nb3d49f0sj34ex9ppm1fvzq531"
+  },
+  {
+    "name": "id-databaseComments",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseComments"
+    },
+    "encoded": "g97gq8nb3d49f0sj34ex9ppm1fvzq5bk",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "g97gq8nb3d49f0sj34ex9ppm1fvzq5bk"
+  },
+  {
+    "name": "id-databaseConfirmations",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseConfirmations"
+    },
+    "encoded": "gd7gq8nb3d49f0sj34ex9ppm1fvzq5m5",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "gd7gq8nb3d49f0sj34ex9ppm1fvzq5m5"
+  },
+  {
+    "name": "id-databaseForms",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseForms"
+    },
+    "encoded": "jd7gq8nb3d49f0sj34ex9ppm1fvzq9n6",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jd7gq8nb3d49f0sj34ex9ppm1fvzq9n6"
+  },
+  {
+    "name": "id-databaseImportChunks",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseImportChunks"
+    },
+    "encoded": "hd80q8nb3d49f0sj34ex9ppm1fvzq7s7",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "hd80q8nb3d49f0sj34ex9ppm1fvzq7s7"
+  },
+  {
+    "name": "id-databaseImports",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseImports"
+    },
+    "encoded": "h980q8nb3d49f0sj34ex9ppm1fvzq7gn",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "h980q8nb3d49f0sj34ex9ppm1fvzq7gn"
+  },
+  {
+    "name": "id-databaseRelationEdges",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseRelationEdges"
+    },
+    "encoded": "h17gq8nb3d49f0sj34ex9ppm1fvzq6yz",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "h17gq8nb3d49f0sj34ex9ppm1fvzq6yz"
+  },
+  {
+    "name": "id-databaseRows",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseRows"
+    },
+    "encoded": "zx70q8nb3d49f0sj34ex9ppm1fvzp4hn",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "zx70q8nb3d49f0sj34ex9ppm1fvzp4hn"
+  },
+  {
+    "name": "id-databases",
+    "validator": {
+      "type": "id",
+      "tableName": "databases"
+    },
+    "encoded": "zs70q8nb3d49f0sj34ex9ppm1fvzp493",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "zs70q8nb3d49f0sj34ex9ppm1fvzp493"
+  },
+  {
+    "name": "id-databaseTemplates",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseTemplates"
+    },
+    "encoded": "j97gq8nb3d49f0sj34ex9ppm1fvzq9cm",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "j97gq8nb3d49f0sj34ex9ppm1fvzq9cm"
+  },
+  {
+    "name": "id-databaseViews",
+    "validator": {
+      "type": "id",
+      "tableName": "databaseViews"
+    },
+    "encoded": "g17gq8nb3d49f0sj34ex9ppm1fvzq4tf",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "g17gq8nb3d49f0sj34ex9ppm1fvzq4tf"
+  },
+  {
+    "name": "id-deletions",
+    "validator": {
+      "type": "id",
+      "tableName": "deletions"
+    },
+    "encoded": "w97gq8nb3d49f0sj34ex9ppm1fvzqx9t",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "w97gq8nb3d49f0sj34ex9ppm1fvzqx9t"
+  },
+  {
+    "name": "id-docEdits",
+    "validator": {
+      "type": "id",
+      "tableName": "docEdits"
+    },
+    "encoded": "p17gq8nb3d49f0sj34ex9ppm1fvzqgxj",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "p17gq8nb3d49f0sj34ex9ppm1fvzqgxj"
+  },
+  {
+    "name": "id-docLinks",
+    "validator": {
+      "type": "id",
+      "tableName": "docLinks"
+    },
+    "encoded": "z170q8nb3d49f0sj34ex9ppm1fvzp2xp",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "z170q8nb3d49f0sj34ex9ppm1fvzp2xp"
+  },
+  {
+    "name": "id-docMedia",
+    "validator": {
+      "type": "id",
+      "tableName": "docMedia"
+    },
+    "encoded": "zn70q8nb3d49f0sj34ex9ppm1fvzp40h",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "zn70q8nb3d49f0sj34ex9ppm1fvzp40h"
+  },
+  {
+    "name": "id-docRevisions",
+    "validator": {
+      "type": "id",
+      "tableName": "docRevisions"
+    },
+    "encoded": "yx70q8nb3d49f0sj34ex9ppm1fvzp2n4",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "yx70q8nb3d49f0sj34ex9ppm1fvzp2n4"
+  },
+  {
+    "name": "id-docs",
+    "validator": {
+      "type": "id",
+      "tableName": "docs"
+    },
+    "encoded": "jn70q8nb3d49f0sj34ex9ppm1fvzq9xs",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jn70q8nb3d49f0sj34ex9ppm1fvzq9xs"
+  },
+  {
+    "name": "id-errorDigests",
+    "validator": {
+      "type": "id",
+      "tableName": "errorDigests"
+    },
+    "encoded": "v57gq8nb3d49f0sj34ex9ppm1fvzqv4q",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "v57gq8nb3d49f0sj34ex9ppm1fvzqv4q"
+  },
+  {
+    "name": "id-folders",
+    "validator": {
+      "type": "id",
+      "tableName": "folders"
+    },
+    "encoded": "yh70q8nb3d49f0sj34ex9ppm1fvzp1ve",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "yh70q8nb3d49f0sj34ex9ppm1fvzp1ve"
+  },
+  {
+    "name": "id-githubDeliveries",
+    "validator": {
+      "type": "id",
+      "tableName": "githubDeliveries"
+    },
+    "encoded": "rx7gq8nb3d49f0sj34ex9ppm1fvzqpjj",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "rx7gq8nb3d49f0sj34ex9ppm1fvzqpjj"
+  },
+  {
+    "name": "id-githubInstallations",
+    "validator": {
+      "type": "id",
+      "tableName": "githubInstallations"
+    },
+    "encoded": "rh7gq8nb3d49f0sj34ex9ppm1fvzqnrw",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "rh7gq8nb3d49f0sj34ex9ppm1fvzqnrw"
+  },
+  {
+    "name": "id-githubLinks",
+    "validator": {
+      "type": "id",
+      "tableName": "githubLinks"
+    },
+    "encoded": "rs7gq8nb3d49f0sj34ex9ppm1fvzqpa0",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "rs7gq8nb3d49f0sj34ex9ppm1fvzqpa0"
+  },
+  {
+    "name": "id-githubProposals",
+    "validator": {
+      "type": "id",
+      "tableName": "githubProposals"
+    },
+    "encoded": "t180q8nb3d49f0sj34ex9ppm1fvzqs06",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "t180q8nb3d49f0sj34ex9ppm1fvzqs06"
+  },
+  {
+    "name": "id-githubRepos",
+    "validator": {
+      "type": "id",
+      "tableName": "githubRepos"
+    },
+    "encoded": "rn7gq8nb3d49f0sj34ex9ppm1fvzqp1e",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "rn7gq8nb3d49f0sj34ex9ppm1fvzqp1e"
+  },
+  {
+    "name": "id-githubStrays",
+    "validator": {
+      "type": "id",
+      "tableName": "githubStrays"
+    },
+    "encoded": "rs80q8nb3d49f0sj34ex9ppm1fvzqpjh",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "rs80q8nb3d49f0sj34ex9ppm1fvzqpjh"
+  },
+  {
+    "name": "id-grants",
+    "validator": {
+      "type": "id",
+      "tableName": "grants"
+    },
+    "encoded": "js70q8nb3d49f0sj34ex9ppm1fvzqa6b",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "js70q8nb3d49f0sj34ex9ppm1fvzqa6b"
+  },
+  {
+    "name": "id-historyItems",
+    "validator": {
+      "type": "id",
+      "tableName": "historyItems"
+    },
+    "encoded": "ns70q8nb3d49f0sj34ex9ppm1fvzqg3x",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "ns70q8nb3d49f0sj34ex9ppm1fvzqg3x"
+  },
+  {
+    "name": "id-historyMessages",
+    "validator": {
+      "type": "id",
+      "tableName": "historyMessages"
+    },
+    "encoded": "nh70q8nb3d49f0sj34ex9ppm1fvzqfjs",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "nh70q8nb3d49f0sj34ex9ppm1fvzqfjs"
+  },
+  {
+    "name": "id-historyNodes",
+    "validator": {
+      "type": "id",
+      "tableName": "historyNodes"
+    },
+    "encoded": "nx70q8nb3d49f0sj34ex9ppm1fvzqgcf",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "nx70q8nb3d49f0sj34ex9ppm1fvzqgcf"
+  },
+  {
+    "name": "id-historySessions",
+    "validator": {
+      "type": "id",
+      "tableName": "historySessions"
+    },
+    "encoded": "nn70q8nb3d49f0sj34ex9ppm1fvzqfvb",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "nn70q8nb3d49f0sj34ex9ppm1fvzqfvb"
+  },
+  {
+    "name": "id-issueActivity",
+    "validator": {
+      "type": "id",
+      "tableName": "issueActivity"
+    },
+    "encoded": "jx70q8nb3d49f0sj34ex9ppm1fvzqaex",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jx70q8nb3d49f0sj34ex9ppm1fvzqaex"
+  },
+  {
+    "name": "id-issueBulkJobs",
+    "validator": {
+      "type": "id",
+      "tableName": "issueBulkJobs"
+    },
+    "encoded": "m18gq8nb3d49f0sj34ex9ppm1fvzqddk",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m18gq8nb3d49f0sj34ex9ppm1fvzqddk"
+  },
+  {
+    "name": "id-issueBulkPieces",
+    "validator": {
+      "type": "id",
+      "tableName": "issueBulkPieces"
+    },
+    "encoded": "m58gq8nb3d49f0sj34ex9ppm1fvzqdp5",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m58gq8nb3d49f0sj34ex9ppm1fvzqdp5"
+  },
+  {
+    "name": "id-issueDescriptions",
+    "validator": {
+      "type": "id",
+      "tableName": "issueDescriptions"
+    },
+    "encoded": "qd7gq8nb3d49f0sj34ex9ppm1fvzqkks",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "qd7gq8nb3d49f0sj34ex9ppm1fvzqkks"
+  },
+  {
+    "name": "id-issueMedia",
+    "validator": {
+      "type": "id",
+      "tableName": "issueMedia"
+    },
+    "encoded": "t57gq8nb3d49f0sj34ex9ppm1fvzqs07",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "t57gq8nb3d49f0sj34ex9ppm1fvzqs07"
+  },
+  {
+    "name": "id-issueMoves",
+    "validator": {
+      "type": "id",
+      "tableName": "issueMoves"
+    },
+    "encoded": "ks80q8nb3d49f0sj34ex9ppm1fvzqcky",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "ks80q8nb3d49f0sj34ex9ppm1fvzqcky"
+  },
+  {
+    "name": "id-issues",
+    "validator": {
+      "type": "id",
+      "tableName": "issues"
+    },
+    "encoded": "k170q8nb3d49f0sj34ex9ppm1fvzqaqf",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "k170q8nb3d49f0sj34ex9ppm1fvzqaqf"
+  },
+  {
+    "name": "id-issueViews",
+    "validator": {
+      "type": "id",
+      "tableName": "issueViews"
+    },
+    "encoded": "t97gq8nb3d49f0sj34ex9ppm1fvzqs8s",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "t97gq8nb3d49f0sj34ex9ppm1fvzqs8s"
+  },
+  {
+    "name": "id-liveSessions",
+    "validator": {
+      "type": "id",
+      "tableName": "liveSessions"
+    },
+    "encoded": "n180q8nb3d49f0sj34ex9ppm1fvzqf1k",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "n180q8nb3d49f0sj34ex9ppm1fvzqf1k"
+  },
+  {
+    "name": "id-mcpClients",
+    "validator": {
+      "type": "id",
+      "tableName": "mcpClients"
+    },
+    "encoded": "z570q8nb3d49f0sj34ex9ppm1fvzp368",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "z570q8nb3d49f0sj34ex9ppm1fvzp368"
+  },
+  {
+    "name": "id-mcpCodes",
+    "validator": {
+      "type": "id",
+      "tableName": "mcpCodes"
+    },
+    "encoded": "zd70q8nb3d49f0sj34ex9ppm1fvzp3qc",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "zd70q8nb3d49f0sj34ex9ppm1fvzp3qc"
+  },
+  {
+    "name": "id-mcpGrants",
+    "validator": {
+      "type": "id",
+      "tableName": "mcpGrants"
+    },
+    "encoded": "z970q8nb3d49f0sj34ex9ppm1fvzp3et",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "z970q8nb3d49f0sj34ex9ppm1fvzp3et"
+  },
+  {
+    "name": "id-mcpTokens",
+    "validator": {
+      "type": "id",
+      "tableName": "mcpTokens"
+    },
+    "encoded": "zh70q8nb3d49f0sj34ex9ppm1fvzp3zy",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "zh70q8nb3d49f0sj34ex9ppm1fvzp3zy"
+  },
+  {
+    "name": "id-members",
+    "validator": {
+      "type": "id",
+      "tableName": "members"
+    },
+    "encoded": "k570q8nb3d49f0sj34ex9ppm1fvzqar2",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "k570q8nb3d49f0sj34ex9ppm1fvzqar2"
+  },
+  {
+    "name": "id-messages",
+    "validator": {
+      "type": "id",
+      "tableName": "messages"
+    },
+    "encoded": "k970q8nb3d49f0sj34ex9ppm1fvzqb0m",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "k970q8nb3d49f0sj34ex9ppm1fvzqb0m"
+  },
+  {
+    "name": "id-notifications",
+    "validator": {
+      "type": "id",
+      "tableName": "notifications"
+    },
+    "encoded": "kd70q8nb3d49f0sj34ex9ppm1fvzqb96",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "kd70q8nb3d49f0sj34ex9ppm1fvzqb96"
+  },
+  {
+    "name": "id-pairings",
+    "validator": {
+      "type": "id",
+      "tableName": "pairings"
+    },
+    "encoded": "mn70q8nb3d49f0sj34ex9ppm1fvzqdyt",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "mn70q8nb3d49f0sj34ex9ppm1fvzqdyt"
+  },
+  {
+    "name": "id-pins",
+    "validator": {
+      "type": "id",
+      "tableName": "pins"
+    },
+    "encoded": "t17gq8nb3d49f0sj34ex9ppm1fvzqrzm",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "t17gq8nb3d49f0sj34ex9ppm1fvzqrzm"
+  },
+  {
+    "name": "id-projects",
+    "validator": {
+      "type": "id",
+      "tableName": "projects"
+    },
+    "encoded": "kh70q8nb3d49f0sj34ex9ppm1fvzqbhr",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "kh70q8nb3d49f0sj34ex9ppm1fvzqbhr"
+  },
+  {
+    "name": "id-prosemirrorSync/deltas",
+    "validator": {
+      "type": "id",
+      "tableName": "deltas"
+    },
+    "encoded": "5wx80gq8nb3d49f0sj34ex9ppm1fvzpv4s",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "5wx80gq8nb3d49f0sj34ex9ppm1fvzpv4s"
+  },
+  {
+    "name": "id-prosemirrorSync/snapshots",
+    "validator": {
+      "type": "id",
+      "tableName": "snapshots"
+    },
+    "encoded": "5vx80gq8nb3d49f0sj34ex9ppm1fvzptw6",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "5vx80gq8nb3d49f0sj34ex9ppm1fvzptw6"
+  },
+  {
+    "name": "id-rateLimiter/pendingUpdates",
+    "validator": {
+      "type": "id",
+      "tableName": "pendingUpdates"
+    },
+    "encoded": "5jx80gq8nb3d49f0sj34ex9ppm1fvzprpt",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "5jx80gq8nb3d49f0sj34ex9ppm1fvzprpt"
+  },
+  {
+    "name": "id-rateLimiter/rateLimits",
+    "validator": {
+      "type": "id",
+      "tableName": "rateLimits"
+    },
+    "encoded": "5hx80gq8nb3d49f0sj34ex9ppm1fvzpre7",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "5hx80gq8nb3d49f0sj34ex9ppm1fvzpre7"
+  },
+  {
+    "name": "id-releaseFeedQueue",
+    "validator": {
+      "type": "id",
+      "tableName": "releaseFeedQueue"
+    },
+    "encoded": "jn80q8nb3d49f0sj34ex9ppm1fvzqaev",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jn80q8nb3d49f0sj34ex9ppm1fvzqaev"
+  },
+  {
+    "name": "id-releaseFeeds",
+    "validator": {
+      "type": "id",
+      "tableName": "releaseFeeds"
+    },
+    "encoded": "jh80q8nb3d49f0sj34ex9ppm1fvzqa69",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jh80q8nb3d49f0sj34ex9ppm1fvzqa69"
+  },
+  {
+    "name": "id-releaseSends",
+    "validator": {
+      "type": "id",
+      "tableName": "releaseSends"
+    },
+    "encoded": "js80q8nb3d49f0sj34ex9ppm1fvzqaqd",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "js80q8nb3d49f0sj34ex9ppm1fvzqaqd"
+  },
+  {
+    "name": "id-retiredKeys",
+    "validator": {
+      "type": "id",
+      "tableName": "retiredKeys"
+    },
+    "encoded": "p980q8nb3d49f0sj34ex9ppm1fvzqhq7",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "p980q8nb3d49f0sj34ex9ppm1fvzqhq7"
+  },
+  {
+    "name": "id-reviews",
+    "validator": {
+      "type": "id",
+      "tableName": "reviews"
+    },
+    "encoded": "xs80q8nb3d49f0sj34ex9ppm1fvzp0s4",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "xs80q8nb3d49f0sj34ex9ppm1fvzp0s4"
+  },
+  {
+    "name": "id-roomCodes",
+    "validator": {
+      "type": "id",
+      "tableName": "roomCodes"
+    },
+    "encoded": "kn70q8nb3d49f0sj34ex9ppm1fvzqbta",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "kn70q8nb3d49f0sj34ex9ppm1fvzqbta"
+  },
+  {
+    "name": "id-runIssues",
+    "validator": {
+      "type": "id",
+      "tableName": "runIssues"
+    },
+    "encoded": "kx80q8nb3d49f0sj34ex9ppm1fvzqcwg",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "kx80q8nb3d49f0sj34ex9ppm1fvzqcwg"
+  },
+  {
+    "name": "id-runRefusals",
+    "validator": {
+      "type": "id",
+      "tableName": "runRefusals"
+    },
+    "encoded": "yn70q8nb3d49f0sj34ex9ppm1fvzp240",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "yn70q8nb3d49f0sj34ex9ppm1fvzp240"
+  },
+  {
+    "name": "id-runs",
+    "validator": {
+      "type": "id",
+      "tableName": "runs"
+    },
+    "encoded": "ks70q8nb3d49f0sj34ex9ppm1fvzqc2w",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "ks70q8nb3d49f0sj34ex9ppm1fvzqc2w"
+  },
+  {
+    "name": "id-signIns",
+    "validator": {
+      "type": "id",
+      "tableName": "signIns"
+    },
+    "encoded": "qh80q8nb3d49f0sj34ex9ppm1fvzqm4w",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "qh80q8nb3d49f0sj34ex9ppm1fvzqm4w"
+  },
+  {
+    "name": "id-siteConnections",
+    "validator": {
+      "type": "id",
+      "tableName": "siteConnections"
+    },
+    "encoded": "sx7gq8nb3d49f0sj34ex9ppm1fvzqrq2",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "sx7gq8nb3d49f0sj34ex9ppm1fvzqrq2"
+  },
+  {
+    "name": "id-sites",
+    "validator": {
+      "type": "id",
+      "tableName": "sites"
+    },
+    "encoded": "ss7gq8nb3d49f0sj34ex9ppm1fvzqreg",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "ss7gq8nb3d49f0sj34ex9ppm1fvzqreg"
+  },
+  {
+    "name": "id-ssoCodes",
+    "validator": {
+      "type": "id",
+      "tableName": "ssoCodes"
+    },
+    "encoded": "xh7gq8nb3d49f0sj34ex9ppm1fvzp07e",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "xh7gq8nb3d49f0sj34ex9ppm1fvzp07e"
+  },
+  {
+    "name": "id-ssoSessions",
+    "validator": {
+      "type": "id",
+      "tableName": "ssoSessions"
+    },
+    "encoded": "hh8gq8nb3d49f0sj34ex9ppm1fvzq8aa",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "hh8gq8nb3d49f0sj34ex9ppm1fvzq8aa"
+  },
+  {
+    "name": "id-staleDigests",
+    "validator": {
+      "type": "id",
+      "tableName": "staleDigests"
+    },
+    "encoded": "wh80q8nb3d49f0sj34ex9ppm1fvzqy3f",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "wh80q8nb3d49f0sj34ex9ppm1fvzqy3f"
+  },
+  {
+    "name": "id-users",
+    "validator": {
+      "type": "id",
+      "tableName": "users"
+    },
+    "encoded": "m170q8nb3d49f0sj34ex9ppm1fvzqcm0",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m170q8nb3d49f0sj34ex9ppm1fvzqcm0"
+  },
+  {
+    "name": "id-whatsTrueEvents",
+    "validator": {
+      "type": "id",
+      "tableName": "whatsTrueEvents"
+    },
+    "encoded": "g98gq8nb3d49f0sj34ex9ppm1fvzq5wn",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "g98gq8nb3d49f0sj34ex9ppm1fvzq5wn"
+  },
+  {
+    "name": "id-whatsTrueLinks",
+    "validator": {
+      "type": "id",
+      "tableName": "whatsTrueLinks"
+    },
+    "encoded": "z180q8nb3d49f0sj34ex9ppm1fvzp3er",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "z180q8nb3d49f0sj34ex9ppm1fvzp3er"
+  },
+  {
+    "name": "id-workingRules",
+    "validator": {
+      "type": "id",
+      "tableName": "workingRules"
+    },
+    "encoded": "v980q8nb3d49f0sj34ex9ppm1fvzqvnt",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "v980q8nb3d49f0sj34ex9ppm1fvzqvnt"
+  },
+  {
+    "name": "id-workspaces",
+    "validator": {
+      "type": "id",
+      "tableName": "workspaces"
+    },
+    "encoded": "m570q8nb3d49f0sj34ex9ppm1fvzqcwj",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m570q8nb3d49f0sj34ex9ppm1fvzqcwj"
+  },
+  {
+    "name": "wrong-id-table",
+    "validator": {
+      "type": "id",
+      "tableName": "members"
+    },
+    "encoded": "m170q8nb3d49f0sj34ex9ppm1fvzqcm0",
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": "m170q8nb3d49f0sj34ex9ppm1fvzqcm0"
+  },
+  {
+    "name": "malformed-id",
+    "validator": {
+      "type": "id",
+      "tableName": "members"
+    },
+    "encoded": "not-an-id",
+    "decoded": true,
+    "accepted": false,
+    "roundtrip": "not-an-id"
+  }
+]

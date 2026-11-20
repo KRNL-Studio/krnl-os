@@ -29,10 +29,13 @@ export const agent = (action, args, keep, pick) => step('agent', `agentApi:${act
  *  sends it: `params(s)` gives { key, agent, params }, `agent` going as X-Atlas-Agent. Counted under
  *  mcp, and compared as { status, body }, with a tool's JSON text compared as JSON. */
 export const mcp = (method, params, keep, pick) => step('mcp', `mcp:${method}`, params, keep, pick);
-/** A GET of one of the app's own routes with no sign-in, as a browser follows a file link: `url(s)`
- *  gives the path and query. Counted under the module `fn` names (`storage:download`), and compared
- *  as { status, body }, a JSON body as JSON. */
-export const http = (fn, url) => step('http', fn, url);
+/** One request to one of the app's own routes: `req(s)` gives the path and query of a GET with no
+ *  sign-in, as a browser follows a file link, or { url, method, headers, body, signIn, compare } for
+ *  any other, `body` sent as the text given, `signIn` adding the sign-in of the step's person, as
+ *  `call` does, and `compare` naming the response headers to compare. Counted under the module `fn`
+ *  names (`storage:download`), and compared as { status, body }, a JSON body as JSON, with the named
+ *  headers beside the body. */
+export const http = (fn, req) => step('http', fn, req);
 /** A kept step that one side may fail: its answers are compared like any other instead of stopping the
  *  run, and its value is kept only where it succeeded. Later steps then send what they have, and the
  *  differences say where a side fell short (an agent key the core cannot make yet, say). */
@@ -254,6 +257,21 @@ const nameNumber = (n) => Number(/#(\d+)>$/.exec(String(n))?.[1] ?? 0);
 /** Calls whose whole answer is a clock reading: the stamp inbox:restoreDone takes to undo a move. */
 const TIME_VALUE = new Set(['inbox:markManyDone']);
 
+// databases:convertProperty returns by_databaseId's index cursor under `cursor`, rather than
+// `continueCursor`. Keep its database and row position; only the embedded clock reading differs.
+function conversionCursor(value, name) {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const encoded = JSON.parse(value);
+    if (!Array.isArray(encoded) || encoded.length !== 3 || !encoded.every((k) => typeof k === 'string')) return undefined;
+    const [database, created, row] = encoded.map((k) => JSON.parse(k));
+    if (!isId(database) || tableOf(database) !== 'databases' || !isId(row) || tableOf(row) !== 'databaseRows' || typeof created !== 'number' || !Number.isFinite(created)) return undefined;
+    return JSON.stringify([name(database), normalise(created, name, '_creationTime'), name(row)].map((k) => JSON.stringify(k)));
+  } catch {
+    return undefined;
+  }
+}
+
 /** A call's answer, normalised. `deps` and `writes` are left out: their topics are keyed hashes made
  *  with each backend's own secret, so they never match. The tables they name are compared on their
  *  own (`tablesOf`). The envelope's keys are compared as a set and their order is counted on its own:
@@ -263,6 +281,18 @@ export function answerOf(result, name, path) {
   for (const k of Object.keys(result).sort()) {
     if (k === 'deps' || k === 'writes') continue;
     out[k] = normalise(result[k], name, k);
+  }
+  if (path === 'databases:convertProperty' && result.status === 'success') {
+    const cursor = conversionCursor(result.value?.cursor, name);
+    if (cursor !== undefined) out.value.cursor = cursor;
+  }
+  // These endpoints return an import job stamped by this backend's clock. Do not normalise
+  // similarly named caller cells, nested values, malformed fields or error answers.
+  if ((path === 'databaseImports:get' || path === 'databaseImports:latest') && result.status === 'success'
+      && out.value && typeof out.value === 'object' && !Array.isArray(out.value)) {
+    for (const key of ['startedAt', 'finishedAt']) {
+      if (typeof out.value[key] === 'number' && Number.isFinite(out.value[key])) out.value[key] = '<time>';
+    }
   }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
   // workspaces:get sorts the sidebar's folders by `order` alone (workspaces.ts:41), so two projects'

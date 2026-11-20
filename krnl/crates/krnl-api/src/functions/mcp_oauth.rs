@@ -1,12 +1,200 @@
 //! OAuth connections to the MCP server (hub/convex/mcpOAuth.ts). For now only the checks other
-//! modules ask of a connection's token; consent, exchange, refresh and revoke are not ported yet.
+//! modules ask of a connection's token and the management of stored connections. Consent, exchange
+//! and refresh are not ported yet.
 
+use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{unported, AppError, AppResult, Table};
-use krnl_store::{Doc, Index, IndexRange, Order, Read};
-use serde_json::json;
+use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-use super::js::truthy;
-use super::{now_ms, str_of};
+use super::args::{args, id_arg, optional, required};
+use super::js::{js_slice, js_trim, truthy};
+use super::many::each_once;
+use super::{fields, now_ms, str_of, Functions, Run};
+use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for};
+use crate::rpc::{Ctx, Reply};
+
+pub const FUNCTIONS: Functions = &[
+    ("mcpOAuth:existingAgent", Run::Query(existing_agent)),
+    ("mcpOAuth:list", Run::Query(list)),
+    ("mcpOAuth:revoke", Run::Mutation(revoke)),
+    ("mcpOAuth:revokeMany", Run::Mutation(revoke_many)),
+];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExistingAgentArgs {
+    workspace_id: String,
+    name: String,
+}
+
+/// TS: hub/convex/mcpOAuth.ts:129-144 existingAgent. Only the invited key's permissions leave here.
+fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let ExistingAgentArgs { workspace_id, name } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let me = require_member(ctx, r, &workspace_id)?;
+    if !is_admin(&me) {
+        return Ok(Visible::empty());
+    }
+    let name = js_slice(js_trim(&name), 60);
+    // Both equality fields are fixed, so Read::first has the source index's creation/id order.
+    let Some(member) = r.first(Table::Members, &[("workspaceId", json!(workspace_id)), ("name", json!(name))])? else {
+        return Ok(Visible::empty());
+    };
+    let key_id = member.get("agent").and_then(|a| a.get("keyId")).and_then(Value::as_str).filter(|id| !id.is_empty());
+    let key = match key_id {
+        Some(id) => r.get(Table::ApiKeys, id)?,
+        None => None,
+    };
+    let Some(key) =
+        key.filter(|k| !truthy(member.get("removed")) && truthy(k.get("invited")) && !truthy(k.get("revoked")))
+    else {
+        return Ok(Visible::empty());
+    };
+    Ok(check(&viewer_for(&me), (member, key), &|v: &Viewer, (member, _): &(Doc, Doc)| in_workspace(v, member))
+        .map(|row| row.map(|(_, key)| json!({ "perms": key.get("perms") })))
+        .unwrap_or_else(Visible::empty))
+}
+
+/// TS: mcpOAuth.ts:56-61. Duplicate registrations fail `.unique()` rather than choosing a name.
+fn client_for(r: &Read, client_id: &str) -> AppResult<Option<Doc>> {
+    unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))
+}
+
+// This is the function's narrower validator, not paginationOptsValidator (no read-limit fields).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectionPage {
+    num_items: f64,
+    #[serde(deserialize_with = "required")]
+    cursor: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListArgs {
+    pagination_opts: ConnectionPage,
+}
+
+fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
+    match cursor {
+        None | Some("" | "_end_cursor") => Ok(None),
+        Some(c) => {
+            Cursor::decode(c).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))
+        }
+    }
+}
+
+/// Stored connections belong to their consenting user, even after their membership/workspace goes.
+/// TS: mcpOAuth.ts:520-571. Names are the two joins exposed by that owned grant, never whole rows.
+fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    // `args` checks only the outer object: serde would read `paginationOpts` from an array too.
+    if !a.get("paginationOpts").is_some_and(Value::is_object) {
+        return Err(AppError::BadArgs("paginationOpts must be an object".into()));
+    }
+    let ListArgs { pagination_opts: opts } = args(a)?;
+    let user = require_user(ctx, r)?;
+    if opts.num_items.fract() != 0.0 || !(1.0..=50.0).contains(&opts.num_items) {
+        return Err(AppError::app("bad_request", "Invalid connection page size"));
+    }
+    if opts.cursor.as_deref() == Some("_end_cursor") {
+        return Ok(
+            Visible::empty().map(|_: Value| json!({ "page": [], "isDone": true, "continueCursor": "_end_cursor" }))
+        );
+    }
+    let viewer = Viewer { user_id: str_of(&user, "_id").to_owned(), memberships: Default::default() };
+    let own = |v: &Viewer, d: &Doc| str_of(d, "userId") == v.user_id;
+    let after = place(opts.cursor.as_deref())?;
+    let end = place(opts.end_cursor.as_deref())?;
+    let range = Index::get(Table::McpGrants, "by_userId")?.eq("userId", viewer.user_id.as_str());
+    let ix = range.index();
+    let walk = r.walk(&range, Order::Desc, after.as_ref())?;
+    let (rows, done, cursor) = match end {
+        Some(end) => (
+            walk.take_while(|d| !ix.is_past(d, &end, Order::Desc)).visible_take(&viewer, &own, usize::MAX),
+            false,
+            opts.end_cursor.unwrap_or_default(),
+        ),
+        None => {
+            let (rows, more) = walk.visible_page(&viewer, &own, opts.num_items as usize);
+            let cursor = match rows.last() {
+                Some(last) if more => ix.cursor(last.get()).encode(),
+                _ => "_end_cursor".to_owned(),
+            };
+            (rows, !more, cursor)
+        }
+    };
+    let mut page = Vec::with_capacity(rows.len());
+    for row in rows {
+        let grant = row.get();
+        let client = client_for(r, str_of(grant, "clientId"))?;
+        let workspace = r.get(Table::Workspaces, str_of(grant, "workspaceId"))?;
+        let mut entry = json!({
+            "id": grant.get("_id"),
+            "name": client.as_ref().and_then(|c| c.get("name")).unwrap_or(&json!("MCP client")),
+            "workspaceId": grant.get("workspaceId"),
+            "workspaceName": workspace.as_ref().and_then(|w| w.get("name")).unwrap_or(&json!("Removed workspace")),
+            "scope": grant.get("scope"),
+            "revoked": grant.contains_key("revokedAt"),
+            "createdAt": grant.get("createdAt"),
+        });
+        if let Some(agent) = grant.get("agentName").filter(|a| truthy(Some(*a))) {
+            entry["agent"] = agent.clone();
+        }
+        page.push(row.map(|_| entry));
+    }
+    Ok(Visible::from_rows(page).flatten().map(|page| json!({ "page": page, "isDone": done, "continueCursor": cursor })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeArgs {
+    grant_id: String,
+}
+
+/// TS: mcpOAuth.ts:588-598. Retrying an owned revocation preserves its original timestamp.
+fn revoke(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let RevokeArgs { grant_id } = args(a)?;
+    id_arg(&grant_id, Table::McpGrants, "grantId")?;
+    let user = require_user(ctx, w)?;
+    let grant = w.get(Table::McpGrants, &grant_id)?;
+    let Some(grant) = grant.filter(|g| g.get("userId") == user.get("_id")) else {
+        return Err(AppError::app("forbidden", "Not your connection"));
+    };
+    if !grant.contains_key("revokedAt") {
+        w.patch(Table::McpGrants, &grant_id, fields(json!({ "revokedAt": now_ms() })))?;
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeManyArgs {
+    grant_ids: Vec<String>,
+}
+
+/// TS: mcpOAuth.ts:574-586. One transaction; each distinct owned connection changes once.
+fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let RevokeManyArgs { grant_ids } = args(a)?;
+    for id in &grant_ids {
+        id_arg(id, Table::McpGrants, "grantIds")?;
+    }
+    let user = require_user(ctx, w)?;
+    each_once(&grant_ids, "connections", |id| {
+        let grant = w.get(Table::McpGrants, id)?;
+        let Some(grant) = grant.filter(|g| g.get("userId") == user.get("_id")) else {
+            return Ok(Some("gone".into()));
+        };
+        if grant.contains_key("revokedAt") {
+            return Ok(Some("already revoked".into()));
+        }
+        w.patch(Table::McpGrants, id, fields(json!({ "revokedAt": now_ms() })))?;
+        Ok(None)
+    })
+}
 
 /// The person behind a live OAuth connection that was not approved as an agent: TS principalFor's
 /// answer, field for field.

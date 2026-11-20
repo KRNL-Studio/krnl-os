@@ -1,0 +1,5842 @@
+{
+  "versions": {
+    "convex": "1.46.0",
+    "@convex-dev/prosemirror-sync": "0.2.6",
+    "@convex-dev/rate-limiter": "0.4.0"
+  },
+  "sources": {
+    "hub/convex/lib/purge.ts": "26c4f99e239ab4262208aa07770eed97483bb475de3514af828ce088672f2ece",
+    "hub/convex/schema.ts": "1b20a63914db84208063cc8c5b5c5abe3feca35343f2f09aefbc0463548e96c3",
+    "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
+    "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
+    "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
+    "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",
+    "hub/shared/databases.ts": "cf7046bed3909c73435f2af9f87419fe402d675804ef917afceded4992a9c2f2",
+    "hub/shared/issueView.ts": "40fd7b06cf46fa70aba077761651deea3e2cc3d9ac74292b2b6f0503219f8d4d",
+    "krnl/tools/export/export.mts": "8fe704ce22848d1a9a84a2afc5a5c3f882f2347625465c63af4b6e5c62336e65",
+    "krnl/tools/export/schema-digest.mts": "750da584e6b196fc1a3e56867c64e25e22c674fbd8658e087340bacc4903b434"
+  },
+  "dependencySources": {
+    "convex/src/values/value.ts": "421dc6427bbf5dcac24c8dce63188fe78e04ea77a35b59161698c5332777bca5",
+    "convex/src/values/base64.ts": "77e44b4cb80c85c0eae6737952f40c3fbe544851005c17eac0ec35586f1b8aa4",
+    "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
+    "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
+  },
+  "digest": "27e6c845e946dddeb3aca914976cc0e9a815fd42472e113fce1a8d8ecf65afbe",
+  "numbers": {
+    "_scheduled_functions": 20002,
+    "_storage": 540,
+    "agentSessions": 10102,
+    "agentStatus": 10001,
+    "apiKeys": 10018,
+    "boardComments": 10390,
+    "boardMedia": 10019,
+    "boardOps": 10020,
+    "boards": 10003,
+    "changelogEntries": 10184,
+    "channels": 10004,
+    "clientErrors": 10200,
+    "databaseChanges": 10113,
+    "databaseComments": 10114,
+    "databaseConfirmations": 10115,
+    "databaseForms": 10131,
+    "databaseImportChunks": 10251,
+    "databaseImports": 10250,
+    "databaseRelationEdges": 10120,
+    "databaseRows": 10111,
+    "databases": 10110,
+    "databaseTemplates": 10130,
+    "databaseViews": 10112,
+    "deletions": 10210,
+    "docEdits": 10160,
+    "docLinks": 10104,
+    "docMedia": 10109,
+    "docRevisions": 10103,
+    "docs": 10005,
+    "errorDigests": 10201,
+    "folders": 10100,
+    "githubDeliveries": 10183,
+    "githubInstallations": 10180,
+    "githubLinks": 10182,
+    "githubProposals": 10320,
+    "githubRepos": 10181,
+    "githubStrays": 10310,
+    "grants": 10006,
+    "historyItems": 10030,
+    "historyMessages": 10028,
+    "historyNodes": 10031,
+    "historySessions": 10029,
+    "issueActivity": 10007,
+    "issueBulkJobs": 10400,
+    "issueBulkPieces": 10401,
+    "issueDescriptions": 10171,
+    "issueMedia": 10193,
+    "issueMoves": 10270,
+    "issues": 10008,
+    "issueViews": 10194,
+    "liveSessions": 10280,
+    "mcpClients": 10105,
+    "mcpCodes": 10107,
+    "mcpGrants": 10106,
+    "mcpTokens": 10108,
+    "members": 10009,
+    "messages": 10010,
+    "notifications": 10011,
+    "pairings": 10021,
+    "pins": 10192,
+    "projects": 10012,
+    "prosemirrorSync/deltas": 30012,
+    "prosemirrorSync/snapshots": 30011,
+    "rateLimiter/pendingUpdates": 30002,
+    "rateLimiter/rateLimits": 30001,
+    "releaseFeedQueue": 10261,
+    "releaseFeeds": 10260,
+    "releaseSends": 10262,
+    "retiredKeys": 10290,
+    "reviews": 10350,
+    "roomCodes": 10013,
+    "runIssues": 10271,
+    "runRefusals": 10101,
+    "runs": 10014,
+    "signIns": 10300,
+    "siteConnections": 10191,
+    "sites": 10190,
+    "ssoCodes": 10220,
+    "ssoSessions": 10380,
+    "staleDigests": 10340,
+    "users": 10016,
+    "whatsTrueEvents": 10370,
+    "whatsTrueLinks": 10360,
+    "workingRules": 10330,
+    "workspaces": 10017
+  },
+  "tables": {
+    "_scheduled_functions": {
+      "number": 20002,
+      "documentType": null,
+      "omitted": []
+    },
+    "_storage": {
+      "number": 540,
+      "documentType": null,
+      "omitted": []
+    },
+    "apiKeys": {
+      "number": 10018,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "label": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "tokenHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "hint": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "perms": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "chat": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "issues": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "docs": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "boards": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "agents": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "lastUsedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "revoked": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "runSettings": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "allowed": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "id",
+                      "tableName": "members"
+                    }
+                  },
+                  "optional": false
+                },
+                "levels": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "memberId": {
+                          "fieldType": {
+                            "type": "id",
+                            "tableName": "members"
+                          },
+                          "optional": false
+                        },
+                        "level": {
+                          "fieldType": {
+                            "type": "union",
+                            "value": [
+                              {
+                                "type": "literal",
+                                "value": "chat"
+                              },
+                              {
+                                "type": "literal",
+                                "value": "edit"
+                              }
+                            ]
+                          },
+                          "optional": false
+                        },
+                        "agents": {
+                          "fieldType": {
+                            "type": "array",
+                            "value": {
+                              "type": "object",
+                              "value": {
+                                "agentId": {
+                                  "fieldType": {
+                                    "type": "id",
+                                    "tableName": "members"
+                                  },
+                                  "optional": false
+                                },
+                                "level": {
+                                  "fieldType": {
+                                    "type": "union",
+                                    "value": [
+                                      {
+                                        "type": "literal",
+                                        "value": "chat"
+                                      },
+                                      {
+                                        "type": "literal",
+                                        "value": "edit"
+                                      }
+                                    ]
+                                  },
+                                  "optional": false
+                                }
+                              }
+                            }
+                          },
+                          "optional": true
+                        }
+                      }
+                    }
+                  },
+                  "optional": true
+                },
+                "dailyLimit": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "overrides": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "memberId": {
+                          "fieldType": {
+                            "type": "id",
+                            "tableName": "members"
+                          },
+                          "optional": false
+                        },
+                        "limit": {
+                          "fieldType": {
+                            "type": "union",
+                            "value": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "optional": false
+                        }
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "agentDailyLimit": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": true
+                },
+                "push": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "id",
+                      "tableName": "members"
+                    }
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "updateRequestedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "invited": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "scope": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "projects": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "id",
+                      "tableName": "projects"
+                    }
+                  },
+                  "optional": false
+                },
+                "level": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "read"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "write"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "expiresAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": [
+        "tokenHash",
+        "hint"
+      ]
+    },
+    "boardComments": {
+      "number": 10390,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "boardId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "boards"
+            },
+            "optional": false
+          },
+          "cardId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "threadId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "boardComments"
+            },
+            "optional": true
+          },
+          "body": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "by": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "resolvedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "resolvedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "boardMedia": {
+      "number": 10019,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "boardId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "boards"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "storageId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "_storage"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "boardOps": {
+      "number": 10020,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "boardId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "boards"
+            },
+            "optional": false
+          },
+          "hid": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "by": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "label": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "op": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "inv": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "boards": {
+      "number": 10003,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "theme": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "board": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "snapshotAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "updatedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "updatedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "archived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "changelogEntries": {
+      "number": 10184,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "repoId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "repo": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "releaseId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "tag": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "notes": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "url": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "author": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "prerelease": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "publishedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "issueIds": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "issues"
+              }
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "channels": {
+      "number": 10004,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "topic": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "lastMessageAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "archivedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseChanges": {
+      "number": 10113,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "rowId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": false
+          },
+          "propertyId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "kind": {
+            "fieldType": {
+              "type": "literal",
+              "value": "created"
+            },
+            "optional": true
+          },
+          "before": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "after": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "by": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "at": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "batchId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "undoDatabaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": true
+          },
+          "derived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "undoneBy": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "undo": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "pending": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseComments": {
+      "number": 10114,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "rowId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": false
+          },
+          "body": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "by": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseForms": {
+      "number": 10131,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "fields": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "propertyId": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "label": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "help": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "required": {
+                    "fieldType": {
+                      "type": "boolean"
+                    },
+                    "optional": false
+                  }
+                }
+              }
+            },
+            "optional": false
+          },
+          "defaults": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "thankYou": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "redirect": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "dailyLimit": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "enabled": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "tokenHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "token": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "publishedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "actorId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": [
+        "token",
+        "tokenHash"
+      ]
+    },
+    "databaseRelationEdges": {
+      "number": 10120,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "sourceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": false
+          },
+          "propertyId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "targetId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseRows": {
+      "number": 10111,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "values": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "editedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "editedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "archived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "sequence": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "pageId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": true
+          },
+          "parentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": true
+          },
+          "ancestors": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "databaseRows"
+              }
+            },
+            "optional": true
+          },
+          "hierarchyOrder": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "number"
+              }
+            },
+            "optional": true
+          },
+          "searchText": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "computedErrors": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": true
+          },
+          "pendingConversion": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "propertyId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "batchId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "value": {
+                  "fieldType": {
+                    "type": "any"
+                  },
+                  "optional": false
+                },
+                "searchText": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseTemplates": {
+      "number": 10130,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "values": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "pageId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": true
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databaseViews": {
+      "number": 10112,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "databaseId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databases"
+            },
+            "optional": false
+          },
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "type": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "table"
+                },
+                {
+                  "type": "literal",
+                  "value": "board"
+                },
+                {
+                  "type": "literal",
+                  "value": "list"
+                },
+                {
+                  "type": "literal",
+                  "value": "gallery"
+                },
+                {
+                  "type": "literal",
+                  "value": "calendar"
+                },
+                {
+                  "type": "literal",
+                  "value": "timeline"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "config": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": false
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "visibility": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "shared"
+                },
+                {
+                  "type": "literal",
+                  "value": "personal"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "databases": {
+      "number": 10110,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "icon": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "description": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "properties": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "id": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "name": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "type": {
+                    "fieldType": {
+                      "type": "union",
+                      "value": [
+                        {
+                          "type": "literal",
+                          "value": "title"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "text"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "number"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "select"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "multi_select"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "status"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "date"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "person"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "checkbox"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "url"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "email"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "phone"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "files"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "created_time"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "created_by"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "edited_time"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "edited_by"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "unique_id"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "relation"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "rollup"
+                        },
+                        {
+                          "type": "literal",
+                          "value": "formula"
+                        }
+                      ]
+                    },
+                    "optional": false
+                  },
+                  "settings": {
+                    "fieldType": {
+                      "type": "any"
+                    },
+                    "optional": true
+                  }
+                }
+              }
+            },
+            "optional": false
+          },
+          "rowCount": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "nextSequence": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "storedComputed": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": true
+          },
+          "computedLeases": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "propertyId": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "expiresAt": {
+                    "fieldType": {
+                      "type": "number"
+                    },
+                    "optional": false
+                  }
+                }
+              }
+            },
+            "optional": true
+          },
+          "timeRefreshAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "computedRelations": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": true
+          },
+          "defaultTemplateId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseTemplates"
+            },
+            "optional": true
+          },
+          "watchers": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "members"
+              }
+            },
+            "optional": true
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "archived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "conversion": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "propertyId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "batchId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "cursor": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "target": {
+                  "fieldType": {
+                    "type": "object",
+                    "value": {
+                      "id": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": false
+                      },
+                      "name": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": false
+                      },
+                      "type": {
+                        "fieldType": {
+                          "type": "union",
+                          "value": [
+                            {
+                              "type": "literal",
+                              "value": "title"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "text"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "number"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "select"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "multi_select"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "status"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "date"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "person"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "checkbox"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "url"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "email"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "phone"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "files"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "created_time"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "created_by"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "edited_time"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "edited_by"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "unique_id"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "relation"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "rollup"
+                            },
+                            {
+                              "type": "literal",
+                              "value": "formula"
+                            }
+                          ]
+                        },
+                        "optional": false
+                      },
+                      "settings": {
+                        "fieldType": {
+                          "type": "any"
+                        },
+                        "optional": true
+                      }
+                    }
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "docLinks": {
+      "number": 10104,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "fromId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": false
+          },
+          "toId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "docMedia": {
+      "number": 10109,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "docId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": false
+          },
+          "storageId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "_storage"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "contentType": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "size": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "removedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "docRevisions": {
+      "number": 10103,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "docId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": false
+          },
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "revision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "markdown": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "blocks": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": true
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "createdAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "kind": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "created"
+                },
+                {
+                  "type": "literal",
+                  "value": "edit"
+                },
+                {
+                  "type": "literal",
+                  "value": "restore"
+                },
+                {
+                  "type": "literal",
+                  "value": "status"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "restoredFrom": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "protected": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "updatedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "reason": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "docs": {
+      "number": 10005,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "databaseRowId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseRows"
+            },
+            "optional": true
+          },
+          "databaseTemplateId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "databaseTemplates"
+            },
+            "optional": true
+          },
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "parentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": true
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "title": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "icon": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "markdown": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "searchTail": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "updatedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "updatedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "archived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "archivedWith": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": true
+          },
+          "docType": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "note"
+                },
+                {
+                  "type": "literal",
+                  "value": "brief"
+                },
+                {
+                  "type": "literal",
+                  "value": "decision"
+                },
+                {
+                  "type": "literal",
+                  "value": "procedure"
+                },
+                {
+                  "type": "literal",
+                  "value": "reference"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "status": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "draft"
+                },
+                {
+                  "type": "literal",
+                  "value": "in_review"
+                },
+                {
+                  "type": "literal",
+                  "value": "approved"
+                },
+                {
+                  "type": "literal",
+                  "value": "superseded"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "tags": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": true
+          },
+          "sourceUrl": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "sourceId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "sourceHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "sourceRevision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "sourceBaseVersion": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "restoreProvenance": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "documentId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "workspaceId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "sourceId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "sourceHash": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "restoredAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "reviewedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "reviewedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "reviewDueAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "supersededBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "docs"
+            },
+            "optional": true
+          },
+          "revision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "metadataVersion": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "revisionMaintenanceAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "blocks": {
+            "fieldType": {
+              "type": "any"
+            },
+            "optional": true
+          },
+          "font": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "sans"
+                },
+                {
+                  "type": "literal",
+                  "value": "serif"
+                }
+              ]
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "folders": {
+      "number": 10100,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "parentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "restrictedTo": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "members"
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "githubInstallations": {
+      "number": 10180,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "installationId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "account": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "accountType": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "addedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "suspended": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "githubLinks": {
+      "number": 10182,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "repoId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "repo": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "kind": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "pull"
+                },
+                {
+                  "type": "literal",
+                  "value": "commit"
+                },
+                {
+                  "type": "literal",
+                  "value": "issue"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "number": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "sha": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "title": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "url": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "author": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "state": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "open"
+                },
+                {
+                  "type": "literal",
+                  "value": "draft"
+                },
+                {
+                  "type": "literal",
+                  "value": "closed"
+                },
+                {
+                  "type": "literal",
+                  "value": "merged"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "branch": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "headSha": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "checks": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "pending"
+                },
+                {
+                  "type": "literal",
+                  "value": "success"
+                },
+                {
+                  "type": "literal",
+                  "value": "failure"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "mergedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "closes": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "at": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "githubRepos": {
+      "number": 10181,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "installationId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "repoId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "fullName": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "defaultBranch": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "private": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "automation": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          },
+          "addedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "grants": {
+      "number": 10006,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "memberId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "perms": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "chat": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "issues": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "docs": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "boards": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "agents": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "issueActivity": {
+      "number": 10007,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "authorId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "github": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "login": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "url": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "source": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "name": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "url": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "kind": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "comment"
+                },
+                {
+                  "type": "literal",
+                  "value": "change"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "body": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "issueDescriptions": {
+      "number": 10171,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "revision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "description": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "authorId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "issueMedia": {
+      "number": 10193,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "storageId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "_storage"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "contentType": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "size": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "role": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "page"
+                },
+                {
+                  "type": "literal",
+                  "value": "element"
+                }
+              ]
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "issueMoves": {
+      "number": 10270,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "number": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "key": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "issues": {
+      "number": 10008,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "number": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "title": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "description": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "descriptionRevision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "descriptionBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "status": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "triage"
+                },
+                {
+                  "type": "literal",
+                  "value": "backlog"
+                },
+                {
+                  "type": "literal",
+                  "value": "todo"
+                },
+                {
+                  "type": "literal",
+                  "value": "in_progress"
+                },
+                {
+                  "type": "literal",
+                  "value": "in_review"
+                },
+                {
+                  "type": "literal",
+                  "value": "done"
+                },
+                {
+                  "type": "literal",
+                  "value": "canceled"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "priority": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "assigneeId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "creatorId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "workQueue": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "dependsOn": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "id",
+                      "tableName": "issues"
+                    }
+                  },
+                  "optional": false
+                },
+                "reviewerId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": false
+                },
+                "budgetMinutes": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "maxAttempts": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "attempts": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "revision": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "state": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "queued"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "working"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "in_review"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "accepted"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "canceled"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "claimedBy": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": true
+                },
+                "expiresAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": true
+                },
+                "summary": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "pullRequest": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "evidenceUrl": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "runId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "runs"
+                  },
+                  "optional": true
+                },
+                "reviewedAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": true
+                },
+                "reviewNote": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "claim": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "memberId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": false
+                },
+                "sessionId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "liveSessions"
+                  },
+                  "optional": true
+                },
+                "runId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "runs"
+                  },
+                  "optional": true
+                },
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "dueDate": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "labels": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": false
+          },
+          "rank": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "completedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "statusAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "review": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "round": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "blocking": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "verdict": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "approve"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "changes"
+                      }
+                    ]
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "extraRounds": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "parentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
+          },
+          "children": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "done": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "total": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "ticks": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "text": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "by": {
+                    "fieldType": {
+                      "type": "id",
+                      "tableName": "members"
+                    },
+                    "optional": false
+                  },
+                  "at": {
+                    "fieldType": {
+                      "type": "number"
+                    },
+                    "optional": false
+                  },
+                  "ref": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": true
+                  }
+                }
+              }
+            },
+            "optional": true
+          },
+          "duplicateOf": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
+          },
+          "createdAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "updatedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "revision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "members": {
+      "number": 10009,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "kind": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "human"
+                },
+                {
+                  "type": "literal",
+                  "value": "agent"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "userId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "users"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "role": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "owner"
+                },
+                {
+                  "type": "literal",
+                  "value": "admin"
+                },
+                {
+                  "type": "literal",
+                  "value": "member"
+                },
+                {
+                  "type": "literal",
+                  "value": "guest"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "agent": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "runtime": {
+                  "fieldType": {
+                    "type": "literal",
+                    "value": "local"
+                  },
+                  "optional": false
+                },
+                "instructions": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "instructionsBy": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": true
+                },
+                "hostId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": true
+                },
+                "createdBy": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "members"
+                  },
+                  "optional": false
+                },
+                "keyId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "apiKeys"
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "removed": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "mergedInto": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "archivedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "archivedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "messages": {
+      "number": 10010,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "channelId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "channels"
+            },
+            "optional": false
+          },
+          "parentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "messages"
+            },
+            "optional": true
+          },
+          "authorId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "body": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "kind": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "note"
+                },
+                {
+                  "type": "literal",
+                  "value": "question"
+                },
+                {
+                  "type": "literal",
+                  "value": "result"
+                },
+                {
+                  "type": "literal",
+                  "value": "status"
+                },
+                {
+                  "type": "literal",
+                  "value": "system"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "mentions": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "members"
+              }
+            },
+            "optional": false
+          },
+          "needsReply": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "noOneAsked": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "resolved": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
+          },
+          "runId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "runs"
+            },
+            "optional": true
+          },
+          "sessionId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "liveSessions"
+            },
+            "optional": true
+          },
+          "editedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "deletedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "replyCount": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "lastReplyAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "voices": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "members"
+              }
+            },
+            "optional": true
+          },
+          "createdAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "pins": {
+      "number": 10192,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "siteId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "sites"
+            },
+            "optional": false
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "origin": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "route": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "url": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "target": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "tag": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "testId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "domId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "role": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "name": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "text": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "css": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "optional": false
+                },
+                "rect": {
+                  "fieldType": {
+                    "type": "object",
+                    "value": {
+                      "x": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "y": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "w": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "h": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "point": {
+                  "fieldType": {
+                    "type": "object",
+                    "value": {
+                      "x": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "y": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      }
+                    }
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          },
+          "page": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "title": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "viewport": {
+                  "fieldType": {
+                    "type": "object",
+                    "value": {
+                      "w": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "h": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      },
+                      "dpr": {
+                        "fieldType": {
+                          "type": "number"
+                        },
+                        "optional": false
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "scrollY": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "theme": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "light"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "dark"
+                      }
+                    ]
+                  },
+                  "optional": true
+                },
+                "userAgent": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          },
+          "build": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "evidence": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "console": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "level": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "text": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "at": {
+                          "fieldType": {
+                            "type": "number"
+                          },
+                          "optional": false
+                        }
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "network": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "method": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "url": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "status": {
+                          "fieldType": {
+                            "type": "number"
+                          },
+                          "optional": false
+                        },
+                        "ms": {
+                          "fieldType": {
+                            "type": "number"
+                          },
+                          "optional": false
+                        },
+                        "at": {
+                          "fieldType": {
+                            "type": "number"
+                          },
+                          "optional": false
+                        }
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "steps": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "kind": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "label": {
+                          "fieldType": {
+                            "type": "string"
+                          },
+                          "optional": false
+                        },
+                        "at": {
+                          "fieldType": {
+                            "type": "number"
+                          },
+                          "optional": false
+                        }
+                      }
+                    }
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "projects": {
+      "number": 10012,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "whatChanged": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "object",
+                  "value": {
+                    "origin": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": false
+                    },
+                    "productId": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": false
+                    },
+                    "credential": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": false
+                    },
+                    "tokenId": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": true
+                    },
+                    "workspaceId": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": true
+                    },
+                    "name": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": true
+                    },
+                    "slug": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": true
+                    },
+                    "change": {
+                      "fieldType": {
+                        "type": "string"
+                      },
+                      "optional": true
+                    }
+                  }
+                },
+                {
+                  "type": "array",
+                  "value": {
+                    "type": "object",
+                    "value": {
+                      "origin": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": false
+                      },
+                      "productId": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": false
+                      },
+                      "credential": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": false
+                      },
+                      "tokenId": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": true
+                      },
+                      "workspaceId": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": true
+                      },
+                      "name": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": true
+                      },
+                      "slug": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": true
+                      },
+                      "change": {
+                        "fieldType": {
+                          "type": "string"
+                        },
+                        "optional": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "optional": true
+          },
+          "whatChangedLease": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "id": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "until": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "productId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "whatChangedOpen": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "id": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "origin": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "workspaceId": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "subject": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "at": {
+                    "fieldType": {
+                      "type": "number"
+                    },
+                    "optional": false
+                  },
+                  "tries": {
+                    "fieldType": {
+                      "type": "number"
+                    },
+                    "optional": false
+                  }
+                }
+              }
+            },
+            "optional": true
+          },
+          "whatsTrueLease": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "id": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "until": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "key": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "color": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "description": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "status": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "active"
+                },
+                {
+                  "type": "literal",
+                  "value": "paused"
+                },
+                {
+                  "type": "literal",
+                  "value": "done"
+                },
+                {
+                  "type": "literal",
+                  "value": "archived"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "nextIssueNumber": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "deletingAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "deletionId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "deletions"
+            },
+            "optional": true
+          },
+          "moving": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "to": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "projects"
+                  },
+                  "optional": false
+                },
+                "top": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "folders"
+                  },
+                  "optional": false
+                },
+                "folders": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "object",
+                      "value": {
+                        "from": {
+                          "fieldType": {
+                            "type": "id",
+                            "tableName": "folders"
+                          },
+                          "optional": false
+                        },
+                        "to": {
+                          "fieldType": {
+                            "type": "id",
+                            "tableName": "folders"
+                          },
+                          "optional": false
+                        }
+                      }
+                    }
+                  },
+                  "optional": false
+                },
+                "next": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "_scheduled_functions"
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "movingIn": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "noRepository": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": [
+        "whatChanged",
+        "whatChangedLease",
+        "whatChangedOpen",
+        "whatsTrueLease"
+      ]
+    },
+    "prosemirrorSync/deltas": {
+      "number": 30012,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "id": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "version": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "clientId": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "steps": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "prosemirrorSync/snapshots": {
+      "number": 30011,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "id": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "version": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "content": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "releaseFeeds": {
+      "number": 10260,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "productId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "githubRepoId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "githubRepos"
+            },
+            "optional": false
+          },
+          "repoId": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "mode": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "pulls"
+                },
+                {
+                  "type": "literal",
+                  "value": "pushes"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "addedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "last": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "ok": {
+                  "fieldType": {
+                    "type": "boolean"
+                  },
+                  "optional": false
+                },
+                "message": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "retiredKeys": {
+      "number": 10290,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "key": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "reviews": {
+      "number": 10350,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": false
+          },
+          "round": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "reviewer": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "model": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "verdict": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "approve"
+                },
+                {
+                  "type": "literal",
+                  "value": "changes"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "pr": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "commit": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "findings": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "object",
+                "value": {
+                  "text": {
+                    "fieldType": {
+                      "type": "string"
+                    },
+                    "optional": false
+                  },
+                  "blocking": {
+                    "fieldType": {
+                      "type": "boolean"
+                    },
+                    "optional": false
+                  },
+                  "issueId": {
+                    "fieldType": {
+                      "type": "id",
+                      "tableName": "issues"
+                    },
+                    "optional": true
+                  }
+                }
+              }
+            },
+            "optional": false
+          },
+          "by": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "at": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": []
+    },
+    "roomCodes": {
+      "number": 10013,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "code": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "display": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "role": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "owner"
+                },
+                {
+                  "type": "literal",
+                  "value": "admin"
+                },
+                {
+                  "type": "literal",
+                  "value": "member"
+                },
+                {
+                  "type": "literal",
+                  "value": "guest"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "perms": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "chat": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "issues": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "docs": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "boards": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                },
+                "agents": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "literal",
+                        "value": "none"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "view"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "comment"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "edit"
+                      }
+                    ]
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "uses": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "maxUses": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "expiresAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "revoked": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": [
+        "code",
+        "display"
+      ]
+    },
+    "runs": {
+      "number": 10014,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "agentId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "requestedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "afterRunId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "runs"
+            },
+            "optional": true
+          },
+          "order": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "starterId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "requesterOwnerId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "accountableStarterIds": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "id",
+                "tableName": "members"
+              }
+            },
+            "optional": true
+          },
+          "deviceKeyId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "apiKeys"
+            },
+            "optional": true
+          },
+          "prompt": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "preamble": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "instructions": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "instructionsBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "issueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
+          },
+          "channelId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "channels"
+            },
+            "optional": true
+          },
+          "cwd": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "parentRunId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "runs"
+            },
+            "optional": true
+          },
+          "depth": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "threadId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "messages"
+            },
+            "optional": true
+          },
+          "chainRootId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "runs"
+            },
+            "optional": true
+          },
+          "requesterKeyId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "apiKeys"
+            },
+            "optional": true
+          },
+          "conversation": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "audience": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "resume": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "sessionId": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": false
+                },
+                "cwd": {
+                  "fieldType": {
+                    "type": "string"
+                  },
+                  "optional": true
+                },
+                "live": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "liveSessions"
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
+          },
+          "actedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "level": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "chat"
+                },
+                {
+                  "type": "literal",
+                  "value": "edit"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "status": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "queued"
+                },
+                {
+                  "type": "literal",
+                  "value": "running"
+                },
+                {
+                  "type": "literal",
+                  "value": "done"
+                },
+                {
+                  "type": "literal",
+                  "value": "failed"
+                },
+                {
+                  "type": "literal",
+                  "value": "cancelled"
+                }
+              ]
+            },
+            "optional": false
+          },
+          "device": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "claimedBy": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "startedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "heartbeatAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "tokenHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "releaseHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "claimNonceHash": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "unstarted": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "releasedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "heldOn": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "apiKeys"
+            },
+            "optional": true
+          },
+          "foreignHold": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "waiting": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "endedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "exit": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "tail": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "expiresAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": [
+        "tokenHash",
+        "releaseHash",
+        "claimNonceHash",
+        "heldOn",
+        "audience",
+        "resume"
+      ]
+    },
+    "sites": {
+      "number": 10190,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "origins": {
+            "fieldType": {
+              "type": "array",
+              "value": {
+                "type": "string"
+              }
+            },
+            "optional": false
+          },
+          "folderId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "folders"
+            },
+            "optional": true
+          },
+          "assigneeId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": true
+          },
+          "priority": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "archived": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "users": {
+      "number": 10016,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "tokenIdentifier": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "email": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "avatarUrl": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "lastWorkspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": true
+          },
+          "previousTokenIdentifier": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "historyWatch": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "claude": {
+                  "fieldType": {
+                    "type": "boolean"
+                  },
+                  "optional": false
+                },
+                "jev": {
+                  "fieldType": {
+                    "type": "boolean"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "deletion": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "requestedAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "job": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "_scheduled_functions"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "terms": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "version": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": [
+        "tokenIdentifier",
+        "lastWorkspaceId",
+        "previousTokenIdentifier",
+        "historyWatch",
+        "deletion",
+        "terms"
+      ]
+    },
+    "whatsTrueLinks": {
+      "number": 10360,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": false
+          },
+          "origin": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "productId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "credential": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "tokenId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "remoteWorkspaceId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
+          },
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "slug": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "enabledBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          }
+        }
+      },
+      "omitted": [
+        "credential",
+        "tokenId"
+      ]
+    },
+    "workingRules": {
+      "number": 10330,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "workspaceId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "workspaces"
+            },
+            "optional": false
+          },
+          "projectId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "projects"
+            },
+            "optional": true
+          },
+          "text": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "revision": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "updatedBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "members"
+            },
+            "optional": false
+          },
+          "updatedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": false
+          },
+          "review": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "maxRounds": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "blocking": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    },
+    "workspaces": {
+      "number": 10017,
+      "documentType": {
+        "type": "object",
+        "value": {
+          "name": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "color": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": false
+          },
+          "createdBy": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "users"
+            },
+            "optional": false
+          },
+          "deletion": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "at": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "requestedAt": {
+                  "fieldType": {
+                    "type": "number"
+                  },
+                  "optional": false
+                },
+                "by": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "users"
+                  },
+                  "optional": false
+                },
+                "job": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "_scheduled_functions"
+                  },
+                  "optional": false
+                }
+              }
+            },
+            "optional": true
+          },
+          "agentTriage": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          }
+        }
+      },
+      "omitted": []
+    }
+  }
+}
