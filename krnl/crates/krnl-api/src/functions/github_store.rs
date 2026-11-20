@@ -30,7 +30,7 @@ pub(crate) const REPOS_PER_PROJECT: usize = 20;
 const INSTALLATIONS_READ: usize = 20;
 
 /// The first `n` rows of `range` in `order`. They are the functions' own bookkeeping, so no viewer's access applies.
-fn take(r: &Read, range: &IndexRange, order: Order, n: usize) -> AppResult<Vec<Doc>> {
+pub(crate) fn take(r: &Read, range: &IndexRange, order: Order, n: usize) -> AppResult<Vec<Doc>> {
     let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
     let (rows, _) = r.walk(range, order, None)?.visible_page(&anyone, &|_: &Viewer, _: &Doc| true, n);
     Ok(rows.into_iter().map(Visible::into_inner).collect())

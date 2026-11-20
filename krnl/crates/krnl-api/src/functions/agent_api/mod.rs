@@ -216,6 +216,8 @@ fn action_of(name: &str) -> Option<Action> {
         "devmode_site_remove" => Action::Write(devmode::devmode_site_remove),
         "release_status" => Action::Read(releases::release_status),
         "github_no_repository" => Action::Write(github_management::github_no_repository),
+        "github_status" => Action::Read(github_management::github_status),
+        "github_proposals" => Action::Read(github_management::github_proposals),
         "folders" => Action::Read(reads::folders),
         "folder_add" => Action::Write(organise::folder_add),
         "folder_update" => Action::Write(organise::folder_update),
