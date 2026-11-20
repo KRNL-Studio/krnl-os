@@ -180,8 +180,11 @@ fn ordered_expression(table: Table, eq: &[(String, Value)]) -> bool {
         && !value.is_object()
         && matches!(
             (table, field.as_str()),
-            (Table::Issues | Table::IssueViews, "projectId")
+            (Table::AgentStatus, "memberId" | "workspaceId")
+                | (Table::Issues | Table::IssueViews, "projectId")
+                | (Table::IssueActivity, "issueId")
                 | (Table::Members, "workspaceId" | "userId")
+                | (Table::Messages, "parentId")
                 | (Table::Projects | Table::Channels | Table::Folders, "workspaceId")
                 | (Table::Notifications, "recipientId")
         )
@@ -828,6 +831,37 @@ mod tests {
         // A field no index starts with is filtered as before.
         let plan = scan_plan(&store, Table::BoardMedia, &[("name", json!("a.png"))]);
         assert!(plan.starts_with("SCAN boardMedia"), "{plan}");
+    }
+
+    #[test]
+    fn creation_ordered_expression_index_list_covers_the_schema() {
+        let store = Store::open(&temp_db("ordered-expression-coverage"), &[8u8; 32]).unwrap();
+        store
+            .read(|r| {
+                // PRAGMA reports a null column name for an expression. Index key order
+                // distinguishes these indexes from ones that need another equality filter.
+                let mut indexes = r.conn().prepare(
+                    "select tbl_name, name, sql from sqlite_schema as s where type = 'index'
+                     and (select group_concat(coalesce(name, '<expr>'), ',')
+                            from (select name from pragma_index_info(s.name) order by seqno)) = '<expr>,created,id'",
+                )?;
+                let mut indexes = indexes.query([])?;
+                let mut checked = 0;
+                while let Some(row) = indexes.next()? {
+                    let table: String = row.get(0)?;
+                    let index: String = row.get(1)?;
+                    let sql: String = row.get(2)?;
+                    let (_, path) =
+                        sql.split_once("'$.").unwrap_or_else(|| panic!("unrecognized expression in {index}"));
+                    let (field, _) = path.split_once('\'').unwrap();
+                    let table = Table::ALL.iter().copied().find(|t| t.name() == table).unwrap();
+                    assert!(ordered_expression(table, &[(field.into(), json!("key"))]), "missing {index} ({field})");
+                    checked += 1;
+                }
+                assert!(checked > 0, "no ordered expression indexes found");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
