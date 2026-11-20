@@ -1,8 +1,8 @@
 //! hub/convex/knowledge.ts: the library list (`page`), search and fetch (`search`, `fetchFor`), a
 //! page's details and revisions, its metadata and review status, moves, export and source imports,
 //! the agent API's knowledge actions (`agent`), and `refreshLinksFor`, which every recorded change
-//! of a page calls. Device exports and imports share the human wrappers' algorithms. OAuth
-//! principals remain unported.
+//! of a page calls. Device and OAuth callers share the human wrappers' export and import
+//! algorithms. OAuth calls use the member and scope of the current grant.
 //!
 //! Function by function (TS: hub/convex/knowledge.ts):
 //! - `page` :276, pageFor :173 (`page.rs`)

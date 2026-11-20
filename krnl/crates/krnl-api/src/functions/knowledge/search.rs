@@ -6,9 +6,8 @@
 //! page of hits is read in full a second time. The cursor is an offset into the ranked list, bound
 //! to its query and member.
 //!
-//! Boards: the store has no boards table until T7 (KOB-187), so no board can be on this device and
-//! the board pool is empty, as `reach.rs` `sees_notice` treats a board. T7 adds the pool and
-//! `boardText`'s replay of pending board changes.
+//! Knowledge search and fetch still omit boards. TypeScript's board search replays pending board
+//! changes through `boardText`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -56,7 +55,7 @@ impl Kind {
         KINDS.into_iter().find(|k| k.name() == s)
     }
 
-    /// The table a hit of this kind is, by its id. None for boards, which the store does not hold.
+    /// The table to read for a supported hit kind.
     fn table(self) -> Option<Table> {
         match self {
             Kind::Doc => Some(Table::Docs),
@@ -422,7 +421,6 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
                 updated_at: number(row, "updatedAt").unwrap_or(creation),
             }))
         }
-        // No board can be on this device (the module comment).
         Kind::Board => Ok(None),
     }
 }
@@ -475,7 +473,7 @@ fn pools(kind: Kind) -> Vec<(Pool, usize)> {
             (Search(Table::Issues, "search_title", "title"), SEARCH_INDEX_TAKE),
             (Recent(Table::Issues, "by_workspaceId"), RECENT_ISSUES),
         ],
-        // TS reads the 100 newest boards; the store has none (the module comment).
+        // TS reads the 100 newest boards.
         Kind::Board => Vec::new(),
     }
 }

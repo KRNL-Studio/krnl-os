@@ -360,6 +360,41 @@ fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
     assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1);
 }
 
+// TS: hub/convex/lib/github.ts:257,269-270,303-308,346-349 and hub/server/engine/runtime.ts:1446,1469.
+#[test]
+fn split_webhook_fields_roll_back_delivery_and_repository_writes() {
+    for (event, pointer, limit) in [
+        ("pull_request", "/pull_request/title", 300),
+        ("pull_request", "/pull_request/head/ref", 250),
+        ("pull_request", "/pull_request/html_url", 500),
+        ("pull_request", "/repository/full_name", 200),
+        ("pull_request", "/repository/default_branch", 200),
+        ("release", "/release/name", 300),
+        ("release", "/release/body", 50_000),
+    ] {
+        let g = world("ingest-split-field");
+        g.connect(&g.project, true);
+        let repos = rows(&g, Table::GithubRepos);
+        let mut payload = if event == "release" {
+            release(7, "v2", "2026-10-04T00:00:00Z", "published")
+        } else {
+            pr(Pr { title: "ATL-1: Fix it", ..PR })
+        };
+        payload["repository"] = json!({ "id": 501, "full_name": "krnl/renamed", "default_branch": "trunk" });
+        let prefix = "ATL-1 ".to_owned() + &"a".repeat(limit - 7);
+        *payload.pointer_mut(pointer).unwrap() = json!(format!("{prefix}🙂 suffix"));
+        assert_eq!(g.send_as(event, payload.clone(), Some("retry"), None), 500, "{pointer}");
+        assert!(rows(&g, Table::GithubDeliveries).is_empty(), "{pointer}");
+        assert_eq!(rows(&g, Table::GithubRepos), repos, "{pointer}");
+        assert!(rows(&g, Table::GithubLinks).is_empty(), "{pointer}");
+        assert!(rows(&g, Table::ChangelogEntries).is_empty(), "{pointer}");
+
+        *payload.pointer_mut(pointer).unwrap() = json!(format!("{}🙂 suffix", &prefix[..prefix.len() - 1]));
+        assert_eq!(g.send_as(event, payload, Some("retry"), None), 200, "{pointer}");
+        assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1, "{pointer}");
+    }
+}
+
 // TS: hub/convex/github.test.ts:417-471
 #[test]
 fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one() {
@@ -524,7 +559,7 @@ fn a_pull_request_naming_an_issue_by_its_projects_old_key_links_and_finishes_tha
         action: "opened".into(),
         number: 9.0,
         title: "VAL-1: fix the export".into(),
-        body: String::new(),
+        body: "".into(),
         url: "https://github.com/acme/app/pull/9".into(),
         author: Some("test".into()),
         branch: "val-1-fix-export".into(),

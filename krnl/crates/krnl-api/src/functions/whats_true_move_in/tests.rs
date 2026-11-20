@@ -164,6 +164,40 @@ fn links_that_cannot_move_stay_kept_and_hold_nothing_up() {
     assert_eq!(first.unwrap()["_id"], json!(here));
 }
 
+#[test]
+fn a_link_stays_kept_when_logging_its_move_fails() {
+    let w = World::new("whats-true-move-in-log-failure");
+    let docs = project(&w, "Docs");
+    let (broken, good) = (new_id(Table::WhatsTrueLinks), new_id(Table::WhatsTrueLinks));
+    let doc = link(&w, &docs).to_string();
+    kept(&w, &broken, 1.0, &doc, &w.ws);
+    kept(&w, &good, 2.0, &doc, &w.ws);
+    // The row and its creation time are already written when a field fails to log.
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute_batch(&format!(
+                "create trigger refuse_moved_docs_link before insert on ops
+                 when new.id = '{broken}' and new.field = 'workspaceId'
+                 begin select raise(abort, 'refuse moved docs link field'); end"
+            ))?)
+        })
+        .unwrap();
+    let get = |id: &str| w.app.store.read(|r| r.get(Table::WhatsTrueLinks, id)).unwrap();
+
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), std::slice::from_ref(&broken));
+    assert!(get(&broken).is_none());
+    assert_eq!(logged(&w, &broken), 0);
+    assert!(get(&good).is_some());
+
+    w.app.store.write(|t| Ok(t.conn().execute_batch("drop trigger refuse_moved_docs_link")?)).unwrap();
+    run(&w, json!({}));
+    assert!(still_kept(&w).is_empty());
+    assert_eq!(get(&broken).unwrap()["_creationTime"], 1.0);
+    assert!(logged(&w, &broken) > 0);
+}
+
 /// A run that took a whole batch hands on to the next, after the last link it looked at; the last run
 /// hands on nothing.
 #[test]

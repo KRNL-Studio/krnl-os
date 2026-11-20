@@ -14,10 +14,13 @@ use serde_json::{json, Map, Value};
 use super::agent_api::names::issue_at;
 use super::agent_api::shapes::template;
 use super::github::{key_parts, merged_from_github};
-use super::github_lib::{issue_keys, pull_keys, CheckSuite, Commit, Digest, Pull, PullKeys, Push, Release, RepoRef};
+use super::github_lib::{
+    issue_keys, pull_keys, split_prefix, CheckSuite, Commit, Digest, Pull, PullKeys, Push, Release, RepoRef,
+    WebhookText,
+};
 use super::github_store::{drop_repo, take};
 use super::issues::{add_activity_by, move_from_github, By, GitHubCause};
-use super::js::{js_len, js_number, js_number_text, js_slice, truthy};
+use super::js::{js_number, js_number_text, truthy};
 use super::project_keys::{had_key, projects_with_key, workspace_projects};
 use super::release_feeds::{forward_to_releases, take_kept};
 use super::{fields, now_ms, str_of};
@@ -48,14 +51,23 @@ fn defined(m: &Map<String, Value>) -> Map<String, Value> {
     m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-// TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from webhook fields only as they are written.
-fn stored(mut row: Doc) -> Doc {
-    for value in row.values_mut() {
-        if let Value::String(s) = value {
-            s.retain(|c| c != '\0');
+// TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from all string values as they are written.
+pub(super) fn stored(mut row: Doc) -> AppResult<Doc> {
+    // TS: hub/server/engine/runtime.ts:1446,1469. A split surrogate fails the jsonb write.
+    fn clean(value: &mut Value) -> AppResult<()> {
+        if split_prefix(value).is_some() {
+            return Err(anyhow::anyhow!("GitHub field ends in an unpaired UTF-16 surrogate").into());
         }
+        match value {
+            Value::Object(fields) => fields.values_mut().try_for_each(clean)?,
+            Value::Array(values) => values.iter_mut().try_for_each(clean)?,
+            Value::String(s) => s.retain(|c| c != '\0'),
+            _ => {}
+        }
+        Ok(())
     }
-    row
+    row.values_mut().try_for_each(clean)?;
+    Ok(row)
 }
 
 /// A repository as the digest names it, as `ctx.runMutation` hands it on: what it left undefined is left out.
@@ -143,7 +155,7 @@ fn connected(w: &Write, installation_id: f64, repo: &RepoRef) -> AppResult<Vec<C
         if row.get("fullName") != Some(&json!(repo.full_name)) {
             patch.insert("fullName".into(), json!(repo.full_name));
         }
-        if let Some(branch) = repo.default_branch.as_deref().filter(|b| !b.is_empty()) {
+        if let Some(branch) = repo.default_branch.as_ref().filter(|b| !b.is_empty()) {
             if row.get("defaultBranch") != Some(&json!(branch)) {
                 patch.insert("defaultBranch".into(), json!(branch));
             }
@@ -154,7 +166,7 @@ fn connected(w: &Write, installation_id: f64, repo: &RepoRef) -> AppResult<Vec<C
             }
         }
         if !patch.is_empty() {
-            w.patch(Table::GithubRepos, str_of(&row, "_id"), stored(patch))?;
+            w.patch(Table::GithubRepos, str_of(&row, "_id"), stored(patch)?)?;
         }
         out.push(Connected { row, project });
     }
@@ -214,7 +226,7 @@ fn stray_pull(w: &Write, d: &Pull) -> AppResult<()> {
                 "url": d.url,
                 "key": format!("{}-{}", template(project.get("key")), template(issue.get("number"))),
                 "at": js_number(d.at),
-            })));
+            })))?;
             let at = [("projectId", json!(project_id)), ("repoId", js_number(d.repo.id))];
             match unique(w, Table::GithubStrays, &at)? {
                 Some(had) => {
@@ -257,7 +269,7 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
         .eq("kind", "pull")
         .eq("number", js_number(d.number));
     let (had, _) = take_kept(w, &range, 100, |l| Ok(by_project(str_of(l, "projectId")).is_some()))?;
-    let reference = format!("{}#{}", d.repo.full_name, js_number_text(d.number)).replace('\0', "");
+    let reference = format!("{}#{}", d.repo.full_name.as_str(), js_number_text(d.number)).replace('\0', "");
     // What the pull request says now decides whether it finishes an issue, for links made earlier too. A key names the
     // issue it was given to, so an issue that has moved (KOB-52) is found by its old key and its new one alike, and
     // "Refs" by either rules out "Fixes" by the other.
@@ -278,7 +290,8 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
         }
         Ok(out)
     };
-    let PullKeys { finishes, part_of } = pull_keys(Some(&d.branch), Some(&d.title), Some(&d.body));
+    let PullKeys { finishes, part_of } =
+        pull_keys(Some(d.branch.as_str()), Some(d.title.as_str()), Some(d.body.as_str()));
     // "Refs" by any key an issue has had holds it back, even one from a project no longer connected here: it can only
     // ever stop an issue finishing. Finishing needs a connected project. A key an issue had before it moved is found as
     // it was then, whatever its old project is called now.
@@ -331,9 +344,9 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
             finishing.insert(id);
         }
     }
-    let login = d.author.as_deref().map(|s| s.replace('\0', ""));
+    let login = d.author.as_ref().map(|s| s.as_str().replace('\0', ""));
     let login = login.as_deref();
-    let url = d.url.replace('\0', "");
+    let url = d.url.as_str().replace('\0', "");
     let mut linked: HashSet<String> = HashSet::new();
     let mut targets: Vec<Target> = Vec::new();
     for l in &had {
@@ -346,7 +359,7 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
         let same_head = l.get("headSha") == Some(&json!(d.head_sha));
         let checks = l.get("checks").filter(|_| same_head).cloned().unwrap_or(Value::Null);
         patch.insert("checks".into(), checks);
-        w.patch(Table::GithubLinks, str_of(l, "_id"), stored(patch))?;
+        w.patch(Table::GithubLinks, str_of(l, "_id"), stored(patch)?)?;
         linked.insert(str_of(l, "issueId").to_owned());
         if let Some(place) = by_project(str_of(&issue, "projectId")) {
             targets.push(Target { issue_id: str_of(l, "issueId").to_owned(), place, fresh: false, closes });
@@ -365,11 +378,11 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
         }));
         link.extend(defined(&now));
         link.insert("closes".into(), json!(closes));
-        w.insert(Table::GithubLinks, stored(link))?;
+        w.insert(Table::GithubLinks, stored(link)?)?;
         let body = if closes {
-            format!("linked pull request {reference}: {}", d.title)
+            format!("linked pull request {reference}: {}", d.title.as_str())
         } else {
-            format!("linked pull request {reference} (merging it will not close this issue): {}", d.title)
+            format!("linked pull request {reference} (merging it will not close this issue): {}", d.title.as_str())
         };
         add_activity_by(w, issue_id, By::GitHub { login, url: &url }, "change", &body.replace('\0', ""))?;
         targets.push(Target { issue_id: issue_id.to_owned(), place, fresh: true, closes });
@@ -402,12 +415,13 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
         return Ok(());
     }
     for c in d.commits.iter().take(COMMITS_PER_PUSH) {
-        let found = named(w, &places, &[d.branch.as_deref(), Some(c.message.as_str())])?;
+        let found = named(w, &places, &[d.branch.as_ref().map(WebhookText::as_str), Some(c.message.as_str())])?;
         if found.is_empty() {
             continue;
         }
-        let range =
-            Index::get(Table::GithubLinks, "by_repoId_and_sha")?.eq("repoId", js_number(d.repo.id)).eq("sha", &*c.sha);
+        let range = Index::get(Table::GithubLinks, "by_repoId_and_sha")?
+            .eq("repoId", js_number(d.repo.id))
+            .eq("sha", json!(c.sha));
         let mut had: HashSet<String> =
             take(w, &range, Order::Asc, 100)?.iter().map(|l| str_of(l, "issueId").to_owned()).collect();
         for (issue, _) in &found {
@@ -416,11 +430,8 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
                 continue;
             }
             // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1446. A split surrogate fails the jsonb insert.
-            let first_line = c.message.split('\n').next().unwrap_or_default();
-            let title = js_slice(first_line, 300);
-            if title.len() < first_line.len() && js_len(title) < 300 {
-                return Err(anyhow::anyhow!("GitHub commit title ends in an unpaired UTF-16 surrogate").into());
-            }
+            let first_line = c.message.as_str().split('\n').next().unwrap_or_default();
+            let title = WebhookText::slice(first_line, 300);
             let mut link = fields(json!({
                 "workspaceId": issue.get("workspaceId"), "projectId": issue.get("projectId"), "issueId": issue_id,
                 "repoId": js_number(d.repo.id), "repo": d.repo.full_name, "kind": "commit", "sha": c.sha,
@@ -433,7 +444,7 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
             if let Some(branch) = &d.branch {
                 link.insert("branch".into(), json!(branch));
             }
-            w.insert(Table::GithubLinks, stored(link))?;
+            w.insert(Table::GithubLinks, stored(link)?)?;
         }
     }
     Ok(())
@@ -455,7 +466,7 @@ fn on_release(w: &Write, d: &Release) -> AppResult<()> {
         for e in &entries {
             let edited = fields(json!({ "tag": d.tag, "name": d.name, "notes": d.notes, "url": d.url,
                                         "prerelease": d.prerelease }));
-            w.patch(Table::ChangelogEntries, str_of(e, "_id"), stored(edited))?;
+            w.patch(Table::ChangelogEntries, str_of(e, "_id"), stored(edited)?)?;
         }
         return Ok(());
     }
@@ -497,7 +508,7 @@ fn on_release(w: &Write, d: &Release) -> AppResult<()> {
         if let Some(author) = &d.author {
             entry.insert("author".into(), json!(author));
         }
-        w.insert(Table::ChangelogEntries, stored(entry))?;
+        w.insert(Table::ChangelogEntries, stored(entry)?)?;
     }
     Ok(())
 }
@@ -575,7 +586,7 @@ pub(crate) fn ingest(w: &Write, delivery: &str, d: &Digest) -> AppResult<()> {
         return Ok(());
     }
     let now = now_ms();
-    w.insert(Table::GithubDeliveries, stored(fields(json!({ "deliveryId": delivery, "at": js_number(now) }))))?;
+    w.insert(Table::GithubDeliveries, stored(fields(json!({ "deliveryId": delivery, "at": js_number(now) })))?)?;
     let old = Index::get(Table::GithubDeliveries, "by_at")?.all().lt("at", js_number(now - WEEK));
     for o in take(w, &old, Order::Asc, FORGOTTEN)? {
         w.delete(Table::GithubDeliveries, str_of(&o, "_id"))?;

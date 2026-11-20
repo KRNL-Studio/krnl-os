@@ -9,7 +9,7 @@
 //! snippets, 938 cross-feature ranking, 1005 body snippets, 1016 filled library pages, 1062 project
 //! scope, 1147 hidden-match starvation, and 1203 candidate pools (its page and isDone; the read
 //! counts instrument Convex's query builder).
-//! Not ported: 153 live board search (no boards table until T7, KOB-187).
+//! Not ported: 153 live board search, which knowledge search still omits.
 
 use krnl_core::{AppError, Table};
 use serde_json::{json, Value};

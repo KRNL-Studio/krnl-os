@@ -421,17 +421,6 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
         return no_such_person();
     }
-    // TS: hub/server/handler.ts:259-263, for the paths today's server sends its handler
-    // (hub/server/vite.ts:24) that this core serves.
-    let path = req.uri().path();
-    if req.method() == Method::HEAD && (path.starts_with("/api/") || path.starts_with("/.well-known/devmode-jwks.json"))
-    {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response();
-    }
     next.run(req).await
 }
 
@@ -463,6 +452,27 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
             })
     });
     let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
+    // and HEAD is refused before an API request reaches any route.
+    if req.method() == Method::HEAD {
+        if path == "/api/missing-asset" {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response();
+        }
+        if [path, raw]
+            .iter()
+            .any(|p| is_mcp_path(p) || p.starts_with("/api/") || p.starts_with("/.well-known/devmode-jwks.json"))
+        {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response();
+        }
+    }
     let mcp = is_mcp_path(path);
     if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
         return next.run(req).await;
@@ -634,6 +644,22 @@ mod tests {
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
+    }
+
+    // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.
+    #[tokio::test]
+    async fn head_uses_the_effective_api_path() {
+        let app = served("routes-head-effective").await;
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/other/../api/health",
+            "/rewritten?__path=mcp%2Ftoken",
+            "/rewritten?__path=pair%2F%2F",
+            "/api/health",
+        ] {
+            assert_eq!(send(&app, "HEAD", path, &[]).await, (405, String::new()), "{path}");
+        }
+        assert_eq!(send(&app, "HEAD", "/api/rewritten?__path=missing-asset", &[]).await, (404, String::new()));
     }
 
     #[cfg(not(feature = "test-identities"))]

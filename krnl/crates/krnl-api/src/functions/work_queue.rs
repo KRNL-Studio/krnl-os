@@ -690,8 +690,8 @@ pub fn recover(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// hub/convex/workQueue.test.ts, case by case, on the functions as the UI calls them. People join the workspace as an
-/// invite code lets them in (rooms.enter), and rows today's tests set up with `t.run` are put in directly. The agent
-/// API (agentApi.ts) is not ported, so its case calls the functions it calls, as the agent.
+/// invite code lets them in (rooms.enter), and rows today's tests set up with `t.run` are put in directly.
+/// The agent API case is covered in `agent_api/work_tests.rs`.
 #[cfg(test)]
 mod tests {
     use krnl_store::Store;
@@ -1093,8 +1093,7 @@ mod tests {
         assert_eq!(list["truncated"], json!(true));
     }
 
-    /// Today's case moves the issues with folders:file, which asks `queueHolds`; folders:file is not ported, so this asks
-    /// `queue_holds` itself.
+    /// Today's case calls `folders:file`. This test exercises the `queue_holds` rule that filing uses.
     #[test]
     fn open_queue_work_stays_in_its_folder_and_canceled_work_hands_the_issue_back() {
         let w = World::new("folder");

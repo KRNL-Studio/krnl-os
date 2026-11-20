@@ -17,6 +17,7 @@ use hmac::{Hmac, Mac};
 use krnl_core::AppError;
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -602,12 +603,60 @@ pub fn user_token(out: &Outbound, c: &GitHubConfig, code: &str) -> Result<String
 /* Webhook payloads are large. `digest` keeps only what KRNL OS uses, so what handles a delivery
 gets a small, known shape. Events KRNL OS does not use come back `None`. */
 
+/// TS: hub/convex/lib/github.ts:257. A UTF-16 slice may end with an unpaired high surrogate.
+/// Keep it separate from the Rust string so an unused field can still be ignored by ingest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WebhookText {
+    prefix: String,
+    high_surrogate: Option<u16>,
+}
+
+const UNPAIRED_SURROGATE: &str = "$githubUnpairedSurrogate";
+
+impl WebhookText {
+    pub(super) fn slice(s: &str, max: usize) -> Self {
+        let prefix = js_slice(s, max);
+        let high_surrogate = (prefix.len() < s.len() && js_len(prefix) < max)
+            .then(|| s[prefix.len()..].encode_utf16().next().expect("slice left a high surrogate"));
+        Self { prefix: prefix.to_owned(), high_surrogate }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.prefix
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.prefix.is_empty() && self.high_surrogate.is_none()
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for WebhookText {
+    fn from(s: &str) -> Self {
+        Self { prefix: s.to_owned(), high_surrogate: None }
+    }
+}
+
+impl Serialize for WebhookText {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(high) = self.high_surrogate else { return serializer.serialize_str(&self.prefix) };
+        // This intermediate value is rejected at the document write.
+        let mut split = serializer.serialize_struct("WebhookText", 1)?;
+        split.serialize_field(UNPAIRED_SURROGATE, &(&self.prefix, high))?;
+        split.end()
+    }
+}
+
+pub(super) fn split_prefix(value: &Value) -> Option<&str> {
+    value.get(UNPAIRED_SURROGATE)?.get(0)?.as_str()
+}
+
 // TS: lib/github.ts:202
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepoRef {
     pub id: f64,
-    pub full_name: String,
-    pub default_branch: Option<String>,
+    pub full_name: WebhookText,
+    pub default_branch: Option<WebhookText>,
     pub private: Option<bool>,
 }
 
@@ -635,26 +684,26 @@ pub struct Pull {
     pub repo: RepoRef,
     pub action: String,
     pub number: f64,
-    pub title: String,
-    pub body: String,
-    pub url: String,
-    pub author: Option<String>,
-    pub branch: String,
-    pub head_sha: String,
+    pub title: WebhookText,
+    pub body: WebhookText,
+    pub url: WebhookText,
+    pub author: Option<WebhookText>,
+    pub branch: WebhookText,
+    pub head_sha: WebhookText,
     /// "open", "draft", "closed" or "merged".
     pub state: &'static str,
     pub merged_at: Option<f64>,
     /// The commit the merge left on the base branch: the squash, the merge commit, or the last rebased commit.
-    pub merge_sha: Option<String>,
+    pub merge_sha: Option<WebhookText>,
     pub at: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
-    pub sha: String,
-    pub message: String,
-    pub url: String,
-    pub author: Option<String>,
+    pub sha: WebhookText,
+    pub message: WebhookText,
+    pub url: WebhookText,
+    pub author: Option<WebhookText>,
     pub at: f64,
 }
 
@@ -662,7 +711,7 @@ pub struct Commit {
 pub struct Push {
     pub installation_id: f64,
     pub repo: RepoRef,
-    pub branch: Option<String>,
+    pub branch: Option<WebhookText>,
     pub commits: Vec<Commit>,
     /// Commits the push had beyond the ones kept here.
     pub dropped: Option<usize>,
@@ -677,11 +726,11 @@ pub struct Release {
     /// "published", "edited" or "deleted".
     pub action: &'static str,
     pub id: f64,
-    pub tag: String,
-    pub name: String,
-    pub notes: String,
-    pub url: String,
-    pub author: Option<String>,
+    pub tag: WebhookText,
+    pub name: WebhookText,
+    pub notes: WebhookText,
+    pub url: WebhookText,
+    pub author: Option<WebhookText>,
     pub prerelease: bool,
     pub published_at: f64,
 }
@@ -690,7 +739,7 @@ pub struct Release {
 pub struct CheckSuite {
     pub installation_id: f64,
     pub repo: RepoRef,
-    pub head_sha: String,
+    pub head_sha: WebhookText,
     /// "pending", "success" or "failure".
     pub checks: &'static str,
     pub pulls: Vec<f64>,
@@ -706,8 +755,8 @@ fn of<'v>(x: Option<&'v Value>, name: &str) -> Option<&'v Value> {
 }
 
 // TS: lib/github.ts:257
-fn text(x: Option<&Value>, max: usize) -> String {
-    x.and_then(Value::as_str).map_or_else(String::new, |s| js_slice(s, max).to_owned())
+fn text(x: Option<&Value>, max: usize) -> WebhookText {
+    x.and_then(Value::as_str).map_or_else(WebhookText::default, |s| WebhookText::slice(s, max))
 }
 
 // TS: lib/github.ts:258
@@ -726,7 +775,7 @@ fn time(x: Option<&Value>, now: f64) -> f64 {
 }
 
 // TS: lib/github.ts:263
-fn login(u: Option<&Value>) -> Option<String> {
+fn login(u: Option<&Value>) -> Option<WebhookText> {
     Some(text(of(u, "login"), 100)).filter(|s| !s.is_empty())
 }
 
@@ -738,7 +787,7 @@ fn repo_of(r: Option<&Value>) -> Option<RepoRef> {
     Some(RepoRef {
         id: num(of(r, "id")),
         full_name: text(of(r, "full_name"), 200),
-        default_branch: of(r, "default_branch").and_then(Value::as_str).map(|b| js_slice(b, 200).to_owned()),
+        default_branch: of(r, "default_branch").and_then(Value::as_str).map(|b| WebhookText::slice(b, 200)),
         private: of(r, "private").and_then(Value::as_bool),
     })
 }
@@ -792,7 +841,7 @@ pub fn digest(event: &str, p: &Value, now: f64) -> Option<Digest> {
         return Some(Digest::Pull(Pull {
             installation_id,
             repo,
-            action: text(of(p, "action"), 40),
+            action: text(of(p, "action"), 40).prefix,
             number: num(of(pr, "number")),
             title: text(of(pr, "title"), 300),
             body: text(of(pr, "body"), 20_000),
@@ -807,9 +856,10 @@ pub fn digest(event: &str, p: &Value, now: f64) -> Option<Digest> {
         }));
     }
     if event == "push" {
-        let reference = text(of(p, "ref"), 300);
+        let mut reference = text(of(p, "ref"), 300);
         // Tags are releases' business.
-        let branch = reference.strip_prefix("refs/heads/")?;
+        let branch = reference.prefix.strip_prefix("refs/heads/")?;
+        reference.prefix = branch.to_owned();
         let all = of(p, "commits").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         let commits: Vec<Commit> = all
             .iter()
@@ -832,7 +882,7 @@ pub fn digest(event: &str, p: &Value, now: f64) -> Option<Digest> {
         return Some(Digest::Push(Push {
             installation_id,
             repo,
-            branch: Some(branch.to_owned()),
+            branch: Some(reference),
             commits: commits.into_iter().filter(|c| !c.sha.is_empty()).collect(),
             dropped: (all.len() > kept).then(|| all.len() - kept),
             capped: all.len() >= GITHUB_PUSH_MAX,
