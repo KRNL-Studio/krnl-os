@@ -93,7 +93,7 @@
   [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
-  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; }
+  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
   /* The search sheet fills most of the screen, so it does not jump as results change. */
   [data-slot='dialog-content']:has(> [data-slot='command']) {
     display: flex;
