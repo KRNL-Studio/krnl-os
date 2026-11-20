@@ -41,6 +41,11 @@
   color: var(--ink);
   font-family: var(--font-sans);
 }
+/* The app's font-display utility is written as var(--font-sans) (@theme inline in src/index.css), so it never
+   reads the --font-display above: the wordmarks in the header and footer take Bricolage from here. */
+.landing .font-display {
+  font-family: var(--font-display);
+}
 .landing ::selection { background: var(--sun); color: var(--ink); }
 
 /* Type. */
