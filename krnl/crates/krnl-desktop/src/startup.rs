@@ -7,6 +7,9 @@
 //! waiting for it inside the hook would wait forever. On macOS it is a system alert drawn on a thread
 //! of its own, on Windows a task dialog on a thread of its own. Answering it asks the event loop to
 //! exit, which ends the process with that code.
+//!
+//! A launch by a test or a script has nobody to answer a dialog, so it gets none (`shows_dialog`): the
+//! failure goes to stderr and the app ends at once, still with code 1 and the log entry.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -172,13 +175,26 @@ fn write_log(folder: &Path, entry: &str) -> Option<PathBuf> {
     }
 }
 
-/// Logs `failure`, tells the person in a dialog, and ends the app with exit code 1 once they have
-/// answered it. Returns at once; the event loop must run on to show the dialog.
+/// Whether a start-up failure is told in a dialog, given the launch's arguments and its
+/// `KRNL_NO_DIALOG`. Not for a smoke launch (`--smoke`), nor with `KRNL_NO_DIALOG=1`, which
+/// krnl/tools/smoke.mjs and startup.mjs set for their launches that have no argument to tell them by.
+fn shows_dialog(args: &[String], no_dialog: Option<&str>) -> bool {
+    no_dialog != Some("1") && !args.iter().any(|a| a == "--smoke")
+}
+
+/// Logs `failure` and writes it to stderr, then tells the person in a dialog and ends the app with
+/// exit code 1 once they have answered it, or, with no one to answer (`shows_dialog`), ends it at once.
+/// Returns either way: the event loop runs on to show the dialog, or to exit.
 pub fn fail(handle: &AppHandle, failure: Failure) {
-    tracing::error!("KRNL OS could not start: {:#}", failure.error);
     let entry = log_entry(&failure, &handle.package_info().version.to_string());
     let log = handle.path().app_log_dir().ok().and_then(|folder| write_log(&folder, &entry));
     let notice = notice(&failure, log.as_deref());
+    eprintln!("{}\n\n{}\n\n{:?}", notice.title, notice.message, failure.error);
+    let args: Vec<String> = std::env::args().collect();
+    if !shows_dialog(&args, std::env::var("KRNL_NO_DIALOG").ok().as_deref()) {
+        handle.exit(1);
+        return;
+    }
     let exit = handle.clone();
     handle
         .dialog()
@@ -278,6 +294,30 @@ mod tests {
         write_log(&dir, "second\n").unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.starts_with(&entry) && text.ends_with("second\n"), "{text}");
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn a_launch_by_a_person_is_told_in_a_dialog() {
+        assert!(shows_dialog(&args(&["krnl-desktop"]), None));
+        assert!(shows_dialog(&args(&["krnl-desktop", "--db", "/data/krnl.db", "--windows", "2"]), None));
+        // Only the switch's own value turns the dialog off.
+        for value in ["0", "", "true", "yes"] {
+            assert!(shows_dialog(&args(&["krnl-desktop"]), Some(value)), "KRNL_NO_DIALOG={value:?}");
+        }
+    }
+
+    #[test]
+    fn an_automated_launch_gets_no_dialog() {
+        // smoke.mjs's smoke build, and a bad `--smoke` too: its refusal must end the launch at once.
+        assert!(!shows_dialog(&args(&["krnl-desktop", "--db", "/tmp/krnl.db", "--smoke", "smoke-ab12"]), None));
+        assert!(!shows_dialog(&args(&["krnl-desktop", "--smoke"]), None));
+        // smoke.mjs --installed, and startup.mjs: release builds with no argument to tell them by.
+        assert!(!shows_dialog(&args(&["krnl-desktop", "--db", "/tmp/krnl.db"]), Some("1")));
+        assert!(!shows_dialog(&args(&["krnl-desktop", "--windows", "1"]), Some("1")));
     }
 
     #[test]
