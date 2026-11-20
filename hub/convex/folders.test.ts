@@ -268,6 +268,27 @@ test('deleting a folder moves what is in it up to its parent', async () => {
   expect((await owner.query(api.workspaces.get, { workspaceId: ws }))!.folders.map((f) => f.name)).toEqual(['Q4']);
 });
 
+test('deleting a large folder moves archived pages in batches', async () => {
+  const { t, ws, res, priya, priyaId } = await world();
+  const parent = await priya.mutation(api.folders.create, { projectId: res, name: 'Parent' });
+  const folderId = await priya.mutation(api.folders.create, { projectId: res, parentId: parent, name: 'Large' });
+  const pages = await t.run(async (ctx) => {
+    const ids: Id<'docs'>[] = [];
+    for (let i = 0; i < 1001; i++) ids.push(await ctx.db.insert('docs', {
+      workspaceId: ws, projectId: res, folderId, title: `Page ${i}`, markdown: '',
+      createdBy: priyaId, updatedBy: priyaId, updatedAt: Date.now(), archived: true,
+    }));
+    return ids;
+  });
+
+  expect(await priya.mutation(api.folders.remove, { folderId })).toEqual({ moved: 500 });
+  await t.finishAllScheduledFunctions(() => {});
+  await t.run(async (ctx) => {
+    expect(await ctx.db.get('folders', folderId)).toBeNull();
+    for (const page of pages) expect((await ctx.db.get('docs', page))?.folderId).toBe(parent);
+  });
+});
+
 test('restricting a folder, or filing into one, wakes the live views that showed what is in it', async () => {
   const { t, owner, ws, res, priya, sam, priyaId } = await world();
   const folder = await owner.mutation(api.folders.create, { projectId: res, name: 'Ops' });
