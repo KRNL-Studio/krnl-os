@@ -164,6 +164,17 @@ size with `res.text()` or `res.json()`. The Rust client's default cap is 32 MiB 
 to bound memory use. A request can set its own cap with `Request::limit`. The client returns
 `Failure::TooLarge` when the response body exceeds that request's cap.
 
+## 20 Nov 2026: outbound redirects use HTTPS only
+
+Recorded in the KOB-187 GitHub port review.
+
+On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
+(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
+The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
+time and fail the outbound request if a redirect points to HTTP. When that failure reaches
+the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
+`server_error`, and the setup callback redirects with `github=failed`.
+
 ## 20 Nov 2026: a Google Sheets answer is read to its end before its status is looked at
 
 Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.

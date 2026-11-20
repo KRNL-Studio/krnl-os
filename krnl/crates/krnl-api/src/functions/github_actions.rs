@@ -203,7 +203,7 @@ fn link_repo_for(
         let made = recent_merges(ctx, &token, found.full_name, now_ms())
             .and_then(|pulls| ctx.mutation(|_, w| save_proposals(w, &id, &pulls)));
         if let Err(e) = made {
-            tracing::error!("[github] could not read the pull requests merged in {}: {e}", found.full_name);
+            tracing::error!("[github] could not read the pull requests merged in repository {id}: {e}");
         }
     }
     Ok(id)

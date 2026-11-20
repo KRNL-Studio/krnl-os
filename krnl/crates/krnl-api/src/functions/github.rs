@@ -21,7 +21,7 @@ use super::github_store::{drop_repo, installations, project_repos, take, REPOS_P
 use super::issues::{
     add_activity_by, create_issue, move_from_github, By, CreateIssueArgs, Created, GitHubCause, LABELS_MAX, LABEL_MAX,
 };
-use super::js::{js_number, js_number_text, js_slice, js_trim, truthy};
+use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::project_keys::had_key;
 use super::scan::take_visible;
 use super::{fields, str_of, Functions, Run};
@@ -667,14 +667,20 @@ pub(crate) fn import_batch(
         let opened = i.author.as_deref().filter(|a| !a.is_empty()).map(|a| format!(" (opened by {a})"));
         let source = format!("Imported from [{full_name}#{number}]({}){}.", i.url, opened.unwrap_or_default());
         let rule = if i.body.is_empty() { "" } else { "\n\n---\n" };
+        let body = js_slice(&i.body, IMPORTED_BODY);
         let a = CreateIssueArgs {
             project_id: project_id.to_owned(),
             title: if i.title.is_empty() { format!("{full_name}#{number}") } else { i.title.clone() },
-            description: Some(format!("{}{rule}{source}", js_slice(&i.body, IMPORTED_BODY))),
+            description: Some(format!("{body}{rule}{source}")),
             labels: Some(labels),
             ..CreateIssueArgs::default()
         };
         let Created { id: issue_id, .. } = create_issue(ctx, w, &me, &a)?;
+        // TS: github.ts:803 leaves a lone surrogate when slice cuts a pair. The jsonb insert
+        // (hub/server/engine/runtime.ts:1446) fails after issue validation, rolling back the page.
+        if body.len() < i.body.len() && js_len(body) < IMPORTED_BODY {
+            return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue body")));
+        }
         w.patch(Table::Issues, &issue_id, fields(json!({ "createdAt": js_number(i.created_at) })))?;
         let mut link = pick(&repo, &["workspaceId", "projectId", "repoId"]);
         link.extend(fields(json!({

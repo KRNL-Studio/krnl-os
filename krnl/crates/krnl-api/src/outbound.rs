@@ -24,12 +24,13 @@
 //! }
 //! ```
 //!
-//! One request is one exchange: nothing follows a redirect. A 301, 302, 303, 307 or 308 comes back
-//! as it is (`Response::is_redirect`, with its `location` header), which is what `redirect: 'manual'`
-//! gives. `Request::reject_redirects` fails at the headers for `redirect: 'error'`; a port of a fetch
-//! that follows redirects (fetch's default) follows them itself. The timeout runs from the first
-//! connection attempt to the body's last byte, as an `AbortSignal` passed to `fetch` covers reading
-//! the body too. Only `https:` URLs are sent. `send` blocks: call it from an action's thread
+//! One request is one exchange: nothing follows a redirect. A 301, 302, 303, 307 or 308 comes back as
+//! soon as its headers arrive, with an empty body (`Response::is_redirect`, with its `location`
+//! header), which is what `redirect: 'manual'` gives. `Request::reject_redirects` fails at the headers
+//! for `redirect: 'error'`; a port of a fetch that follows redirects (fetch's default) makes a new
+//! request for each hop. The timeout runs from the first connection attempt to the last byte the
+//! client reads, as an `AbortSignal` passed to `fetch` covers reading the body too. Only `https:` URLs
+//! are sent. `send` blocks: call it from an action's thread
 //! (actions and jobs run outside any async runtime's tasks), never from async code.
 //!
 //! # Reading configuration
@@ -170,9 +171,10 @@ pub struct Request {
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let header_value_lengths: Vec<_> = self.headers.iter().map(|(name, value)| (name, value.len())).collect();
+        let url = Url::parse(&self.url).ok();
         f.debug_struct("Request")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("path", &url.as_ref().map(Url::path))
             .field("header_value_lengths", &header_value_lengths)
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .field("timeout", &self.timeout)
@@ -247,13 +249,19 @@ impl Request {
     }
 }
 
-/// One answer, read whole.
-#[derive(Clone, Debug)]
+/// One answer. Redirects carry their status and headers, with an empty body.
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     /// Every header, names in lower case, in the order they came.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response").field("status", &self.status).field("body_len", &self.body.len()).finish()
+    }
 }
 
 impl Response {
@@ -415,7 +423,7 @@ impl Routes {
                 Ok(response)
             }
             // TS: tests/helpers/provisioning.ts:59
-            None => Err(Failure::Network(format!("The test closed the network: {key}"))),
+            None => Err(Failure::Network(format!("The test closed the network: {request:?}"))),
         }
     }
 }
@@ -476,9 +484,9 @@ async fn before<T>(deadline: Instant, work: impl Future<Output = Result<T, Failu
 
 /// The URL to send to: only an https one.
 fn target(request: &Request) -> Result<Url, Failure> {
-    let url = Url::parse(&request.url).map_err(|e| Failure::Network(format!("{e}: {}", request.url)))?;
+    let url = Url::parse(&request.url).map_err(failed)?;
     if url.scheme() != "https" {
-        return Err(Failure::Network(format!("only https is sent: {}", request.url)));
+        return Err(Failure::Network("only https is sent".into()));
     }
     Ok(url)
 }
@@ -490,7 +498,7 @@ async fn connect(url: &Url) -> Result<TcpStream, Failure> {
         Some(Host::Domain(name)) => name.to_owned(),
         Some(Host::Ipv4(address)) => address.to_string(),
         Some(Host::Ipv6(address)) => address.to_string(),
-        None => return Err(Failure::Network(format!("no host in {url}"))),
+        None => return Err(Failure::Network("no host in URL".into())),
     };
     TcpStream::connect((host.as_str(), port)).await.map_err(failed)
 }
@@ -522,6 +530,10 @@ async fn read_body(response: hyper::Response<Incoming>, request: &Request) -> Re
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|&b| b as char).collect()))
         .collect();
     let mut result = Response { status, headers, body: Vec::new() };
+    // A redirect is acted on from its headers, as fetch does: its body is never read.
+    if result.is_redirect() {
+        return Ok(result);
+    }
     let mut encoding = Vec::new();
     if request.bounded_success_body {
         if !result.ok() {

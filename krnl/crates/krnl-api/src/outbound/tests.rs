@@ -20,18 +20,28 @@ const LEAF_KEY: &[u8] = include_bytes!("../functions/link_preview/fetch/test-lea
 const SECOND: Duration = Duration::from_secs(1);
 
 #[test]
-fn request_debug_reports_only_lengths_for_header_values_and_body() {
-    let request = Request::new("POST", "https://api.example/", SECOND)
+fn request_debug_reports_only_the_path_and_lengths_for_header_values_and_body() {
+    let request = Request::new("POST", "https://user-token@api.example/path?key=query-token", SECOND)
         .header("authorization", "Bearer test-token")
         .header("x-note", "é")
         .body(b"client_secret=test-value");
     let debug = format!("{request:?}");
 
     assert!(!debug.contains("test-token"));
+    assert!(!debug.contains("user-token"));
+    assert!(!debug.contains("query-token"));
     assert!(!debug.contains("é"));
     assert!(!debug.contains("body:"));
     assert!(debug.contains(r#"header_value_lengths: [("authorization", 17), ("x-note", 2)]"#));
     assert!(debug.contains("body_len: Some(24)"));
+    assert!(debug.contains(r#"path: Some("/path")"#));
+}
+
+#[test]
+fn response_debug_reports_status_and_length_without_the_body_or_location() {
+    let response =
+        Response::new(302, "body-token").with_header("location", "https://user-token@api.example/path?key=query-token");
+    assert_eq!(format!("{response:?}"), "Response { status: 302, body_len: 10 }");
 }
 
 #[test]
@@ -64,10 +74,7 @@ fn the_first_route_that_starts_the_key_answers_and_every_request_is_kept() {
     assert_eq!(posted.json(), Some(json!({ "got": "{}" })));
     assert_eq!(get("https://docs.google.com/spreadsheets/d/x/htmlview").unwrap_err(), Failure::Timeout);
     // TS: tests/helpers/provisioning.ts:59, a request no route takes.
-    assert_eq!(
-        get("https://elsewhere.example/").unwrap_err(),
-        Failure::Network("The test closed the network: GET https://elsewhere.example/".into())
-    );
+    assert!(matches!(get("https://elsewhere.example/").unwrap_err(), Failure::Network(_)));
     assert_eq!(
         routes.keys(),
         [
@@ -241,17 +248,23 @@ fn a_request_goes_out_as_fetch_sends_it_and_its_answer_comes_back_whole() {
 }
 
 #[test]
-fn a_redirect_comes_back_as_it_is() {
-    let (port, server) = serve(
-        b"HTTP/1.1 302 Found\r\nlocation: https://accounts.google.com/ServiceLogin\r\ncontent-length: 0\r\n\r\n"
-            .to_vec(),
-        Duration::ZERO,
-    );
-    let request = Request::new("GET", &format!("https://preview.example:{port}/spreadsheets/d/x/htmlview"), SECOND);
-    let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
-    assert!(answer.is_redirect());
-    assert_eq!(answer.header("location").as_deref(), Some("https://accounts.google.com/ServiceLogin"));
-    server.join().unwrap();
+fn redirects_return_from_the_headers_even_when_the_body_is_oversized_or_missing() {
+    let location = "https://accounts.google.com/ServiceLogin";
+    for (status, body) in [(301, "bad"), (302, ""), (303, "bad"), (307, ""), (308, "bad")] {
+        let (port, server) = serve(
+            format!("HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 3\r\n\r\n{body}")
+                .into_bytes(),
+            Duration::ZERO,
+        );
+        let request =
+            Request::new("GET", &format!("https://preview.example:{port}/spreadsheets/d/x/htmlview"), SECOND).limit(1);
+        let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
+        assert_eq!(answer.status, status);
+        assert!(answer.is_redirect());
+        assert_eq!(answer.header("location").as_deref(), Some(location));
+        assert!(answer.body.is_empty());
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -341,5 +354,15 @@ fn only_https_to_a_certificate_mozilla_trusts_is_sent() {
             matches!(Outbound::default().send(&Request::new("GET", url, SECOND)), Err(Failure::Network(_))),
             "{url}"
         );
+    }
+}
+
+#[test]
+fn a_refused_target_does_not_include_the_url_in_its_error() {
+    let client = Outbound::default();
+    for url in ["http://user-token@preview.example/?query-token", "https://user-token@[bad]/?query-token"] {
+        let err = client.send(&Request::new("GET", url, SECOND)).unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("user-token") && !debug.contains("query-token"), "{debug}");
     }
 }

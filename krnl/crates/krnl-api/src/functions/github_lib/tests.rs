@@ -537,7 +537,6 @@ fn a_call_to_github_carries_the_apps_headers_and_reads_json() {
             .on("GET https://api.github.com/repos/krnl/atlas/pulls", |_| {
                 Ok(Response::new(404, r#"{"message":"Not Found"}"#))
             })
-            .on("GET https://api.github.com/long", |_| Ok(Response::new(500, "é".repeat(300))))
             .on("GET https://api.github.com/empty", |_| Ok(Response::new(502, "")))
             .on("GET https://api.github.com/text", |_| Ok(Response::new(200, "not json")))
             .on("GET https://api.github.com/slow", |_| Err(Failure::Timeout))
@@ -567,13 +566,12 @@ fn a_call_to_github_carries_the_apps_headers_and_reads_json() {
     post(&json!("")).unwrap();
     assert_eq!((routes.seen()[2].body.as_ref(), routes.seen()[2].header_value("content-type")), (None, None));
 
-    // GitHub's answer, cut to 200 UTF-16 units, after the path without its query.
+    // The diagnostic has the HTTP status and route.
     let said = |status: u16, message: String| -> Result<Value, GhError> { Err(GhError::GitHub { status, message }) };
     assert_eq!(
         get("/repos/krnl/atlas/pulls?state=closed&per_page=100"),
-        said(404, r#"GitHub said 404 to /repos/krnl/atlas/pulls: {"message":"Not Found"}"#.into())
+        said(404, "GitHub said 404 to /repos/krnl/atlas/pulls".into())
     );
-    assert_eq!(get("/long"), said(500, format!("GitHub said 500 to /long: {}", "é".repeat(200))));
     assert_eq!(get("/empty"), said(502, "GitHub said 502 to /empty".into()));
     // Not a GitHubError: what fetch or res.json() throw.
     for path in ["/text", "/slow", "/nowhere"] {
@@ -583,6 +581,44 @@ fn a_call_to_github_carries_the_apps_headers_and_reads_json() {
     assert_eq!(routes.keys().last().unwrap(), "GET https://uploads.github.com/x?y=1");
     let e: AppError = GhError::GitHub { status: 404, message: "GitHub said 404 to /x".into() }.into();
     assert_eq!(e.to_result(), json!({ "status": "error", "errorMessage": "Server Error" }));
+}
+
+// TS: lib/github.ts:148-165, server/handler.ts:98-104
+#[test]
+fn github_errors_keep_credentials_out_of_diagnostics() {
+    let out = Outbound::default();
+    out.route(
+        Routes::new()
+            .on("GET https://api.github.com/body", |_| Ok(Response::new(401, "body-token")))
+            .on("GET https://api.github.com/bad-location", |_| {
+                Ok(Response::new(302, "body-token").with_header("location", "https://[bad]/?key=location-token"))
+            })
+            .on("GET https://api.github.com/bad-scheme", |_| {
+                Ok(Response::new(302, "body-token")
+                    .with_header("location", "ftp://user-token@files.example/?key=location-token"))
+            }),
+    );
+    for (path, diagnostic) in [
+        ("/body?key=query-token", "GitHub said 401 to /body"),
+        (
+            "/bad-location?key=query-token",
+            "GitHub request to /bad-location: fetch failed: invalid 302 redirect location",
+        ),
+        (
+            "/bad-scheme?key=query-token",
+            "GitHub request to /bad-scheme: fetch failed: unsupported scheme in 302 redirect location",
+        ),
+    ] {
+        let err = gh(&out, path, "Bearer t", Init::default()).unwrap_err();
+        let debug = format!("{err:?}");
+        let err = AppError::from(err);
+        let display = err.to_string();
+        assert!(display.starts_with(diagnostic), "{display}");
+        for secret in ["body-token", "query-token", "location-token", "user-token", "files.example"] {
+            assert!(!debug.contains(secret) && !display.contains(secret));
+        }
+        assert_eq!(err.to_result(), json!({ "status": "error", "errorMessage": "Server Error" }));
+    }
 }
 
 // TS: lib/github.ts:170-189
@@ -701,12 +737,46 @@ fn a_call_to_github_follows_redirects_as_fetch_does() {
     assert_eq!(get("/loop/1"), Ok(json!({ "hops": 21 })));
     assert!(matches!(get("/loop/0"), Err(GhError::Thrown(_))));
     // A redirect with nowhere to go is the answer; one to another scheme fails the fetch.
-    assert_eq!(
-        get("/nowhere"),
-        Err(GhError::GitHub { status: 301, message: r#"GitHub said 301 to /nowhere: {"message":"Moved"}"#.into() })
-    );
+    assert_eq!(get("/nowhere"), Err(GhError::GitHub { status: 301, message: "GitHub said 301 to /nowhere".into() }));
     assert!(matches!(get("/ftp"), Err(GhError::Thrown(_))));
     // The sign-in code's exchange follows them too.
     assert_eq!(user_token(&out, &config(PKCS1), "good"), Ok("Bearer ghu_moved".into()));
     assert_eq!(last().text(), r#"{"client_id":"client","client_secret":"client-secret","code":"good"}"#);
+}
+
+// TS: lib/github.ts:148 and :180, default CORS mode in Node fetch.
+#[test]
+fn a_github_redirect_with_url_credentials_is_refused_before_sending_the_next_request() {
+    let out = Outbound::default();
+    let routes = out.route(
+        Routes::new()
+            .on("GET https://api.github.com/username", |_| {
+                Ok(Response::new(302, "").with_header("location", "https://user@api.github.com/after"))
+            })
+            .on("GET https://api.github.com/password", |_| {
+                Ok(Response::new(307, "").with_header("location", "//:pass@elsewhere.example/after"))
+            })
+            .on("GET https://api.github.com/empty-userinfo", |_| {
+                Ok(Response::new(308, "").with_header("location", "//:@api.github.com/after"))
+            })
+            .on("", |_| Ok(Response::of_json(200, &json!({ "landed": true })))),
+    );
+    let get = |path| gh(&out, path, "Bearer t", Init::default());
+    for (path, status) in [("/username", 302), ("/password", 307)] {
+        let err = get(path).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("GitHub request to {path}: fetch failed: credentials in {status} redirect location")
+        );
+    }
+    assert_eq!(get("/empty-userinfo"), Ok(json!({ "landed": true })));
+    assert_eq!(
+        routes.keys(),
+        [
+            "GET https://api.github.com/username",
+            "GET https://api.github.com/password",
+            "GET https://api.github.com/empty-userinfo",
+            "GET https://api.github.com/after",
+        ]
+    );
 }

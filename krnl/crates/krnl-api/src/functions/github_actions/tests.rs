@@ -142,6 +142,48 @@ fn picking_repositories_and_importing_their_open_issues() {
     );
 }
 
+// TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1446.
+#[test]
+fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
+    let g = G::new("github-split-import");
+    let id = g.connect(&g.project, true);
+    set_up(&g);
+    let issue = |number, title, body| {
+        json!({
+            "number": number, "title": title, "body": body, "labels": [],
+            "html_url": format!("https://github.com/krnl/atlas/issues/{number}"),
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    };
+    let fits = "a".repeat(47_998) + "😀";
+    let split = "a".repeat(47_999) + "😀";
+    let mut first_page = vec![issue(3, "Emoji fits", fits.clone())];
+    first_page.resize(100, json!({ "pull_request": {} }));
+    github(
+        &g,
+        vec![
+            (
+                "GET /repos/krnl/atlas/issues?state=open&sort=created&direction=asc&per_page=100&page=1",
+                json!(first_page),
+            ),
+            (
+                "GET /repos/krnl/atlas/issues?state=open&sort=created&direction=asc&per_page=100&page=2",
+                json!([issue(4, "Same page", String::new()), issue(5, "Emoji splits", split)]),
+            ),
+        ],
+    );
+
+    let err = g.w.ui_as(&g.w.app.identity, "github:importIssues", json!({ "id": id })).unwrap_err();
+    assert_eq!(err.to_result(), json!({ "status": "error", "errorMessage": "Server Error" }));
+    let link = |number| g.w.first(Table::GithubLinks, &[("kind", json!("issue")), ("number", json!(number))]);
+    let kept = g.w.ui("issues:get", json!({ "issueId": link(3).unwrap()["issueId"] }));
+    assert!(kept["issue"]["description"].as_str().unwrap().starts_with(&(fits + "\n\n---\n")));
+    assert!(link(4).is_none() && link(5).is_none());
+    for title in ["Same page", "Emoji splits"] {
+        assert!(g.w.first(Table::Issues, &[("projectId", json!(g.project)), ("title", json!(title))]).is_none());
+    }
+}
+
 // TS: hub/convex/github.test.ts:684-743 and :774-777, the part that asks GitHub. Deciding what it found is in
 // github/tests.rs. The stray is put in the store, as the webhook keeps it.
 #[test]

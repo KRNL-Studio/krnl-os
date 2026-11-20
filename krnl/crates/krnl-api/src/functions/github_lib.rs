@@ -492,9 +492,10 @@ const CREDENTIAL_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "
 /// `fetch(url, init)` as the TS calls it, with `redirect: 'follow'`, its default (Fetch standard,
 /// HTTP-redirect fetch, as undici does it). GitHub answers 301 for a repository that was renamed or
 /// moved. A redirect without a `location` is the answer itself. Each `location` is read against the
-/// URL it answered; past 20 redirects, or to a scheme that is not HTTP(S), the fetch fails. A 303,
-/// or a 301 or 302 to a POST, asks again with GET and no body; a redirect to another origin drops
-/// `authorization`. The one timeout covers every hop, as `AbortSignal.timeout` does.
+/// URL it answered. Fetch fails after 20 redirects or when the destination has credentials or a
+/// scheme other than HTTP(S). The outbound client only sends HTTPS. A 303, or a 301 or 302 to a
+/// POST, asks again with GET and no body; a redirect to another origin drops `authorization`.
+/// The one timeout covers every hop, as `AbortSignal.timeout` does.
 fn fetch(out: &Outbound, mut request: Request) -> Result<Response, Failure> {
     let deadline = Instant::now() + request.timeout;
     let mut redirects = 0;
@@ -506,12 +507,18 @@ fn fetch(out: &Outbound, mut request: Request) -> Result<Response, Failure> {
         let res = out.send(&request)?;
         let Some(location) = res.is_redirect().then(|| res.header("location")).flatten() else { return Ok(res) };
         let from = Url::parse(&request.url).map_err(|e| Failure::Network(e.to_string()))?;
-        let to = from.join(&location).map_err(|e| Failure::Network(format!("a redirect to {location}: {e}")))?;
+        let to = from
+            .join(&location)
+            .map_err(|e| Failure::Network(format!("invalid {0} redirect location: {e}", res.status)))?;
         if !matches!(to.scheme(), "http" | "https") {
-            return Err(Failure::Network(format!("a redirect to {location}")));
+            return Err(Failure::Network(format!("unsupported scheme in {} redirect location", res.status)));
         }
         if redirects == REDIRECTS_MAX {
             return Err(Failure::Network("redirect count exceeded".into()));
+        }
+        // TS: lib/github.ts:148,180. The default CORS mode refuses credentials in Location.
+        if !to.username().is_empty() || !to.password().unwrap_or_default().is_empty() {
+            return Err(Failure::Network(format!("credentials in {} redirect location", res.status)));
         }
         redirects += 1;
         let post = request.method == "POST";
@@ -541,15 +548,13 @@ pub fn gh(out: &Outbound, path: &str, auth: &str, init: Init) -> Result<Value, G
     if let Some(body) = init.body.filter(|b| truthy(Some(b))) {
         request = request.header("content-type", "application/json").body(body.to_string());
     }
-    let res = fetch(out, request).map_err(|e| GhError::Thrown(e.to_string()))?;
-    let path = path.split('?').next().unwrap_or_default();
+    let route = Url::parse(&url).ok();
+    let path = route.as_ref().map_or("<invalid route>", Url::path);
+    let res = fetch(out, request).map_err(|e| GhError::Thrown(format!("GitHub request to {path}: {e}")))?;
     if !res.ok() {
-        let detail = res.text();
-        let detail = if detail.is_empty() { String::new() } else { format!(": {}", js_slice(&detail, 200)) };
-        return Err(GhError::GitHub {
-            status: res.status,
-            message: format!("GitHub said {} to {path}{detail}", res.status),
-        });
+        // TS adds the body to its internal exception. The caller sees the same Server Error,
+        // but the core logs this exception, so keep only the status and route.
+        return Err(GhError::GitHub { status: res.status, message: format!("GitHub said {} to {path}", res.status) });
     }
     // `res.json()` throws a SyntaxError on what is not JSON.
     res.json().ok_or_else(|| GhError::Thrown(format!("GitHub's answer to {path} is not JSON")))
