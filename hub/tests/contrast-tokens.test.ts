@@ -111,8 +111,10 @@ const pairs: Pair[] = [
   ['foreground', 'raised', TEXT],
   // The main button and the unread badge: white on the orange fill.
   ['primary-foreground', 'primary-fill', TEXT],
-  // Checked boxes, radios and switches: ink fill, the tick or thumb in the page colour.
+  // Checked boxes, radios and switches: ink fill, the tick or thumb in the page colour. BlockNote's file panel
+  // button fills with --primary and index.css gives its label the page colour too (.bn-button.bg-primary).
   ['background', 'foreground', TEXT],
+  ['background', 'primary', TEXT],
   ['sidebar-primary-foreground', 'sidebar-primary', TEXT],
   ['sidebar-foreground', 'sidebar', TEXT],
   ['sidebar-accent-foreground', 'sidebar', TEXT, [['sidebar-accent', 1]]],
@@ -121,6 +123,9 @@ const pairs: Pair[] = [
     [`${n}-fg`, `${n}-bg`, TEXT],
     [`${n}-fg`, 'background', TEXT],
   ]),
+  // The destructive button (Delete, Disconnect, Remove, Leave) on a dialog footer or a menu, hovered.
+  ['danger-fg', 'raised', TEXT, [['danger-bg', 0.8]]],
+  ['danger-fg', 'popover', TEXT, [['danger-bg', 0.8]]],
   ...['backlog', 'todo', 'progress', 'review', 'done', 'blocked', 'info'].map((n): Pair => [`status-${n}-fg`, `status-${n}-bg`, TEXT]),
   ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
   // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.
@@ -177,8 +182,8 @@ describe('where the unread badge and filled controls take their colour', () => {
   });
 });
 
-// A className that fills with --primary and puts white on it cannot be right in dark mode: --primary is the
-// light accent that text needs. Fills use --primary-fill, the darker one made for white text.
+// A className that fills with --primary and puts white on it cannot be right in dark mode: --primary is ink,
+// near white there. Orange fills under white text use --primary-fill.
 function sources(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
     const path = join(dir, name);

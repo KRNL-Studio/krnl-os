@@ -393,6 +393,9 @@
   --glow: rgb(255 125 74 / 0.2);
 }
 
+/* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
+.bn-button.bg-primary { color: var(--background); }
+
 @layer base {
   * {
     @apply border-border outline-ring;
