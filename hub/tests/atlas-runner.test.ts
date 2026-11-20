@@ -174,6 +174,20 @@ test('whether the systemd scope tests run here', () => {
   if (process.env.ATLAS_REQUIRE_SCOPES) expect(scopes, noScopes).toBe(true);
 });
 
+test('a run that prints its token or the device key sends neither up in its output (KOB-401)', async () => {
+  const hub = await fakeHub();
+  // The agent reads the key from the config beside it, as any program on the device can, and prints both between colour codes.
+  const { code, log } = await runChild(hub.url, (dir) => `import fs from 'node:fs';
+const key = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(dir, 'agent.json'))}, 'utf8')).key;
+const token = process.env.ATLAS_RUN_TOKEN;
+process.stdout.write('token=' + token.slice(0, 5) + '\\u001b[31m' + token.slice(5) + ' key=' + key + ' again ' + token + '\\n');
+`);
+  expect(code, log).toBe(0);
+  const tails = hub.calls.filter((c) => c.action === 'run_update' && typeof c.args.tail === 'string').map((c) => c.args.tail as string);
+  expect(tails.at(-1)).toBe('token=[redacted] key=[redacted] again [redacted]');
+  for (const tail of tails) expect(tail).not.toMatch(/atlasrun_the-run-token|atlas_device-key/);
+});
+
 test('a sealed run gets its token, not the device key; a quiet run gets heartbeats; the last report lets go', async () => {
   const hub = await fakeHub();
   const { code, log, env } = await runOnce(hub.url, 1200);
