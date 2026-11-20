@@ -4,10 +4,10 @@
 //! reads. Archiving stays the step that can be undone. `channels:remove` deletes a channel through
 //! `delete_forever_for` here, and the agent API's delete_forever through it and `remove_many_for`.
 //!
-//! Two things a project's rule reads are tables the core does not have yet: what's true?'s links
-//! (`whatsTrueLinks`, read by `link_of` from the rows krnl-import kept aside) and the changes on their way
-//! to what changed? (`releaseSends`, which no export carries, read by `sending`). A project's own what
-//! changed? fields are read as today's backend reads them.
+//! Two things a project's rule reads: what's true?'s links (`whatsTrueLinks`, a table the core does not
+//! have yet, read by `link_of` from the rows krnl-import kept aside) and the changes on their way to what
+//! changed? (`releaseSends`, read by github_store.rs `sending`). A project's own what changed? fields are
+//! read as today's backend reads them.
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
@@ -223,13 +223,6 @@ pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
 /// token (tracked).
 fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
     super::whats_true::link_of(r, str_of(project, "workspaceId"), id_of(project))
-}
-
-/// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23
-/// sending. The core has no `releaseSends` table yet, and an export does not carry its rows, so krnl-import
-/// keeps none aside: nothing is on its way here. It comes with Releases.
-fn sending(_: &Read, _project_id: &str) -> AppResult<Option<f64>> {
-    Ok(None)
 }
 
 /// A lease (`{ until }`) that has not run out.
@@ -534,7 +527,7 @@ fn delete_allowed(
         let project = &item.row;
         // Unlinking a product does not stop a change GitHub sent it a moment before, and it must not reach
         // what changed? once the project is going. Its links are gone by now, so nothing new starts.
-        let until = if truthy(project.get("deletingAt")) { None } else { sending(w, project_id)? };
+        let until = if truthy(project.get("deletingAt")) { None } else { super::github_store::sending(w, project_id)? };
         let left = until.map_or(0.0, |until| until - now_ms());
         if left > 0.0 {
             let minutes = (left / 60_000.0).ceil();

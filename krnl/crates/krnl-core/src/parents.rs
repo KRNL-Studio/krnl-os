@@ -79,13 +79,7 @@ pub fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
 /// APP_NUMBERS), so an id kept aside for one can be checked as an id of that table. The editor's copy of a page
 /// is left out: it is the page's, found by the page's id, and never a parent. The core's own tables have
 /// `Table::number`.
-pub static NUMBERS: &[(&str, u32)] = &[
-    ("githubRepos", 10181),
-    ("changelogEntries", 10184),
-    ("whatsTrueLinks", 10360),
-    ("githubLinks", 10182),
-    ("releaseFeeds", 10260),
-];
+pub static NUMBERS: &[(&str, u32)] = &[("whatsTrueLinks", 10360)];
 
 /// The number today's backend gives `table`, by its name: the core's, or one of NUMBERS.
 pub fn number_of(table: &str) -> Option<u32> {
