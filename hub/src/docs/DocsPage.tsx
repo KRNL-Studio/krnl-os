@@ -17,7 +17,9 @@ import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
 import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
 import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
 import { ImportDocument } from '@/knowledge/ImportDocument';
-import { PageHeader } from '@/shell/PageHeader';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Card } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
 import { homeCrumb } from '@/shell/crumbs';
 import {
   DropdownMenu,
@@ -129,7 +131,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                   <DropdownMenuLabel>Document</DropdownMenuLabel>
                   {Object.entries(templates).map(([value, item]) => (
                     <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
-                      <FileText className="text-room-docs" />
+                      <FileText />
                       {item.label}
                     </DropdownMenuItem>
                   ))}
@@ -138,11 +140,11 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                 <DropdownMenuGroup>
                   <DropdownMenuLabel>Database</DropdownMenuLabel>
                   <DropdownMenuItem onClick={() => void newDatabase()}>
-                    <Database className="text-room-docs" />
+                    <Database />
                     Empty database
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => void newDatabase(true)}>
-                    <Database className="text-room-docs" />
+                    <Database />
                     From a Google Sheet
                   </DropdownMenuItem>
                 </DropdownMenuGroup>
@@ -332,10 +334,7 @@ function FilterPanel({
   onArchived: (value: boolean) => void;
 }) {
   return (
-    <div
-      id="document-filters"
-      className="flex flex-wrap items-center gap-3 rounded-lg border border-border/70 bg-card p-3"
-    >
+    <Card id="document-filters" className="flex flex-wrap items-center gap-3 p-3">
       <FilterSelect
         label="Type"
         value={typeFilter}
@@ -361,7 +360,7 @@ function FilterPanel({
         <Switch checked={archived} onCheckedChange={onArchived} aria-label="Show archived" />
         Show archived
       </label>
-    </div>
+    </Card>
   );
 }
 
@@ -446,7 +445,7 @@ function SearchResults({
               : 'Continue to the next page to search more.'}
           </Empty>
         ) : (
-          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+          <Card variant="list" render={<ul />}>
             {page.page.map((hit) => {
               const project = projects.find((p) => p.project._id === hit.projectId)?.project;
               return (
@@ -456,14 +455,14 @@ function SearchResults({
                     className="block px-4 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span className="text-xs text-muted-foreground">{HIT_LABEL[hit.type] ?? hit.type}</span>
-                    <span className="block break-words font-medium">{hit.title}</span>
+                    <span className="block break-words text-base font-medium">{hit.title}</span>
                     <span className="line-clamp-2 break-words text-base text-muted-foreground">{hit.snippet}</span>
                     <PlaceLine projectName={project?.name} folders={folders} folderId={hit.folderId} />
                   </Link>
                 </li>
               );
             })}
-          </ul>
+          </Card>
         )}
       </div>
       {page?.truncated && (
@@ -497,16 +496,6 @@ const HIT_LABEL: Record<string, string> = {
   message: 'Message',
   board: 'Board',
 };
-
-function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
-  return (
-    <div className="py-12">
-      <h2 className="text-md font-medium">{title}</h2>
-      {children && <p className="mt-2 max-w-sm text-base text-muted-foreground">{children}</p>}
-      {action && <div className="mt-4">{action}</div>}
-    </div>
-  );
-}
 
 /**
  * The Tree view. At a project's root (no filter) it lists the project's folders, then the pages
@@ -567,7 +556,7 @@ function TreeLibrary({
       {folders.length > 0 && (
         <section aria-label="Folders">
           <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Folders</h2>
-          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+          <Card variant="list" render={<ul />}>
             {folders.map((folder) => (
               <li key={folder._id}>
                 <Link
@@ -576,14 +565,14 @@ function TreeLibrary({
                 >
                   <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex min-w-0 flex-1 items-center gap-2">
-                    <span className="truncate font-medium">{folder.name}</span>
+                    <span className="truncate text-base font-medium">{folder.name}</span>
                     {folder.restrictedTo && <FolderLock own />}
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground">{countIn(folder._id)}</span>
                 </Link>
               </li>
             ))}
-          </ul>
+          </Card>
         </section>
       )}
       <section aria-label={root && folders.length ? 'Not in a folder' : 'Pages and databases'}>
@@ -663,7 +652,9 @@ function DocList({
   // Ticking several pages and databases to move, archive, restore or delete them together (KOB-146).
   const showDatabases = databases.length > 0 && !previous.length;
   const tickable = [
-    ...(showDatabases ? databases.map((d) => ({ kind: 'database' as const, id: d._id, name: d.name, archived: false })) : []),
+    ...(showDatabases
+      ? databases.map((d) => ({ kind: 'database' as const, id: d._id, name: d.name, archived: false }))
+      : []),
     ...docs.map((d) => ({ kind: 'doc' as const, id: d._id, name: d.title || 'Untitled', archived: !!d.archived })),
   ];
   const order: string[] = tickable.map((t) => t.id);
@@ -706,9 +697,9 @@ function DocList({
             {doc.icon ?? <FileText className="size-5 text-muted-foreground" />}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="doc-library-title block truncate font-medium">{doc.title}</span>
+            <span className="doc-library-title block truncate text-base font-medium">{doc.title}</span>
             {(doc.excerpt || doc.markdown) && (
-              <span className="doc-library-excerpt mt-0.5 line-clamp-1 block text-base text-muted-foreground">
+              <span className="doc-library-excerpt mt-0.5 line-clamp-1 text-base text-muted-foreground">
                 {doc.excerpt ?? doc.markdown.replace(/[#>*_`]/g, '').slice(0, 160)}
               </span>
             )}
@@ -785,10 +776,7 @@ function DocList({
                 : 'Create a document or import a Markdown or JSON file.'}
           </Empty>
         ) : docs.length || showDatabases ? (
-          <ul
-            className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card"
-            data-selecting={checked.size ? '' : undefined}
-          >
+          <Card variant="list" render={<ul />} data-selecting={checked.size ? '' : undefined}>
             {showDatabases &&
               databases.map((d) => (
                 <li key={d._id} className="relative" data-select-row>
@@ -797,17 +785,19 @@ function DocList({
                     to={`${base}/databases/${d._id}`}
                     onFocus={() => void import('@/databases/DatabasePage')}
                     className={cn(
-                      'flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
+                      'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
                       canEdit ? 'pl-9' : 'pl-2',
                     )}
                   >
                     <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
-                      {d.icon ?? <Database className="size-5 text-room-docs" />}
+                      {d.icon ?? <Database className="size-5 text-muted-foreground" />}
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{d.name}</span>
-                      <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                        <span className="rounded-sm border px-1.5 py-px">Database</span>
+                      <span className="doc-library-title block truncate text-base font-medium">{d.name}</span>
+                      <span className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <Badge tone="neutral" variant="outline">
+                          Database
+                        </Badge>
                         <span>{d.rowCount.toLocaleString('en-IN')} rows</span>
                       </span>
                       {!root && (
@@ -822,7 +812,7 @@ function DocList({
                 </li>
               ))}
             {(roots.length ? roots : docs).map((doc) => renderDoc(doc))}
-          </ul>
+          </Card>
         ) : null}
       </div>
       {chosen.length > 0 && (
