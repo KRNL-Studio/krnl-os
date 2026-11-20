@@ -44,6 +44,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { bulkBatches, type BulkEdit } from './bulk';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
+import { useLastDatabaseChange } from './lastChange';
 import {
   groupId,
   localDay,
@@ -564,7 +565,6 @@ export function DatabaseView({
   const [peekId, setPeekId] = useState<Id<'databaseRows'> | null>(null);
   const [matched, setMatched] = useState<number>();
   const rowQueue = useRef(new Map<string, Promise<{ batchId: string }>>());
-  const [lastBatch, setLastBatch] = useState<string>();
   const [confirmSave, setConfirmSave] = useState(false);
   const { getAccessToken } = useAuth();
   const ensurePage = useMutation(api.databases.ensurePage);
@@ -576,6 +576,7 @@ export function DatabaseView({
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
   const w = useWorkspace();
+  const { batch: lastBatch, remember: setLastBatch, forget } = useLastDatabaseChange(databaseId, w.me._id);
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
   // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
@@ -752,6 +753,7 @@ export function DatabaseView({
       cursor = result.cursor ?? undefined;
       conflicts += result.conflicts;
     } while (cursor);
+    forget(batchId);
     toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Undone');
   };
   // Bulk actions on checked rows: one batch, so Undo reverts the whole action.
@@ -890,7 +892,6 @@ export function DatabaseView({
                     if (!lastBatch) return;
                     try {
                       await undoBatch(lastBatch);
-                      setLastBatch(undefined);
                     } catch (e) {
                       toast.error(errorText(e));
                     }
