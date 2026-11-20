@@ -19,6 +19,7 @@ import { errorText } from '@/lib/errors';
 import { templates, statuses } from '@/knowledge/templates';
 import { shownStatus } from '../../shared/knowledgeStatus';
 import { composing } from '@/lib/keys';
+import { Avatar } from '@/shell/Avatar';
 
 type Status = NonNullable<Doc<'docs'>['status']>;
 type DocType = keyof typeof templates;
@@ -191,12 +192,7 @@ export function DocProperties({
       {ownerName && (
         <Field label="Owner">
           <span className="inline-flex items-center gap-1.5 text-foreground">
-            <span
-              aria-hidden
-              className="grid size-[18px] place-items-center rounded-full bg-ink-200 text-3xs leading-none font-semibold text-ink-800"
-            >
-              {ownerName.slice(0, 1).toUpperCase()}
-            </span>
+            <Avatar name={ownerName} size={18} />
             {ownerName}
           </span>
         </Field>
