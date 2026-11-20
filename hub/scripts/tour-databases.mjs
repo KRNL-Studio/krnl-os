@@ -516,7 +516,9 @@ try {
       await page.keyboard.press('Escape');
       await actions('Manage view');
       await shot('menu', 'manage-view');
-      await page.getByLabel('Duplicate view visibility', { exact: true }).selectOption('personal');
+      // The system Select: open it, then choose (selectOption works on a native select only).
+      await page.getByLabel('Duplicate view visibility', { exact: true }).click();
+      await page.getByRole('option', { name: 'Personal', exact: true }).click();
       await page.getByRole('button', { name: 'Duplicate view', exact: true }).click();
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       await settle();
@@ -755,7 +757,8 @@ try {
       await close();
       await page.getByRole('button', { name: 'Database actions', exact: true }).click();
       await page.getByRole('menuitem', { name: 'Forms', exact: true }).click();
-      await page.getByLabel('Choose a form', { exact: true }).selectOption(formId);
+      await page.getByLabel('Choose a form', { exact: true }).click();
+      await page.getByRole('option', { name: 'Let’s work together', exact: true }).click();
       await page.getByLabel('Question 1 label', { exact: true }).waitFor();
       await shot('form', 'builder');
       await close();

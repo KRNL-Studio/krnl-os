@@ -164,12 +164,29 @@ try {
   await clickChip(1, 'link');
   await expect(page.locator('#location')).toHaveText('/rows/target-0');
   await page.screenshot({ path: '/tmp/atlas-relations-canvas.png' });
+  // The last row: scrolled to the end, the canvas ends where the rows end, and stays there for 2 s (painting never
+  // grows it past them, and nothing is cut off under it).
+  await tree.evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+  const ends = () =>
+    page.evaluate(() => {
+      const canvas = document.querySelector('.db-grid-canvas');
+      return { canvas: Math.round(canvas.getBoundingClientRect().bottom), rows: Math.round(canvas.parentElement.getBoundingClientRect().bottom) };
+    });
+  await expect.poll(async () => { const e = await ends(); return e.canvas - e.rows; }).toBe(0);
+  const settled = await ends();
+  await page.waitForTimeout(2000);
+  expect(await ends()).toEqual(settled);
+  // At phone width the rows are a list of cards, one button per row with its fields, and no canvas.
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(surface).toBeVisible();
+  const cards = page.getByRole('list', { name: 'Database rows' });
+  await expect(cards).toBeVisible();
+  await expect(page.locator('.db-grid-canvas')).toHaveCount(0);
+  await expect(cards.getByRole('listitem').first()).toContainText('Lead 0');
+  await expect(cards.getByRole('listitem').first()).toContainText('Error: Division by zero');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(errors).toEqual([]);
   console.log(
-    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas, nested collapse/context with relation links/errors and phone overflow.',
+    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas, nested collapse/context with relation links/errors, the last row, and the phone card list.',
   );
 } finally {
   await browser?.close();

@@ -394,8 +394,10 @@ try {
   await page.getByRole('button', { name: 'Database actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByRole('button', { name: 'Add sort', exact: true }).click();
-  await page.getByLabel('Sort 1 property', { exact: true }).selectOption('amount');
-  await page.getByLabel('Sort 1 direction', { exact: true }).selectOption('desc');
+  // The sort's property is a menu and its direction two buttons (selectOption works on a native select only).
+  await page.getByLabel('Sort 1 property', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Amount', exact: true }).click();
+  await page.getByRole('group', { name: 'Sort 1 direction', exact: true }).getByRole('button', { name: 'High to low' }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('[data-cell="0:0"]')?.textContent?.includes('Lead 09999'));
@@ -521,7 +523,8 @@ try {
   await firstCombined.locator(`[role="gridcell"][id$="-${combinedRows.ids[1]}-title"]`).waitFor();
   await firstCombined.getByRole('button', { name: 'Database actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
-  await page.getByLabel('Sort 1 property', { exact: true }).selectOption('count');
+  await page.getByLabel('Sort 1 property', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Count', exact: true }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('.db-linked-view')?.textContent.includes('Combined child'));
