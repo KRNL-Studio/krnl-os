@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
 import type { FunctionReturnType } from 'convex/server';
@@ -30,11 +30,14 @@ export function WorkQueue({
   issues,
   canEdit,
   base,
+  top,
 }: {
   projectId: Id<'projects'>;
   issues: IssueRow[];
   canEdit: boolean;
   base: string;
+  /** Shown first in the queue's own scroll, so it scrolls away with the rest. */
+  top?: ReactNode;
 }) {
   const w = useWorkspace();
   const data = useQuery(api.workQueue.list, { projectId });
@@ -60,8 +63,10 @@ export function WorkQueue({
   );
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-4 text-base md:p-6">
-      <div className="mx-auto max-w-4xl space-y-5">
+    <div className="min-h-0 flex-1 overflow-auto text-base">
+      {top}
+      {/* Content-box keeps the padding outside the 4xl measure, where it was when the scroll box held it. */}
+      <div className="mx-auto box-content max-w-4xl space-y-5 p-4 md:p-6">
         <div>
           <h2 className="text-md font-semibold">Work queue</h2>
           <p className="text-base text-muted-foreground">

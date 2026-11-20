@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState, type RefObject } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -41,9 +41,11 @@ export function DeleteManyDialog({
   onDeleted?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  // Cancel takes the focus first, not the count field: Enter or a stray key never starts a delete.
+  const cancel = useRef<HTMLButtonElement>(null);
   return (
     <AlertDialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
-      <AlertDialogContent className="sm:max-w-md">
+      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
         {open && (
           <Confirm
             workspaceId={workspaceId}
@@ -51,6 +53,7 @@ export function DeleteManyDialog({
             nameOf={nameOf}
             busy={busy}
             setBusy={setBusy}
+            cancelRef={cancel}
             onDeleted={() => {
               onOpenChange(false);
               onDeleted?.();
@@ -69,6 +72,7 @@ function Confirm({
   busy,
   setBusy,
   onDeleted,
+  cancelRef,
 }: {
   workspaceId: Id<'workspaces'>;
   targets: DeleteTarget[];
@@ -76,6 +80,7 @@ function Confirm({
   busy: boolean;
   setBusy: (busy: boolean) => void;
   onDeleted: () => void;
+  cancelRef: RefObject<HTMLButtonElement | null>;
 }) {
   // The ones chosen when it opened: a list that changes underneath does not change what is being confirmed.
   const [targets] = useState(chosen);
@@ -85,13 +90,6 @@ function Confirm({
   const [error, setError] = useState('');
   const what = countOf(targets);
 
-  if (preview === undefined)
-    return (
-      <AlertDialogHeader>
-        <AlertDialogTitle>Delete {what} forever</AlertDialogTitle>
-        <AlertDialogDescription>Counting what goes with them…</AlertDialogDescription>
-      </AlertDialogHeader>
-    );
   const items = preview?.items ?? [];
   const going = items.filter((i) => !i.refused);
   const staying = items.filter((i) => i.refused);
@@ -117,12 +115,19 @@ function Confirm({
     }
   };
 
+  // One form while the count loads and after, so Cancel is the same button and keeps the focus it opened with.
   return (
     <form onSubmit={submit} className="grid gap-4">
       <AlertDialogHeader>
-        <AlertDialogTitle>Delete {what} forever?</AlertDialogTitle>
+        <AlertDialogTitle>
+          Delete {what} forever{preview === undefined ? '' : '?'}
+        </AlertDialogTitle>
         <AlertDialogDescription>
-          {going.length ? 'This cannot be undone. Archiving can, if you are not sure.' : 'None of these can be deleted for good by you.'}
+          {preview === undefined
+            ? 'Counting what goes with them…'
+            : going.length
+              ? 'This cannot be undone. Archiving can, if you are not sure.'
+              : 'None of these can be deleted for good by you.'}
         </AlertDialogDescription>
       </AlertDialogHeader>
       {going.length > 0 && (
@@ -167,7 +172,6 @@ function Confirm({
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             disabled={busy}
-            autoFocus
           />
         </div>
       )}
@@ -177,8 +181,8 @@ function Confirm({
         </p>
       )}
       <AlertDialogFooter>
-        <AlertDialogCancel type="button" disabled={busy}>
-          {going.length ? 'Cancel' : 'Close'}
+        <AlertDialogCancel ref={cancelRef} type="button" disabled={busy}>
+          {going.length || preview === undefined ? 'Cancel' : 'Close'}
         </AlertDialogCancel>
         {going.length > 0 && (
           <Button type="submit" variant="destructive" disabled={!matches || busy}>

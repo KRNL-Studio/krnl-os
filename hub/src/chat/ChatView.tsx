@@ -163,7 +163,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
             <p className="py-2 text-center text-xs">Loading…</p>
           ) : status === 'Exhausted' && results.length > 0 ? (
             <div className="px-2 pt-8 pb-4">
-              <span className="flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+              <span className="flex size-11 items-center justify-center rounded-2xl bg-muted text-muted-foreground" aria-hidden>
                 <Hash className="size-5" />
               </span>
               <p className="mt-3 font-display text-xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
@@ -199,7 +199,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           })}
         {status === 'Exhausted' && results.length === 0 && (
           <div className="mx-auto max-w-sm px-4 py-16 text-center">
-            <span className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+            <span className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-muted text-muted-foreground" aria-hidden>
               <Hash className="size-5" />
             </span>
             <p className="mt-3 font-display text-lg font-bold tracking-[-0.02em]">#{info?.channel.name} is quiet</p>

@@ -8,6 +8,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const bar = (label) => page.getByRole('toolbar', { name: label });
   const tick = (name) => page.getByRole('checkbox', { name: `Select ${name}` }).click();
   const doc = async (id) => (await rpc('query', 'docs:get', { docId: id }))?.doc ?? null;
+  /** Waits for `locator` to hold the focus: a dialog moves it on the next frame. */
+  const focused = async (locator, what) => {
+    for (let i = 0; i < 40; i++) {
+      if (await locator.evaluate((el) => el === document.activeElement).catch(() => false)) return;
+      await page.waitForTimeout(50);
+    }
+    const now = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120) ?? 'nothing');
+    throw new Error(`${what} does not have the focus; ${now} has it`);
+  };
 
   const folder = `Bulk HR ${stamp}`;
   const folderId = await rpc('mutation', 'folders:create', { projectId, name: folder });
@@ -60,9 +69,19 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await archive.getByRole('button', { name: `Select all ${shown}` }).click();
   await archive.getByText(`${shown} selected`).waitFor();
   await shot('bulk-archive-all');
-  await archive.getByRole('button', { name: 'Delete forever' }).click();
+  const deleteChosen = archive.getByRole('button', { name: 'Delete forever' });
+  await deleteChosen.click();
   const dialog = page.getByRole('alertdialog').filter({ hasText: 'forever?' });
   await dialog.getByText(`Delete ${shown} ${shown === 1 ? 'page' : 'pages'} forever?`).waitFor();
+  // Cancel has the focus, not the count field; Escape cancels, nothing goes, and the focus is back on Delete forever.
+  await focused(dialog.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+  for (const id of [ids[0], ids[1], ids[3]]) if (!(await doc(id))) throw new Error(`docs:get: Escape deleted ${id}`);
+  await focused(deleteChosen, 'Delete forever, after Escape');
+  await deleteChosen.click();
+  await dialog.getByText(`Delete ${shown} ${shown === 1 ? 'page' : 'pages'} forever?`).waitFor();
+  await focused(dialog.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
   await dialog.getByText(`“${names[0]}”`, { exact: false }).waitFor();
   const confirm = dialog.getByRole('button', { name: 'Delete forever' });
   if (await confirm.isEnabled()) throw new Error('Delete forever is pressable before the count is typed');

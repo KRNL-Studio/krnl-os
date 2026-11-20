@@ -103,7 +103,7 @@ export function ChangelogPage() {
               <li key={e._id} className="animate-rise">
                 <article aria-labelledby={`release-${e._id}`}>
                   <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <h2 id={`release-${e._id}`} className="text-md font-semibold">
+                    <h2 id={`release-${e._id}`} className="text-lg font-semibold">
                       {e.name}
                     </h2>
                     {e.name !== e.tag && <span className="font-mono text-xs text-muted-foreground">{e.tag}</span>}
@@ -140,7 +140,11 @@ export function ChangelogPage() {
                   )}
                   {e.notes.trim() && (
                     <Card variant="padded" className="mt-3">
-                      <Markdown body={e.notes} className="text-sm" />
+                      {/* The notes' own headings are body size and semibold, a step below the release's name. */}
+                      <Markdown
+                        body={e.notes}
+                        className="text-sm [&_h1]:text-[1em]! [&_h2]:text-[1em]! [&_h3]:text-[1em]!"
+                      />
                     </Card>
                   )}
                 </article>

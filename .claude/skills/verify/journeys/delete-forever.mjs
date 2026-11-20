@@ -19,9 +19,21 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const ask = page.getByRole('alertdialog');
   const noSideways = async (where) =>
     assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)) <= 1, `${where} scrolls sideways`);
-  /** Types the name the dialog asks for and deletes, then waits for the dialog to close. */
-  const confirm = async (name, picture) => {
+  /** Waits for `locator` to hold the focus: the dialog moves it on the next frame. */
+  const focused = async (locator, what) => {
+    for (let i = 0; i < 40; i++) {
+      if (await locator.evaluate((el) => el === document.activeElement).catch(() => false)) return;
+      await page.waitForTimeout(50);
+    }
+    const now = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120) ?? 'nothing');
+    assert.fail(`${what} does not have the focus; ${now} has it`);
+  };
+  /** Types the name the dialog asks for and deletes, then waits for the dialog to close. `opened` is false when
+   * something was already done inside the question, so where the focus is now says nothing about how it opened. */
+  const confirm = async (name, picture, opened = true) => {
     await ask.getByText('What goes with it').waitFor();
+    // Cancel comes first, not the name field, and keeps the focus once the count is in.
+    if (opened) await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
     await ask.getByLabel(`Type ${name} to confirm`).fill(name);
     await noSideways('the delete dialog');
     const button = ask.getByRole('button', { name: 'Delete forever' });
@@ -112,7 +124,16 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const { id: issueId, key } = await rpc('mutation', 'issues:create', { projectId, title: 'Book the hall' });
   await page.goto(url(`${base}/issues/${issueId}`));
   await settle();
-  await page.getByRole('button', { name: 'Delete issue' }).click();
+  const deleteIssue = page.getByRole('button', { name: 'Delete issue' });
+  await deleteIssue.click();
+  // Escape is Cancel: the question closes, nothing goes, and the focus is back on what opened it.
+  await ask.getByText('What goes with it').waitFor();
+  await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
+  await page.keyboard.press('Escape');
+  await ask.waitFor({ state: 'detached' });
+  assert.notEqual(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'Escape deleted the issue');
+  await focused(deleteIssue, 'Delete issue, after Escape');
+  await deleteIssue.click();
   await confirm(key);
   await page.waitForURL((u) => !u.pathname.endsWith(issueId));
   assert.equal(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'the issue is still there');
@@ -132,6 +153,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await shot(`settings-archive${tag}`);
   await main.getByRole('button', { name: 'Delete Spare forever' }).click();
   await ask.getByText('Keep its docs, databases and boards').waitFor();
+  await ask.getByText('What goes with it').waitFor();
+  await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
   await ask.getByLabel('Move them to').selectOption({ label: 'Plans' });
   await shot(`delete-project-move${tag}`);
   await ask.getByRole('button', { name: 'Move them' }).click();
@@ -142,7 +165,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   }
   await ask.getByRole('status').filter({ hasText: 'Moved to Plans, in a folder named Spare.' }).waitFor();
   assert.equal(await ask.getByRole('button', { name: 'Move them' }).count(), 0, 'a finished move offers itself again');
-  await confirm('Spare', 'delete-project-dialog');
+  await confirm('Spare', 'delete-project-dialog', false);
   for (let i = 0; i < 50; i++) {
     const left = (await rpc('query', 'workspaces:get', { workspaceId })).projects.some((p) => p.project._id === spare);
     if (!left) break;

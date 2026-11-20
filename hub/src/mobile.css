@@ -27,6 +27,8 @@
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
   /* A list row's tick box has no label around it, so the box itself is the target. */
   input.select-check { width: 24px; height: 24px; }
+  /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
+  .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
 

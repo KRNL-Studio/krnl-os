@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import type { FunctionArgs } from 'convex/server';
 import { toast } from 'sonner';
@@ -42,6 +42,8 @@ export function DeleteForeverDialog({
   before?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
+  // Cancel takes the focus first, not the name field: Enter or a stray key never starts a delete.
+  const cancel = useRef<HTMLButtonElement>(null);
   return (
     <AlertDialog
       open={open}
@@ -49,7 +51,7 @@ export function DeleteForeverDialog({
         if (!busy) onOpenChange(next);
       }}
     >
-      <AlertDialogContent className="sm:max-w-md">
+      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
         {open && (
           <Confirm
             target={target}
@@ -58,6 +60,7 @@ export function DeleteForeverDialog({
             setBusy={setBusy}
             onDeleting={onDeleting}
             onCancel={() => onOpenChange(false)}
+            cancelRef={cancel}
             onDeleted={() => {
               onOpenChange(false);
               onDeleted?.();
@@ -77,6 +80,7 @@ function Confirm({
   onDeleting,
   onCancel,
   onDeleted,
+  cancelRef,
 }: {
   target: DeleteTarget;
   before?: ReactNode;
@@ -85,42 +89,20 @@ function Confirm({
   onDeleting?: (going: boolean) => void;
   onCancel: () => void;
   onDeleted: () => void;
+  cancelRef: RefObject<HTMLButtonElement | null>;
 }) {
   const preview = useQuery(api.deleteForever.whatGoes, { target });
   const remove = useMutation(api.deleteForever.remove);
   const [typed, setTyped] = useState('');
   const [error, setError] = useState('');
 
-  if (preview === undefined)
-    return (
-      <AlertDialogHeader>
-        <AlertDialogTitle>Delete forever</AlertDialogTitle>
-        <AlertDialogDescription>Counting what goes with it…</AlertDialogDescription>
-      </AlertDialogHeader>
-    );
-  if (preview === null)
-    return (
-      <>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Delete forever</AlertDialogTitle>
-          <AlertDialogDescription>
-            {busy ? 'Deleting…' : 'It has gone already, or you cannot see it.'}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <Button variant="outline" onClick={onCancel}>
-            Close
-          </Button>
-        </AlertDialogFooter>
-      </>
-    );
-
-  const { name, refused, goes, files, more, pages, stays, deleting } = preview;
-  const matches = typed.trim() === name.trim();
+  const name = preview?.name ?? '';
+  const refused = preview?.refused;
+  const matches = !!preview && typed.trim() === name.trim();
   // A project already being deleted: still going (the server refuses to start it twice), or stopped part way, when
   // confirming carries it on.
-  const going = deleting && !!refused;
-  const resuming = deleting && !refused;
+  const going = !!preview?.deleting && !!refused;
+  const resuming = !!preview?.deleting && !refused;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matches || busy) return;
@@ -139,28 +121,38 @@ function Confirm({
     }
   };
 
+  // One form whatever the preview says, so Cancel is the same button while it loads and after: it has the focus from
+  // the moment the question opens.
   return (
     <form onSubmit={submit} className="grid gap-4">
       <AlertDialogHeader>
         <AlertDialogTitle className="break-words">
-          {going
-            ? `“${name}” is being deleted for good`
-            : resuming
-              ? `Finish deleting “${name}”?`
-              : `Delete “${name}” forever?`}
+          {!preview
+            ? 'Delete forever'
+            : going
+              ? `“${name}” is being deleted for good`
+              : resuming
+                ? `Finish deleting “${name}”?`
+                : `Delete “${name}” forever?`}
         </AlertDialogTitle>
         <AlertDialogDescription>
-          {going
-            ? 'It carries on by itself, and cannot be stopped or undone.'
-            : resuming
-              ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
-              : refused
-                ? 'You cannot delete this for good.'
-                : 'This cannot be undone. Archiving can, if you are not sure.'}
+          {preview === undefined
+            ? 'Counting what goes with it…'
+            : preview === null
+              ? busy
+                ? 'Deleting…'
+                : 'It has gone already, or you cannot see it.'
+              : going
+                ? 'It carries on by itself, and cannot be stopped or undone.'
+                : resuming
+                  ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
+                  : refused
+                    ? 'You cannot delete this for good.'
+                    : 'This cannot be undone. Archiving can, if you are not sure.'}
         </AlertDialogDescription>
       </AlertDialogHeader>
-      {before}
-      {going ? null : refused ? (
+      {preview && before}
+      {!preview || going ? null : refused ? (
         <p role="alert" className="text-sm text-destructive">
           {refused}
         </p>
@@ -168,38 +160,38 @@ function Confirm({
         <>
           <div className="grid gap-1.5 text-sm">
             <p className="font-medium">{resuming ? 'What is left' : 'What goes with it'}</p>
-            {goes.length || files ? (
+            {preview.goes.length || preview.files ? (
               <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
-                {goes.map((g) => (
+                {preview.goes.map((g) => (
                   <li key={g.words}>
                     {g.count} {g.words}
                   </li>
                 ))}
-                {files > 0 && (
+                {preview.files > 0 && (
                   <li>
-                    {files} {files === 1 ? 'file' : 'files'}
+                    {preview.files} {preview.files === 1 ? 'file' : 'files'}
                   </li>
                 )}
               </ul>
             ) : (
               <p className="text-muted-foreground">Nothing else.</p>
             )}
-            {more && (
+            {preview.more && (
               <p className="text-muted-foreground">
                 There is more than this. The count stops early on something this big.
               </p>
             )}
-            {pages.length > 0 && (
+            {preview.pages.length > 0 && (
               <p className="text-muted-foreground">
                 Pages beneath it include{' '}
-                {pages
+                {preview.pages
                   .slice(0, 5)
                   .map((p) => `“${p}”`)
                   .join(', ')}
                 .
               </p>
             )}
-            {stays.map((s) => (
+            {preview.stays.map((s) => (
               <p key={s} className="text-muted-foreground">
                 {s}
               </p>
@@ -226,10 +218,16 @@ function Confirm({
         </>
       )}
       <AlertDialogFooter>
-        <AlertDialogCancel type="button" disabled={busy}>
-          {refused ? 'Close' : 'Cancel'}
+        <AlertDialogCancel
+          ref={cancelRef}
+          type="button"
+          disabled={busy && !!preview}
+          // Gone already: Close shuts it straight away, even while a delete is still finishing.
+          onClick={preview === null ? onCancel : undefined}
+        >
+          {preview === null || refused ? 'Close' : 'Cancel'}
         </AlertDialogCancel>
-        {!refused && (
+        {preview && !refused && (
           <Button type="submit" variant="destructive" disabled={!matches || busy}>
             {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>

@@ -228,12 +228,12 @@ function ChannelTabs({
           </NavLink>
         ))}
       </nav>
+      {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
       {canAdd && (
         <Button variant="ghost" size="sm" aria-label="Channel" aria-haspopup="dialog" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
           <Plus /><span>Channel</span>
         </Button>
       )}
-      {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
       {projectId && here && here.name !== 'general' && (
         <FolderPicker projectId={projectId} value={here.folderId} disabled={!canFile} onChange={(to) => void fileItem('channel', here._id, to)} className="max-w-48 shrink-0 text-muted-foreground" />
       )}
