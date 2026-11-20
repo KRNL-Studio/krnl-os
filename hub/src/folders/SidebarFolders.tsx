@@ -5,7 +5,7 @@ import { ChevronRight, CircleDot, FileText, Database, Folder as FolderIcon, Fold
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { SidebarMenuSubButton, SidebarMenuSubItem } from '@/components/ui/sidebar';
-import { useWorkspace } from '@/shell/workspace';
+import { useProject, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { reveal } from '@/lib/reveal';
 import { FolderLock, FolderMenu, FolderNameDialog } from './FolderUI';
@@ -25,6 +25,7 @@ export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>;
   const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
   const w = useWorkspace();
+  const project = useProject(projectId);
   return (
     <>
       {tree.children().map((f) => (
@@ -32,7 +33,11 @@ export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>;
       ))}
       {canOrganise && (
         <SidebarMenuSubItem>
-          <SidebarMenuSubButton render={<button type="button" onClick={() => setAdding(true)} />} className="w-full">
+          {/* Every open project in the sidebar has one: its name says which project the folder goes in. */}
+          <SidebarMenuSubButton
+            render={<button type="button" aria-label={project ? `New folder in ${project.project.name}` : undefined} onClick={() => setAdding(true)} />}
+            className="w-full"
+          >
             <FolderPlus aria-hidden />
             <span>New folder</span>
           </SidebarMenuSubButton>
