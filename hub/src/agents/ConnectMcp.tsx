@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
-import { useAuth } from '@/auth';
+import { useAuth, type McpDecision, type McpHandoff } from '@/auth';
 import { Link, useLocation } from 'react-router';
 import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Loader2, Unplug, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
@@ -32,6 +32,7 @@ function McpFrame({ children, className }: { children: ReactNode; className?: st
   );
 }
 
+const REVIEW_ID = /^#review-mcp=([A-Za-z0-9_-]{43})$/;
 const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
 /** Whether `to` lets an agent do something `from` did not. */
 const widens = (from: Perms, to: Perms) => (Object.keys(from) as (keyof Perms)[]).some((k) => RANK[to[k]] > RANK[from[k]]);
@@ -50,8 +51,11 @@ function InvalidRequest() {
 
 export function McpSignIn() {
   const { search } = useLocation();
-  const { signIn } = useAuth();
-  if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
+  const { signIn, mcpHandoff } = useAuth();
+  const request = parseMcpAuthorizationRequest(search);
+  if (!request) return <InvalidRequest />;
+  if (mcpHandoff)
+    return <ReviewInApp key={search} search={search} redirectUri={request.redirectUri} handoff={mcpHandoff} />;
   return (
     <McpFrame>
       <h1 className="font-display text-xl font-bold">Connect your MCP client</h1>
@@ -74,19 +78,162 @@ export function McpSignIn() {
   );
 }
 
-/** Existing WorkOS sign-in supplies the human identity; consent is a separate click. */
+/** Whether `to` goes back to the address this request was registered with, and nowhere else. */
+function returnsTo(to: string, redirectUri: string) {
+  try {
+    const target = new URL(to);
+    const registered = new URL(redirectUri);
+    return (
+      target.origin === registered.origin &&
+      target.pathname === registered.pathname &&
+      !target.username &&
+      !target.password &&
+      !target.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+function EndedRequest() {
+  return (
+    <McpFrame>
+      <h1 className="font-display text-xl font-bold">This request has ended</h1>
+      <p className="mt-3 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
+      <Button className="mt-5" variant="outline" render={<Link to="/" />}>
+        Back to KRNL OS
+      </Button>
+    </McpFrame>
+  );
+}
+
+function LoadingRequest() {
+  return (
+    <McpFrame>
+      <p className="flex items-center gap-2 text-base" role="status">
+        <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
+      </p>
+    </McpFrame>
+  );
+}
+
+/** The desktop app's connect page in a browser, which is never signed in: the request is answered in the app's
+    own window, and this page waits there for the answer and then returns to the client with it. */
+function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirectUri: string; handoff: McpHandoff }) {
+  const [step, setStep] = useState<'ready' | 'opening' | 'waiting' | 'returning' | 'ended'>('ready');
+  const [id, setId] = useState('');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    handoff.wait(id, controller.signal).then(
+      (to) => {
+        if (controller.signal.aborted) return;
+        if (to && returnsTo(to, redirectUri)) {
+          setStep('returning');
+          window.location.assign(to);
+        } else setStep('ended');
+      },
+      () => {
+        if (!controller.signal.aborted) setStep('ended');
+      },
+    );
+    return () => controller.abort();
+  }, [handoff, id, redirectUri]);
+  if (step === 'ended') return <EndedRequest />;
+  if (step === 'waiting' || step === 'returning')
+    return (
+      <McpFrame>
+        <h1 className="flex items-center gap-2 font-display text-xl font-bold" role="status">
+          <Loader2 className="size-5 animate-spin" aria-hidden />
+          {step === 'waiting' ? 'Waiting for you in KRNL OS…' : 'Returning to your MCP client…'}
+        </h1>
+        {step === 'waiting' && (
+          <p className="mt-3 text-base text-muted-foreground">
+            Choose a workspace and access in the KRNL OS window. This page carries on by itself once you answer there.
+          </p>
+        )}
+      </McpFrame>
+    );
+  return (
+    <McpFrame>
+      <h1 className="font-display text-xl font-bold">Connect your MCP client</h1>
+      <p className="mt-3 text-base text-muted-foreground">
+        This request is reviewed in the KRNL OS app on this computer, where you choose a workspace and access.
+      </p>
+      {message && (
+        <p className="mt-3 text-base text-destructive" role="alert">
+          {message}
+        </p>
+      )}
+      <Button
+        className="mt-6 w-full"
+        disabled={step === 'opening'}
+        onClick={async () => {
+          setStep('opening');
+          setMessage('');
+          const handed = await handoff.start(search);
+          if ('id' in handed) {
+            setId(handed.id);
+            setStep('waiting');
+          } else {
+            setMessage(handed.message);
+            setStep('ready');
+          }
+        }}
+      >
+        Review in KRNL OS
+      </Button>
+    </McpFrame>
+  );
+}
+
 export function ConnectMcp() {
-  const { search } = useLocation();
-  const request = useMemo(() => parseMcpAuthorizationRequest(search), [search]);
+  const { search, hash } = useLocation();
+  const { mcpHandoff } = useAuth();
+  if (mcpHandoff?.inWindow) {
+    const reviewId = REVIEW_ID.exec(hash)?.[1];
+    if (reviewId && !search) return <DesktopReview key={reviewId} reviewId={reviewId} handoff={mcpHandoff} />;
+    return (
+      <McpFrame>
+        <h1 className="font-display text-xl font-bold">Connect your MCP client</h1>
+        <p className="mt-3 text-base text-muted-foreground">
+          Start the connection from your MCP client, then choose Review in KRNL OS in your browser.
+        </p>
+      </McpFrame>
+    );
+  }
+  const request = parseMcpAuthorizationRequest(search);
   return request ? <ConsentRequest key={search} request={request} requestSearch={search} /> : <InvalidRequest />;
+}
+
+function DesktopReview({ reviewId, handoff }: { reviewId: string; handoff: McpHandoff }) {
+  const [pending, setPending] = useState<{ id: string; search: string } | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void handoff.pending(reviewId, controller.signal).then((pending) => {
+      if (!controller.signal.aborted) setPending(pending);
+    });
+    return () => controller.abort();
+  }, [handoff, reviewId]);
+  if (pending === undefined) return <LoadingRequest />;
+  if (pending === null) return <EndedRequest />;
+  const request = parseMcpAuthorizationRequest(pending.search);
+  return request ? (
+    <ConsentRequest request={request} requestSearch={pending.search} review={{ id: pending.id, reviewId, handoff }} />
+  ) : (
+    <InvalidRequest />
+  );
 }
 
 function ConsentRequest({
   request,
   requestSearch,
+  review,
 }: {
   request: NonNullable<ReturnType<typeof parseMcpAuthorizationRequest>>;
   requestSearch: string;
+  review?: { id: string; reviewId: string; handoff: McpHandoff };
 }) {
   const { state, ...args } = request;
   const client = useQuery(api.mcpOAuth.inspect, args);
@@ -99,6 +246,7 @@ function ConsentRequest({
   const [preset, setPreset] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [answered, setAnswered] = useState<{ connected: boolean; host: string } | 'gone' | null>(null);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -106,6 +254,19 @@ function ConsentRequest({
       live.current = false;
     };
   }, []);
+
+  const stillHere = () =>
+    live.current &&
+    window.location.pathname === '/connect/mcp' &&
+    (review ? window.location.hash === `#review-mcp=${review.reviewId}` : window.location.search === requestSearch);
+
+  const answerBrowser = async (active: NonNullable<typeof review>, decision: McpDecision, host: string) => {
+    const result = await active.handoff.answer(active.id, decision);
+    if (!stillHere()) return;
+    if (result === 'done') setAnswered({ connected: decision.decision === 'approve', host });
+    else if (result === 'gone') setAnswered('gone');
+    else setError(result.message);
+  };
   const selected = workspaces?.find((workspace) => workspace._id === workspaceId) ?? workspaces?.[0];
   const wantsAgent =
     as === 'agent' && !!client?.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
@@ -116,15 +277,19 @@ function ConsentRequest({
       ? { workspaceId: selected._id, name: (agentName ?? client?.name ?? '').trim() }
       : 'skip',
   );
-  if (client === null) return <InvalidRequest />;
-  if (!client || !workspaces)
+  if (answered === 'gone') return <EndedRequest />;
+  if (answered)
     return (
       <McpFrame>
-        <p className="flex items-center gap-2 text-base" role="status">
-          <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
-        </p>
+        <h1 className="font-display text-xl font-bold">{answered.connected ? 'Connected' : 'Not connected'}</h1>
+        <p className="mt-3 break-words text-base text-muted-foreground">You can go back to {answered.host}.</p>
+        <Button className="mt-5" variant="outline" render={<Link to="/" />}>
+          Back to KRNL OS
+        </Button>
       </McpFrame>
     );
+  if (client === null) return <InvalidRequest />;
+  if (!client || !workspaces) return <LoadingRequest />;
   const callback = new URL(client.redirectUri);
   // An owner or admin can let the client join as its own agent: it checks in, chats and takes issues.
   const canAgent = client.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
@@ -315,40 +480,41 @@ function ConsentRequest({
         <Button
           variant="outline"
           disabled={busy}
-          onClick={() =>
-            window.location.assign(
-              mcpCallback(client.redirectUri, state, { error: 'access_denied' }, new URL(client.resource).origin),
-            )
-          }
+          onClick={() => {
+            if (!review)
+              return window.location.assign(
+                mcpCallback(client.redirectUri, state, { error: 'access_denied' }, new URL(client.resource).origin),
+              );
+            if (!stillHere()) return;
+            setBusy(true);
+            setError('');
+            void answerBrowser(review, { decision: 'deny' }, client.host).finally(() => live.current && setBusy(false));
+          }}
         >
           Cancel
         </Button>
         <Button
           disabled={busy || !selected || (asAgent && (!name || existing === undefined))}
           onClick={async () => {
-            if (!selected || window.location.search !== requestSearch || window.location.pathname !== '/connect/mcp')
-              return;
+            if (!selected || !stillHere()) return;
             setBusy(true);
             setError('');
             try {
-              const response = await consent(
-                asAgent
-                  ? {
-                      ...args,
-                      workspaceId: selected._id,
-                      scope: 'write',
-                      as: 'agent',
-                      agentName: name,
-                      agentPerms: chosenPerms,
-                    }
-                  : { ...args, workspaceId: selected._id, scope },
-              );
-              if (
-                !live.current ||
-                window.location.search !== requestSearch ||
-                window.location.pathname !== '/connect/mcp'
-              )
+              const selection = asAgent
+                ? {
+                    workspaceId: selected._id,
+                    scope: 'write' as const,
+                    as: 'agent' as const,
+                    agentName: name,
+                    agentPerms: chosenPerms,
+                  }
+                : { workspaceId: selected._id, scope };
+              if (review) {
+                await answerBrowser(review, { decision: 'approve', selection }, client.host);
                 return;
+              }
+              const response = await consent({ ...args, ...selection });
+              if (!stillHere()) return;
               window.location.assign(
                 mcpCallback(response.redirectUri, state, { code: response.code }, new URL(client.resource).origin),
               );

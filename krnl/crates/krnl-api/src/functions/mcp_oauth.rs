@@ -362,7 +362,7 @@ fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 /// `/^${prefix}[A-Za-z0-9_-]{43}$/`: the shape `newSecret(prefix)` gives a secret.
-fn is_secret(value: &str, prefix: &str) -> bool {
+pub(crate) fn is_secret(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(|rest| {
         rest.len() == 43 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     })
@@ -815,7 +815,7 @@ struct ConsentArgs {
 
 /// The person approves the request for one workspace, as themself or as an agent, and the client is given
 /// a code for it. TS: mcpOAuth.ts:203-257 consent
-fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+pub(crate) fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     consent_at(ctx, w, a, &now_ms, &|| mcp_resource(ctx.app))
 }
 

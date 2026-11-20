@@ -98,7 +98,7 @@ mod knowledge_restore;
 mod knowledge_transport;
 mod many;
 pub(crate) mod mcp_config;
-mod mcp_oauth;
+pub(crate) mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;

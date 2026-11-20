@@ -4,6 +4,41 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: an MCP connection is reviewed in the app, not the browser
+
+Decided by the orchestrator after the Mac walk of KOB-187.
+
+An MCP client (Claude Code, Codex) sends the person to `/api/mcp/authorize`, which redirects to
+`/connect/mcp`, in their default browser. On `main` the browser is where they are signed in. On the
+desktop it is not: the launch token is handed only to the app's own windows (`token_script` in
+`krnl-desktop/src/main.rs`), and a browser must never get it, so the page there was a dead end. Inside the
+window, sending the person on to the client's address was refused too, as the window never leaves the core's
+origin.
+
+The desktop core serves these routes in `krnl/crates/krnl-api/src/mcp_handoff.rs`.
+
+- `POST /api/native/mcp-handoff` accepts the current page's OAuth query as bounded JSON. It reserves the
+  single slot and opens `/connect/mcp#review-mcp=<review-id>` in the app. The review ID is separate from
+  the browser's polling ID, so desktop navigation carries no polling credential or OAuth query. If the window cannot open, the core
+  releases the slot and returns `unavailable`.
+- `GET /api/native/mcp-handoff` requires the launch token and returns the waiting IDs and query. The
+  desktop offers approval only when the review ID matches the page it opened.
+- `POST /api/native/mcp-handoff/<id>/done` requires the launch token and takes the person's decision.
+  Approval runs the existing consent mutation with the parked OAuth parameters and the workspace and
+  access the person chose. The core serializes consent and publication of the answer under the slot
+  lock and checks expiry inside the transaction. Cancellation writes no grant. The core builds the
+  callback from the parked redirect and state.
+- `GET /api/native/mcp-handoff/<id>` requires the random ID and the polling header. The browser sees
+  `waiting` and then reads `done` with the callback once. While the slot is occupied, a new start
+  returns `busy`. The request expires after ten minutes on either the monotonic or wall clock.
+
+All routes require the configured host. Starting also requires an exact match to the configured
+`Origin`. The other routes reject foreign origins and browser fetch metadata, and polling needs a
+custom header that cross-origin pages cannot send
+without CORS permission. Responses are served with `no-store`. The hosted consent flow still sends
+the signed-in browser directly to the OAuth client. In the desktop app, a consent link pasted
+directly into the window tells the person to start from their MCP client and use the browser hand-off.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.

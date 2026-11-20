@@ -3,18 +3,39 @@
    new one before it runs out. The interface matches the AuthKit hook it replaced, so screens ask
    the same questions: isLoading, user, getAccessToken, signIn, signOut. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { FunctionArgs } from 'convex/server';
+import type { api } from '../../convex/_generated/api';
 import { authPost, type User } from './api';
 import { forgetExports } from '../export/staging';
 
 export type { User };
 
 type Session = { user: User | null; accessToken?: string };
+export type McpDecision =
+  | { decision: 'deny' }
+  | {
+      decision: 'approve';
+      selection: Pick<
+        FunctionArgs<typeof api.mcpOAuth.consent>,
+        'workspaceId' | 'scope' | 'as' | 'agentName' | 'agentPerms'
+      >;
+    };
+
+export type McpHandoff = {
+  inWindow: boolean;
+  start: (search: string) => Promise<{ id: string } | { message: string }>;
+  wait: (id: string, signal: AbortSignal) => Promise<string | null>;
+  pending: (review: string, signal: AbortSignal) => Promise<{ id: string; search: string } | null>;
+  answer: (id: string, decision: McpDecision) => Promise<'done' | 'gone' | { message: string }>;
+};
+
 type Auth = {
   isLoading: boolean;
   user: User | null;
   getAccessToken: () => Promise<string | null>;
   /** Native builds can request OS authentication for the current local profile. */
   reauthenticate?: (signal?: AbortSignal) => Promise<void>;
+  mcpHandoff?: McpHandoff;
   /** Opens the sign-in page, coming back here afterwards. */
   signIn: () => void;
   signOut: () => Promise<void>;

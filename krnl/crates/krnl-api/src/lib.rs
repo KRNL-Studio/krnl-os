@@ -10,6 +10,7 @@ mod attachments;
 pub mod functions;
 mod history_http;
 pub mod live;
+mod mcp_handoff;
 pub mod native_auth;
 pub mod outbound;
 mod pair;
@@ -127,6 +128,9 @@ pub struct App {
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given
     /// (`set_mcp_origin`). Never a request's `Host`.
     pub(crate) mcp: functions::mcp_config::Config,
+    /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
+    /// to show it there.
+    pub(crate) mcp_handoff: mcp_handoff::Handoff,
 }
 
 impl App {
@@ -151,6 +155,7 @@ impl App {
             native_auth: Default::default(),
             outbound: Default::default(),
             mcp: Default::default(),
+            mcp_handoff: Default::default(),
         }
     }
 
@@ -167,6 +172,17 @@ impl App {
     /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
     pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
+    }
+
+    /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
+    /// window, brought to the front; false when it cannot open the page. Install before sharing or serving this
+    /// App. An MCP connection request a browser opens is shown there (`mcp_handoff`); with none installed,
+    /// as in a core started by hand, the browser is told to open the request in the app.
+    pub fn install_window_opener<F: std::future::Future<Output = bool> + Send + 'static>(
+        &mut self,
+        opener: impl Fn(String) -> F + Send + Sync + 'static,
+    ) {
+        self.mcp_handoff.install(opener);
     }
 }
 
@@ -516,6 +532,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::devmode_router())
         .merge(history_http::router())
         .merge(pair::router())
+        .merge(mcp_handoff::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
