@@ -162,7 +162,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     let (token_hash, action) = (d.token_hash, d.action);
     // An agent acting through an OAuth connection: the connection must still be live for every call.
     if let Some(grant) = d.grant_token_hash {
-        match app.store.read(|r| Ok(super::mcp_oauth::agent_grant_live(r, grant, token_hash))) {
+        match app.store.read(|r| Ok(super::mcp_oauth::agent_grant_live(app, r, grant, token_hash))) {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return Ok(refused("forbidden", REVOKED_CONNECTION, 403)),
             Ok(Err(e)) => return Err(reply_of(e)),
@@ -802,15 +802,15 @@ impl krnl_mcp::Backend for Connections {
     }
 }
 
-/// The MCP paths, answered by krnl-mcp at the origin configuration names, never the `Host` a request
-/// gives (D7). TS: handler.ts:307-309
+/// The MCP paths, answered by krnl-mcp at the origin the app's configuration names, never the `Host` a
+/// request gives (D7). TS: handler.ts:307-309
 async fn mcp_route(State(app): State<Arc<App>>, req: Request) -> Response {
-    serve_mcp(app, req, &super::mcp_config::process_env).await
+    serve_mcp(app, req).await
 }
 
-/// `mcp_route` with the environment given: the process's for the app, fixtures in tests.
-pub(super) async fn serve_mcp(app: Arc<App>, req: Request, env: &super::mcp_config::Env) -> Response {
-    let Ok(origin) = super::mcp_config::configured_mcp_origin(env) else {
+/// `mcp_route`, for tests that hand it a request directly.
+pub(super) async fn serve_mcp(app: Arc<App>, req: Request) -> Response {
+    let Ok(origin) = app.mcp.origin() else {
         // handler.ts `json`: no-store, as every reply it makes.
         let mut res = json_reply(503, &json!({ "error": "Remote MCP is not configured" }), None);
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

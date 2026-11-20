@@ -130,10 +130,14 @@ async fn pair(
     if r["ok"] != Value::Bool(true) {
         return error(403, "forbidden", r["error"].as_str().unwrap_or_default());
     }
-    // Everything an agent needs to start, so a hosted bot can connect from this one reply. The origin
-    // is the address the caller reached, as the MCP routes take it.
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-    let origin = format!("http://{host}");
+    // Everything an agent needs to start, so a hosted bot can connect from this one reply.
+    // TS: http.ts:197 `new URL(req.url).origin`, the address the caller reached. The configured MCP
+    // address is handed out instead, whatever `Host` says (D7); with none configured, the address the
+    // caller reached, as main hands out.
+    let origin = app.mcp.origin().unwrap_or_else(|_| {
+        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+        format!("http://{host}")
+    });
     let (key, label) = (&r["key"], &r["label"]);
     let label_text = label.as_str().unwrap_or_default();
     reply(

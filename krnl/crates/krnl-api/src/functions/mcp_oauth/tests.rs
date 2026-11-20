@@ -66,8 +66,8 @@ fn assert_stops_before_resource(w: &World, token_hash: &str) {
     w.app
         .store
         .read(|r| {
-            assert!(matches!(principal_for(r, token_hash), Ok(None)));
-            assert!(matches!(agent_grant_live(r, token_hash, &key_hash), Ok(false)));
+            assert!(matches!(principal_for(&w.app, r, token_hash), Ok(None)));
+            assert!(matches!(agent_grant_live(&w.app, r, token_hash, &key_hash), Ok(false)));
             Ok(())
         })
         .unwrap();
@@ -137,15 +137,15 @@ fn another_resource_is_not_live_and_the_public_checks_read_the_configured_one() 
     let c = human_grant("oauth-resource");
     let key_hash = sha256("atlas_key");
     // The tests' configuration is mcpOAuth.test.ts's: ATLAS_PUBLIC_URL=https://atlas.test.
-    assert!(c.w.app.store.read(|r| Ok(principal_for(r, &c.token_hash)?)).unwrap().is_some());
+    assert!(c.w.app.store.read(|r| Ok(principal_for(&c.w.app, r, &c.token_hash)?)).unwrap().is_some());
     c.w.patch(Table::McpGrants, &c.grant, json!({ "resource": "https://other.test/api/mcp" }));
     assert!(principal(&c.w, &c.token_hash).is_none());
     assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
     c.w.app
         .store
         .read(|r| {
-            assert!(matches!(principal_for(r, &c.token_hash), Ok(None)));
-            assert!(matches!(agent_grant_live(r, &c.token_hash, &key_hash), Ok(false)));
+            assert!(matches!(principal_for(&c.w.app, r, &c.token_hash), Ok(None)));
+            assert!(matches!(agent_grant_live(&c.w.app, r, &c.token_hash, &key_hash), Ok(false)));
             Ok(())
         })
         .unwrap();
@@ -375,7 +375,7 @@ fn dispatch_refuses_a_missing_or_revoked_connection_and_lets_a_live_one_check_in
     assert!(matches!(dispatch_with(&c.token_hash), Reply::Result(_)));
     assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_some());
     assert!(agent_live(&c.w, &c.token_hash, &key_hash));
-    assert!(c.w.app.store.read(|r| Ok(agent_grant_live(r, &c.token_hash, &key_hash)?)).unwrap());
+    assert!(c.w.app.store.read(|r| Ok(agent_grant_live(&c.w.app, r, &c.token_hash, &key_hash)?)).unwrap());
 
     c.w.patch(Table::McpGrants, &c.grant, json!({ "revokedAt": now_ms() }));
     assert_eq!(
@@ -1295,21 +1295,22 @@ async fn body_of(res: axum::response::Response) -> Value {
 async fn the_mcp_paths_answer_at_the_configured_origin_and_refuse_without_one() {
     use crate::functions::agent_dispatch::serve_mcp;
     let w = World::new("oauth-origin");
-    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp"), &|_: &str| None).await;
+    w.app.mcp.set(|_| None);
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp")).await;
     assert_eq!(res.status(), 503);
     assert_eq!(res.headers()["cache-control"], "no-store");
     assert_eq!(body_of(res).await, json!({ "error": "Remote MCP is not configured" }));
     // A refused configuration is not configured either.
-    let http = |n: &str| (n == "ATLAS_PUBLIC_URL").then(|| "http://remote.test".to_owned());
-    assert_eq!(serve_mcp(w.app.clone(), mcp_get("/api/mcp"), &http).await.status(), 503);
+    w.app.mcp.set(|n| (n == "ATLAS_PUBLIC_URL").then(|| "http://remote.test".to_owned()));
+    assert_eq!(serve_mcp(w.app.clone(), mcp_get("/api/mcp")).await.status(), 503);
 
-    let dev = |n: &str| (n == "ATLAS_MCP_DEV_ORIGIN").then(|| "http://127.0.0.1:5173".to_owned());
-    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp"), &dev).await;
+    w.app.mcp.set(|n| (n == "ATLAS_MCP_DEV_ORIGIN").then(|| "http://127.0.0.1:5173".to_owned()));
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp")).await;
     assert_eq!(res.status(), 200);
     let metadata = body_of(res).await;
     assert_eq!(metadata["resource"], "http://127.0.0.1:5173/api/mcp");
     assert_eq!(metadata["authorization_servers"], json!(["http://127.0.0.1:5173"]));
-    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-authorization-server"), &dev).await;
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-authorization-server")).await;
     assert_eq!(body_of(res).await["issuer"], "http://127.0.0.1:5173");
 }
 
@@ -1351,12 +1352,10 @@ fn mcp_rpc(bearer: &str, method: &str, params: Value) -> axum::extract::Request 
 #[tokio::test]
 async fn a_client_registers_and_exchanges_over_http_and_its_token_speaks_for_the_person() {
     use crate::functions::agent_dispatch::serve_mcp;
-    use mcp_config::process_env;
     let w = World::new("oauth-http");
     let s = w.studio("KRNL");
     let register = json!({ "client_name": "HTTP client", "redirect_uris": [REDIRECT] }).to_string();
-    let res =
-        serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register, &[]), &process_env).await;
+    let res = serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register, &[])).await;
     assert_eq!(res.status(), 201);
     let client = body_of(res).await;
     let client_id = client["client_id"].as_str().unwrap().to_owned();
@@ -1373,11 +1372,7 @@ async fn a_client_registers_and_exchanges_over_http_and_its_token_speaks_for_the
         "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&resource={RESOURCE}&code_verifier={VERIFIER}"
     );
     let token = |form: String| {
-        serve_mcp(
-            w.app.clone(),
-            mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", form, &[]),
-            &process_env,
-        )
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", form, &[]))
     };
     let res = token(form.clone()).await;
     assert_eq!(res.status(), 200);
@@ -1401,7 +1396,7 @@ async fn a_client_registers_and_exchanges_over_http_and_its_token_speaks_for_the
     let tokens = body_of(res).await;
     let access = tokens["access_token"].as_str().unwrap().to_owned();
 
-    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({})), &process_env).await;
+    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({}))).await;
     assert_eq!(res.status(), 200);
     let listed = body_of(res).await;
     let names: Vec<&str> =
@@ -1414,7 +1409,7 @@ async fn a_client_registers_and_exchanges_over_http_and_its_token_speaks_for_the
     }
     let grant = w.first(Table::McpTokens, &[("tokenHash", json!(sha256(&access)))]).unwrap()["grantId"].clone();
     w.patch(Table::McpGrants, grant.as_str().unwrap(), json!({ "revokedAt": now_ms() }));
-    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({})), &process_env).await;
+    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({}))).await;
     assert_eq!(res.status(), 401);
 }
 
@@ -1814,34 +1809,23 @@ fn consent_refuses_in_its_order_and_writes_nothing_when_it_does() {
 
 /* ------------------------------------------------------------------ a person's tools (agentApi.ts:3143-3181) */
 
-/// The loopback origin a desktop serves MCP at, configured as mcpConfig.ts reads it outside Vercel.
+/// The loopback origin a desktop serves MCP at (`App::set_mcp_origin`).
 const LOOPBACK: &str = "http://127.0.0.1:5173";
 
-fn loopback_env(name: &str) -> Option<String> {
-    (name == "ATLAS_MCP_DEV_ORIGIN").then(|| LOOPBACK.to_owned())
-}
-
-/// The person's consent for `scope` and the tokens its code is exchanged for at `env`'s origin, as the
+/// The person's consent for `scope` and the tokens its code is exchanged for at the app's origin, as the
 /// connect screen and the client make them (mcpIntegration.test.ts:154-175).
-async fn connected_at(w: &World, s: &Studio, env: &mcp_config::Env, client_id: &str, scope: &str) -> Value {
-    let resource = mcp_config::mcp_resource(env).unwrap();
-    let code = {
-        let at = || Ok(resource.clone());
-        let ctx = Ctx::new(&w.app, &w.app.identity);
-        let request = json!({ "clientId": client_id, "redirectUri": REDIRECT, "resource": resource,
-            "challenge": challenge_of(VERIFIER), "responseType": "code", "challengeMethod": "S256",
-            "requestedScope": "write", "workspaceId": s.ws, "scope": scope });
-        let granted =
-            w.app.store.write(|wr| consent_at(&ctx, wr, request, now_ms(), &at).map_err(anyhow::Error::from)).unwrap();
-        granted["code"].as_str().unwrap().to_owned()
-    };
+async fn connected_at(w: &World, s: &Studio, client_id: &str, scope: &str) -> Value {
+    let resource = w.app.mcp.resource().unwrap();
+    let request = json!({ "clientId": client_id, "redirectUri": REDIRECT, "resource": resource,
+        "challenge": challenge_of(VERIFIER), "responseType": "code", "challengeMethod": "S256",
+        "requestedScope": "write", "workspaceId": s.ws, "scope": scope });
+    let code = w.ui("mcpOAuth:consent", request)["code"].as_str().unwrap().to_owned();
     let form = format!(
         "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&resource={resource}&code_verifier={VERIFIER}"
     );
     let res = crate::functions::agent_dispatch::serve_mcp(
         w.app.clone(),
         mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", form, &[]),
-        env,
     )
     .await;
     assert_eq!(res.status(), 200);
@@ -1850,10 +1834,10 @@ async fn connected_at(w: &World, s: &Studio, env: &mcp_config::Env, client_id: &
 
 /// A tool call as mcpIntegration.test.ts:51-61 reads it: the tool's JSON, `{ "denied": true }` for a
 /// refused call, or the JSON-RPC error.
-async fn person_tool(w: &World, env: &mcp_config::Env, tokens: &Value, name: &str, args: Value) -> Value {
+async fn person_tool(w: &World, tokens: &Value, name: &str, args: Value) -> Value {
     let access = tokens["access_token"].as_str().unwrap();
     let req = mcp_rpc(access, "tools/call", json!({ "name": name, "arguments": args }));
-    let res = crate::functions::agent_dispatch::serve_mcp(w.app.clone(), req, env).await;
+    let res = crate::functions::agent_dispatch::serve_mcp(w.app.clone(), req).await;
     assert!([200, 403].contains(&res.status().as_u16()), "{name}: {}", res.status());
     let body = body_of(res).await;
     if body.get("error").is_some() {
@@ -1865,30 +1849,31 @@ async fn person_tool(w: &World, env: &mcp_config::Env, tokens: &Value, name: &st
     serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
-// The lane's end state: at a configured loopback origin a client registers, the person consents, the
-// client exchanges the code and refreshes, and its tools read and write as the person within the grant.
-// TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no doc_read, doc_write or
-// db_import_sheet, which go through the knowledge transport and Sheets).
+// The lane's end state: on an app given its loopback address as the desktop gives it, a client registers,
+// the person consents, the client exchanges the code and refreshes, and its tools read and write as the
+// person within the grant. TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no doc_read,
+// doc_write or db_import_sheet, which go through the knowledge transport and Sheets).
 #[tokio::test]
 async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_within_the_grant() {
     use crate::functions::agent_dispatch::serve_mcp;
-    let env = &loopback_env;
     let w = World::new("oauth-loopback");
+    w.app.set_mcp_origin(LOOPBACK);
     let s = w.studio("Allowed workspace");
     let other = w.studio("Other workspace");
     w.project(&s, "Shared project");
     let register = json!({ "client_name": "Synthetic cloud client", "redirect_uris": [REDIRECT],
         "token_endpoint_auth_method": "none" });
     let res =
-        serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register.to_string(), &[]), env)
-            .await;
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register.to_string(), &[])).await;
     assert_eq!(res.status(), 201);
     let client_id = body_of(res).await["client_id"].as_str().unwrap().to_owned();
-    let read = connected_at(&w, &s, env, &client_id, "read").await;
-    let write = connected_at(&w, &s, env, &client_id, "write").await;
+    let read = connected_at(&w, &s, &client_id, "read").await;
+    let write = connected_at(&w, &s, &client_id, "write").await;
+    let grant = w.first(Table::McpGrants, &[("scope", json!("read"))]).unwrap();
+    assert_eq!(grant["resource"], format!("{LOOPBACK}/api/mcp"));
 
     let listed = body_of(
-        serve_mcp(w.app.clone(), mcp_rpc(read["access_token"].as_str().unwrap(), "tools/list", json!({})), env).await,
+        serve_mcp(w.app.clone(), mcp_rpc(read["access_token"].as_str().unwrap(), "tools/list", json!({}))).await,
     )
     .await;
     let names: Vec<&str> =
@@ -1900,30 +1885,28 @@ async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_
         assert!(!names.contains(&name), "{name}");
     }
 
-    let projects = person_tool(&w, env, &read, "projects", json!({})).await;
+    let projects = person_tool(&w, &read, "projects", json!({})).await;
     assert!(projects.to_string().contains("Shared project"), "{projects}");
     assert_eq!(
-        person_tool(&w, env, &read, "search", json!({ "query": "nothing is called this" })).await,
+        person_tool(&w, &read, "search", json!({ "query": "nothing is called this" })).await,
         json!({ "results": [] })
     );
-    assert!(person_tool(&w, env, &read, "db_create", json!({ "project": "Shared project", "name": "Denied" }))
+    assert!(person_tool(&w, &read, "db_create", json!({ "project": "Shared project", "name": "Denied" }))
         .await
         .get("error")
         .is_some());
     assert_eq!(
-        person_tool(&w, env, &read, "docs_page", json!({ "workspaceId": other.ws })).await,
+        person_tool(&w, &read, "docs_page", json!({ "workspaceId": other.ws })).await,
         json!({ "denied": true })
     );
     let made =
-        person_tool(&w, env, &write, "db_create", json!({ "project": "Shared project", "name": "Created remotely" }))
-            .await;
+        person_tool(&w, &write, "db_create", json!({ "project": "Shared project", "name": "Created remotely" })).await;
     let database = made["id"].as_str().unwrap().to_owned();
-    let listed = person_tool(&w, env, &read, "db_list", json!({})).await;
+    let listed = person_tool(&w, &read, "db_list", json!({})).await;
     assert!(listed.to_string().contains(&database), "{listed}");
     assert!(
         person_tool(
             &w,
-            env,
             &write,
             "db_property_add",
             json!({ "database": database, "property": { "name": "Amount", "type": "number" } })
@@ -1934,7 +1917,6 @@ async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_
     assert_eq!(
         person_tool(
             &w,
-            env,
             &write,
             "db_rows_add",
             json!({ "database": database, "rows": [{ "Name": "New lead", "Amount": 20 }] })
@@ -1949,26 +1931,22 @@ async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_
         read["refresh_token"].as_str().unwrap()
     );
     let res =
-        serve_mcp(w.app.clone(), mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", refresh, &[]), env)
-            .await;
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", refresh, &[])).await;
     assert_eq!(res.status(), 200);
     let refreshed = body_of(res).await;
-    assert!(person_tool(&w, env, &refreshed, "projects", json!({})).await.to_string().contains("Shared project"));
+    assert!(person_tool(&w, &refreshed, "projects", json!({})).await.to_string().contains("Shared project"));
 
-    // Another origin's resource names nothing: the same token at the default configuration is refused.
-    let res = serve_mcp(
-        w.app.clone(),
-        mcp_rpc(refreshed["access_token"].as_str().unwrap(), "tools/list", json!({})),
-        &mcp_config::process_env,
-    )
-    .await;
+    // Another origin's resource names nothing: the same token at another configured address is refused.
+    w.app.mcp.set(mcp_config::process_env);
+    let res =
+        serve_mcp(w.app.clone(), mcp_rpc(refreshed["access_token"].as_str().unwrap(), "tools/list", json!({}))).await;
     assert_eq!(res.status(), 401);
+    w.app.set_mcp_origin(LOOPBACK);
 
     // Revoking the write connection ends it; the person's agents are untouched, and none was made.
     let grant = w.first(Table::McpGrants, &[("scope", json!("write"))]).unwrap();
     w.ui("mcpOAuth:revoke", json!({ "grantId": grant["_id"] }));
-    let res =
-        serve_mcp(w.app.clone(), mcp_rpc(write["access_token"].as_str().unwrap(), "tools/list", json!({})), env).await;
+    let res = serve_mcp(w.app.clone(), mcp_rpc(write["access_token"].as_str().unwrap(), "tools/list", json!({}))).await;
     assert_eq!(res.status(), 401);
     assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("kind", json!("agent"))]).is_none());
 }

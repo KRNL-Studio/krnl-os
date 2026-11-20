@@ -87,7 +87,7 @@ fn member_for(
     // TS: knowledge.ts:105-112. `edit` is whether the call records (`record`).
     if let Some(hash) = caller.mcp_token_hash.as_deref().filter(|h| !h.is_empty()) {
         let edit = record.is_some();
-        let principal = super::mcp_oauth::principal_for(r, hash)?
+        let principal = super::mcp_oauth::principal_for(ctx.app, r, hash)?
             .filter(|p| p.workspace_id == workspace_id && !(edit && p.scope != "write"));
         let Some(principal) = principal else {
             return Err(AppError::app("forbidden", "OAuth grant does not allow this knowledge operation"));

@@ -4,7 +4,7 @@
 //! The origin is read from configuration on every call, never from a request's `Host` (D7).
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::Regex;
 use url::Url;
@@ -13,6 +13,45 @@ use super::js::js_len;
 
 /// Where mcpConfig.ts reads `process.env`.
 pub(crate) type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// What one app reads as mcpConfig.ts's `process.env` (`App::mcp`): the process environment, unless the
+/// app was given its own address (`App::set_mcp_origin`, which the desktop does with its loopback port).
+pub(crate) struct Config(RwLock<Arc<Env>>);
+
+impl Default for Config {
+    fn default() -> Self {
+        Config(RwLock::new(Arc::new(process_env)))
+    }
+}
+
+impl Config {
+    /// The configuration as it is now.
+    pub(crate) fn env(&self) -> Arc<Env> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads `env` from now on.
+    pub(crate) fn set(&self, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(env);
+    }
+
+    /// `origin` alone, as `ATLAS_MCP_DEV_ORIGIN` with `ATLAS_PUBLIC_URL` and `VERCEL` unset: whatever the
+    /// process environment says is no longer read.
+    pub(crate) fn serve_at(&self, origin: &str) {
+        let origin = origin.to_owned();
+        self.set(move |name| (name == "ATLAS_MCP_DEV_ORIGIN").then(|| origin.clone()));
+    }
+
+    /// configuredMcpOrigin() as this app is configured.
+    pub(crate) fn origin(&self) -> Result<String, &'static str> {
+        configured_mcp_origin(&*self.env())
+    }
+
+    /// mcpResource() as this app is configured.
+    pub(crate) fn resource(&self) -> Result<String, &'static str> {
+        mcp_resource(&*self.env())
+    }
+}
 
 /// `process.env`, read on every call as mcpConfig.ts reads it.
 #[cfg(not(test))]

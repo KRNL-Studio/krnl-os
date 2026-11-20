@@ -214,7 +214,7 @@ fn member(ctx: &Ctx, r: &Read, req: &Request, record: Option<&Write>) -> AppResu
         return Err(AppError::app("unauthorized", "A device key is required"));
     }
     if let Some(grant) = req.grant_token_hash {
-        if !agent_grant_live(r, grant, req.token_hash)? {
+        if !agent_grant_live(ctx.app, r, grant, req.token_hash)? {
             return Err(AppError::app("forbidden", REVOKED_CONNECTION));
         }
     }

@@ -45,7 +45,7 @@ fn agent_context(ctx: &Ctx, r: &Read, caller: &Caller, project: &str) -> AppResu
         return Err(fail("unauthorized", "A device key is required"));
     }
     if let Some(grant) = caller.grant_token_hash {
-        if !crate::functions::mcp_oauth::agent_grant_live(r, grant, caller.token_hash)? {
+        if !crate::functions::mcp_oauth::agent_grant_live(ctx.app, r, grant, caller.token_hash)? {
             return Err(fail("forbidden", "This connection was revoked"));
         }
     }
