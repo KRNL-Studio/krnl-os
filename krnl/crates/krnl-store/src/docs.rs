@@ -172,10 +172,24 @@ fn keyed(table: Table, eq: &[(String, Value)]) -> bool {
         })
 }
 
+/// The slice's expression indexes offer creation order for these single-field seeks, where
+/// a generated-column index has further keys before `created, id`.
+fn ordered_expression(table: Table, eq: &[(String, Value)]) -> bool {
+    let [(field, value)] = eq else { return false };
+    !value.is_array()
+        && !value.is_object()
+        && matches!(
+            (table, field.as_str()),
+            (Table::Issues | Table::IssueViews, "projectId")
+                | (Table::Members, "workspaceId" | "userId")
+                | (Table::Projects | Table::Channels | Table::Folders, "workspaceId")
+                | (Table::Notifications, "recipientId")
+        )
+}
+
 // TS: hub/server/engine/sql.ts:172 compares exact JSON kinds, including absent fields.
-// Indexed predicates use the generated kind and value columns so SQLite can seek the index.
-fn conditions(table: Table, eq: &[(String, Value)], sql: &mut String, params: &mut Vec<Sql>) {
-    let keyed = keyed(table, eq);
+// Equality includes the JSON kind, whether a seek uses generated keys or an expression index.
+fn conditions(keyed: bool, eq: &[(String, Value)], sql: &mut String, params: &mut Vec<Sql>) {
     for (f, v) in eq {
         if v.is_array() || v.is_object() {
             // JSONB compares nested numbers by value. An index stores the original JSON text.
@@ -198,7 +212,7 @@ fn conditions(table: Table, eq: &[(String, Value)], sql: &mut String, params: &m
             let kind = format!("json_type(doc, '$.{f}')");
             let types = match v {
                 Value::Null => {
-                    *sql += &format!(" and {kind} is null");
+                    *sql += &format!(" and {} is null and {kind} is null", field(f));
                     continue;
                 }
                 Value::Bool(_) => "'true', 'false'",
@@ -214,12 +228,13 @@ fn conditions(table: Table, eq: &[(String, Value)], sql: &mut String, params: &m
 }
 
 impl<'r, 'c> Scan<'r, 'c> {
-    /// The next batch uses exact JSON kinds. Where an index covers the equal fields, its
-    /// generated kind/value columns let SQLite seek it.
+    /// Seek expression indexes that can stream in creation order, or use the generated keys
+    /// when they give the best available prefix.
     fn query(&self) -> (String, Vec<Sql>) {
         let mut sql = format!("select id, created, doc from {} where 1", self.table.name());
         let mut params: Vec<Sql> = Vec::new();
-        conditions(self.table, &self.eq, &mut sql, &mut params);
+        let keyed = !ordered_expression(self.table, &self.eq) && keyed(self.table, &self.eq);
+        conditions(keyed, &self.eq, &mut sql, &mut params);
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         if let Some(p) = &self.after {
             params.push(Sql::Real(p.created));
@@ -320,7 +335,7 @@ impl<'c> Read<'c> {
         track::note_range_read(self, table, &eq)?;
         let mut sql = format!("select count(*) from {} where 1", table.name());
         let mut params = Vec::new();
-        conditions(table, &eq, &mut sql, &mut params);
+        conditions(keyed(table, &eq), &eq, &mut sql, &mut params);
         Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?
             as u64)
     }
@@ -813,6 +828,29 @@ mod tests {
         // A field no index starts with is filtered as before.
         let plan = scan_plan(&store, Table::BoardMedia, &[("name", json!("a.png"))]);
         assert!(plan.starts_with("SCAN boardMedia"), "{plan}");
+    }
+
+    #[test]
+    fn scans_seek_expression_indexes_in_creation_order() {
+        let store = Store::open(&temp_db("ordered-expression-scans"), &[8u8; 32]).unwrap();
+        for (table, field, index) in [
+            (Table::Issues, "projectId", "issues_by_project"),
+            (Table::Members, "workspaceId", "members_by_workspace"),
+            (Table::Members, "userId", "members_by_user"),
+            (Table::Projects, "workspaceId", "projects_by_workspace"),
+            (Table::Channels, "workspaceId", "channels_by_workspace"),
+            (Table::Folders, "workspaceId", "folders_by_workspace"),
+            (Table::IssueViews, "projectId", "issueViews_by_project"),
+            (Table::Notifications, "recipientId", "notifications_by_recipient"),
+        ] {
+            let plan = scan_plan(&store, table, &[(field, json!("key"))]);
+            assert!(plan.starts_with(&format!("SEARCH {} USING INDEX {index} (", table.name())), "{plan}");
+            assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let plan = scan_plan(&store, Table::Messages, &[("channelId", json!("channel")), ("parentId", Value::Null)]);
+        assert!(plan.starts_with("SEARCH messages USING INDEX messages_by_channel ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
     // TS: hub/server/engine/sql.ts:172 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
