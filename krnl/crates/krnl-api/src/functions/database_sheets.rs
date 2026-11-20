@@ -71,7 +71,7 @@ fn context(ctx: &Ctx, w: &Write, req: &Caller) -> AppResult<(Doc, Doc)> {
     let token_hash = req.token_hash.filter(|t| !t.is_empty());
     if let Some(grant) = req.grant_token_hash {
         let live = match token_hash {
-            Some(key) => agent_grant_live(w, grant, key)?,
+            Some(key) => agent_grant_live(ctx.app, w, grant, key)?,
             None => false,
         };
         if !live {

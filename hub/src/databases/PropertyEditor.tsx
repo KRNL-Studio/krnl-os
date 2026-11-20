@@ -205,6 +205,7 @@ export function PropertyEditor({
     setDraft(structuredClone(p));
     setView({ step: 'edit' });
   };
+  const backToEdit = view.step === 'type' && draft && !isNew && properties.some((p) => p.id === draft.id);
   const choosing = pickable.filter((type) => {
     const label = typeLabel(type).toLowerCase();
     return (
@@ -242,10 +243,9 @@ export function PropertyEditor({
                   size="icon"
                   variant="ghost"
                   className="max-md:size-11"
-                  aria-label={view.step === 'type' ? 'Back to property' : 'Back to properties'}
+                  aria-label={backToEdit ? 'Back to property' : 'Back to properties'}
                   onClick={() => {
-                    if (view.step === 'type' && draft && !isNew && properties.some((p) => p.id === draft.id))
-                      setView({ step: 'edit' });
+                    if (backToEdit) setView({ step: 'edit' });
                     else back();
                   }}
                 >

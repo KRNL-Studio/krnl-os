@@ -553,6 +553,7 @@ export function DatabaseView({
   const config: ViewConfig = (mode === 'shared' && draft) || view.config;
   const [search, setSearch] = useState('');
   const toolbar = useRef<HTMLDivElement>(null);
+  const propertyOpener = useRef<'Database actions' | 'Properties'>('Database actions');
   const returnFocus = () =>
     toolbar.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null;
   const [localAction, setLocalAction] = useState<FormAction>(null);
@@ -859,7 +860,14 @@ export function DatabaseView({
             <>
               {data.canEdit && !embedded && (
                 <>
-                  <DropdownMenuItem onClick={() => setAction('properties')}>Properties</DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => {
+                      propertyOpener.current = 'Database actions';
+                      setAction('properties');
+                    }}
+                  >
+                    Properties
+                  </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
                 </>
               )}
@@ -928,7 +936,12 @@ export function DatabaseView({
           matched={matched}
           totalRows={data.database.rowCount}
           onAddProperty={
-            data.canEdit && !embedded && !data.database.conversion ? () => setAction('new-property') : undefined
+            data.canEdit && !embedded && !data.database.conversion
+              ? () => {
+                  propertyOpener.current = 'Properties';
+                  setAction('new-property');
+                }
+              : undefined
           }
           trailing={
             data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
@@ -940,7 +953,9 @@ export function DatabaseView({
               databaseId={databaseId}
               properties={data.database.properties}
               conversion={data.database.conversion}
-              returnFocus={returnFocus}
+              returnFocus={() =>
+                toolbar.current?.querySelector<HTMLButtonElement>(`[aria-label="${propertyOpener.current}"]`) ?? null
+              }
               open={action === 'properties' || action === 'new-property'}
               startNew={action === 'new-property'}
               onOpenChange={(open) => {

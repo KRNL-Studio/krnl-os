@@ -1,5 +1,5 @@
 import { useCallback, useEffect } from 'react';
-import { useLocation, useNavigate } from 'react-router';
+import { useNavigate } from 'react-router';
 import { composing, insideOverlay, modalOpen } from './keys';
 
 /**
@@ -10,11 +10,12 @@ import { composing, insideOverlay, modalOpen } from './keys';
  */
 export function useGoBack(fallback = '/') {
   const navigate = useNavigate();
-  const { key } = useLocation();
   return useCallback(() => {
-    if (key === 'default') void navigate(fallback, { replace: true });
-    else void navigate(-1);
-  }, [key, navigate, fallback]);
+    // BrowserRouter preserves the index on replace, even when it gives the entry a new key.
+    const index = window.history.state?.idx;
+    if (typeof index === 'number' && index > 0) void navigate(-1);
+    else void navigate(fallback, { replace: true });
+  }, [navigate, fallback]);
 }
 
 /** Escape goes back too, unless a dialog or menu has it, or an input method is composing. */
