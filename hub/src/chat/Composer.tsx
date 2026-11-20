@@ -180,7 +180,7 @@ export const Composer = forwardRef<
   return (
     <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
       {query && matches.length > 0 && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl bg-popover p-1 shadow-float">
           {[
             { key: 'people', title: 'People', rows: found.people, first: 0 },
             { key: 'agents', title: 'Agents', rows: found.agents, first: found.people.length },
@@ -189,7 +189,7 @@ export const Composer = forwardRef<
               section.rows.length > 0 && (
                 <li key={section.key} role="presentation">
                   <ul role="group" aria-labelledby={`${listId}-${section.key}`}>
-                    <li role="presentation" id={`${listId}-${section.key}`} className="px-2 pt-1.5 pb-0.5 text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+                    <li role="presentation" id={`${listId}-${section.key}`} className="px-2 pt-1.5 pb-0.5 text-xs text-muted-foreground">
                       {section.title}
                     </li>
                     {section.rows.map((c, j) => {
@@ -274,7 +274,7 @@ export const Composer = forwardRef<
             disabled={disabled}
             title="Ask a question that needs an answer: it goes to the inbox of whoever you mention"
           >
-            <CircleHelp className="max-md:size-5" /> <span className={cn(!question && 'max-md:sr-only')}>{question ? 'Needs reply' : 'Ask'}</span>
+            <CircleHelp className="size-3 max-md:size-5" /> <span className={cn(!question && 'max-md:sr-only')}>{question ? 'Needs reply' : 'Ask'}</span>
           </Button>
         )}
         <span data-mobile-hide className="ml-auto hidden text-xs text-muted-foreground md:inline">
@@ -285,7 +285,7 @@ export const Composer = forwardRef<
         )}
         <Button
           type="button"
-          className={cn('composer-send group/send ml-auto md:ml-0', onCancel && 'max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:opacity-100')}
+          className={cn('composer-send group/send ml-auto md:ml-0 md:disabled:bg-muted md:disabled:text-muted-foreground md:disabled:opacity-100', onCancel && 'disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:opacity-100')}
           size={onCancel ? 'sm' : 'icon-sm'}
           aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
           onClick={() => void send()}

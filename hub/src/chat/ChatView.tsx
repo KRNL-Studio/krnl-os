@@ -8,6 +8,7 @@ import { useAuth } from '@/auth';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { SelectionBar } from '@/components/SelectionBar';
@@ -360,18 +361,20 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
   return (
     <div className={cn('message-tags flex items-center gap-1.5', className)}>
       {m.kind === 'result' && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-success-bg px-2 py-px text-2xs font-medium text-success-fg">
-          <CheckCircle2 className="size-3" aria-hidden /> Result
-        </span>
+        <Badge tone="done" dot={false} className="gap-1">
+          <CheckCircle2 aria-hidden /> Result
+        </Badge>
       )}
-      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-2xs font-medium text-muted-foreground">Status</span>}
+      {m.kind === 'status' && <Badge>Status</Badge>}
       {m.needsReply && (
-        <span
-          className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved || m.noOneAsked ? 'bg-muted text-muted-foreground' : 'bg-warning-bg text-warning-fg')}
+        <Badge
+          tone={m.resolved || m.noOneAsked ? 'neutral' : 'progress'}
+          dot={false}
+          className="gap-1"
           title={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : undefined}
         >
-          {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}
-        </span>
+          {m.resolved ? <CheckCircle2 aria-hidden /> : <CircleHelp aria-hidden />} {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}
+        </Badge>
       )}
     </div>
   );
@@ -507,7 +510,7 @@ function Message({
         {!grouped && (
           <div className="message-heading flex min-w-0 items-center gap-x-2">
             <b className="min-w-0 truncate text-sm font-semibold tracking-tight max-md:text-base">{author.name}</b>
-            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-2xs font-medium text-primary dark:text-accent-foreground">agent</span>}
+            {author.kind === 'agent' && <Badge variant="outline">agent</Badge>}
             <time className="shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
@@ -545,7 +548,7 @@ function Message({
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
           <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} aria-label={rowAction(`${m.replyCount} ${m.replyCount === 1 ? 'reply' : 'replies'}${m.lastReplyAt ? ` · last ${formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}` : ''}`, subject)} className="group/replies mt-0.5 -ml-1 flex min-w-0 max-w-full items-center rounded-lg px-1 py-0 text-xs font-medium text-primary max-md:min-h-11 md:mt-1.5 md:ml-0 md:p-0">
-            <span className="flex min-w-0 items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 shadow-raised transition-colors group-hover/replies:bg-muted/60 md:rounded-md md:px-2">
+            <span className="flex min-w-0 items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 transition-colors group-hover/replies:bg-muted/60 md:rounded-md md:px-2">
               <MessageSquareReply className="size-3.5 shrink-0" aria-hidden />
               <span className="shrink-0">{m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}</span>
               {m.lastReplyAt && <span className="truncate font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
@@ -557,7 +560,7 @@ function Message({
       {grouped && !editing && !picking && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
 
       {!editing && !picking && (
-        <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
+        <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-float group-focus-within:flex group-hover:flex">
           {!inThread && onThread && (
             <Button variant="ghost" size="icon-sm" aria-label={rowAction('Reply in thread', subject)} title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
               <MessageSquareReply />
