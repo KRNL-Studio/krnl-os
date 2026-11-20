@@ -32,7 +32,8 @@ refusal is the same as `main`'s: `reauth` "Sign in again to confirm. Deleting ne
 last 10 minutes."
 
 Only macOS has a prompt today (LocalAuthentication). On Linux, Windows and a headless core the route
-answers `unavailable`, so deletion cannot be scheduled there until each platform has one.
+answers `unavailable` and both schedules keep refusing with `reauth`, so neither a local profile nor a
+workspace can be deleted there until the platform has a prompt.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.
