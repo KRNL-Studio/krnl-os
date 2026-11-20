@@ -602,6 +602,40 @@ fn deleting_a_large_folder_moves_archived_pages_in_batches() {
 }
 
 #[test]
+fn deleting_folders_moves_rows_an_import_kept_aside() {
+    let w = world("delete-kept");
+    let parent = w.make(&w.priya, &w.res, None, "Parent");
+    let folder = w.make(&w.priya, &w.res, Some(&parent), "Child");
+    let kept = krnl_core::new_id(Table::Databases);
+    w.l.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, workspaceId, doc) values (?1, 'databases', 1, ?2, ?3)",
+                (&kept, &w.ws, json!({ "folderId": folder }).to_string()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let folder_of_kept = || {
+        w.l.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select json_extract(doc, '$.folderId') from importedRows where id = ?1",
+                    [&kept],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    w.l.m(&w.priya, "folders:remove", json!({ "folderId": folder }));
+    assert_eq!(folder_of_kept(), Some(parent.clone()));
+    w.l.m(&w.priya, "folders:remove", json!({ "folderId": parent }));
+    assert_eq!(folder_of_kept(), None);
+}
+
+#[test]
 fn restricting_a_folder_or_filing_into_one_wakes_the_live_views_that_showed_what_is_in_it() {
     let w = world("wakes");
     let (o, p, s) = (&w.rohit, &w.priya, &w.sam);

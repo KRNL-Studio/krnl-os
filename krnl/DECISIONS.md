@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: removing a folder also moves rows an import kept aside
+
+The hosted app moves the folder's live contents to its parent (`hub/convex/folders.ts:262`).
+The core also moves any rows of the workspace still in `importedRows`, in batches, so they
+reach their live tables with the same folder assignment. Removing a top-level folder clears
+the kept rows' folder id.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Tracked, Write};
+use krnl_store::{kept_field, Doc, Index, Order, Read, Tracked, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -587,12 +587,38 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
             moved += 1;
         }
     }
+    more |= move_kept_rows(w, f, up)?;
     if more {
         scheduler::run_after(w, 0.0, "folders:removeRest", json!({ "folderId": id(f) }))?;
     } else {
         w.delete(Table::Folders, id(f))?;
     }
     Ok(moved)
+}
+
+/// Move rows an earlier import kept aside, with the same bound as the live tables.
+fn move_kept_rows(w: &Write, f: &Doc, parent: Option<&str>) -> AppResult<bool> {
+    let filed = format!("workspaceId = ?1 and {} = ?2", kept_field("folderId"));
+    let workspace_id = str_of(f, "workspaceId");
+    let moved = w
+        .conn()
+        .execute(
+            &format!(
+                "update importedRows
+             set doc = case when ?4 is null then json_remove(doc, '$.folderId') else json_set(doc, '$.folderId', ?4) end
+             where id in (select id from importedRows where {filed} limit ?3)"
+            ),
+            (workspace_id, id(f), FOLDER_CONTENTS as i64, parent),
+        )
+        .map_err(anyhow::Error::from)?;
+    if moved < FOLDER_CONTENTS {
+        return Ok(false);
+    }
+    w.conn()
+        .query_row(&format!("select exists(select 1 from importedRows where {filed})"), (workspace_id, id(f)), |row| {
+            row.get(0)
+        })
+        .map_err(|e| anyhow::Error::from(e).into())
 }
 
 /// Where something about an issue or channel may be said: a channel no wider than any of the folders
