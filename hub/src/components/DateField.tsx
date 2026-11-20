@@ -184,7 +184,7 @@ export function DateField({
         className={cn(
           'inline-flex min-w-0 items-center gap-1.5 text-left text-base whitespace-nowrap outline-none disabled:pointer-events-none disabled:opacity-50 aria-expanded:bg-muted [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-muted-foreground',
           look === 'field'
-            ? 'h-8 w-full rounded-lg border border-input bg-transparent px-2.5 hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 aria-invalid:border-destructive dark:bg-input/30'
+            ? 'h-8 w-full rounded-lg border border-input bg-transparent px-2.5 hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive dark:bg-input/30'
             : 'h-7 rounded-md px-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
           className,
         )}
