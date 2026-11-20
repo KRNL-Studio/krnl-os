@@ -15,8 +15,8 @@ use crate::functions::{fields, now_ms};
 use crate::rpc::Ctx;
 use crate::Identity;
 
-const AS: &str = "codex@mac";
-const INSTALLATION: i64 = 77;
+pub(crate) const AS: &str = "codex@mac";
+pub(crate) const INSTALLATION: i64 = 77;
 const ENV: [(&str, &str); 6] = [
     ("GITHUB_APP_ID", "123"),
     ("GITHUB_APP_SLUG", "atlas-krnl"),
@@ -28,17 +28,17 @@ const ENV: [(&str, &str); 6] = [
 
 /// Rohit owns KRNL with the project Atlas (ATL) and two issues in it, and a MacBook key.
 // TS: hub/convex/github.test.ts:47-98 (world)
-struct G {
-    w: World,
-    s: Studio,
-    project: String,
-    one: String,
-    two: String,
-    hash: String,
+pub(crate) struct G {
+    pub(crate) w: World,
+    pub(crate) s: Studio,
+    pub(crate) project: String,
+    pub(crate) one: String,
+    pub(crate) two: String,
+    pub(crate) hash: String,
 }
 
 impl G {
-    fn new(name: &str) -> G {
+    pub(crate) fn new(name: &str) -> G {
         let w = World::new(name);
         // Nothing configured, as on a device (D1).
         w.app.outbound.set_env(&[]);
@@ -54,7 +54,7 @@ impl G {
 
     /// The App installed on krnl, and krnl/atlas connected to `project`, as linking it does.
     // TS: hub/convex/github.test.ts:56-79 (connect)
-    fn connect(&self, project: &str, automation: bool) -> String {
+    pub(crate) fn connect(&self, project: &str, automation: bool) -> String {
         self.w.put(
             Table::GithubInstallations,
             json!({ "workspaceId": self.s.ws, "installationId": INSTALLATION, "account": "krnl",
@@ -79,12 +79,12 @@ impl G {
         )
     }
 
-    fn agent(&self, action: &str, args: Value) -> Value {
+    pub(crate) fn agent(&self, action: &str, args: Value) -> Value {
         self.w.ok(&self.hash, AS, action, args)
     }
 
     /// Priya, a member of KRNL who is not an admin.
-    fn priya(&self) -> (Identity, String) {
+    pub(crate) fn priya(&self) -> (Identity, String) {
         let code = self.w.ui("rooms:createCode", json!({ "workspaceId": self.s.ws }));
         let priya = person("priya");
         self.w.ui_as(&priya, "users:ensure", json!({})).unwrap();
@@ -414,7 +414,7 @@ const DAY: f64 = 86_400_000.0;
 
 impl G {
     /// The App installed on krnl, with no repository connected.
-    fn installed(&self) {
+    pub(crate) fn installed(&self) {
         self.w.put(
             Table::GithubInstallations,
             json!({ "workspaceId": self.s.ws, "installationId": INSTALLATION, "account": "krnl",
@@ -423,7 +423,7 @@ impl G {
     }
 
     /// A pull request in krnl/atlas, which no project is connected to, naming `key`, as the webhook keeps it.
-    fn stray(&self, number: i64, key: &str) -> String {
+    pub(crate) fn stray(&self, number: i64, key: &str) -> String {
         self.w.put(
             Table::GithubStrays,
             json!({ "workspaceId": self.s.ws, "projectId": self.project, "installationId": INSTALLATION, "repoId": 501,
@@ -442,13 +442,13 @@ impl G {
         )
     }
 
-    fn file(&self, title: &str, extra: Value) -> String {
+    pub(crate) fn file(&self, title: &str, extra: Value) -> String {
         let mut a = json!({ "projectId": self.project, "title": title });
         a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         self.w.issue(&self.s, a)["id"].as_str().unwrap().to_owned()
     }
 
-    fn status(&self, issue: &str) -> Value {
+    pub(crate) fn status(&self, issue: &str) -> Value {
         self.w.ui("issues:get", json!({ "issueId": issue }))["issue"]["status"].clone()
     }
 
@@ -458,7 +458,7 @@ impl G {
         page["page"].as_array().unwrap().iter().map(|x| x["entry"]["body"].as_str().unwrap().to_owned()).collect()
     }
 
-    fn strays(&self) -> Value {
+    pub(crate) fn strays(&self) -> Value {
         self.w.ui("github:forProject", json!({ "projectId": self.project }))["strays"].clone()
     }
 

@@ -54,7 +54,6 @@ pub(crate) fn retired_keys(r: &Read, workspace_id: &str) -> AppResult<Vec<Doc>> 
 
 /// `hadKey`: whether a key names this project, as its key now or one it used to have.
 // TS: hub/convex/lib/projectKeys.ts:24-33
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo (G4) and the webhook (G5) call it"))]
 pub(crate) fn had_key(r: &Read, project: &Doc, key: &str) -> AppResult<bool> {
     let upper = key.to_uppercase();
     if str_of(project, "key").to_uppercase() == upper {

@@ -32,7 +32,7 @@ use crate::access::{
 use crate::rpc::{Ctx, Reply};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub const FUNCTIONS: Functions = &[
     ("github:forProject", Run::Query(for_project)),
@@ -312,7 +312,6 @@ pub(crate) fn save_installation(w: &Write, a: &Installed) -> AppResult<()> {
 }
 
 /// A repository to connect, as GitHub described it. TS: github.ts:329-337 (saveRepo's args)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) struct RepoToSave<'a> {
     pub(crate) project_id: &'a str,
     pub(crate) installation_id: f64,
@@ -324,7 +323,6 @@ pub(crate) struct RepoToSave<'a> {
 
 /// Connects a repository to a project: its id, and whether it is newly connected. `as_member` is an agent over the
 /// API. TS: github.ts:328-371 (saveRepo)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) fn save_repo(ctx: &Ctx, w: &Write, a: &RepoToSave, as_member: Option<&Doc>) -> AppResult<(String, bool)> {
     let (project, me) = managed(ctx, w, a.project_id, as_member)?;
     let inst = unique(w, Table::GithubInstallations, &[("installationId", js_number(a.installation_id))])?;
@@ -428,12 +426,10 @@ pub(crate) fn dismiss_stray_for(ctx: &Ctx, w: &Write, stray: &Doc, as_member: Op
 /* ------------------------------------------------------------------ backfill (KOB-128) */
 
 /// The most proposals one connection makes. TS: github.ts:447 PROPOSALS_MADE
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 const PROPOSALS_MADE: usize = 200;
 
 /// A pull request merged in a newly connected repository that says it finishes issues. TS: github.ts:461-468
 /// (mergedPull)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) struct MergedPull {
     pub(crate) number: f64,
     pub(crate) url: String,
@@ -453,7 +449,6 @@ fn linked_pull(r: &Read, issue_id: &str, repo_id: &Value, number: &Value) -> App
 }
 
 /// `/^(.+)-(\d+)$/` on a key: its project key and its number. `.` takes no line terminator, and `\d` is ASCII.
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 fn key_parts(k: &str) -> Option<(&str, &str)> {
     let (key, number) = k.rsplit_once('-')?;
     let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
@@ -463,7 +458,6 @@ fn key_parts(k: &str) -> Option<(&str, &str)> {
 
 /// Records what a newly connected repository merged for this project's open issues. Nothing moves until a person
 /// accepts it. TS: github.ts:506-547 (saveProposals)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) fn save_proposals(w: &Write, id: &str, pulls: &[MergedPull]) -> AppResult<usize> {
     let Some(repo) = w.get(Table::GithubRepos, id)? else { return Ok(0) };
     let Some(project) = live_project(w, str_of(&repo, "projectId"))? else { return Ok(0) };
@@ -628,7 +622,6 @@ pub(crate) fn merged_from_github(w: &Write, issue: &Doc, cause: &GitHubCause) ->
 /* ------------------------------------------------------------------ import */
 
 /// An open GitHub issue to copy into the project. TS: github.ts:709-717 (imported)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) struct Imported {
     pub(crate) number: f64,
     pub(crate) title: String,
@@ -640,12 +633,10 @@ pub(crate) struct Imported {
 }
 
 /// An imported issue's description keeps this much of the GitHub issue's body. TS: github.ts:803 `slice(0, 48_000)`
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 const IMPORTED_BODY: usize = 48_000;
 
 /// Copies GitHub issues into the repository's project, each once: how many it made, and how many it had already.
 // TS: github.ts:775-825 (importBatch)
-#[cfg_attr(not(test), allow(dead_code, reason = "linkRepo and importIssues (G4) call these"))]
 pub(crate) fn import_batch(
     ctx: &Ctx,
     w: &Write,
