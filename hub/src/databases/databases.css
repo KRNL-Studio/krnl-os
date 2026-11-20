@@ -665,18 +665,10 @@ select.db-cell-input[multiple] {
 .db-linked-view {
   position: relative;
 }
+/* The toolbar takes its own line under the block's title and view tabs, as on a phone, instead of being
+   drawn over them. */
 .db-linked-view .db-embed-controls {
-  position: absolute;
-  right: 12px;
-  top: 8px;
-}
-@media (max-width: 639px) {
-  .db-linked-view .db-embed-controls {
-    position: relative;
-    right: auto;
-    top: auto;
-    margin-bottom: 8px;
-  }
+  margin: 8px 0;
 }
 @media (max-width: 639px) {
   .db-row-body .db-row-title {
