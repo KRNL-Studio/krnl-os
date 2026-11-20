@@ -12,12 +12,12 @@
   min-height: 40px;
   padding: 3px 4px 3px 14px;
   transform: translateX(-50%);
-  border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--popover);
   color: var(--popover-foreground);
-  box-shadow: var(--shadow-raised);
-  font-size: 13px;
+  /* It floats over the list like a menu: one ring and the soft float shadow, not a border as well. */
+  box-shadow: var(--elev-float);
+  font-size: var(--text-sm);
 }
 /* Narrower than its controls (a phone), it scrolls within itself, and Clear stays at its right end. */
 .selection-bar {
