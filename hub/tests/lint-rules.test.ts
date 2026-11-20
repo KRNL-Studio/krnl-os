@@ -117,6 +117,32 @@ tester.run('atlas/type-scale', atlas.rules['type-scale'], {
   ],
 });
 
+tester.run('atlas/type-scale in styles and SVG', atlas.rules['type-scale'], {
+  valid: [
+    // The fix: a token, or a size that follows the parent.
+    { code: `<span style={{ fontSize: 'var(--text-xs)' }} />`, ...jsx },
+    { code: `<code style={{ fontSize: '0.9em' }} />`, ...jsx },
+    { code: `<p style={{ fontSize: big ? 'var(--text-lg)' : 'inherit' }} />`, ...jsx },
+    // A size worked out at run time is not a literal; the type is checked where it comes from.
+    { code: `<span style={{ fontSize: size }} />`, ...jsx },
+    // An SVG text in user units, on the scale.
+    { code: `<text x={4} y={20} fontSize="20">Plan</text>`, ...jsx },
+    { code: `<text fontSize={13}>Plan</text>`, ...jsx },
+    // Other style properties are not sizes.
+    { code: `<div style={{ width: 22, lineHeight: '18px' }} />`, ...jsx },
+  ],
+  invalid: [
+    // shell/Avatar.tsx before KOB-166 set initials in a pixel size worked out from the avatar.
+    { code: `<span style={{ fontSize: 14 }} />`, ...jsx, errors: [{ messageId: 'style', data: { size: '14' } }] },
+    { code: `<span style={{ 'font-size': '12.5px' }} />`, ...jsx, errors: [{ messageId: 'style', data: { size: "'12.5px'" } }] },
+    { code: `<span style={{ fontSize: wide ? '1.375rem' : 13 }} />`, ...jsx, errors: [{ messageId: 'style', data: { size: "'1.375rem'" } }, { messageId: 'style', data: { size: '13' } }] },
+    { code: 'const el = <span style={{ fontSize: `${size}px` }} />;', ...jsx, errors: [{ messageId: 'style' }] },
+    { code: `<span style={{ font: '600 13px/18px Geist' }} />`, ...jsx, errors: [{ messageId: 'style' }] },
+    // boards/BoardThumbnail.tsx set a card title in the thumbnail at 22.
+    { code: `<text x={18} y={36} fill="var(--foreground)" fontSize="22">Plan</text>`, ...jsx, errors: [{ messageId: 'svg', data: { size: '22' } }] },
+  ],
+});
+
 tester.run('atlas/token-colours', atlas.rules['token-colours'], {
   valid: [
     // The fix: tokens, which have a dark value and a contrast check.
@@ -144,6 +170,27 @@ tester.run('atlas/token-colours', atlas.rules['token-colours'], {
   ],
 });
 
+tester.run('atlas/token-colours in styles', atlas.rules['token-colours'], {
+  valid: [
+    // The fix: a token, or a mix of tokens.
+    { code: `<span style={{ color: 'var(--danger-fg)', background: 'color-mix(in oklch, var(--brand) 12%, transparent)' }} />`, ...jsx },
+    // An identity hue is a number the .id-tint class turns into a colour per theme.
+    { code: `<span className="id-tint" style={{ '--h': hueOf(name) }} />`, ...jsx },
+    // A colour from data (a project's colour, a logo) is a value, not a literal in the style.
+    { code: `<span style={{ background: project.color }} />`, ...jsx },
+    { code: 'const el = <span style={{ color: `oklch(var(--idt-l) var(--id-c) ${hue})` }} />;', ...jsx },
+    // Not colours.
+    { code: `<div style={{ width: 22, transform: 'rotate(3deg)', gridArea: 'a' }} />`, ...jsx },
+  ],
+  invalid: [
+    // boards/useBoardPresence.ts drew a person with no known colour in '#666'.
+    { code: `<span style={{ background: p.colour ?? '#666' }} />`, ...jsx, errors: [{ messageId: 'style' }] },
+    { code: `<span style={{ color: '#fff', borderColor: 'rgb(28 28 27 / 0.2)' }} />`, ...jsx, errors: [{ messageId: 'style' }, { messageId: 'style' }] },
+    { code: 'const el = <i style={{ backgroundColor: `oklch(0.5 0.15 ${hue})` }} />;', ...jsx, errors: [{ messageId: 'style' }] },
+    { code: `<div style={{ boxShadow: '0 1px 2px #0002', '--who': '#6d28d9' }} />`, ...jsx, errors: [{ messageId: 'style' }, { messageId: 'style' }] },
+  ],
+});
+
 tester.run('atlas/system-select', atlas.rules['system-select'], {
   valid: [
     // The fix: the system Select, through OptionSelect or the primitives.
@@ -151,6 +198,10 @@ tester.run('atlas/system-select', atlas.rules['system-select'], {
     { code: `<Select value={v}><SelectTrigger><SelectValue /></SelectTrigger></Select>`, ...jsx },
     // A property type called select is data, not a control.
     `const status = properties.find((p) => p.type === 'select');`,
+    // Dates: the DateField, and the inputs that are not dates (a time inside DateField's own popover).
+    { code: `<DateField value={due} onChange={setDue} placeholder="No due date" aria-label="Due date" />`, ...jsx },
+    { code: `<><Input type="time" value={time} /><Input type={kind === 'number' ? 'number' : 'text'} /></>`, ...jsx },
+    `const type = property.type === 'date' ? 'date' : 'text';`,
   ],
   invalid: [
     // NativeSelect before KOB-166 (88c5dc02): a styled browser menu that took none of the tokens.
@@ -159,5 +210,40 @@ tester.run('atlas/system-select', atlas.rules['system-select'], {
       ...jsx,
       errors: [{ messageId: 'found' }],
     },
+    // The same menu made without JSX.
+    { code: `const pick = document.createElement('select');`, errors: [{ messageId: 'found' }] },
+    // New issue's due date before KOB-166: empty, Safari showed today's date in full ink.
+    { code: `<input type="date" value={due} onChange={(e) => setDue(e.target.value)} aria-label="Due date" />`, ...jsx, errors: [{ messageId: 'date', data: { type: 'date' } }] },
+    // The database cell's date editor.
+    {
+      code: `<Input type={withTime ? 'datetime-local' : 'date'} value={start} />`,
+      ...jsx,
+      errors: [{ messageId: 'date', data: { type: 'datetime-local' } }, { messageId: 'date', data: { type: 'date' } }],
+    },
+  ],
+});
+
+tester.run('atlas/system-dialog', atlas.rules['system-dialog'], {
+  valid: [
+    // The fix: the app's confirm, and the primitives.
+    `if (await confirmAction({ title: 'Delete this?', confirmLabel: 'Delete', destructive: true })) remove();`,
+    { code: `<ConfirmDialog open={open} onOpenChange={setOpen} title="Delete it?" confirmLabel="Delete" onConfirm={remove} />`, ...jsx },
+    { code: `<Dialog open={open}><DialogContent>…</DialogContent></Dialog>`, ...jsx },
+    // A local function called confirm (the product docs Unlink dialog) is not the browser's.
+    `async function confirm() { await unlink(); } confirm();`,
+    `const confirm = () => send(); button.onclick = () => confirm();`,
+    // Other roles, and a selector that looks for dialogs.
+    { code: `<p role="status">Saved</p>`, ...jsx },
+    `el.setAttribute('role', 'status'); const open = document.querySelector('[role="dialog"][data-open]');`,
+  ],
+  invalid: [
+    // Before KOB-166 a knowledge page asked with the browser's confirm, which some embedded views answer false at once.
+    { code: `if (!confirm('Delete this page?')) return;`, errors: [{ messageId: 'confirm' }] },
+    { code: `if (window.confirm('Remove the key?')) revoke();`, errors: [{ messageId: 'confirm' }] },
+    { code: `const ok = globalThis.confirm('Sure?');`, errors: [{ messageId: 'confirm' }] },
+    // A box that only says it is a dialog: no focus trap, no Escape, no focus back where it came from.
+    { code: `<div role="dialog" aria-modal="true" className="fixed inset-0">…</div>`, ...jsx, errors: [{ messageId: 'role', data: { role: 'dialog' } }] },
+    { code: `<section role={'alertdialog'} />`, ...jsx, errors: [{ messageId: 'role', data: { role: 'alertdialog' } }] },
+    { code: `panel.setAttribute('role', 'dialog');`, errors: [{ messageId: 'role', data: { role: 'dialog' } }] },
   ],
 });
