@@ -1,23 +1,32 @@
 use super::*;
 use serde_json::json;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-// TS: hub/convex/databaseForms.test.ts:673,688,808; turnstile.ts:12.
+/// An environment holding only `vars`.
+fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+}
+
+// TS: hub/convex/databaseForms.test.ts:673,688,808; turnstile.ts:10-15.
 #[test]
 fn challenge_has_off_incomplete_and_trimmed_on_states() {
-    assert!(matches!(Settings::default().challenge(), Setup::Off));
-    for (site, secret) in [("site", ""), ("", "secret"), (" \u{feff}", "secret")] {
-        assert!(matches!(Settings::configured(site.into(), secret.into()).challenge(), Setup::Incomplete));
+    for vars in [&[][..], &[("TURNSTILE_SITE_KEY", " "), ("TURNSTILE_SECRET_KEY", "\u{feff}")][..]] {
+        assert!(matches!(challenge(&env(vars)), Setup::Off));
     }
-    let settings = Settings::configured(" site \u{feff}".into(), " secret ".into());
-    let Setup::On(check) = settings.challenge() else { panic!("both keys must enable the check") };
+    for (site, secret) in [("site", ""), ("", "secret"), (" \u{feff}", "secret")] {
+        let vars = [("TURNSTILE_SITE_KEY", site), ("TURNSTILE_SECRET_KEY", secret)];
+        assert!(matches!(challenge(&env(&vars)), Setup::Incomplete));
+    }
+    assert!(matches!(challenge(&env(&[("TURNSTILE_SECRET_KEY", "secret")])), Setup::Incomplete));
+    let vars = [("TURNSTILE_SITE_KEY", " site \u{feff}"), ("TURNSTILE_SECRET_KEY", " secret ")];
+    let Setup::On(check) = challenge(&env(&vars)) else { panic!("both keys must enable the check") };
     assert_eq!(check.site_key, "site");
     assert_eq!(check.secret, "secret");
     assert_eq!(TIMEOUT, Duration::from_secs(5));
 }
 
-// TS: hub/convex/databaseForms.test.ts:700-722; turnstile.ts:42-47. Inspects the real production request, never sends it.
+// TS: hub/convex/databaseForms.test.ts:688; turnstile.ts:39-44. Inspects the real production request, never sends it.
 #[tokio::test]
 async fn siteverify_request_uses_only_the_fixed_endpoint_and_encoded_fields() {
     let request = request("secret &+=\n", "proof &+=\n").unwrap();
@@ -59,10 +68,10 @@ fn verdicts_fail_closed_and_logs_never_copy_unknown_codes_tokens_or_error_bodies
         .finish();
     tracing::subscriber::with_default(subscriber, || {
         let answer = |body: Value| Ok((200, serde_json::to_vec(&body).unwrap()));
-        assert_eq!(verdict(answer(json!({"success":true,"error-codes":["invalid-input-secret"]}))), Verdict::Passed);
-        assert_eq!(verdict(answer(json!({"success":"true"}))), Verdict::Failed);
+        assert_eq!(verdict_of(answer(json!({"success":true,"error-codes":["invalid-input-secret"]}))), Verdict::Passed);
+        assert_eq!(verdict_of(answer(json!({"success":"true"}))), Verdict::Failed);
         assert_eq!(
-            verdict(answer(
+            verdict_of(answer(
                 json!({"success":false,"error-codes":["secret-for-test","SYNTHETIC_TOKEN_DO_NOT_LOG","invalid-input-response","forged\nline\u{1b}[31m",7,null]})
             )),
             Verdict::Failed
@@ -70,18 +79,18 @@ fn verdicts_fail_closed_and_logs_never_copy_unknown_codes_tokens_or_error_bodies
         for code in ["missing-input-secret", "invalid-input-secret", "internal-error"] {
             let mut codes = vec![json!("invalid-input-response"); 5];
             codes.push(json!(code));
-            assert_eq!(verdict(answer(json!({"success":false,"error-codes":codes}))), Verdict::Unavailable);
+            assert_eq!(verdict_of(answer(json!({"success":false,"error-codes":codes}))), Verdict::Unavailable);
         }
         assert_eq!(
-            verdict(answer(json!({"error-codes":["made-up-secret","invalid-input-response"]}))),
+            verdict_of(answer(json!({"error-codes":["made-up-secret","invalid-input-response"]}))),
             Verdict::Failed
         );
-        assert_eq!(verdict(Ok((502, b"secret-for-test SYNTHETIC_TOKEN_DO_NOT_LOG".to_vec()))), Verdict::Unavailable);
+        assert_eq!(verdict_of(Ok((502, b"secret-for-test SYNTHETIC_TOKEN_DO_NOT_LOG".to_vec()))), Verdict::Unavailable);
         for body in [b"not json".to_vec(), b"null".to_vec()] {
-            assert_eq!(verdict(Ok((200, body))), Verdict::Unavailable);
+            assert_eq!(verdict_of(Ok((200, body))), Verdict::Unavailable);
         }
-        assert_eq!(verdict(Err(Failure::Timeout)), Verdict::Unavailable);
-        assert_eq!(verdict(Err(Failure::Unreadable)), Verdict::Unavailable);
+        assert_eq!(verdict_of(Err(Failure::Timeout)), Verdict::Unavailable);
+        assert_eq!(verdict_of(Err(Failure::Unreadable)), Verdict::Unavailable);
     });
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     for forbidden in ["secret-for-test", "SYNTHETIC", "forged", "made-up-secret"] {

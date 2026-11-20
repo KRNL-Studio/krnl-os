@@ -614,7 +614,7 @@ fn a_form_with_no_number_set_takes_500_responses_a_day() {
     assert!(f.form().get("dailyLimit").is_none());
     let now = now_ms();
     // 499 already taken today: one more fits, then the form is full.
-    f.internal(|_, w| limit(w, &FORM_DAILY, &f.form, 499.0, now).map(Value::Bool)).unwrap();
+    f.internal(|_, w| limit(w, &FORM_DAILY, &f.form, 499.0, now).map(|taken| Value::Bool(taken.is_ok()))).unwrap();
     assert_eq!(f.post_at(&token, json!({"title":"Last","email":"ok@example.com"}), "192.0.2.1", now).status, 200);
     assert_eq!(f.post_at(&token, json!({"title":"Over","email":"ok@example.com"}), "192.0.2.1", now).status, 429);
 }

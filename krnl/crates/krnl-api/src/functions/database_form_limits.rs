@@ -1,11 +1,13 @@
-//! A public form's rate limits. TS: hub/convex/databaseFormLimits.ts.
+//! The rate limits of the public form pages (TS: hub/convex/databaseFormLimits.ts, publicLimits.ts) and of
+//! dev mode's calls (devmode.ts:51).
 //!
 //! As today's limiter (`@convex-dev/rate-limiter`, one shard) does, each bucket is a private row, written in
 //! the same transaction as the call that takes from it. The profile's encrypted SQLite file holds the
 //! balances and timestamps across restarts; a rollback restores both without a cache or refund hook.
+//! One table holds every limiter's buckets by name, as the limiter component's `rateLimits` table does.
 //!
 //! Checks and refused takes write nothing. Expired buckets refill on use and orphan buckets stay, as in
-//! the source's form calls: they never call the limiter's explicit reset or clear operations. These rows
+//! the source's calls: they never call the limiter's explicit reset or clear operations. These rows
 //! have no domain table id, change log or sync scope.
 
 use krnl_core::{AppError, AppResult};
@@ -37,12 +39,19 @@ pub(crate) struct Limit {
     capacity: f64,
 }
 
-/// TS: publicLimits.ts:14 formPage. Only the loopback form controller takes these turns.
-const FORM_PAGE: Limit =
+/// TS: publicLimits.ts:13 limiter, each per address.
+pub(crate) const FORM_PAGE: Limit =
     Limit { name: "formPage", kind: Kind::TokenBucket, rate: 60.0, period: MINUTE, capacity: 60.0 };
-/// TS: publicLimits.ts:15 devmodeFrame. Its address bucket is independent of formPage.
-const DEVMODE_FRAME: Limit =
+pub(crate) const DEVMODE_FRAME: Limit =
     Limit { name: "devmodeFrame", kind: Kind::TokenBucket, rate: 60.0, period: MINUTE, capacity: 60.0 };
+
+/// TS: devmode.ts:51 limiter, each per member.
+pub(crate) const DEVMODE_FILE: Limit =
+    Limit { name: "devmodeFile", kind: Kind::TokenBucket, rate: 30.0, period: MINUTE, capacity: 30.0 };
+pub(crate) const DEVMODE_CONNECT: Limit =
+    Limit { name: "devmodeConnect", kind: Kind::TokenBucket, rate: 10.0, period: MINUTE, capacity: 10.0 };
+pub(crate) const DEVMODE_PASS: Limit =
+    Limit { name: "devmodePass", kind: Kind::TokenBucket, rate: 30.0, period: MINUTE, capacity: 30.0 };
 
 /// TS: databaseFormLimits.ts:7 formLimiter
 pub(crate) const FORM_IP: Limit =
@@ -66,9 +75,10 @@ pub(crate) struct Held {
     pub ts: f64,
 }
 
-/// What taking `count` would leave: TS @convex-dev/rate-limiter shared.js `calculateRateLimit`. A fixed window
-/// with no `start` begins at a random point in the last period, as the limiter's does.
-fn calculate(held: Option<Held>, l: &Limit, now: f64, count: f64) -> Held {
+/// What taking `count` would leave, and in how many milliseconds it would fit when it does not: TS
+/// @convex-dev/rate-limiter shared.js `calculateRateLimit`. A fixed window with no `start` begins at a random
+/// point in the last period, as the limiter's does.
+fn calculate(held: Option<Held>, l: &Limit, now: f64, count: f64) -> (Held, Option<f64>) {
     let state = held.unwrap_or_else(|| Held {
         value: l.capacity,
         ts: match l.kind {
@@ -79,11 +89,14 @@ fn calculate(held: Option<Held>, l: &Limit, now: f64, count: f64) -> Held {
     match l.kind {
         Kind::TokenBucket => {
             let rate = l.rate / l.period;
-            Held { value: (state.value + (now - state.ts) * rate).min(l.capacity) - count, ts: now }
+            let value = (state.value + (now - state.ts) * rate).min(l.capacity) - count;
+            (Held { value, ts: now }, (value < 0.0).then(|| -value / rate))
         }
         Kind::FixedWindow => {
             let windows = ((now - state.ts) / l.period).floor();
-            Held { value: (state.value + l.rate * windows).min(l.capacity) - count, ts: state.ts + windows * l.period }
+            let value = (state.value + l.rate * windows).min(l.capacity) - count;
+            let ts = state.ts + windows * l.period;
+            (Held { value, ts }, (value < 0.0).then(|| ts + l.period * (-value / l.rate).ceil() - now))
         }
     }
 }
@@ -96,13 +109,14 @@ fn validate(l: &Limit, count: f64) -> AppResult<()> {
     Ok(())
 }
 
-/// `formLimiter.limit(ctx, name, { key, count })`: takes `count` tokens if there are that many, and says
-/// whether it did. The store serialises writes; the debit commits or rolls back with `w`.
-pub(crate) fn limit(w: &Write, l: &Limit, key: &str, count: f64, now: f64) -> AppResult<bool> {
+/// `limiter.limit(ctx, name, { key, count })`: takes `count` tokens if there are that many, or says in how
+/// many milliseconds they would be there (its `retryAfter`). The store serialises writes; the debit commits or
+/// rolls back with `w`.
+pub(crate) fn limit(w: &Write, l: &Limit, key: &str, count: f64, now: f64) -> AppResult<Result<(), f64>> {
     validate(l, count)?;
-    let next = calculate(held(w, l, key)?, l, now, count);
-    if next.value < 0.0 {
-        return Ok(false);
+    let (next, retry_after) = calculate(held(w, l, key)?, l, now, count);
+    if let Some(retry_after) = retry_after {
+        return Ok(Err(retry_after));
     }
     w.conn()
         .execute(
@@ -111,31 +125,13 @@ pub(crate) fn limit(w: &Write, l: &Limit, key: &str, count: f64, now: f64) -> Ap
             params![l.name, key, next.value, next.ts],
         )
         .map_err(anyhow::Error::from)?;
-    Ok(true)
-}
-
-/// TS: publicLimits.ts:23 take. `retryAfter` is milliseconds until one page turn fits.
-/// Reuse the same private SQL debit and calculation, without changing any form submission limit.
-pub(crate) fn form_page(w: &Write, key: &str, now: f64) -> AppResult<(bool, f64)> {
-    page(w, &FORM_PAGE, key, now)
-}
-
-pub(crate) fn devmode_frame(w: &Write, key: &str, now: f64) -> AppResult<(bool, f64)> {
-    page(w, &DEVMODE_FRAME, key, now)
-}
-
-fn page(w: &Write, budget: &Limit, key: &str, now: f64) -> AppResult<(bool, f64)> {
-    if limit(w, budget, key, 1.0, now)? {
-        return Ok((true, 0.0));
-    }
-    let next = calculate(held(w, budget, key)?, budget, now, 1.0);
-    Ok((false, -next.value * budget.period / budget.rate))
+    Ok(Ok(()))
 }
 
 /// `formLimiter.check(ctx, name, { key, count })`: whether `count` tokens could be taken, taking none.
 pub(crate) fn check(r: &Read, l: &Limit, key: &str, count: f64, now: f64) -> AppResult<bool> {
     validate(l, count)?;
-    Ok(calculate(held(r, l, key)?, l, now, count).value >= 0.0)
+    Ok(calculate(held(r, l, key)?, l, now, count).0.value >= 0.0)
 }
 
 /// Whether the form can take one more response today. Of the FORM_DAILY_MAX tokens in the window, a response

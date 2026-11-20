@@ -770,10 +770,17 @@ fn frame_file_budget_unknown_reads_and_oversize_screenshot() {
     );
     // The refused pin took nothing from the budget: all 30 are still there. Spent here rather than by filing
     // 30 pins, which on a slow machine take long enough for the bucket to fill again.
-    let mut left = 0;
-    while agent_limits::limit(Limit::DevmodeFile, &f.pid).is_ok() {
-        left += 1;
-    }
+    let left =
+        f.w.app
+            .store
+            .write(|w| {
+                let mut left = 0;
+                while limit(w, &DEVMODE_FILE, &f.pid, 1.0, now_ms())?.is_ok() {
+                    left += 1;
+                }
+                Ok(left)
+            })
+            .unwrap();
     assert_eq!(left, 30);
     let r = f.file(&t, json!({}));
     assert_eq!(message(&r), "Too many pins in a minute. Wait a moment.");

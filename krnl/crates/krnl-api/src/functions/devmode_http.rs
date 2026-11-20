@@ -1,37 +1,68 @@
-//! Dev mode's loopback HTTP wrapper. TS: hub/convex/http.ts:293-387.
+//! Dev mode's loopback HTTP wrapper. TS: hub/convex/http.ts:285-385.
 //! The current socket, Host, person and HEAD boundaries still apply. Calls run as nobody;
 //! the token's current connection, member and site permissions supply their authority.
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, FromRequest, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::any;
 use axum::Router;
 use krnl_core::{AppError, AppResult};
 use krnl_store::Write;
 use serde_json::{json, Value};
 
+use super::database_form_limits::{limit, DEVMODE_FRAME};
 use super::devmode::{self, pass};
 use super::keys::{caller_key, sha256};
-use super::{bearer_token, database_form_limits, now_ms};
+use super::{bearer_token, now_ms};
 use crate::rpc::{Ctx, Identity};
-use crate::App;
+use crate::{App, BASELINE_HEADERS};
+
+/// Where the routes read ATLAS_DEVMODE_KEYS and ATLAS_PUBLIC_URL: the process environment, as
+/// lib/devmodePass.ts reads `process.env` on every call.
+type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
+/// The time the routes take a frame turn and sign a pass at: `Date.now()` in the TS.
+type Clock = dyn Fn() -> f64 + Send + Sync;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    let missing = || async { reply(404, json!({"error":"not_found"})) };
-    Router::new()
-        .route("/api/devmode/frame", get(frame).fallback(missing))
-        .route("/api/devmode/frame/", get(frame).fallback(missing))
-        .route("/api/devmode/call", post(call).fallback(missing))
-        .route("/api/devmode/call/", post(call).fallback(missing))
-        .route("/.well-known/devmode-jwks.json", get(jwks).fallback(missing))
-        .route("/.well-known/devmode-jwks.json/", get(jwks).fallback(missing))
+    routes(Arc::new(|name: &str| std::env::var(name).ok()), Arc::new(now_ms))
 }
 
-// TS: http.ts:18 STATUS and :27 json. No blanket cache policy on call replies.
+/// The routes, given the environment and the clock: the process's for the app, fixtures in tests. Every path
+/// under them is answered here, as hub/server answers every path it is sent (hub/server/vite.ts:24).
+fn routes(env: Arc<Env>, now: Arc<Clock>) -> Router<Arc<App>> {
+    let dispatch = move |State(app): State<Arc<App>>, request: Request| {
+        let (env, now) = (env.clone(), now.clone());
+        async move { dispatch(app, request, env, now).await }
+    };
+    let mut router = Router::new();
+    for path in [
+        "/api/devmode",
+        "/api/devmode/",
+        "/api/devmode/{*rest}",
+        "/.well-known/devmode-jwks.json",
+        "/.well-known/devmode-jwks.json/",
+        "/.well-known/devmode-jwks.json/{*rest}",
+    ] {
+        router = router.route(path, any(dispatch.clone()));
+    }
+    router
+}
+
+// TS: hub/server/handler.ts:247 drops every trailing slash before routing; convex/http.ts:292,328,373 route
+// one method on each exact path, and anything else is no route (handler.ts:482).
+async fn dispatch(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock>) -> Response {
+    match (request.method().clone(), request.uri().path().trim_end_matches('/')) {
+        (Method::GET, "/api/devmode/frame") => frame(app, request, now).await,
+        (Method::POST, "/api/devmode/call") => call(app, request, env, now).await,
+        (Method::GET, "/.well-known/devmode-jwks.json") => jwks(&*env),
+        _ => crate::no_route(),
+    }
+}
+
+// TS: http.ts:17 STATUS and :26 json. No blanket cache policy on call replies.
 fn status(code: &str) -> u16 {
     match code {
         "bad_request" => 400,
@@ -78,31 +109,34 @@ fn mutate<T>(app: &App, run: impl FnOnce(&Ctx, &Write) -> AppResult<T>) -> AppRe
     Ok(value)
 }
 
-// TS: http.ts:297 frame headers, with BASELINE_HEADERS from shared/securityHeaders.ts:80.
+// TS: http.ts:296 frame headers.
 fn page(status: u16, body: String, policy: String) -> Response {
-    (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), [
-        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
-        (header::CACHE_CONTROL, "no-store".to_owned()),
-        (header::REFERRER_POLICY, "no-referrer".to_owned()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
-        (header::HeaderName::from_static("permissions-policy"), "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()".to_owned()),
-        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000; includeSubDomains".to_owned()),
-        (header::CONTENT_SECURITY_POLICY, policy),
-    ], body).into_response()
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::REFERRER_POLICY, "no-referrer".to_owned()),
+            (header::CONTENT_SECURITY_POLICY, policy),
+        ],
+        body,
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .extend(BASELINE_HEADERS.map(|(name, value)| (name, header::HeaderValue::from_static(value))));
+    response
 }
 
-// TS: http.ts:293 GET /api/devmode/frame. The durable turn precedes the site lookup, even for missing sites.
-async fn frame(State(app): State<Arc<App>>, request: Request) -> Response {
+// TS: http.ts:292 GET /api/devmode/frame. The durable turn precedes the site lookup, even for missing sites.
+async fn frame(app: Arc<App>, request: Request, now: Arc<Clock>) -> Response {
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| *a);
     let key = caller_key(crate::pair::client_address(peer).as_deref());
     let query = request.uri().query().unwrap_or_default().to_owned();
     let ran = tokio::task::spawn_blocking(move || -> AppResult<Response> {
-        let now = now_ms();
-        #[cfg(test)]
-        let now = app.devmode_config.frame_now.unwrap_or(now);
-        let (ok, retry) = mutate(&app, |_, w| database_form_limits::devmode_frame(w, &key, now))?;
+        let turn = mutate(&app, |_, w| limit(w, &DEVMODE_FRAME, &key, 1.0, now()))?;
         let denied = "default-src 'none'; frame-ancestors 'none'";
-        if !ok {
+        if let Err(retry) = turn {
             let mut response = page(429, "Too many requests. Wait a minute and try again.".into(), denied.into());
             response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain; charset=utf-8"));
             if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() { response.headers_mut().insert(header::RETRY_AFTER, value); }
@@ -113,7 +147,7 @@ async fn frame(State(app): State<Arc<App>>, request: Request) -> Response {
         if site.is_null() { return Ok(page(404, "Dev mode is not set up for this site.".into(), denied.into())); }
         let data = krnl_mcp::js_text(&site).replace('<', "\\u003c");
         let html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex\"><title>KRNL OS dev mode</title></head><body><script type=\"application/json\" id=\"krnl-site\">{data}</script><script src=\"/devmode-frame.js\"></script></body></html>");
-        let origins = site["origins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        let origins = site.get("origins").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
         let policy = format!("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}");
         Ok(page(200, html, policy))
     }).await;
@@ -123,8 +157,8 @@ async fn frame(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 }
 
-// TS: http.ts:329 POST /api/devmode/call. Check the bearer grammar before even reading the body.
-async fn call(State(app): State<Arc<App>>, request: Request) -> Response {
+// TS: http.ts:328 POST /api/devmode/call. Check the bearer grammar before even reading the body.
+async fn call(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock>) -> Response {
     let Some(token) = bearer_token(request.headers())
         .filter(|t| t.len() > 9 && t.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("krnl_dev_")))
     else {
@@ -135,10 +169,10 @@ async fn call(State(app): State<Arc<App>>, request: Request) -> Response {
     } else {
         format!("http://{}{}", krnl_mcp::header_text(request.headers(), "host").unwrap_or_default(), request.uri())
     };
-    // Retain the native JSON extractor's existing bound, after the source's bearer gate.
-    let body = match Bytes::from_request(request, &app).await {
-        Ok(body) => body,
-        Err(e) => return e.into_response(),
+    // TS: hub/server/handler.ts:468 reads the whole body, with no cap, before the route runs. A body that
+    // cannot be read reaches no route there either: the request fails as a server error.
+    let Ok(body) = axum::body::to_bytes(request.into_body(), usize::MAX).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Server Error").into_response();
     };
     let text = String::from_utf8_lossy(&body);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -166,7 +200,8 @@ async fn call(State(app): State<Arc<App>>, request: Request) -> Response {
             _ => mutate(&app, |ctx, w| devmode::frame_write(ctx, w, &hash, &origin, &action, &args))?,
         };
         if let Some(e) = result.get("error") {
-            let mut response = reply(status(e["code"].as_str().unwrap_or_default()), json!({"error":e}));
+            let mut response =
+                reply(status(e.get("code").and_then(Value::as_str).unwrap_or_default()), json!({"error":e}));
             if let Some(retry) = result.get("retryAfter").and_then(Value::as_f64).filter(|n| *n != 0.0) {
                 if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
                     response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -178,20 +213,16 @@ async fn call(State(app): State<Arc<App>>, request: Request) -> Response {
             return Ok(reply(200, json!({"result":result.get("result").unwrap_or(&Value::Null)})));
         }
         // framePass has already committed access/budget/lastUsedAt before any key is loaded.
-        let keys = pass::configured_keys(&app).map_err(|e| AppError::Internal(e.into()))?;
+        let keys =
+            pass::devmode_keys(env("ATLAS_DEVMODE_KEYS").as_deref()).map_err(|e| AppError::Internal(e.into()))?;
         let Some(keys) = keys else {
             return Ok(error(503, "not_configured", "This KRNL OS does not issue dev mode passes yet"));
         };
-        let who = &result["result"];
-        let issuer = pass::pass_issuer(&app, &request_url).map_err(|e| AppError::Internal(e.into()))?;
-        let result = pass::mint_pass(
-            &keys,
-            &issuer,
-            who["origin"].as_str().unwrap_or_default(),
-            who["member"].as_str().unwrap_or_default(),
-            who["site"].as_str().unwrap_or_default(),
-            now_ms(),
-        );
+        let who =
+            |field: &str| result.get("result").and_then(|r| r.get(field)).and_then(Value::as_str).unwrap_or_default();
+        let issuer = pass::pass_issuer(env("ATLAS_PUBLIC_URL").as_deref(), &request_url)
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let result = pass::mint_pass(&keys, &issuer, who("origin"), who("member"), who("site"), now());
         let mut response = reply(200, json!({"result":result}));
         response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
         Ok(response)
@@ -204,9 +235,9 @@ async fn call(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 }
 
-// TS: http.ts:374 GET /.well-known/devmode-jwks.json. Publish only the parser's explicit public projection.
-async fn jwks(State(app): State<Arc<App>>) -> Response {
-    match pass::configured_keys(&app) {
+// TS: http.ts:373 GET /.well-known/devmode-jwks.json. Publish only the parser's explicit public projection.
+fn jwks(env: &Env) -> Response {
+    match pass::devmode_keys(env("ATLAS_DEVMODE_KEYS").as_deref()) {
         Ok(keys) => {
             let mut response = reply(200, keys.map_or_else(|| json!({"keys":[]}), |k| k.jwks));
             response

@@ -1,13 +1,17 @@
 //! Public form HTTP controller. TS: hub/convex/databaseFormHttp.ts.
 //! The existing loopback listener and Host/person/HEAD boundaries still apply. Every form helper
 //! runs as nobody; token lookup and the current publisher's access decide what is available.
+//! Addresses come from the socket (`pair::client_address`), so on this loopback listener every caller
+//! shares one `formPage` and one `formIP` bucket. A tunnel that serves these pages to others must give
+//! the controller the address its clients connect from.
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::any;
 use axum::Router;
 use futures_util::StreamExt;
 use krnl_core::{AppError, AppResult};
@@ -15,43 +19,63 @@ use krnl_store::Write;
 use serde_json::{Map, Value};
 
 use super::database_form_html::{form_html, Feedback, FORM_BODY_LIMIT, TURNSTILE_ORIGIN};
-use super::database_form_limits::form_page;
-use super::form_turnstile::{Setup, Verdict, TURNSTILE_FIELD};
+use super::database_form_limits::{limit, FORM_PAGE};
+use super::form_turnstile::{challenge, verdict, Setup, Verdict, TURNSTILE_FIELD};
 use super::keys::caller_key;
 use super::{database_forms, now_ms};
 use crate::rpc::{Ctx, Identity};
-use crate::App;
+use crate::{App, BASELINE_HEADERS};
+
+/// Where the routes read Turnstile's keys: the process environment, as lib/turnstile.ts reads `process.env`.
+type Env = dyn Fn(&str) -> Option<String> + Sync;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    let route = || {
-        get(handle).post(handle).fallback(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")],
-                "{\"error\":\"not_found\"}",
-            )
-        })
-    };
-    Router::new().route("/api/forms/", route()).route("/api/forms/{*path}", route())
+    routes(|name: &str| std::env::var(name).ok(), verdict)
 }
 
-// TS: hub/convex/databaseFormHttp.ts:15 policy, response; shared/securityHeaders.ts:80 BASELINE_HEADERS.
+/// The routes, given the environment and the call that asks Siteverify: the process's and Cloudflare's for
+/// the app, fixtures in tests.
+fn routes<E, V, F>(env: E, check: V) -> Router<Arc<App>>
+where
+    E: Fn(&str) -> Option<String> + Clone + Send + Sync + 'static,
+    V: Fn(String, String) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = Verdict> + Send + 'static,
+{
+    let page = move |State(app): State<Arc<App>>, request: Request| {
+        let (env, check) = (env.clone(), check.clone());
+        async move { handle(app, request, &env, check).await }
+    };
+    Router::new()
+        .route("/api/forms", any(|| async { crate::no_route() }))
+        .route("/api/forms/", any(|| async { crate::no_route() }))
+        .route("/api/forms/{*path}", any(page))
+}
+
+// TS: hub/convex/databaseFormHttp.ts:14 policy, :16 response.
 fn response(body: String, status: StatusCode, check: bool) -> Response {
     let allowed = if check {
         format!("script-src {TURNSTILE_ORIGIN}; frame-src {TURNSTILE_ORIGIN}; connect-src {TURNSTILE_ORIGIN}; ")
     } else {
         String::new()
     };
-    let policy=format!("default-src 'none'; {allowed}style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
-    (status,[
-        (header::CONTENT_TYPE,"text/html; charset=utf-8".to_owned()),
-        (header::CACHE_CONTROL,"no-store".to_owned()),
-        (header::CONTENT_SECURITY_POLICY,policy),
-        (header::REFERRER_POLICY,"no-referrer".to_owned()),
-        (header::X_CONTENT_TYPE_OPTIONS,"nosniff".to_owned()),
-        (header::HeaderName::from_static("permissions-policy"),"accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()".to_owned()),
-        (header::STRICT_TRANSPORT_SECURITY,"max-age=31536000; includeSubDomains".to_owned()),
-    ],body).into_response()
+    let policy = format!(
+        "default-src 'none'; {allowed}style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::CONTENT_SECURITY_POLICY, policy),
+            (header::REFERRER_POLICY, "no-referrer".to_owned()),
+        ],
+        body,
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .extend(BASELINE_HEADERS.map(|(name, value)| (name, header::HeaderValue::from_static(value))));
+    response
 }
 
 fn unavailable() -> Response {
@@ -81,10 +105,12 @@ enum ReadError {
     Malformed,
 }
 
-// TS: hub/convex/databaseFormHttp.ts:38 readValues. Ignore Content-Length: count actual streamed bytes,
+// TS: hub/convex/databaseFormHttp.ts:32 readValues. Ignore Content-Length: count actual streamed bytes,
 // dropping the reader at the first excess chunk, before asking for another.
 async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> {
+    // `Headers` holds each value without the HTTP whitespace around it (Fetch, "normalize").
     let kind = krnl_mcp::header_text(request.headers(), "content-type").unwrap_or_default();
+    let kind = kind.trim_matches(['\t', '\n', '\r', ' ']);
     let mut stream = request.into_body().into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -167,7 +193,7 @@ impl Controller {
         .map_err(|e| AppError::Internal(e.into()))?
     }
 
-    // TS: hub/convex/databaseFormHttp.ts:83 rerender. Read current questions and publisher access again.
+    // TS: hub/convex/databaseFormHttp.ts:76 rerender. Read current questions and publisher access again.
     async fn rerender(&self, status: StatusCode, feedback: Feedback, site_key: Option<&str>) -> AppResult<Response> {
         let Some(form) = self.form().await? else {
             return Ok(unavailable());
@@ -175,11 +201,16 @@ impl Controller {
         Ok(response(form_html(Some(&form), &self.token, false, Some(&feedback), site_key), status, site_key.is_some()))
     }
 
-    async fn page(&self, request: Request) -> AppResult<Response> {
+    // TS: hub/convex/databaseFormHttp.ts:105 page.
+    async fn page<V, F>(&self, request: Request, env: &Env, check: V) -> AppResult<Response>
+    where
+        V: Fn(String, String) -> F,
+        F: Future<Output = Verdict>,
+    {
         if request.method() == Method::GET {
             let key = caller_key(self.ip.as_deref());
-            let (ok, retry) = self.mutate(move |_, w| form_page(w, &key, now_ms())).await?;
-            if !ok {
+            let turn = self.mutate(move |_, w| limit(w, &FORM_PAGE, &key, 1.0, now_ms())).await?;
+            if let Err(retry) = turn {
                 let mut busy=response("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>Too many requests</title></head><body><p>Too many requests. Wait a minute, then try again.</p></body></html>".into(),StatusCode::TOO_MANY_REQUESTS,false);
                 if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
                     busy.headers_mut().insert(header::RETRY_AFTER, value);
@@ -190,7 +221,7 @@ impl Controller {
         let Some(form) = self.form().await? else {
             return Ok(unavailable());
         };
-        let setup = match self.app.form_turnstile.challenge() {
+        let setup = match challenge(env) {
             Setup::Incomplete => {
                 tracing::error!("[forms] Set both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY, or neither. Forms take no answers until then.");
                 return self
@@ -206,9 +237,9 @@ impl Controller {
                     .await;
             }
             Setup::Off => None,
-            Setup::On(check) => Some(check),
+            Setup::On(on) => Some(on),
         };
-        let site_key = setup.as_ref().map(|c| c.site_key);
+        let site_key = setup.as_ref().map(|c| c.site_key.as_str());
         if request.method() == Method::GET {
             return Ok(response(
                 form_html(Some(&form), &self.token, false, None, site_key),
@@ -265,12 +296,8 @@ impl Controller {
             }
             _ => {}
         }
-        if let Some(check) = &setup {
-            match self
-                .app
-                .form_turnstile
-                .verdict(check.secret, proof.as_ref().and_then(Value::as_str).unwrap_or_default())
-                .await
+        if let Some(on) = &setup {
+            match check(on.secret.clone(), proof.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned()).await
             {
                 Verdict::Passed => {}
                 Verdict::Failed => {
@@ -348,12 +375,22 @@ impl Controller {
     }
 }
 
-async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
-    // Raw URI path, never Axum's decoded wildcard. The source takes the last path component.
-    let token = request.uri().path().rsplit('/').next().unwrap_or_default().to_owned();
+async fn handle<V, F>(app: Arc<App>, request: Request, env: &Env, check: V) -> Response
+where
+    V: Fn(String, String) -> F,
+    F: Future<Output = Verdict>,
+{
+    // TS: hub/server/handler.ts:247 drops every trailing slash before routing, and convex/http.ts:14-15 route
+    // only GET and POST under /api/forms/. Anything else is no route (handler.ts:482).
+    let path = request.uri().path().trim_end_matches('/');
+    if !path.starts_with("/api/forms/") || !matches!(*request.method(), Method::GET | Method::POST) {
+        return crate::no_route();
+    }
+    // TS: databaseFormHttp.ts:106. The raw path's last component, never Axum's decoded wildcard.
+    let token = path.rsplit('/').next().unwrap_or_default().to_owned();
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| *a);
     let control = Controller { app, token, ip: crate::pair::client_address(peer) };
-    match control.page(request).await {
+    match control.page(request, env, check).await {
         Ok(reply) => reply,
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Server Error").into_response(),
     }

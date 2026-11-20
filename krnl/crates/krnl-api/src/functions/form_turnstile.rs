@@ -1,7 +1,4 @@
 //! Public forms' optional check. TS: hub/convex/lib/turnstile.ts.
-//! Native Apps start with neither key. Only trusted Rust code can configure an App; no native
-//! configuration producer is installed yet. Test providers are absent from production builds.
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,69 +7,45 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::{self, pki_types::ServerName};
-use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::js::js_trim;
+use super::link_preview::fetch::TLS;
 
 pub(super) const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 pub(super) const TURNSTILE_FIELD: &str = "cf-turnstile-response";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
-pub(crate) struct Settings {
-    site_key: String,
-    secret: String,
-    #[cfg(test)]
-    pub(super) provider: Option<TestProvider>,
-}
-
-#[cfg(test)]
-pub(super) type TestProvider = Arc<dyn Fn(&str, &str) -> Result<(u16, Vec<u8>), Failure> + Send + Sync>;
-
-impl Settings {
-    #[allow(dead_code, reason = "trusted native configuration producer is deferred to the tunnel phase")]
-    pub(crate) fn configured(site_key: String, secret: String) -> Self {
-        Self {
-            site_key,
-            secret,
-            #[cfg(test)]
-            provider: None,
-        }
-    }
-
-    // TS: hub/convex/lib/turnstile.ts:12 challenge.
-    pub(super) fn challenge(&self) -> Setup<'_> {
-        let (site_key, secret) = (js_trim(&self.site_key), js_trim(&self.secret));
-        match (site_key.is_empty(), secret.is_empty()) {
-            (true, true) => Setup::Off,
-            (false, false) => Setup::On(Challenge { site_key, secret }),
-            _ => Setup::Incomplete,
-        }
-    }
-
-    pub(super) async fn verdict(&self, secret: &str, response: &str) -> Verdict {
-        #[cfg(test)]
-        if let Some(provider) = &self.provider {
-            return verdict(provider(secret, response));
-        }
-        let checked = match tokio::time::timeout(TIMEOUT, siteverify(secret, response)).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => Err(Failure::Unreadable),
-            Err(_) => Err(Failure::Timeout),
-        };
-        verdict(checked)
+// TS: hub/convex/lib/turnstile.ts:10 challenge, which reads both keys from `process.env` on every call.
+// `env` is that lookup: `std::env::var` for the routes, a fixture in tests.
+pub(super) fn challenge(env: &dyn Fn(&str) -> Option<String>) -> Setup {
+    let site_key = env("TURNSTILE_SITE_KEY").map(|v| js_trim(&v).to_owned()).unwrap_or_default();
+    let secret = env("TURNSTILE_SECRET_KEY").map(|v| js_trim(&v).to_owned()).unwrap_or_default();
+    match (site_key.is_empty(), secret.is_empty()) {
+        (true, true) => Setup::Off,
+        (false, false) => Setup::On(Challenge { site_key, secret }),
+        _ => Setup::Incomplete,
     }
 }
 
-pub(super) struct Challenge<'a> {
-    pub site_key: &'a str,
-    pub secret: &'a str,
+// TS: hub/convex/lib/turnstile.ts:37 verdict. The five seconds cover the connection, the headers and the body.
+pub(super) async fn verdict(secret: String, response: String) -> Verdict {
+    let reply = match tokio::time::timeout(TIMEOUT, siteverify(&secret, &response)).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(_)) => Err(Failure::Unreadable),
+        Err(_) => Err(Failure::Timeout),
+    };
+    verdict_of(reply)
 }
-pub(super) enum Setup<'a> {
+
+pub(super) struct Challenge {
+    pub site_key: String,
+    pub secret: String,
+}
+pub(super) enum Setup {
     Off,
     Incomplete,
-    On(Challenge<'a>),
+    On(Challenge),
 }
 #[derive(Debug, PartialEq)]
 pub(super) enum Verdict {
@@ -102,7 +75,7 @@ struct Reasons {
     others: usize,
 }
 
-// TS: hub/convex/lib/turnstile.ts:33 reasons. Unknown data is counted, never copied to a log.
+// TS: hub/convex/lib/turnstile.ts:30 reasons. Unknown data is counted, never copied to a log.
 fn reasons(sent: Option<&Value>) -> Reasons {
     let all = sent.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut codes = Vec::new();
@@ -118,8 +91,9 @@ fn reasons(sent: Option<&Value>) -> Reasons {
     Reasons { codes, others: all.len() - known }
 }
 
-// TS: hub/convex/lib/turnstile.ts:40 verdict. No transport error, response body or credential is logged.
-fn verdict(reply: Result<(u16, Vec<u8>), Failure>) -> Verdict {
+// TS: hub/convex/lib/turnstile.ts:45-67, given what Siteverify answered. No transport error, response body or
+// credential is logged.
+pub(super) fn verdict_of(reply: Result<(u16, Vec<u8>), Failure>) -> Verdict {
     let (status, bytes) = match reply {
         Ok(reply) => reply,
         Err(error) => {
@@ -139,7 +113,7 @@ fn verdict(reply: Result<(u16, Vec<u8>), Failure>) -> Verdict {
         String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).as_ref(),
     ) {
         Ok(v) if !v.is_null() => v,
-        _ => return verdict(Err(Failure::Unreadable)),
+        _ => return verdict_of(Err(Failure::Unreadable)),
     };
     if body.get("success") == Some(&Value::Bool(true)) {
         return Verdict::Passed;
@@ -157,16 +131,6 @@ fn verdict(reply: Result<(u16, Vec<u8>), Failure>) -> Verdict {
     Verdict::Failed
 }
 
-static TLS: LazyLock<TlsConnector> = LazyLock::new(|| {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("ring offers TLS 1.2 and 1.3")
-        .with_root_certificates(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    TlsConnector::from(Arc::new(config))
-});
-
 fn request(secret: &str, response: &str) -> anyhow::Result<hyper::Request<Full<Bytes>>> {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("secret", secret)
@@ -180,8 +144,8 @@ fn request(secret: &str, response: &str) -> anyhow::Result<hyper::Request<Full<B
     .body(Full::new(Bytes::from(body)))?)
 }
 
-// Fixed HTTPS destination with normal certificate verification. The five-second caller timeout
-// covers DNS, connection, TLS, headers and JSON bytes; no caller can choose an endpoint.
+// TS: hub/convex/lib/turnstile.ts:39-44 fetch(SITEVERIFY): the fixed address, with the certificate checked as
+// Node's fetch checks it.
 async fn siteverify(secret: &str, response: &str) -> anyhow::Result<(u16, Vec<u8>)> {
     let tcp = TcpStream::connect(("challenges.cloudflare.com", 443)).await?;
     let stream = TLS.connect(ServerName::try_from("challenges.cloudflare.com")?, tcp).await?;
