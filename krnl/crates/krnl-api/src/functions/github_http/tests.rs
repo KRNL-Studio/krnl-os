@@ -238,6 +238,41 @@ fn the_webhook_answers_a_ping_ignores_what_it_does_not_use_and_refuses_what_is_n
     assert_eq!(fetch(app, req).status, 200);
 }
 
+// TS: hub/convex/http.ts:267-280 reads these through Fetch Headers.get.
+#[test]
+fn the_webhook_joins_repeated_header_values_in_order() {
+    let g = G::new("github-repeated-headers");
+    g.w.app.outbound.set_env(&ENV);
+    let body = delivery(INSTALLATION, &json!({}), &json!({ "action": "suspend" }));
+    let signed = signature(SECRET, &body);
+    let post = |event, id| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(WEBHOOK_PATH)
+            .header("x-hub-signature-256", &signed)
+            .header("x-github-event", event)
+            .header("x-github-delivery", id)
+    };
+    let duplicated_signature =
+        post("installation", "first").header("x-hub-signature-256", &signed).body(Body::from(body.clone())).unwrap();
+    let refused = fetch(&g.w.app, duplicated_signature);
+    assert_eq!(
+        (refused.status, refused.json()),
+        (401, json!({ "error": { "code": "unauthorized", "message": "Bad signature" } }))
+    );
+
+    let duplicated_event =
+        post("ping", "first").header("x-github-event", "installation").body(Body::from(body.clone())).unwrap();
+    let ignored = fetch(&g.w.app, duplicated_event);
+    assert_eq!((ignored.status, ignored.json()), (202, json!({ "result": "ignored" })));
+    assert_eq!(deliveries(&g), 0);
+
+    let duplicated_delivery =
+        post("installation", "first").header("x-github-delivery", "second").body(Body::from(body)).unwrap();
+    assert_eq!(fetch(&g.w.app, duplicated_delivery).status, 200);
+    assert_eq!(g.w.first(Table::GithubDeliveries, &[]).unwrap()["deliveryId"], "first, second");
+}
+
 // TS: hub/server/handler.ts:247 and :482, with http.ts:219-220 and :260-261: one method on each path, with or without
 // trailing slashes, and anything else is no route.
 #[test]

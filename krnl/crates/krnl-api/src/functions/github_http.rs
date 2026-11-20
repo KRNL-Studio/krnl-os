@@ -108,9 +108,16 @@ fn redirect(location: &str) -> Response {
     }
 }
 
-/// `req.headers.get(name)`: a header's value, or none.
+/// TS: http.ts:267-270. Fetch joins repeated header values in arrival order.
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let mut text = values.next()?.as_bytes().iter().copied().map(char::from).collect::<String>();
+    for value in values {
+        text.push_str(", ");
+        text.extend(value.as_bytes().iter().copied().map(char::from));
+    }
+    Some(text)
 }
 
 /// GitHub sends people back here after installing the App, with the signed state KRNL OS gave them, the
