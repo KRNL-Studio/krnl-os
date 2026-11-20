@@ -155,7 +155,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await ask.getByText('Keep its docs, databases and boards').waitFor();
   await ask.getByText('What goes with it').waitFor();
   await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
-  await ask.getByLabel('Move them to').selectOption({ label: 'Plans' });
+  // The system Select: open it, then choose (selectOption works on a native select only).
+  await ask.getByLabel('Move them to').click();
+  await page.getByRole('option', { name: 'Plans' }).click();
   await shot(`delete-project-move${tag}`);
   await ask.getByRole('button', { name: 'Move them' }).click();
   for (let i = 0; i < 50; i++) {

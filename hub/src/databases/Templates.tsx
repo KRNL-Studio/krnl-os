@@ -6,13 +6,18 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { automatic, type Values } from '../../shared/databases';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
+import { ChoiceSelect } from './ChoiceSelect';
+import { cellMembers } from './presentation';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Plus } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -85,6 +90,7 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
           <div className="p-5 space-y-3">
             <Button
               size="sm"
+              variant="outline"
               onClick={() =>
                 void run(async () => {
                   let name = 'New template';
@@ -93,55 +99,72 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
                 })
               }
             >
-              + Template
+              <Plus />
+              New template
             </Button>
-            {templates?.map((t, i) => (
-              <div key={t._id} className="flex flex-wrap items-center gap-2 border-b pb-2">
-                <button className="text-left flex-1 text-base" onClick={() => setSelected(t._id)}>
-                  {t.name}
-                </button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    void run(() =>
-                      configure({
-                        databaseId: database._id,
-                        defaultId: database.defaultTemplateId === t._id ? null : t._id,
-                      }),
-                    )
-                  }
-                >
-                  {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={i === 0}
-                  onClick={() =>
-                    void run(() => {
-                      const order = templates.map((t) => t._id);
-                      [order[i - 1], order[i]] = [order[i], order[i - 1]];
-                      return configure({ databaseId: database._id, order });
-                    })
-                  }
-                >
-                  Move up
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    void run(async () => setSelected(await duplicate({ databaseId: database._id, templateId: t._id })))
-                  }
-                >
-                  Duplicate
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
-                  Delete
-                </Button>
-              </div>
-            ))}
+            {templates?.length === 0 && (
+              <p className="text-sm text-muted-foreground">No templates yet. New rows start blank.</p>
+            )}
+            {!!templates?.length && (
+              <Card variant="list" render={<ul />} aria-label="Templates">
+                {templates.map((t, i) => (
+                  <li
+                    key={t._id}
+                    className={cn('flex flex-wrap items-center gap-1 py-1 pr-1 pl-3', selected === t._id && 'bg-muted')}
+                  >
+                    <button
+                      className="min-h-8 flex-1 text-left text-sm font-medium"
+                      aria-current={selected === t._id ? 'true' : undefined}
+                      onClick={() => setSelected(t._id)}
+                    >
+                      {t.name}
+                    </button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void run(() =>
+                          configure({
+                            databaseId: database._id,
+                            defaultId: database.defaultTemplateId === t._id ? null : t._id,
+                          }),
+                        )
+                      }
+                    >
+                      {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={i === 0}
+                      onClick={() =>
+                        void run(() => {
+                          const order = templates.map((t) => t._id);
+                          [order[i - 1], order[i]] = [order[i], order[i - 1]];
+                          return configure({ databaseId: database._id, order });
+                        })
+                      }
+                    >
+                      Move up
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void run(async () =>
+                          setSelected(await duplicate({ databaseId: database._id, templateId: t._id })),
+                        )
+                      }
+                    >
+                      Duplicate
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
+                      Delete
+                    </Button>
+                  </li>
+                ))}
+              </Card>
+            )}
           </div>
           {active && <TemplateContent key={active._id} database={database} template={active} />}
         </SheetContent>
@@ -167,7 +190,10 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
   return (
     <div className="space-y-4 pb-6">
       <div className="px-5 space-y-3">
-        <Input aria-label="Template name" value={name} onChange={(e) => setName(e.target.value)} />
+        <div className="space-y-2">
+          <Label htmlFor="template-name">Template name</Label>
+          <Input id="template-name" value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
         <p className="text-xs text-muted-foreground">
           Text can include @today or @now. Date and person presets can follow the creator.
         </p>
@@ -175,13 +201,13 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           .filter((p) => !automatic(p.type))
           .map((p) => (
             <div key={p.id} className="flex flex-wrap items-center gap-3 min-h-9">
-              <span className="w-28 shrink-0 text-base text-muted-foreground">{p.name}</span>
-              <div className="flex-1 min-w-0 db-selected p-1">
+              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
+              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
                 <Cell
                   property={p}
                   value={values[p.id]}
                   editable
-                  members={(members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }))}
+                  members={cellMembers(members)}
                   commit={(v) => setValues({ ...values, [p.id]: v })}
                   upload={
                     template.pageId
@@ -205,25 +231,23 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
                 />
               </div>
               {['date', 'person'].includes(p.type) && (
-                <select
-                  aria-label={`Dynamic ${p.name}`}
-                  className="text-xs rounded border bg-background"
+                <ChoiceSelect
+                  label={`Dynamic ${p.name}`}
+                  className="w-28 min-w-0"
                   value=""
-                  onChange={(e) => {
-                    if (e.target.value)
-                      setValues({ ...values, [p.id]: p.type === 'date' ? { start: e.target.value } : ['@me'] });
+                  onChange={(value) => {
+                    if (value) setValues({ ...values, [p.id]: p.type === 'date' ? { start: value } : ['@me'] });
                   }}
-                >
-                  <option value="">Preset…</option>
-                  {p.type === 'date' ? (
-                    <>
-                      <option value="@today">Today</option>
-                      <option value="@now">Now</option>
-                    </>
-                  ) : (
-                    <option value="@me">Me</option>
-                  )}
-                </select>
+                  choices={[
+                    { value: '', label: 'Preset…' },
+                    ...(p.type === 'date'
+                      ? [
+                          { value: '@today', label: 'Today' },
+                          { value: '@now', label: 'Now' },
+                        ]
+                      : [{ value: '@me', label: 'Me' }]),
+                  ]}
+                />
               )}
               {p.type === 'files' && Array.isArray(values[p.id]) && (
                 <Button size="sm" variant="ghost" onClick={() => setValues({ ...values, [p.id]: [] })}>

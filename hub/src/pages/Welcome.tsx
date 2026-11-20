@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame } from '@/shell/AuthFrame';
+import { Logo } from '@/shell/Logo';
 
 export function Welcome() {
   const me = useQuery(api.users.me);
@@ -35,15 +36,16 @@ export function Welcome() {
   };
 
   return (
-    <AuthFrame className="max-w-md">
+    <AuthFrame className="max-w-md text-center">
       <div>
-        <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
+        <Logo className="mx-auto mb-6 size-11" />
+        <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">
           Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}
         </h1>
-        <p className="mt-2 text-base leading-relaxed text-muted-foreground">
+        <p className="mt-2 text-base leading-relaxed text-balance text-muted-foreground">
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
         </p>
-        <form onSubmit={submit} className="mt-7 space-y-2.5">
+        <form onSubmit={submit} className="mt-7 space-y-2.5 text-left">
           <Label htmlFor="ws-name">Name your workspace</Label>
           <Input
             id="ws-name"
@@ -68,12 +70,12 @@ export function Welcome() {
         <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
-        <Link
-          to="/connections"
-          className="mt-6 block text-center text-base text-muted-foreground underline underline-offset-4"
-        >
-          MCP connections
-        </Link>
+        {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
+        <p className="mt-6 text-center">
+          <Link to="/connections" className="text-base text-muted-foreground underline underline-offset-4">
+            MCP connections
+          </Link>
+        </p>
       </div>
     </AuthFrame>
   );

@@ -15,9 +15,9 @@
   border-radius: 10px;
   background: var(--popover);
   color: var(--popover-foreground);
-  /* It floats over the list, so it takes the one float shadow, whose ring is its edge. */
+  /* It floats over the list like a menu: one ring and the soft float shadow, not a border as well. */
   box-shadow: var(--elev-float);
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 /* Narrower than its controls (a phone), it scrolls within itself, and Clear stays at its right end. */
 .selection-bar {

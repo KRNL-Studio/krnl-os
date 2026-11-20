@@ -96,7 +96,7 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
               </dd>
             </dl>
             {(logs.length > 0 || network.length > 0 || steps.length > 0) && (
-              <details className="rounded-md border px-3 py-2 text-sm">
+              <details className="rounded-lg bg-muted px-3 py-2 text-sm">
                 <summary className="cursor-pointer font-medium">
                   What led up to it:{' '}
                   {[

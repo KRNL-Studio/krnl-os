@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { DeleteForeverDialog, type DeleteTarget } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { PageHeader } from '@/shell/PageHeader';
@@ -101,7 +102,9 @@ export function ProjectArchive() {
         </p>
         {loading && <p className="mt-8 text-base text-muted-foreground">Loading…</p>}
         {nothing && (
-          <p className="mt-8 text-base text-muted-foreground">Nothing in {entry.project.name} is archived.</p>
+          <Card variant="padded" className="mt-6 text-base text-muted-foreground">
+            Nothing in {entry.project.name} is archived.
+          </Card>
         )}
         <div data-selecting={checked.size ? '' : undefined}>
           <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
@@ -162,12 +165,12 @@ function Section({
   };
   return (
     <section aria-label={title} className="mt-8">
-      <h2 className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-        <Icon className="size-4" aria-hidden /> {title}
+      <h2 className="flex items-center gap-2 text-md font-semibold">
+        <Icon className="size-4 text-muted-foreground" aria-hidden /> {title}
       </h2>
-      <ul className="mt-2 divide-y rounded-xl border">
+      <Card render={<ul />} variant="list" className="mt-3">
         {items.map((item) => (
-          <li key={item.target.id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+          <li key={item.target.id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
             {(item.restore || item.mayDelete) && (
               <SelectCheck
                 name={item.name}
@@ -175,7 +178,8 @@ function Section({
                 onCheck={(range) => ticks.onCheck(item.target.id, range)}
               />
             )}
-            <div className="min-w-0 flex-1">
+            {/* At least 160px for the name: on a phone the actions go under it rather than squeezing it. */}
+            <div className="min-w-0 flex-1 basis-40 text-base">
               {item.to ? (
                 <Link to={item.to} className="block truncate font-medium hover:underline">
                   {item.name}
@@ -187,10 +191,10 @@ function Section({
                 {formatDistanceToNowStrict(item.when, { addSuffix: true })}
               </p>
             </div>
-            <div className="flex shrink-0 gap-2">
+            <div className="ml-auto flex shrink-0 gap-1">
               {item.restore && (
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
                   disabled={busy === item.target.id}
                   onClick={() => void restore(item)}
@@ -201,7 +205,7 @@ function Section({
               )}
               {item.mayDelete && (
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
                   className="text-destructive"
                   aria-haspopup="dialog"
@@ -214,7 +218,7 @@ function Section({
             </div>
           </li>
         ))}
-      </ul>
+      </Card>
     </section>
   );
 }

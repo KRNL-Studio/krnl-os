@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
@@ -61,7 +62,7 @@ export function DevmodePage() {
           issues in this project can connect.
         </p>
         {signing === false && (
-          <p role="status" className="rounded-lg border border-dashed p-4 text-base text-muted-foreground">
+          <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
             Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
             until the server has its dev mode keys.
           </p>
@@ -71,11 +72,11 @@ export function DevmodePage() {
           <p role="status">Loading…</p>
         ) : data.sites.length === 0 ? (
           editing === null && (
-            <div className="rounded-lg border border-dashed p-6 text-base text-muted-foreground">
+            <Card variant="padded" className="text-base text-muted-foreground">
               {canManage
                 ? 'No sites yet. Add the address your app runs at to get its snippet.'
                 : 'No sites yet. An owner or admin can add one.'}
-            </div>
+            </Card>
           )
         ) : (
           data.sites.map((site) =>
@@ -178,10 +179,10 @@ function SiteCard({
     }
   };
   return (
-    <section className="rounded-lg border p-4" aria-label={site.name}>
+    <Card render={<section />} variant="padded" aria-label={site.name}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="font-display text-lg font-semibold">{site.name}</h2>
+          <h2 className="text-md font-semibold">{site.name}</h2>
           <p className="text-sm text-muted-foreground">
             Pins go to {site.folderId ? folders.path(site.folderId) : 'the backlog'}
             {assignee ? `, assigned to ${assignee.name}` : ''}
@@ -226,7 +227,7 @@ function SiteCard({
           Content-Security-Policy, it needs the directives listed under the sites.
         </p>
       </div>
-    </section>
+    </Card>
   );
 }
 
@@ -277,8 +278,12 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
     }
   };
   return (
-    <form onSubmit={(e) => void submit(e)} aria-label={site ? `Edit ${site.name}` : 'Add a site'} className="space-y-4 rounded-lg border p-4">
-      <h2 className="font-display text-lg font-semibold">{site ? `Edit ${site.name}` : 'Add a site'}</h2>
+    <Card
+      render={<form onSubmit={(e) => void submit(e)} aria-label={site ? `Edit ${site.name}` : 'Add a site'} />}
+      variant="padded"
+      className="space-y-4"
+    >
+      <h2 className="text-md font-semibold">{site ? `Edit ${site.name}` : 'Add a site'}</h2>
       <div className="space-y-1.5">
         <Label htmlFor="devmode-name">Name</Label>
         <Input
@@ -306,7 +311,8 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
       </div>
       <dl className="grid grid-cols-[96px_1fr] items-center gap-y-2 text-base">
         <dt className="text-muted-foreground">Folder</dt>
-        <dd className="min-w-0">
+        {/* The picker and its hint wrap as two pieces, so a phone puts the hint under the picker, not around it. */}
+        <dd className="flex min-w-0 flex-wrap items-center gap-x-2">
           <FolderPicker
             projectId={projectId}
             value={folderId}
@@ -328,7 +334,7 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
           {who?.kind === 'agent' && <PinsStartRuns agent={who} />}
         </dd>
         <dt className="text-muted-foreground">Priority</dt>
-        <dd>
+        <dd className="flex min-w-0 flex-wrap items-center gap-x-2">
           <PriorityPicker value={priority} onChange={setPriority} />
           {!priority && <span className="text-sm text-muted-foreground"> Pins start with none</span>}
         </dd>
@@ -346,6 +352,6 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
           {busy ? 'Saving…' : 'Save'}
         </Button>
       </div>
-    </form>
+    </Card>
   );
 }

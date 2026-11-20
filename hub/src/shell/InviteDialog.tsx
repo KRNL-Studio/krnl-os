@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NativeSelect } from '@/components/NativeSelect';
+import { ChoiceSelect } from '@/components/ChoiceSelect';
 import { errorText } from '@/lib/errors';
 import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
@@ -151,7 +151,7 @@ export function InviteDialog({
           </div>
         ) : made ? (
           <div className="space-y-4 py-2">
-            <div className="rounded-xl border bg-muted/50 py-6 text-center font-mono text-2xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
+            <div className="rounded-xl bg-muted py-6 text-center font-mono text-2xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
               {made}
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -170,12 +170,13 @@ export function InviteDialog({
           <div className="space-y-5 py-2">
             <div className="space-y-2">
               <Label htmlFor="invite-room">Room</Label>
-              <NativeSelect
+              <ChoiceSelect
                 id="invite-room"
+                label="Room"
                 className="w-full"
                 value={room}
                 onChange={setRoom}
-                options={[
+                choices={[
                   { value: 'workspace', label: `${w.workspace.name} (whole workspace)` },
                   ...w.projects.map((p) => ({ value: p.project._id, label: `${p.project.name} (project only)` })),
                 ]}
@@ -185,22 +186,24 @@ export function InviteDialog({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
                 <Label htmlFor="invite-uses">Can be used</Label>
-                <NativeSelect
+                <ChoiceSelect
                   id="invite-uses"
+                  label="Can be used"
                   className="w-full"
                   value={uses}
                   onChange={setUses}
-                  options={INVITE_USES}
+                  choices={INVITE_USES}
                 />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="invite-days">Expires</Label>
-                <NativeSelect
+                <ChoiceSelect
                   id="invite-days"
+                  label="Expires"
                   className="w-full"
                   value={days}
                   onChange={setDays}
-                  options={INVITE_EXPIRY}
+                  choices={INVITE_EXPIRY}
                 />
               </div>
             </div>
@@ -261,7 +264,7 @@ function AgentInviteReady({
   const state = status?.state ?? 'waiting';
   return (
     <div className="min-w-0 space-y-3 py-2">
-      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs break-all whitespace-pre-wrap">
+      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg bg-muted p-3 text-xs break-words whitespace-pre-wrap">
         {message}
       </pre>
       <Button

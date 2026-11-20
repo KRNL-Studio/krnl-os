@@ -95,7 +95,7 @@
   [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
-  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; }
+  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
   /* The search sheet fills most of the screen, so it does not jump as results change. */
   [data-slot='dialog-content']:has(> [data-slot='command']) {
     display: flex;
@@ -231,9 +231,6 @@
   .member-list-role { display: none; }
   .member-role-inline { display: inline; }
   .history-list-row { min-height: 64px; display: flex; align-items: center; padding-block: 8px; }
-  .device-list-row { min-height: 64px; flex-wrap: nowrap; gap: 8px; padding-block: 8px; }
-  .device-list-row > span > span:first-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 18px; overflow-wrap: anywhere; }
-  .device-list-row > span > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
 
   .bn-container, .bn-block-group, .bn-block-outer, .bn-block, .bn-block-content { min-width: 0; max-width: 100%; }
   .bn-container .bn-editor { padding-inline: 12px; }

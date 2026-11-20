@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { SheetClose } from '@/components/ui/sheet';
 import { PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
@@ -23,7 +24,17 @@ import { Cell } from './Cell';
 import { RowMenu } from './Subitems';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PropertyIcon } from './PropertyIcon';
-import { formatStamp, isPinned, leadProperty, presentValue, recordBlock, undoLabel, withPin } from './presentation';
+import {
+  cellMembers,
+  type CellMember,
+  formatStamp,
+  isPinned,
+  leadProperty,
+  presentValue,
+  recordBlock,
+  undoLabel,
+  withPin,
+} from './presentation';
 import { requestForView } from '../../shared/databaseViewRequest';
 import {
   displayValue,
@@ -162,7 +173,7 @@ export function RowContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, databaseId, viewKey]);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
-  const names = useMemo(() => (members ?? []).map((m) => ({ id: m.member._id, name: m.member.name })), [members]);
+  const names = useMemo(() => cellMembers(members), [members]);
   const w = useWorkspace();
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;
@@ -230,11 +241,7 @@ export function RowContent({
       editable={editable}
       members={names}
       commit={commitValue(p.id)}
-      open={
-        p.type === 'files'
-          ? () => glideIntoView(document.getElementById(`attachments-${rowId}`))
-          : undefined
-      }
+      open={p.type === 'files' ? () => glideIntoView(document.getElementById(`attachments-${rowId}`)) : undefined}
       upload={p.type === 'files' && pageId ? uploadFiles(p) : undefined}
     />
   );
@@ -357,7 +364,7 @@ export function RowContent({
               <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
             </div>
           )}
-          <CommentBox data={data} rowId={rowId} compact />
+          <CommentBox data={data} rowId={rowId} members={names} compact />
         </div>
       </div>
     );
@@ -395,10 +402,10 @@ export function RowContent({
               <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
             </div>
           )}
-          <CommentBox data={data} rowId={rowId} />
+          <CommentBox data={data} rowId={rowId} members={names} />
           <Activity data={data} rowId={rowId} />
           {pageId && (
-            <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
+            <div className="flex flex-wrap items-center gap-2 border-t pt-4">
               <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
                 <History />
                 {revisions ? 'Hide page revisions' : 'Page revisions'}
@@ -700,7 +707,17 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
   );
 }
 
-function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id<'databaseRows'>; compact?: boolean }) {
+function CommentBox({
+  data,
+  rowId,
+  members,
+  compact = false,
+}: {
+  data: RowData;
+  rowId: Id<'databaseRows'>;
+  members: CellMember[];
+  compact?: boolean;
+}) {
   const [body, setBody] = useState('');
   const [cursor, setCursor] = useState<string>();
   const [previous, setPrevious] = useState<(string | undefined)[]>([]);
@@ -763,33 +780,36 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
           _id: Id<'databaseComments'>;
           body: string;
           author: string;
+          by: string;
           _creationTime: number;
           canRemove: boolean;
-        }) => (
-          <article className="record-comment" key={c._id}>
-            <span className="record-avatar" aria-hidden>
-              {c.author.slice(0, 2).toUpperCase()}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">
-                {c.author}
-                <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
-              </p>
-              <div className="text-md leading-6">
-                <Markdown body={c.body} />
+        }) => {
+          // The author is found by id, so two members with one name keep their own picture.
+          const who = members.find((m) => m.id === c.by);
+          return (
+            <article className="record-comment" key={c._id}>
+              <Avatar name={c.author} url={who?.url} agent={who?.agent} size={24} />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">
+                  {c.author}
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
+                </p>
+                <div className="text-sm leading-5">
+                  <Markdown body={c.body} />
+                </div>
+                {c.canRemove && (
+                  <button
+                    type="button"
+                    className="mt-1 text-xs text-muted-foreground hover:text-destructive"
+                    onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
+                  >
+                    Remove comment
+                  </button>
+                )}
               </div>
-              {c.canRemove && (
-                <button
-                  type="button"
-                  className="mt-1 text-xs text-muted-foreground hover:text-destructive"
-                  onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
-                >
-                  Remove comment
-                </button>
-              )}
-            </div>
-          </article>
-        ),
+            </article>
+          );
+        },
       )}
       {(previous.length > 0 || (comments && !comments.isDone)) && (
         <div className="flex gap-2">

@@ -1,5 +1,5 @@
 import { ChevronRight } from 'lucide-react';
-import { OptionSelect } from '@/components/OptionSelect';
+import { ChoiceSelect } from '@/components/ChoiceSelect';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from './access';
 import type { Level } from './workspace';
 
@@ -12,19 +12,20 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <label htmlFor={`${idPrefix}-preset`} className="text-base font-medium">Access</label>
-        <OptionSelect
+        <ChoiceSelect
           id={`${idPrefix}-preset`}
+          label="Access"
           className="w-48"
           value={preset}
           onChange={(k) => {
             const p = PRESETS.find((x) => x.key === k);
             if (p) onChange(p.perms);
           }}
-          options={[...PRESETS.map((p) => ({ value: p.key, label: p.label })), ...(preset === 'custom' ? [{ value: 'custom', label: 'Custom' }] : [])]}
+          choices={[...PRESETS.map((p) => ({ value: p.key, label: p.label })), ...(preset === 'custom' ? [{ value: 'custom', label: 'Custom' }] : [])]}
         />
       </div>
       <p className="text-xs text-muted-foreground">{PRESETS.find((p) => p.key === preset)?.hint ?? 'Set per feature below'}</p>
-      <details className="group rounded-lg border px-3 py-2 text-base">
+      <details className="group rounded-lg bg-muted px-3 py-2 text-base">
         <summary className="flex cursor-pointer items-center gap-1.5 select-none text-muted-foreground">
           <ChevronRight className="size-4 transition-transform group-open:rotate-90" aria-hidden />
           Per feature
@@ -37,12 +38,14 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
                 {FEATURE_LABELS[f]}
                 <span className="sr-only"> access</span>
               </label>
-              <OptionSelect
+              <ChoiceSelect
                 id={`${idPrefix}-${f}`}
+                label={`${FEATURE_LABELS[f]} access`}
+                size="sm"
                 className="w-36"
                 value={value[f]}
                 onChange={(lv) => onChange({ ...value, [f]: lv as Level })}
-                options={LEVELS.filter((l) => !(f === 'chat' && l === 'comment')).map((l) => ({ value: l, label: LEVEL_LABELS[l] }))}
+                choices={LEVELS.filter((l) => !(f === 'chat' && l === 'comment')).map((l) => ({ value: l, label: LEVEL_LABELS[l] }))}
               />
             </div>
           ))}

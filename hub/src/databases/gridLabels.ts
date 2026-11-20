@@ -46,6 +46,10 @@ export function gridLabels(members: { id: string; name: string }[]) {
   };
 }
 
+/**
+ * A relation cell's chips, laid out as RelationCell draws them: from the cell's 10 pixel padding, 6 pixels either
+ * side of the text, 4 between chips. `measure` must use the chips' 12 pixel font.
+ */
 export function gridRelationChips(
   row: DatabaseRow,
   property: Property,
@@ -63,8 +67,8 @@ export function gridRelationChips(
       ? `${count} linked rows`
       : '';
   const edit = editable && relation?.available !== false;
-  const end = width - 6 - (edit ? 24 : 0);
-  const reserved = restricted ? Math.min(Math.max(0, end - 6), measure(restricted) + 18) : 0;
+  const end = width - 10 - (edit ? 24 : 0);
+  const reserved = restricted ? Math.min(Math.max(0, end - 10), measure(restricted) + 16) : 0;
   const chips: {
     text: string;
     left: number;
@@ -72,28 +76,28 @@ export function gridRelationChips(
     kind: 'link' | 'more' | 'restricted' | 'edit';
     href?: string;
   }[] = [];
-  let left = 6;
+  let left = 10;
   const append = (text: string, available: number, kind: (typeof chips)[number]['kind'], href?: string) => {
     if (available < 12) return;
     const full = text;
     let lo = 0,
       hi = text.length;
-    if (measure(text) > available - 14) {
+    if (measure(text) > available - 12) {
       while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2);
-        if (measure(full.slice(0, mid) + '…') <= available - 14) lo = mid;
+        if (measure(full.slice(0, mid) + '…') <= available - 12) lo = mid;
         else hi = mid - 1;
       }
       text = full.slice(0, lo) + '…';
     }
-    const size = Math.min(available, measure(text) + 14);
+    const size = Math.min(available, measure(text) + 12);
     chips.push({ text, left, width: size, kind, href });
     left += size + 4;
   };
   let shown = 0;
   for (const link of links.slice(0, 3)) {
     const more = links.length - shown - 1;
-    const available = end - left - reserved - (more ? measure(`+${more} more`) + 18 : 0);
+    const available = end - left - reserved - (more ? measure(`+${more} more`) + 16 : 0);
     if (available < 26) break;
     append(link.title, available, 'link', link.href);
     shown++;

@@ -1,4 +1,6 @@
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
+import type { FunctionReturnType } from 'convex/server';
+import type { api } from '../../convex/_generated/api';
 import {
   automatic,
   displayValue,
@@ -81,6 +83,9 @@ export function nextOptionColour(options: { color: string }[] = []) {
 
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
 export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
+
+/** A total's name in a menu or the totals row: "Sum", "Count". */
+export const totalLabel = (total: string) => total[0].toUpperCase() + total.slice(1);
 
 /* Record page. Automatic and formula properties sit in Advanced; everything else is one list. */
 export type RecordGroup = 'dates' | 'people' | 'details' | 'advanced';
@@ -175,3 +180,17 @@ export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
   const count = `${change.batchRows.toLocaleString('en-IN')}${change.batchMore ? '+' : ''}`;
   return { button: `Undo for all ${count} rows`, note: `Made to ${count} rows at once.` };
 }
+
+/**
+ * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members name the
+ * values they are already in, and are offered only there, to be taken out.
+ */
+export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean };
+
+export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
+  (list ?? []).map((m) => ({
+    id: m.member._id,
+    name: m.member.name,
+    agent: m.member.kind === 'agent',
+    url: m.avatarUrl,
+  }));

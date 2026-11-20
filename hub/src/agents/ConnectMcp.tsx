@@ -29,7 +29,7 @@ const widens = (from: Perms, to: Perms) =>
 
 function InvalidRequest() {
   return (
-    <AuthFrame plain>
+    <AuthFrame>
       <h1 className="text-xl font-semibold">This connection request is invalid</h1>
       <p className="mt-2 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
       <Button className="mt-5" variant="outline" render={<Link to="/" />}>
@@ -44,7 +44,7 @@ export function McpSignIn() {
   const { signIn } = useAuth();
   if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
   return (
-    <AuthFrame plain>
+    <AuthFrame>
       <h1 className="text-xl font-semibold">Connect your MCP client</h1>
       <p className="mt-2 text-base text-muted-foreground">Sign in to choose a workspace and review access.</p>
       <Button
@@ -109,7 +109,7 @@ function ConsentRequest({
   if (client === null) return <InvalidRequest />;
   if (!client || !workspaces)
     return (
-      <AuthFrame plain className="max-w-lg">
+      <AuthFrame className="max-w-lg">
         <p className="flex items-center gap-2 text-base" role="status">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
         </p>
@@ -123,7 +123,7 @@ function ConsentRequest({
   const choice = preset ?? (existing ? 'current' : PRESETS[0].key);
   const chosenPerms = choice === 'current' ? undefined : PRESETS.find((p) => p.key === choice)!.perms;
   return (
-    <AuthFrame plain className="max-w-lg">
+    <AuthFrame className="max-w-lg">
       <h1 className="text-xl font-semibold break-words">
         Give
         <span className="block py-1 text-2xl tracking-[-0.02em] break-all">{client.host}</span>
@@ -350,7 +350,7 @@ function ConsentRequest({
 
 export function McpConnectionsPage() {
   return (
-    <AuthFrame plain className="max-w-lg">
+    <AuthFrame className="max-w-lg">
       <Link
         to="/"
         className="mb-5 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"

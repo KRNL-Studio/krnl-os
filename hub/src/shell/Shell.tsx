@@ -319,7 +319,7 @@ function ProjectItem({
           render={<NavLink to={root} end onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
         >
           <span
-            className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]"
+            className="size-2.5 shrink-0 rounded-[3px]"
             style={{ background: project.color }}
             aria-hidden
           />

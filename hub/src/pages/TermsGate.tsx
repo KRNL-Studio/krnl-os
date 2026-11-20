@@ -17,8 +17,8 @@ export function TermsGate({ again }: { again: boolean }) {
   const [error, setError] = useState<string | null>(null);
   return (
     <AuthFrame className="text-center">
-      <Logo className="mx-auto size-11 drop-shadow-[0_8px_24px_var(--glow)]" />
-      <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
+      <Logo className="mx-auto size-11" />
+      <h1 className="mt-6 text-2xl leading-tight font-semibold tracking-[-0.035em]">
         {again ? 'Our Terms have changed' : 'Before you go on'}
       </h1>
       <p className="mt-2 text-base text-balance text-muted-foreground">

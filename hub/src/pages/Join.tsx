@@ -55,8 +55,8 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const body = (
     <div className="w-full max-w-md text-center">
       {!embedded && <Logo className="mx-auto mb-8 size-10" />}
-      <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">Enter a room code</h1>
-      <p className="mt-2 text-muted-foreground">Eight letters and numbers, from whoever invited you. Paste it with or without the dash.</p>
+      <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">Enter a room code</h1>
+      <p className="mt-2 text-base text-muted-foreground">Eight letters and numbers, from whoever invited you. Paste it with or without the dash.</p>
       <form
         className="mt-8 flex flex-col items-center gap-6"
         onSubmit={(e) => {
@@ -104,5 +104,5 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
     </div>
   );
   if (embedded) return body;
-  return <AuthFrame className="max-w-lg">{body}</AuthFrame>;
+  return <AuthFrame className="max-w-md">{body}</AuthFrame>;
 }
