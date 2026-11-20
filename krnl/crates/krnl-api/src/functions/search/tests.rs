@@ -145,7 +145,7 @@ fn a_restricted_folder_and_everything_in_it_is_out_of_search_for_anyone_it_does_
     assert_eq!(kinds(&x.search(&x.sam, "Salaries")), ["doc"]);
 }
 
-// TS: hub/convex/search.ts:39-127, the shape of each kind of hit.
+// TS: hub/convex/search.ts:39-128, the shape of each kind of hit.
 #[test]
 fn each_hit_says_where_it_is() {
     let x = atlas("search-shapes");
@@ -232,4 +232,16 @@ fn a_database_row_is_found_with_its_url() {
         &json!({ "kind": "row", "id": row, "title": "Riverboat", "sub": "Vale", "projectId": x.project,
                  "url": format!("/w/{}/p/{}/databases/{database}/rows/{row}", x.w.ws, x.project) })
     );
+}
+
+// TS: hub/convex/visibleListings.test.ts:88
+#[test]
+fn search_puts_an_exact_title_first_and_keeps_the_order_of_the_other_hits() {
+    let x = atlas("search-exact");
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Mac walk test issue" }));
+    x.doc("Revision test", "", json!({}));
+    x.doc("Notes", "revision test", json!({}));
+    let hits = x.search(&x.w.owner, "  rEvIsIoN TeSt  ");
+    let titles: Vec<_> = hits.iter().map(|h| h["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Revision test", "Mac walk test issue", "Notes"]);
 }
