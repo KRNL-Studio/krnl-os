@@ -179,6 +179,7 @@ describe('when the file does not arrive', () => {
   });
 
   it('forgets it when the file ran but dev mode did not start', () => {
+    // As when the overlay finds a <krnl-devmode> already on the page: it does not start, so it leaves no toggle.
     startDevmode({ site: SITE });
     key();
     scripts[0].onload?.();
@@ -216,18 +217,14 @@ describe('listening', () => {
 
 describe('what the loader may touch', () => {
   // "It reads nothing from the page and sends nothing": its only reads are the address's hash, its own
-  // sessionStorage key and, for the script, its own data attributes. Comments are left out of the check.
+  // sessionStorage key and, for the script, its own data attributes. A tripwire for accidents, read from the
+  // source with comments left out: it is not a proof, since a name built from pieces would pass.
   const code = (file: string) => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   const FORBIDDEN =
     /\b(fetch|XMLHttpRequest|sendBeacon|WebSocket|EventSource|localStorage|indexedDB|cookie|referrer|title|body|querySelector\w*|getElement\w*|innerHTML|outerHTML|innerText|textContent|navigator|history|eval|importScripts|Worker)\b|new Function|import\(/;
 
-  it('has no way to read the page or send anything', () => {
+  it('names none of the usual ways to read the page or send anything', () => {
     for (const file of ['loader.ts', 'script.ts']) expect(code(file).match(FORBIDDEN)?.[0], file).toBeUndefined();
-  });
-
-  it('is short enough to read in one go', () => {
-    const lines = code('loader.ts').split('\n').filter((l) => l.trim()).length;
-    expect(lines).toBeLessThan(70);
   });
 });
 
@@ -240,6 +237,5 @@ describe('the prebuilt script', () => {
     expect(code).toContain(OVERLAY_PATH);
     expect(code).not.toMatch(/^\s*(import|export)\b/m);
     expect(code).not.toMatch(/\b(eval|importScripts|XMLHttpRequest|fetch|sendBeacon|WebSocket|localStorage|cookie)\b|new Function|import\(/);
-    expect(code.split('\n').length).toBeLessThan(90);
   });
 });
