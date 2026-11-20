@@ -133,11 +133,7 @@ impl Outbound {
     pub fn route(&self, routes: Routes) -> Arc<Routes> {
         let routes = Arc::new(routes);
         let answering = routes.clone();
-        *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| {
-            let response = answering.answer(request).map_err(ResponseFailure::Request)?;
-            request.check_redirect(response.status)?;
-            Ok(response)
-        });
+        *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| answering.answer(request));
         routes
     }
 
@@ -306,6 +302,18 @@ impl Response {
         Ok(())
     }
 
+    fn should_read_body(&self, request: &Request) -> Result<bool, Failure> {
+        // Redirects are acted on from their headers, as fetch does.
+        if self.is_redirect() || (request.bounded_success_body && !self.ok()) {
+            return Ok(false);
+        }
+        if request.bounded_success_body {
+            self.check_declared_length(request.limit)?;
+            return Ok(!matches!(self.status, 204 | 205));
+        }
+        Ok(true)
+    }
+
     /// `res.text()`: UTF-8 with a leading byte order mark dropped and each bad sequence read as
     /// U+FFFD, as `TextDecoder` reads it.
     pub fn text(&self) -> String {
@@ -359,6 +367,8 @@ impl std::fmt::Display for Failure {
     }
 }
 
+impl std::error::Error for Failure {}
+
 /// A route table for tests: the first route whose key starts `"{METHOD} {url}"` answers, and every
 /// request is kept to read afterwards. See the module's documentation.
 #[cfg(test)]
@@ -369,7 +379,7 @@ pub struct Routes {
 }
 
 #[cfg(test)]
-type Route = dyn Fn(&Request) -> Result<Response, Failure> + Send + Sync;
+type Route = dyn Fn(&Request) -> Result<(Response, Option<Failure>), Failure> + Send + Sync;
 
 #[cfg(test)]
 impl Routes {
@@ -383,7 +393,13 @@ impl Routes {
         prefix: &str,
         answer: impl Fn(&Request) -> Result<Response, Failure> + Send + Sync + 'static,
     ) -> Routes {
-        self.table.push((prefix.into(), Box::new(answer)));
+        self.table.push((prefix.into(), Box::new(move |request| answer(request).map(|response| (response, None)))));
+        self
+    }
+
+    /// Sends the response headers, then fails if the caller reads its body.
+    pub(crate) fn on_body_failure(mut self, prefix: &str, response: Response, failure: Failure) -> Routes {
+        self.table.push((prefix.into(), Box::new(move |_| Ok((response.clone(), Some(failure.clone()))))));
         self
     }
 
@@ -403,28 +419,28 @@ impl Routes {
         self.seen().iter().map(Request::key).collect()
     }
 
-    fn answer(&self, request: &Request) -> Result<Response, Failure> {
+    fn answer(&self, request: &Request) -> Result<Response, ResponseFailure> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(request.clone());
         let key = request.key();
-        match self.table.iter().find(|(prefix, _)| key.starts_with(prefix.as_str())) {
-            Some((_, answer)) => {
-                let mut response = answer(request)?;
-                if request.bounded_success_body {
-                    if !response.ok() || matches!(response.status, 204 | 205) {
-                        response.body.clear();
-                    }
-                    if response.ok() {
-                        response.check_declared_length(request.limit)?;
-                        if response.body.len() > request.limit {
-                            return Err(Failure::TooLarge);
-                        }
-                    }
-                }
-                Ok(response)
-            }
+        let Some((_, answer)) = self.table.iter().find(|(prefix, _)| key.starts_with(prefix.as_str())) else {
             // TS: tests/helpers/provisioning.ts:59
-            None => Err(Failure::Network(format!("The test closed the network: {request:?}"))),
+            return Err(ResponseFailure::Request(Failure::Network(format!(
+                "The test closed the network: {request:?}"
+            ))));
+        };
+        let (mut response, body_failure) = answer(request).map_err(ResponseFailure::Request)?;
+        request.check_redirect(response.status)?;
+        if !response.should_read_body(request).map_err(ResponseFailure::Body)? {
+            response.body.clear();
+            return Ok(response);
         }
+        if let Some(failure) = body_failure {
+            return Err(ResponseFailure::Body(failure));
+        }
+        if response.body.len() > request.limit {
+            return Err(ResponseFailure::Body(Failure::TooLarge));
+        }
+        Ok(response)
     }
 }
 
@@ -530,39 +546,28 @@ async fn read_body(response: hyper::Response<Incoming>, request: &Request) -> Re
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|&b| b as char).collect()))
         .collect();
     let mut result = Response { status, headers, body: Vec::new() };
-    // A redirect is acted on from its headers, as fetch does: its body is never read.
-    if result.is_redirect() {
+    if !result.should_read_body(request)? {
         return Ok(result);
     }
     let mut encoding = Vec::new();
     if request.bounded_success_body {
-        if !result.ok() {
-            return Ok(result);
-        }
-        result.check_declared_length(request.limit)?;
-        if matches!(status, 204 | 205) {
-            return Ok(result);
-        }
         let values: Vec<&[u8]> =
             response.headers().get_all(hyper::header::CONTENT_ENCODING).iter().map(|value| value.as_bytes()).collect();
         encoding = values.join(&b", "[..]);
     }
-    let mut decoding = Decoding::from_header(&encoding).map_err(failed)?;
+    let mut decoding = Decoding::from_header(&encoding, request.limit)?;
     let mut body = response.into_body();
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(failed)?.into_data() else { continue };
         // TS: hub/server/googleSheets.ts:68-75. Count the bytes fetch would expose to its reader.
-        let within = decoding
-            .write(&data, |piece| {
-                if piece.len() > request.limit - result.body.len() {
-                    return Ok(false);
-                }
-                result.body.extend_from_slice(piece);
-                Ok(true)
-            })
-            .map_err(failed)?;
-        if !within {
-            return Err(Failure::TooLarge);
+        if !decoding.write(&data, |piece| {
+            if piece.len() > request.limit - result.body.len() {
+                return Err(Failure::TooLarge);
+            }
+            result.body.extend_from_slice(piece);
+            Ok(true)
+        })? {
+            break;
         }
     }
     Ok(result)

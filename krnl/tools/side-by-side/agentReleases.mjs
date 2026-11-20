@@ -6,7 +6,7 @@
    (what_changed/agent_tests.rs). A capture is called only where it refuses before reading
    ATLAS_PUBLIC_URL, which today's backend in the verify instance has and the core has not (KOB-325).
    Runs are left out, as in agentReleaseStatus.mjs. release_status is agentReleaseStatus.mjs's. */
-import { agent, by, m, signIn } from './lib.mjs';
+import { agent, by, m, q, signIn } from './lib.mjs';
 
 const BOT = 'relwc@side';
 const PEER = 'relwcpeer@side';
@@ -44,7 +44,11 @@ export default [
   signIn('relwcpeer'),
   m('rooms:createCode', (s) => ({ workspaceId: s.ws, role: 'member' }), 'wcInvite'),
   by('relwcpeer', m('rooms:enter', (s) => ({ code: s.wcInvite.display }))),
+  // Only an owner or admin can make a key, so the key is made as an admin and its owner then becomes a member.
+  by('relwcpeer', q('workspaces:get', (s) => ({ workspaceId: s.ws }), 'wcPeer', (v) => v.me)),
+  m('members:setRole', (s) => ({ memberId: s.wcPeer._id, role: 'admin' })),
   by('relwcpeer', m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Rel tools peer' }), 'wcPeerKey')),
+  m('members:setRole', (s) => ({ memberId: s.wcPeer._id, role: 'member' })),
   ...['release_products', 'release_unlink'].map((action) => call(action, () => ({ project: 'Agent releases' }), 'wcPeerKey', PEER)),
   call('release_enable', () => ({ project: 'Agent releases', workspace: 'personal' }), 'wcPeerKey', PEER),
   call('release_drafts', () => ({ project: 'Agent releases' }), 'wcPeerKey', PEER),

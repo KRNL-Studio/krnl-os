@@ -197,7 +197,6 @@ pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppR
     let url = format!("{}/api/integration/krnl", service_origin(app, origin)?);
     let request = Request::new("POST", &url, Duration::from_secs(25))
         .reject_redirects()
-        .limit(usize::MAX)
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {token}"))
         .body(krnl_mcp::js_text(body));

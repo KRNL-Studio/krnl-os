@@ -4,6 +4,82 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a what's true? link's origin is checked at every send
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+On `main` the origin someone types is checked against the approved list when the link is made
+(`hub/convex/whatsTrue.ts:354`, `serviceOrigin`), and every later command goes to whatever origin the
+link row holds (`hub/convex/lib/whatsTrue.ts:181-192`). There the row can only have been written by that
+check. In the core a link row can also arrive from another device, so `remote` in
+`krnl/crates/krnl-api/src/functions/whats_true/lib.rs` checks the origin against this device's list
+again before it sends anything, the token included. what changed?'s `remote` already does this on `main`
+(`hub/convex/lib/whatChanged.ts:152-174`).
+
+The difference shows only for a link whose origin is no longer on the list (taken out of
+`WHATS_TRUE_ORIGINS` after linking, or never on this device's list): `main` would still call it, and the
+core answers `origin_not_approved` "Use an approved what's true? HTTPS origin. This address is not on the
+list this KRNL OS allows."
+
+## 21 Nov 2026: outside calls are not limited to public addresses
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+The security review asked whether the core's outbound client
+(`krnl/crates/krnl-api/src/outbound.rs`) should refuse a host that resolves to a private or loopback
+address, as link previews do (`functions/link_preview.rs`, `public_address`). It does not, and that is
+the same as `main`, whose `fetch` has no such check. Every host the client calls is either fixed in the
+code (`api.github.com`, `github.com`, `docs.google.com` and the `googleusercontent.com` hosts a sheet
+redirects to) or on a list the deployment sets (`WHATS_TRUE_ORIGINS`, `WHAT_CHANGED_ORIGINS`), checked
+at every send. Nobody can type a URL into it. A self-hosted what's true? or what changed? on a private
+network is a setup the lists exist for, and a check for public addresses would refuse it. Link previews,
+the one place that fetches an address someone typed, keep their own check and their own client.
+
+## 21 Nov 2026: hosted sign-in stays on the hosted server
+
+The KOB-187 port plan (`PORT-PLAN-20261120.md` §1g) keeps hosted sign-in on the server. TypeScript
+handles the WorkOS-backed `/api/auth/*` session endpoints and the `/api/auth/sso/*` endpoints for
+what changed? and what's true?
+(`hub/server/session.ts:315-319`, `hub/server/sso.ts:645-651`, `hub/server/handler.ts:274-306`).
+The core router omits both groups (`krnl/crates/krnl-api/src/lib.rs:500-523`). The desktop establishes
+a local identity at launch and installs its native reauthentication verifier
+(`krnl/crates/krnl-desktop/src/main.rs:274-288`).
+
+## 21 Nov 2026: the core runs scheduled jobs in process
+
+TypeScript's cron-protected `/api/jobs` runs housekeeping, due jobs, the release feed sweep and the
+digests (`hub/server/handler.ts:415-436`). The core starts its scheduler when the local server starts
+(`krnl/crates/krnl-api/src/lib.rs:543-550`). The scheduler runs due jobs and its own five-minute pass
+for upload cleanup, the file sweep, job cleanup, the release feed sweep, digests and move-in
+(`krnl/crates/krnl-api/src/scheduler.rs:154-165,425-453`,
+`krnl/crates/krnl-api/src/functions/mod.rs:311-320`). This keeps local jobs running from the desktop
+process without a hosted cron request. The hosted pass also purges RPC rate-limit rows and write
+receipts.
+
+## 21 Nov 2026: desktop health reports local liveness
+
+TypeScript checks Postgres reachability and reports the deployed commit and database timing on
+success. A cron-authorized `?deep=1` also checks hosted configuration
+(`hub/server/handler.ts:220-241,438`). The local `GET /api/health` returns `{ok: true, people: …}` for
+any query string (`krnl/crates/krnl-api/src/lib.rs:511`). It is a liveness check for the loopback
+server and reports whether the running build serves test identities. The desktop opens its local
+store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
+
+## 21 Nov 2026: desktop GitHub needs Device Flow and polling
+
+Under KOB-187 decision D1, TypeScript and the core read six `GITHUB_*` settings from the
+environment (`hub/convex/lib/github.ts:18-29`, `krnl/crates/krnl-api/src/functions/github_lib.rs:53-69`,
+`krnl/crates/krnl-api/src/outbound.rs:107-110`). The desktop starts the core without setting them
+(`krnl/crates/krnl-desktop/src/main.rs:274-288`). With those settings unset, connecting, listing
+available repositories, linking and importing use “GitHub is not set up here yet.” The project
+status reports `configured: false`, setup redirects to `/`, and the webhook returns 503 “GitHub is
+not set up” (`krnl/crates/krnl-api/src/functions/github_actions.rs:34-47`,
+`krnl/crates/krnl-api/src/functions/github.rs:143`,
+`krnl/crates/krnl-api/src/functions/github_http.rs:52-57,139-147,218-221`).
+The desktop listener is bound to loopback, so GitHub cannot deliver webhooks to it
+(`krnl/crates/krnl-desktop/src/main.rs:229-242`, `krnl/crates/krnl-api/src/lib.rs:536-540`).
+Device Flow would supply a user sign-in and polling would bring changes to the desktop.
+
 ## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
 
 Decided in the KOB-187 G5 review brief.
@@ -175,16 +251,15 @@ time and fail the outbound request if a redirect points to HTTP. When that failu
 the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
 `server_error`, and the setup callback redirects with `github=failed`.
 
-## 20 Nov 2026: a Google Sheets answer is read to its end before its status is looked at
+## 21 Nov 2026: Google Sheets redirects return from their headers
 
-Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
-
-On `main`, `request` (`hub/server/googleSheets.ts:83`) has `fetch` answer once Google's headers are in,
-looks at the redirect and the status, and reads a body only from a 2xx answer, stopping at 20 MB. The
-core's shared outbound client (`krnl/crates/krnl-api/src/outbound.rs`) hands over an answer only once it
-has its whole body, read up to the same 20 MB. So a redirect or an error page from Google whose own body
-passes 20 MB is refused as "This sheet is too big. Export at most 20 MB at a time.", where `main`
-answers from its status. Google's redirects and error pages are a few kilobytes.
+On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
+successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
+headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
+success-only body buffering with the 20 MB cap
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
+`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
+without waiting for the response body.
 
 ## 20 Nov 2026: half a surrogate pair in a sheet's tab name
 

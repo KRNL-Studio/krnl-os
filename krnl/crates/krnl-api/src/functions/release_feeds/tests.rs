@@ -526,6 +526,27 @@ fn a_repository_sends_merged_pull_requests_to_the_product_as_github_and_nothing_
     assert_eq!((&queue[0]["state"], &queue[0]["tries"]), (&json!("stopped"), &json!(0)));
 }
 
+// TS: hub/server/engine/runtime.ts:96-105 and hub/convex/releaseFeeds.ts:275-284,379.
+#[test]
+fn queued_captures_strip_nuls_from_nested_strings_before_forwarding() {
+    let f = Feeds::new("feeds-capture-nuls");
+    f.choose("pulls").unwrap();
+    let mut payload = merged_payload(12);
+    payload["pull_request"]["title"] = json!("Faster\0 search");
+    payload["pull_request"]["body"] = json!("Search\0 answers");
+    payload["pull_request"]["html_url"] = json!("https://github.com/krnl/to\0ol/pull/12");
+    f.webhook("pull_request", payload);
+    let sent = f.sent();
+    let pull = &sent[0]["args"]["capture"]["pull"];
+    assert_eq!(pull["title"], "Faster search");
+    assert_eq!(pull["body"], "Search answers");
+    assert_eq!(pull["url"], "https://github.com/krnl/tool/pull/12");
+
+    f.choose("pushes").unwrap();
+    f.webhook("push", push_payload("refs/heads/main", 1, |_| "A new\0 change".into()));
+    assert_eq!(f.sent()[1]["args"]["capture"]["commits"][0]["message"], "A new change");
+}
+
 // TS: hub/convex/releaseFeeds.test.ts:261-279
 #[test]
 fn pushes_go_only_from_the_default_branch_with_how_many_commits_github_left_out() {
@@ -1214,6 +1235,50 @@ fn an_edited_or_deleted_release_leaves_a_project_being_deleted_alone() {
     assert_eq!(tags(), [json!("v1.0.1"), json!("v1.0")]);
     f.webhook("release", release("deleted"));
     assert_eq!(tags(), [Value::Null, json!("v1.0")]);
+}
+
+// TS: hub/convex/lib/github.ts:304 and hub/convex/releaseFeeds.ts:175-185,265-284.
+#[test]
+fn a_split_pull_body_fails_only_when_a_feed_queues_it() {
+    let f = Feeds::new("feeds-split-pull-body");
+    let mut payload = merged_payload(12);
+    payload["pull_request"]["body"] = json!(format!("{}🙂", "a".repeat(19_999)));
+    f.webhook("pull_request", payload.clone());
+    assert_eq!(f.rows(Table::GithubDeliveries).len(), 1);
+    assert!(f.sent().is_empty());
+
+    f.choose("pulls").unwrap();
+    let body = delivery(INSTALLATION, &repo_sent(), &payload);
+    assert_eq!(webhook(&f.w.app, "pull_request", "retry", SECRET, &body).status, 500);
+    assert_eq!(f.rows(Table::GithubDeliveries).len(), 1);
+    assert!(f.rows(Table::ReleaseFeedQueue).is_empty());
+    assert!(!f.due());
+
+    let text = format!("{}🙂", "a".repeat(19_998));
+    payload["pull_request"]["body"] = json!(text);
+    let body = delivery(INSTALLATION, &repo_sent(), &payload);
+    assert_eq!(webhook(&f.w.app, "pull_request", "retry", SECRET, &body).status, 200);
+    f.finish();
+    assert_eq!(f.sent()[0]["args"]["capture"]["pull"]["body"], text);
+}
+
+// TS: hub/convex/lib/github.ts:320 and hub/convex/releaseFeeds.ts:205-219,275-283.
+#[test]
+fn a_push_message_split_in_the_digest_can_be_shortened_again_before_storage() {
+    let f = Feeds::new("feeds-split-push-message");
+    f.choose("pushes").unwrap();
+    let message = |i| if i == 0 { format!("{}🙂", "a".repeat(4_999)) } else { "a".repeat(5_000) };
+    let payload = push_payload("refs/heads/main", 1, message);
+    let body = delivery(INSTALLATION, &repo_sent(), &payload);
+    assert_eq!(webhook(&f.w.app, "push", "retry", SECRET, &body).status, 500);
+    assert!(f.rows(Table::GithubDeliveries).is_empty());
+
+    f.webhook("push", push_payload("refs/heads/main", 100, message));
+    let sent = f.sent();
+    let capture = &sent[0]["args"]["capture"];
+    let first = capture["commits"][0]["message"].as_str().unwrap();
+    assert!(first.len() < 4_999 && !first.is_empty());
+    assert_eq!(first, "a".repeat(first.len()));
 }
 
 // TS: hub/convex/releaseFeeds.test.ts:1084-1094
