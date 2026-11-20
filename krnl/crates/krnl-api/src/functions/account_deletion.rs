@@ -86,7 +86,7 @@ fn plan(r: &Read, viewer: &Viewer) -> AppResult<Plan> {
             })
             .is_empty();
         // The membership's check joined the existing workspace, so its place is visible too.
-        let place = row.map(|_| json!({ "workspaceId": ws["_id"], "name": ws["name"] }));
+        let place = row.map(|_| json!({ "workspaceId": ws.get("_id"), "name": ws.get("name") }));
         if alone {
             out.alone.push(place);
         } else if blocked {
