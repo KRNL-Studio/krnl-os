@@ -171,6 +171,29 @@ fn new_properties_are_inferred_only_when_asked_and_a_dry_run_changes_nothing() {
     matches(&f.call(json!({ "create_properties": true })), json!({ "count": 0, "createdProperties": [] }));
 }
 
+// TS: hub/shared/databaseCsv.ts:63 and hub/convex/lib/databaseValues.ts:216-235.
+#[test]
+fn invalid_cells_are_reported_in_csv_column_order() {
+    let mut f = fixture("sheets-validation-order");
+    let database = f.w.ui(
+        "databases:create",
+        json!({"workspaceId": f.s.ws, "name": "Contacts", "properties": [
+            {"id": "title", "name": "Name", "type": "title"},
+            {"id": "aUrl", "name": "URL", "type": "url"},
+            {"id": "zEmail", "name": "Email", "type": "email"}
+        ]}),
+    );
+    f.database = database.as_str().unwrap().into();
+    for (csv, error) in [
+        ("Name,Email,URL\nAcme,invalid,ftp://example.com", "Invalid email"),
+        ("Name,URL,Email\nAcme,ftp://example.com,invalid", "Use an http or https URL"),
+    ] {
+        f.set_csv(csv);
+        assert_eq!(f.refused(json!({}), AS), ("bad_request".into(), error.into()));
+    }
+    assert!(f.rows().is_empty());
+}
+
 // TS: hub/convex/databaseSheets.test.ts:92
 #[test]
 fn past_fifty_changed_rows_each_page_is_previewed_in_one_undo_batch_and_a_changed_sheet_is_refused() {
