@@ -80,6 +80,17 @@ test('only the author edits; admins can delete; a root with replies keeps its th
   expect(thread!.replies).toHaveLength(1);
 });
 
+test('editing a message keeps the body separate from its edited timestamp', async () => {
+  const { owner, general } = await world();
+  const id = await owner.mutation(api.messages.send, { channelId: general, body: 'First draft' });
+  for (const body of ['Second draft', 'Final wording']) {
+    await owner.mutation(api.messages.edit, { id, body });
+    const thread = await owner.query(api.messages.thread, { rootId: id });
+    expect(thread?.root.message.body).toBe(body);
+    expect(thread?.root.message.editedAt).toBeGreaterThan(0);
+  }
+});
+
 test('a view-only member cannot edit or delete messages they wrote before (SEC-6, CHAT-1)', async () => {
   const { t, owner, ws, general } = await world();
   const priya = await join(t, owner, ws, 'Priya');
