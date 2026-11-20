@@ -590,12 +590,19 @@ impl Connections {
                 })
                 .await;
         }
-        // The Sheets import and the docs tools take no OAuth token in the core yet.
+        // NOT PORTED: a person's Google Sheets import, TS handler.ts:350 `databaseSheets:call` with
+        // `{ mcpTokenHash, args }` (databaseSheets.test.ts:283-321). The core has no databaseSheets:call yet,
+        // for an agent either.
         if action == "db_import_sheet" {
             return Err(person_error(AppError::Unported("databaseSheets:call")));
         }
         if DOCS_TOOLS.contains(&action) {
-            return Err(person_error(AppError::Unported("whatsTrue:agentCall")));
+            let (token_hash, action) = (token_hash.to_owned(), action.to_owned());
+            return self
+                .person_action(move |ctx| {
+                    super::whats_true::agent::person_call(ctx, &token_hash, &action, &Value::Object(args))
+                })
+                .await;
         }
         let writes = [
             "doc_metadata",
