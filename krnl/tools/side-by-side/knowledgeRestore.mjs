@@ -1,13 +1,17 @@
 /* knowledgeRestore.ts: internal authorize/prepare/commit reached only through the existing public
    knowledge_restore agent action. Copies, parent-first rich blocks, links, guarded updates and
-   refusal order. The fixture alias is kr (runner aliases plus the random person fit 20 letters).
-   OAuth provisioning, final-commit races and exclusive attachment/URL checks use local Rust
-   fixtures. No upload bytes, HLC, remote-object rollback or live UI coverage is claimed here. */
+   refusal order, including the place, hierarchy, caller, mapping-size and destination refusals.
+   The fixture alias is kr (runner aliases plus the random person fit 20 letters). OAuth
+   provisioning, final-commit races and exclusive attachment/URL checks use local Rust fixtures.
+   No upload bytes, HLC, remote-object rollback or live UI coverage is claimed here. */
 import { agent, by, jobs, m, q, signIn } from './lib.mjs';
 
-const archive = (args, keep) => agent('knowledge_restore', (s) => ({
-  key: s.restoreKeyResult.key, agent: 'recovery@rog', args: { project: s.restoreProject, folder: s.restoreFolder, ...args(s) },
+const restoreWith = (key, name) => (args, keep) => agent('knowledge_restore', (s) => ({
+  key: s[key].key, agent: name, args: { project: s.restoreProject, folder: s.restoreFolder, ...args(s) },
 }), keep, (value) => value.result);
+const archive = restoreWith('restoreKeyResult', 'recovery@rog');
+// A key that may only view pages, under its own agent name.
+const viewer = restoreWith('restoreViewKey', 'viewer@rog');
 const read = (id, keep) => agent('doc_read', (s) => ({ key: s.restoreKeyResult.key, agent: 'recovery@rog', args: { id: id(s), format: 'blocks' } }), keep);
 const body = (id, words) => [{ id, type: 'paragraph', content: [{ type: 'text', text: words, styles: {} }] }];
 const source = { _id: 'archivePage', title: 'Archive page', blocks: body('archivebody', 'Archived text'), status: 'approved', sourceHash: 'old-hash' };
@@ -17,12 +21,22 @@ const invalidDocument = (document) => archive(() => ({ document, mode: 'copy', p
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Archive restore' }), 'restoreProject'),
   m('folders:create', (s) => ({ projectId: s.restoreProject, name: 'Recovery' }), 'restoreFolder'),
+  m('folders:create', (s) => ({ projectId: s.restoreProject, name: 'Elsewhere' }), 'restoreElsewhere'),
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Archive recovery' }), 'restoreKeyResult'),
+  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Archive viewer', perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' } }), 'restoreViewKey'),
   archive(() => ({ document: { _id: 'archiveParent', title: 'Archive parent', markdown: 'Parent' }, mode: 'copy', phase: 'content' }), 'restoreParent'),
   archive((s) => ({ document: { ...source, parentId: s.restoreParent.documentId }, mode: 'copy', phase: 'content' }), 'restorePage'),
   read((s) => s.restorePage.documentId),
   archive((s) => ({ document: { ...source, parentId: 'archiveParent', blocks: [{ id: 'archivebody', type: 'paragraph', content: [{ type: 'text', text: 'Literal /docs/archiveParent', styles: {} }, { type: 'link', href: '/w/old/p/old/docs/archiveParent?tab=history#note', content: [{ type: 'text', text: 'Parent', styles: {} }] }] }] }, mode: 'copy', phase: 'links', idMap: { archivePage: s.restorePage.documentId, archiveParent: s.restoreParent.documentId }, expectedRevision: s.restorePage.revision, baseVersion: s.restorePage.baseVersion }), 'restoreLinked'),
   read((s) => s.restorePage.documentId),
+  // The page's parent is the target, so mapping the target's parent to the page is a cycle.
+  archive((s) => ({ document: { ...source, _id: 'archiveParent', parentId: 'archivePage' }, mode: 'copy', phase: 'links', idMap: { archiveParent: s.restoreParent.documentId, archivePage: s.restorePage.documentId }, expectedRevision: s.restoreParent.revision })),
+  // The target and the parent are in Recovery, not in the folder named.
+  archive((s) => ({ ...replacement(s), folder: s.restoreElsewhere })),
+  archive((s) => ({ document: { ...source, _id: 'archiveChild', parentId: s.restoreParent.documentId }, mode: 'copy', phase: 'content', folder: s.restoreElsewhere })),
+  archive(() => ({ document: source, mode: 'copy', phase: 'content', mcpTokenHash: 'not-a-device' })),
+  archive(() => ({ document: source, mode: 'copy', phase: 'content', idMap: Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`old${i}`, 'new'])) })),
+  viewer(() => ({ document: { ...source, _id: 'viewerCopy' }, mode: 'copy', phase: 'content' })),
   // The accepted links advanced the live guards; the original guards are now stale.
   archive(replacement),
   archive((s) => ({ ...replacement(s), expectedRevision: s.restoreLinked.revision, baseVersion: s.restoreLinked.baseVersion }), 'restoreUpdated'),

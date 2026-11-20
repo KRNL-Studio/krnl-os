@@ -1,12 +1,16 @@
 /* knowledgeTransport.ts: existing device doc_write/doc_restore only, plus ordinary doc_read.
    Creation, rich blocks, append, current guards, selected revision restore, title heading/font
-   controls and typed refusals. Final caller/permission/version races, run seals and staged caller
-   rollback use Rust fixtures. OAuth, import/export, upload bytes and full recovery are excluded. */
-import { agent, m, q } from './lib.mjs';
+   controls, typed refusals, and the edit refusals of a key that may only view pages. Final
+   caller/permission/version races, run seals, staged caller rollback and the page-level
+   "You cannot edit this doc" use Rust fixtures. OAuth, import/export, upload bytes and full
+   recovery are excluded. */
+import { agent, m, missing, q } from './lib.mjs';
 
-const rich = (action, args, keep) => agent(action, (s) => ({
-  key: s.dwKey.key, agent: 'doc-writes@rog', args: args(s),
+const richWith = (key, name) => (action, args, keep) => agent(action, (s) => ({
+  key: s[key].key, agent: name, args: args(s),
 }), keep, (value) => value.result);
+const rich = richWith('dwKey', 'doc-writes@rog');
+const viewer = richWith('dwViewKey', 'doc-viewer@rog');
 const write = (args, keep) => rich('doc_write', args, keep);
 const restore = (args, keep) => rich('doc_restore', args, keep);
 const read = (keep) => rich('doc_read', (s) => ({ id: s.dwMade.id, format: 'blocks' }), keep);
@@ -52,6 +56,15 @@ export default [
   restore((s) => ({ id: s.dwMade.id, revision: -1 })),
   write(() => ({ title: 'Invalid body', blocks: [{ type: 'paragraph', props: { dropped: true } }] })),
   write(() => ({ title: 'Invalid body', blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'needs `reopen`', styles: { bold: true, code: true } }] }] })),
+  restore(() => ({})),
+  restore(() => ({ id: missing(10005), revision: 1 })),
+  write((s) => ({ title: 'Never written', project: s.dwProject, markdown: 'Guarded', expectedRevision: 0 })),
+  write(() => ({ title: 'Invalid body', markdown: 3 })),
+  rich('doc_read', (s) => ({ id: s.dwMade.id, format: 'html' })),
+  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Device document viewer', perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' } }), 'dwViewKey'),
+  viewer('doc_write', (s) => ({ id: s.dwMade.id, markdown: 'Viewed only', expectedRevision: s.dwCode.revision })),
+  viewer('doc_restore', (s) => ({ id: s.dwMade.id, revision: s.dwMade.revision, expectedRevision: s.dwCode.revision })),
+  viewer('doc_write', (s) => ({ create: true, title: 'Viewer page', project: s.dwProject, markdown: 'Viewed only' })),
   m('keys:revoke', (s) => ({ keyId: s.dwKey.id })),
   write((s) => ({ id: s.dwMade.id, markdown: 'Revoked', expectedRevision: s.dwCode.revision })),
   restore((s) => ({ id: s.dwMade.id, revision: s.dwMade.revision, expectedRevision: s.dwCode.revision })),

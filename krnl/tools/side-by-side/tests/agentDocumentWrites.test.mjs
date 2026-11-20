@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import steps from '../agentDocumentWrites.mjs';
+import { missing } from '../lib.mjs';
 
 const results = {
   dwMade: { id: 'page', documentId: 'page', created: true, revision: 1, baseVersion: 1 },
@@ -13,7 +14,7 @@ const results = {
   dwCode: { id: 'page', documentId: 'page', created: false, revision: 5, baseVersion: 5 },
   dwDuplicate: { id: 'duplicate', documentId: 'duplicate', created: true, revision: 1, baseVersion: 1 },
 };
-const initial = () => ({ ws: 'workspace', dwProject: 'project', dwFolder: 'folder', dwKey: { key: 'fixture-key', id: 'key-id' } });
+const initial = () => ({ ws: 'workspace', dwProject: 'project', dwFolder: 'folder', dwKey: { key: 'fixture-key', id: 'key-id' }, dwViewKey: { key: 'viewer-key', id: 'viewer-id' } });
 function defined(value) {
   assert.notEqual(value, undefined, 'a dependent value must not disappear in JSON serialisation');
   if (value && typeof value === 'object') for (const v of Object.values(value)) defined(v);
@@ -21,17 +22,23 @@ function defined(value) {
 
 test('actual rich steps unwrap every kept HTTP result and carry IDs and current guards', () => {
   const state = initial();
-  let kept = 0;
-  let restores = 0;
+  const kept = [];
+  const viewed = [];
   for (const [kind, path, makeArgs, keep, pick] of steps) {
     if (kind !== 'agent') continue;
     const raw = makeArgs(state);
     defined(raw);
     const request = JSON.parse(JSON.stringify(raw));
-    assert.equal(request.key, 'fixture-key');
-    assert.equal(request.agent, 'doc-writes@rog');
-    if (Object.hasOwn(request.args, 'id')) assert.equal(request.args.id, 'page');
-    if (path === 'agentApi:doc_restore') restores++;
+    // Every call is the writer's, except the view-only key's, which keep nothing.
+    if (request.agent === 'doc-viewer@rog') {
+      assert.equal(request.key, 'viewer-key');
+      assert.equal(keep, undefined);
+      viewed.push(path);
+    } else {
+      assert.equal(request.key, 'fixture-key');
+      assert.equal(request.agent, 'doc-writes@rog');
+    }
+    if (Object.hasOwn(request.args, 'id') && request.args.id !== missing(10005)) assert.equal(request.args.id, 'page');
     if (keep === 'dwRestored') {
       assert.equal(request.args.revision, 1);
       assert.equal(request.args.expectedRevision, 2);
@@ -44,11 +51,11 @@ test('actual rich steps unwrap every kept HTTP result and carry IDs and current 
       assert.equal(typeof pick, 'function');
       state[keep] = pick({ result: results[keep] }, state);
       assert.deepEqual(state[keep], results[keep]);
-      kept++;
+      kept.push(keep);
     }
   }
-  assert.equal(kept, 9);
-  assert.equal(restores, 7);
+  assert.deepEqual(kept.sort(), Object.keys(results).sort());
+  assert.deepEqual(viewed, ['agentApi:doc_write', 'agentApi:doc_restore', 'agentApi:doc_write']);
   assert.equal(state.dwDuplicate.id, 'duplicate');
   assert.deepEqual(state.dwRestoredRead.blocks, state.dwRead.blocks);
 });
