@@ -9,7 +9,8 @@ export interface AccessCheck {
   expect: (identity: TestIdentity | null, page: string) => Access;
   /**
    * Request headers (usually a Cookie) that make a request as this test account. Called once for each account in
-   * a run, and its answer used for every page, so it can sign in (and cost something) without being asked 20 times.
+   * a run, one account at a time, and its answer used for every page, so it can sign in (and cost something)
+   * without being asked 20 times.
    */
   sessionFor: (account: TestAccount) => HeadersInit | Promise<HeadersInit>;
   /**
@@ -54,10 +55,9 @@ export async function checkAccess(
   const doFetch = options.fetch ?? fetch;
   const classify = check.classify ?? defaultClassify;
   const who: (TestAccount | null)[] = [null, ...options.accounts];
-  // One session for each account, for the whole run.
-  const sessions = new Map<TestAccount | null, HeadersInit>(
-    await Promise.all(who.map(async (account) => [account, account ? await check.sessionFor(account) : {}] as const)),
-  );
+  // One session for each account, for the whole run, asked for one at a time: each may sign in.
+  const sessions = new Map<TestAccount | null, HeadersInit>([[null, {}]]);
+  for (const account of options.accounts) sessions.set(account, await check.sessionFor(account));
   const jobs = who.flatMap((account) => check.pages.map((page) => ({ account, page })));
   const results: AccessResult[] = new Array(jobs.length);
 

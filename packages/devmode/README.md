@@ -130,7 +130,7 @@ A store that throws fails the request with that error. It never lets the pass th
 
 ### The access check
 
-`access.sessionFor(account)` is called once for each test account in a run, and its answer is used for every page. Each page is asked for with `redirect: 'manual'`, and only its status and `Location` are read: the body is never read, and nothing waits on it. `classify` gets that response: read its status and headers, not its body.
+`access.sessionFor(account)` is called once for each test account in a run, one account at a time, and its answer is used for every page. Each page is asked for with `redirect: 'manual'`, and only its status and `Location` are read: the body is never read, and nothing waits on it. `classify` gets that response: read its status and headers, not its body.
 
 ## The pass
 

@@ -257,7 +257,12 @@ describe('more than one origin', () => {
     expect(new Set(asked)).toEqual(new Set([`${STAGING}/`]));
   });
 
-  it('writes an origin as the browser sends it, and refuses a list with none', () => {
+  it('writes an origin as the browser sends it, and refuses a list with none', async () => {
+    // A trailing slash, a path or capitals in the host: each is the origin the browser sends, written once.
+    const { handler, signInAs } = setup({ origin: [`${ORIGIN}/`, `${ORIGIN}/some/page`, 'https://APP.example.test'] });
+    expect((await handler(await req('/krnl-devmode'))).status).toBe(200);
+    expect((await handler(await req('/krnl-devmode/sign-in', { method: 'POST', origin: ORIGIN, body: { identity: 'test_new' } }))).status).toBe(200);
+    expect(signInAs).toHaveBeenCalledTimes(1);
     expect(() => setup({ origin: [] })).toThrow(/at least one origin/);
     expect(() => setup({ origin: ['not a url'] })).toThrow();
   });
@@ -272,6 +277,16 @@ describe('each pass is accepted once', () => {
     expect(again.status).toBe(404);
     expect(await again.text()).toBe('Not found');
     expect((await handler(await req('/krnl-devmode', { token: await pass() }))).status).toBe(200);
+  });
+
+  it('uses up a pass that was refused for the origin it came from', async () => {
+    // The pass is checked and remembered before anything else, so a refusal is a use.
+    const { handler, signInAs } = setup();
+    const token = await pass();
+    const body = { identity: 'test_new' };
+    expect((await handler(await req('/krnl-devmode/sign-in', { token, method: 'POST', origin: 'https://evil.test', body }))).status).toBe(403);
+    expect((await handler(await req('/krnl-devmode/sign-in', { token, method: 'POST', body }))).status).toBe(404);
+    expect(signInAs).not.toHaveBeenCalled();
   });
 
   it('refuses a pass used once for something else, too', async () => {
@@ -390,6 +405,21 @@ describe('check access, the way it asks', () => {
     expect(cookies.filter((c) => c === 'session=test_new')).toHaveLength(3);
     expect(cookies.filter((c) => c === 'session=test_admin')).toHaveLength(3);
     expect(cookies.filter((c) => c === '')).toHaveLength(3);
+  });
+
+  it('asks for the sessions one at a time, since each may sign in', async () => {
+    let asking = 0;
+    let most = 0;
+    const sessionFor = vi.fn(async (account: TestAccount) => {
+      most = Math.max(most, ++asking);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      asking--;
+      return { cookie: `session=${account.id}` };
+    });
+    const { handler } = setup({ identities, access: base({ sessionFor }), fetch: async () => new Response('ok') });
+    expect((await handler(await req('/krnl-devmode/check-access', { method: 'POST' }))).status).toBe(200);
+    expect(sessionFor).toHaveBeenCalledTimes(2);
+    expect(most).toBe(1);
   });
 
   it('reads only the status and Location, and never touches the body', async () => {
