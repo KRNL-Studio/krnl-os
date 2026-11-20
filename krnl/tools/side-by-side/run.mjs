@@ -256,12 +256,18 @@ async function callAgent(side, kind, fn, made) {
 /** The headers a file served alike must carry alike. */
 const SERVED_HEADERS = ['content-type', 'content-length', 'content-range', 'content-disposition'];
 
-/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. A file served
- *  (200 or 206) is compared as its bytes, in base64 behind a prefix the normaliser leaves alone
- *  (never parsed as JSON, so `1.0` and `1e0` differ), with the headers that describe it. Any other
- *  answer is compared as JSON or text, or as its bytes when it is not UTF-8. */
-async function callHttp(side, url) {
-  const res = await fetch(`${side.base}${url}`);
+/** An `http` step (lib.mjs): one request, signed in only when the step asks, answered as
+ *  { status, body }. A file served (200 or 206) is compared as its bytes, in base64 behind a prefix
+ *  the normaliser leaves alone (never parsed as JSON, so `1.0` and `1e0` differ), with the headers
+ *  that describe it. Any other answer is compared as JSON or text, or as its bytes when it is not
+ *  UTF-8. */
+async function callHttp(side, req, who) {
+  const { url, method, headers, body, signIn } = typeof req === 'string' ? { url: req } : req;
+  const res = await fetch(`${side.base}${url}`, {
+    method,
+    headers: { ...headers, ...(signIn ? side.signIn(who && personOf(who).letters) : {}) },
+    body,
+  });
   const bytes = Buffer.from(await res.arrayBuffer());
   const raw = `base64:${bytes.toString('base64')}`;
   if (res.status === 200 || res.status === 206) {
@@ -356,7 +362,7 @@ try {
         const agentStep = kind === 'agent' || kind === 'mcp' || kind === 'http';
         const r =
           kind === 'http'
-            ? await callHttp(sides[which], makeArgs(s))
+            ? await callHttp(sides[which], makeArgs(s), who)
             : agentStep
               ? await callAgent(sides[which], kind, fn, makeArgs(s))
               : await call(sides[which], kind, fn, makeArgs(s), who);

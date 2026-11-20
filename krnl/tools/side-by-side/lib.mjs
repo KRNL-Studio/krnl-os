@@ -29,10 +29,12 @@ export const agent = (action, args, keep, pick) => step('agent', `agentApi:${act
  *  sends it: `params(s)` gives { key, agent, params }, `agent` going as X-Atlas-Agent. Counted under
  *  mcp, and compared as { status, body }, with a tool's JSON text compared as JSON. */
 export const mcp = (method, params, keep, pick) => step('mcp', `mcp:${method}`, params, keep, pick);
-/** A GET of one of the app's own routes with no sign-in, as a browser follows a file link: `url(s)`
- *  gives the path and query. Counted under the module `fn` names (`storage:download`), and compared
- *  as { status, body }, a JSON body as JSON. */
-export const http = (fn, url) => step('http', fn, url);
+/** One request to one of the app's own routes: `req(s)` gives the path and query of a GET with no
+ *  sign-in, as a browser follows a file link, or { url, method, headers, body, signIn } for any
+ *  other, `body` sent as the text given and `signIn` adding the sign-in of the step's person, as
+ *  `call` does. Counted under the module `fn` names (`storage:download`), and compared as
+ *  { status, body }, a JSON body as JSON. */
+export const http = (fn, req) => step('http', fn, req);
 /** A kept step that one side may fail: its answers are compared like any other instead of stopping the
  *  run, and its value is kept only where it succeeded. Later steps then send what they have, and the
  *  differences say where a side fell short (an agent key the core cannot make yet, say). */
