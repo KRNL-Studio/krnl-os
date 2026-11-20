@@ -112,6 +112,48 @@ async fn calls_of_the_wrong_shape_are_bad_calls() {
     assert_eq!(l.raw(json!({ "kind": "query", "path": "users:me" })).await["status"], "success");
 }
 
+// TS: hub/convex/databases.ts:591 and hub/server/engine/runtime.ts:1162-1189.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_add_receipts_replay_the_cleaned_batch_id() {
+    let l = local();
+    let (ws, ..) = l.launch().await;
+    let db = l.ok("mutation", "databases:create", json!({"workspaceId": ws, "name": "Receipts"})).await;
+    let op_id = "rows-add-receipt-01";
+    let call = json!({
+        "kind": "mutation",
+        "path": "databases:rowsAdd",
+        "args": {"databaseId": db, "rows": [{"title": "One row"}], "batchId": "batch\0id"},
+        "opId": op_id
+    });
+    let first = l.raw(call.clone()).await;
+    assert_eq!(first["status"], "success", "{first}");
+    assert_eq!(first["value"]["batchId"], "batch\0id");
+    let mut expected = first.clone();
+    expected["value"]["batchId"] = json!("batchid");
+    let stored: Value = l
+        .app
+        .store
+        .read(|r| {
+            let text: String =
+                r.conn().query_row("select result from receipts where op_id = ?1", [op_id], |row| row.get(0))?;
+            Ok(serde_json::from_str(&text)?)
+        })
+        .unwrap();
+    assert_eq!(stored, expected["value"]);
+    assert_eq!(l.raw(call.clone()).await, expected);
+
+    l.app
+        .store
+        .write(|w| {
+            // Model an outstanding receipt written by a version that kept the raw answer.
+            w.conn()
+                .execute("update receipts set result = ?2 where op_id = ?1", [op_id, &first["value"].to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(l.raw(call).await, expected);
+}
+
 /// The four kinds of argument failure, and arguments that are not an object, on the shell's
 /// functions: each a "Server Error" with no `errorData`.
 #[tokio::test(flavor = "multi_thread")]

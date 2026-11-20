@@ -33,7 +33,7 @@ use anyhow::{bail, Context, Result};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
-pub use docs::{refuse_nul, Doc, Order, Page, Tracked};
+pub use docs::{refuse_nul, strip_nul, Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;

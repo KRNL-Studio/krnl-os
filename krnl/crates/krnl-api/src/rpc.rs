@@ -9,7 +9,7 @@ use anyhow::anyhow;
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
 use krnl_store::sign_in::{self, Binding};
-use krnl_store::{Read, Scopes, Write};
+use krnl_store::{refuse_nul, strip_nul, Read, Scopes, Write};
 use serde_json::{json, Value};
 
 use crate::functions::{self, sha256_hex, Run};
@@ -234,17 +234,24 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
             out.add(s.clone(), t);
         }
     }
-    Ok(Some((serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?, out)))
+    let mut result = serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?;
+    // Receipts from before normalization can still be retried until they expire.
+    strip_nul(&mut result);
+    Ok(Some((result, out)))
 }
 
+// TS: hub/server/engine/runtime.ts:1184-1189 stores a cleaned copy and answers with the original.
 fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
+    refuse_nul(v, false)?;
+    let mut result = v.clone();
+    strip_nul(&mut result);
     let scopes = w.writes();
     let writes: BTreeMap<&String, Vec<&str>> =
         scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as f64;
     w.conn().execute(
         "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
-        krnl_store::rusqlite::params![owner, op, path, v.to_string(), serde_json::to_string(&writes)?, now],
+        krnl_store::rusqlite::params![owner, op, path, result.to_string(), serde_json::to_string(&writes)?, now],
     )?;
     w.conn().execute("delete from receipts where at < ?1", [now - 24.0 * 3600.0 * 1000.0])?;
     Ok(())
