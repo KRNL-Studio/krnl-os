@@ -492,9 +492,10 @@ const CREDENTIAL_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "
 /// `fetch(url, init)` as the TS calls it, with `redirect: 'follow'`, its default (Fetch standard,
 /// HTTP-redirect fetch, as undici does it). GitHub answers 301 for a repository that was renamed or
 /// moved. A redirect without a `location` is the answer itself. Each `location` is read against the
-/// URL it answered; past 20 redirects, or to a scheme that is not HTTP(S), the fetch fails. A 303,
-/// or a 301 or 302 to a POST, asks again with GET and no body; a redirect to another origin drops
-/// `authorization`. The one timeout covers every hop, as `AbortSignal.timeout` does.
+/// URL it answered. Fetch fails after 20 redirects or when the destination has credentials or a
+/// scheme other than HTTP(S). The outbound client only sends HTTPS. A 303, or a 301 or 302 to a
+/// POST, asks again with GET and no body; a redirect to another origin drops `authorization`.
+/// The one timeout covers every hop, as `AbortSignal.timeout` does.
 fn fetch(out: &Outbound, mut request: Request) -> Result<Response, Failure> {
     let deadline = Instant::now() + request.timeout;
     let mut redirects = 0;
@@ -514,6 +515,10 @@ fn fetch(out: &Outbound, mut request: Request) -> Result<Response, Failure> {
         }
         if redirects == REDIRECTS_MAX {
             return Err(Failure::Network("redirect count exceeded".into()));
+        }
+        // TS: lib/github.ts:148,180. The default CORS mode refuses credentials in Location.
+        if !to.username().is_empty() || !to.password().unwrap_or_default().is_empty() {
+            return Err(Failure::Network(format!("credentials in {} redirect location", res.status)));
         }
         redirects += 1;
         let post = request.method == "POST";

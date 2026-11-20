@@ -743,3 +743,40 @@ fn a_call_to_github_follows_redirects_as_fetch_does() {
     assert_eq!(user_token(&out, &config(PKCS1), "good"), Ok("Bearer ghu_moved".into()));
     assert_eq!(last().text(), r#"{"client_id":"client","client_secret":"client-secret","code":"good"}"#);
 }
+
+// TS: lib/github.ts:148 and :180, default CORS mode in Node fetch.
+#[test]
+fn a_github_redirect_with_url_credentials_is_refused_before_sending_the_next_request() {
+    let out = Outbound::default();
+    let routes = out.route(
+        Routes::new()
+            .on("GET https://api.github.com/username", |_| {
+                Ok(Response::new(302, "").with_header("location", "https://user@api.github.com/after"))
+            })
+            .on("GET https://api.github.com/password", |_| {
+                Ok(Response::new(307, "").with_header("location", "//:pass@elsewhere.example/after"))
+            })
+            .on("GET https://api.github.com/empty-userinfo", |_| {
+                Ok(Response::new(308, "").with_header("location", "//:@api.github.com/after"))
+            })
+            .on("", |_| Ok(Response::of_json(200, &json!({ "landed": true })))),
+    );
+    let get = |path| gh(&out, path, "Bearer t", Init::default());
+    for (path, status) in [("/username", 302), ("/password", 307)] {
+        let err = get(path).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("GitHub request to {path}: fetch failed: credentials in {status} redirect location")
+        );
+    }
+    assert_eq!(get("/empty-userinfo"), Ok(json!({ "landed": true })));
+    assert_eq!(
+        routes.keys(),
+        [
+            "GET https://api.github.com/username",
+            "GET https://api.github.com/password",
+            "GET https://api.github.com/empty-userinfo",
+            "GET https://api.github.com/after",
+        ]
+    );
+}
