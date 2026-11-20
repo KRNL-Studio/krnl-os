@@ -47,7 +47,9 @@ async function openToolbar(t, width, layout = '') {
   t.after(() => page.close());
   const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
   let added = false;
-  const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1)) : [];
+  const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+    : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
+    : [];
   await page.route('**/*', async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/rpc') {
@@ -118,4 +120,17 @@ test('one click opens the picker in an unfocused database block', async (t) => {
   const page = await openToolbar(t, 1100, 'doc');
   await page.getByRole('button', { name: /Link existing database/ }).click();
   await expect(page.getByRole('textbox', { name: 'Find a database' })).toBeFocused();
+});
+
+test('at phone width list properties show names and can scroll sideways', async (t) => {
+  const page = await openToolbar(t, 390, 'properties');
+  const properties = page.locator('.db-list-properties');
+  await expect(properties.getByText('City', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Venue', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Two halls', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Notes', { exact: true })).not.toBeInViewport({ ratio: 1 });
+  await properties.hover();
+  await page.mouse.wheel(400, 0);
+  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });

@@ -11,18 +11,22 @@ import '../../src/index.css';
 
 const table = new URLSearchParams(location.search).has('table');
 const doc = new URLSearchParams(location.search).has('doc');
+const list = new URLSearchParams(location.search).has('properties');
 const database = {
   _id: 'database',
   workspaceId: 'workspace',
   name: 'Example',
   rowCount: table ? 120 : 1,
-  properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  properties: [
+    { id: 'title', name: 'Name', type: 'title' },
+    ...(list ? ['City', 'Contact', 'Venue', 'Notes'].map((name) => ({ id: name.toLowerCase(), name, type: 'text' })) : []),
+  ],
 } as DatabaseData['database'];
 const view = {
   _id: 'view',
   name: 'List',
   type: table ? 'table' : 'list',
-  config: table ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
+  config: table || list ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
 const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
