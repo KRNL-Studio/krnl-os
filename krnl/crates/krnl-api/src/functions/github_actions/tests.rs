@@ -184,6 +184,52 @@ fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
     }
 }
 
+// TS: hub/convex/github.ts:797-805 and hub/server/engine/runtime.ts:1446.
+#[test]
+fn an_issue_label_cut_through_an_emoji_rolls_back_only_its_import_page() {
+    let g = G::new("github-split-import-label");
+    let id = g.connect(&g.project, true);
+    set_up(&g);
+    let issue = |number, title, labels: Vec<String>| {
+        json!({
+            "number": number, "title": title, "labels": labels,
+            "html_url": format!("https://github.com/krnl/atlas/issues/{number}"),
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    };
+    let fits = "a".repeat(28) + "😀";
+    let prefix = "b".repeat(29);
+    let split = format!("{prefix}😀");
+    let kept_labels: Vec<_> = std::iter::once(fits.clone()).chain((1..10).map(|n| format!("label{n}"))).collect();
+    let mut extra_labels = kept_labels.clone();
+    extra_labels.push(split.clone());
+    let mut first_page = vec![issue(3, "Emoji fits", extra_labels)];
+    first_page.resize(100, json!({ "pull_request": {} }));
+    github(
+        &g,
+        vec![
+            (
+                "GET /repos/krnl/atlas/issues?state=open&sort=created&direction=asc&per_page=100&page=1",
+                json!(first_page),
+            ),
+            (
+                "GET /repos/krnl/atlas/issues?state=open&sort=created&direction=asc&per_page=100&page=2",
+                json!([issue(4, "Same page", vec![]), issue(5, "Emoji splits", vec![prefix, split])]),
+            ),
+        ],
+    );
+
+    let err = g.w.ui_as(&g.w.app.identity, "github:importIssues", json!({ "id": id })).unwrap_err();
+    assert_eq!(err.to_result(), json!({ "status": "error", "errorMessage": "Server Error" }));
+    let link = |number| g.w.first(Table::GithubLinks, &[("kind", json!("issue")), ("number", json!(number))]);
+    let kept = g.w.ui("issues:get", json!({ "issueId": link(3).unwrap()["issueId"] }));
+    assert_eq!(kept["issue"]["labels"], json!(kept_labels));
+    assert!(link(4).is_none() && link(5).is_none());
+    for title in ["Same page", "Emoji splits"] {
+        assert!(g.w.first(Table::Issues, &[("projectId", json!(g.project)), ("title", json!(title))]).is_none());
+    }
+}
+
 // TS: hub/convex/github.test.ts:684-743 and :774-777, the part that asks GitHub. Deciding what it found is in
 // github/tests.rs. The stray is put in the store, as the webhook keeps it.
 #[test]
