@@ -1,5 +1,5 @@
-//! The rate limits of the public form pages (TS: hub/convex/databaseFormLimits.ts, publicLimits.ts) and of
-//! dev mode's calls (devmode.ts:51).
+//! The rate limits of the public form pages (TS: hub/convex/databaseFormLimits.ts, publicLimits.ts), of
+//! dev mode's calls (devmode.ts:51) and of MCP's OAuth sign-in (mcpOAuth.ts:30).
 //!
 //! As today's limiter (`@convex-dev/rate-limiter`, one shard) does, each bucket is a private row, written in
 //! the same transaction as the call that takes from it. The profile's encrypted SQLite file holds the
@@ -66,6 +66,20 @@ pub(crate) const FORM_DAILY: Limit =
 // people share. It is a count, not a gate: a bot is always told it worked.
 pub(crate) const FORM_TRAPPED: Limit =
     Limit { name: "formTrapped", kind: Kind::FixedWindow, rate: 1_000_000.0, period: DAY, capacity: 1_000_000.0 };
+
+/// TS: mcpOAuth.ts:30 limiter. Registration and unvalidated exchanges are charged to the caller's address,
+/// the `All` buckets are a ceiling over every caller together (keyed ""), and a validated exchange is also
+/// charged to its grant.
+pub(crate) const MCP_REGISTER: Limit =
+    Limit { name: "mcpRegister", kind: Kind::TokenBucket, rate: 60.0, period: HOUR, capacity: 20.0 };
+pub(crate) const MCP_REGISTER_ALL: Limit =
+    Limit { name: "mcpRegisterAll", kind: Kind::TokenBucket, rate: 300.0, period: MINUTE, capacity: 300.0 };
+pub(crate) const MCP_EXCHANGE: Limit =
+    Limit { name: "mcpExchange", kind: Kind::TokenBucket, rate: 120.0, period: MINUTE, capacity: 120.0 };
+pub(crate) const MCP_EXCHANGE_ALL: Limit =
+    Limit { name: "mcpExchangeAll", kind: Kind::TokenBucket, rate: 1200.0, period: MINUTE, capacity: 1200.0 };
+pub(crate) const MCP_GRANT_EXCHANGE: Limit =
+    Limit { name: "mcpGrantExchange", kind: Kind::TokenBucket, rate: 120.0, period: MINUTE, capacity: 120.0 };
 
 /// A bucket as the limiter keeps it: what it holds and its time (a token bucket's last take, a fixed window's
 /// start).

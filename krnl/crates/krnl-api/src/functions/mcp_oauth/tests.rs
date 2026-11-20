@@ -871,6 +871,461 @@ fn existing_agent_validates_before_membership_and_is_only_a_public_query() {
     }
 }
 
+/* ------------------------------------------------- registration and exchange (mcpOAuth.test.ts) */
+
+// TS: mcpOAuth.test.ts:14-15
+const REDIRECT: &str = "http://127.0.0.1:45678/callback";
+const VERIFIER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// The S256 challenge for a verifier, as mcpOAuth.test.ts:27-31 computes it.
+fn challenge_of(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// `{ ...base, ...overrides }`
+fn with(base: Value, overrides: Value) -> Value {
+    let mut out = base;
+    for (k, v) in overrides.as_object().unwrap() {
+        out[k] = v.clone();
+    }
+    out
+}
+
+/// mcpOAuth.test.ts:22 fixture: an owner's workspace, a registered client and the code the owner's
+/// consent gave for it.
+struct Flow {
+    w: World,
+    s: Studio,
+    client_id: String,
+    code: String,
+}
+
+impl Flow {
+    fn register(&self, ip: Option<&str>, args: Value, now: f64) -> Value {
+        register_in(&self.w, ip, args, now)
+    }
+
+    fn exchange_from(&self, ip: Option<&str>, args: Value, now: f64) -> Value {
+        self.w.app.store.write(|w| exchange_at(w, ip, &args, now, &resource).map_err(anyhow::Error::from)).unwrap()
+    }
+
+    /// The code exchange with mcpOAuth.test.ts:47's arguments, `overrides` merged in.
+    fn exchange(&self, overrides: Value) -> Value {
+        let args = json!({ "grant_type": "authorization_code", "client_id": self.client_id, "code": self.code,
+            "redirect_uri": REDIRECT, "resource": RESOURCE, "code_verifier": VERIFIER });
+        self.exchange_from(None, with(args, overrides), now_ms())
+    }
+
+    /// mcpOAuth.test.ts:141 refresh
+    fn refresh(&self, token: &Value, overrides: Value) -> Value {
+        let args = json!({ "grant_type": "refresh_token", "client_id": self.client_id, "refresh_token": token,
+            "resource": RESOURCE });
+        self.exchange_from(None, with(args, overrides), now_ms())
+    }
+
+    /// mcpOAuth.test.ts:61 auth
+    fn auth(&self, token: &Value) -> Option<Authenticated> {
+        self.auth_for(token, RESOURCE)
+    }
+
+    fn auth_for(&self, token: &Value, resource_arg: &str) -> Option<Authenticated> {
+        let hash = sha256(token.as_str().unwrap());
+        self.w.app.store.read(|r| Ok(authenticate_at(r, &hash, resource_arg, &resource)?)).unwrap()
+    }
+}
+
+fn register_in(w: &World, ip: Option<&str>, args: Value, now: f64) -> Value {
+    w.app.store.write(|wr| register_at(wr, ip, &args, now).map_err(anyhow::Error::from)).unwrap()
+}
+
+fn flow(name: &str, scope: &str) -> Flow {
+    flow_at(name, scope, now_ms())
+}
+
+/// The rows consent writes for the owner (mcpOAuth.ts:236-254): a grant, and a code for it.
+fn consented(w: &World, s: &Studio, client_id: &str, scope: &str, now: f64) -> String {
+    let owner = w.app.store.read(|r| r.get(Table::Members, &s.owner)).unwrap().unwrap();
+    let grant = w.put(
+        Table::McpGrants,
+        json!({ "clientId": client_id, "userId": owner["userId"], "memberId": s.owner, "workspaceId": s.ws,
+                "scope": scope, "resource": RESOURCE, "createdAt": now }),
+    );
+    let code = new_secret("atlas_code_");
+    w.put(
+        Table::McpCodes,
+        json!({ "codeHash": sha256(&code), "grantId": grant, "clientId": client_id, "redirectUri": REDIRECT,
+                "resource": RESOURCE, "challenge": challenge_of(VERIFIER), "expiresAt": now + 2.0 * MINUTE }),
+    );
+    code
+}
+
+fn flow_at(name: &str, scope: &str, now: f64) -> Flow {
+    let w = World::new(name);
+    let s = w.studio("Private knowledge");
+    let registered =
+        register_in(&w, None, json!({ "client_name": "Local test client", "redirect_uris": [REDIRECT] }), now);
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
+    let code = consented(&w, &s, &client_id, scope, now);
+    Flow { w, s, client_id, code }
+}
+
+fn invalid(error: &str) -> Value {
+    json!({ "error": error })
+}
+
+/// Every row of a table, as text.
+fn rows_text(w: &World, table: Table) -> String {
+    w.app
+        .store
+        .read(|r| Ok(crate::access::take(r.scan(table, &[], Order::Asc, None)?, 100, |_| true)))
+        .map(|rows| serde_json::to_string(&rows).unwrap())
+        .unwrap()
+}
+
+// TS: mcpOAuth.test.ts:101-123
+#[test]
+fn wrong_verifier_client_callback_or_audience_cannot_consume_an_authorization_code() {
+    let f = flow("oauth-code-bound", "read");
+    for change in [
+        json!({ "code_verifier": "b".repeat(43) }),
+        json!({ "client_id": "other-client" }),
+        json!({ "redirect_uri": format!("{REDIRECT}?other=1") }),
+        json!({ "resource": "https://other.test/api/mcp" }),
+    ] {
+        assert_eq!(f.exchange(change.clone()), invalid("invalid_grant"), "{change}");
+    }
+    let tokens = f.exchange(json!({}));
+    assert_eq!(
+        (&tokens["expires_in"], &tokens["scope"], &tokens["token_type"]),
+        (&json!(900), &json!("read"), &json!("Bearer"))
+    );
+    let p = f.auth(&tokens["access_token"]).unwrap();
+    assert_eq!(
+        (p.scope.as_str(), p.workspace_id.as_str(), p.member_id.as_str()),
+        ("read", f.s.ws.as_str(), f.s.owner.as_str())
+    );
+    assert!(p.agent.is_none());
+    assert!(f.auth_for(&tokens["access_token"], "https://other.test/api/mcp").is_none());
+    assert!(f.auth(&tokens["refresh_token"]).is_none());
+    let rows = format!("{}{}", rows_text(&f.w, Table::McpCodes), rows_text(&f.w, Table::McpTokens));
+    for secret in [f.code.as_str(), tokens["access_token"].as_str().unwrap(), tokens["refresh_token"].as_str().unwrap()]
+    {
+        assert!(!rows.contains(secret));
+    }
+}
+
+// TS: mcpOAuth.test.ts:125-137
+#[test]
+fn an_authorization_code_expires_and_a_reused_code_revokes_its_authorization() {
+    let f = flow("oauth-code-reuse", "read");
+    let tokens = f.exchange(json!({}));
+    assert!(f.auth(&tokens["access_token"]).is_some());
+    assert_eq!(f.exchange(json!({ "scope": "write" })), invalid("invalid_grant"));
+    assert!(f.auth(&tokens["access_token"]).is_none());
+    let expired = flow("oauth-code-expired", "read");
+    let code = expired.w.id_of(Table::McpCodes, &[("codeHash", json!(sha256(&expired.code)))]);
+    expired.w.patch(Table::McpCodes, &code, json!({ "expiresAt": now_ms() - 1.0 }));
+    assert_eq!(expired.exchange(json!({})), invalid("invalid_grant"));
+}
+
+// TS: mcpOAuth.test.ts:139-164
+#[test]
+fn refresh_rotation_binds_client_and_audience_refuses_more_scope_and_a_replay_revokes_newer_tokens() {
+    let f = flow("oauth-refresh", "read");
+    let first = f.exchange(json!({}));
+    let refresh = &first["refresh_token"];
+    assert_eq!(f.refresh(refresh, json!({ "client_id": "other-client" })), invalid("invalid_grant"));
+    assert_eq!(f.refresh(refresh, json!({ "resource": "https://other.test/api/mcp" })), invalid("invalid_grant"));
+    assert_eq!(f.refresh(refresh, json!({ "scope": "write" })), invalid("invalid_scope"));
+    let second = f.refresh(refresh, json!({}));
+    assert_ne!(second["access_token"], first["access_token"]);
+    assert_ne!(second["refresh_token"], first["refresh_token"]);
+    assert!(f.auth(&second["access_token"]).is_some());
+    assert_eq!(f.refresh(refresh, json!({ "scope": "write" })), invalid("invalid_grant"));
+    assert!(f.auth(&second["access_token"]).is_none());
+    assert_eq!(f.refresh(&second["refresh_token"], json!({})), invalid("invalid_grant"));
+}
+
+// TS: mcpOAuth.ts:470-474: a refresh keeps the family the code began.
+#[test]
+fn a_refresh_keeps_its_family_and_the_tokens_last_as_long_as_today() {
+    let now = now_ms();
+    let f = flow_at("oauth-family", "read", now);
+    let first = f.exchange_from(
+        None,
+        json!({ "grant_type": "authorization_code", "client_id": f.client_id, "code": f.code,
+        "redirect_uri": REDIRECT, "resource": RESOURCE, "code_verifier": VERIFIER }),
+        now,
+    );
+    let second = f.exchange_from(
+        None,
+        json!({ "grant_type": "refresh_token", "client_id": f.client_id,
+        "refresh_token": first["refresh_token"], "resource": RESOURCE }),
+        now,
+    );
+    let token = |t: &Value| f.w.first(Table::McpTokens, &[("tokenHash", json!(sha256(t.as_str().unwrap())))]).unwrap();
+    let family = token(&first["access_token"])["family"].clone();
+    assert!(family.as_str().is_some_and(|f| f.starts_with("family_")));
+    for t in [&first["refresh_token"], &second["access_token"], &second["refresh_token"]] {
+        assert_eq!(token(t)["family"], family);
+    }
+    assert_eq!(token(&second["access_token"])["expiresAt"].as_f64(), Some(now + 15.0 * MINUTE));
+    assert_eq!(token(&second["refresh_token"])["expiresAt"].as_f64(), Some(now + 30.0 * 86_400_000.0));
+    assert_eq!(token(&first["refresh_token"])["usedAt"].as_f64(), Some(now));
+}
+
+// TS: mcpOAuth.ts:411-436, the refusals before a grant is found.
+#[test]
+fn an_exchange_names_what_it_refuses() {
+    let f = flow("oauth-exchange-refusals", "read");
+    let now = now_ms();
+    assert_eq!(f.exchange_from(None, json!([]), now), invalid("invalid_request"));
+    assert_eq!(f.exchange_from(None, json!({ "client_id": f.client_id }), now), invalid("unsupported_grant_type"));
+    assert_eq!(
+        f.exchange_from(None, json!({ "client_id": f.client_id, "grant_type": "password", "resource": RESOURCE }), now),
+        invalid("unsupported_grant_type")
+    );
+    // An omitted resource or a trailing slash is this server's (RFC 8707).
+    assert_eq!(
+        f.exchange(json!({ "resource": format!("{RESOURCE}/"), "code": "atlas_code_short" })),
+        invalid("invalid_grant")
+    );
+    assert_eq!(f.exchange(json!({ "code_verifier": "a".repeat(42) })), invalid("invalid_grant"));
+    assert_eq!(f.exchange(json!({ "code_verifier": "a".repeat(129) })), invalid("invalid_grant"));
+    assert_eq!(f.exchange(json!({ "client_id": 7 })), invalid("invalid_grant"));
+    let tokens = f.exchange(json!({ "resource": null, "code_verifier": VERIFIER }));
+    assert_eq!(tokens["scope"], "read", "{tokens}");
+}
+
+// TS: mcpOAuth.test.ts:189-210
+#[test]
+fn client_registration_refuses_insecure_redirects_and_unsupported_public_client_settings() {
+    let w = World::new("oauth-register");
+    let now = now_ms();
+    for redirect in [
+        "javascript:alert(1)",
+        "http://remote.test/callback",
+        "http://localhost.remote.test/cb",
+        "https://client.test/cb#fragment",
+    ] {
+        assert_eq!(
+            register_in(&w, None, json!({ "redirect_uris": [redirect] }), now),
+            invalid("invalid_client_metadata"),
+            "{redirect}"
+        );
+    }
+    // A client that asks for a secret is registered as the public PKCE client Atlas issues.
+    let secret = register_in(
+        &w,
+        None,
+        json!({ "redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_post" }),
+        now,
+    );
+    assert!(secret["client_id"].as_str().unwrap().starts_with("atlas_client_"));
+    assert_eq!(secret["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        register_in(&w, None, json!({ "redirect_uris": [REDIRECT], "grant_types": ["implicit"] }), now),
+        invalid("invalid_client_metadata")
+    );
+}
+
+// TS: mcpOAuth.ts:367-409, each registration check and the reply.
+#[test]
+fn a_registration_is_checked_field_by_field_and_answers_what_was_kept() {
+    let w = World::new("oauth-register-fields");
+    let now = 1_900_000_000_123.0;
+    let refused = |args: Value| register_in(&w, None, args, now) == invalid("invalid_client_metadata");
+    assert!(refused(json!("not an object")));
+    assert!(refused(json!({})));
+    assert!(refused(json!({ "redirect_uris": [] })));
+    assert!(refused(json!({ "redirect_uris": vec![REDIRECT; 11] })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT, REDIRECT] })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT, 7] })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT], "token_endpoint_auth_method": null })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT], "response_types": ["token"] })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT], "grant_types": "authorization_code" })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT], "client_name": "a\u{7}b" })));
+    assert!(refused(json!({ "redirect_uris": [REDIRECT], "client_name": "é".repeat(201) })));
+    let ok = register_in(
+        &w,
+        None,
+        json!({ "redirect_uris": [REDIRECT, "https://client.test/cb"], "client_name": format!(" {} ", "n".repeat(150)),
+                "grant_types": ["refresh_token", "authorization_code"], "response_types": ["code"] }),
+        now,
+    );
+    let client_id = ok["client_id"].as_str().unwrap();
+    assert!(is_secret(client_id, "atlas_client_"), "{client_id}");
+    assert_eq!(
+        ok,
+        json!({ "client_id": client_id, "client_id_issued_at": 1_900_000_000, "client_name": "n".repeat(120),
+                "redirect_uris": [REDIRECT, "https://client.test/cb"], "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"] })
+    );
+    let row = w.first(Table::McpClients, &[("clientId", json!(client_id))]).unwrap();
+    assert_eq!((&row["name"], row["createdAt"].as_f64()), (&json!("n".repeat(120)), Some(now)));
+    let unnamed = register_in(&w, None, json!({ "redirect_uris": [REDIRECT], "client_name": 5 }), now);
+    assert_eq!(unnamed["client_name"], "MCP client");
+}
+
+/// mcpOAuth.test.ts:346 stray: a refresh for a client that does not exist.
+fn stray() -> Value {
+    json!({ "grant_type": "refresh_token", "client_id": "not-a-client",
+            "refresh_token": format!("atlas_refresh_{}", "a".repeat(43)), "resource": RESOURCE })
+}
+
+// TS: mcpOAuth.test.ts:353-371
+#[test]
+fn a_flood_of_bad_exchanges_from_one_address_does_not_block_another_address() {
+    let now = now_ms();
+    let f = flow_at("oauth-exchange-flood", "read", now);
+    let (attacker, honest) = (Some("198.51.100.9"), Some("203.0.113.20"));
+    for _ in 0..120 {
+        assert_eq!(f.exchange_from(attacker, stray(), now), invalid("invalid_grant"));
+    }
+    assert_eq!(f.exchange_from(attacker, stray(), now), invalid("temporarily_unavailable"));
+    // The same bad request from another address is still judged on its merits, and the real code works.
+    assert_eq!(f.exchange_from(honest, stray(), now), invalid("invalid_grant"));
+    let tokens = f.exchange_from(
+        honest,
+        json!({ "grant_type": "authorization_code", "client_id": f.client_id, "code": f.code, "redirect_uri": REDIRECT,
+                "resource": RESOURCE, "code_verifier": VERIFIER }),
+        now,
+    );
+    assert_eq!(tokens["scope"], "read");
+}
+
+// TS: mcpOAuth.test.ts:373-389
+#[test]
+fn a_flood_of_registrations_from_one_address_does_not_block_another_address() {
+    let now = now_ms();
+    let f = flow_at("oauth-register-flood", "read", now);
+    let body = json!({ "client_name": "Flood", "redirect_uris": [REDIRECT] });
+    for _ in 0..20 {
+        assert!(f.register(Some("198.51.100.9"), body.clone(), now).get("client_id").is_some());
+    }
+    assert_eq!(f.register(Some("198.51.100.9"), body.clone(), now), invalid("temporarily_unavailable"));
+    assert!(f.register(Some("203.0.113.20"), body.clone(), now).get("client_id").is_some());
+    // The allowance comes back slowly: sixty an hour, so one a minute.
+    let later = now + 61_000.0;
+    assert!(f.register(Some("198.51.100.9"), body.clone(), later).get("client_id").is_some());
+    assert_eq!(f.register(Some("198.51.100.9"), body, later), invalid("temporarily_unavailable"));
+}
+
+// TS: mcpOAuth.test.ts:391-403
+#[test]
+fn the_global_ceiling_applies_across_addresses_and_counts_every_caller() {
+    let now = now_ms();
+    // The fixture's registration (no address) is one of the 300 in the global bucket.
+    let f = flow_at("oauth-register-ceiling", "read", now);
+    let body = json!({ "client_name": "Spread", "redirect_uris": [REDIRECT] });
+    for i in 0..299 {
+        let ip = format!("10.0.{}.{}", i / 250, i % 250);
+        assert!(f.register(Some(&ip), body.clone(), now).get("client_id").is_some(), "{ip}");
+    }
+    assert_eq!(f.register(Some("10.9.9.9"), body, now), invalid("temporarily_unavailable"));
+}
+
+// TS: mcpOAuth.test.ts:405-423
+#[test]
+fn a_validated_exchange_is_also_limited_per_grant_so_changing_address_does_not_dodge_it() {
+    let now = now_ms();
+    let f = flow_at("oauth-grant-limit", "read", now);
+    // The code exchange is charged to the grant too.
+    let mut refresh = f.exchange_from(
+        None,
+        json!({ "grant_type": "authorization_code", "client_id": f.client_id, "code": f.code, "redirect_uri": REDIRECT,
+                "resource": RESOURCE, "code_verifier": VERIFIER }),
+        now,
+    )["refresh_token"]
+        .clone();
+    let next = |ip: String, refresh: &Value| {
+        f.exchange_from(
+            Some(&ip),
+            json!({ "grant_type": "refresh_token", "client_id": f.client_id, "refresh_token": refresh, "resource": RESOURCE }),
+            now,
+        )
+    };
+    for used in 2..=120 {
+        let tokens = next(format!("192.0.2.{}", used % 250), &refresh);
+        assert!(tokens.get("refresh_token").is_some(), "{used}: {tokens}");
+        refresh = tokens["refresh_token"].clone();
+    }
+    assert_eq!(next("192.0.2.200".into(), &refresh), invalid("temporarily_unavailable"));
+}
+
+// TS: mcpOAuth.test.ts:468-500, the job's half: each registration books its removal a day on, and the
+// removal takes only a registration nobody approved.
+#[test]
+fn each_registration_books_its_removal_and_the_removal_keeps_an_approved_client() {
+    let f = flow("oauth-expire", "read");
+    let stranger = f.register(None, json!({ "client_name": "Stranger", "redirect_uris": [REDIRECT] }), now_ms());
+    let stranger = stranger["client_id"].as_str().unwrap().to_owned();
+    let jobs =
+        f.w.app
+            .store
+            .read(|r| Ok(crate::access::take(r.scan(Table::ScheduledFunctions, &[], Order::Asc, None)?, 100, |_| true)))
+            .unwrap();
+    let pending: Vec<&Doc> =
+        jobs.iter().filter(|j| j["name"] == "mcpOAuth:expireClient" && j["state"]["kind"] == "pending").collect();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1]["args"], json!([{ "clientId": stranger }]));
+    let due = pending[1]["scheduledTime"].as_f64().unwrap() - now_ms();
+    assert!(due > CLIENT_TTL - 60_000.0 && due <= CLIENT_TTL, "{due}");
+    for client_id in [&stranger, &f.client_id] {
+        f.w.app
+            .store
+            .write(|w| expire_client(&f.w.app, w, json!({ "clientId": client_id })).map_err(anyhow::Error::from))
+            .unwrap();
+    }
+    let left =
+        f.w.app
+            .store
+            .read(|r| Ok(crate::access::take(r.scan(Table::McpClients, &[], Order::Asc, None)?, 10, |_| true)))
+            .unwrap();
+    assert_eq!(left.iter().map(|c| c["clientId"].clone()).collect::<Vec<_>>(), [json!(f.client_id)]);
+    // A client already gone is nothing to remove.
+    f.w.app
+        .store
+        .write(|w| expire_client(&f.w.app, w, json!({ "clientId": stranger })).map_err(anyhow::Error::from))
+        .unwrap();
+}
+
+// TS: mcpOAuth.ts:325-347, an agent connection: its key's hash and its name.
+#[test]
+fn a_connection_approved_as_an_agent_authenticates_as_its_key() {
+    let (c, key_id, key_hash) = agent_grant("oauth-auth-agent");
+    let auth = |w: &World| w.app.store.read(|r| Ok(authenticate_at(r, &c.token_hash, RESOURCE, &resource)?)).unwrap();
+    let a = auth(&c.w).unwrap();
+    let agent = a.agent.unwrap();
+    assert_eq!((agent.name.as_str(), agent.token_hash.as_str()), ("Scout", key_hash.as_str()));
+    assert_eq!(
+        (a.grant_id.as_str(), a.member_id.as_str(), a.token_hash.as_str()),
+        (c.grant.as_str(), c.s.owner.as_str(), c.token_hash.as_str())
+    );
+    // `agentName ?? key.label`
+    // A null patch removes the field.
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "agentName": null }));
+    assert_eq!(auth(&c.w).unwrap().agent.unwrap().name, "Scout");
+    c.w.patch(Table::ApiKeys, &key_id, json!({ "label": "Renamed" }));
+    assert_eq!(auth(&c.w).unwrap().agent.unwrap().name, "Renamed");
+    // The key must be live and in the grant's workspace; a person's principal is never the fallback.
+    let other = c.w.studio("Other");
+    c.w.patch(Table::ApiKeys, &key_id, json!({ "workspaceId": other.ws }));
+    assert!(auth(&c.w).is_none());
+    c.w.patch(Table::ApiKeys, &key_id, json!({ "workspaceId": c.s.ws, "revoked": true }));
+    assert!(auth(&c.w).is_none());
+    // Another resource than the configured one names nothing.
+    c.w.patch(Table::ApiKeys, &key_id, json!({ "revoked": false }));
+    assert!(c
+        .w
+        .app
+        .store
+        .read(|r| Ok(authenticate_at(r, &c.token_hash, "https://other.test/api/mcp", &resource)?))
+        .unwrap()
+        .is_none());
+    assert!(c.w.app.store.read(|r| Ok(authenticate(r, &c.token_hash, RESOURCE)?)).unwrap().is_some());
+}
+
 /// A request to the MCP paths, as a client on another address sends it.
 fn mcp_get(path: &str) -> axum::extract::Request {
     axum::http::Request::builder().uri(path).header("host", "evil.example").body(axum::body::Body::empty()).unwrap()
@@ -901,4 +1356,101 @@ async fn the_mcp_paths_answer_at_the_configured_origin_and_refuse_without_one() 
     assert_eq!(metadata["authorization_servers"], json!(["http://127.0.0.1:5173"]));
     let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-authorization-server"), &dev).await;
     assert_eq!(body_of(res).await["issuer"], "http://127.0.0.1:5173");
+}
+
+fn mcp_post(path: &str, content_type: &str, body: String, headers: &[(&str, &str)]) -> axum::extract::Request {
+    let mut req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", "evil.example")
+        .header("content-type", content_type);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.body(axum::body::Body::from(body)).unwrap()
+}
+
+/// A JSON-RPC call to /api/mcp with a bearer token, as mcpIntegration.test.ts:27 `mcp` sends it.
+fn mcp_rpc(bearer: &str, method: &str, params: Value) -> axum::extract::Request {
+    let mut params = params;
+    params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": krnl_mcp::MCP_VERSION,
+                              "io.modelcontextprotocol/clientCapabilities": {} });
+    let name = params.get("name").and_then(Value::as_str).map(str::to_owned);
+    let bearer = format!("Bearer {bearer}");
+    let mut headers = vec![
+        ("authorization", bearer.as_str()),
+        ("accept", "application/json, text/event-stream"),
+        ("mcp-protocol-version", krnl_mcp::MCP_VERSION),
+        ("mcp-method", method),
+    ];
+    if let Some(name) = &name {
+        headers.push(("mcp-name", name.as_str()));
+    }
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    mcp_post("/api/mcp", "application/json", body, &headers)
+}
+
+// TS: mcp.ts:209-243 through handler.ts:310-329: a registration answers 201 and an exchange 200, a refused
+// one 400, and the access token then speaks for the person until the grant is revoked.
+#[tokio::test]
+async fn a_client_registers_and_exchanges_over_http_and_its_token_speaks_for_the_person() {
+    use crate::functions::agent_dispatch::serve_mcp;
+    use mcp_config::process_env;
+    let w = World::new("oauth-http");
+    let s = w.studio("KRNL");
+    let register = json!({ "client_name": "HTTP client", "redirect_uris": [REDIRECT] }).to_string();
+    let res =
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register, &[]), &process_env).await;
+    assert_eq!(res.status(), 201);
+    let client = body_of(res).await;
+    let client_id = client["client_id"].as_str().unwrap().to_owned();
+    assert_eq!(client["client_name"], "HTTP client");
+    let code = consented(&w, &s, &client_id, "read", now_ms());
+    let form = format!(
+        "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&resource={RESOURCE}&code_verifier={VERIFIER}"
+    );
+    let token = |form: String| {
+        serve_mcp(
+            w.app.clone(),
+            mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", form, &[]),
+            &process_env,
+        )
+    };
+    let res = token(form.clone()).await;
+    assert_eq!(res.status(), 200);
+    let tokens = body_of(res).await;
+    assert_eq!((&tokens["scope"], &tokens["expires_in"]), (&json!("read"), &json!(900)));
+    let res = token(form).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_of(res).await, invalid("invalid_grant"));
+    // The reused code revoked its grant: a new one is needed.
+    let code = consented(&w, &s, &client_id, "read", now_ms());
+    let form = format!(
+        "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&code_verifier={VERIFIER}"
+    );
+    let tokens = body_of(token(form).await).await;
+    let refresh = format!(
+        "grant_type=refresh_token&client_id={client_id}&refresh_token={}&resource={RESOURCE}/",
+        tokens["refresh_token"].as_str().unwrap()
+    );
+    let res = token(refresh).await;
+    assert_eq!(res.status(), 200);
+    let tokens = body_of(res).await;
+    let access = tokens["access_token"].as_str().unwrap().to_owned();
+
+    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({})), &process_env).await;
+    assert_eq!(res.status(), 200);
+    let listed = body_of(res).await;
+    let names: Vec<&str> =
+        listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for name in ["search", "fetch", "knowledge_search", "doc_read"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    for name in ["doc_write", "post", "checkin", "db_import_sheet"] {
+        assert!(!names.contains(&name), "{name}");
+    }
+    let grant = w.first(Table::McpTokens, &[("tokenHash", json!(sha256(&access)))]).unwrap()["grantId"].clone();
+    w.patch(Table::McpGrants, grant.as_str().unwrap(), json!({ "revokedAt": now_ms() }));
+    let res = serve_mcp(w.app.clone(), mcp_rpc(&access, "tools/list", json!({})), &process_env).await;
+    assert_eq!(res.status(), 401);
 }

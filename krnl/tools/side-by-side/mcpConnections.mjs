@@ -1,11 +1,23 @@
-/* Stored MCP connection management (mcpOAuth.ts:520-598). There is no native consent/exchange
-   endpoint, so positive stored-grant fixtures live in mcp_oauth/tests.rs. These public calls compare
+/* Stored MCP connection management (mcpOAuth.ts:520-598), and the sign-in endpoints (handler.ts:307-309,
+   mcp.ts:204-245). Positive stored-grant fixtures live in mcp_oauth/tests.rs. These public calls compare
    the empty account, missing-connection refusals, pagination validation and batch bounds without
-   creating registrations, credentials, OAuth sessions or runner work. */
-import { by, m, missing, q, signIn } from './lib.mjs';
+   creating registrations, credentials, OAuth sessions or runner work.
+
+   The verify instance serves http://127.0.0.1, so its MCP origin is not configured (mcpConfig.ts wants
+   HTTPS) and each sign-in endpoint answers 503 "Remote MCP is not configured" before it reads the
+   request; the core, started here with no ATLAS_PUBLIC_URL or ATLAS_MCP_DEV_ORIGIN, must refuse the same
+   way, whatever Host it is called at (KOB-187 M1, M2). A registration and an exchange that would
+   succeed on a configured origin are covered by mcp_oauth/tests.rs. */
+import { by, http, m, missing, q, signIn } from './lib.mjs';
 
 const absent = missing(10106);
 const list = (opts) => q('mcpOAuth:list', () => ({ paginationOpts: opts }));
+/** One request to a sign-in endpoint, with the headers that come with its answer. */
+const endpoint = (fn, url, { method = 'GET', headers, body } = {}) =>
+  http(fn, () => ({ url, method, ...(headers ? { headers } : {}), ...(body === undefined ? {} : { body }), compare: ['content-type', 'cache-control'] }));
+const REDIRECT = 'http://127.0.0.1:45678/callback';
+const form = (fields) => new URLSearchParams(fields).toString();
+const FORM = { 'content-type': 'application/x-www-form-urlencoded' };
 export default [
   // Someone who has not signed in yet: requireUser refuses each, after the arguments are checked.
   by('mcanon', list({ numItems: 20, cursor: null })),
@@ -28,4 +40,25 @@ export default [
   by('mcother', list({ numItems: 20, cursor: null })),
   by('mcother', m('mcpOAuth:revoke', () => ({ grantId: absent }))),
   by('mcother', m('mcpOAuth:revokeMany', () => ({ grantIds: [absent] }))),
+  // The sign-in endpoints, on an origin that is not configured.
+  endpoint('mcpOAuth:metadata', '/.well-known/oauth-authorization-server'),
+  endpoint('mcpOAuth:metadata', '/.well-known/oauth-protected-resource'),
+  endpoint('mcpOAuth:metadata', '/.well-known/oauth-protected-resource/api/mcp'),
+  endpoint('mcpOAuth:register', '/api/mcp/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Side client', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+  }),
+  endpoint('mcpOAuth:register', '/api/mcp/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' }),
+  endpoint('mcpOAuth:exchange', '/api/mcp/token', {
+    method: 'POST',
+    headers: FORM,
+    body: form({ grant_type: 'authorization_code', client_id: 'atlas_client_none', code: 'atlas_code_none', redirect_uri: REDIRECT, code_verifier: 'a'.repeat(43) }),
+  }),
+  endpoint('mcpOAuth:exchange', '/api/mcp/token', {
+    method: 'POST',
+    headers: FORM,
+    body: form({ grant_type: 'refresh_token', client_id: 'atlas_client_none', refresh_token: 'atlas_refresh_none' }),
+  }),
+  endpoint('mcpOAuth:exchange', '/api/mcp/token', { method: 'POST', headers: FORM, body: form({ grant_type: 'password' }) }),
 ];

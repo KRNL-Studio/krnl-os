@@ -528,7 +528,49 @@ impl Agents {
     }
 }
 
-impl krnl_mcp::Backend for Agents {
+/// The MCP server's backend: OAuth connections first, then agent keys, as handler.ts:310-357 serves them.
+struct Connections {
+    agents: Agents,
+    /// mcpResource(), from the configuration this request is served with.
+    resource: String,
+    /// The caller's network address, which registration and exchanges are charged to. TS: handler.ts:267
+    client_ip: Option<String>,
+}
+
+impl Connections {
+    /// `f` in a read transaction off the async threads; a failure is logged and is `Err`.
+    async fn read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&krnl_store::Read) -> krnl_core::AppResult<T> + Send + 'static,
+    ) -> Result<T, ()> {
+        let app = self.agents.app.clone();
+        match tokio::task::spawn_blocking(move || app.store.read(|r| Ok(f(r)))).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(e))) => {
+                tracing::error!("MCP: authenticating: {e}");
+                Err(())
+            }
+            Ok(Err(e)) => {
+                tracing::error!("MCP: authenticating: {e:#}");
+                Err(())
+            }
+            Err(e) => {
+                tracing::error!("MCP: authenticating: {e}");
+                Err(())
+            }
+        }
+    }
+}
+
+impl Connections {
+    /// A person's tool call through their own connection. TS: handler.ts:340-356
+    async fn person(&self, _token_hash: &str, _action: &str, _args: Map<String, Value>) -> Result<Value, CallError> {
+        let what = AppError::Unported("agentApi:remoteRead and remoteCall");
+        Err(CallError { code: Some("unported".into()), message: what.to_string() })
+    }
+}
+
+impl krnl_mcp::Backend for Connections {
     fn authenticate(
         &self,
         token: &str,
@@ -537,10 +579,35 @@ impl krnl_mcp::Backend for Agents {
         let token_hash = sha256_hex(token);
         let named = header_text(headers, "x-atlas-agent").unwrap_or_default();
         async move {
-            // OAuth connections come first today (mcpOAuth:authenticate); the store keeps none yet, so a
-            // token can only be an agent key.
+            let (hash, resource) = (token_hash.clone(), self.resource.clone());
+            let connection = self.read(move |r| super::mcp_oauth::authenticate(r, &hash, &resource)).await.ok()?;
+            if let Some(c) = connection {
+                // A connection approved as an agent speaks as that agent, with the key made for it.
+                if let Some(agent) = c.agent {
+                    return Some(Principal::Agent {
+                        token_hash: agent.token_hash,
+                        agent: agent.name,
+                        grant_token_hash: Some(token_hash),
+                    });
+                }
+                // authenticate's validator: the scope is read or write.
+                let scope = match c.scope.as_str() {
+                    "read" => krnl_mcp::Scope::Read,
+                    "write" => krnl_mcp::Scope::Write,
+                    _ => return None,
+                };
+                return Some(Principal::OAuth {
+                    grant_id: c.grant_id,
+                    scope,
+                    member_id: c.member_id,
+                    workspace_id: c.workspace_id,
+                    // authenticate answers the hash it was asked about.
+                    token_hash: c.token_hash,
+                });
+            }
+            // Not an OAuth token: an agent key works too, so a bot with no browser can connect.
             let hash = token_hash.clone();
-            let label = self.read(move |r| agent_api::agent_key_label(r, &hash)).await?;
+            let label = self.agents.read(move |r| agent_api::agent_key_label(r, &hash)).await?;
             let named = js_slice(js_trim(&named), 60).to_owned();
             let agent = if !named.is_empty() && !named.contains(['<', '>', '\n']) { named } else { label };
             Some(Principal::Agent { token_hash, agent, grant_token_hash: None })
@@ -548,18 +615,45 @@ impl krnl_mcp::Backend for Agents {
     }
 
     async fn call(&self, principal: &Principal, action: &str, args: Map<String, Value>) -> Result<Value, CallError> {
+        if let Principal::OAuth { token_hash, .. } = principal {
+            return self.person(token_hash, action, args).await;
+        }
         // The agent API decides everything an agent may do, with its own limits.
         if action == "search" || action == "fetch" {
-            self.knowledge_pair(principal, action, &args).await
+            self.agents.knowledge_pair(principal, action, &args).await
         } else {
-            self.dispatch(principal, action, args).await
+            self.agents.dispatch(principal, action, args).await
         }
     }
 
-    async fn oauth(&self, _operation: OAuthOperation, _args: Map<String, Value>) -> Result<Value, ()> {
-        // People connect over OAuth to the hosted app; this device's MCP server serves agent keys only
-        // until mcpOAuth is ported, so registering or exchanging is refused.
-        Err(())
+    async fn oauth(&self, operation: OAuthOperation, args: Map<String, Value>) -> Result<Value, ()> {
+        let app = self.agents.app.clone();
+        let (client_ip, resource) = (self.client_ip.clone(), self.resource.clone());
+        let args = Value::Object(args);
+        let ran = tokio::task::spawn_blocking(move || {
+            let (value, writes) = app.store.write_tracked(|w| {
+                match operation {
+                    OAuthOperation::Register => super::mcp_oauth::register(w, client_ip.as_deref(), &args),
+                    OAuthOperation::Exchange => super::mcp_oauth::exchange(w, client_ip.as_deref(), &args, &resource),
+                }
+                .map_err(anyhow::Error::from)
+            })?;
+            // A registration books its own removal a day on.
+            crate::scheduler::announce(&app, &writes);
+            Ok::<_, anyhow::Error>(value)
+        })
+        .await;
+        match ran {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => {
+                tracing::error!("MCP: {operation:?}: {e:#}");
+                Err(())
+            }
+            Err(e) => {
+                tracing::error!("MCP: {operation:?}: {e}");
+                Err(())
+            }
+        }
     }
 }
 
@@ -577,7 +671,12 @@ pub(super) async fn serve_mcp(app: Arc<App>, req: Request, env: &super::mcp_conf
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return res;
     };
-    let backend = Agents { app };
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let backend = Connections {
+        agents: Agents { app },
+        resource: format!("{origin}/api/mcp"),
+        client_ip: crate::pair::client_address(peer),
+    };
     let deps = krnl_mcp::Deps {
         origin: &origin,
         tools: krnl_mcp::remote_tools(),

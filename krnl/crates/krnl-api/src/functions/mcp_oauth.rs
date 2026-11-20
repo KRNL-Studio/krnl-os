@@ -1,20 +1,30 @@
-//! OAuth connections to the MCP server (hub/convex/mcpOAuth.ts). For now only the checks other
-//! modules ask of a connection's token and the management of stored connections. Consent, exchange
-//! and refresh are not ported yet.
+//! OAuth connections to the MCP server (hub/convex/mcpOAuth.ts): a client registers, a person
+//! consents, the client exchanges the code (PKCE) and refreshes it, and every request checks the
+//! connection again. Consent is not ported yet.
 
+use std::collections::BTreeSet;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg, optional, required};
-use super::js::{js_slice, js_trim, truthy};
+use super::database_form_limits::{
+    limit, MCP_EXCHANGE, MCP_EXCHANGE_ALL, MCP_GRANT_EXCHANGE, MCP_REGISTER, MCP_REGISTER_ALL,
+};
+use super::js::{js_len, js_slice, js_trim, truthy};
+use super::keys::{caller_key, new_secret, sha256};
 use super::many::each_once;
-use super::mcp_config;
-use super::{fields, now_ms, str_of, Functions, Run};
+use super::mcp_config::{self, known_scopes, same_resource, valid_redirect};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for};
 use crate::rpc::{Ctx, Reply};
+use crate::App;
 
 pub const FUNCTIONS: Functions = &[
     ("mcpOAuth:existingAgent", Run::Query(existing_agent)),
@@ -22,6 +32,8 @@ pub const FUNCTIONS: Functions = &[
     ("mcpOAuth:revoke", Run::Mutation(revoke)),
     ("mcpOAuth:revokeMany", Run::Mutation(revoke_many)),
 ];
+
+pub const JOBS: Jobs = &[("mcpOAuth:expireClient", Job::Mutation(expire_client))];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -236,12 +248,7 @@ fn live_grant(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<Strin
     let Some(token) = unique_in(r, &Index::get(Table::McpTokens, "by_tokenHash")?.eq("tokenHash", token_hash))? else {
         return Ok(None);
     };
-    if str_of(&token, "kind") != "access"
-        || token.contains_key("revokedAt")
-        // Today's schema makes expiresAt a number, which the core's store does not check.
-        // Any other value counts as expired rather than being coerced as JavaScript would.
-        || token.get("expiresAt").is_some_and(|at| at.as_f64().is_none_or(|at| at <= now_ms()))
-    {
+    if str_of(&token, "kind") != "access" || token.contains_key("revokedAt") || expired(&token, now_ms()) {
         return Ok(None);
     }
     let Some(grant) = r.get(Table::McpGrants, str_of(&token, "grantId"))? else { return Ok(None) };
@@ -325,6 +332,338 @@ fn current_grant_member(r: &Read, grant: &Doc) -> AppResult<Option<Doc>> {
         return Ok(None);
     }
     Ok(Some(member))
+}
+
+/// `limiter` in mcpOAuth.ts:30 times the minute it counts in.
+const MINUTE: f64 = 60_000.0;
+
+/// A client that nobody has approved is a stranger's registration, so it lapses after a day: the connect
+/// screen refuses it, and `expireClient` removes it. Once someone has approved it, it stays.
+/// TS: mcpOAuth.ts:65
+const CLIENT_TTL: f64 = 24.0 * 60.0 * MINUTE;
+
+/// The answer the OAuth endpoints relay when they refuse: `{ error }`.
+fn refused(error: &str) -> AppResult<Value> {
+    Ok(json!({ "error": error }))
+}
+
+/// `typeof args[key] === 'string' ? args[key] : ''`. TS: mcpOAuth.ts:22 text
+fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `/^${prefix}[A-Za-z0-9_-]{43}$/`: the shape `newSecret(prefix)` gives a secret.
+fn is_secret(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 43 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+/// `/^[A-Za-z0-9._~-]{43,128}$/`: an RFC 7636 code verifier.
+fn is_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
+/// A code's or token's `expiresAt <= Date.now()`. A missing one is not expired, as undefined <= now is
+/// false; today's schema makes it a number, which the core's store does not check, so any other value
+/// counts as expired rather than being coerced as JavaScript would.
+fn expired(d: &Doc, now: f64) -> bool {
+    d.get("expiresAt").is_some_and(|at| at.as_f64().is_none_or(|at| at <= now))
+}
+
+/// The scope a token request names must be the grant's: none, or the same one. TS: mcpOAuth.ts:52 sameScope
+fn same_scope(args: &Map<String, Value>, scope: &str) -> bool {
+    match args.get("scope") {
+        None => true,
+        // TS: requestedScopes is knownScopes (mcpOAuth.ts:46).
+        Some(Value::String(s)) => known_scopes(Some(s))
+            .is_some_and(|requested| (if requested.contains("write") { "write" } else { "read" }) == scope),
+        Some(_) => false,
+    }
+}
+
+/// TS: mcpOAuth.ts:66 hasGrant
+fn has_grant(r: &Read, client_id: &str) -> AppResult<bool> {
+    let range = Index::get(Table::McpGrants, "by_clientId")?.eq("clientId", client_id);
+    Ok(!crate::access::take(r.walk(&range, Order::Asc, None)?, 1, |_| true).is_empty())
+}
+
+/// Removes a registration nobody approved within a day. One that has a grant stays.
+/// TS: mcpOAuth.ts:117 expireClient
+fn expire_client(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let ExpireArgs { client_id } = args(a)?;
+    if let Some(client) = client_for(w, &client_id)? {
+        if !has_grant(w, &client_id)? {
+            w.delete(Table::McpClients, str_of(&client, "_id"))?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpireArgs {
+    client_id: String,
+}
+
+/// Registers a public client (RFC 7591), charged to the caller's address and to every caller together.
+/// TS: mcpOAuth.ts:367 register
+pub(crate) fn register(w: &Write, client_ip: Option<&str>, args: &Value) -> AppResult<Value> {
+    register_at(w, client_ip, args, now_ms())
+}
+
+/// `register` at the time `now`, which the limiter and the row read.
+fn register_at(w: &Write, client_ip: Option<&str>, args: &Value, now: f64) -> AppResult<Value> {
+    let key = caller_key(client_ip);
+    if limit(w, &MCP_REGISTER, &key, 1.0, now)?.is_err() || limit(w, &MCP_REGISTER_ALL, "", 1.0, now)?.is_err() {
+        return refused("temporarily_unavailable");
+    }
+    let Some(args) = args.as_object() else { return refused("invalid_client_metadata") };
+    let grants = args.get("grant_types");
+    let responses = args.get("response_types");
+    let Some(redirects) = args.get("redirect_uris").and_then(Value::as_array) else {
+        return refused("invalid_client_metadata");
+    };
+    if redirects.is_empty()
+        || redirects.len() > 10
+        || !redirects.iter().all(|r| r.as_str().is_some_and(valid_redirect))
+        || redirects.iter().filter_map(Value::as_str).collect::<BTreeSet<_>>().len() != redirects.len()
+        // Every client is public with PKCE. A requested secret-based method is answered with
+        // "none" (RFC 7591 lets the server choose), which clients then use.
+        || args.get("token_endpoint_auth_method").is_some_and(|m| !m.is_string())
+        || grants.is_some_and(|g| !g.as_array().is_some_and(|g| g.iter().any(|v| v == "authorization_code")))
+        || responses.is_some_and(|r| !r.as_array().is_some_and(|r| r.iter().any(|v| v == "code")))
+    {
+        return refused("invalid_client_metadata");
+    }
+    // Display only the client's name and exact callback host; no arbitrary logos/URLs are fetched.
+    let raw_name = js_trim(text(args, "client_name"));
+    if js_len(raw_name) > 200 || raw_name.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
+        return refused("invalid_client_metadata");
+    }
+    let client_id = new_secret("atlas_client_");
+    let name = match js_slice(raw_name, 120) {
+        "" => "MCP client",
+        name => name,
+    };
+    w.insert(
+        Table::McpClients,
+        fields(json!({ "clientId": client_id, "name": name, "redirectUris": redirects, "createdAt": now })),
+    )?;
+    crate::scheduler::run_after(w, CLIENT_TTL, "mcpOAuth:expireClient", json!({ "clientId": client_id }))?;
+    Ok(json!({
+        "client_id": client_id,
+        "client_id_issued_at": (now / 1000.0).floor() as i64,
+        "client_name": name,
+        "redirect_uris": redirects,
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+    }))
+}
+
+/// Exchanges an authorization code (with its PKCE verifier) or a refresh token for a new access and
+/// refresh token. A code or refresh token used twice revokes its whole grant. `resource` is
+/// mcpResource(), from the configuration the request was served with. TS: mcpOAuth.ts:411 exchange
+pub(crate) fn exchange(w: &Write, client_ip: Option<&str>, args: &Value, resource: &str) -> AppResult<Value> {
+    exchange_at(w, client_ip, args, now_ms(), &|| Ok(resource.to_owned()))
+}
+
+/// `exchange` at the time `now`, with mcpResource given.
+fn exchange_at(
+    w: &Write,
+    client_ip: Option<&str>,
+    args: &Value,
+    now: f64,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> AppResult<Value> {
+    let key = caller_key(client_ip);
+    if limit(w, &MCP_EXCHANGE, &key, 1.0, now)?.is_err() || limit(w, &MCP_EXCHANGE_ALL, "", 1.0, now)?.is_err() {
+        return refused("temporarily_unavailable");
+    }
+    let Some(args) = args.as_object() else { return refused("invalid_request") };
+    let client_id = text(args, "client_id");
+    if client_id.is_empty()
+        || client_for(w, client_id)?.is_none()
+        || !same_resource(Some(text(args, "resource")), &mcp_resource()?)
+    {
+        return refused("invalid_grant");
+    }
+    let resource = json!(mcp_resource()?);
+    let client = json!(client_id);
+    let grant_id: String;
+    let mut family = json!(new_secret("family_"));
+    match args.get("grant_type") {
+        Some(t) if t == "authorization_code" => {
+            let verifier = text(args, "code_verifier");
+            let code = text(args, "code");
+            if !is_verifier(verifier) || !is_secret(code, "atlas_code_") {
+                return refused("invalid_grant");
+            }
+            let hash = sha256(code);
+            let authorization =
+                unique_in(w, &Index::get(Table::McpCodes, "by_codeHash")?.eq("codeHash", hash.as_str()))?;
+            let challenge = json!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
+            let Some(authorization) = authorization.filter(|a| {
+                !expired(a, now)
+                    && a.get("clientId") == Some(&client)
+                    && a.get("redirectUri") == args.get("redirect_uri")
+                    && a.get("resource") == Some(&resource)
+                    && a.get("challenge") == Some(&challenge)
+            }) else {
+                return refused("invalid_grant");
+            };
+            let grant = w.get(Table::McpGrants, str_of(&authorization, "grantId"))?;
+            let Some(grant) = grant.filter(|g| !g.contains_key("revokedAt")) else { return refused("invalid_grant") };
+            if current_grant_member(w, &grant)?.is_none() {
+                return refused("invalid_grant");
+            }
+            if authorization.contains_key("usedAt") {
+                w.patch(Table::McpGrants, str_of(&authorization, "grantId"), fields(json!({ "revokedAt": now })))?;
+                return refused("invalid_grant");
+            }
+            if !same_scope(args, str_of(&grant, "scope")) {
+                return refused("invalid_scope");
+            }
+            // Checked before the code is spent, so a rate-limited exchange can be retried with the same code.
+            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now)?.is_err() {
+                return refused("temporarily_unavailable");
+            }
+            w.patch(Table::McpCodes, str_of(&authorization, "_id"), fields(json!({ "usedAt": now })))?;
+            grant_id = str_of(&authorization, "grantId").to_owned();
+        }
+        Some(t) if t == "refresh_token" => {
+            let refresh = text(args, "refresh_token");
+            if !is_secret(refresh, "atlas_refresh_") {
+                return refused("invalid_grant");
+            }
+            let hash = sha256(refresh);
+            let token = unique_in(w, &Index::get(Table::McpTokens, "by_tokenHash")?.eq("tokenHash", hash.as_str()))?;
+            let Some(token) =
+                token.filter(|t| str_of(t, "kind") == "refresh" && !expired(t, now) && !t.contains_key("revokedAt"))
+            else {
+                return refused("invalid_grant");
+            };
+            let grant = w.get(Table::McpGrants, str_of(&token, "grantId"))?;
+            let Some(grant) = grant.filter(|g| {
+                g.get("clientId") == Some(&client)
+                    && g.get("resource") == Some(&resource)
+                    && !g.contains_key("revokedAt")
+            }) else {
+                return refused("invalid_grant");
+            };
+            // A replay invalidates the whole authorization, including its newer access/refresh tokens.
+            if token.contains_key("usedAt") {
+                w.patch(Table::McpGrants, str_of(&grant, "_id"), fields(json!({ "revokedAt": now })))?;
+                return refused("invalid_grant");
+            }
+            if !same_scope(args, str_of(&grant, "scope")) {
+                return refused("invalid_scope");
+            }
+            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now)?.is_err() {
+                return refused("temporarily_unavailable");
+            }
+            w.patch(Table::McpTokens, str_of(&token, "_id"), fields(json!({ "usedAt": now })))?;
+            grant_id = str_of(&token, "grantId").to_owned();
+            family = token.get("family").cloned().unwrap_or(Value::Null);
+        }
+        _ => return refused("unsupported_grant_type"),
+    }
+    let grant = w.get(Table::McpGrants, &grant_id)?;
+    let Some(grant) = grant.filter(|g| {
+        !g.contains_key("revokedAt") && g.get("clientId") == Some(&client) && g.get("resource") == Some(&resource)
+    }) else {
+        return refused("invalid_grant");
+    };
+    if current_grant_member(w, &grant)?.is_none() {
+        return refused("invalid_grant");
+    }
+    let access = new_secret("atlas_mcp_");
+    let refresh = new_secret("atlas_refresh_");
+    for (secret, kind, expires_at) in
+        [(&access, "access", now + 15.0 * MINUTE), (&refresh, "refresh", now + 30.0 * 86_400_000.0)]
+    {
+        let mut token =
+            fields(json!({ "tokenHash": sha256(secret), "grantId": grant_id, "kind": kind, "expiresAt": expires_at }));
+        // `{ …, family }` leaves out a family that is undefined.
+        if !family.is_null() {
+            token.insert("family".into(), family.clone());
+        }
+        w.insert(Table::McpTokens, token)?;
+    }
+    Ok(json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": 15 * 60,
+        "refresh_token": refresh,
+        "scope": grant.get("scope"),
+    }))
+}
+
+/// Who a live OAuth access token is, as handler.ts asks for each MCP request. TS: mcpOAuth.ts:327 returns
+pub(crate) struct Authenticated {
+    pub grant_id: String,
+    pub scope: String,
+    pub workspace_id: String,
+    pub member_id: String,
+    pub token_hash: String,
+    /// Approved as an agent: speak as it, by its key's hash.
+    pub agent: Option<AgentKey>,
+}
+
+/// The agent a connection was approved as, and the hash of the key made for it.
+pub(crate) struct AgentKey {
+    pub name: String,
+    pub token_hash: String,
+}
+
+/// TS: mcpOAuth.ts:325 authenticate. `resource` is the one handler.ts passes: mcpResource().
+pub(crate) fn authenticate(r: &Read, token_hash: &str, resource: &str) -> AppResult<Option<Authenticated>> {
+    authenticate_at(r, token_hash, resource, &|| Ok(resource.to_owned()))
+}
+
+/// `authenticate` with mcpResource given.
+fn authenticate_at(
+    r: &Read,
+    token_hash: &str,
+    resource: &str,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> AppResult<Option<Authenticated>> {
+    if resource != mcp_resource()? {
+        return Ok(None);
+    }
+    if let Some((grant, member)) = live_grant(r, token_hash, mcp_resource)?.filter(|(g, _)| truthy(g.get("agentKeyId")))
+    {
+        let key = r.get(Table::ApiKeys, str_of(&grant, "agentKeyId"))?;
+        let Some(key) = key.filter(|k| !truthy(k.get("revoked")) && k.get("workspaceId") == grant.get("workspaceId"))
+        else {
+            return Ok(None);
+        };
+        // `grant.agentName ?? key.label`
+        let name = grant.get("agentName").filter(|n| !n.is_null()).or(key.get("label"));
+        let (Some(Value::String(name)), Some(Value::String(key_hash))) = (name, key.get("tokenHash")) else {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "mcpOAuth:authenticate: the agent's name or key is not text"
+            )));
+        };
+        return Ok(Some(Authenticated {
+            grant_id: str_of(&grant, "_id").to_owned(),
+            scope: str_of(&grant, "scope").to_owned(),
+            workspace_id: str_of(&grant, "workspaceId").to_owned(),
+            member_id: str_of(&member, "_id").to_owned(),
+            token_hash: token_hash.to_owned(),
+            agent: Some(AgentKey { name: name.clone(), token_hash: key_hash.clone() }),
+        }));
+    }
+    Ok(principal_at(r, token_hash, mcp_resource)?.map(|p| Authenticated {
+        grant_id: p.grant_id,
+        scope: p.scope,
+        workspace_id: p.workspace_id,
+        member_id: p.member_id,
+        token_hash: token_hash.to_owned(),
+        agent: None,
+    }))
 }
 
 #[cfg(test)]
