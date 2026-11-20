@@ -14,7 +14,7 @@ export function SkipLink({ className }: { className?: string }) {
         if (focusMain()) e.preventDefault();
       }}
       className={cn(
-        'sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:flex focus:min-h-11 focus:items-center focus:rounded-lg focus:bg-primary-fill focus:px-4 focus:text-base focus:font-medium focus:text-primary-foreground focus:shadow-panel',
+        'sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:flex focus:min-h-11 focus:items-center focus:rounded-lg focus:bg-foreground focus:px-4 focus:text-base focus:font-medium focus:text-background focus:shadow-panel',
         className,
       )}
     >

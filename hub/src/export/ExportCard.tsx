@@ -62,7 +62,7 @@ export function ExportCard({ target, action, resumeNote }: { target: Target; act
           aria-valuenow={pct}
           className="h-2 overflow-hidden rounded-full bg-muted"
         >
-          <div className="h-full rounded-full bg-primary-fill transition-[width]" style={{ width: `${pct}%` }} />
+          <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
         </div>
         <p aria-live="polite" className="mt-2 flex items-start gap-2 text-base">
           <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />

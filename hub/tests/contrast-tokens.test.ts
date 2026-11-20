@@ -94,18 +94,25 @@ type Pair = [string, string, number, ([string, number][])?];
 const pairs: Pair[] = [
   ...SURFACES.map((s): Pair => ['foreground', s, TEXT]),
   ...SURFACES.map((s): Pair => ['muted-foreground', s, TEXT]),
-  // Accent text: links, "Show output", agent tags, mention chips (accent at 10% under its own text), and a
-  // chat message that is the active one (a further 6%).
+  // Ink links, agent tags and mention chips (primary at 10% under its own text), a chat message that is the
+  // active one (a further 6%), and orange text for what waits on you (accent-500), also on its own tint
+  // (the releases pages' Approve).
   ...['background', 'card', 'popover', 'muted', 'sidebar'].flatMap((s): Pair[] => [
     ['primary', s, TEXT],
     ['accent-500', s, TEXT],
     ['primary', s, TEXT, [['primary', 0.1]]],
   ]),
   ['primary', 'background', TEXT, [['primary', 0.06], ['primary', 0.1]]],
+  ['accent-500', 'accent-50', TEXT],
   ['accent-ink', 'accent', TEXT],
   ['accent-foreground', 'accent', TEXT],
-  // Filled controls: white on the fill token (buttons, the unread badge, checked boxes).
+  // Dialog and card footers sit on the raised fill.
+  ['muted-foreground', 'raised', TEXT],
+  ['foreground', 'raised', TEXT],
+  // The main button and the unread badge: white on the orange fill.
   ['primary-foreground', 'primary-fill', TEXT],
+  // Checked boxes, radios and switches: ink fill, the tick or thumb in the page colour.
+  ['background', 'foreground', TEXT],
   ['sidebar-primary-foreground', 'sidebar-primary', TEXT],
   ['sidebar-foreground', 'sidebar', TEXT],
   ['sidebar-accent-foreground', 'sidebar', TEXT, [['sidebar-accent', 1]]],
@@ -128,6 +135,39 @@ describe.each(['light', 'dark'] as const)('colour tokens, %s mode', (theme) => {
       expect(ratio(theme, fg, bg, tints)).toBeGreaterThanOrEqual(min);
     },
   );
+});
+
+// Avatars: initials in a person's hue on a tint of it (.id-tint in src/index.css), for every hue a name can get.
+type Oklch = [number, number, number];
+function oklchLuminance([l, c, h]: Oklch): number {
+  const a = c * Math.cos((h * Math.PI) / 180);
+  const b = c * Math.sin((h * Math.PI) / 180);
+  const [lms1, lms2, lms3] = [
+    l + 0.3963377774 * a + 0.2158037573 * b,
+    l - 0.1055613458 * a - 0.0638541728 * b,
+    l - 0.0894841775 * a - 1.291485548 * b,
+  ].map((x) => x ** 3);
+  const rgb = [
+    4.0767416621 * lms1 - 3.3077115913 * lms2 + 0.2309699292 * lms3,
+    -1.2684380046 * lms1 + 2.6097574011 * lms2 - 0.3413193965 * lms3,
+    -0.0041960863 * lms1 - 0.7034186147 * lms2 + 1.707614701 * lms3,
+  ].map((x) => Math.min(1, Math.max(0, x)));
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+const num = (theme: Theme, name: string) => Number(tokens[theme][`--${name}`]);
+
+describe.each(['light', 'dark'] as const)('identity tints, %s mode', (theme) => {
+  it('initials reach 4.5:1 on their own tint at every hue', () => {
+    const failing: string[] = [];
+    for (let h = 0; h < 360; h++) {
+      const text = oklchLuminance([num(theme, 'idt-l'), num(theme, 'id-c'), h]);
+      const tint = oklchLuminance([num(theme, 'tint-l'), num(theme, 'tint-c'), h]);
+      const [hi, lo] = [text, tint].sort((x, y) => y - x);
+      const r = (hi + 0.05) / (lo + 0.05);
+      if (r < TEXT) failing.push(`${h}: ${r.toFixed(2)}`);
+    }
+    expect(failing).toEqual([]);
+  });
 });
 
 describe('where the unread badge and filled controls take their colour', () => {

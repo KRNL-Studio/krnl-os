@@ -46,7 +46,9 @@
   --color-ink-100: var(--ink-100);
   --color-ink-50: var(--ink-50);
 
-  /* One accent: orange means it is your move. --brand is the mark's orange, for dots and rings, never text. */
+  /* One accent: orange means it is your move (the main button, unread counts, what waits for you). Links,
+     menus, selection, checked controls and focus are ink. --brand is the mark's orange, for dots and rings,
+     never text. */
   --color-brand: var(--brand);
   --color-accent-50: var(--accent-50);
   --color-accent-100: var(--accent-100);
@@ -136,13 +138,11 @@
   --color-foreground: var(--foreground);
   --color-background: var(--background);
 
-  /* Surfaces beyond shadcn's: the raised fill inside a panel, and the log and terminal grounds. */
+  /* A surface beyond shadcn's: the raised fill inside a panel (dialog and card footers). */
   --color-raised: var(--raised);
-  --color-log: var(--log);
-  --color-term: var(--term);
-  --color-term-foreground: var(--term-foreground);
 
-  /* Radii: 5 for chips, 7 for controls and rows, 10 for the panel and cards, 12 for dialogs. */
+  /* Radii: 5 for chips, 7 for controls and rows, 8 for fields, menus, popovers and selects, 10 for the panel
+     and cards, 12 for dialogs. Nothing here uses rounded-xs (4). */
   --radius-xs: 4px;
   --radius-sm: 5px;
   --radius-md: 7px;
@@ -227,17 +227,13 @@
   --room-agents: var(--area-agents);
   --room-inbox: var(--area-inbox);
 
-  /* Identity: every person and agent keeps one hue (--h), drawn as oklch(L C h). Avatars, live dots and
-     work pills only. */
+  /* Identity: every person and agent keeps one hue (--h), drawn as oklch(L C h): text (--idt-l) on a tint
+     (--tint-l) with a ring (--id-l). Avatars only for now. */
   --id-l: 0.6;
   --id-c: 0.15;
   --idt-l: 0.5;
   --tint-l: 0.955;
   --tint-c: 0.035;
-
-  --log: #f7f7f5;
-  --term: #131312;
-  --term-foreground: #e4e4e1;
 
   --background: var(--paper);
   --foreground: var(--ink-900);
@@ -245,10 +241,9 @@
   --card-foreground: var(--ink-900);
   --popover: var(--white);
   --popover-foreground: var(--ink-900);
-  /* Accent as ink: links, tags, mention chips (text on its own 10% tint, and on a chat message's 6% tint).
-     A shade deeper than accent text so those reach 4.5:1. */
-  --primary: #b5370c;
-  /* Filled buttons and badges: the brand orange as deep as white text on it allows (4.5:1). */
+  /* Links, tags and mention chips (text on its own 10% tint, and on a chat message's 6% tint): ink, not orange. */
+  --primary: var(--ink-900);
+  /* The main button and unread badges: the brand orange as deep as white text on it allows (4.5:1). */
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
   --secondary: var(--ink-50);
@@ -261,7 +256,8 @@
   --destructive: var(--danger-fg);
   --border: rgb(28 28 27 / 0.08);
   --input: rgb(28 28 27 / 0.14);
-  --ring: var(--accent-500);
+  /* Focus is ink: a ring is not your move. */
+  --ring: var(--ink-700);
   --chart-1: #d4420e;
   --chart-2: #4f7fc0;
   --chart-3: #3f8f72;
@@ -275,7 +271,7 @@
   --sidebar-accent: rgb(28 28 27 / 0.06);
   --sidebar-accent-foreground: var(--ink-900);
   --sidebar-border: rgb(28 28 27 / 0.08);
-  --sidebar-ring: var(--accent-500);
+  --sidebar-ring: var(--ring);
 
   /* Raised things (cards, lists) and the work panel: a hairline, never a drop shadow. */
   --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
@@ -305,8 +301,8 @@
 
   --accent-50: #2b1b14;
   --accent-100: #3d2318;
-  /* Accent text sits on dark grounds and on its own 10% tint (mention chips), so it is light enough for 4.5:1
-     there. Filled controls use --primary-fill, which is darker, so white on them is readable too. */
+  /* Accent text sits on dark grounds and on its own tint (--accent-50), so it is light enough for 4.5:1 there.
+     The main button and badges use --primary-fill, which is darker, so white on them is readable too. */
   --accent-500: #ff7d4a;
   --accent-600: #ff9466;
   --accent-ink: #ffc8ae;
@@ -355,15 +351,13 @@
   --tint-l: 0.29;
   --tint-c: 0.045;
 
-  --log: #0f0f0e;
-
   --background: var(--paper);
   --foreground: var(--ink-900);
   --card: var(--white);
   --card-foreground: var(--ink-900);
   --popover: #1e1e1d;
   --popover-foreground: var(--ink-900);
-  --primary: var(--accent-500);
+  --primary: var(--ink-900);
   /* The dark accent is light enough for text on dark grounds, too light under white text: fills use this. */
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
@@ -376,7 +370,7 @@
   --destructive: var(--danger-fg);
   --border: rgb(237 237 235 / 0.075);
   --input: rgb(237 237 235 / 0.13);
-  --ring: var(--accent-500);
+  --ring: var(--ink-700);
   --chart-1: #ff7d4a;
   --chart-2: #7ea6dc;
   --chart-3: #74bea0;
@@ -389,7 +383,7 @@
   --sidebar-accent: rgb(237 237 235 / 0.07);
   --sidebar-accent-foreground: var(--ink-900);
   --sidebar-border: rgb(237 237 235 / 0.075);
-  --sidebar-ring: var(--accent-500);
+  --sidebar-ring: var(--ring);
 
   --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
   --elev-2: 0 0 0 1px rgb(237 237 235 / 0.075);
@@ -414,7 +408,7 @@
     font-feature-settings: 'ss01', 'cv11';
   }
   ::selection {
-    background: color-mix(in oklch, var(--primary) 28%, transparent);
+    background: color-mix(in oklch, var(--foreground) 18%, transparent);
   }
 }
 @layer base {
@@ -481,14 +475,13 @@
   }
 }
 
-/* Identity: a person's or agent's hue (--h, from src/lib/identity.ts), drawn at the theme's lightness and chroma.
-   A tint for avatars and work pills, a dot for who is live. */
+/* Identity: a person's or agent's hue (--h, from src/lib/identity.ts), drawn at the theme's lightness and chroma,
+   as a tint behind their initials. */
 .id-tint {
   color: oklch(var(--idt-l) var(--id-c) var(--h, 250));
   background: oklch(var(--tint-l) var(--tint-c) var(--h, 250));
   box-shadow: inset 0 0 0 1px oklch(var(--id-l) var(--id-c) var(--h, 250) / 0.3);
 }
-.id-dot { background: oklch(var(--id-l) var(--id-c) var(--h, 250)); }
 
 /* Thin, quiet scrollbars. */
 @layer base {
