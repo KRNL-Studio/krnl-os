@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ComponentProps } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,11 +11,13 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { errorText } from '@/lib/errors';
-import { setConfirmHost, type ConfirmAsk } from '@/lib/confirm';
+import { answerConfirm, setConfirmHost, type ConfirmAsk } from '@/lib/confirm';
 
 /**
  * Asks before an action that cannot be taken back. The action runs once; the dialog stays open and
- * shows a pending state until it finishes, and reports a failure instead of closing.
+ * shows a pending state until it finishes, and reports a failure instead of closing. Cancel comes first,
+ * so it, not the action, takes the focus. Rendered inside another dialog it is nested there, so Escape
+ * closes only this. `finalFocus` is where focus goes after it closes (default: what opened it).
  */
 export function ConfirmDialog({
   open,
@@ -24,11 +26,13 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   destructive = false,
+  finalFocus,
   onConfirm,
 }: ConfirmAsk & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => unknown;
+  finalFocus?: ComponentProps<typeof AlertDialogContent>['finalFocus'];
 }) {
   const [pending, setPending] = useState(false);
   const run = async () => {
@@ -45,7 +49,7 @@ export function ConfirmDialog({
   };
   return (
     <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
-      <AlertDialogContent>
+      <AlertDialogContent aria-busy={pending || undefined} finalFocus={finalFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           {description && <AlertDialogDescription>{description}</AlertDialogDescription>}
@@ -61,32 +65,25 @@ export function ConfirmDialog({
   );
 }
 
-type Shown = { ask: ConfirmAsk; answer: (yes: boolean) => void; open: boolean };
-
 /** Mounted once, beside the toaster: shows what confirmAction (src/lib/confirm.ts) asks. */
 export function ConfirmHost() {
-  const [shown, setShown] = useState<Shown | null>(null);
+  const [shown, setShown] = useState<{ ask: ConfirmAsk; open: boolean } | null>(null);
   useEffect(() => {
-    setConfirmHost((ask, answer) =>
-      setShown((before) => {
-        before?.answer(false);
-        return { ask, answer, open: true };
-      }),
-    );
+    setConfirmHost((ask) => setShown({ ask, open: true }));
     return () => setConfirmHost(null);
   }, []);
   if (!shown) return null;
-  const close = (yes: boolean) => {
-    shown.answer(yes);
-    // Keep the text while the dialog fades out.
-    setShown({ ...shown, open: false });
-  };
   return (
     <ConfirmDialog
       {...shown.ask}
       open={shown.open}
-      onOpenChange={(open) => !open && close(false)}
-      onConfirm={() => close(true)}
+      onOpenChange={(open) => {
+        if (open) return;
+        // Confirming answered already; this answers Cancel and Escape. Keep the text while the dialog fades out.
+        answerConfirm(false);
+        setShown((s) => s && { ...s, open: false });
+      }}
+      onConfirm={() => answerConfirm(true)}
     />
   );
 }

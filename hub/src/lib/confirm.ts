@@ -8,23 +8,36 @@ export type ConfirmAsk = {
   destructive?: boolean;
 };
 
-type Show = (ask: ConfirmAsk, answer: (yes: boolean) => void) => void;
+type Show = (ask: ConfirmAsk) => void;
 let show: Show | null = null;
+let waiting: ((yes: boolean) => void) | null = null;
 
 /**
  * The app's confirm(): resolves true when the person confirms, false when they cancel or press Escape.
- * Use it where the action is one call after the answer; use <ConfirmDialog> when the dialog should wait
- * for the action to finish. window.confirm is not allowed (no-alert): it blocks the page, cannot be
- * styled, and some embedded views skip it and answer false at once.
+ * Use it where the action is one call after the answer and nothing else is open; inside a Dialog, and
+ * where the dialog should wait for the action to finish, render <ConfirmDialog> there instead.
+ * window.confirm is not allowed (no-alert): it blocks the page, cannot be styled, and some embedded
+ * views skip it and answer false at once. One question at a time: a new one answers the open one false.
  */
 export function confirmAction(ask: ConfirmAsk): Promise<boolean> {
+  answerConfirm(false);
+  const host = show;
+  if (!host) return Promise.resolve(false);
   return new Promise((resolve) => {
-    if (show) show(ask, resolve);
-    else resolve(false);
+    waiting = resolve;
+    host(ask);
   });
 }
 
-/** Called by <ConfirmHost>, mounted once beside the toaster. */
+/** The person's answer to the open question, from <ConfirmHost>. Only the first answer counts. */
+export function answerConfirm(yes: boolean) {
+  const answer = waiting;
+  waiting = null;
+  answer?.(yes);
+}
+
+/** Called by <ConfirmHost>, mounted once beside the toaster. Unmounting it answers the open question false. */
 export function setConfirmHost(next: Show | null) {
   show = next;
+  if (!next) answerConfirm(false);
 }
