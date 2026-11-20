@@ -315,6 +315,13 @@ function TextCell({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [problem, setProblem] = useState('');
+  const focusAfterEditing = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!editing) {
+      focusAfterEditing.current?.focus({ preventScroll: true });
+      focusAfterEditing.current = null;
+    }
+  }, [editing]);
   const names = Object.fromEntries(members.map((m) => [m.id, m.name]));
   const canEdit = editable && !automatic(property.type);
   const begin = () => {
@@ -323,10 +330,14 @@ function TextCell({
     setProblem('');
     setEditing(true);
   };
-  const save = () => {
+  const finish = (input?: HTMLInputElement) => {
+    focusAfterEditing.current = input?.closest<HTMLElement>('[role="treegrid"]') ?? null;
+    setEditing(false);
+  };
+  const save = (input?: HTMLInputElement) => {
     try {
       commit(parseCell(draft, property));
-      setEditing(false);
+      finish(input);
     } catch (error) {
       setProblem(error instanceof Error ? error.message : 'Check the value');
     }
@@ -354,16 +365,16 @@ function TextCell({
             setDraft(e.target.value);
             setProblem('');
           }}
-          onBlur={save}
+          onBlur={() => save()}
           onKeyDown={(event) => {
             event.stopPropagation();
             if (event.key === 'Enter' && !composing(event)) {
               event.preventDefault();
-              save();
+              save(event.currentTarget);
             }
             if (event.key === 'Escape') {
               event.preventDefault();
-              setEditing(false);
+              finish(event.currentTarget);
             }
           }}
         />

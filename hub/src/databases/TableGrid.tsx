@@ -357,6 +357,9 @@ export function TableGrid({
               : undefined
           }
           tabIndex={0}
+          onFocus={(event) => {
+            if (event.target === event.currentTarget) setEngaged(true);
+          }}
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget || composing(event)) return;
             // A modifier on its own (Shift for a range of checkboxes) does not activate a cell.
