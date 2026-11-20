@@ -22,6 +22,8 @@ use super::{fields, now_ms, str_of, Job, Jobs};
 use crate::access::member_of;
 use crate::rpc::Ctx;
 
+/// The stale-issue digest goes out from the same hour (issue_aging.rs). TS: issueAging.ts:11
+pub(crate) use digest::DIGEST_HOUR_UTC;
 pub(crate) use report::{handle, report_server_error, Reporting};
 
 /// TS: clientErrors.ts:168

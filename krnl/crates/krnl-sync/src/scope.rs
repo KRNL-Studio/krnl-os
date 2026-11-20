@@ -91,6 +91,9 @@ impl Scope {
             // Import jobs and the rows uploaded for them stay on the device that runs them
             // (Table::is_local). The rows an import adds travel as changes of their own.
             Table::DatabaseImportChunks | Table::DatabaseImports => None,
+            // The days this device's stale-issue digest ran, and how far it got (D9). The items it
+            // sends are notifications, which stay on the device too.
+            Table::StaleDigests => None,
             // The log of what this device deleted for good, and the job carrying each deletion on. The
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).

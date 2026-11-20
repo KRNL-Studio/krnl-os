@@ -122,6 +122,7 @@ pub(crate) use database_form_http::router as form_router;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
+mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
 #[cfg(test)]
@@ -259,6 +260,7 @@ const MODULE_JOBS: &[Jobs] = &[
     docs_node::JOBS,
     history::JOBS,
     inbox::JOBS,
+    issue_aging::JOBS,
     issue_bulk::JOBS,
     move_knowledge::JOBS,
     prosemirror::JOBS,
@@ -271,11 +273,11 @@ const MODULE_JOBS: &[Jobs] = &[
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
 /// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest, `issueAging:digest` after.
+/// before the digest.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "issueAging:digest", "docContent:moveIn", "databases:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

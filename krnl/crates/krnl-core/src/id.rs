@@ -98,6 +98,7 @@ tables! {
     Runs = 10014 => "runs",
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
+    StaleDigests = 10340 => "staleDigests",
     Users = 10016 => "users",
     WorkingRules = 10330 => "workingRules",
     Workspaces = 10017 => "workspaces",
@@ -125,6 +126,7 @@ impl Table {
                 | Table::IssueDescriptions
                 | Table::McpClients
                 | Table::McpTokens
+                | Table::StaleDigests
                 | Table::Users
                 | Table::Workspaces
         )
