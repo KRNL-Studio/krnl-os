@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { Check, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, Lock, MoreHorizontal, Pencil, Trash2, Users } from 'lucide-react';
@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
@@ -280,35 +281,23 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
 export function FolderDeleteDialog({ folder, onClose }: { folder: Folder; onClose: (deleted?: boolean) => void }) {
   const remove = useMutation(api.folders.remove);
   const tree = useFolders(folder.projectId);
-  const [busy, setBusy] = useState(false);
+  const deleted = useRef(false);
   const where = folder.parentId ? tree.byId.get(folder.parentId)?.name ?? 'the folder above' : 'the top of the project';
   const go = async () => {
-    setBusy(true);
-    try {
-      const { moved } = await remove({ folderId: folder._id });
-      toast.success(moved ? `${folder.name} deleted. ${moved} thing${moved === 1 ? '' : 's'} moved to ${where}.` : `${folder.name} deleted`);
-      onClose(true);
-    } catch (e) {
-      toast.error(errorText(e));
-      setBusy(false);
-    }
+    const { moved } = await remove({ folderId: folder._id });
+    deleted.current = true;
+    toast.success(moved ? `${folder.name} deleted. ${moved} thing${moved === 1 ? '' : 's'} moved to ${where}.` : `${folder.name} deleted`);
   };
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Delete {folder.name}?</DialogTitle>
-          <DialogDescription>
-            Nothing inside is deleted. Its folders, channels, issues, docs and boards move to {where}
-            {folder.restrictedTo ? ', where more people may see them' : ''}.
-          </DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
-          <Button type="button" variant="ghost" onClick={() => onClose()}>Cancel</Button>
-          <Button variant="destructive" onClick={() => void go()} disabled={busy}>Delete folder</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <ConfirmDialog
+      open
+      onOpenChange={(o) => !o && onClose(deleted.current)}
+      title={`Delete ${folder.name}?`}
+      description={`Nothing inside is deleted. Its folders, channels, issues, docs and boards move to ${where}${folder.restrictedTo ? ', where more people may see them' : ''}.`}
+      confirmLabel="Delete folder"
+      destructive
+      onConfirm={go}
+    />
   );
 }
 

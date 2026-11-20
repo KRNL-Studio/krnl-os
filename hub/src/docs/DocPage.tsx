@@ -52,6 +52,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { DocProperties } from './DocProperties';
 import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
@@ -157,7 +166,11 @@ function DocumentPage() {
       sent.push(next);
       // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
       void backend
-        .mutation(api.docs.update, { docId: docId as Id<'docs'>, title: next }, closing ? { keepalive: true } : undefined)
+        .mutation(
+          api.docs.update,
+          { docId: docId as Id<'docs'>, title: next },
+          closing ? { keepalive: true } : undefined,
+        )
         .catch((e: unknown) => {
           sentTitles.current.splice(sentTitles.current.indexOf(next), 1);
           toast.error(errorText(e));
@@ -360,7 +373,8 @@ function DocumentPage() {
   // Project › Knowledge › Folder › Parent › Page. A nested page's folder is its top page's.
   const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
   const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
-  const nameOf = (id?: string) => members?.find((m) => m.member._id === id)?.member.name ?? archivedNames?.find((a) => a.id === id)?.name;
+  const nameOf = (id?: string) =>
+    members?.find((m) => m.member._id === id)?.member.name ?? archivedNames?.find((a) => a.id === id)?.name;
   const ownerName = nameOf(doc.createdBy);
   const editorName = nameOf(doc.updatedBy);
   // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
@@ -612,35 +626,33 @@ function DocumentPage() {
           </div>
         </SheetContent>
       </Sheet>
-      <Dialog
+      <AlertDialog
         open={archiveOpen}
         onOpenChange={(open) => {
           if (!busy) setArchiveOpen(open);
         }}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Archive “{normalizeTitle(doc.title)}”?</DialogTitle>
-            <DialogDescription>
+        <AlertDialogContent aria-busy={busy || undefined}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Archive “{normalizeTitle(doc.title)}”?</AlertDialogTitle>
+            <AlertDialogDescription>
               It leaves the list with its subpages, and nobody can edit them until it is restored. Restoring it brings
               its subpages back. Its history is kept.
-            </DialogDescription>
-          </DialogHeader>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
           {archiveError && (
             <p role="alert" className="text-sm text-destructive">
               {archiveError}
             </p>
           )}
-          <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setArchiveOpen(false)}>
-              Cancel
-            </Button>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy} />
             <Button variant="destructive" disabled={busy} onClick={() => void archive()}>
               {busy ? 'Archiving…' : 'Archive page'}
             </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <Dialog
         open={jsonOpen}
         onOpenChange={(open) => {
