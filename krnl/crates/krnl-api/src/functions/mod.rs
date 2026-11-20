@@ -77,6 +77,7 @@ pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
 mod github_issue_links;
+mod github_lib;
 mod github_management;
 mod github_read;
 mod history;
