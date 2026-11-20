@@ -38,8 +38,8 @@ after(async () => {
   if (assets) await rm(assets, { recursive: true, force: true });
 });
 
-async function openCsvWithPendingRead(t) {
-  const page = await browser.newPage();
+async function openCsv(t, options) {
+  const page = await browser.newPage(options);
   t.after(() => page.close());
   await page.addInitScript(() => {
     const read = File.prototype.text;
@@ -66,6 +66,11 @@ async function openCsvWithPendingRead(t) {
   });
   await page.goto('https://krnl.test/import');
   await page.getByRole('button', { name: 'Import CSV', exact: true }).click();
+  return page;
+}
+
+async function openCsvWithPendingRead(t) {
+  const page = await openCsv(t);
   await chooseCsv(page, 'pending.csv', '');
   await expect(page.getByText('pending.csv', { exact: true })).toBeVisible();
   return page;
@@ -125,4 +130,16 @@ test('a CSV read cannot restore a preview after the open panel switches source',
   await finishPendingRead(page);
 
   await expect(page.getByRole('button', { name: 'Import rows', exact: true })).toHaveCount(0);
+});
+
+test('a phone can scroll the ten-column CSV mapping to Import rows', async (t) => {
+  const page = await openCsv(t, { viewport: { width: 390, height: 844 }, hasTouch: true });
+  const columns = Array.from({ length: 10 }, (_, i) => `Column ${i + 1}`);
+  await chooseCsv(page, 'long.csv', `${columns.join(',')}\n${columns.map(() => 'value').join(',')}`);
+  const submit = page.getByRole('button', { name: 'Import rows', exact: true });
+  await expect(submit).toBeAttached();
+  await expect(submit).not.toBeInViewport();
+  await page.mouse.move(195, 550);
+  await page.mouse.wheel(0, 3000);
+  await expect(submit).toBeInViewport();
 });
