@@ -91,7 +91,8 @@ try {
       return false;
     }, selector);
   };
-  await page.route('http://atlas-views-benchmark.test/**', async (route) => {
+  // A .localhost name is a secure context, so the app has crypto.randomUUID (every write's id).
+  await page.route('http://atlas-views-benchmark.localhost/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/rpc') {
       const { calls } = route.request().postDataJSON();
@@ -130,7 +131,7 @@ try {
       await route.fulfill({ status: 404, body: 'Not found' });
     }
   });
-  await page.goto('http://atlas-views-benchmark.test/');
+  await page.goto('http://atlas-views-benchmark.localhost/');
   await page.locator('.db-timeline-bar').first().waitFor({ timeout: 30000 });
   // Warm both renderer trees and their query caches once before measuring navigation.
   await page.evaluate(() => window.benchmark.show('doc'));
@@ -312,6 +313,9 @@ try {
   await page.evaluate(() => window.benchmark.show('doc'));
   await tableReady('.db-linked-view .db-grid-canvas');
   const embeddedGrid = page.locator('.db-linked-view .db-grid').first();
+  // The first arrow key wakes the grid on its first cell; the next one moves.
+  await embeddedGrid.press('ArrowDown');
+  await page.waitForFunction(() => document.querySelector('.db-linked-view [data-cell="0:0"]'));
   await embeddedGrid.press('ArrowDown');
   await page.waitForFunction(() => document.querySelector('.db-linked-view [data-cell="1:0"]'));
   await embeddedGrid.press('Control+Enter');

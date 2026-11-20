@@ -289,7 +289,9 @@ try {
       await page.route('**/*', async (route) => {
         const request = route.request();
         const url = new URL(request.url());
-        if (url.origin !== 'http://atlas-tour.test') {
+        // A .localhost name is a secure context, so the app has crypto.randomUUID (every write's id), and Playwright
+        // answers every request here: nothing reaches the network.
+        if (url.origin !== 'http://atlas-tour.localhost') {
           await route.abort();
           return;
         }
@@ -353,7 +355,7 @@ try {
       };
       const show = async (pathname = base) => {
         await collectCaughtErrors();
-        await page.goto(`http://atlas-tour.test${pathname}`);
+        await page.goto(`http://atlas-tour.localhost${pathname}`);
         await page.waitForFunction(() => !!window.tour);
       };
       const settle = async () => {
@@ -534,6 +536,9 @@ try {
       check('Renamed view appears in the tabs', true);
       await actions('Manage view');
       await page.getByRole('button', { name: 'Delete view', exact: true }).click();
+      // Deleting asks first; while it asks, the page behind it is hidden from the role queries below.
+      await page.getByRole('alertdialog').getByRole('button', { name: 'Delete view', exact: true }).click();
+      await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       await page.getByRole('tab', { name: /My pipeline$/ }).waitFor({ state: 'hidden' });
       check('Deleted personal view is removed', true);
@@ -781,7 +786,7 @@ try {
       await page.locator('.db-linked-view .db-timeline-bar').first().waitFor();
       await shot('doc', 'linked-views', true);
       await collectCaughtErrors();
-      await page.goto(`http://atlas-tour.test/api/forms/${form.token}`);
+      await page.goto(`http://atlas-tour.localhost/api/forms/${form.token}`);
       await page.getByLabel('Your name').waitFor();
       await shot('form', 'public', true);
       await page.getByLabel('Your name').fill('Nina Das');
@@ -792,7 +797,7 @@ try {
       );
       const answers = await page.locator('form').evaluate((form) => [...new FormData(form).entries()]);
       const invalid = await backend.http(
-        new Request(`http://atlas-tour.test/api/forms/${form.token}`, {
+        new Request(`http://atlas-tour.localhost/api/forms/${form.token}`, {
           method: 'POST',
           body: new URLSearchParams(answers),
         }),
