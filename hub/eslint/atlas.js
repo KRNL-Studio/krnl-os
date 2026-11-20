@@ -189,7 +189,7 @@ const typeScale = {
 };
 
 const PALETTE = 'red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone';
-const COLOUR_UTILITY = 'text|bg|border(?:-[xytrblse])?|ring|ring-offset|fill|stroke|from|via|to|outline|decoration|divide|caret|placeholder|accent';
+const COLOUR_UTILITY = 'text|bg|border(?:-[xytrblse])?|ring|ring-offset|fill|stroke|from|via|to|outline|decoration|divide|caret|placeholder|accent|shadow';
 /** `bg-orange-500`, `dark:text-red-400/80`: a Tailwind palette colour. */
 const PALETTE_CLASS = new RegExp(`(?<![\\w-])(?:[\\w-]+:)*(?:${COLOUR_UTILITY})-(?:${PALETTE})-(?:50|[1-9]00|950)(?:/\\d+)?(?![\\w-])`, 'g');
 /** `bg-[#ea4711]`, `text-[rgb(0_0_0/0.5)]`: a colour written into the class. Token mixes such as bg-[color-mix(…var(--x)…)] are fine. */

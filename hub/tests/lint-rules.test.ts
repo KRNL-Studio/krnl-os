@@ -112,6 +112,8 @@ tester.run('atlas/type-scale', atlas.rules['type-scale'], {
     { code: `<span className="text-[11.5px] text-muted-foreground" />`, ...jsx, errors: [{ messageId: 'found', data: { size: '11.5px' } }] },
     { code: `const title = 'font-display text-[1.5rem] font-bold sm:text-[1.75rem]';`, errors: [{ messageId: 'found', data: { size: '1.5rem' } }, { messageId: 'found', data: { size: '1.75rem' } }] },
     { code: 'const pill = `rounded ${on ? "x" : "y"} text-[10px]!`;', errors: [{ messageId: 'found', data: { size: '10px' } }] },
+    // In a cva() variant or a lookup table, not only in className; and 14px written as rem (KOB-166 left 0.875rem in the database CSS).
+    { code: `const v = cva('', { variants: { size: { sm: 'max-md:text-[0.875rem]', md: 'text-[14px]' } } });`, errors: [{ messageId: 'found', data: { size: '0.875rem' } }, { messageId: 'found', data: { size: '14px' } }] },
   ],
 });
 
@@ -127,6 +129,8 @@ tester.run('atlas/token-colours', atlas.rules['token-colours'], {
     `const TONES = ['#5b4bff', '#1f7ae0'];`,
     // Words that only look like colours.
     `const label = 'Ordered from-left to-right, gray area';`,
+    // The two shadow tokens: a hairline and the one soft shadow for floating layers.
+    `const lift = 'shadow-raised hover:shadow-float';`,
   ],
   invalid: [
     // KOB-166: the releases pages wrote one orange six ways, none of them with a dark value.
@@ -135,5 +139,7 @@ tester.run('atlas/token-colours', atlas.rules['token-colours'], {
     { code: `const tint = 'bg-emerald-500/12';`, errors: [{ messageId: 'palette' }] },
     // A literal colour in the class.
     { code: `const line = 'bg-[#e8e8ee] text-[rgb(23_20_31/0.6)]';`, errors: [{ messageId: 'literal' }, { messageId: 'literal' }] },
+    // Gradient stops, placeholders and shadows take colours too.
+    { code: `const glow = 'bg-linear-to-r from-sky-500 to-violet-500/40 placeholder:text-zinc-400 shadow-orange-500/20';`, errors: [{ messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }] },
   ],
 });
