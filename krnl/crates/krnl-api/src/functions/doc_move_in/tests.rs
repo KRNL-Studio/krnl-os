@@ -680,7 +680,7 @@ fn an_ordinary_document_round_trips_through_yjs() {
 }
 
 #[test]
-fn a_bold_mention_does_not_round_trip_and_keeps_its_imported_rows() {
+fn a_bold_mention_round_trips_and_moves_in() {
     let w = World::new("move-in-marked-mention");
     let page = page(&w);
     let mut value = parse_document(&content("Mention")).unwrap().to_json();
@@ -689,30 +689,32 @@ fn a_bold_mention_does_not_round_trip_and_keeps_its_imported_rows() {
     ]);
     let doc = Node::from_json(&value).unwrap();
     assert!(check_document(doc.clone()).is_ok());
-    assert!(!doc_content::round_trips(&doc));
+    assert!(doc_content::round_trips(&doc));
     snapshot(&w, &page, 1, &doc.to_json_string());
-    let before = held(&w, &page);
 
     run(&w);
 
-    unconverted(&w, &page);
-    assert_eq!(held(&w, &page), before);
+    let (stored, version) = live(&w, &page);
+    assert_eq!(stored.to_json_string(), doc.to_json_string());
+    assert_eq!(version, 1);
+    assert!(held(&w, &page).is_empty());
 }
 
 #[test]
-fn a_null_attribute_does_not_round_trip_and_keeps_its_imported_rows() {
+fn a_null_attribute_round_trips_and_moves_in() {
     let w = World::new("move-in-null-attribute");
     let page = page(&w);
     let mut value = parse_document(&content("Aligned")).unwrap().to_json();
     value["content"][0]["content"][0]["content"][0]["attrs"]["textAlignment"] = Value::Null;
     let doc = Node::from_json(&value).unwrap();
     assert!(check_document(doc.clone()).is_ok());
-    assert!(!doc_content::round_trips(&doc));
+    assert!(doc_content::round_trips(&doc));
     snapshot(&w, &page, 1, &doc.to_json_string());
-    let before = held(&w, &page);
 
     run(&w);
 
-    unconverted(&w, &page);
-    assert_eq!(held(&w, &page), before);
+    let (stored, version) = live(&w, &page);
+    assert_eq!(stored.to_json_string(), doc.to_json_string());
+    assert_eq!(version, 1);
+    assert!(held(&w, &page).is_empty());
 }

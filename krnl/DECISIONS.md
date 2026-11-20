@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: marks on inline nodes and null attributes are kept in the Yjs encoding
+
+Decided by the orchestrator for KOB-365.
+
+In y-prosemirror 1.3.7 (`src/plugins/sync-plugin.js`), `createTypeFromElementNode` writes an
+element's non-null attributes and omits its marks. `updateYFragment` removes attributes set to
+null. The TypeScript backend stores ProseMirror JSON, which keeps both values.
+
+The core stores each element mark as a Y.XmlElement attribute named `_mark_` plus the key from
+`marks_to_attributes`, including any `--hash` suffix, with the same value used for a text mark.
+The reader decodes those attributes as marks and checks them against the schema. The writer sets
+and removes them in place. A node attribute set to null is stored as an explicit Yjs null when
+its schema default differs from null. A null value with a null default is omitted as before.
+Pages without either feature are stored exactly as before.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.
