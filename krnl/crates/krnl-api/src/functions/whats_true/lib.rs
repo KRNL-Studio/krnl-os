@@ -4,6 +4,7 @@
 //! The seal's key is the one native seam (D5, krnl/DECISIONS.md): `sealing_key` has none for now, so sealing
 //! and opening answer `not_configured` as today's backend does with `WHATS_TRUE_ENCRYPTION_KEY` unset.
 
+use std::io::Read;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -16,7 +17,7 @@ use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use crate::functions::js::{js_len, js_slice, js_trim};
-use crate::outbound::{Failure, Request};
+use crate::outbound::{Failure, Request, Response, MAX_BODY};
 use crate::App;
 
 /// TS: lib/whatsTrue.ts:13. The what's true? KRNL OS is built to work with. It needs no configuration to be
@@ -329,6 +330,41 @@ pub(crate) enum Answer {
 /// TS: lib/whatsTrue.ts:177, in UTF-16 units.
 const MAX_ANSWER_CHARS: usize = 4_000_000;
 
+// TS: lib/whatsTrue.ts:197-200. Fetch decodes the content codings before reading the body as text.
+fn decode_answer(response: &mut Response) -> Option<()> {
+    let Some(encoding) = response.header("content-encoding") else { return Some(()) };
+    let codings: Vec<_> = encoding.split(',').map(|coding| js_trim(coding).to_ascii_lowercase()).collect();
+    // As undici does, reject more than five codings and read the original bytes if a coding is unknown.
+    if codings.len() > 5 {
+        return None;
+    }
+    if codings.iter().any(|coding| !matches!(coding.as_str(), "br" | "gzip" | "x-gzip" | "deflate")) {
+        return Some(());
+    }
+    for (index, coding) in codings.iter().enumerate().rev() {
+        let compressed = response.body.as_slice();
+        let decoder: Box<dyn Read + '_> = match coding.as_str() {
+            "br" => Box::new(brotli_decompressor::Decompressor::new(compressed, 16 * 1024)),
+            "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(compressed)),
+            "deflate" if compressed.first().is_some_and(|b| b & 0x0f == 0x08) => {
+                Box::new(flate2::read::ZlibDecoder::new(compressed))
+            }
+            "deflate" => Box::new(flate2::read::DeflateDecoder::new(compressed)),
+            _ => unreachable!(),
+        };
+        // An intermediate result is still compressed. A final UTF-16 unit takes at most three UTF-8
+        // bytes, with three extra for the leading BOM that Response::text drops.
+        let limit = if index == 0 { MAX_ANSWER_CHARS * 3 + 3 } else { MAX_BODY };
+        let mut decoded = Vec::new();
+        decoder.take(limit as u64 + 1).read_to_end(&mut decoded).ok()?;
+        if decoded.len() > limit {
+            return None;
+        }
+        response.body = decoded;
+    }
+    Some(())
+}
+
 /// TS: lib/whatsTrue.ts:179-210 remote. One command to a linked product, with its token, through what's
 /// true?'s own dispatcher (`POST {origin}/api/command`). The answer is what's true?'s, checked for shape: its
 /// errors are about the product's docs and are passed on as they are.
@@ -349,16 +385,18 @@ pub(crate) fn remote(
     let request = Request::new("POST", &format!("{origin}/api/command"), Duration::from_secs(25))
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept-Encoding", "br, gzip, deflate")
         .body(body);
-    let response = match app.outbound.send(&request) {
+    let mut response = match app.outbound.send(&request) {
         // `redirect: 'error'`: fetch rejects a redirect as it rejects a request with no answer.
         Ok(response) if response.is_redirect() => return Err(unreachable()),
         Ok(response) => response,
         Err(Failure::Timeout) => return Err(AppError::app("service_unreachable", messages::TIMED_OUT)),
-        // A body past the client's cap is past MAX_ANSWER_CHARS too, which reads as no JSON (:200).
+        // An oversized wire body is unusable before decoding can begin.
         Err(Failure::TooLarge) => return Err(not_whats_true()),
         Err(Failure::Network(_)) => return Err(unreachable()),
     };
+    decode_answer(&mut response).ok_or_else(not_whats_true)?;
     let raw = response.text();
     let body = if js_len(&raw) <= MAX_ANSWER_CHARS { serde_json::from_str::<Value>(&raw).ok() } else { None };
     let Some(Value::Object(answer)) = body else { return Err(not_whats_true()) };
