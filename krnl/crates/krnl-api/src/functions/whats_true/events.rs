@@ -122,9 +122,15 @@ async fn events(State(app): State<Arc<App>>, req: Request) -> Response {
     }
 }
 
-/// `req.headers.get(name)`: a header's value, or none.
+/// TS: http.ts:402. Fetch joins repeated headers with a comma, which verifyEvent refuses.
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok().map(str::to_owned)
 }
 
 /// The status and body an event is answered with (TS `Result`).

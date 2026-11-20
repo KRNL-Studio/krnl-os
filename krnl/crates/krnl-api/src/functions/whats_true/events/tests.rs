@@ -78,19 +78,7 @@ impl Fx {
 
     /// whatsTrue.test.ts:300 signer: signed with `secret` at `at`, over `body`.
     async fn signed(&self, secret: &str, at: f64, body: &str) -> (u16, Value) {
-        let ts = ((at / 1000.0).floor() as i64).to_string();
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(format!("{ts}.{body}").as_bytes());
-        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri(EVENTS_PATH)
-            .header("content-type", "application/json")
-            .header("x-whats-true-timestamp", ts)
-            .header("x-whats-true-signature", signature)
-            .body(Body::from(body.to_owned()))
-            .unwrap();
-        answer(&self.w.app, req).await
+        answer(&self.w.app, signed_request(secret, at, body)).await
     }
 
     fn issues(&self) -> Vec<Doc> {
@@ -112,11 +100,42 @@ impl Fx {
     }
 }
 
+fn signed_request(secret: &str, at: f64, body: &str) -> HttpRequest<Body> {
+    let ts = ((at / 1000.0).floor() as i64).to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{ts}.{body}").as_bytes());
+    let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+    HttpRequest::builder()
+        .method("POST")
+        .uri(EVENTS_PATH)
+        .header("content-type", "application/json")
+        .header("x-whats-true-timestamp", ts)
+        .header("x-whats-true-signature", signature)
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
 async fn answer(app: &Arc<App>, req: HttpRequest<Body>) -> (u16, Value) {
     let res = router().with_state(app.clone()).oneshot(req).await.unwrap();
     let status = res.status().as_u16();
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+// TS: hub/convex/http.ts:402-403. Fetch joins repeats, so even an identical signing header is refused.
+#[tokio::test]
+async fn events_reject_duplicate_signing_headers() {
+    let f = Fx::new("wt-events-duplicate-headers", S1);
+    let event = f.event("prd_1", "stale.opened", json!({ "id": "stl_1", "title": "Update Refunds" }));
+    let body = event.to_string();
+    for name in ["x-whats-true-timestamp", "x-whats-true-signature"] {
+        let mut req = signed_request(S1, now_ms(), &body);
+        let extra = req.headers()[name].clone();
+        req.headers_mut().append(name, extra);
+        assert_eq!(answer(&f.w.app, req).await, refuse(401, "unauthorized", "Bad signature"));
+    }
+    assert!(f.issues().is_empty());
+    assert_eq!(f.send(&event).await.0, 200);
 }
 
 // TS: hub/convex/whatsTrue.test.ts:324-346.
