@@ -533,7 +533,7 @@ function PersonRow({ p }: { p: Person }) {
   );
 }
 
-const KIND_LABEL = { channel: ['channel', 'channels'], issue: ['issue', 'issues'], doc: ['doc', 'docs'], board: ['board', 'boards'] } as const;
+const KIND_LABEL = { channel: ['channel', 'channels'], issue: ['issue', 'issues'], doc: ['doc', 'docs'], database: ['database', 'databases'], board: ['board', 'boards'] } as const;
 
 /** The project's top folders, each with what is inside it (its own folders included). */
 function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: string }) {
@@ -546,7 +546,7 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
   const summary = (id: Id<'folders'>) => {
     const inside = tree.within(id);
     const rows = (contents ?? []).filter((i) => inside.has(i.folderId));
-    const parts = (['channel', 'issue', 'doc', 'board'] as const)
+    const parts = (['channel', 'issue', 'doc', 'database', 'board'] as const)
       .map((k) => [k, rows.filter((r) => r.kind === k).length] as const)
       .filter(([, n]) => n)
       .map(([k, n]) => `${n} ${KIND_LABEL[k][n === 1 ? 0 : 1]}`);

@@ -98,7 +98,8 @@ export function AgentsPage() {
   useEscapeClears(checkedRuns.size > 0, clearRuns);
   const liveRuns = useMemo(() => (runs ?? []).filter((r) => isLive(r.run)).map((r) => r.run._id as string), [runs]);
   const now = refreshAt * 60_000;
-  const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
+  // A database form posts as a member of kind agent with no agent record (databaseForms.ts saveFormFor): it is not one.
+  const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent' && !!m.member.agent), [members]);
   const devices = useMemo(() => devicesOf(agents), [agents]);
   const latestKit = useLatestKit();
   const runBlocked = whyNoRun(agents, availability, now);
