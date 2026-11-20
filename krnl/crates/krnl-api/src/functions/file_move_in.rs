@@ -21,7 +21,7 @@
 //! Every device that imports the same export moves a file in under the same path (`path_of`), so the row
 //! sync keeps names bytes each of them has. A file another device moved in can reach this one by sync
 //! before this device moves its own copy: its row is here then, with no bytes under its key, and the kept
-//! bytes are copied there and the kept rows dropped, so they count once.
+//! bytes are copied there. Kept claims stay until their live counterparts arrive.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -94,23 +94,40 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
         }
         Ok(0)
     };
-    let Some(stored) = stored(w, id)? else { return stays("its bytes are not here") };
+    if !is_id_of(id, Table::Storage) {
+        return stays("it has an id of another table");
+    }
+    let stored = stored(w, id)?;
+    if let Some(row) = w.get(Table::Storage, id)? {
+        // Moved in on another device, and here by sync first: its bytes go where its row says.
+        let field = |f: &str| row.get(f).and_then(Value::as_str);
+        let Some(key) = field("key").or_else(|| field("path")) else { return stays("its key is not here") };
+        let has_bytes: bool = w
+            .conn()
+            .query_row("select exists(select 1 from fileChunks where id = ?1 and n = 0)", [key], |r| r.get(0))
+            .map_err(anyhow::Error::from)?;
+        match (stored, has_bytes) {
+            (Some(stored), false) => {
+                let Ok(size) = u64::try_from(stored.size) else { return stays("its size does not read") };
+                storage::copy_imported(w, id, size, key)?;
+                finish_synced_claims(w, id)?;
+                w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
+                return Ok(size);
+            }
+            (None, true) => {
+                finish_synced_claims(w, id)?;
+                return Ok(0);
+            }
+            _ => return stays("it is here already, or its bytes are not here"),
+        }
+    }
+    if w.moved_in_already(id)? {
+        return stays("it was here already");
+    }
+    let Some(stored) = stored else { return stays("its bytes are not here") };
     let Ok(size) = u64::try_from(stored.size) else { return stays("its size does not read") };
     let Ok(mut meta) = serde_json::from_str::<Doc>(doc) else { return stays("its fields do not read") };
     let [a, b, c] = MEDIA_TABLES;
-    if !is_id_of(id, Table::Storage) || w.moved_in_already(id)? || w.get(Table::Storage, id)?.is_some() {
-        // Moved in on another device, and here by sync first: its bytes go where its row says.
-        if let Some(key) = here_without_bytes(w, id)? {
-            storage::copy_imported(w, id, size, &key)?;
-            for (claim_id, tbl, ..) in kept(w, &claims_sql(), params![a, b, c, id])? {
-                drop_kept(w, &claim_id, &tbl)?;
-            }
-            drop_kept(w, id, Table::Storage.name())?;
-            w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
-            return Ok(size);
-        }
-        return stays("it is here already, or has an id of another table");
-    }
     let mut claims = Vec::new();
     for (claim_id, tbl, claim_created, claim_doc) in kept(w, &claims_sql(), params![a, b, c, id])? {
         let (table, parent, field) = match tbl.as_str() {
@@ -180,20 +197,25 @@ fn path_of(id: &str) -> String {
     format!("imported-{id}")
 }
 
-/// The key of file `id`'s row, when another device moved it in and this one has no bytes under that key.
-fn here_without_bytes(w: &Write, id: &str) -> AppResult<Option<String>> {
-    if !is_id_of(id, Table::Storage) || !w.moved_in_already(id)? {
-        return Ok(None);
+/// Keep each claim until its live row claims this file, and keep the file marker so the job revisits it.
+fn finish_synced_claims(w: &Write, id: &str) -> AppResult<()> {
+    let [a, b, c] = MEDIA_TABLES;
+    let mut waiting = false;
+    for (claim_id, tbl, ..) in kept(w, &claims_sql(), params![a, b, c, id])? {
+        // claims_sql restricts tbl to the three media tables.
+        let sql =
+            format!("select exists(select 1 from {tbl} where id = ?1 and ix_storageId_t = 4 and ix_storageId_v = ?2)");
+        let here: bool = w.conn().query_row(&sql, params![claim_id, id], |r| r.get(0)).map_err(anyhow::Error::from)?;
+        if here {
+            drop_kept(w, &claim_id, &tbl)?;
+        } else {
+            waiting = true;
+        }
     }
-    let Some(row) = w.get(Table::Storage, id)? else { return Ok(None) };
-    // As storage::delete reads it. TS: hub/server/blobs.ts:65 storedFileOf
-    let field = |f: &str| row.get(f).and_then(Value::as_str);
-    let key = field("key").or_else(|| field("path")).unwrap_or("undefined").to_owned();
-    let chunks: i64 = w
-        .conn()
-        .query_row("select count(*) from fileChunks where id = ?1", [&key], |r| r.get(0))
-        .map_err(anyhow::Error::from)?;
-    Ok((chunks == 0).then_some(key))
+    if !waiting {
+        drop_kept(w, id, Table::Storage.name())?;
+    }
+    Ok(())
 }
 
 /// A field that is missing, null or empty.

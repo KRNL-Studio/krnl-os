@@ -162,11 +162,23 @@ Decided by the orchestrator in the KOB-187 lane brief (S4).
 
 On `main`, `sweepFiles` (`hub/server/files.ts:234`) has four steps. Steps 2 and 3 remove the R2
 objects named in `file_blobs`: a deletion's bytes, and an upload's whose metadata never committed.
-The core keeps every file's bytes in its own encrypted database (`fileChunks`), as `main` does for a
+The core keeps local file bytes in its own encrypted database (`fileChunks`), as `main` does for a
 file whose `store` is `postgres`, and deletes them in the same write as their metadata
 (`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
 (`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
 other two.
+
+## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
+
+The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
+shared database before deleting. On the desktop, file metadata and its claims can arrive in different
+sync batches. Deleting the metadata writes a tombstone that removes it on every device.
+
+The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
+leave it alone, and the change log carries only the document fields. The desktop sweep requires local
+file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
+transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
+for a file that arrived by sync, each kept claim stays until a live row claims the same file.
 
 ## 20 Nov 2026: write receipts go when the next one is kept
 

@@ -698,11 +698,32 @@ async fn a_file_moved_in_elsewhere_that_arrives_by_sync_first_gets_the_kept_byte
         .into_iter()
         .filter(|op| ids.contains(&&op.id))
         .collect();
-    fx.w.app.store.write(|w| w.apply(&ops)).unwrap();
+    let (delayed, ready): (Vec<_>, Vec<_>) = ops.into_iter().partition(|op| Some(&op.id) == fx.media[1].as_ref());
+    fx.w.app.store.write(|w| w.apply(&ready)).unwrap();
     assert!(fx.files.iter().all(|id| stored(&fx, id).is_some()));
     assert_eq!(bytes_at(&fx.w, &key_of(&fx.w, &fx.files[1])), Vec::<u8>::new());
     assert_eq!(kept_files(&fx), 8);
 
+    promote(&fx);
+    assert_eq!(kept_files(&fx), 0);
+    let mut expected = vec![fx.files[1].clone(), fx.media[1].clone().unwrap()];
+    expected.sort();
+    let kept: Vec<_> = kept_rows(&fx).into_iter().map(|r| r.0).collect();
+    assert_eq!(kept, expected);
+    fx.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update _storage set local_arrival = ?1 where id = ?2",
+                params![now_ms() - storage::ORPHAN_AFTER_MS as f64 - 1_000.0, fx.files[1]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    crate::scheduler::run_periodic(&fx.w.app);
+    assert!(stored(&fx, &fx.files[1]).is_some());
+
+    fx.w.app.store.write(|w| w.apply(&delayed)).unwrap();
     promote(&fx);
     assert!(kept_rows(&fx).is_empty());
     assert_eq!(kept_files(&fx), 0);

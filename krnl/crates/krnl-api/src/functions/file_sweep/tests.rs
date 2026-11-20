@@ -1,7 +1,7 @@
 //! hub/server/files-r2.test.ts, for the sweep's steps this device has: files there are stored in R2 and
 //! here in `fileChunks`, so a file's bytes are checked in its chunks rather than in the fake bucket.
 
-use krnl_core::Table;
+use krnl_core::{new_id, Table};
 use krnl_store::rusqlite::params;
 
 use super::*;
@@ -31,11 +31,11 @@ impl Sweep {
         (id, path)
     }
 
-    /// TS: files-r2.test.ts:97 age
+    /// TS: files-r2.test.ts:97 age, using the local arrival time.
     fn age(&self, id: &str) {
-        let created = now_ms() - ORPHAN_AFTER_MS as f64 - 60_000.0;
-        let sql = "update _storage set created = ?1 where id = ?2";
-        self.w.app.store.write(|w| Ok(w.conn().execute(sql, params![created, id])?)).unwrap();
+        let arrived = now_ms() - ORPHAN_AFTER_MS as f64 - 60_000.0;
+        let sql = "update _storage set local_arrival = ?1 where id = ?2";
+        self.w.app.store.write(|w| Ok(w.conn().execute(sql, params![arrived, id])?)).unwrap();
     }
 
     fn claim(&self, table: Table, id: &str) -> String {
@@ -68,6 +68,66 @@ impl Sweep {
             })
             .unwrap()
     }
+}
+
+#[test]
+fn synced_metadata_gets_a_full_day_here_and_requires_local_bytes() {
+    let s = fixture("sweep-local-arrival");
+    let source = World::new("sweep-source");
+    let id = new_id(Table::Storage);
+    let path = storage::new_path();
+    source
+        .app
+        .store
+        .write(|w| {
+            w.insert_moved(Table::Storage, &id, 1.0, json!({"path": path, "size": 0}).as_object().unwrap().clone())
+        })
+        .unwrap();
+    let (ops, _) = source.app.store.ops_since(0, 1000).unwrap();
+    let ops: Vec<_> = ops.into_iter().filter(|op| op.id == id).collect();
+    s.w.app.store.write(|w| w.apply(&ops)).unwrap();
+
+    let arrival = || {
+        s.w.app
+            .store
+            .read(|r| {
+                Ok(r.conn()
+                    .query_row("select local_arrival from _storage where id = ?1", [&id], |row| row.get::<_, f64>(0))?)
+            })
+            .unwrap()
+    };
+    let arrived = arrival();
+    assert!(arrived > now_ms() - ORPHAN_AFTER_MS as f64);
+    assert_eq!(s.sweep()["released"], 0);
+    s.age(&id);
+    assert_eq!(s.sweep()["released"], 0);
+    assert!(s.here(&id));
+
+    s.w.app.store.write(|w| storage::put_bytes(w, &path, &[])).unwrap();
+    s.w.app
+        .store
+        .write(|w| {
+            // A later field must leave the local timer alone.
+            w.conn().execute("update _storage set local_arrival = ?1 where id = ?2", params![arrived, id])?;
+            w.patch(Table::Storage, &id, json!({"contentType": "text/plain"}).as_object().unwrap().clone())?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(arrival(), arrived);
+    assert_eq!(s.sweep()["released"], 0);
+    s.age(&id);
+    assert_eq!(s.sweep()["released"], 1);
+    assert!(!s.here(&id));
+
+    let (legacy, _) = s.stored(b"legacy");
+    s.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute("update _storage set created = 1, local_arrival = null where id = ?1", [&legacy])?)
+        })
+        .unwrap();
+    assert_eq!(s.sweep()["released"], 0);
+    assert!(s.here(&legacy));
 }
 
 // TS: hub/server/files-r2.test.ts:275
@@ -120,9 +180,9 @@ fn a_run_releases_at_most_fifty_files_a_day_old_oldest_first() {
     let (young, _) = s.stored(b"young");
     let old: Vec<String> = (0..51).map(|_| s.stored(b"old").0).collect();
     for (i, id) in old.iter().enumerate() {
-        let created = now_ms() - ORPHAN_AFTER_MS as f64 - 60_000.0 * (60.0 - i as f64);
-        let sql = "update _storage set created = ?1 where id = ?2";
-        s.w.app.store.write(|w| Ok(w.conn().execute(sql, params![created, id])?)).unwrap();
+        let arrived = now_ms() - ORPHAN_AFTER_MS as f64 - 60_000.0 * (60.0 - i as f64);
+        let sql = "update _storage set local_arrival = ?1 where id = ?2";
+        s.w.app.store.write(|w| Ok(w.conn().execute(sql, params![arrived, id])?)).unwrap();
     }
     assert_eq!(s.sweep()["released"], 50);
     let left: Vec<&String> = old.iter().filter(|id| s.here(id)).collect();
