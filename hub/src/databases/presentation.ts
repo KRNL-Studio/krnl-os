@@ -36,6 +36,19 @@ export function presentValue(value: CellValue | undefined, property?: Property):
  * older colour snaps to the nearest swatch so every select and status pill uses the shared tones. */
 export type OptionTone =
   'neutral' | 'info' | 'review' | 'done' | 'progress' | 'blocked' | 'teal' | 'orange' | 'pink' | 'todo';
+/** Each Badge tone's fill and text, by token, so a pill here matches the Badge drawn over the active cell. */
+export const TONE_TOKENS: Record<OptionTone, [fill: string, text: string]> = {
+  neutral: ['--ink-100', '--ink-700'],
+  info: ['--info-bg', '--info-fg'],
+  review: ['--status-review-bg', '--status-review-fg'],
+  done: ['--status-done-bg', '--status-done-fg'],
+  progress: ['--status-progress-bg', '--status-progress-fg'],
+  blocked: ['--status-blocked-bg', '--status-blocked-fg'],
+  teal: ['--hue-teal-bg', '--hue-teal-fg'],
+  orange: ['--hue-orange-bg', '--hue-orange-fg'],
+  pink: ['--hue-pink-bg', '--hue-pink-fg'],
+  todo: ['--status-todo-bg', '--status-todo-fg'],
+};
 export const OPTION_COLOURS: { name: string; hex: string; tone: OptionTone }[] = [
   { name: 'Gray', hex: '#6e6878', tone: 'neutral' },
   { name: 'Blue', hex: '#1f5fbf', tone: 'info' },

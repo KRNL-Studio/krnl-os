@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Cell } from './Cell';
 import { Link, useNavigate } from 'react-router';
 import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
-import { optionSwatch, type CellMember, type OptionTone } from './presentation';
+import { optionSwatch, TONE_TOKENS, type CellMember, type OptionTone } from './presentation';
 import { hueOf } from '@/lib/identity';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
@@ -74,19 +74,6 @@ const CELL_PADDING = 10;
 /** People in a cell: an 18 pixel avatar, 6 pixels, the name, and 12 pixels before the next one (Cell.tsx). */
 const AVATAR_SIZE = 18;
 
-/** Each Badge tone's fill and text, by token, so a pill here matches the Badge drawn over the active cell. */
-const TONE_TOKENS: Record<OptionTone, [fill: string, text: string]> = {
-  neutral: ['--ink-100', '--ink-700'],
-  info: ['--info-bg', '--info-fg'],
-  review: ['--status-review-bg', '--status-review-fg'],
-  done: ['--status-done-bg', '--status-done-fg'],
-  progress: ['--status-progress-bg', '--status-progress-fg'],
-  blocked: ['--status-blocked-bg', '--status-blocked-fg'],
-  teal: ['--hue-teal-bg', '--hue-teal-fg'],
-  orange: ['--hue-orange-bg', '--hue-orange-fg'],
-  pink: ['--hue-pink-bg', '--hue-pink-fg'],
-  todo: ['--status-todo-bg', '--status-todo-fg'],
-};
 type Tone = { fill: string; text: string; dot: boolean };
 
 /**

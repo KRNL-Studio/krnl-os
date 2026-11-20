@@ -3,7 +3,7 @@
  * The hue is drawn by the .id-tint class (src/index.css) at the theme's lightness and chroma,
  * muted on purpose: orange belongs to what waits on you, so it is not among them.
  */
-const HUES = [292, 252, 208, 165, 130, 100, 345, 320];
+export const HUES = [292, 252, 208, 165, 130, 100, 345, 320];
 
 export function hueOf(name: string): number {
   let h = 0;

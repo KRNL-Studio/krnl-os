@@ -16,7 +16,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
-import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
+import { nextOptionColour, OPTION_COLOURS, optionSwatch, TONE_TOKENS } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
@@ -737,7 +737,7 @@ function ToggleRow({
   );
 }
 
-/** The ten named option colours. The swatch shows the colour the option's pills use. */
+/** The ten named option colours. The swatch shows the colour the option's pills use: its tone's ink, in either theme. */
 function ColourPicker({ name, value, onPick }: { name: string; value: string; onPick: (hex: string) => void }) {
   const [open, setOpen] = useState(false);
   const current = optionSwatch(value);
@@ -748,7 +748,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
         aria-expanded={open}
         className="grid size-7 shrink-0 place-items-center rounded-full max-md:size-11"
       >
-        <span className="size-4 rounded-full ring-1 ring-border" style={{ background: current.hex }} aria-hidden />
+        <span className="size-4 rounded-full ring-1 ring-border" style={{ background: `var(${TONE_TOKENS[current.tone][1]})` }} aria-hidden />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-auto p-2">
         <div role="radiogroup" aria-label={`Colour for ${name}`} className="grid grid-cols-5 gap-2">
@@ -771,7 +771,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
                   selected && 'ring-2 ring-ink-900 ring-offset-2 ring-offset-popover',
                 )}
               >
-                <span className="size-6 rounded-full md:size-5" style={{ background: swatch.hex }} aria-hidden />
+                <span className="size-6 rounded-full md:size-5" style={{ background: `var(${TONE_TOKENS[swatch.tone][1]})` }} aria-hidden />
               </button>
             );
           })}

@@ -52,7 +52,7 @@ const MARKS: Record<string, Mark> = {
   contentful: { bg: LOGOS.contentful.color, logo: 'contentful' },
   sanity: { bg: LOGOS.sanity.color, logo: 'sanity' },
   krnl: { bg: '#1f1f1e', krnl: true },
-  webhook: { bg: '#e9f5fb', fg: '#1d6a8e', Icon: Webhook },
+  webhook: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Webhook },
 };
 
 /** Where a release goes: the provider's own mark on its colour, or a plain icon for what changed?'s own surfaces. */
@@ -61,7 +61,7 @@ export function DestinationLogo({ kind, size = 28, className }: { kind: string; 
   if (mark.krnl) return <img src="/brand/krnl-os-mark.svg" alt="" width={size} height={size} className={cn('shrink-0', className)} />;
   const inner = Math.round(size * 0.52);
   return (
-    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-[28%]', className)} style={{ width: size, height: size, background: mark.bg, color: mark.fg ?? '#fff' }}>
+    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-[28%] text-white', className)} style={{ width: size, height: size, background: mark.bg, color: mark.fg }}>
       {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} strokeWidth={2.2} /> : null}
     </span>
   );

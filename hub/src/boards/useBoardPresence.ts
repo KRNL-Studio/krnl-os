@@ -10,6 +10,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
 import { postBye } from '../backend/farewell';
+import { HUES } from '../lib/identity';
 
 const BEAT_MS = 15_000;
 const GONE_MS = 40_000;
@@ -19,8 +20,9 @@ const POINTER_MS = 80;
 /** Tells this page apart from the same person's other tabs. */
 const TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
-/** Colours for people on a board, each readable under white initials and none the canvas's own selection purple. */
-const COLOURS = ['#6d28d9', '#0b6bcb', '#1f7a4d', '#b4237a', '#0e7490', '#a16207', '#b91c1c', '#4d7c0f'];
+/** Colours for people on a board: the identity hues (src/lib/identity.ts) dark enough for white initials and the
+ *  white edge of a pointer (4.5:1 or more on each), in both themes, and never the orange kept for what waits on you. */
+const COLOURS = HUES.map((h) => `oklch(0.48 0.13 ${h})`);
 const hashOf = (memberId: string) => {
   let h = 0;
   for (const ch of memberId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -91,7 +93,7 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
       [...heard.values()].map(({ tab, memberId: id, name, x, y, card }) => ({
         tab,
         name,
-        colour: colours.get(id) ?? '#666',
+        colour: colours.get(id) ?? COLOURS[0],
         x,
         y,
         card,

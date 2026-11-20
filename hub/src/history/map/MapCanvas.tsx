@@ -33,13 +33,13 @@ const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 
 
 function readColors(el: Element): Colors {
   const cs = getComputedStyle(el);
-  const v = (n: string, d: string) => cs.getPropertyValue(n).trim() || d;
-  // Fallbacks are the light theme's values (src/index.css), used only if a token is missing.
-  return { bg: v('--background', '#ffffff'), fg: v('--foreground', '#1c1c1b'), muted: v('--muted-foreground', '#5e5e59'), border: v('--border', 'rgb(28 28 27 / 0.08)'), hues: HUES.map((h) => v(h, '#8f8f89')), sun: v('--room-boards', '#b0862a'), open: v('--info-fg', '#2a5fa8') };
+  const v = (n: string) => cs.getPropertyValue(n).trim();
+  return { bg: v('--background'), fg: v('--foreground'), muted: v('--muted-foreground'), border: v('--border'), hues: HUES.map(v), sun: v('--room-boards'), open: v('--info-fg') };
 }
 
 const baseR = (n: MNode) => (n.kind === 'root' ? 15 : n.kind === 'project' ? Math.min(15, 8 + Math.sqrt(n.count) * 0.9) : n.kind === 'topic' ? Math.min(10, 4.5 + Math.sqrt(n.count) * 1.2) : n.kind === 'session' ? 3.6 : 3.2);
-const FONTS: Record<MNode['kind'], string> = { root: '700 15px', project: '650 13.5px', topic: '560 12px', session: '450 11.5px', decision: '450 11px', open: '450 11px' };
+// Steps of the type scale (src/index.css), as the canvas draws them at full zoom.
+const FONTS: Record<MNode['kind'], string> = { root: '700 15px', project: '650 13px', topic: '560 12px', session: '450 11px', decision: '450 11px', open: '450 11px' };
 const MAXW: Record<MNode['kind'], number> = { root: 120, project: 210, topic: 190, session: 200, decision: 230, open: 230 };
 
 /** The map itself: a canvas, so a thousand nodes pan and zoom at the frame rate. Labels are chosen per
