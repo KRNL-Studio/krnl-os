@@ -1085,6 +1085,22 @@ fn a_try_lost_with_the_server_that_ran_it_is_sent_again_by_the_sweep_and_one_sti
     assert_eq!(f.sweep(), json!(0));
 }
 
+// TS: hub/server/handler.ts:422-426 waits for the due forwards before sweeping their queue rows.
+#[test]
+fn the_startup_tick_finishes_an_overdue_forward_before_the_sweep() {
+    let f = Feeds::new("feeds-startup-sweep");
+    f.choose("pulls").unwrap();
+    let past = now_ms() - 1_000.0;
+    let queue_id = f.queued(&f.feed(), "waiting", past);
+    f.write(|w| crate::scheduler::run_at(w, past, "releaseFeeds:forward", json!({ "queueId": queue_id })));
+
+    crate::scheduler::run_periodic(&f.w.app);
+
+    assert_eq!(f.sent().len(), 1);
+    assert!(f.row(&queue_id).is_none());
+    assert!(!f.due(), "the sweep must not leave a second forward job behind");
+}
+
 // TS: hub/convex/releaseFeeds.test.ts:1108-1127, through the producer the App's webhook calls (`forward_to_releases`):
 // the webhook itself is G5's.
 #[test]
