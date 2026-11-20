@@ -10,7 +10,8 @@ Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. O
 and sync replay, drop each legacy object entry whose key contains U+0000, at any depth, and apply
 the rest of the value at the original change's clock. A change whose field name contains U+0000
 cannot address a field and is excluded from the merge. Warnings identify the table, row and
-field. The original log and signed batches retain their original values.
+field. The original log and signed batches retain their original values. Tombstones always
+delete their row, regardless of any value they carry.
 
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 

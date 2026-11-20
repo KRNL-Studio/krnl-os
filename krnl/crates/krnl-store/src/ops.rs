@@ -80,9 +80,10 @@ fn clean_op_value(table: Table, id: &str, field: &str, value: &mut Option<Value>
 pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
     let mut affected: BTreeMap<(u32, String), BTreeSet<String>> = BTreeMap::new();
     let mut candidates = conn.prepare(
-        "select hlc, tbl, id, field, value from ops where instr(field, char(0)) > 0 or instr(value, ?1) > 0",
+        "select hlc, tbl, id, field, value from ops
+          where (instr(field, char(0)) > 0 or instr(value, ?1) > 0) and field <> ?2",
     )?;
-    let mut candidates = candidates.query([r"\u0000"])?;
+    let mut candidates = candidates.query([r"\u0000", TOMBSTONE])?;
     let mut ignore = conn.prepare("insert into ignored_nul_ops (hlc) values (?1)")?;
     while let Some(row) = candidates.next()? {
         let number = row.get(1)?;
@@ -99,7 +100,7 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
         };
         if invalid_field || invalid_keys {
             warn_dropped_key(table, &id, &field);
-            if invalid_field || field == TOMBSTONE {
+            if invalid_field {
                 ignore.execute([row.get::<_, String>(0)?])?;
             }
             let field = per_key_field(table, &field).map(str::to_owned).unwrap_or(field);
@@ -124,9 +125,6 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
         }
         let mut doc: Doc = serde_json::from_str(&body)?;
         for field in fields {
-            if field == TOMBSTONE {
-                continue;
-            }
             let value = if merged_per_key(table, &field) {
                 settled_per_key(conn, &id, &field)?
             } else {
@@ -207,9 +205,7 @@ impl<'c> Write<'c> {
             self.store.clock.lock().unwrap().observe(hlc);
             // A change to a local table never comes from another device; one that claims to is dropped.
             let Some(table) = Table::from_number(op.table).filter(|t| !t.is_local()) else { continue };
-            if op.field.contains('\0')
-                || (op.is_tombstone() && op.value.as_ref().is_some_and(|v| refuse_nul(v, false).is_err()))
-            {
+            if op.field.contains('\0') {
                 warn_dropped_key(table, &op.id, &op.field);
                 continue;
             }
@@ -507,6 +503,50 @@ mod tests {
         assert_eq!(third.ops_since(0, 1000).unwrap().0.len(), rest.len() + 1);
     }
 
+    fn rerun_nul_key_migration(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(
+            "delete from migrations where name = 'normalizeText/002-skip-nul-keys';
+             drop view merge_ops;
+             drop table ignored_nul_ops;",
+        )
+    }
+
+    #[test]
+    fn a_tombstone_with_a_legacy_nul_key_still_wins() {
+        let path = temp_db("legacy-tombstone");
+        let key = [5u8; 32];
+        let old = Store::open(&path, &key).unwrap();
+        let id = old.write(|w| w.insert(Table::Issues, obj(json!({"title": "before"})))).unwrap();
+        let other = Store::open(&temp_db("legacy-tombstone-edit"), &[6u8; 32]).unwrap();
+        sync(&old, &other);
+        old.write(|w| {
+            w.delete(Table::Issues, &id)?;
+            w.conn().execute(
+                "update ops set value = ?1 where id = ?2 and field = '_deleted'",
+                [&json!({"ignored\0key": true}).to_string(), &id],
+            )?;
+            rerun_nul_key_migration(w.conn())?;
+            Ok(())
+        })
+        .unwrap();
+        let (history, _) = old.ops_since(0, 1000).unwrap();
+        drop(old);
+        let upgraded = Store::open(&path, &key).unwrap();
+        assert_eq!(upgraded.ops_since(0, 1000).unwrap().0, history);
+        let (tombstones, edits): (Vec<_>, Vec<_>) = history.into_iter().partition(Op::is_tombstone);
+        assert_eq!(tombstones.len(), 1);
+        other.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "offline edit"})))).unwrap();
+        sync(&other, &upgraded);
+        other.write(|w| w.apply(&tombstones)).unwrap();
+
+        let fresh = Store::open(&temp_db("legacy-tombstone-fresh"), &[7u8; 32]).unwrap();
+        fresh.write(|w| w.apply(&tombstones)).unwrap();
+        assert_eq!(fresh.write(|w| w.apply(&edits)).unwrap(), 0);
+        for store in [&upgraded, &other, &fresh] {
+            assert!(store.read(|r| r.get(Table::Issues, &id)).unwrap().is_none());
+        }
+    }
+
     fn row_values(store: &Store, id: &str) -> Option<Value> {
         store.read(|r| r.get(Table::DatabaseRows, id)).unwrap().unwrap().get("values").cloned()
     }
@@ -538,11 +578,7 @@ mod tests {
                     "values.bad\0key"
                 ],
             )?;
-            w.conn().execute_batch(
-                "delete from migrations where name = 'normalizeText/002-skip-nul-keys';
-                 drop view merge_ops;
-                 drop table ignored_nul_ops;",
-            )?;
+            rerun_nul_key_migration(w.conn())?;
             Ok(())
         })
         .unwrap();
