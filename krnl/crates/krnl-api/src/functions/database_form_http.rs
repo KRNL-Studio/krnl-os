@@ -126,6 +126,8 @@ async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> 
         "application/json" => serde_json::from_str::<Value>(text).map_err(|_| ReadError::Malformed)?,
         "application/x-www-form-urlencoded" => {
             let mut values = Map::new();
+            // `new URLSearchParams(text)` drops one leading "?".
+            let text = text.strip_prefix('?').unwrap_or(text);
             for (key, value) in url::form_urlencoded::parse(text.as_bytes()) {
                 let value = Value::String(value.into_owned());
                 match values.entry(key.into_owned()) {

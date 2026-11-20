@@ -421,6 +421,17 @@ async fn retry_keeps_escaped_answers_current_options_and_all_widgets() {
     assert_eq!(own["__proto__"], json!(["one", "two"]));
     assert_eq!(own["constructor"], "own");
     assert_eq!(own["toString"], "own");
+    // TS: hub/convex/databaseFormHttp.ts:58 `new URLSearchParams(text)` drops one leading "?", and only one.
+    let leading = read_values(
+        Request::builder()
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("??title=Kept&email=ok"))
+            .unwrap(),
+    )
+    .await
+    .ok()
+    .unwrap();
+    assert_eq!(Value::Object(leading), json!({"?title":"Kept","email":"ok"}));
     answers["email"] = json!("ok@example.com");
     answers["phone"] = json!("+1 202 555 0123");
     answers["number"] = json!(100);
