@@ -36,8 +36,8 @@ fn snapshot(r: &Read) -> Vec<(String, String, f64, f64)> {
         .unwrap()
 }
 
-// The limiter's rows live in the profile's file, so closing the profile and opening it again keeps every
-// balance and timestamp, as today's database keeps the component's rows through a restart.
+// TS: databaseFormLimits.ts:7 formLimiter, whose buckets are rows of the limiter component's table. They live in
+// the profile's file here, so closing the profile and opening it again keeps every balance and timestamp.
 #[test]
 fn balances_and_timestamps_survive_closing_and_reopening_the_profile() {
     let scratch = Scratch::new();
@@ -196,6 +196,8 @@ fn owner_limit_changes_and_profile_key_and_family_independence() {
     .unwrap();
 }
 
+// TS: databaseFormLimits.ts:7 formLimiter. Its buckets are written in the calling mutation's transaction, so a
+// call that fails leaves an existing bucket as it was and makes no new one.
 #[test]
 fn rollback_restores_existing_bucket_time_and_discards_new_buckets() {
     let scratch = Scratch::new();

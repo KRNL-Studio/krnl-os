@@ -611,7 +611,7 @@ async fn incomplete_settings_take_no_answers_or_body_bytes() {
     }
 }
 
-// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:136,170,199. Revocation after read, at body or proof, never redirects or saves.
+// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:139,163,173,207. Revocation after read, at body or proof, never redirects or saves.
 #[tokio::test]
 async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     let f = fixture("form-http-revoke-body");
@@ -669,7 +669,7 @@ async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     assert!(f.bucket(&FORM_IP, &caller_key(Some("192.0.2.1"))).is_some());
 }
 
-// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:108. Limit before form lookup; only socket addresses count.
+// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:109. Limit before form lookup; only socket addresses count.
 #[tokio::test]
 async fn page_turn_is_private_address_scoped_and_precedes_lookup() {
     let f = fixture("form-http-page-limit");
@@ -779,6 +779,8 @@ async fn page_limit_survives_closing_and_reopening_the_profile() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// TS: hub/convex/databaseForms.test.ts:569; databaseFormHttp.ts:204-215. A save that fails keeps the answers,
+// spends the attempt but not the day, and announces nothing.
 #[tokio::test]
 async fn a_write_failure_after_debit_rolls_back_domain_rows_not_the_attempt() {
     let f = fixture("form-http-transaction");

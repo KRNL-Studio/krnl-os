@@ -753,6 +753,8 @@ fn frame_pass_refusals_and_budgets() {
     );
     assert_eq!(f.pass(&t), forbidden("You can see pins here but not test as other accounts"));
 }
+// TS: hub/convex/devmode.ts:397,453-455,574-575. An unknown read, an oversize screenshot refused inside the
+// mutation (so its devmodeFile turn rolls back with it), and a refusal once the member's 30 are spent.
 #[test]
 fn frame_file_budget_unknown_reads_and_oversize_screenshot() {
     let f = Fixture::new("dev-budget");
