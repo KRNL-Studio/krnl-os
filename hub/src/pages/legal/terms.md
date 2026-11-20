@@ -1,3 +1,13 @@
+---
+id: legal/terms
+title: Terms of Service
+tier: legal
+status: draft
+covers:
+  paths: ["hub/shared/legal.ts", "hub/convex/agentLimits.ts", "krnl/crates/krnl-api/src/functions/agent_limits.rs"]
+  features: [terms, auth, limits, billing]
+  routes: [/terms]
+---
 *Last updated [confirm: the day it goes live]. Version 1.*
 
 These terms are an agreement between you and KRNL Studio [confirm: legal name and postal address], India ("we"), for using KRNL OS. You accept them when you create an account, and again when a new version asks you to.

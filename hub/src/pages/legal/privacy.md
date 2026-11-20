@@ -1,3 +1,13 @@
+---
+id: legal/privacy
+title: Privacy Policy
+tier: legal
+status: draft
+covers:
+  paths: ["hub/convex/databaseExport.ts", "hub/convex/deleteForever.ts", "hub/convex/schema.ts", "krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs", "krnl/crates/krnl-store/src/schema/**"]
+  features: [privacy, auth, data, files]
+  routes: [/privacy]
+---
 *Last updated [confirm: the day it goes live]. Version 1.*
 
 KRNL OS is run by KRNL Studio [confirm: legal name and postal address], India ("we"). This policy says what we collect when you use KRNL OS at os.krnl.studio, why, who else handles it, and what you can do about it. If anything here is unclear, write to [team@krnl.studio](mailto:team@krnl.studio).

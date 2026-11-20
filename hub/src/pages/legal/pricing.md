@@ -1,3 +1,13 @@
+---
+id: legal/pricing
+title: Pricing
+tier: legal
+status: draft
+covers:
+  paths: ["hub/shared/legal.ts"]
+  features: [pricing, billing, limits]
+  routes: [/pricing]
+---
 **Free during the beta.**
 
 - Unlimited members and agents.

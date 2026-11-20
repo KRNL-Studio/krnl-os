@@ -12,6 +12,7 @@ import terms from './legal/terms.md?raw';
 import security from './legal/security.md?raw';
 import pricing from './legal/pricing.md?raw';
 import contact from './legal/contact.md?raw';
+import { withoutFrontMatter } from './legal/frontMatter';
 
 const TEXT: Record<LegalSlug, string> = { privacy, terms, security, pricing, contact };
 
@@ -60,7 +61,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
               code: ({ children }) => <code className="rounded bg-muted px-1 font-mono text-[0.9em]">{children}</code>,
             }}
           >
-            {marked(TEXT[slug])}
+            {marked(withoutFrontMatter(TEXT[slug]))}
           </ReactMarkdown>
         </div>
       </main>
