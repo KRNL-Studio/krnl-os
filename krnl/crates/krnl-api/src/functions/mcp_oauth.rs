@@ -29,7 +29,7 @@ struct ExistingAgentArgs {
     name: String,
 }
 
-/// TS: hub/convex/mcpOAuth.ts:129-145 existingAgent. Only the invited key's permissions leave here.
+/// TS: hub/convex/mcpOAuth.ts:129-144 existingAgent. Only the invited key's permissions leave here.
 fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ExistingAgentArgs { workspace_id, name } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -91,6 +91,7 @@ fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
 /// Stored connections belong to their consenting user, even after their membership/workspace goes.
 /// TS: mcpOAuth.ts:520-571. Names are the two joins exposed by that owned grant, never whole rows.
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    // `args` checks only the outer object: serde would read `paginationOpts` from an array too.
     if !a.get("paginationOpts").is_some_and(Value::is_object) {
         return Err(AppError::BadArgs("paginationOpts must be an object".into()));
     }
@@ -132,16 +133,16 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let client = client_for(r, str_of(grant, "clientId"))?;
         let workspace = r.get(Table::Workspaces, str_of(grant, "workspaceId"))?;
         let mut entry = json!({
-            "id": grant["_id"],
+            "id": grant.get("_id"),
             "name": client.as_ref().and_then(|c| c.get("name")).unwrap_or(&json!("MCP client")),
-            "workspaceId": grant["workspaceId"],
+            "workspaceId": grant.get("workspaceId"),
             "workspaceName": workspace.as_ref().and_then(|w| w.get("name")).unwrap_or(&json!("Removed workspace")),
-            "scope": grant["scope"],
+            "scope": grant.get("scope"),
             "revoked": grant.contains_key("revokedAt"),
-            "createdAt": grant["createdAt"],
+            "createdAt": grant.get("createdAt"),
         });
-        if truthy(grant.get("agentName")) {
-            entry["agent"] = grant["agentName"].clone();
+        if let Some(agent) = grant.get("agentName").filter(|a| truthy(Some(*a))) {
+            entry["agent"] = agent.clone();
         }
         page.push(row.map(|_| entry));
     }
@@ -154,7 +155,7 @@ struct RevokeArgs {
     grant_id: String,
 }
 
-/// TS: mcpOAuth.ts:590-603. Retrying an owned revocation preserves its original timestamp.
+/// TS: mcpOAuth.ts:588-598. Retrying an owned revocation preserves its original timestamp.
 fn revoke(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RevokeArgs { grant_id } = args(a)?;
     id_arg(&grant_id, Table::McpGrants, "grantId")?;
@@ -175,7 +176,7 @@ struct RevokeManyArgs {
     grant_ids: Vec<String>,
 }
 
-/// TS: mcpOAuth.ts:574-588. One transaction; each distinct owned connection changes once.
+/// TS: mcpOAuth.ts:574-586. One transaction; each distinct owned connection changes once.
 fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RevokeManyArgs { grant_ids } = args(a)?;
     for id in &grant_ids {
