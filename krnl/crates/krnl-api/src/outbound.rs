@@ -26,7 +26,7 @@
 //!
 //! One request is one exchange: nothing follows a redirect. A 301, 302, 303, 307 or 308 comes back
 //! as it is (`Response::is_redirect`, with its `location` header), which is what `redirect: 'manual'`
-//! gives. A port of `redirect: 'error'` treats such an answer as a failed request; a port of a fetch
+//! gives. `Request::reject_redirects` fails at the headers for `redirect: 'error'`; a port of a fetch
 //! that follows redirects (fetch's default) follows them itself. The timeout runs from the first
 //! connection attempt to the body's last byte, as an `AbortSignal` passed to `fetch` covers reading
 //! the body too. Only `https:` URLs are sent. `send` blocks: call it from an action's thread
@@ -72,10 +72,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpStream;
+use tokio::time::{timeout_at, Instant};
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
 use url::{Host, Position, Url};
@@ -92,7 +94,7 @@ pub const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Reads one configuration value by name: `process.env[name]` in the TS.
 pub type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
 /// Makes one request: the network in the app, a route table in tests.
-type Fetch = dyn Fn(&Request) -> Result<Response, Failure> + Send + Sync;
+type Fetch = dyn Fn(&Request) -> Result<Response, ResponseFailure> + Send + Sync;
 
 /// The network and the configuration, as the app reaches them (`App::outbound`).
 pub struct Outbound {
@@ -110,6 +112,11 @@ impl Default for Outbound {
 impl Outbound {
     /// Sends `request` and reads its answer. See the module's documentation.
     pub fn send(&self, request: &Request) -> Result<Response, Failure> {
+        self.send_with_body_errors(request).map_err(ResponseFailure::into_failure)
+    }
+
+    /// Distinguishes a failed `fetch()` from a failed read of the response body.
+    pub(crate) fn send_with_body_errors(&self, request: &Request) -> Result<Response, ResponseFailure> {
         let fetch = self.fetch.read().unwrap_or_else(|e| e.into_inner()).clone();
         fetch(request)
     }
@@ -125,7 +132,11 @@ impl Outbound {
     pub fn route(&self, routes: Routes) -> Arc<Routes> {
         let routes = Arc::new(routes);
         let answering = routes.clone();
-        *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| answering.answer(request));
+        *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| {
+            let response = answering.answer(request).map_err(ResponseFailure::Request)?;
+            request.check_redirect(response.status)?;
+            Ok(response)
+        });
         routes
     }
 
@@ -153,6 +164,7 @@ pub struct Request {
     /// The most body the answer may have; past it the request fails with `Failure::TooLarge`.
     pub limit: usize,
     bounded_success_body: bool,
+    reject_redirects: bool,
 }
 
 impl fmt::Debug for Request {
@@ -165,6 +177,7 @@ impl fmt::Debug for Request {
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .field("timeout", &self.timeout)
             .field("limit", &self.limit)
+            .field("reject_redirects", &self.reject_redirects)
             .finish()
     }
 }
@@ -179,6 +192,7 @@ impl Request {
             timeout,
             limit: MAX_BODY,
             bounded_success_body: false,
+            reject_redirects: false,
         }
     }
 
@@ -202,6 +216,19 @@ impl Request {
     pub(crate) fn bounded_success_body(mut self, bytes: usize) -> Request {
         self.bounded_success_body = true;
         self.limit(bytes)
+    }
+
+    /// `redirect: 'error'`: reject a redirect without reading its body.
+    pub(crate) fn reject_redirects(mut self) -> Request {
+        self.reject_redirects = true;
+        self
+    }
+
+    fn check_redirect(&self, status: u16) -> Result<(), ResponseFailure> {
+        if self.reject_redirects && is_redirect(status) {
+            return Err(ResponseFailure::Request(Failure::Network("unexpected redirect".into())));
+        }
+        Ok(())
     }
 
     /// The first value of a header the caller set, by any case of its name.
@@ -252,7 +279,7 @@ impl Response {
 
     /// Whether this is an answer fetch would follow, or refuse with `redirect: 'error'`.
     pub fn is_redirect(&self) -> bool {
-        matches!(self.status, 301 | 302 | 303 | 307 | 308)
+        is_redirect(self.status)
     }
 
     /// `res.headers.get(name)`: every value of the header joined with ", ", or `None`.
@@ -284,6 +311,24 @@ impl Response {
     }
 }
 
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+#[derive(Debug)]
+pub(crate) enum ResponseFailure {
+    Request(Failure),
+    Body(Failure),
+}
+
+impl ResponseFailure {
+    fn into_failure(self) -> Failure {
+        match self {
+            Self::Request(failure) | Self::Body(failure) => failure,
+        }
+    }
+}
+
 /// Why a request has no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -311,9 +356,12 @@ impl std::fmt::Display for Failure {
 #[cfg(test)]
 #[derive(Default)]
 pub struct Routes {
-    table: Vec<(String, Box<Fetch>)>,
+    table: Vec<(String, Box<Route>)>,
     seen: std::sync::Mutex<Vec<Request>>,
 }
+
+#[cfg(test)]
+type Route = dyn Fn(&Request) -> Result<Response, Failure> + Send + Sync;
 
 #[cfg(test)]
 impl Routes {
@@ -394,21 +442,36 @@ fn tls(roots: rustls::RootCertStore) -> TlsConnector {
 const FETCH_DEFAULTS: [(&str, &str); 4] =
     [("accept", "*/*"), ("accept-language", "*"), ("sec-fetch-mode", "cors"), ("user-agent", "node")];
 
-fn network(request: &Request) -> Result<Response, Failure> {
-    run(request.timeout, async {
+fn network(request: &Request) -> Result<Response, ResponseFailure> {
+    run(request, async {
         let url = target(request)?;
         let tcp = connect(&url).await?;
         exchange(tcp, &url, request, &TLS).await
     })
 }
 
-/// Runs `work` on a runtime of its own, within `timeout`. A name lookup still running when the
-/// time is up is left to finish on its own thread.
-fn run(timeout: Duration, work: impl Future<Output = Result<Response, Failure>>) -> Result<Response, Failure> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(failed)?;
-    let answer = runtime.block_on(async { tokio::time::timeout(timeout, work).await.unwrap_or(Err(Failure::Timeout)) });
+/// Reads the headers and body on a runtime of its own, under one deadline. A name lookup still
+/// running when the time is up is left to finish on its own thread.
+fn run(
+    request: &Request,
+    head: impl Future<Output = Result<hyper::Response<Incoming>, Failure>>,
+) -> Result<Response, ResponseFailure> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| ResponseFailure::Request(failed(e)))?;
+    let answer = runtime.block_on(async {
+        let deadline = Instant::now() + request.timeout;
+        let response = before(deadline, head).await.map_err(ResponseFailure::Request)?;
+        request.check_redirect(response.status().as_u16())?;
+        before(deadline, read_body(response, request)).await.map_err(ResponseFailure::Body)
+    });
     runtime.shutdown_background();
     answer
+}
+
+async fn before<T>(deadline: Instant, work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    timeout_at(deadline, work).await.unwrap_or(Err(Failure::Timeout))
 }
 
 /// The URL to send to: only an https one.
@@ -432,8 +495,13 @@ async fn connect(url: &Url) -> Result<TcpStream, Failure> {
     TcpStream::connect((host.as_str(), port)).await.map_err(failed)
 }
 
-/// TLS over `tcp`, the request, and its answer read whole.
-async fn exchange(tcp: TcpStream, url: &Url, request: &Request, tls: &TlsConnector) -> Result<Response, Failure> {
+/// TLS over `tcp`, the request, and the response headers.
+async fn exchange(
+    tcp: TcpStream,
+    url: &Url,
+    request: &Request,
+    tls: &TlsConnector,
+) -> Result<hyper::Response<Incoming>, Failure> {
     let host = url.host_str().unwrap_or_default();
     // Node matches the certificate's name without a final dot (tls.js `checkServerIdentity`).
     let name = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
@@ -442,7 +510,10 @@ async fn exchange(tcp: TcpStream, url: &Url, request: &Request, tls: &TlsConnect
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(failed)?;
     // It stops with the runtime, once the answer has been read.
     tokio::spawn(connection);
-    let response = sender.send_request(wire(url, request)?).await.map_err(failed)?;
+    sender.send_request(wire(url, request)?).await.map_err(failed)
+}
+
+async fn read_body(response: hyper::Response<Incoming>, request: &Request) -> Result<Response, Failure> {
     let status = response.status().as_u16();
     // A header value is Latin-1 text to undici, one character a byte.
     let headers = response
@@ -521,4 +592,4 @@ fn failed(e: impl std::fmt::Display) -> Failure {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

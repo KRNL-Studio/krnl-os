@@ -66,7 +66,8 @@ changes this device holds for it. One still waiting is forgotten when its next t
 forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
 had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
 changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
-need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`).
+need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
+cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
 
 ## 20 Nov 2026: Enable releases is off in the core
 

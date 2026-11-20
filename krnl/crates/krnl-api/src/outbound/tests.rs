@@ -121,6 +121,10 @@ fn an_answer_reads_as_fetch_reads_it() {
 /// A TLS server on this machine with the test certificate. It reads one request, headers and
 /// body, answers it with `answer` after `pause`, and gives back what it read.
 fn serve(answer: Vec<u8>, pause: Duration) -> (u16, JoinHandle<Vec<u8>>) {
+    serve_held(answer, pause, Duration::ZERO)
+}
+
+fn serve_held(answer: Vec<u8>, pause: Duration, hold: Duration) -> (u16, JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind((HERE, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let chain = vec![CertificateDer::from_pem_slice(LEAF).unwrap()];
@@ -138,6 +142,7 @@ fn serve(answer: Vec<u8>, pause: Duration) -> (u16, JoinHandle<Vec<u8>>) {
         std::thread::sleep(pause);
         let _ = tls.write_all(&answer);
         let _ = tls.flush();
+        std::thread::sleep(hold);
         tls.conn.send_close_notify();
         let _ = tls.flush();
         let _ = tls.sock.shutdown(Shutdown::Write);
@@ -175,11 +180,31 @@ fn trusting_the_test_ca() -> TlsConnector {
 
 /// `request` sent to the server on `port`, whatever its host resolves to, trusting `tls`.
 fn sent(request: &Request, port: u16, tls: TlsConnector) -> Result<Response, Failure> {
-    run(request.timeout, async {
+    sent_with_body_errors(request, port, tls).map_err(ResponseFailure::into_failure)
+}
+
+fn sent_with_body_errors(request: &Request, port: u16, tls: TlsConnector) -> Result<Response, ResponseFailure> {
+    run(request, async {
         let url = target(request)?;
         let tcp = TcpStream::connect((HERE, port)).await.map_err(failed)?;
         exchange(tcp, &url, request, &tls).await
     })
+}
+
+/// Route one request to a loopback TLS server without DNS. `hold` keeps a partial response open.
+pub(crate) fn route_tls(
+    outbound: &Outbound,
+    answer: Vec<u8>,
+    hold: Duration,
+    timeout: Duration,
+) -> JoinHandle<Vec<u8>> {
+    let (port, server) = serve_held(answer, Duration::ZERO, hold);
+    *outbound.fetch.write().unwrap() = Arc::new(move |request| {
+        let mut request = request.clone();
+        request.timeout = timeout;
+        sent_with_body_errors(&request, port, trusting_the_test_ca())
+    });
+    server
 }
 
 #[test]
