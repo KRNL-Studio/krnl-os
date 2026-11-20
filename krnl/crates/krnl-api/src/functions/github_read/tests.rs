@@ -1,13 +1,12 @@
 //! Read-side source mapping: github.test.ts:178-224 and :417-471 assert release projection,
-//! linked issue summaries, newest publication first, edits and deletion. These tests seed retained
-//! rows instead of porting webhook writes. Access and pagination controls map to github.ts:55-62,
+//! linked issue summaries, newest publication first, edits and deletion. These tests put rows in the
+//! table instead of porting webhook writes. Access and pagination controls map to github.ts:55-62,
 //! :1377-1416 and runtime.ts:877-882, :902-949. They make the public call through the native dispatcher.
 
 use krnl_core::access::Visible;
-use krnl_core::id::new_id_numbered;
-use krnl_core::parents::number_of;
 use krnl_core::{new_id, AppError};
-use krnl_store::rusqlite::params;
+
+use super::super::fields;
 
 use super::*;
 use crate::functions::world::{person, World};
@@ -27,30 +26,27 @@ fn first(w: &World, who: &Identity, project: &str, count: f64) -> Value {
     read(w, who, project, json!({ "numItems": count, "cursor": null }))
 }
 
-fn seed(w: &World, project: &str, stamp: &str, created: f64, published: f64, patch: Value) -> String {
-    let id = new_id_numbered(number_of(TABLE).unwrap());
+fn entry(w: &World, project: &str, published: f64, patch: Value) -> Doc {
     let mut doc = json!({
         "workspaceId": w.ws, "projectId": project, "repoId": 73, "repo": "krnl/atlas", "releaseId": 83,
         "tag": "v1", "name": "Release", "notes": "Notes", "url": "https://example.test/release",
         "prerelease": false, "publishedAt": published, "issueIds": [],
-        "accessToken": "retained-secret", "extra": { "private": "inert" },
+        "accessToken": "stored-secret", "extra": { "private": "inert" },
     });
     doc.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-    w.app
-        .store
-        .write(|write| {
-            write.conn().execute(
-                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
-                params![id, TABLE, created, doc.to_string(), stamp],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    fields(doc)
+}
+
+/// A release in the table, made at `created`.
+fn seed(w: &World, project: &str, created: f64, published: f64, patch: Value) -> String {
+    let id = new_id(Table::ChangelogEntries);
+    let doc = entry(w, project, published, patch);
+    w.app.store.write(|write| write.insert_moved(Table::ChangelogEntries, &id, created, doc)).unwrap();
     id
 }
 
 fn remove(w: &World, id: &str) {
-    w.app.store.write(|write| Ok(write.conn().execute("delete from importedRows where id = ?1", [id])?)).unwrap();
+    w.app.store.write(|write| write.delete(Table::ChangelogEntries, id).map(|_| ())).unwrap();
 }
 
 fn ids(page: &Value) -> Vec<String> {
@@ -83,7 +79,7 @@ fn access_gate_returns_exact_refusal_shape_before_pagination_semantics() {
         .store
         .write(|write| Ok(write.conn().execute("delete from grants where doc ->> '$.memberId' = ?1", [&member])?))
         .unwrap();
-    seed(&w, &project, &w.ws, 1.0, 1.0, json!({}));
+    seed(&w, &project, 1.0, 1.0, json!({}));
     assert_eq!(first(&w, &guest, &project, 20.0), denied);
     assert_eq!(read(&w, &guest, &project, json!({ "numItems": -1, "cursor": "invalid" })), denied);
     assert_eq!(read(&w, &w.owner, &new_id(Table::Projects), json!({ "numItems": -1, "cursor": "invalid" })), denied);
@@ -124,18 +120,17 @@ fn validation_runs_before_access_and_invalid_pagination_is_not_hidden() {
 }
 
 #[test]
-fn retained_release_projection_excludes_foreign_owners_and_secret_fields() {
+fn release_projection_excludes_other_projects_and_secret_fields() {
     let (w, project) = world("changelog-projection");
-    let own = seed(&w, &project, &w.ws, 1.0, 100.0, json!({ "author": "rohit" }));
-    let anonymous = seed(&w, &project, &w.ws, 2.0, 99.0, json!({}));
-    // Kept rows are found by their workspace stamp and their projectId, as the TS finds them by projectId.
-    seed(&w, &project, &new_id(Table::Workspaces), 9.0, 999.0, json!({}));
-    seed(&w, &new_id(Table::Projects), &w.ws, 9.0, 999.0, json!({}));
+    let own = seed(&w, &project, 1.0, 100.0, json!({ "author": "rohit" }));
+    let anonymous = seed(&w, &project, 2.0, 99.0, json!({}));
+    // Releases are found by their projectId, as the TS finds them.
+    seed(&w, &new_id(Table::Projects), 9.0, 999.0, json!({}));
     let raw = || {
         w.app
             .store
             .read(|r| {
-                let mut stmt = r.conn().prepare("select doc from importedRows order by id")?;
+                let mut stmt = r.conn().prepare("select doc from changelogEntries order by id")?;
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
@@ -152,7 +147,7 @@ fn retained_release_projection_excludes_foreign_owners_and_secret_fields() {
     assert_eq!(ids(&next), [anonymous]);
     assert!(next["page"][0].get("author").is_none());
     assert_eq!(next["isDone"], true);
-    assert_eq!(raw(), before, "a changelog read must never rewrite retained data");
+    assert_eq!(raw(), before, "a changelog read must never rewrite a release");
 }
 
 // Read assertions of hub/convex/github.test.ts:178-224 and :417-470. No webhook port is claimed.
@@ -173,7 +168,6 @@ fn release_issue_summaries_use_current_project_keys_and_current_folder_access() 
     seed(
         &w,
         &project,
-        &w.ws,
         1.0,
         100.0,
         json!({ "issueIds": [issue["id"], hidden["id"], foreign["id"], new_id(Table::Issues)] }),
@@ -200,11 +194,11 @@ fn release_issue_summaries_use_current_project_keys_and_current_folder_access() 
 #[test]
 fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() {
     let (w, project) = world("changelog-order");
-    let oldest = seed(&w, &project, &w.ws, 900.0, 9.0, json!({}));
-    let published = seed(&w, &project, &w.ws, 1.0, 100.0, json!({}));
-    let tied_a = seed(&w, &project, &w.ws, 2.125, 100.0, json!({}));
-    let tied_b = seed(&w, &project, &w.ws, 2.125, 100.0, json!({}));
-    let newer = seed(&w, &project, &w.ws, 3.5, 100.0, json!({}));
+    let oldest = seed(&w, &project, 900.0, 9.0, json!({}));
+    let published = seed(&w, &project, 1.0, 100.0, json!({}));
+    let tied_a = seed(&w, &project, 2.125, 100.0, json!({}));
+    let tied_b = seed(&w, &project, 2.125, 100.0, json!({}));
+    let newer = seed(&w, &project, 3.5, 100.0, json!({}));
     let mut tied = [tied_a, tied_b];
     tied.sort();
     let expected = vec![newer.clone(), tied[1].clone(), tied[0].clone(), published.clone(), oldest.clone()];
@@ -235,7 +229,7 @@ fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() 
 #[test]
 fn end_cursor_is_inclusive_and_survives_deleted_boundaries() {
     let (w, project) = world("changelog-end");
-    let ids: Vec<_> = (1..=5).map(|n| seed(&w, &project, &w.ws, n as f64, n as f64, json!({}))).collect();
+    let ids: Vec<_> = (1..=5).map(|n| seed(&w, &project, n as f64, n as f64, json!({}))).collect();
     let a = first(&w, &w.owner, &project, 1.0);
     let b = read(&w, &w.owner, &project, json!({ "numItems": 2, "cursor": a["continueCursor"] }));
     let opts = json!({ "numItems": 1, "cursor": a["continueCursor"], "endCursor": b["continueCursor"] });
@@ -269,9 +263,9 @@ fn cursor_round_trips_adjacent_creation_times_after_its_row_is_deleted() {
     let clock: f64 = 1_793_896_283_157.251;
     let newer = f64::from_bits(clock.to_bits() + 1);
     let older = f64::from_bits(clock.to_bits() - 1);
-    let bottom = seed(&w, &project, &w.ws, older, 100.125, json!({}));
-    let middle = seed(&w, &project, &w.ws, clock, 100.125, json!({}));
-    let top = seed(&w, &project, &w.ws, newer, 100.125, json!({}));
+    let bottom = seed(&w, &project, older, 100.125, json!({}));
+    let middle = seed(&w, &project, clock, 100.125, json!({}));
+    let top = seed(&w, &project, newer, 100.125, json!({}));
     let a = first(&w, &w.owner, &project, 1.0);
     assert_eq!(ids(&a), std::slice::from_ref(&top));
     let b = read(&w, &w.owner, &project, json!({ "numItems": 1, "cursor": a["continueCursor"] }));
@@ -286,7 +280,7 @@ fn cursor_round_trips_adjacent_creation_times_after_its_row_is_deleted() {
 #[test]
 fn query_failures_are_errors_instead_of_empty_successes() {
     let (w, project) = world("changelog-errors");
-    seed(&w, &project, &w.ws, 1.0, 1.0, json!({ "notes": false }));
+    seed(&w, &project, 1.0, 1.0, json!({ "notes": false }));
     assert!(matches!(
         w.call(
             &w.owner,
@@ -295,15 +289,14 @@ fn query_failures_are_errors_instead_of_empty_successes() {
         ),
         Err(AppError::Internal(_))
     ));
-    w.app.store.write(|write| Ok(write.conn().execute("drop table importedRows", [])?)).unwrap();
-    assert!(matches!(
-        w.call(
-            &w.owner,
-            "github:changelog",
-            json!({ "projectId": project, "paginationOpts": { "numItems": 10, "cursor": null } })
-        ),
-        Err(AppError::Internal(_))
-    ));
+    // A walk that fails fails the whole read, which /api/rpc answers as an internal error (rpc.rs).
+    w.app.store.write(|write| Ok(write.conn().execute("drop table changelogEntries", [])?)).unwrap();
+    let ctx = crate::rpc::Ctx::new(&w.app, &w.owner);
+    let a = json!({ "projectId": project, "paginationOpts": { "numItems": 10, "cursor": null } });
+    let Err(failed) = w.app.store.read_tracked(|r| Ok(changelog(&ctx, r, a).map(Visible::into_inner))) else {
+        panic!("a read whose walk failed stood");
+    };
+    assert!(format!("{failed:#}").contains("reading changelogEntries"), "{failed:#}");
 }
 
 // The page cap is the core's (paging.rs PAGE_MAX): the engine has none. The end-cursor batches of 500
@@ -311,25 +304,13 @@ fn query_failures_are_errors_instead_of_empty_successes() {
 #[test]
 fn page_cap_and_large_end_range_use_bounded_batches_without_losing_releases() {
     let (w, project) = world("changelog-batches");
-    let prototype = seed(&w, &project, &w.ws, 0.0, 0.0, json!({}));
+    seed(&w, &project, 0.0, 0.0, json!({}));
     w.app
         .store
         .write(|write| {
-            let raw: String =
-                write.conn().query_row("select doc from importedRows where id = ?1", [&prototype], |row| row.get(0))?;
-            let mut doc: Value = serde_json::from_str(&raw)?;
-            let mut insert = write
-                .conn()
-                .prepare("insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)")?;
             for n in 1..=1001 {
-                doc["publishedAt"] = json!(n);
-                insert.execute(params![
-                    new_id_numbered(number_of(TABLE).unwrap()),
-                    TABLE,
-                    n as f64,
-                    doc.to_string(),
-                    w.ws
-                ])?;
+                let doc = entry(&w, &project, n as f64, json!({}));
+                write.insert_moved(Table::ChangelogEntries, &new_id(Table::ChangelogEntries), n as f64, doc)?;
             }
             Ok(())
         })
@@ -351,20 +332,11 @@ fn page_cap_and_large_end_range_use_bounded_batches_without_losing_releases() {
 
 // Read-side edit and delete assertions of github.test.ts:464-470. No release job is run.
 #[test]
-fn changed_and_deleted_retained_releases_are_read_from_the_current_snapshot() {
+fn changed_and_deleted_releases_are_read_from_the_current_snapshot() {
     let (w, project) = world("changelog-edits");
-    let id = seed(&w, &project, &w.ws, 1.0, 1.0, json!({}));
+    let id = seed(&w, &project, 1.0, 1.0, json!({}));
     assert_eq!(first(&w, &w.owner, &project, 10.0)["page"][0]["notes"], "Notes");
-    w.app
-        .store
-        .write(|write| {
-            write.conn().execute(
-                "update importedRows set doc = json_set(doc, '$.notes', ?1, '$.name', ?2) where id = ?3",
-                params!["New notes", "Changelog", id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    w.patch(Table::ChangelogEntries, &id, json!({ "notes": "New notes", "name": "Changelog" }));
     let result = first(&w, &w.owner, &project, 10.0);
     assert_eq!(result["page"][0]["name"], "Changelog");
     assert_eq!(result["page"][0]["notes"], "New notes");
@@ -379,8 +351,8 @@ fn changed_and_deleted_retained_releases_are_read_from_the_current_snapshot() {
 fn public_queries_recheck_project_access_in_each_snapshot() {
     let (w, project) = world("changelog-current-access");
     let (reader, member) = w.join("reader");
-    seed(&w, &project, &w.ws, 1.0, 1.0, json!({}));
-    seed(&w, &project, &w.ws, 2.0, 2.0, json!({}));
+    seed(&w, &project, 1.0, 1.0, json!({}));
+    seed(&w, &project, 2.0, 2.0, json!({}));
     let first = first(&w, &reader, &project, 1.0);
     w.patch(Table::Members, &member, json!({ "removed": true }));
     assert_eq!(

@@ -41,6 +41,7 @@ tables! {
     BoardMedia = 10019 => "boardMedia",
     BoardOps = 10020 => "boardOps",
     Boards = 10003 => "boards",
+    ChangelogEntries = 10184 => "changelogEntries",
     Channels = 10004 => "channels",
     ClientErrors = 10200 => "clientErrors",
     DatabaseChanges = 10113 => "databaseChanges",
@@ -66,6 +67,12 @@ tables! {
     Docs = 10005 => "docs",
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
+    GithubDeliveries = 10183 => "githubDeliveries",
+    GithubInstallations = 10180 => "githubInstallations",
+    GithubLinks = 10182 => "githubLinks",
+    GithubProposals = 10320 => "githubProposals",
+    GithubRepos = 10181 => "githubRepos",
+    GithubStrays = 10310 => "githubStrays",
     Grants = 10006 => "grants",
     HistoryItems = 10030 => "historyItems",
     HistoryMessages = 10028 => "historyMessages",
@@ -90,6 +97,9 @@ tables! {
     Pairings = 10021 => "pairings",
     Pins = 10192 => "pins",
     Projects = 10012 => "projects",
+    ReleaseFeedQueue = 10261 => "releaseFeedQueue",
+    ReleaseFeeds = 10260 => "releaseFeeds",
+    ReleaseSends = 10262 => "releaseSends",
     RetiredKeys = 10290 => "retiredKeys",
     Reviews = 10350 => "reviews",
     RoomCodes = 10013 => "roomCodes",
@@ -116,6 +126,7 @@ impl Table {
                 | Table::DatabaseRelationEdges
                 | Table::DeviceSignIns
                 | Table::ErrorDigests
+                | Table::GithubDeliveries
                 | Table::HistoryItems
                 | Table::HistoryMessages
                 | Table::HistoryNodes

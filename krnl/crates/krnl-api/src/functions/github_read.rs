@@ -1,11 +1,11 @@
-//! github.ts:1377-1416, the public changelog read only. GitHub configuration, OAuth, polling,
-//! webhooks and writes are not ported here. Retained release rows stay inert in importedRows.
+//! github.ts:1363-1416, the public changelog read only. GitHub configuration, OAuth, polling,
+//! webhooks and writes are not ported here.
 
-use krnl_core::access::Visible;
-use krnl_core::parents::is_id_of_table;
+use std::collections::HashMap;
+
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::{params_from_iter, types::Value as Sql};
-use krnl_store::{kept_field, Read};
+use krnl_store::{Cursor, Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -20,9 +20,6 @@ use crate::rpc::{Ctx, Reply};
 mod tests;
 
 pub const FUNCTIONS: Functions = &[("github:changelog", Run::Query(changelog))];
-const TABLE: &str = "changelogEntries";
-/// The engine reads an index with an end cursor in batches of this many rows (runtime.ts:920).
-const BATCH: usize = 500;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,10 +28,12 @@ struct Args {
     pagination_opts: PageOpts,
 }
 
-/// A kept row as `entryOut` (github.ts:1363-1374) reads it.
+/// A row as `entryOut` (github.ts:1363-1374) reads it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
+    #[serde(rename = "_id")]
+    id: String,
     repo: String,
     tag: String,
     name: String,
@@ -47,92 +46,25 @@ struct Entry {
     issue_ids: Vec<String>,
 }
 
-/// The keys of `by_projectId_and_publishedAt` for one row: projectId, publishedAt, _creationTime, _id.
-struct Keys {
-    project: String,
-    published: f64,
-    created: f64,
-    id: String,
-}
-
-impl Keys {
-    /// The engine's cursor: each index key of the last row read, as JSON (runtime.ts:877 encodeCursor).
-    fn encode(&self) -> String {
-        json!([
-            json!(self.project).to_string(),
-            js_number(self.published).to_string(),
-            js_number(self.created).to_string(),
-            json!(self.id).to_string(),
-        ])
-        .to_string()
-    }
-
-    fn decode(text: &str) -> Option<Keys> {
-        let [project, published, created, id]: [String; 4] = serde_json::from_str(text).ok()?;
-        Some(Keys {
-            project: serde_json::from_str(&project).ok()?,
-            published: serde_json::from_str(&published).ok()?,
-            created: serde_json::from_str(&created).ok()?,
-            id: serde_json::from_str(&id).ok()?,
-        })
-    }
-}
-
 /// Where a cursor points. None, "" and "_end_cursor" point nowhere (runtime.ts:911); the engine fails
-/// the query on a cursor it cannot read.
-fn place(cursor: Option<&str>) -> AppResult<Option<Keys>> {
+/// the query on a cursor it cannot read, which here is one without this index's keys: projectId,
+/// publishedAt, _creationTime and _id, each as JSON.
+fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
+    let keys = |c: &str| -> Option<()> {
+        let [project, published, created, id]: [String; 4] = serde_json::from_str(c).ok()?;
+        serde_json::from_str::<String>(&project).ok()?;
+        serde_json::from_str::<f64>(&published).ok()?;
+        serde_json::from_str::<f64>(&created).ok()?;
+        serde_json::from_str::<String>(&id).ok()?;
+        Some(())
+    };
     match cursor {
         None | Some("" | "_end_cursor") => Ok(None),
-        Some(c) => Keys::decode(c).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
+        Some(c) => keys(c)
+            .and_then(|()| Cursor::decode(c))
+            .map(Some)
+            .ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
     }
-}
-
-/// One batch of the project's kept releases, newest first, after `after` and at or before `end` in
-/// the index's order. The table, workspace and kept projectId are the prefix of the kept rows' index
-/// (`importedRows_by_projectId`).
-fn batch(
-    r: &Read,
-    workspace: &str,
-    project: &str,
-    after: Option<&Keys>,
-    end: Option<&Keys>,
-    limit: usize,
-) -> AppResult<Vec<(Keys, Entry)>> {
-    let published = kept_field("publishedAt");
-    let keys = format!("({}), ({published}), created, id", kept_field("projectId"));
-    let mut values = vec![Sql::Text(TABLE.into()), Sql::Text(workspace.into()), Sql::Text(project.into())];
-    let mut sql = format!(
-        "select id, created, doc from importedRows where tbl = ?1 and workspaceId = ?2 and ({}) = ?3",
-        kept_field("projectId")
-    );
-    for (bound, comparison) in [(after, "<"), (end, ">=")] {
-        if let Some(k) = bound {
-            let n = values.len();
-            sql.push_str(&format!(" and ({keys}) {comparison} (?{}, ?{}, ?{}, ?{})", n + 1, n + 2, n + 3, n + 4));
-            values.extend([
-                Sql::Text(k.project.clone()),
-                Sql::Real(k.published),
-                Sql::Real(k.created),
-                Sql::Text(k.id.clone()),
-            ]);
-        }
-    }
-    sql.push_str(&format!(" order by ({published}) desc, created desc, id desc limit ?{}", values.len() + 1));
-    values.push(Sql::Integer(limit as i64));
-    let mut statement = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
-    let mut rows = statement.query(params_from_iter(values)).map_err(anyhow::Error::from)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
-        let id: String = row.get(0).map_err(anyhow::Error::from)?;
-        let created: f64 = row.get(1).map_err(anyhow::Error::from)?;
-        let doc: String = row.get(2).map_err(anyhow::Error::from)?;
-        let entry: Entry = serde_json::from_str(&doc).map_err(anyhow::Error::from)?;
-        if !is_id_of_table(&id, TABLE) {
-            return Err(anyhow::anyhow!("A kept release has an id of another table: {id}").into());
-        }
-        out.push((Keys { project: project.to_owned(), published: entry.published_at, created, id }, entry));
-    }
-    Ok(out)
 }
 
 // TS: github.ts:55-62 (readable), :1377-1416 (changelog); runtime.ts:902-949 (queryPage).
@@ -154,54 +86,56 @@ fn changelog(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if opts.cursor.as_deref() == Some("_end_cursor") {
         return Ok(p.project.map(|_| json!({ "page": [], "isDone": true, "continueCursor": "_end_cursor" })));
     }
-    let workspace = str_of(p.project.get(), "workspaceId");
-    let mut after = place(opts.cursor.as_deref())?;
+    let after = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
-    let limit = (opts.num_items.ceil() as usize).clamp(1, PAGE_MAX);
-    let mut page = Vec::new();
-    let (done, cursor) = loop {
-        let size = if end.is_some() { BATCH } else { limit + 1 };
-        let mut rows = batch(r, workspace, &project_id, after.as_ref(), end.as_ref(), size)?;
-        let more = if end.is_some() { rows.len() == BATCH } else { rows.len() > limit };
-        if end.is_none() && more {
-            rows.pop();
+    let range =
+        Index::get(Table::ChangelogEntries, "by_projectId_and_publishedAt")?.eq("projectId", project_id.as_str());
+    let ix = range.index();
+    let walk = r.walk(&range, Order::Desc, after.as_ref())?;
+    // The project's readable proof covers each of its releases.
+    let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let all = |_: &Viewer, _: &Doc| true;
+    let (rows, done, cursor) = match &end {
+        // Up to and including the end cursor, however many rows that is.
+        Some(end) => (
+            walk.take_while(|d| !ix.is_past(d, end, Order::Desc)).visible_take(&anyone, &all, usize::MAX),
+            false,
+            opts.end_cursor.clone().unwrap_or_default(),
+        ),
+        // The engine stops once the page holds `numItems` rows, so 1.5 takes 2 and 0 takes 1.
+        None => {
+            let (rows, more) = walk.visible_page(&anyone, &all, (opts.num_items.ceil() as usize).clamp(1, PAGE_MAX));
+            let cursor = match rows.last() {
+                Some(last) if more => ix.cursor(last.get()).encode(),
+                _ => "_end_cursor".to_owned(),
+            };
+            (rows, !more, cursor)
         }
-        for (keys, e) in rows {
-            let mut issues = Vec::new();
-            for id in &e.issue_ids {
-                let Some(issue) = r.get(Table::Issues, id)? else { continue };
-                if str_of(&issue, "projectId") != project_id
-                    || !p.ac.open(issue.get("folderId").and_then(Value::as_str))?
-                {
-                    continue;
-                }
-                let field = |key: &str| issue.get(key).cloned().unwrap_or(Value::Null);
-                issues.push(json!({
-                    "_id": field("_id"), "key": key_of(p.project.get(), &issue),
-                    "title": field("title"), "status": field("status"),
-                }));
-            }
-            let mut out = json!({
-                "_id": keys.id, "repo": e.repo, "tag": e.tag, "name": e.name, "notes": e.notes,
-                "url": e.url, "prerelease": e.prerelease, "publishedAt": js_number(e.published_at), "issues": issues,
-            });
-            if let Some(author) = e.author {
-                out["author"] = json!(author);
-            }
-            page.push(out);
-            after = Some(keys);
-        }
-        if end.is_some() {
-            if more {
+    };
+    let mut page = Vec::with_capacity(rows.len());
+    for row in rows {
+        let e: Entry = serde_json::from_value(Value::Object(row.into_inner())).map_err(anyhow::Error::from)?;
+        let mut issues = Vec::new();
+        for id in &e.issue_ids {
+            let Some(issue) = r.get(Table::Issues, id)? else { continue };
+            if str_of(&issue, "projectId") != project_id || !p.ac.open(issue.get("folderId").and_then(Value::as_str))? {
                 continue;
             }
-            break (false, opts.end_cursor.clone().unwrap_or_default());
+            let field = |key: &str| issue.get(key).cloned().unwrap_or(Value::Null);
+            issues.push(json!({
+                "_id": field("_id"), "key": key_of(p.project.get(), &issue),
+                "title": field("title"), "status": field("status"),
+            }));
         }
-        break (
-            !more,
-            if more { after.as_ref().expect("a full page has a last row").encode() } else { "_end_cursor".into() },
-        );
-    };
+        let mut out = json!({
+            "_id": e.id, "repo": e.repo, "tag": e.tag, "name": e.name, "notes": e.notes,
+            "url": e.url, "prerelease": e.prerelease, "publishedAt": js_number(e.published_at), "issues": issues,
+        });
+        if let Some(author) = e.author {
+            out["author"] = json!(author);
+        }
+        page.push(out);
+    }
     // The project's readable proof covers its releases and the issues they name that the reader can open.
     Ok(p.project.map(|_| json!({ "page": page, "isDone": done, "continueCursor": cursor })))
 }
