@@ -123,8 +123,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await labelling.waitFor();
 
     /* ---- the filters find what Claude labelled, and the session says who labelled it */
-    await page.getByRole('combobox', { name: 'Kind' }).selectOption('bug fix');
-    await page.getByRole('combobox', { name: 'Outcome' }).selectOption('shipped');
+    // The system Select: open it, then pick the option by its label.
+    for (const [name, option] of [['Kind', 'bug fix'], ['Outcome', 'shipped']]) {
+      await page.getByRole('combobox', { name }).click();
+      await page.getByRole('option', { name: option, exact: true }).click();
+    }
     const row = page.getByRole('list', { name: 'Sessions' }).getByRole('link', { name: new RegExp(title) });
     await row.waitFor();
     await fits();

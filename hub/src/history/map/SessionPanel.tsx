@@ -19,7 +19,7 @@ function Meter({ label, value, text }: { label: string; value?: number; text?: s
       {pct !== undefined && (
         <span className="flex w-16 shrink-0 items-center gap-1.5" title={`${pct}% confident`}>
           <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-            <span className={cn('block h-full rounded-full', pct >= 60 ? 'bg-room-docs' : 'bg-room-boards')} style={{ width: `${pct}%` }} />
+            <span className={cn('block h-full rounded-full', pct >= 60 ? 'bg-success-fg' : 'bg-warning-fg')} style={{ width: `${pct}%` }} />
           </span>
           <span className="w-7 text-right text-muted-foreground tabular-nums">{pct}</span>
         </span>
@@ -54,13 +54,13 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
                 <Meter label="Topic" text={s.topic} value={s.conf?.topic} />
                 <Meter label="Kind" text={s.kind} value={s.conf?.kind} />
                 <Meter label="Outcome" text={s.outcome} value={s.conf?.outcome} />
-                {s.flagged && <p className="flex items-center gap-1.5 pt-1 text-xs text-muted-foreground"><CircleAlert className="size-3.5 text-room-boards" aria-hidden /> Some labels are low confidence.</p>}
+                {s.flagged && <p className="flex items-center gap-1.5 pt-1 text-xs text-muted-foreground"><CircleAlert className="size-3.5 text-warning-fg" aria-hidden /> Some labels are low confidence.</p>}
               </div>
             )}
             {s.summary ? <p className="text-base leading-relaxed">{s.summary}</p> : <p className="text-base text-muted-foreground">{s.messageCount < 2 ? 'Too short to summarise.' : 'Not summarised yet. Run the label command on your computer.'}</p>}
             {!!data.items.length && (
               <section aria-label="Decisions and open work">
-                <h3 className="mb-1.5 text-2xs font-medium tracking-wide text-muted-foreground uppercase">Decisions and open work</h3>
+                <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Decisions and open work</h3>
                 <ul className="space-y-1">
                   {data.items.map((i, k) => (
                     <li key={k}>
@@ -70,7 +70,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
                           <span className="block text-2xs text-muted-foreground">{i.type === 'decision' ? 'Decision' : 'Open'}{i.state ? ` · ${i.state}` : ''}</span>
                           <span className={cn('block', i.state && 'text-muted-foreground line-through')}>{i.text}</span>
                         </span>
-                        {i.flagged && <CircleAlert className="mt-1 size-3.5 shrink-0 text-room-boards" aria-label="Low confidence" />}
+                        {i.flagged && <CircleAlert className="mt-1 size-3.5 shrink-0 text-warning-fg" aria-label="Low confidence" />}
                         <ArrowRight className="mt-1 size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" aria-hidden />
                       </button>
                     </li>
@@ -97,7 +97,7 @@ export function Panel({ open, children, mobile, onClose }: { open: boolean; chil
     </SheetContent>
   </Sheet>;
   return <aside aria-label="Session" aria-hidden={!open} inert={!open} className={cn(
-    'absolute top-0 right-0 z-30 h-full w-[380px] border-l bg-card shadow-raised transition-transform duration-300 ease-out',
+    'absolute top-0 right-0 z-30 h-full w-[380px] border-l bg-card transition-transform duration-300 ease-out',
     open ? 'translate-x-0' : 'translate-x-full',
   )}>{children}</aside>;
 }
