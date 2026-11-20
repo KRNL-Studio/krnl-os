@@ -28,6 +28,8 @@ use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 /// The step of start-up that failed, which says more about what went wrong than the error's words.
 #[derive(Debug)]
 pub enum Step {
+    /// Finding where the database at this path really is: its folder, and where a link points.
+    Find(PathBuf),
     /// Making the app's data folder, or looking at the database's files, at this path.
     Files(PathBuf),
     /// Taking the lock on the database at this path.
@@ -75,6 +77,10 @@ const KEY_OUT_OF_REACH: &str = "the database already exists, its key is not in t
 const CREDENTIAL_UNREAD: &str = "reading the database key from the systemd credential";
 const CREDENTIAL_UNMADE: &str = "so the key went to the systemd credential, which failed";
 
+/// krnl-keys' words when the database file is empty but a log beside it holds pages
+/// (`database_is_new`).
+const LONE_LOG: &str = "is empty, but its ";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
@@ -119,7 +125,27 @@ fn notice_on(os: &str, failure: &Failure, log: Option<&Path>) -> Notice {
              again."
                 .to_owned(),
         ),
-        Step::Files(path) | Step::Lock(path) | Step::Open(path) if not_allowed(error) => (
+        Step::Find(db) if not_there(error) => (
+            "The folder for your database isn't there",
+            format!(
+                "KRNL OS was asked to open a database in {}, and there is no such folder. Check the path, or make \
+                 the folder, then open KRNL OS again. Nothing has been changed.",
+                db.parent().unwrap_or(db).display()
+            ),
+        ),
+        Step::Files(db) if says(LONE_LOG) => (
+            "Your database is incomplete",
+            format!(
+                "Your database file is empty, but the file next to it that holds its latest changes is not. This \
+                 happens when only some of the database's files were copied or restored. KRNL OS won't open it, \
+                 so that those changes aren't lost, and nothing has been changed. Put back the database file from \
+                 the same copy as the files next to it whose names start with \"{}\", then open KRNL OS again. The \
+                 database is {}.",
+                file_name(db),
+                db.display()
+            ),
+        ),
+        Step::Find(path) | Step::Files(path) | Step::Lock(path) | Step::Open(path) if not_allowed(error) => (
             "KRNL OS can't open your database file",
             format!(
                 "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to do \
@@ -232,6 +258,11 @@ fn set_aside(db: &Path) -> String {
 
 fn logged_in(log: &Path) -> String {
     format!("The details are in {}.", log.display())
+}
+
+/// Whether the error is the system finding no such file or folder.
+fn not_there(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether the error is the system refusing access to a file (its permissions, a read-only disk).
@@ -516,6 +547,17 @@ mod tests {
         vec![
             Failure { step: Step::Open(db.clone()), error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") },
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
+            Failure {
+                step: Step::Find(PathBuf::from("/nowhere/krnl.db")),
+                error: io(std::io::ErrorKind::NotFound).context("finding /nowhere"),
+            },
+            Failure {
+                step: Step::Files(db.clone()),
+                error: anyhow!(
+                    "/data/krnl.db is empty, but its write-ahead log holds 4120 bytes. SQLite would delete that log \
+                     on opening the empty file, so KRNL OS won't open it: put the database and its log back together."
+                ),
+            },
             Failure { step: Step::Files(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
             Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
             key(anyhow!("locked")),

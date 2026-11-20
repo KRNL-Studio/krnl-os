@@ -105,7 +105,7 @@ struct Opened {
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
 fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
-    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Files(given.to_owned()));
+    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Find(given.to_owned()));
     // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
     let db = found(given)?;
     // The lock comes first: two launches at once must not both make a key.
@@ -491,9 +491,26 @@ mod tests {
         let (_dir, db) = temp_db("lone-log");
         std::fs::write(&db, "").unwrap();
         std::fs::write(db.with_file_name("krnl.db-wal"), "pages").unwrap();
-        let n = refused(&db, 5);
-        assert_eq!(n.title, "KRNL OS couldn't start");
-        assert!(n.message.contains("write-ahead log"), "{}", n.message);
+        let failure = open(&db, 5).err().expect("opened an empty file beside a log");
+        let n = notice(&failure, Some(Path::new("/logs/startup.log")));
+        assert_eq!(n.title, "Your database is incomplete");
+        assert!(n.message.contains("next to it whose names start with \"krnl.db\""), "{}", n.message);
+        assert!(!n.message.contains("SQLite") && !n.message.contains("try once more"), "{}", n.message);
+    }
+
+    #[test]
+    fn a_database_in_a_folder_that_isnt_there_says_so() {
+        let dir = Scratch::new("no-folder");
+        let db = dir.path().join("not-there").join("krnl.db");
+        let n = refused(&db, 9);
+        assert_eq!(n.title, "The folder for your database isn't there");
+        let folder = dir.path().join("not-there");
+        assert!(
+            n.message.contains(&format!("a database in {}, and there is no such folder", folder.display())),
+            "{}",
+            n.message
+        );
+        assert!(!n.message.contains("try once more"), "{}", n.message);
     }
 
     #[cfg(unix)]
