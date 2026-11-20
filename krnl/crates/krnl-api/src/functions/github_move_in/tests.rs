@@ -200,6 +200,38 @@ fn a_row_that_cannot_move_stays_kept() {
     assert_eq!(moved["last.at"], json!(1));
 }
 
+#[test]
+fn a_release_feed_stays_kept_when_logging_its_move_fails() {
+    let w = World::new("github-move-in-log-failure");
+    let (project, issue) = project_and_issue(&w, "Atlas");
+    let rows = kept_rows(&w, &project, &issue);
+    // Refuse a field after insert_moved has inserted the feed and logged its creation time.
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute_batch(&format!(
+                "create trigger refuse_moved_feed before insert on ops
+                 when new.tbl = {} and new.field = 'workspaceId'
+                 begin select raise(abort, 'refuse moved feed field'); end",
+                Table::ReleaseFeeds.number()
+            ))?)
+        })
+        .unwrap();
+
+    run(&w, json!({}));
+
+    assert_eq!(still_kept(&w), [format!("releaseFeeds {}", rows.feed)]);
+    assert!(w.app.store.read(|r| r.get(Table::ReleaseFeeds, &rows.feed)).unwrap().is_none());
+    assert_eq!(logged(&w, &rows.feed), 0);
+    assert!(w.app.store.read(|r| r.get(Table::GithubLinks, &rows.link)).unwrap().is_some());
+
+    w.app.store.write(|t| Ok(t.conn().execute_batch("drop trigger refuse_moved_feed")?)).unwrap();
+    run(&w, json!({}));
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::ReleaseFeeds, &rows.feed)).unwrap().is_some());
+    assert!(logged(&w, &rows.feed) > 0);
+}
+
 fn purge_all(w: &World, root: Root) {
     let mut deletion_id = None;
     for _ in 0..100 {

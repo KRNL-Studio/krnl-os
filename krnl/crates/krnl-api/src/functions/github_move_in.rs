@@ -15,7 +15,7 @@ use krnl_store::rusqlite::params;
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
-use super::database_move_in::{homeless, purged_parent};
+use super::database_move_in::{homeless, insert_kept, purged_parent};
 use super::purge::RootKind;
 use super::{Job, Jobs};
 use crate::App;
@@ -89,12 +89,7 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
     if homeless(w, &fields)? || purged_parent(w, &fields, "issueId", RootKind::Issue)? {
         return Ok(true);
     }
-    // The store checks a row before it writes anything of it.
-    if let Err(error) = w.insert_moved(table, id, created, fields) {
-        tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
-        return Ok(false);
-    }
-    Ok(true)
+    insert_kept(w, table, id, created, fields)
 }
 
 #[cfg(test)]

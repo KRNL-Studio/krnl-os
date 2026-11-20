@@ -308,11 +308,19 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
         return Ok(true);
     }
-    // The store checks a row before it writes anything of it.
+    insert_kept(w, table, id, created, fields)
+}
+
+/// Moves a row and logs it together, leaving its kept copy for the caller to settle.
+pub(super) fn insert_kept(w: &Write, table: Table, id: &str, created: f64, fields: Doc) -> AppResult<bool> {
+    let conn = w.conn();
+    conn.execute_batch("savepoint insert_kept").map_err(anyhow::Error::from)?;
     if let Err(error) = w.insert_moved(table, id, created, fields) {
+        conn.execute_batch("rollback to insert_kept; release insert_kept").map_err(anyhow::Error::from)?;
         tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
         return Ok(false);
     }
+    conn.execute_batch("release insert_kept").map_err(anyhow::Error::from)?;
     Ok(true)
 }
 
