@@ -188,7 +188,9 @@ impl<'c> Write<'c> {
             clearing.and_then(|(_, _, v)| v.clone())
         };
         // Compared as set_field stores it.
-        value.iter_mut().for_each(strip_nul);
+        if let Some(value) = &mut value {
+            strip_nul(value);
+        }
         let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
         if now == value {
             return Ok(false);

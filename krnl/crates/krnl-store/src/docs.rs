@@ -89,13 +89,16 @@ fn body_of(doc: &Doc) -> Doc {
 
 /// Drops U+0000 from every string in a value, at any depth, as today's backend stores a row:
 /// Postgres cannot hold it (hub/server/engine/runtime.ts:100, storedJson). Keys are left as they
-/// are, and a value with no U+0000 in it is not changed at all.
-pub(crate) fn strip_nul(v: &mut Value) {
+/// are. Returns whether a string changed.
+pub(crate) fn strip_nul(v: &mut Value) -> bool {
     match v {
-        Value::String(s) if s.contains('\0') => s.retain(|c| c != '\0'),
-        Value::Array(items) => items.iter_mut().for_each(strip_nul),
-        Value::Object(fields) => fields.values_mut().for_each(strip_nul),
-        _ => {}
+        Value::String(s) if s.contains('\0') => {
+            s.retain(|c| c != '\0');
+            true
+        }
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| strip_nul(item) | changed),
+        Value::Object(fields) => fields.values_mut().fold(false, |changed, value| strip_nul(value) | changed),
+        _ => false,
     }
 }
 

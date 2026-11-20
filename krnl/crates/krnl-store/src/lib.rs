@@ -371,6 +371,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         let done = (|| -> Result<()> {
             conn.execute_batch(m.sql)?;
             sign_in::adopt(conn, m.name, !ran.is_empty())?;
+            if m.name == schema::normalize_text::NAME {
+                schema::normalize_text::run(conn)?;
+            }
             conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
             Ok(())
         })();
