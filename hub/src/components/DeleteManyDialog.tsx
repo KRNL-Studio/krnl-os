@@ -5,13 +5,14 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import type { DeleteTarget } from '@/components/DeleteForeverDialog';
@@ -41,8 +42,8 @@ export function DeleteManyDialog({
 }) {
   const [busy, setBusy] = useState(false);
   return (
-    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-md">
+    <AlertDialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+      <AlertDialogContent className="sm:max-w-md">
         {open && (
           <Confirm
             workspaceId={workspaceId}
@@ -50,15 +51,14 @@ export function DeleteManyDialog({
             nameOf={nameOf}
             busy={busy}
             setBusy={setBusy}
-            onCancel={() => onOpenChange(false)}
             onDeleted={() => {
               onOpenChange(false);
               onDeleted?.();
             }}
           />
         )}
-      </DialogContent>
-    </Dialog>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -68,7 +68,6 @@ function Confirm({
   nameOf,
   busy,
   setBusy,
-  onCancel,
   onDeleted,
 }: {
   workspaceId: Id<'workspaces'>;
@@ -76,7 +75,6 @@ function Confirm({
   nameOf: (id: string) => string;
   busy: boolean;
   setBusy: (busy: boolean) => void;
-  onCancel: () => void;
   onDeleted: () => void;
 }) {
   // The ones chosen when it opened: a list that changes underneath does not change what is being confirmed.
@@ -89,10 +87,10 @@ function Confirm({
 
   if (preview === undefined)
     return (
-      <DialogHeader>
-        <DialogTitle>Delete {what} forever</DialogTitle>
-        <DialogDescription>Counting what goes with them…</DialogDescription>
-      </DialogHeader>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Delete {what} forever</AlertDialogTitle>
+        <AlertDialogDescription>Counting what goes with them…</AlertDialogDescription>
+      </AlertDialogHeader>
     );
   const items = preview?.items ?? [];
   const going = items.filter((i) => !i.refused);
@@ -121,12 +119,12 @@ function Confirm({
 
   return (
     <form onSubmit={submit} className="grid gap-4">
-      <DialogHeader>
-        <DialogTitle>Delete {what} forever?</DialogTitle>
-        <DialogDescription>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Delete {what} forever?</AlertDialogTitle>
+        <AlertDialogDescription>
           {going.length ? 'This cannot be undone. Archiving can, if you are not sure.' : 'None of these can be deleted for good by you.'}
-        </DialogDescription>
-      </DialogHeader>
+        </AlertDialogDescription>
+      </AlertDialogHeader>
       {going.length > 0 && (
         <div className="grid gap-1.5 text-sm">
           <p className="font-medium">What goes</p>
@@ -178,16 +176,16 @@ function Confirm({
           {error}
         </p>
       )}
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+      <AlertDialogFooter>
+        <AlertDialogCancel type="button" disabled={busy}>
           {going.length ? 'Cancel' : 'Close'}
-        </Button>
+        </AlertDialogCancel>
         {going.length > 0 && (
           <Button type="submit" variant="destructive" disabled={!matches || busy}>
             {busy ? 'Deleting…' : 'Delete forever'}
           </Button>
         )}
-      </DialogFooter>
+      </AlertDialogFooter>
     </form>
   );
 }
