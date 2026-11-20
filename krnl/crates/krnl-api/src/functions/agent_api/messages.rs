@@ -79,7 +79,7 @@ pub(super) fn mention_share(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
     Ok(plain(json!({ "ok": true, "channel": format!("#{}", str_of(&channel, "name")), "member": who["name"] })))
 }
 
-// TS: hub/convex/agentApi.ts:3017 (message_edit)
+// TS: hub/convex/agentApi.ts:3018 (message_edit)
 pub(super) fn message_edit(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let m = message(w, need(a, "id")?)?;
     let channel = match &m {

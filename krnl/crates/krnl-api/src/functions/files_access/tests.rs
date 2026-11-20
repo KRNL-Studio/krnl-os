@@ -382,7 +382,8 @@ async fn attachment_bytes_cannot_cross_workspaces_or_be_rebound_to_another_docum
     let steal = |who: &Identity, doc: &str| {
         f.w.refused(who, "filesAccess:attach", json!({ "docId": doc, "storageId": id, "name": "steal.pdf" }))
     };
-    assert_eq!(steal(&f.outsider, &f.foreign_doc), "This file belongs to another attachment");
+    // Someone else's upload is answered as one that is not there, attached or not (KOB-440).
+    assert_eq!(steal(&f.outsider, &f.foreign_doc), "No valid recent upload");
     assert_eq!(steal(&f.w.owner, &f.other_doc), "This file belongs to another attachment");
     // The same page again gives the attachment it has, without a second claim.
     let again = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": id, "name": "new.pdf" }));

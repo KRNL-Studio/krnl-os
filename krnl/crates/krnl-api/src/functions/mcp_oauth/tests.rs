@@ -1886,7 +1886,7 @@ fn consent_refuses_in_its_order_and_writes_nothing_when_it_does() {
     assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1, before[4]]);
 }
 
-/* ------------------------------------------------------------------ a person's tools (agentApi.ts:3143-3181) */
+/* ------------------------------------------------------------------ a person's tools (agentApi.ts:3144-3182) */
 
 /// The loopback origin a desktop serves MCP at (`App::set_mcp_origin`).
 const LOOPBACK: &str = "http://127.0.0.1:5173";
@@ -2188,7 +2188,7 @@ async fn at_the_desktops_address_a_persons_connection_reads_and_writes_pages_wit
     task.abort();
 }
 
-// TS: agentApi.ts:3155-3165 remoteMember, in its order.
+// TS: agentApi.ts:3156-3166 remoteMember, in its order.
 #[test]
 fn a_persons_call_is_checked_against_its_connection_in_the_source_order() {
     let f = flow("oauth-remote-member", "write");

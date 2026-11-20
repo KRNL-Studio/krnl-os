@@ -62,6 +62,24 @@ test("a device's key makes its tools' agents at that device, and refuses any oth
   expect(await w.agents()).toEqual(['claude-code@rog', 'codex@rog', 'feed@rog']);
 });
 
+test("the pairing reply's first call works for a device's key and for an invited one (kob-479)", async () => {
+  const w = await world();
+  const first = async (label: string, device: string, invited: boolean) => {
+    const { code } = await w.owner.mutation(api.keys.startPairing, { workspaceId: w.ws, label, ...(invited ? { invited } : {}) });
+    const paired = await w.t.fetch('/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, device }) });
+    const { result } = (await paired.json()) as { result: { key: string; agent: string; next: string; mcp: { headers: Record<string, string> }; api: { body: { agent: string } } } };
+    expect(result.api.body.agent).toBe(result.agent);
+    expect(result.mcp.headers['X-Atlas-Agent']).toBe(result.agent);
+    expect(result.next).toContain(`as "${result.agent}"`);
+    const r = await w.t.fetch('/api/agent', { method: 'POST', headers: { 'authorization': `Bearer ${result.key}`, 'content-type': 'application/json' }, body: JSON.stringify(result.api.body) });
+    return { agent: result.agent, you: ((await r.json()) as { result?: { you: string } }).result?.you };
+  };
+  // A device's key speaks as a tool at the device, whatever the pairing was labelled.
+  expect(await first('Rohit’s ROG', 'ROG', false)).toEqual({ agent: 'agent@rog', you: 'agent@rog' });
+  // An invited key speaks as the name it was invited under.
+  expect(await first('Grok', 'grok', true)).toEqual({ agent: 'Grok', you: 'Grok' });
+});
+
 test('the names a device already has keep working, and a named agent added on the Agents page answers on its key', async () => {
   const w = await world();
   const key = await w.pair('ROG', 'rog');

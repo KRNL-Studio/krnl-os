@@ -51,10 +51,11 @@ export default [
   by('ea', lookup(NAMED)),
   by('em', lookup(NAMED)),
   by('em', lookup('missing')),
-  owner(m('keys:revoke', (s) => ({ keyId: s.oeKey.id }))),
+  // Kept, so each must succeed on both sides before the lookups after it are compared.
+  owner(m('keys:revoke', (s) => ({ keyId: s.oeKey.id }), 'oeRevoked')),
   owner(lookup(NAMED)),
-  owner(m('members:remove', (s) => ({ memberId: s.oeNamed }))),
+  owner(m('members:remove', (s) => ({ memberId: s.oeNamed }), 'oeNamedRemoved')),
   owner(lookup(NAMED)),
-  owner(m('members:remove', (s) => ({ memberId: s.oeMember }))),
+  owner(m('members:remove', (s) => ({ memberId: s.oeMember }), 'oeMemberRemoved')),
   by('em', lookup(NAMED)),
 ];

@@ -286,21 +286,19 @@ pub(crate) fn attach_file(
         return Err(fail("bad_request", "No valid recent upload"));
     };
     let claims = claims_of(w, storage_id)?;
-    let first = claims.doc_media.first();
-    if claims.count != claims.doc_media.len()
-        || claims.doc_media.len() > 1
-        || first.is_some_and(|c| c.get("docId") != doc.get("_id"))
-    {
-        return Err(forbidden("This file belongs to another attachment"));
-    }
-    if first.is_some() {
+    // The same page again gives the attachment it has, without a second claim.
+    if claims.count == 1 && claims.doc_media.first().is_some_and(|c| c.get("docId") == doc.get("_id")) {
         return read_file_for(ctx, w, me, storage_id);
     }
     // Only the person who uploaded it may claim an upload, and only in its own workspace: a storage id
-    // alone must not bring another workspace's file under this page's access (KOB-407).
-    // TS: hub/convex/filesAccess.ts:112
+    // alone must not bring another workspace's file under this page's access (KOB-407). Someone else's
+    // upload is answered the same whether or not it is attached somewhere (KOB-440).
+    // TS: hub/convex/filesAccess.ts:109-115
     if meta.get("workspaceId") != doc.get("workspaceId") || meta.get("owner") != me.get("_id") {
         return Err(fail("bad_request", "No valid recent upload"));
+    }
+    if claims.count != 0 {
+        return Err(forbidden("This file belongs to another attachment"));
     }
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", str_of(&doc, "_id"));
     if take_rows(w.walk(&range, Order::Asc, None)?, 500).len() >= 500 {
@@ -327,7 +325,7 @@ pub(crate) fn attach_file(
 }
 
 /// Whether the agent or connection may upload to the page: its workspace and the member it uploads
-/// as. Only the server calls it. TS: hub/convex/filesAccess.ts:121 canUpload
+/// as. Only the server calls it. TS: hub/convex/filesAccess.ts:123 canUpload
 pub(crate) fn can_upload(
     ctx: &Ctx,
     r: &Read,
@@ -347,7 +345,7 @@ pub(crate) struct Authorized {
 }
 
 /// Only the download route carries a signed caller into this read. It does not mint a new URL.
-/// TS: hub/convex/filesAccess.ts:127 authorize
+/// TS: hub/convex/filesAccess.ts:129 authorize
 pub(crate) fn authorize(
     ctx: &Ctx,
     r: &Read,
@@ -369,7 +367,7 @@ struct StorageArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:138 read
+/// TS: hub/convex/filesAccess.ts:140 read
 fn read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let StorageArgs { storage_id } = args(a)?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
@@ -400,7 +398,7 @@ struct DocArgs {
     doc_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:152 list
+/// TS: hub/convex/filesAccess.ts:154 list
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let DocArgs { doc_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -413,14 +411,14 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// Whether a page's saved content points at a file: an image, file block or link to it.
-/// TS: hub/convex/filesAccess.ts:158 contentUses
+/// TS: hub/convex/filesAccess.ts:160 contentUses
 fn content_uses(doc: &Doc, storage_id: &str) -> bool {
     shows(doc.get("markdown"), doc.get("blocks"), storage_id)
 }
 
 /// `markdown + JSON.stringify(blocks)` holds a link to the file. The text is only searched for a
 /// link, which no key order or JSON escaping changes; a %XX escape is read as its character.
-/// TS: hub/convex/filesAccess.ts:162 shows
+/// TS: hub/convex/filesAccess.ts:164 shows
 fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> bool {
     let mut text = match markdown {
         Some(Value::String(s)) => s.clone(),
@@ -436,7 +434,7 @@ fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> 
 
 /// Text with each %XX escape of an ASCII character read as that character, as a browser reads a
 /// link's query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
-/// TS: hub/convex/filesAccess.ts:171 unescaped
+/// TS: hub/convex/filesAccess.ts:173 unescaped
 fn unescaped(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |b: u8| (b as char).to_digit(16);
@@ -458,11 +456,11 @@ fn unescaped(text: &str) -> String {
 }
 
 /// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
-/// TS: hub/convex/filesAccess.ts:175
+/// TS: hub/convex/filesAccess.ts:177
 const REVISIONS_CHECKED: u32 = 2000;
 
 /// Whether a kept revision of the page shows the file, so restoring or reading it still needs it.
-/// TS: hub/convex/filesAccess.ts:180 revisionUses
+/// TS: hub/convex/filesAccess.ts:182 revisionUses
 fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
     let read = Cell::new(0);
@@ -478,13 +476,13 @@ fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
 }
 
 /// Past this many pages and revisions of other pages read, a file is kept rather than risk one not
-/// read. TS: hub/convex/filesAccess.ts:177
+/// read. TS: hub/convex/filesAccess.ts:179
 const OTHER_PAGES_CHECKED: u32 = 2000;
 
 /// Whether another page in the workspace, a kept revision of one, or typing on one not yet
 /// recorded, shows the file. Such a page reads it through this page's claim, so the claim and the
 /// bytes must stay (KOB-406).
-/// TS: hub/convex/filesAccess.ts:194 elsewhereUses
+/// TS: hub/convex/filesAccess.ts:196 elsewhereUses
 fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let read = Cell::new(0);
     // Each page and revision read counts; at the cap the file is kept.
@@ -527,7 +525,7 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
 
 /// The files content points at: an image, file block or link to one, as
 /// `/atlas:\/\/file\/([A-Za-z0-9_-]+)/g` and `/storageId=([A-Za-z0-9_-]+)/g` each find them in
-/// `JSON.stringify(blocks)` with its escapes read. TS: hub/convex/filesAccess.ts:211 fileIdsIn
+/// `JSON.stringify(blocks)` with its escapes read. TS: hub/convex/filesAccess.ts:213 fileIdsIn
 fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
     let text = unescaped(&serde_json::to_string(blocks).unwrap_or_default());
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
@@ -547,7 +545,7 @@ fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
 /// A page shows only files attached to it (KOB-406). A file another page claims is read through
 /// that page's access and goes when it is taken off there, so content that newly shows one is
 /// refused: upload the file to this page instead. A file the page already showed keeps its place,
-/// so older pages stay editable. TS: hub/convex/filesAccess.ts:225 checkFileLinks
+/// so older pages stay editable. TS: hub/convex/filesAccess.ts:227 checkFileLinks
 pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
     let old = file_ids_in(previous);
     for id in file_ids_in(blocks) {
@@ -566,7 +564,7 @@ pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previou
 /// Takes a file off a page. A file the page still shows is kept: remove it from the page first. A
 /// file an older revision or another page shows leaves the attachment list but stays readable, so
 /// that revision still opens and restores whole and that page still shows it. Otherwise its bytes
-/// are deleted. TS: hub/convex/filesAccess.ts:241 detachFile
+/// are deleted. TS: hub/convex/filesAccess.ts:243 detachFile
 pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_id: &str) -> AppResult<Value> {
     let doc = w.get(Table::Docs, doc_id)?;
     let Some(doc) = doc.filter(|d| !archived(d) && d.get("workspaceId") == me.get("workspaceId") && !removed(me))
@@ -613,7 +611,7 @@ struct DetachArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:265 detach
+/// TS: hub/convex/filesAccess.ts:267 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DetachArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -630,7 +628,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:270 attach
+/// TS: hub/convex/filesAccess.ts:272 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;

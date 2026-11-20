@@ -16,6 +16,7 @@ mod pair;
 pub mod presence;
 pub mod realtime;
 pub mod rpc;
+mod rpc_limit;
 pub mod scheduler;
 mod side_by_side;
 pub mod storage;
@@ -116,6 +117,8 @@ pub struct App {
     pub started: std::time::Instant,
     /// What error reports keep between calls (`functions::client_errors`).
     pub(crate) errors: functions::client_errors::Reporting,
+    /// Each caller's calls this minute (`rpc_limit`).
+    pub(crate) rpc_limit: rpc_limit::RpcLimit,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
@@ -146,6 +149,7 @@ impl App {
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             errors: Default::default(),
+            rpc_limit: Default::default(),
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
@@ -188,7 +192,25 @@ fn no_such_person() -> Response {
     json_answer(StatusCode::BAD_REQUEST, json!({ "status": "error", "errorMessage": why }))
 }
 
-async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn rpc(
+    State(app): State<Arc<App>>,
+    // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    // Refused before anything runs, so the client knows no write in the batch happened. A signed-in
+    // caller is counted by their account, anyone else by network address. TS: hub/server/handler.ts:383-387
+    let limited = |who: Option<&str>, body: &Value| {
+        let calls = rpc::calls_of(body).len().max(1);
+        let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
+        let caller = rpc_limit::rpc_caller(who, ip.as_deref());
+        let wait = app.rpc_limit.take(&caller, calls as u64, functions::now_ms(), app.rpc_limit.limit()).err()?;
+        let refused = json!({ "status": "error", "errorMessage": rpc_limit::TOO_MANY, "code": "rate_limited" });
+        let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": vec![refused; calls] }));
+        answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
+        Some(answer)
+    };
     if !authorized(&app, &headers) {
         // With no sign-in at all, the agent kit's live queries may still run: they sign in with the
         // device key in their arguments (rpc.rs handle_keyed). A sign-in that is wrong is refused
@@ -196,6 +218,9 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
         if functions::bearer_token(&headers).is_none() {
             let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
             if rpc::asks_agent_live(&body) {
+                if let Some(refused) = limited(None, &body) {
+                    return refused;
+                }
                 return match tokio::spawn(rpc::handle_keyed(app.clone(), body)).await {
                     Ok(answer) => json_answer(StatusCode::OK, answer),
                     Err(e) => {
@@ -215,6 +240,9 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
     }
     let Some(caller) = caller(&app, &headers) else { return no_such_person() };
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
+    if let Some(refused) = limited(Some(&caller.token_identifier), &body) {
+        return refused;
+    }
     // Its own task, so a window that closes mid-write still has the write announced to the others.
     let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
         Ok(a) => a,
@@ -677,6 +705,25 @@ mod tests {
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
+    }
+
+    // TS: hub/server/handler-platform.test.ts:43-57. Each caller is limited before anything runs.
+    #[tokio::test]
+    async fn rpc_limits_each_caller_before_running_anything() {
+        let served = served("rpc-limit").await;
+        served.app.rpc_limit.ceiling.set(2).unwrap();
+        assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
+        assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
+        let (status, body) = send(&served, "POST", "/api/rpc", &[]).await;
+        assert_eq!(status, 429);
+        let refused: Value = serde_json::from_str(body.trim()).unwrap_or_else(|_| {
+            // A chunked body: the JSON is its one chunk.
+            serde_json::from_str(body.lines().find(|l| l.starts_with('{')).unwrap()).unwrap()
+        });
+        let one = json!({ "status": "error", "errorMessage": "Too many requests. Wait a moment and try again.", "code": "rate_limited" });
+        assert_eq!(refused, json!({ "results": [one] }));
+        // The realtime pass and other routes are not counted with it.
+        assert_eq!(status_of(&served, "/api/realtime-token", &[]).await, 200);
     }
 
     /// The answer's head for a GET of `path` with `extra` header lines.

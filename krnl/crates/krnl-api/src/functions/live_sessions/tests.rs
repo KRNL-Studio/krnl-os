@@ -195,6 +195,38 @@ fn mine_lists_the_sessions_live_claim_and_omits_it_after_the_claim_lapses() {
     assert!(listed[0].get("issue").is_none());
 }
 
+// TS: liveSessions.ts:122. A session's issue is shown only while its owner may see issues there (kob-455).
+#[test]
+fn mine_omits_the_claimed_issue_when_the_owner_has_no_issues_access_there() {
+    let w = World::new("sessions-claim-access");
+    let s = w.studio("KRNL");
+    let project = w.project(&s, "KRNL OS");
+    let (_, key) = w.key(&s, "ROG");
+    assert!(matches!(session_call(&w, &key, "checkin", A, None), Reply::Result(_)));
+    let agent = w.member(&s, AGENT);
+    let session = row(&w, A);
+    let id = session["_id"].as_str().unwrap();
+    let issue = w.ui("issues:create", json!({ "projectId": project, "title": "Held by a session" }));
+    let issue_id = issue["id"].as_str().unwrap();
+    w.patch(Table::Issues, issue_id, json!({ "claim": { "memberId": agent, "at": now_ms(), "sessionId": id } }));
+    // The device is Sam's, who is no admin.
+    let sam = crate::functions::world::person("sam");
+    let code = w.ui("rooms:createCode", json!({ "workspaceId": s.ws }));
+    w.ui_as(&sam, "users:ensure", json!({})).unwrap();
+    w.ui_as(&sam, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+    let sam_id = w.member(&s, "Sam");
+    w.patch(Table::LiveSessions, id, json!({ "issueId": issue_id, "ownerId": sam_id }));
+    let shown = || w.ui_as(&sam, "liveSessions:mine", json!({ "workspaceId": s.ws })).unwrap();
+    let perms =
+        |issues: &str| json!({ "chat": "edit", "issues": issues, "docs": "edit", "boards": "edit", "agents": "edit" });
+    w.ui("members:setAccess", json!({ "memberId": sam_id, "perms": perms("view") }));
+    assert_eq!(shown()[0]["issue"]["title"], "Held by a session");
+    w.ui("members:setAccess", json!({ "memberId": sam_id, "perms": perms("none") }));
+    let listed = shown();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("issue").is_none());
+}
+
 /// What a session finds waiting at check-in: each item's text, and who it is for.
 fn waiting(w: &World, key: &str, id: &str) -> Vec<(String, String)> {
     let Reply::Result(checkin) = session_call(w, key, "checkin", id, None) else { panic!("checkin") };

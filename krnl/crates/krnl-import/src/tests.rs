@@ -416,6 +416,19 @@ fn another_workspaces_rows_are_out_of_reach() {
             b.edited(|l| l[ISSUE]["doc"]["links"] = json!([{ "runs": [a.ended_run] }])),
             "which is in this database already and not in the file",
         ),
+        (
+            "an issue that moved out of A's project",
+            b.edited(|l| {
+                l[0]["tables"].as_array_mut().unwrap().push(json!("issueMoves"));
+                l.push(row(
+                    "issueMoves",
+                    &new_id(Table::IssueMoves),
+                    1793927225000.0,
+                    json!({ "workspaceId": b.ws, "projectId": a.project, "number": 4, "issueId": b.issue }),
+                ));
+            }),
+            "which is in this database already and not in the file",
+        ),
         ("A's repository", b.edited(|l| l[REPO_ROW]["id"] = json!(a.repo)), "is in this database already"),
         (
             "a project saying it is A's",
@@ -1634,9 +1647,17 @@ fn issue_moves_reviews_and_working_rules_import_into_their_tables() {
     let store = t.store();
     let me = member_of(&s, ME_MEMBER);
     let (moved, review, rules) = (new_id(Table::IssueMoves), new_id(Table::Reviews), new_id(Table::WorkingRules));
+    // kob-400: the project an issue moved out of may have been deleted since, and is then in no export.
+    let (from_deleted, deleted) = (new_id(Table::IssueMoves), new_id(Table::Projects));
     let lines = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().extend([json!("issueMoves"), json!("reviews"), json!("workingRules")]);
         l.extend([
+            row(
+                "issueMoves",
+                &from_deleted,
+                1793927224000.0,
+                json!({ "workspaceId": s.ws, "projectId": deleted, "number": 9, "issueId": s.issue, "key": "GONE-9" }),
+            ),
             row(
                 "issueMoves",
                 &moved,
@@ -1664,12 +1685,14 @@ fn issue_moves_reviews_and_working_rules_import_into_their_tables() {
         ]);
     });
     let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
-    for table in ["issueMoves", "reviews", "workingRules"] {
+    assert_eq!(report.tables["issueMoves"], count(2, 2, 0));
+    for table in ["reviews", "workingRules"] {
         assert_eq!(report.tables[table], count(1, 1, 0), "{table}");
     }
     store
         .read(|r| {
             assert_eq!(r.get(Table::IssueMoves, &moved)?.unwrap()["key"], json!("OLD-4"));
+            assert_eq!(r.get(Table::IssueMoves, &from_deleted)?.unwrap()["projectId"], json!(deleted));
             assert_eq!(r.get(Table::Reviews, &review)?.unwrap()["reviewer"], json!("Terra"));
             assert_eq!(r.get(Table::WorkingRules, &rules)?.unwrap()["text"], json!("Small PRs"));
             Ok(())

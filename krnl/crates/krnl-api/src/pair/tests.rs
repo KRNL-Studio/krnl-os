@@ -345,7 +345,9 @@ async fn the_setup_page_sees_the_device_arrive_with_what_it_found() {
     let body = json!({ "code": format!("  {}  ", code.to_lowercase()), "device": "rog", "found": found }).to_string();
     let (status, paired) = post(&w.app, &body).await;
     assert_eq!(status, 200, "{paired}");
-    assert_eq!(paired["result"]["agent"], "ROG");
+    // A device's key speaks as a tool at the device, not as the pairing's label (kob-479).
+    assert_eq!(paired["result"]["agent"], "agent@rog");
+    assert_eq!(paired["result"]["api"]["body"]["agent"], "agent@rog");
     assert_eq!(
         watch(),
         json!({

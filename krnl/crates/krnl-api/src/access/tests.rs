@@ -454,6 +454,8 @@ fn a_member_sees_the_projects_they_were_let_into_and_an_agent_only_those_its_own
     // A workspace-wide grant of nothing at all lets into no project.
     w.grant(&s.ws, &s.sam, None, Perms::NONE);
     w.grant(&s.ws, &s.sam, Some(s.q.as_str()), VIEW_CHAT);
+    // And nor does a project's own grant of nothing (kob-451).
+    w.grant(&s.ws, &s.sam, Some(s.p.as_str()), Perms::NONE);
     assert_eq!(sees(&s.sam), Projects::Only(vec![s.q.clone()]));
     assert_eq!(sees(&s.rohit), Projects::All);
     let sams = w.put(

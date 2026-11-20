@@ -14,7 +14,7 @@ use super::agent_dispatch::Session;
 use super::args::{args, id_arg};
 use super::js::{js_number, js_number_text, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::{access, in_workspace, member_of, take, unique, viewer_for, Access};
+use crate::access::{access, in_workspace, member_of, take, unique, viewer_for, Access, Feature, Level, Place};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[("liveSessions:mine", Run::Query(mine))];
@@ -160,7 +160,7 @@ fn claimed_by(r: &Read, session_id: &str, issue_id: &str, sees: &Access) -> AppR
     {
         return Ok(None);
     }
-    if !sees.open(issue.get("folderId").and_then(Value::as_str))? {
+    if !sees.can(&Place::of(&issue), Feature::Issues, Level::View)? {
         return Ok(None);
     }
     let Some(project) = r.get(Table::Projects, str_of(&issue, "projectId"))? else { return Ok(None) };

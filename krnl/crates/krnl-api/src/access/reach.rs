@@ -264,7 +264,7 @@ impl Access<'_> {
     }
 
     /// Whether this member may see a run: agents access to its project and to the projects its issue
-    /// and channel are in, and its sources open to them. TS: lib/access.ts:616
+    /// and channel are in, its sources open to them, and both theirs to see. TS: lib/access.ts:616
     pub fn run_visible(&self, run: &Doc) -> AppResult<bool> {
         // Its own project first, which settles most refusals without reading where the run came from.
         if let Some(p) = text(run, "projectId") {
@@ -274,6 +274,15 @@ impl Access<'_> {
         }
         let issue = self.source(run, Source::Issue)?.flatten();
         let channel = self.source(run, Source::Channel)?.flatten();
+        // Its prompt quotes the issue it is about (kob-513) and the message that asked for it (kob-490).
+        // TS: lib/access.ts:619-620
+        for (from, feature) in [(&issue, Feature::Issues), (&channel, Feature::Chat)] {
+            if let Some(from) = from {
+                if !self.can(&Place::of(from), feature, Level::View)? {
+                    return Ok(false);
+                }
+            }
+        }
         let mut projects: Vec<&str> = Vec::new();
         for p in [
             text(run, "projectId"),

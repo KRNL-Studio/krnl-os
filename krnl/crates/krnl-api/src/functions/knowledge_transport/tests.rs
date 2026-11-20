@@ -795,15 +795,20 @@ fn final_caller_effects_are_staged_in_the_same_write_and_roll_back_on_conflict()
         agent: Some(new_name.into()),
         ..Default::default()
     };
+    let staged = std::cell::RefCell::new(Value::Null);
     let failed = ctx.mutation(|c, w| {
         let allowed = prosemirror::document_access(c, w, page["id"].as_str().unwrap(), true, &new_caller, Some(w))?;
         assert_eq!(str_of(&allowed.me, "name"), new_name);
         assert!(w.first(Table::Members, &[("name", json!(new_name))])?.is_some(), "new membership is staged");
         assert!(w.first(Table::Grants, &[("memberId", allowed.me["_id"].clone())])?.is_some(), "its grant is staged in the same transaction");
+        staged.replace(allowed.me["_id"].clone());
         prosemirror::commit_document(c, w, json!({ "docId": page["id"], "tokenHash": f.key, "agent": new_name, "expectedRevision": 0, "baseVersion": 1, "steps": [], "content": "{}" }))
     });
     error(failed, "conflict", "Document changed; read it again before editing");
     assert!(f.w.first(Table::Members, &[("name", json!(new_name))]).is_none());
+    // The grant staged for it went with the rollback too (m-doc-write-rollback-proof).
+    assert!(staged.borrow().is_string());
+    assert!(f.w.first(Table::Grants, &[("memberId", staged.borrow().clone())]).is_none());
     assert_eq!(f.w.app.store.read(|r| r.get(Table::ApiKeys, &f.key_id)).unwrap().unwrap()["lastUsedAt"], 0);
     let accepted = result(f.w.dispatch(
         &token,
@@ -1232,6 +1237,8 @@ fn exports_include_owned_metadata_and_only_canonicalize_media_and_link_destinati
     // Archive traversal preserves every unrecognised URL, property, literal and caption.
     let others = [
         format!("https://foreign.invalid{}?storageId={id}", url.path()),
+        format!("//foreign.invalid{}?storageId={id}", url.path()),
+        format!("/\\foreign.invalid{}?storageId={id}", url.path()),
         format!("{}/other?storageId={id}", url.origin().ascii_serialization()),
         format!("{}?storageId=unknown", url.path()),
         "http://[invalid".into(),

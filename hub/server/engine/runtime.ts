@@ -416,14 +416,14 @@ export async function databaseReachable(): Promise<void> {
   await cfg().sql.unsafe('select 1');
 }
 
-/** The access of a live agent key (a device's key, as the agent kit sends it): the workspace
- *  it belongs to, while the key is not revoked. */
+/** The access of a live agent key (a device's key or a workspace API key): the workspace it belongs to. None for a key the
+ *  agent API would refuse (keys.ts keyFor): revoked, expired, or of a workspace waiting to be deleted (kob-498). */
 export async function agentTopicAccess(token: string): Promise<TopicAccess> {
   if (!token) return null;
   const hash = createHash('sha256').update(token).digest('hex');
   const rows = (await cfg().sql.unsafe(
-    `select doc->>'workspaceId' as w from ${D()} where tbl = 'apiKeys' and doc->'tokenHash' = to_jsonb($1::text) and coalesce((doc->>'revoked')::boolean, false) = false limit 1`,
-    [hash],
+    `select k.doc->>'workspaceId' as w from ${D()} k where k.tbl = 'apiKeys' and k.doc->'tokenHash' = to_jsonb($1::text) and coalesce((k.doc->>'revoked')::boolean, false) = false and coalesce((k.doc->'scope'->>'expiresAt')::float8 > $2::float8, true) and not exists (select 1 from ${D()} w where w.tbl = 'workspaces' and w.id = k.doc->>'workspaceId' and w.doc->'deletion'->>'at' is not null) limit 1`,
+    [hash, Date.now()],
   )) as unknown as { w: string | null }[];
   return rows[0]?.w ? { userId: null, workspaces: new Set([rows[0].w]) } : null;
 }

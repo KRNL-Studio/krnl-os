@@ -60,7 +60,7 @@ async function restrictedRun() {
   await owner.mutation(api.folders.setAccess, { folderId: payroll, members: [agentId] });
   const issue = await owner.mutation(api.issues.create, { projectId, folderId: payroll, title: 'Salary review' });
   const runId = await owner.action(api.runs.start, { agentId, prompt: 'Work out the salary bands', issueId: issue.id });
-  return { t, owner, priya, workspaceId, runId, issue, agentId };
+  return { t, owner, priya, workspaceId, projectId, runId, issue, agentId };
 }
 
 test('a project editor outside a restricted folder can neither see nor cancel its runs (AG-4)', async () => {
@@ -71,6 +71,39 @@ test('a project editor outside a restricted folder can neither see nor cancel it
   expect((await owner.query(api.runs.list, { workspaceId }))[0].run.status).toBe('queued');
   await owner.mutation(api.runs.cancel, { runId });
   expect((await owner.query(api.runs.list, { workspaceId }))[0].run.status).toBe('cancelled');
+});
+
+test('a run about an issue or asked for in a channel is seen only by those who may see that, whose words its prompt quotes (kob-513, kob-490)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const members = await owner.query(api.members.list, { workspaceId });
+  const ownerId = members.find((m) => m.member.name === 'Rohit')!.member._id;
+  const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
+  const { id: keyId } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const agentId = await t.run(async (ctx) => ctx.db.insert('members', { workspaceId, kind: 'agent', name: 'codex@test', role: 'member', agent: { runtime: 'local', createdBy: ownerId, keyId } }));
+  const issue = await owner.mutation(api.issues.create, { projectId, title: 'Salary review' });
+  const about = await owner.action(api.runs.start, { agentId, prompt: 'Work out the salary bands', issueId: issue.id });
+  const plain = await owner.action(api.runs.start, { agentId, prompt: 'Tidy the notes', projectId });
+  const channelId = await owner.mutation(api.channels.create, { workspaceId, projectId, name: 'pay-talk' });
+  const asked = await owner.action(api.runs.start, { agentId, prompt: 'Answer the thread', channelId });
+  const seen = async () => (await priya.query(api.runs.list, { workspaceId })).map((r) => r.run._id).sort();
+  type L = 'none' | 'view';
+  const perms = (issues: L, chat: L) => ({ chat, issues, docs: 'edit', boards: 'edit', agents: 'edit' }) as const;
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: perms('view', 'view') });
+  expect(await seen()).toEqual([about, plain, asked].sort());
+  // With Agents access and no Issues access, the run about the issue is not hers to see or stop; the others still are.
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: perms('none', 'view') });
+  expect(await seen()).toEqual([plain, asked].sort());
+  await expect(priya.mutation(api.runs.cancel, { runId: about })).rejects.toThrow(/No such run/);
+  // And with no Chat access, the run a channel asked for.
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: perms('view', 'none') });
+  expect(await seen()).toEqual([about, plain].sort());
+  await expect(priya.mutation(api.runs.cancel, { runId: asked })).rejects.toThrow(/No such run/);
 });
 
 test('the issue a run is about is not deleted while the run waits, so its words never leave the folder (AG-2, KOB-35)', async () => {
@@ -84,4 +117,15 @@ test('the issue a run is about is not deleted while the run waits, so its words 
   await owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issue.id }, confirm: issue.key });
   await t.finishAllScheduledFunctions(() => {});
   expect(await owner.query(api.runs.list, { workspaceId })).toEqual([]);
+});
+
+// KOB-520: the project a run is checked against is the one its issue or channel is in.
+test('a run about an issue or in a channel of another project than the one named is refused', async () => {
+  const { owner, workspaceId, projectId: vale, agentId, issue } = await restrictedRun();
+  const other = await owner.mutation(api.projects.create, { workspaceId, name: 'Other' });
+  await expect(owner.action(api.runs.start, { agentId, prompt: 'Go', projectId: other, issueId: issue.id })).rejects.toThrow('That issue is not in that project');
+  const channelId = await owner.mutation(api.channels.create, { workspaceId, projectId: other, name: 'other-talk' });
+  await expect(owner.action(api.runs.start, { agentId, prompt: 'Go', projectId: vale, channelId })).rejects.toThrow('That channel is not in that project');
+  // The issue's own project, named or not, starts the run.
+  expect(await owner.action(api.runs.start, { agentId, prompt: 'Go', projectId: vale, issueId: issue.id })).toBeTruthy();
 });

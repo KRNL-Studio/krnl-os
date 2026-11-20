@@ -669,7 +669,7 @@ pub(super) fn board_comment_delete(
     Ok(plain(json!({ "ok": true })))
 }
 
-// TS: hub/convex/agentApi.ts:3037 (board_update)
+// TS: hub/convex/agentApi.ts:3038 (board_update)
 pub(super) fn board_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let archived = bool(a, "archived")?;
     // Read here too, as board_for reads it: a restore by id never reaches board_for.

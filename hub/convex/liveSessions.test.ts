@@ -12,7 +12,7 @@ async function world() {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
-  await owner.mutation(api.projects.create, { workspaceId: ws, name: 'KRNL OS' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'KRNL OS' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
   const http = async (body: Record<string, unknown>, bearer = key) => {
     const r = await t.fetch('/api/agent', {
@@ -24,7 +24,7 @@ async function world() {
   };
   const rows = () => t.run(async (ctx: any) => ctx.db.query('liveSessions').take(100)) as Promise<any[]>;
   const mine = () => owner.query(api.liveSessions.mine, { workspaceId: ws });
-  return { t, owner, ws, key, http, rows, mine };
+  return { t, owner, ws, projectId, key, http, rows, mine };
 }
 
 test('two sessions on one key are two sessions under one agent, each with its own short handle', async () => {
@@ -104,6 +104,32 @@ test('only the device owner is shown its sessions', async () => {
   await w.http({ agent: 'claude-code@sam', action: 'checkin', session: { cli: 'claude', id: B, cwd: 'notes' } }, samKey);
   expect((await sam.query(api.liveSessions.mine, { workspaceId: w.ws })).map((s) => s.cwd)).toEqual(['notes']);
   expect((await w.mine()).map((s) => s.cwd)).toEqual(['atlas']);
+});
+
+test('a session shows the issue it holds only while its owner may see issues there (kob-455)', async () => {
+  const w = await world();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws, role: 'admin' });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  const { key: samKey } = await sam.mutation(api.keys.create, { workspaceId: w.ws, label: 'Sam laptop' });
+  await w.http({ agent: 'claude-code@sam', action: 'checkin', session: { cli: 'claude', id: B, cwd: 'notes' } }, samKey);
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+  const { id: issueId } = await w.owner.mutation(api.issues.create, { projectId: w.projectId, title: 'Held by a session' });
+  await w.t.run(async (ctx: any) => {
+    const session = (await ctx.db.query('liveSessions').take(10)).find((s: any) => s.cwd === 'notes');
+    await ctx.db.patch('issues', issueId, { claim: { memberId: id('claude-code@sam'), at: Date.now(), sessionId: session._id } });
+    await ctx.db.patch('liveSessions', session._id, { issueId });
+  });
+  const shown = async () => (await sam.query(api.liveSessions.mine, { workspaceId: w.ws }))[0].issue?.title;
+  expect(await shown()).toBe('Held by a session');
+  // No longer an admin, and with no Issues access in the project: the session is still listed, its issue is not.
+  await w.owner.mutation(api.members.setRole, { memberId: id('Sam'), role: 'member' });
+  await w.owner.mutation(api.members.setAccess, { memberId: id('Sam'), perms: { chat: 'edit', issues: 'none', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect(await sam.query(api.liveSessions.mine, { workspaceId: w.ws })).toHaveLength(1);
+  expect(await shown()).toBeUndefined();
+  await w.owner.mutation(api.members.setAccess, { memberId: id('Sam'), perms: { chat: 'edit', issues: 'view', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect(await shown()).toBe('Held by a session');
 });
 
 test('a run, which has its own token, records no session', async () => {

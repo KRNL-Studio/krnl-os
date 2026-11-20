@@ -325,7 +325,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
                 took.set(true);
                 Ok(())
             }
-            // TS: agentApi.ts:3121, which says no Retry-After.
+            // TS: agentApi.ts:3122, which says no Retry-After.
             Err(wait) => {
                 Err(AppError::app("rate_limited", format!("Too many calls; try again in {}s", (wait / 1000.0).ceil())))
             }
