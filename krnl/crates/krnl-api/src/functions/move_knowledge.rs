@@ -1,7 +1,12 @@
-//! Literal port of hub/convex/moveKnowledge.ts: move an archived project's docs, databases and
-//! boards into another project, under copies of their folders. Other project contents stay put.
+//! hub/convex/moveKnowledge.ts: move an archived project's docs, databases and boards into another
+//! project, under copies of their folders. Other project contents stay put.
+//!
+//! One part has no TypeScript twin: docs, databases and boards krnl-import kept aside in `importedRows`
+//! (`move_kept`). Hosted they are rows of the project like any other, so they move with the live ones,
+//! under the same budget, and end where the hosted move puts them.
 
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::params;
 use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,6 +23,8 @@ use crate::{scheduler, App};
 pub(super) const FUNCTIONS: Functions = &[("moveKnowledge:start", Run::Mutation(start))];
 pub(super) const JOBS: Jobs = &[("moveKnowledge:step", Job::Mutation(step))];
 const MOVED_PER_CALL: usize = 200;
+/// A child page, and a database's row or template page, goes wherever its parent goes, with no folder of its own.
+const INHERITS: [&str; 3] = ["parentId", "databaseRowId", "databaseTemplateId"];
 
 fn fail(message: &str) -> AppError {
     AppError::app("bad_request", message)
@@ -48,7 +55,7 @@ struct StartArgs {
     to: String,
 }
 
-// TS: hub/convex/moveKnowledge.ts:22 (start), including the refusal order.
+// TS: hub/convex/moveKnowledge.ts:21 (start), including the refusal order.
 fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let StartArgs { project_id, to } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
@@ -175,7 +182,7 @@ fn make(w: &Write, from: &Doc, to: &str, f: &Doc, parent: Option<&str>) -> AppRe
     Ok(w.insert(Table::Folders, row)?)
 }
 
-// TS: hub/convex/moveKnowledge.ts:113 (placer). The list keeps Map insertion order when a copy is replaced.
+// TS: hub/convex/moveKnowledge.ts:100 (placer). The list keeps Map insertion order when a copy is replaced.
 struct Placer<'a> {
     from: &'a Doc,
     moving: Moving,
@@ -235,43 +242,29 @@ impl Placer<'_> {
     }
 }
 
-// TS: hub/convex/moveKnowledge.ts:146 (moveSome). One combined 200-item budget, docs before databases before boards.
+// TS: hub/convex/moveKnowledge.ts:146 (moveSome). One combined 200-item budget, docs before databases before boards,
+// each table's kept rows after its live ones.
 fn move_some(w: &Write, project_id: &str) -> AppResult<bool> {
     let Some(from) = w.get(Table::Projects, project_id)?.filter(|f| truthy(f.get("moving"))) else { return Ok(true) };
     let mut placer = Placer { moving: moving(&from)?, from: &from };
-    // Native-only kept records have no hosted counterpart. Do not finish a rescue while source
-    // knowledge is still kept aside: deleting the source afterwards would also purge those records.
-    let kept = w
-        .conn()
-        .query_row(
-            &format!(
-                "select exists(select 1 from importedRows where tbl in ('docs','databases','boards')
-                 and workspaceId = ?1 and {} = ?2)",
-                kept_field("projectId")
-            ),
-            [text(&from, "workspaceId")?, project_id],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(anyhow::Error::from)?;
-    if kept {
-        return Err(fail("This project has imported docs, databases or boards that are not ready to move."));
-    }
+    let workspace = text(&from, "workspaceId")?;
     let mut moved = 0;
     for table in [Table::Docs, Table::Databases, Table::Boards] {
         if moved == MOVED_PER_CALL {
             break;
         }
-        let range = Index::get(table, "by_workspaceId_and_projectId")?
-            .eq("workspaceId", text(&from, "workspaceId")?)
-            .eq("projectId", project_id);
+        let range =
+            Index::get(table, "by_workspaceId_and_projectId")?.eq("workspaceId", workspace).eq("projectId", project_id);
         let rows = take(w.walk(&range, Order::Asc, None)?, MOVED_PER_CALL - moved, |_| true);
         for row in &rows {
-            let inherits = table == Table::Docs
-                && ["parentId", "databaseRowId", "databaseTemplateId"].iter().any(|k| truthy(row.get(*k)));
+            let inherits = table == Table::Docs && INHERITS.iter().any(|k| truthy(row.get(*k)));
             let folder = if inherits { Value::Null } else { json!(placer.place(w, opt(row, "folderId"), 0)?) };
             w.patch(table, text(row, "_id")?, fields(json!({ "projectId": placer.moving.to, "folderId": folder })))?;
         }
         moved += rows.len();
+        if moved < MOVED_PER_CALL {
+            moved += move_kept(w, &mut placer, table, workspace, project_id, MOVED_PER_CALL - moved)?;
+        }
     }
     if moved < MOVED_PER_CALL {
         w.patch(Table::Projects, project_id, fields(json!({ "moving": null })))?;
@@ -282,6 +275,47 @@ fn move_some(w: &Write, project_id: &str) -> AppResult<bool> {
     }
     placer.save(w, scheduler::run_after(w, 0.0, "moveKnowledge:step", json!({ "projectId": project_id }))?)?;
     Ok(false)
+}
+
+/// Moves at most `room` of the project's `table` rows that krnl-import kept aside in `importedRows`, oldest
+/// first, as `move_some` moves its live ones: into the target, filed by `place`, a page that inherits losing its
+/// folder. Left in the project, deleting it for good would take them with it (purge.rs), and a kept database
+/// would be dropped as having lost its home (database_move_in.rs). Returns how many moved.
+fn move_kept(
+    w: &Write,
+    placer: &mut Placer,
+    table: Table,
+    workspace: &str,
+    project_id: &str,
+    room: usize,
+) -> AppResult<usize> {
+    let sql = format!(
+        "select id, doc from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 order by created, id limit ?4",
+        kept_field("projectId")
+    );
+    let kept = w
+        .conn()
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_map(params![table.name(), workspace, project_id, room as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<(String, String)>, _>>()
+        })
+        .map_err(anyhow::Error::from)?;
+    for (id, doc) in &kept {
+        let row: Doc = serde_json::from_str(doc).map_err(anyhow::Error::from)?;
+        let inherits = table == Table::Docs && INHERITS.iter().any(|k| truthy(row.get(*k)));
+        let folder = if inherits { None } else { Some(placer.place(w, opt(&row, "folderId"), 0)?) };
+        w.conn()
+            .execute(
+                "update importedRows set doc = case when ?3 is null
+                 then json_remove(json_set(doc, '$.projectId', ?2), '$.folderId')
+                 else json_set(doc, '$.projectId', ?2, '$.folderId', ?3) end
+                 where id = ?1 and tbl = ?4",
+                params![id, placer.moving.to, folder, table.name()],
+            )
+            .map_err(anyhow::Error::from)?;
+    }
+    Ok(kept.len())
 }
 
 #[derive(Deserialize)]
