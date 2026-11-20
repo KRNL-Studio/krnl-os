@@ -33,6 +33,7 @@ import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
+import { ChoiceSelect } from './ChoiceSelect';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
@@ -367,69 +368,79 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                 : 'Shared with everyone who can see this database.'}
             </SheetDescription>
           </SheetHeader>
-          <div className="p-5 space-y-4">
-            <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
-            <Button
-              onClick={async () => {
-                try {
-                  await saveView({
-                    databaseId,
-                    viewId: view._id,
-                    name: viewName,
-                    type: view.type,
-                    config: view.config,
-                  });
-                  setViewActions(false);
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              Save name
-            </Button>
-            <Button
-              variant="outline"
-              disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
-              onClick={() => setConfirmDelete(true)}
-            >
-              <Trash2 />
-              Delete view
-            </Button>
-            {(canEdit || view.visibility === 'personal') && (
-              <>
-                <label className="flex items-center gap-2 text-base db-controls">
-                  Duplicate as
-                  <select
-                    aria-label="Duplicate view visibility"
-                    value={visibility}
-                    onChange={(event) => setVisibility(event.target.value as typeof visibility)}
-                  >
-                    {canEdit && <option value="shared">Shared</option>}
-                    <option value="personal">Personal</option>
-                  </select>
-                </label>
+          <div className="space-y-6 p-5">
+            <div className="space-y-2">
+              <p className="text-sm font-medium">Name</p>
+              <div className="flex gap-2">
+                <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
                 <Button
-                  variant="outline"
                   onClick={async () => {
                     try {
-                      const id = await saveView({
+                      await saveView({
                         databaseId,
-                        name: view.name,
+                        viewId: view._id,
+                        name: viewName,
                         type: view.type,
                         config: view.config,
-                        visibility,
                       });
-                      setViewId(id);
                       setViewActions(false);
                     } catch (e) {
                       toast.error(errorText(e));
                     }
                   }}
                 >
-                  Duplicate view
+                  Save name
                 </Button>
-              </>
+              </div>
+            </div>
+            {(canEdit || view.visibility === 'personal') && (
+              <div className="space-y-2">
+                <p className="text-sm font-medium">Duplicate as</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ChoiceSelect
+                    label="Duplicate view visibility"
+                    className="w-36"
+                    value={visibility}
+                    onChange={(value) => setVisibility(value as typeof visibility)}
+                    choices={[
+                      ...(canEdit ? [{ value: 'shared', label: 'Shared' }] : []),
+                      { value: 'personal', label: 'Personal' },
+                    ]}
+                  />
+                  <Button
+                    variant="outline"
+                    onClick={async () => {
+                      try {
+                        const id = await saveView({
+                          databaseId,
+                          name: view.name,
+                          type: view.type,
+                          config: view.config,
+                          visibility,
+                        });
+                        setViewId(id);
+                        setViewActions(false);
+                      } catch (e) {
+                        toast.error(errorText(e));
+                      }
+                    }}
+                  >
+                    Duplicate view
+                  </Button>
+                </div>
+              </div>
             )}
+            <div className="border-t pt-4">
+              <Button
+                variant="ghost"
+                className="text-destructive"
+                disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 />
+                Delete view
+              </Button>
+            </div>
           </div>
         </SheetContent>
       </Sheet>
@@ -830,6 +841,7 @@ export function DatabaseView({
           ) : (
             <Button
               size="sm"
+              variant="outline"
               onClick={() => {
                 if (draftRemoves.length) setConfirmSave(true);
                 else void saveForEveryone().catch((e) => toast.error(errorText(e)));
@@ -1163,7 +1175,7 @@ function EmptyView({
       </p>
       {canEdit && noRows && (
         <div className="flex flex-wrap justify-center gap-2">
-          <Button size="sm" onClick={onNew}>
+          <Button size="sm" variant="outline" onClick={onNew}>
             <Plus />
             New row
           </Button>
