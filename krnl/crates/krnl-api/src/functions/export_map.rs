@@ -116,21 +116,21 @@ pub(crate) struct Hop {
     pub membership: bool,
 }
 
-// TS: hub/convex/lib/purge.ts:266-318. These six tables remain raw rows in importedRows. The five project
-// parent fields are shared with krnl-core::parents; an installation belongs directly to a workspace.
+// TS: hub/convex/lib/purge.ts:270-319. These six tables remain raw rows in importedRows; an installation
+// belongs directly to a workspace.
 type KeptHop = (&'static str, &'static str, &'static str, &'static str, Option<&'static str>);
 const KEPT: &[KeptHop] = &[
     ("githubInstallations", "workspaces", "by_workspaceId", "workspaceId", None),
     ("githubRepos", "projects", "by_projectId", "projectId", None),
     ("releaseFeeds", "projects", "by_projectId_and_productId", "projectId", Some("productId")),
     ("releaseFeeds", "githubRepos", "by_githubRepoId_and_productId", "githubRepoId", Some("productId")),
+    // Its project link, by_projectId_and_repoId_and_mergedAt, has two free fields, which hopFor refuses.
     ("githubLinks", "issues", "by_issueId", "issueId", None),
-    // Its project index has two free fields; hopFor deliberately refuses that route.
     ("changelogEntries", "projects", "by_projectId_and_publishedAt", "projectId", Some("publishedAt")),
     ("whatsTrueLinks", "projects", "by_projectId", "projectId", None),
 ];
 
-// TS: hub/convex/lib/exportWalk.ts:54 hopFor, 73 hopsFrom. Breadth first, map and parent order.
+// TS: hub/convex/lib/exportWalk.ts:52 hopFor, 69 hopsFrom. Breadth first, map and parent order.
 pub(crate) fn hops_from(root: &str, target: &str) -> AppResult<Option<Vec<Hop>>> {
     let mut seen = std::collections::HashSet::from([root.to_owned()]);
     let mut level = vec![(root.to_owned(), Vec::new())];
@@ -165,10 +165,6 @@ pub(crate) fn hops_from(root: &str, target: &str) -> AppResult<Option<Vec<Hop>>>
                 } else {
                     for &(table, p, index, field, extra) in KEPT {
                         if table == e.table && p == parent {
-                            // Reuse the same kept parent contract the importer and purge use.
-                            if p != "workspaces" && !krnl_core::parents::parents(table).contains(&(field, p)) {
-                                continue;
-                            }
                             candidates.push(Hop {
                                 table: e.table,
                                 index,
