@@ -856,8 +856,9 @@ fn kept_editor_text_sql() -> String {
 }
 
 /// An issue's work queue job that was still open when the workspace was exported: krnl-import keeps it aside by
-/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until the work queue is ported. Today it is a field
-/// of the issue, so it goes with the issue and is not counted apart from it, in the purge or in the census.
+/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until `workQueue:moveIn` puts it back on the issue
+/// (work_queue_move_in.rs). It is a field of the issue, so it goes with the issue and is not counted apart from
+/// it, in the purge or in the census.
 fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
     w.conn()
         .execute("delete from importedRows where id = ?1 and tbl = 'issues.workQueue'", [issue_id])

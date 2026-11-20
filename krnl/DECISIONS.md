@@ -4,6 +4,24 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: an open work queue job comes back as it was
+
+Decided by the orchestrator.
+
+krnl-import moves an issue whose work queue job is still open (queued, working, in review) in without
+its `workQueue` field and keeps the field aside (`krnl/crates/krnl-import/src/lib.rs`, `QUEUE_JOBS`),
+from before the core had the work queue. Nothing put it back, so a job that was waiting when the
+workspace was exported never returned. `workQueue:moveIn`
+(`krnl/crates/krnl-api/src/functions/work_queue_move_in.rs`), run at start and every five minutes with
+the other move-ins, patches the kept job back onto its issue through the change log.
+
+The job comes back in the state it was exported in. A job left `working` stays `working`: nothing in
+the work queue starts or retries a job by itself on either backend (`hub/convex/workQueue.ts` has no
+sweep), so it cannot run twice because it moved in. Its worker carries on, or a person uses Recover, as
+on `main` after the worker went away. A kept job is dropped instead when its issue has had a job set
+here since, or was deleted for good. One whose issue this device never had, or that is stamped with
+another workspace, stays kept. `main` has no move-in: an export there is never read back in.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.
