@@ -16,11 +16,31 @@ const WORKS = typeof globalThis.WebSocket === 'function';
 /** Atlas's origin: agent.json's url (older kits pointed it at Convex; that is mapped here). */
 export const apiBase = (cfg) => String(cfg.url).replace(/\/+$/, '');
 
+/**
+ * Whether a pass may go to the realtime server at `realtime`, which is told it in the socket's frames:
+ * over https or wss always, and in the clear only to the host KRNL OS itself is reached at in the clear,
+ * where the key already goes (KOB-505).
+ */
+export function maySendPass(hub, realtime) {
+  let h, rt;
+  try {
+    h = new URL(hub);
+    rt = new URL(realtime);
+  } catch {
+    return false;
+  }
+  if (rt.protocol === 'https:' || rt.protocol === 'wss:') return true;
+  if (rt.protocol === 'http:' || rt.protocol === 'ws:') return h.protocol === 'http:' && h.hostname === rt.hostname;
+  return false;
+}
+
+// No call here follows a redirect: it would send the key, or a query's arguments, on to wherever it pointed (KOB-505).
 async function rpc(cfg, name, args) {
   const res = await fetch(`${apiBase(cfg)}/api/rpc`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ calls: [{ kind: 'query', path: name, args }] }),
+    redirect: 'error',
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -37,7 +57,8 @@ export async function live(cfg, log = () => {}) {
   }
   let rt;
   try {
-    const res = await fetch(`${apiBase(cfg)}/api/config`, { signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(`${apiBase(cfg)}/api/config`, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     rt = (await res.json()).realtime;
   } catch (e) {
     log(`could not reach KRNL OS for live updates (${e.message}); polling instead`);
@@ -45,6 +66,10 @@ export async function live(cfg, log = () => {}) {
   }
   if (!rt?.url || !rt?.key) {
     log('this KRNL OS server has no live updates; polling instead');
+    return null;
+  }
+  if (!maySendPass(apiBase(cfg), rt.url)) {
+    log("this KRNL OS server's live updates are not over https; polling instead");
     return null;
   }
   // Channels are private: Realtime admits this device only with a pass from Atlas, which names
@@ -55,6 +80,7 @@ export async function live(cfg, log = () => {}) {
     const res = await fetch(`${apiBase(cfg)}/api/realtime-token`, {
       method: 'POST',
       headers: { authorization: `Bearer ${cfg.key}` },
+      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
