@@ -17,8 +17,10 @@ struct NoRepositoryArgs {
     no_repository: bool,
 }
 
+/// A project an owner or admin manages GitHub for, and that member: the signed-in person's, or with `as_member` an
+/// agent's over the API, which decides as its device's owner, never in a run (KOB-140).
 // TS: github.ts:39-51. Management does not require issues-view access.
-fn managed(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<()> {
+pub(crate) fn managed(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {
     let project = live_project(r, project_id)?
         .filter(|p| as_member.is_none_or(|m| str_of(p, "workspaceId") == str_of(m, "workspaceId")))
         .ok_or_else(|| AppError::app("not_found", "No such project"))?;
@@ -32,7 +34,7 @@ fn managed(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> Ap
     if !is_admin(&decider_for(ctx, r, &me, Decision::Decide)?) {
         return Err(AppError::app("forbidden", "Only an owner or admin can connect GitHub"));
     }
-    Ok(())
+    Ok((project, me))
 }
 
 fn set_no_repository(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {

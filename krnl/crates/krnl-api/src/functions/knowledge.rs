@@ -1,8 +1,8 @@
 //! hub/convex/knowledge.ts: the library list (`page`), search and fetch (`search`, `fetchFor`), a
 //! page's details and revisions, its metadata and review status, moves, export and source imports,
 //! the agent API's knowledge actions (`agent`), and `refreshLinksFor`, which every recorded change
-//! of a page calls. Device exports and imports share the human wrappers' algorithms. OAuth
-//! principals remain unported.
+//! of a page calls. Device and OAuth callers share the human wrappers' export and import
+//! algorithms. OAuth calls use the member and scope of the current grant.
 //!
 //! Function by function (TS: hub/convex/knowledge.ts):
 //! - `page` :276, pageFor :173 (`page.rs`)
@@ -84,8 +84,15 @@ fn member_for(
     if caller.mcp_token_hash.as_deref() == Some("") {
         return Err(AppError::app("unauthorized", "Invalid OAuth token"));
     }
-    if caller.mcp_token_hash.is_some() {
-        krnl_core::unported!("knowledge memberFor with an OAuth token");
+    // TS: knowledge.ts:105-112. `edit` is whether the call records (`record`).
+    if let Some(hash) = caller.mcp_token_hash.as_deref().filter(|h| !h.is_empty()) {
+        let edit = record.is_some();
+        let principal = super::mcp_oauth::principal_for(ctx.app, r, hash)?
+            .filter(|p| p.workspace_id == workspace_id && !(edit && p.scope != "write"));
+        let Some(principal) = principal else {
+            return Err(AppError::app("forbidden", "OAuth grant does not allow this knowledge operation"));
+        };
+        return Ok(principal.member);
     }
     if caller.token_hash.is_some() || caller.agent.is_some() {
         let (Some(token), Some(agent)) = (&caller.token_hash, &caller.agent) else {

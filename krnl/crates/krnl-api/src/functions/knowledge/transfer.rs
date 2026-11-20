@@ -1,6 +1,6 @@
 //! A page's export (knowledge.ts:1061 exportForCaller) and a source import (knowledge.ts:1212
-//! importForCaller), shared by human library calls and device knowledgeTransport calls.
-//! OAuth principals remain explicitly unported.
+//! importForCaller), shared by human library calls and knowledgeTransport calls from device
+//! keys and OAuth grants.
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::knowledge::{review_date, tags, MAX_LINKS};

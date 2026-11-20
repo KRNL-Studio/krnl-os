@@ -60,7 +60,7 @@ fn tell_owners(w: &Write, ws: &Doc, actor: &Doc, title: String, preview: String)
 }
 
 // TS: hub/convex/workspaceDeletion.ts:67-72. The workspace's first docs link names its project, or
-// "each project" once that project has gone. A kept row that is not JSON is an error, as whats_true.rs's is.
+// "each project" once that project has gone.
 fn docs_link(r: &Read, workspace_id: &str) -> AppResult<Option<String>> {
     let Some(link) = first_link_in(r, workspace_id)? else { return Ok(None) };
     let project =

@@ -24,6 +24,7 @@ use crate::functions::branch_name::branch_name;
 use crate::functions::chat::{post_message, Kind, PostArgs};
 use crate::functions::claims::{assert_may_move, CLAIM_LAPSE_MS};
 use crate::functions::folders::channel_within;
+use crate::functions::github::merges_move;
 use crate::functions::inbox::{mark_many_done_for, reopen_many_for};
 use crate::functions::issues::{comment_on, move_issue_for, update_issue, valid_priority_of, UpdateIssueArgs};
 use crate::functions::js::{js_len, js_number, js_number_text, truthy};
@@ -530,8 +531,7 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
         return Ok(out);
     }
     let where_ = r.get(Table::Projects, str_of(&i, "projectId"))?.unwrap_or_default();
-    // lib/mergeMoves.ts mergesMove reads the project's connected GitHub repositories. Connecting one is the
-    // GitHub module's port; until then no project here has one, so a merge moves nothing (as checkin says).
+    let moves = merges_move(r, str_of(&i, "projectId"))?;
     let workspace = str_of(&i, "workspaceId");
     let project = str_of(&i, "projectId");
     let wr = rules_out(rules_of(r, workspace, None)?.as_ref());
@@ -544,10 +544,14 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
     Ok(out.map(|mut o| {
         let key = o["key"].as_str().unwrap_or_default().to_owned();
         let title = o["title"].as_str().unwrap_or_default().to_owned();
-        let reminder = format!(
-            "Put {key} at the start of the PR title, so the PR links to the issue. {} If the PR is only part of it, write \"Part of {key}\" in the title and leave the status.",
-            after_merge(&[str_of(&where_, "name").to_owned()])
-        );
+        let reminder = if moves {
+            format!("Put {key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write \"Part of {key}\" in the title instead.")
+        } else {
+            format!(
+                "Put {key} at the start of the PR title, so the PR links to the issue. {} If the PR is only part of it, write \"Part of {key}\" in the title and leave the status.",
+                after_merge(&[str_of(&where_, "name").to_owned()])
+            )
+        };
         if let Value::Object(m) = &mut o {
             m.insert("suggested_branch".into(), json!(branch_name(&key, &title)));
             m.insert("reminder".into(), json!(reminder));

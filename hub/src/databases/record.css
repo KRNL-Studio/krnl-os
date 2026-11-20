@@ -480,6 +480,25 @@
   flex: none;
   color: var(--ink-500);
 }
+/* The page editor's stylesheet (`.bn-shadcn svg` in @blocknote/shadcn) draws every icon without a size class
+   at its drawn 24px, over the sizes buttons and the rules above give it. A linked view takes those sizes back:
+   the buttons' from their classes, the rest restated here at a weight that beats the editor's rule. */
+.bn-shadcn .db-linked-view svg:not([class*='size-']) {
+  width: revert-layer;
+  height: revert-layer;
+}
+.bn-shadcn .db-linked-view :is(.db-header-icon, .db-search-field > svg, .db-title-actions [data-row-actions] svg) {
+  width: 14px;
+  height: 14px;
+}
+.bn-shadcn .db-linked-view :is(.db-linked-title svg, .db-cell-edit svg) {
+  width: 13px;
+  height: 13px;
+}
+.bn-shadcn .db-linked-view .db-filter-chip button svg {
+  width: 12px;
+  height: 12px;
+}
 .db-linked-tabs {
   display: flex;
   min-width: 0;

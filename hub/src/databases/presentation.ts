@@ -79,6 +79,15 @@ export function nextOptionColour(options: { color: string }[] = []) {
   return (OPTION_COLOURS.find((c) => !used.has(c.hex)) ?? OPTION_COLOURS[options.length % OPTION_COLOURS.length]).hex;
 }
 
+/** A new status property starts with one option in each group, so it is usable before anyone edits it. */
+export function defaultStatusOptions(newId: () => string) {
+  return [
+    { id: newId(), name: 'Not started', color: OPTION_COLOURS[0].hex, group: 'todo' as const },
+    { id: newId(), name: 'In progress', color: OPTION_COLOURS[1].hex, group: 'in_progress' as const },
+    { id: newId(), name: 'Done', color: OPTION_COLOURS[3].hex, group: 'done' as const },
+  ];
+}
+
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
 export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
 

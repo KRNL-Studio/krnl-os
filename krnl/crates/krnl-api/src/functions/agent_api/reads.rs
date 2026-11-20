@@ -15,10 +15,15 @@ use super::args::{
 };
 use super::caller::{set_status, Status};
 use super::names::{decide, folder_for, issue_for, member_for, project_for, workspace_projects};
-use super::shapes::{after_merge, checklist_out, has_checklist, iso, issue_out, issue_summary, message_out, Lookups};
+use super::shapes::{
+    after_merge, checklist_out, has_checklist, iso, issue_out, issue_summary, message_out, template, Lookups,
+};
 use super::{shown_to, Verified};
 use crate::access::{access, in_workspace, run_starters, visible_project_ids, Feature, Level, Place, Projects};
-use crate::functions::js::{js_len, js_trim, truthy};
+use crate::functions::github::merges_move;
+use crate::functions::github_issue_links::links_of;
+use crate::functions::github_store::project_repos;
+use crate::functions::js::{js_len, js_number_text, js_slice, js_trim, truthy};
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
 
@@ -350,9 +355,9 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     let mut unmoved = Vec::new();
     for pid in &project_ids {
         let Some(project) = r.get(Table::Projects, pid)? else { continue };
-        // lib/mergeMoves.ts mergesMove reads the project's connected GitHub repositories. Connecting one is
-        // the GitHub module's port; until then no project here has one, so a merge moves nothing.
-        unmoved.push(format!("{} ({})", str_of(&project, "name"), str_of(&project, "key")));
+        if !merges_move(r, pid)? {
+            unmoved.push(format!("{} ({})", str_of(&project, "name"), str_of(&project, "key")));
+        }
         if let Some(mut rules) = crate::functions::working_rules::rules_out(
             crate::functions::working_rules::rules_of(r, str_of(me, "workspaceId"), Some(pid))?.as_ref(),
         ) {
@@ -980,8 +985,8 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
     let shown = try_map(i, |i| {
         let mut o = issue_out(r, &i, &ac)?;
         if let Value::Object(m) = &mut o {
-            // TS: githubOf (repositories and linked GitHub work) adds nothing here: the GitHub port brings its
-            // tables. pinsForAgent adds the issue's dev mode pins and screenshots.
+            m.extend(github_of(r, &i)?);
+            // pinsForAgent adds the issue's dev mode pins and screenshots.
             m.extend(crate::functions::devmode::pins_for_agent(ctx, r, &i)?.as_object().cloned().unwrap());
             if let Some(c) = checklist {
                 m.insert("checklist".into(), c);
@@ -996,6 +1001,59 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
     .with("activity", list(activity_out));
     answer = answer.with_some("sub_issues", children);
     Ok(answer.done())
+}
+
+/// A project's connected GitHub repositories (docs/github.md), so an agent knows where the code is.
+/// TS: agentApi.ts:637-641 (reposOf)
+fn repos_of(r: &Read, project_id: &str) -> AppResult<Vec<Value>> {
+    Ok(project_repos(r, project_id)?
+        .iter()
+        .map(|x| {
+            let mut o = Map::new();
+            if let Some(name) = x.get("fullName") {
+                o.insert("repo".into(), name.clone());
+            }
+            o.insert("url".into(), json!(format!("https://github.com/{}", template(x.get("fullName")))));
+            if let Some(branch) = x.get("defaultBranch") {
+                o.insert("default_branch".into(), branch.clone());
+            }
+            Value::Object(o)
+        })
+        .collect())
+}
+
+/// An issue's repositories and linked GitHub work, left out when there is none. TS: agentApi.ts:643-660 (githubOf)
+fn github_of(r: &Read, i: &Doc) -> AppResult<Map<String, Value>> {
+    let repos = repos_of(r, str_of(i, "projectId"))?;
+    let links = links_of(r, id(i))?;
+    let mut out = Map::new();
+    if repos.is_empty() && links.is_empty() {
+        return Ok(out);
+    }
+    let github = links
+        .into_iter()
+        .map(|l| {
+            let mut o = Map::new();
+            let kind = if l.kind == "pull" { "pull_request".to_owned() } else { l.kind };
+            o.insert("kind".into(), json!(kind));
+            let at = match l.number {
+                Some(n) => format!("{}#{}", l.repo, js_number_text(n)),
+                None => format!("{}@{}", l.repo, l.sha.as_deref().map_or("undefined", |s| js_slice(s, 7))),
+            };
+            o.insert("ref".into(), json!(at));
+            o.insert("title".into(), json!(l.title));
+            o.insert("url".into(), json!(l.url));
+            for (k, v) in [("state", l.state), ("branch", l.branch), ("checks", l.checks), ("author", l.author)] {
+                if let Some(v) = v.filter(|v| !v.is_empty()) {
+                    o.insert(k.into(), json!(v));
+                }
+            }
+            Value::Object(o)
+        })
+        .collect();
+    out.insert("repos".into(), Value::Array(repos));
+    out.insert("github".into(), Value::Array(github));
+    Ok(out)
 }
 
 /* ------------------------------------------------------------------ projects and members */
@@ -1027,8 +1085,10 @@ pub fn projects(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Va
                         o.insert(k.into(), v.clone());
                     }
                 }
-                // `reposOf` reads the project's githubRepos, which this store has none of until the GitHub
-                // module is ported: so no `repos`.
+                let repos = repos_of(r, id(&p))?;
+                if !repos.is_empty() {
+                    o.insert("repos".into(), Value::Array(repos));
+                }
                 Ok(Value::Object(o))
             })
         })

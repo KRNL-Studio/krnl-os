@@ -894,6 +894,7 @@ fn carried(t: Table) -> bool {
             | Table::BoardMedia
             | Table::BoardOps
             | Table::Boards
+            | Table::ChangelogEntries
             | Table::Channels
             | Table::DatabaseChanges
             | Table::DatabaseComments
@@ -908,6 +909,9 @@ fn carried(t: Table) -> bool {
             | Table::DocRevisions
             | Table::Docs
             | Table::Folders
+            | Table::GithubInstallations
+            | Table::GithubLinks
+            | Table::GithubRepos
             | Table::Grants
             | Table::IssueActivity
             | Table::IssueDescriptions
@@ -918,6 +922,7 @@ fn carried(t: Table) -> bool {
             | Table::Messages
             | Table::Pins
             | Table::Projects
+            | Table::ReleaseFeeds
             | Table::RetiredKeys
             | Table::Reviews
             | Table::RoomCodes
@@ -926,6 +931,7 @@ fn carried(t: Table) -> bool {
             | Table::Sites
             | Table::Storage
             | Table::Users
+            | Table::WhatsTrueLinks
             | Table::WorkingRules
             | Table::Workspaces
     )

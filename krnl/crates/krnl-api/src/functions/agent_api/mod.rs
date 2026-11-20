@@ -31,6 +31,7 @@ mod reads;
 #[cfg(test)]
 mod release_tests;
 mod releases;
+mod remote;
 mod removal;
 mod reviews;
 #[cfg(test)]
@@ -50,6 +51,7 @@ pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
 pub(crate) use caller::{agent_for, agent_key_label, existing_agent, key_for, read_only, HEARTBEAT_MS};
 use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
+pub(crate) use remote::{remote_call, remote_member, remote_read};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};
@@ -215,7 +217,16 @@ fn action_of(name: &str) -> Option<Action> {
         "devmode_site_save" => Action::Write(devmode::devmode_site_save),
         "devmode_site_remove" => Action::Write(devmode::devmode_site_remove),
         "release_status" => Action::Read(releases::release_status),
+        "release_feeds" => Action::Read(releases::release_feeds),
+        "release_feed_set" => Action::Write(releases::release_feed_set),
+        "release_feed_retry" => Action::Write(releases::release_feed_retry),
         "github_no_repository" => Action::Write(github_management::github_no_repository),
+        "github_status" => Action::Read(github_management::github_status),
+        "github_proposals" => Action::Read(github_management::github_proposals),
+        "github_unlink" => Action::Write(github_management::github_unlink),
+        "github_automation" => Action::Write(github_management::github_automation),
+        "github_dismiss_stray" => Action::Write(github_management::github_dismiss_stray),
+        "github_proposals_decide" => Action::Write(github_management::github_proposals_decide),
         "folders" => Action::Read(reads::folders),
         "folder_add" => Action::Write(organise::folder_add),
         "folder_update" => Action::Write(organise::folder_update),

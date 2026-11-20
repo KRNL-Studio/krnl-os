@@ -11,6 +11,7 @@ pub mod functions;
 mod history_http;
 pub mod live;
 pub mod native_auth;
+pub mod outbound;
 mod pair;
 pub mod presence;
 pub mod realtime;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{RawQuery, Request, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -121,6 +122,11 @@ pub struct App {
     pub(crate) stored_total: storage::StoredTotal,
     /// Fresh OS authentication belongs only to this running native profile.
     native_auth: native_auth::NativeAuth,
+    /// The network and the configuration other services need (`outbound`): a route table in tests.
+    pub outbound: outbound::Outbound,
+    /// Where MCP's address comes from (D7): the process environment, or the address the app was given
+    /// (`set_mcp_origin`). Never a request's `Host`.
+    pub(crate) mcp: functions::mcp_config::Config,
 }
 
 impl App {
@@ -143,7 +149,18 @@ impl App {
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
+            outbound: Default::default(),
+            mcp: Default::default(),
         }
+    }
+
+    /// The address MCP clients reach this core at (D7): the issuer and audience every OAuth connection is
+    /// bound to, and the address pairing hands out. The desktop gives its loopback address,
+    /// `http://127.0.0.1:<port>`, as `ATLAS_MCP_DEV_ORIGIN` names a development origin on main; a core never
+    /// given one reads `ATLAS_PUBLIC_URL` and `ATLAS_MCP_DEV_ORIGIN` from its environment, as main does, and
+    /// with neither answers 503 on the MCP paths. Connections made at one address end if it changes.
+    pub fn set_mcp_origin(&self, origin: &str) {
+        self.mcp.serve_at(origin);
     }
 
     /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
@@ -350,6 +367,9 @@ fn content_type(path: &Path) -> &'static str {
 /// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
 /// shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
+    if req.extensions().get::<FromNormalizedApiPath>().is_some() {
+        return no_route();
+    }
     let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
     let path = req.uri().path();
     if path.starts_with("/api/") {
@@ -401,22 +421,84 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
         return no_such_person();
     }
-    // TS: hub/server/handler.ts:259-263, for the paths today's server sends its handler
-    // (hub/server/vite.ts:24) that this core serves.
-    let path = req.uri().path();
-    if req.method() == Method::HEAD && (path.starts_with("/api/") || path.starts_with("/.well-known/devmode-jwks.json"))
-    {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response();
+    next.run(req).await
+}
+
+// A normalized API request gets the API's fallback when no route matches.
+#[derive(Clone)]
+struct FromNormalizedApiPath;
+
+fn is_mcp_path(path: &str) -> bool {
+    path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
+}
+
+fn is_pair_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/api/pair"
+}
+
+// TS: hub/server/handler.ts:244-250,307. The parsed pathname or the rewrite selects the route.
+// Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
+async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let raw = req.uri().path();
+    let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
+    url.set_path(raw);
+    let rewritten = req.uri().query().and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "__path")
+            .filter(|(_, path)| !path.is_empty())
+            .map(|(_, path)| {
+                let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
+                format!("{prefix}{path}")
+            })
+    });
+    let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
+    // and HEAD is refused before an API request reaches any route.
+    if req.method() == Method::HEAD {
+        if path == "/api/missing-asset" {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response();
+        }
+        if [path, raw]
+            .iter()
+            .any(|p| is_mcp_path(p) || p.starts_with("/api/") || p.starts_with("/.well-known/devmode-jwks.json"))
+        {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response();
+        }
     }
+    let mcp = is_mcp_path(path);
+    if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
+        return next.run(req).await;
+    }
+
+    if path != url.path() {
+        let path = path.to_owned();
+        url.set_path(&path);
+    }
+    let path = url.path();
+    if raw != path {
+        let mut parts = req.uri().clone().into_parts();
+        // Only the pathname changes here. The authorize endpoint handles its own query.
+        let target = req.uri().query().map_or_else(|| path.to_owned(), |query| format!("{path}?{query}"));
+        parts.path_and_query = Some(target.parse().expect("valid pathname and request query"));
+        *req.uri_mut() = Uri::from_parts(parts).expect("valid request URI with normalized pathname");
+    }
+    if mcp {
+        return app.mcp_route(req).await;
+    }
+    req.extensions_mut().insert(FromNormalizedApiPath);
     next.run(req).await
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route(native_auth::PATH, post(native_auth::reauthenticate))
@@ -435,15 +517,33 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())
+        .merge(functions::whats_true::events::router())
+        .merge(functions::github_http::router())
         .fallback(static_ui)
-        .layer(middleware::from_fn_with_state(app.clone(), local_only))
-        .with_state(app)
+        .with_state(app.clone());
+    Router::new()
+        .fallback_service(routes)
+        .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
+        .layer(middleware::from_fn_with_state(app, local_only))
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
 /// scheduled functions start running too, once.
 pub async fn serve(app: Arc<App>, port: u16) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    serve_on(app, bind(port).await?)
+}
+
+/// A listener on 127.0.0.1 (`port` 0 picks a free one), for `serve_on`. Binding before the app is made
+/// lets the app be told its own address first (`App::set_mcp_origin`).
+pub async fn bind(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
+    Ok(tokio::net::TcpListener::bind(("127.0.0.1", port)).await?)
+}
+
+/// `serve` on a listener already bound. Runs inside the core's async runtime.
+pub fn serve_on(
+    app: Arc<App>,
+    listener: tokio::net::TcpListener,
+) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let port = listener.local_addr()?.port();
     app.port.set(port).ok();
     scheduler::start(&app);
@@ -544,6 +644,22 @@ mod tests {
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
+    }
+
+    // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.
+    #[tokio::test]
+    async fn head_uses_the_effective_api_path() {
+        let app = served("routes-head-effective").await;
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/other/../api/health",
+            "/rewritten?__path=mcp%2Ftoken",
+            "/rewritten?__path=pair%2F%2F",
+            "/api/health",
+        ] {
+            assert_eq!(send(&app, "HEAD", path, &[]).await, (405, String::new()), "{path}");
+        }
+        assert_eq!(send(&app, "HEAD", "/api/rewritten?__path=missing-asset", &[]).await, (404, String::new()));
     }
 
     #[cfg(not(feature = "test-identities"))]

@@ -13,6 +13,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { Cell } from './Cell';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
+import { cellMembers } from '@/lib/members';
 
 const publicTypes = [
   'title',
@@ -199,7 +200,7 @@ function FormBuilder({
                   property={p}
                   value={defaults[p.id]}
                   editable
-                  members={(members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }))}
+                  members={cellMembers(members)}
                   commit={(v) => {
                     const next = { ...defaults };
                     if (v === null) delete next[p.id];

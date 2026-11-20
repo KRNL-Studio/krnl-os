@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
+import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
+import { plural } from '@/lib/selection';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
@@ -96,7 +98,7 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
     return (
       <p className="text-base" role="status">
         {earlier ? 'Last import: ' : ''}
-        {(job.added + job.updated).toLocaleString('en-IN')} rows imported
+        {plural(job.added + job.updated, 'row')} imported
         {job.updated ? ` (${job.updated.toLocaleString('en-IN')} updated, ${job.added.toLocaleString('en-IN')} new)` : ''}.
       </p>
     );
@@ -169,6 +171,13 @@ export function ImportExport({
   const [localOpen, setLocalOpen] = useState(false);
   const open = linkedSheet || (mode === undefined ? localOpen : mode === 'import' || mode === 'sheet');
   const source: 'csv' | 'sheet' = linkedSheet || mode === 'sheet' ? 'sheet' : 'csv';
+  const csvReadId = useRef(0);
+  // Invalidate pending reads when the panel closes, without waiting for its animation.
+  useLayoutEffect(() => {
+    return () => {
+      csvReadId.current += 1;
+    };
+  }, [open, source]);
   const setOpen = (next: boolean) => {
     if (next) {
       if (mode === undefined) setLocalOpen(true);
@@ -185,6 +194,7 @@ export function ImportExport({
   const [sheetNote, setSheetNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [parsed, setParsed] = useState<Parsed>();
+  const [fileName, setFileName] = useState('');
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
   const [busy, setBusy] = useState(false);
@@ -203,16 +213,21 @@ export function ImportExport({
   const reset = () => {
     setNotice('');
     setParsed(undefined);
+    setFileName('');
     setJob(undefined);
     setSent(0);
   };
   const load = async (file: File) => {
+    if (!open) return;
+    const readId = ++csvReadId.current;
     reset();
+    setFileName(file.name);
     try {
       if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
-      prepare(await file.text());
+      const text = await file.text();
+      if (readId === csvReadId.current) prepare(text);
     } catch (error) {
-      setNotice(errorText(error));
+      if (readId === csvReadId.current) setNotice(errorText(error));
     }
   };
   const fetchSheet = async (tabsOnly: boolean) => {
@@ -271,7 +286,7 @@ export function ImportExport({
       const ended = await watchImport(backend, importId, setJob);
       if (ended.status === 'done') {
         imported(batchId);
-        toast.success(`${(ended.added + ended.updated).toLocaleString('en-IN')} rows imported`);
+        toast.success(`${plural(ended.added + ended.updated, 'row')} imported`);
       }
     } catch (error) {
       setNotice(error instanceof ImportProblem ? error.message : errorText(error));
@@ -458,6 +473,13 @@ export function ImportExport({
             }
           }
         }}
+        // A closed import starts again from nothing, so the next file is not shown beside the last one's preview.
+        onOpenChangeComplete={(next) => {
+          if (next) return;
+          reset();
+          setMapping([]);
+          setKeyProperty('');
+        }}
       >
         <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
           <SheetHeader>
@@ -518,23 +540,31 @@ export function ImportExport({
                 )}
               </fieldset>
             ) : (
+              // The same drop area as the history import's, in place of the browser's own file control.
               <label
-                className="block border-2 border-dashed rounded-lg p-5 text-base"
+                className="flex cursor-pointer flex-col items-center gap-2 rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 keyboard-focus-within:ring-2 keyboard-focus-within:ring-ring"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
                   if (!busy && e.dataTransfer.files[0]) void load(e.dataTransfer.files[0]);
                 }}
               >
-                Choose or drop a CSV file
+                <Upload className="size-7 text-muted-foreground" aria-hidden />
+                <span className="text-base font-medium">
+                  {fileName ? 'Choose another CSV file, or drop it here' : 'Choose a CSV file, or drop it here'}
+                </span>
+                {fileName && <span className="max-w-full truncate text-xs text-muted-foreground">{fileName}</span>}
                 <input
                   disabled={busy}
                   type="file"
                   accept=".csv,text/csv"
                   aria-label="CSV file"
-                  className="block mt-2 max-w-full"
+                  className="sr-only"
                   onChange={(e) => {
-                    if (e.target.files?.[0]) void load(e.target.files[0]);
+                    const file = e.currentTarget.files?.[0];
+                    // Cleared, so choosing the same file again reads it again.
+                    e.currentTarget.value = '';
+                    if (file) void load(file);
                   }}
                 />
               </label>
@@ -542,7 +572,7 @@ export function ImportExport({
             {parsed && (
               <>
                 <p className="text-base text-muted-foreground">
-                  {parsed.records.length.toLocaleString('en-IN')} rows · {parsed.headers.length} columns
+                  {plural(parsed.records.length, 'row')} · {plural(parsed.headers.length, 'column')}
                 </p>
                 <fieldset disabled={busy} className="space-y-3">
                   {parsed.headers.map((name, i) => {

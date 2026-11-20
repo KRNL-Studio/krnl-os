@@ -13,6 +13,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { ChevronDown } from 'lucide-react';
+import { cellMembers } from '@/lib/members';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -181,7 +182,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
                   property={p}
                   value={values[p.id]}
                   editable
-                  members={(members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }))}
+                  members={cellMembers(members)}
                   commit={(v) => setValues({ ...values, [p.id]: v })}
                   upload={
                     template.pageId

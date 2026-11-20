@@ -3444,6 +3444,7 @@ dependencies = [
 name = "krnl-api"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.11.1",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -3461,6 +3462,7 @@ dependencies = [
  "jiff",
  "krnl-core",
  "krnl-docs",
+ "krnl-import",
  "krnl-keys",
  "krnl-mcp",
  "krnl-store",
@@ -3468,6 +3470,7 @@ dependencies = [
  "p256 0.13.2",
  "rand 0.8.8",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

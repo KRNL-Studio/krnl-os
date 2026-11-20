@@ -96,6 +96,7 @@ mod device_sign_ins;
 mod devmode;
 mod docs;
 mod files_access;
+mod github;
 mod history;
 mod import;
 pub use import::{kept_field, KEPT_FIELDS};
@@ -120,7 +121,9 @@ mod scheduler;
 #[cfg(test)]
 mod search_test;
 mod slice;
+mod stale_digests;
 mod storage;
+mod whats_true;
 mod working_rules;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
@@ -155,6 +158,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
+    &stale_digests::SCHEMA,
     &import::SCHEMA,
     &run_refusals::SCHEMA,
     &run_limits::SCHEMA,
@@ -170,6 +174,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &mcp_oauth::SCHEMA,
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
+    &whats_true::SCHEMA,
     &devmode::SCHEMA,
     &run_issues::SCHEMA,
     &files_access::SCHEMA,
@@ -178,6 +183,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &database_forms::SCHEMA,
     &database_imports::SCHEMA,
     &issues::SCHEMA,
+    &github::SCHEMA,
     &normalize_text::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,

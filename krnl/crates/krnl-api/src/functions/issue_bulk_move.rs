@@ -7,12 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::agent_api::names::decide;
 use super::args::{args, id_arg, optional};
+use super::github_store::take;
 use super::issue_bulk::{ids_of, reason, Skip};
 use super::issues::{add_activity, leave_family, next_rank, valid_assignee};
 use super::js::js_number;
@@ -35,6 +36,9 @@ pub(crate) const MOVE_MAX: usize = 100;
 /// issues across projects only through an owner or admin.
 // TS: hub/convex/issueBulk.ts:420
 const VIEWERS_READ: usize = 500;
+
+/// The most GitHub links one move takes with its issues. TS: hub/convex/issueBulk.ts:458
+const LINKS_MOVED: usize = 1000;
 
 // TS: hub/convex/issueBulk.ts:455
 const WIDER: &str = "More people would see it there, which only an owner or admin can allow. Ask an admin.";
@@ -153,9 +157,10 @@ fn movable(
 }
 
 /// Moves one issue to `folder_id` in `project_id`, once `movable` has said it may go. It takes the project's next
-/// number, and its old key keeps finding it. Its activity, description history and files go with it. An assignee who
-/// cannot see it there is taken off.
-// TS: hub/convex/issueBulk.ts:494 (moveIssue)
+/// number, and its old key keeps finding it. Its activity, description history and files go with it, and so do its
+/// GitHub links where that project is connected to their repository (`repo_ids`). An assignee who cannot see it there
+/// is taken off.
+// TS: hub/convex/issueBulk.ts:490-552 (moveIssue)
 fn move_issue(
     ctx: &Ctx,
     w: &Write,
@@ -163,6 +168,7 @@ fn move_issue(
     issue: &Doc,
     project_id: &str,
     folder_id: Option<&str>,
+    repo_ids: &[f64],
 ) -> AppResult<String> {
     let project = w.get(Table::Projects, project_id)?.expect("the project a move goes to is there");
     let from = w.get(Table::Projects, str_of(issue, "projectId"))?.expect("the project an issue is in is there");
@@ -205,8 +211,15 @@ fn move_issue(
             "assigneeId": assignee_id,
         })),
     )?;
-    // TS moves the issue's GitHub links to the new project here, where it is connected to their repository. GitHub is
-    // not in the core yet, so no issue has links.
+    // A pull request's link goes with it where the new project is connected to that repository (`repo_ids`), so its
+    // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
+    // (github.ts). `move_many_for` has counted them.
+    // TS: hub/convex/issueBulk.ts:534-541
+    for repo_id in repo_ids {
+        for link in take(w, &links_of(id(issue), *repo_id)?, Order::Asc, usize::MAX)? {
+            w.patch(Table::GithubLinks, id(&link), fields(json!({ "projectId": id(&project) })))?;
+        }
+    }
     add_activity(
         w,
         id(issue),
@@ -224,6 +237,13 @@ fn move_issue(
         )?;
     }
     Ok(key)
+}
+
+/// An issue's GitHub links to one repository. TS: `by_issueId_and_repoId`, as issueBulk.ts:539 and :597 ask it
+fn links_of(issue_id: &str, repo_id: f64) -> AppResult<IndexRange> {
+    Ok(Index::get(Table::GithubLinks, "by_issueId_and_repoId")?
+        .eq("issueId", issue_id)
+        .eq("repoId", js_number(repo_id)))
 }
 
 /// A number as a template string writes it.
@@ -309,6 +329,14 @@ pub(crate) fn move_many_for(
         return Err(fail("bad_request", format!("Move at most {MOVE_MAX} issues at once, not {}", ids.len())));
     }
     let mut audience = Audiences::new(str_of(me, "workspaceId"));
+    let repos = take(w, &Index::get(Table::GithubRepos, "by_projectId")?.eq("projectId", project_id), Order::Asc, 100)?;
+    // `new Set(repos.map((r) => r.repoId))`: each repository once, in the order first met.
+    let mut repo_ids: Vec<f64> = Vec::new();
+    for repo_id in repos.iter().filter_map(|r| r.get("repoId").and_then(Value::as_f64)) {
+        if !repo_ids.contains(&repo_id) {
+            repo_ids.push(repo_id);
+        }
+    }
     // What may go is decided first, so an issue that stays (held by the Work queue, say) counts for nothing below.
     let mut going = Vec::new();
     let mut skipped = Vec::new();
@@ -318,10 +346,24 @@ pub(crate) fn move_many_for(
             Err(e) => skipped.push(Skip { issue_id: issue_id.clone(), reason: reason(e)? }),
         }
     }
-    // TS counts the GitHub links that would go with the issues here, at most 1000 a move. None are in the core yet.
+    // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
+    // Only links to a repository the project is connected to go; the rest stay and count for nothing.
+    // TS: hub/convex/issueBulk.ts:593-602
+    let mut links = 0;
+    for issue in &going {
+        for repo_id in &repo_ids {
+            links += take(w, &links_of(id(issue), *repo_id)?, Order::Asc, LINKS_MOVED + 1 - links)?.len();
+            if links > LINKS_MOVED {
+                return Err(fail(
+                    "bad_request",
+                    format!("These issues have more than {LINKS_MOVED} GitHub links between them. Move fewer at once."),
+                ));
+            }
+        }
+    }
     let mut moved = Vec::new();
     for issue in &going {
-        match move_issue(ctx, w, me, issue, project_id, folder_id) {
+        match move_issue(ctx, w, me, issue, project_id, folder_id, &repo_ids) {
             Ok(key) => moved.push(Moved { issue_id: id(issue).to_owned(), key }),
             Err(e) => skipped.push(Skip { issue_id: id(issue).to_owned(), reason: reason(e)? }),
         }

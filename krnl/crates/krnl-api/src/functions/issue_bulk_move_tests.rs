@@ -1,6 +1,7 @@
 //! Moving issues to another project (KOB-52): hub/convex/issueBulk.test.ts's move cases, the agent API's issue_move
 //! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
-//! (projectKeys.test.ts). GitHub links are not in the core, so the parts about them are left out.
+//! (projectKeys.test.ts). GitHub's links are put in the store as its webhook writes them; the parts that hand
+//! `github_ingest::ingest` a merge or a release after a move are not ported yet.
 
 use krnl_core::Table;
 use krnl_store::Doc;
@@ -91,6 +92,37 @@ impl Moves {
 
     fn rohit(&self) -> Identity {
         self.w.app.identity.clone()
+    }
+
+    /// A repository connected to `project`, as linking it does (schema.ts:861-871).
+    fn repo(&self, project: &str, repo_id: i64, full_name: &str) {
+        self.w.put(
+            Table::GithubRepos,
+            json!({ "workspaceId": self.s.ws, "projectId": project, "installationId": 77, "repoId": repo_id,
+                    "fullName": full_name, "defaultBranch": "main", "private": true, "automation": true,
+                    "addedBy": self.s.owner }),
+        );
+    }
+
+    /// `n` pull requests in a repository linked to an issue where it is, numbered from `first` (schema.ts:962-982).
+    fn links(&self, issue: &str, repo_id: i64, repo: &str, n: i64, first: i64) {
+        let project = self.issue(issue)["projectId"].clone();
+        self.w
+            .app
+            .store
+            .write(|w| {
+                for number in first..first + n {
+                    w.insert(
+                        Table::GithubLinks,
+                        super::fields(json!({ "workspaceId": self.s.ws, "projectId": project, "issueId": issue,
+                            "repoId": repo_id, "repo": repo, "kind": "pull", "number": number, "state": "open",
+                            "title": "Linked", "url": format!("https://github.com/{repo}/pull/{number}"),
+                            "at": now_ms() })),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -228,15 +260,17 @@ fn a_move_compares_at_most_500_members_people_and_agents_counted_together() {
     assert_eq!(r["skipped"], wider(&one));
 }
 
-// TS: hub/convex/issueBulk.test.ts:833. Its links (1001 on the held issue, and on another to a repository Ops is not
-// connected to) are left out: GitHub is not in the core, so no issue has links to count.
+// TS: hub/convex/issueBulk.test.ts:833-853
 #[test]
-fn a_held_issue_is_skipped_and_the_rest_still_move() {
+fn a_held_issue_with_many_links_is_skipped_and_the_rest_still_move() {
     let m = Moves::new("move-held");
     let (held, free) = (m.file("Held"), m.file("Free"));
     let queue = json!({ "dependsOn": [], "reviewerId": m.s.owner, "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0,
                         "revision": 1, "state": "queued" });
     m.w.patch(Table::Issues, &held, json!({ "workQueue": queue }));
+    m.links(&held, 501, "acme/app", 1001, 1);
+    // Links are counted only when the project they go to is connected to a repository.
+    m.repo(&m.ops, 501, "acme/app");
     assert_eq!(
         m.move_(json!({ "issueIds": [held, free], "projectId": m.ops })),
         json!({
@@ -244,6 +278,48 @@ fn a_held_issue_is_skipped_and_the_rest_still_move() {
             "skipped": [{ "issueId": held, "reason": "it is part of open Work queue jobs" }],
         })
     );
+    // Links to a repository Ops is not connected to stay where they are, so they count for nothing.
+    let other = m.file("Linked elsewhere");
+    m.links(&other, 600, "acme/other", 1001, 1);
+    let moved = m.move_(json!({ "issueIds": [other], "projectId": m.ops }));
+    assert_eq!(moved["moved"].as_array().unwrap().len(), 1);
+}
+
+// TS: hub/convex/issueBulk.test.ts:417-452 and :519-529. The pull requests' links are put in the store as the webhook
+// makes them on opening; what their merges and releases do after the move (:463-517) is not ported yet.
+#[test]
+fn a_pull_requests_link_goes_with_its_issue_where_the_new_project_is_connected_to_its_repository() {
+    let m = Moves::new("move-links");
+    let both = m.file("Tracked in both");
+    let left = m.file("Tracked here only");
+    let part = m.file("Only part done");
+    for project in [&m.vale, &m.ops] {
+        m.repo(project, 501, "acme/app");
+    }
+    m.repo(&m.vale, 502, "acme/site");
+    m.links(&both, 501, "acme/app", 1, 9);
+    m.links(&left, 502, "acme/site", 1, 4);
+    m.links(&part, 501, "acme/app", 1, 11);
+    m.move_(json!({ "issueIds": [both, left, part], "projectId": m.ops }));
+    // A link goes with its issue where Ops is connected to its repository, and stays where Ops is not.
+    let link_of = |issue: &str| m.w.first(Table::GithubLinks, &[("issueId", json!(issue))]).unwrap();
+    assert_eq!(link_of(&both)["projectId"], json!(m.ops));
+    assert_eq!(link_of(&left)["projectId"], json!(m.vale));
+    assert_eq!(link_of(&part)["projectId"], json!(m.ops));
+
+    // A move takes at most 1000 links with its issues, counted before anything moves.
+    let busy = m.file("Linked a lot");
+    m.links(&busy, 501, "acme/app", 1001, 1000);
+    let refused = m.moving(&m.rohit(), json!({ "issueIds": [busy], "projectId": m.ops })).unwrap_err();
+    assert_eq!(message(refused), "These issues have more than 1000 GitHub links between them. Move fewer at once.");
+    assert_eq!(m.issue(&busy)["projectId"], json!(m.vale));
+    // Exactly 1000 go.
+    let full = m.file("Linked to the limit");
+    m.links(&full, 501, "acme/app", 1000, 1);
+    m.move_(json!({ "issueIds": [full], "projectId": m.ops }));
+    let there =
+        m.w.app.store.read(|r| r.count(Table::GithubLinks, &[("issueId", json!(full)), ("projectId", json!(m.ops))]));
+    assert_eq!(there.unwrap(), 1000);
 }
 
 // TS: hub/convex/issueBulk.test.ts:857
