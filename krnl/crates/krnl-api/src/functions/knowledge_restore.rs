@@ -22,19 +22,10 @@ use super::docs_node::prepare_document;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::knowledge::{move_for, safe_integer, update_metadata_for};
 use super::prosemirror::{commit_prepared_document, initialize_document, take_rows};
-use super::{fields, now_ms, str_of, Job, Jobs};
+use super::{fields, now_ms, str_of};
 use crate::access::{access, assert_can_at, Feature, Level, Place};
 use crate::rpc::{ActionCtx, Ctx};
 use crate::storage;
-
-pub(super) const JOBS: Jobs = &[
-    (
-        "knowledgeRestore:authorize",
-        Job::Mutation(|app, w, a| authorize(&Ctx::new(app, &super::prosemirror::nobody()), w, a)),
-    ),
-    ("knowledgeRestore:commit", Job::Mutation(|app, w, a| commit(&Ctx::new(app, &super::prosemirror::nobody()), w, a))),
-    ("knowledgeRestore:call", Job::Action(call)),
-];
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -335,23 +326,27 @@ fn authorize(ctx: &Ctx, w: &Write, value: Value) -> AppResult<Value> {
     state(ctx, w, &args(value)?)?;
     Ok(Value::Null)
 }
-// TS: hub/convex/knowledgeRestore.ts:219 docUrl
+// TS: hub/convex/knowledgeRestore.ts:219 docUrl. JavaScript's `.` matches no line terminator.
 fn doc_url(value: &str) -> Option<(String, String, bool)> {
     static ATLAS: OnceLock<Regex> = OnceLock::new();
     static PATH: OnceLock<Regex> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| Regex::new(r"^atlas://doc/([^/?#]+)([?#].*)?$").expect("valid pattern"));
+    let atlas = ATLAS
+        .get_or_init(|| Regex::new(r"^atlas://doc/([^/?#]+)([?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern"));
     if let Some(c) = atlas.captures(value) {
         return Some((c[1].into(), c.get(2).map_or("", |v| v.as_str()).into(), true));
     }
     let path = PATH.get_or_init(|| {
-        Regex::new(r"^(?:https?://[^/]+)?/(?:w/[^/]+/(?:p/[^/]+/)?)?docs/([^/?#]+)([?#].*)?$").expect("valid pattern")
+        Regex::new(r"^(?:https?://[^/]+)?/(?:w/[^/]+/(?:p/[^/]+/)?)?docs/([^/?#]+)([?#][^\n\r\x{2028}\x{2029}]*)?$")
+            .expect("valid pattern")
     });
     path.captures(value).map(|c| (c[1].into(), c.get(2).map_or("", |v| v.as_str()).into(), false))
 }
 // TS: hub/convex/knowledgeRestore.ts:225 fileId
 fn file_id(value: &str) -> Option<String> {
     static ATLAS: OnceLock<Regex> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| Regex::new(r"^atlas://file/([^/?#]+)(?:[?#].*)?$").expect("valid pattern"));
+    let atlas = ATLAS.get_or_init(|| {
+        Regex::new(r"^atlas://file/([^/?#]+)(?:[?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern")
+    });
     if let Some(c) = atlas.captures(value) {
         return Some(c[1].into());
     }
@@ -414,16 +409,13 @@ impl Remap<'_, '_> {
             false
         };
         let meta = if valid { self.w.get(Table::Storage, &mapping.storage_id)? } else { None };
-        if rows.len() != 1
-            || rows[0].get("docId").and_then(Value::as_str) != doc_id(self.state.target.as_ref())
-            || rows[0].get("workspaceId") != self.state.me.get("workspaceId")
-            || board
-            || meta.is_none()
-        {
+        let claimed = rows.len() == 1
+            && rows[0].get("docId").and_then(Value::as_str) == doc_id(self.state.target.as_ref())
+            && rows[0].get("workspaceId") == self.state.me.get("workspaceId")
+            && !board;
+        let Some(meta) = meta.filter(|_| claimed) else {
             return Err(AppError::app("forbidden", "Mapped attachment does not belong to the restored document"));
-        }
-        let meta = meta
-            .ok_or_else(|| AppError::app("forbidden", "Mapped attachment does not belong to the restored document"))?;
+        };
         let archived = self
             .a
             .document
