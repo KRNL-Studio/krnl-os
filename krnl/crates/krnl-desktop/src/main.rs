@@ -112,7 +112,7 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
     let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
     // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
     let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
-        Some(LinkLock(DbLock::take(given).at(Step::Lock(db.clone()))?))
+        Some(LinkLock(DbLock::take(given).at(Step::Lock(given.to_owned()))?))
     } else {
         None
     };
@@ -217,7 +217,7 @@ impl Drop for Core {
 /// Listen on the port this database used last time, so the window keeps its origin and with it
 /// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
 /// when that port is taken does it move to a new one, and remember that.
-async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
+async fn listen(app: &Arc<App>, db: &Path) -> Result<u16, Failure> {
     let mut name = db.as_os_str().to_owned();
     name.push(".port");
     let file = PathBuf::from(name);
@@ -232,7 +232,9 @@ async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
     // The server task runs until the core stops (`Core`); its handle is not needed.
     let (port, _task) = served;
     if last != Some(port) {
-        std::fs::write(&file, port.to_string()).with_context(|| format!("saving the port in {}", file.display()))?;
+        std::fs::write(&file, port.to_string())
+            .with_context(|| format!("saving the port in {}", file.display()))
+            .at(Step::Files(file.clone()))?;
     }
     Ok(port)
 }
@@ -250,7 +252,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
-        let report = krnl_import::import(&store, Path::new(&file), &email)?;
+        let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
         print!("{report}");
         tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
     }
@@ -522,9 +524,32 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
         if kept_out("a_database_the_account_cant_read_says_so", std::fs::File::open(&db)) {
             let n = refused(&db, 6);
-            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
             let real = krnl_keys::real_path(&db).unwrap();
             assert!(n.message.contains(&format!("change {}, or the folder it is in", real.display())), "{}", n.message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_folder_the_account_cant_change_names_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("link-folder");
+        let (real, links) = (dir.path().join("real"), dir.path().join("links"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        drop(open(&real.join("krnl.db"), 10).unwrap());
+        let link = links.join("krnl.db");
+        std::os::unix::fs::symlink(real.join("krnl.db"), &link).unwrap();
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The link's own lock is made beside it, in the folder the account can't change.
+        if kept_out(
+            "a_link_whose_folder_the_account_cant_change_names_the_link",
+            std::fs::File::create(links.join("probe")),
+        ) {
+            let n = refused(&link, 10);
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", link.display())), "{}", n.message);
         }
     }
 
@@ -539,7 +564,7 @@ mod tests {
         if kept_out("a_folder_the_account_cant_open_says_so", std::fs::read_dir(&closed)) {
             let db = closed.join("krnl.db");
             let n = refused(&db, 8);
-            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
             assert!(n.message.contains(&format!("change {}, or the folder it is in", db.display())), "{}", n.message);
         }
     }

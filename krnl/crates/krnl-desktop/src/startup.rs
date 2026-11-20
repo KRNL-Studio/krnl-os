@@ -30,7 +30,8 @@ use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 pub enum Step {
     /// Finding where the database at this path really is: its folder, and where a link points.
     Find(PathBuf),
-    /// Making the app's data folder, or looking at the database's files, at this path.
+    /// Making the app's data folder, or reading or writing a file KRNL OS needs (the database's own,
+    /// the port file beside it, a file to import), at this path.
     Files(PathBuf),
     /// Taking the lock on the database at this path.
     Lock(PathBuf),
@@ -145,14 +146,18 @@ fn notice_on(os: &str, failure: &Failure, log: Option<&Path>) -> Notice {
                 db.display()
             ),
         ),
-        Step::Find(path) | Step::Files(path) | Step::Lock(path) | Step::Open(path) if not_allowed(error) => (
-            "KRNL OS can't open your database file",
-            format!(
-                "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to do \
-                 both. Check that they belong to you and aren't on a read-only disk, then open KRNL OS again.",
-                path.display()
-            ),
-        ),
+        Step::Find(path) | Step::Files(path) | Step::Lock(path) | Step::Key(path) | Step::Open(path)
+            if not_allowed(error) =>
+        {
+            (
+                "KRNL OS isn't allowed to open a file it needs",
+                format!(
+                    "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to. \
+                     Check that they belong to you and aren't on a read-only disk, then open KRNL OS again.",
+                    path.display()
+                ),
+            )
+        }
         // The key store goes unnamed: on Linux the key may be a systemd credential beside the database.
         Step::Open(db) if sqlite_says(error, ErrorCode::NotADatabase) => (
             "The key on this computer doesn't open your database",
@@ -504,6 +509,34 @@ mod tests {
         }
         let mac = notice_on("macos", &failure, None);
         assert!(mac.message.contains("If the keychain is locked, unlock it first"), "{}", mac.message);
+    }
+
+    #[test]
+    fn a_refused_file_is_named_at_every_step() {
+        let denied = || anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let port = PathBuf::from("/data/krnl.db.port");
+        let cases = [
+            (Step::Files(port.clone()), denied().context("saving the port in /data/krnl.db.port"), port.clone()),
+            (
+                Step::Key(PathBuf::from("/data/krnl.db")),
+                denied().context("looking for /data/krnl.db.key.cred"),
+                PathBuf::from("/data/krnl.db"),
+            ),
+            (
+                Step::Find(PathBuf::from("/links/krnl.db")),
+                denied().context("finding /links"),
+                PathBuf::from("/links/krnl.db"),
+            ),
+        ];
+        for (step, error, path) in cases {
+            let n = notice(&Failure { step, error }, None);
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
+            assert!(
+                n.message.contains(&format!("read or change {}, or the folder it is in", path.display())),
+                "{}",
+                n.message
+            );
+        }
     }
 
     #[test]
