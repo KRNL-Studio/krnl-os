@@ -2,6 +2,8 @@
 // the whole of it. What the screen says is read back from the API.
 const COUNT = 620;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Until every animation and transition on the page has ended: a toast sliding in, the bar moving up for it. */
+const still = (page) => page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   const projectId = state.ids.projectId;
@@ -21,7 +23,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await settle();
   const box = page.getByRole('searchbox').or(page.getByPlaceholder(/filter|search/i)).first();
   if ((await box.count()) && !(await box.inputValue())) await box.fill(label);
-  await page.waitForTimeout(600);
+  // The filter has applied: this run's issues show, and the seeded one does not.
+  await page.getByText(/^Bulk \d+$/).first().waitFor();
+  await page.getByText('Write the launch checklist').waitFor({ state: 'hidden' });
 
   const phone = (page.viewportSize()?.width ?? 1200) < 700;
   if (phone) await page.getByRole('button', { name: 'Select', exact: true }).click();
@@ -35,7 +39,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.getByText(/Updating [\d,]+ of 620…/).waitFor({ timeout: 20_000 });
   await shot('progress');
   await page.getByText(`Updated ${COUNT} issues`).waitFor({ timeout: 120_000 });
-  await page.waitForTimeout(500); // the toast slides in over the bar, then sits above it
+  await still(page); // the toast slides in over the bar, then sits above it
   await shot('result');
 
   const mine = (rows) => rows.filter((r) => r.issue.labels.includes(label));
@@ -47,7 +51,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await rpc('mutation', 'issues:update', { issueId: after[7].issue._id, status: 'backlog' });
   await page.getByRole('button', { name: 'Undo' }).click();
   await page.getByText('Undone. 1 later change kept.').waitFor({ timeout: 120_000 });
-  await page.waitForTimeout(500);
+  await still(page);
   await shot('undone');
   const back = mine((await list()).rows);
   const todo = back.filter((r) => r.issue.status === 'todo').length;

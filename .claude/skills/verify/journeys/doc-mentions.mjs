@@ -46,6 +46,16 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     return body.result;
   };
   const fits = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'page overflows the viewport');
+  /** Polls `check` until it returns something truthy: the page saves on its own schedule, so wait for what it saved. */
+  const until = async (check, what, ms = 15_000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
   const still = async (name) => {
     await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
     await shot(name);
@@ -79,7 +89,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const last = page.getByRole('textbox', { name: 'Document content' }).getByText('Paragraph 40 of the venue notes.');
     const box = await last.boundingBox();
     await last.click({ position: { x: box.width - 2, y: box.height / 2 } });
-    await page.waitForTimeout(200);
+    await page.waitForFunction(() => !!document.activeElement?.closest('[contenteditable="true"]'));
     await page.keyboard.press('End');
     await page.keyboard.press('Enter');
     await page.keyboard.type('Please review, @Verify P', { delay: 20 });
@@ -102,7 +112,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.locator('[data-mention-id]', { hasText: `@${partner}` }).waitFor();
 
     /* ---- stored as mention nodes; the partner hears once, the agent finds it in its inbox, no run */
-    await page.waitForTimeout(3000);
+    await until(async () => (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().endsWith('today.'), 'the page to save the typed paragraph');
     await settle();
     assert.deepEqual(named(await blocks()).map((m) => m.props.memberId), [partnerId, agentId], 'the mentions were not saved as nodes');
     const saved = (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().split('\n\n');
@@ -118,7 +128,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
     /* ---- a later edit that keeps the mentions sends nothing more; a reload still shows them */
     await page.keyboard.type(' Thanks.', { delay: 20 });
-    await page.waitForTimeout(3000);
+    await until(async () => (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().endsWith('Thanks.'), 'the page to save the edit');
     await settle();
     assert.equal(partnerItems().length, 1, 'an edit that kept the mention sent another item');
     await page.reload();
