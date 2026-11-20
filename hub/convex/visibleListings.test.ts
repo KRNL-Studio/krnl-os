@@ -84,3 +84,14 @@ test('runs about what I cannot see do not hide the recent runs I can', async () 
   });
   expect((await sam.query(api.runs.list, { workspaceId: ws })).map((r) => r.run.prompt)).toEqual(['Open run']);
 });
+
+test('search puts an exact title first and keeps the order of the other hits', async () => {
+  const { t, owner, ws, projectId, by } = await world();
+  await owner.mutation(api.issues.create, { projectId, title: 'Mac walk test issue' });
+  await t.run(async (ctx: any) => {
+    await ctx.db.insert('docs', { ...by, projectId, title: 'Revision test', markdown: '', archived: false });
+    await ctx.db.insert('docs', { ...by, projectId, title: 'Notes', markdown: 'revision test', archived: false });
+  });
+  const hits = await owner.query(api.search.all, { workspaceId: ws, q: '  rEvIsIoN TeSt  ' });
+  expect(hits.map((h) => h.title)).toEqual(['Revision test', 'Mac walk test issue', 'Notes']);
+});

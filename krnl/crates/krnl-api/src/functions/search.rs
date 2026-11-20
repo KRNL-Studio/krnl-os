@@ -253,6 +253,8 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(before.zip(rows).zip(after).map(|((mut all, rows), after)| {
         all.extend(rows);
         all.extend(after);
+        // TS: hub/convex/search.ts:125
+        all.sort_by_key(|hit| js_trim(hit["title"].as_str().unwrap_or_default()).to_lowercase() != lower);
         Value::from(all)
     }))
 }

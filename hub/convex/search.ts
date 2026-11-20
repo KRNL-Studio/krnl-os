@@ -122,6 +122,7 @@ export const all = query({
         threadId: m.parentId ?? m._id,
       });
     }
-    return out;
+    const exact = (title: string) => title.trim().toLowerCase() === lower;
+    return out.sort((a, b) => Number(exact(b.title)) - Number(exact(a.title)));
   },
 });

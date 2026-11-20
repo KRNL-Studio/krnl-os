@@ -524,14 +524,6 @@ select.db-cell-input[multiple] {
   }
 }
 
-.db-embed-controls {
-  opacity: 0;
-  transition: opacity 120ms;
-}
-.db-linked-view:hover .db-embed-controls,
-.db-linked-view:focus-within .db-embed-controls {
-  opacity: 1;
-}
 .db-row-title {
   font-size: 28px;
   padding: 12px 0;
@@ -595,9 +587,6 @@ select.db-cell-input[multiple] {
   }
   .db-grid .db-subitem-toggle > span {
     width: 44px;
-  }
-  .db-embed-controls {
-    opacity: 1;
   }
   .db-list-row {
     height: 104px !important;
