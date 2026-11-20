@@ -294,10 +294,11 @@ async fn a_token_removes_an_inherited_device_key_and_a_legacy_claim_gets_the_con
         let mut c = claim();
         c.token = token.map(str::to_owned);
         ended(r.start(&run, c).await).await;
+        // The child got them; the tail it printed them into does not carry them (KOB-401).
         let expected = format!(
             "{}|{}|agent@dev|{}|edit|{}",
-            if token.is_some() { "unset" } else { KEY },
-            token.unwrap_or("unset"),
+            if token.is_some() { "unset" } else { "[redacted]" },
+            if token.is_some() { "[redacted]" } else { "unset" },
             run.id,
             r.fake.url
         );

@@ -239,6 +239,8 @@ struct Entry {
     /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
     /// not read back from the session's log, so a full disk cannot keep it out of the report.
     ring: Arc<Mutex<String>>,
+    /// TS: entry.secrets, what a tail never carries: the run's token and the device key (KOB-401).
+    secrets: Vec<String>,
     state: Mutex<EntryState>,
 }
 
@@ -439,6 +441,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             started,
             owner: Arc::downgrade(&owner),
             ring,
+            secrets: claim.token.iter().cloned().chain([hub.cfg.key.clone()]).collect(),
             state: Mutex::new(EntryState {
                 last_tail: String::new(),
                 last_sent: now_ms(),
@@ -495,7 +498,7 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         if state.done {
             return;
         }
-        let tail = tail_of(&lock(&entry.ring));
+        let tail = tail_of(&lock(&entry.ring), &entry.secrets);
         let fresh = !tail.is_empty() && tail != state.last_tail;
         if !fresh && now_ms() - state.last_sent < owner.timing.beat.as_secs_f64() * 1000.0 {
             continue;
@@ -685,7 +688,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
     if inside(scratch(&hub.cfg), &cwd) {
         touch_scratch(&hub.cfg, cwd).await;
     }
-    let tail = tail_of(&lock(&entry.ring));
+    let tail = tail_of(&lock(&entry.ring), &entry.secrets);
     let killed = lock(&entry.state).killed;
     let note = |text: &str| {
         if tail.is_empty() {

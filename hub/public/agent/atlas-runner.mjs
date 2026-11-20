@@ -832,8 +832,12 @@ async function reap(box) {
 // ------------------------------------------------------------ runs
 
 const ANSI = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
-const tailOf = (ring) => {
-  const clean = ring.replace(ANSI, '').replace(/\r(?!\n)/g, '\n').replace(/\u0000/g, '').trimEnd();
+// A run's output is shown to everyone who may see the run, so the run's token and the device key never go up in it,
+// however the agent came to print them (KOB-401). Whole values only, once the escape codes are out of the way.
+const tailOf = (ring, secrets = []) => {
+  let clean = ring.replace(ANSI, '').replace(/\r(?!\n)/g, '\n').replace(/\u0000/g, '');
+  for (const s of secrets) if (typeof s === 'string' && s.length >= 8) clean = clean.split(s).join('[redacted]');
+  clean = clean.trimEnd();
   return clean.length > TAIL_BYTES ? '…' + clean.slice(-TAIL_BYTES) : clean;
 };
 
@@ -899,7 +903,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
   box.pgid = child.pid;
-  const entry = { run, child, box, held, session, ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
+  const entry = { run, child, box, held, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
   say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
@@ -916,7 +920,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
 
   // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
   entry.tailTimer = setInterval(() => {
-    const tail = tailOf(entry.ring);
+    const tail = tailOf(entry.ring, entry.secrets);
     const fresh = tail && tail !== entry.lastTail;
     if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
     if (fresh) entry.lastTail = tail;
@@ -959,7 +963,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     }
     const kept = !err && session.id && (session.resumed || (await hasSession(session.preset, session.id))) ? { session: { id: session.id, cwd } } : {};
     if (inside(SCRATCH, cwd)) await touch(cwd);
-    const tail = tailOf(entry.ring);
+    const tail = tailOf(entry.ring, entry.secrets);
     const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
     let status, exit, out;
     if (err) [status, out] = ['failed', note(`could not start: ${err.message}`)];
