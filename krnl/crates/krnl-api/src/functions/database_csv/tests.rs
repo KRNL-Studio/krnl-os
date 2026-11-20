@@ -41,6 +41,24 @@ fn quoted_fields_indian_numbers_and_dates_are_read_and_inferred() {
     assert_eq!(types, ["number", "email", "date"]);
 }
 
+// TS: hub/shared/databaseCsv.ts:35-37. Number and Date.parse have different grammars.
+#[test]
+fn column_inference_uses_javascript_number_and_date_grammars() {
+    for (cell, ty) in [
+        ("--1", "text"),
+        ("+-1", "text"),
+        ("-+1", "text"),
+        ("++1", "text"),
+        ("-1e-2", "number"),
+        ("2026-11-20T12:34+0530", "date"),
+        ("2026-11-20T12:34-0530", "date"),
+        ("2026-11-20T12:34+05:30", "date"),
+        ("2026-11-20T12:34+05", "text"),
+    ] {
+        assert_eq!(inferred_property("Column", &[cell], "p_sheet_x")["type"], ty, "{cell}");
+    }
+}
+
 // TS: hub/tests/database-csv.test.ts:24
 #[test]
 fn duplicate_and_empty_headers_become_distinct_and_long_records_are_refused() {

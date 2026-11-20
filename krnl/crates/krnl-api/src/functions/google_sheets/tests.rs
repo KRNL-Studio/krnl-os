@@ -155,21 +155,14 @@ fn a_login_url_in_a_cell_is_ordinary_data() {
     assert_eq!(sheet_csv(&outbound, LINK, None).unwrap().csv, data);
 }
 
-// TS: hub/server/googleSheets.test.ts:106. The network refuses a body past the request's limit as it
-// streams; this route does the same with what it would send.
+// TS: hub/server/googleSheets.test.ts:106. Routes provide the already-decoded fetch body.
 #[test]
 fn declared_and_streamed_sizes_are_capped() {
     let declared = text(200, "short").with_header("content-length", &(SHEET_LIMIT + 1).to_string());
     let (outbound, _) = network(answers(vec![declared]));
     assert!(message(sheet_csv(&outbound, LINK, None).unwrap_err()).contains("20 MB"));
     let streamed = SHEET_LIMIT + 1;
-    let (outbound, routes) = network(Routes::new().on("", move |r| {
-        if streamed > r.limit {
-            Err(Failure::TooLarge)
-        } else {
-            Ok(Response::new(200, vec![b'a'; streamed]))
-        }
-    }));
+    let (outbound, routes) = network(Routes::new().on("", move |_| Ok(Response::new(200, vec![b'a'; streamed]))));
     assert!(message(sheet_csv(&outbound, LINK, None).unwrap_err()).contains("20 MB"));
     assert_eq!(routes.seen()[0].limit, SHEET_LIMIT);
 }

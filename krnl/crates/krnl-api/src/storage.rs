@@ -406,10 +406,11 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
     let now = now_ms();
     let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
     if read_here {
-        // Files the importer kept aside are `_storage` rows on today's backend; here their sizes are
-        // in `importedFiles`, one row each, and their kept rows are not in `_storage`.
+        // Kept files already count through importedFiles. A synced _storage row can overlap
+        // before move-in, and it can arrive one field at a time.
         let stored = w.conn().query_row(
-            "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage)
+            "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage s
+                     where not exists (select 1 from importedFiles f where f.id = s.id))
              + (select coalesce(sum(size), 0) from importedFiles)",
             [],
             |r| r.get(0),
@@ -436,9 +437,11 @@ fn gb(bytes: u64) -> String {
 // TS: hub/server/blobs.ts:248
 pub fn reserve_quota(w: &Write, workspace_id: &str, bytes: u64, quota_bytes: u64, except_upload: &str) -> Result<()> {
     // The store's single writer serialises both stored bytes and pending reservations. Kept imported
-    // files count as the workspace's `_storage` rows do on today's backend.
+    // files count as the workspace's `_storage` rows do on today's backend, once per file ID.
     let stored: u64 = w.conn().query_row(
-        "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1)
+        "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0)
+                 from _storage s where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1
+                 and not exists (select 1 from importedFiles f where f.id = s.id))
          + (select coalesce(sum(size), 0) from importedFiles where workspaceId = ?1)",
         [workspace_id],
         |r| r.get(0),
@@ -1410,6 +1413,48 @@ mod tests {
         assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 100)).unwrap_err().to_string(), STORAGE_FULL);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = 0;
         app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+    }
+
+    // TS: hub/server/blobs.ts:223,248. Desktop sync can temporarily store metadata beside a kept file.
+    #[test]
+    fn storage_counts_a_sync_first_file_once_before_and_after_move_in() {
+        let test = app("imported-sync-quota");
+        let app = &test.app;
+        let id = krnl_core::new_id(Table::Storage);
+        let ws = "workspace";
+        app.store
+            .write(|w| {
+                w.conn().execute(
+                    "insert into importedFiles(id,workspaceId,contentType,size,sha256,content)
+                 values(?1,?2,'text/plain',6,'',x'010203040506')",
+                    params![id, ws],
+                )?;
+                w.insert_moved(
+                    Table::Storage,
+                    &id,
+                    1.0,
+                    json!({"workspaceId": ws, "path": "synced", "size": 6}).as_object().unwrap().clone(),
+                )?;
+                // The size alone cannot be used to deduplicate two different files.
+                w.insert(
+                    Table::Storage,
+                    json!({"workspaceId": ws, "path": "different", "size": 6}).as_object().unwrap().clone(),
+                )?;
+                reserve_quota(w, ws, 0, 12, "")?;
+                assert!(reserve_quota(w, ws, 1, 12, "").is_err());
+                reserve_ceiling(w, app, 0, 12)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 12);
+        app.store
+            .write(|w| {
+                copy_imported(w, &id, 6, "synced")?;
+                w.conn().execute("delete from importedFiles where id = ?1", [&id])?;
+                reserve_storage(w, app, ws, 1, "", Limits { quota_bytes: 13, ceiling_bytes: 13 })?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     // TS: hub/server/files.test.ts:395. Prove final bytes/metadata were staged before forcing rollback.

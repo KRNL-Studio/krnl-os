@@ -37,6 +37,17 @@ pub(super) static SCHEMA: Schema = Schema {
             " content blob not null check (length(content) between 1 and 1048576), sha256 text not null,",
             " primary key(upload_id, chunk_index)) without rowid;\n",
         ),
+    }, Migration {
+        // Local metadata only. A sync upsert can first insert any field, then fill in the
+        // original creation time later. Updates must leave the arrival time alone.
+        name: "storage/003-local-arrival",
+        sql: concat!(
+            "alter table _storage add column local_arrival real;\n",
+            "create trigger _storage_local_arrival after insert on _storage begin\n",
+            "  update _storage set local_arrival = unixepoch('subsec') * 1000 where id = new.id;\n",
+            "end;\n",
+            "create index _storage_by_local_arrival on _storage(local_arrival, id);",
+        ),
     }],
     indexes: &[Index::new(Table::Storage, "by_workspaceId", &["workspaceId"])],
 };

@@ -25,7 +25,7 @@ use super::database_form_limits::{limit, SHEET_FETCH};
 use super::database_relations::{random_uuid, resolve_relations};
 use super::database_runtime::{database_rows_for, RowSelector};
 use super::database_shared::{automatic, field, stable_serialize, string};
-use super::database_values::validate_values;
+use super::database_values::validate_cell;
 use super::databases::{add_for, database_for, properties_for, AddRows};
 use super::google_sheets::{sheet_csv, sheet_tabs, SheetCsv};
 use super::js::{js_len, js_number, truthy};
@@ -296,8 +296,15 @@ fn apply(ctx: &Ctx, w: &Write, req: &Caller, a: &Args, sheet: &SheetCsv) -> AppR
                 }
             }
         }
-        let resolved = resolve_relations(ctx, w, &me, &schema, &values, &Map::new())?;
-        rows.push(fields(validate_values(&all, &Value::Object(resolved))?));
+        let mut resolved = resolve_relations(ctx, w, &me, &schema, &values, &Map::new())?;
+        // TS: hub/convex/lib/databaseValues.ts:229. Object.entries preserves the order csvValues set.
+        for property in mapped.iter().flatten() {
+            let id = string(field(property, "id"));
+            if let Some(value) = resolved.get_mut(id) {
+                *value = validate_cell(property, value)?;
+            }
+        }
+        rows.push(resolved);
     }
     if let Some(k) = &key_id {
         if rows.iter().any(|row| row.get(k).is_none_or(Value::is_null)) {
