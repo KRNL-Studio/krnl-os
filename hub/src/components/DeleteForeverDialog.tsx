@@ -5,13 +5,13 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+  AlertDialog,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
@@ -42,13 +42,13 @@ export function DeleteForeverDialog({
 }) {
   const [busy, setBusy] = useState(false);
   return (
-    <Dialog
+    <AlertDialog
       open={open}
       onOpenChange={(next) => {
         if (!busy) onOpenChange(next);
       }}
     >
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-md">
+      <AlertDialogContent className="sm:max-w-md">
         {open && (
           <Confirm
             target={target}
@@ -63,8 +63,8 @@ export function DeleteForeverDialog({
             }}
           />
         )}
-      </DialogContent>
-    </Dialog>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -92,23 +92,23 @@ function Confirm({
 
   if (preview === undefined)
     return (
-      <DialogHeader>
-        <DialogTitle>Delete forever</DialogTitle>
-        <DialogDescription>Counting what goes with it…</DialogDescription>
-      </DialogHeader>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Delete forever</AlertDialogTitle>
+        <AlertDialogDescription>Counting what goes with it…</AlertDialogDescription>
+      </AlertDialogHeader>
     );
   if (preview === null)
     return (
       <>
-        <DialogHeader>
-          <DialogTitle>Delete forever</DialogTitle>
-          <DialogDescription>{busy ? 'Deleting…' : 'It has gone already, or you cannot see it.'}</DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete forever</AlertDialogTitle>
+          <AlertDialogDescription>{busy ? 'Deleting…' : 'It has gone already, or you cannot see it.'}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
           <Button variant="outline" onClick={onCancel}>
             Close
           </Button>
-        </DialogFooter>
+        </AlertDialogFooter>
       </>
     );
 
@@ -138,15 +138,15 @@ function Confirm({
 
   return (
     <form onSubmit={submit} className="grid gap-4">
-      <DialogHeader>
-        <DialogTitle className="break-words">
+      <AlertDialogHeader>
+        <AlertDialogTitle className="break-words">
           {going
             ? `“${name}” is being deleted for good`
             : resuming
               ? `Finish deleting “${name}”?`
               : `Delete “${name}” forever?`}
-        </DialogTitle>
-        <DialogDescription>
+        </AlertDialogTitle>
+        <AlertDialogDescription>
           {going
             ? 'It carries on by itself, and cannot be stopped or undone.'
             : resuming
@@ -154,8 +154,8 @@ function Confirm({
               : refused
                 ? 'You cannot delete this for good.'
                 : 'This cannot be undone. Archiving can, if you are not sure.'}
-        </DialogDescription>
-      </DialogHeader>
+        </AlertDialogDescription>
+      </AlertDialogHeader>
       {before}
       {going ? null : refused ? (
         <p role="alert" className="text-sm text-destructive">
@@ -222,7 +222,7 @@ function Confirm({
           )}
         </>
       )}
-      <DialogFooter>
+      <AlertDialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
           {refused ? 'Close' : 'Cancel'}
         </Button>
@@ -231,7 +231,7 @@ function Confirm({
             {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>
         )}
-      </DialogFooter>
+      </AlertDialogFooter>
     </form>
   );
 }
