@@ -18,13 +18,13 @@ export function AccountClosing({ at }: { at: number }) {
   return (
     <AuthFrame className="text-center">
       <Logo className="mx-auto size-11 drop-shadow-[0_8px_24px_var(--glow)]" />
-      <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+      <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
         {native ? 'Your local profile is being deleted' : 'Your account is being deleted'}
       </h1>
       <p className="mt-2 text-base text-balance text-muted-foreground">
         It goes on {deletionDay(at)}. Until then it is locked, and your devices&apos; agents are stopped. Keep it and
         everything comes back as it was.
-        {native && ' You can reopen this app to cancel. Your hosted account and sign-in remain separate.'}
+        {native && ' Your hosted account and sign-in remain separate.'}
       </p>
       <div className="mt-7 grid gap-2">
         <Button

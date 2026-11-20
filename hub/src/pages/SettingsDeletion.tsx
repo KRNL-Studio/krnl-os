@@ -1,7 +1,7 @@
-// Deleting a workspace or your account (KOB-17). Both ask for typed confirmation and recent authentication,
-// then wait before anything goes: 14 days read-only for a workspace, 7 days locked for an account. Either can be
-// cancelled until then.
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+// Deleting a workspace or your account (KOB-17). Both ask for a typed name and a sign-in from the last 10 minutes
+// (in the desktop app, system authentication), then wait before anything goes: 14 days read-only for a workspace,
+// 7 days locked for an account. Either can be cancelled until then.
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useLocation, useSearchParams } from 'react-router';
 import { ConvexError } from 'convex/values';
@@ -24,9 +24,13 @@ import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
+import localProfile from './localProfileConfirm.txt?raw';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
+
+/** What a desktop profile with no email types to delete it. The core checks the same file (krnl/DECISIONS.md). */
+const LOCAL_CONFIRM = localProfile.trim();
 
 /** Signing in again comes back to Settings with this, and the dialog opens again. */
 const REOPEN = 'confirm';
@@ -73,13 +77,12 @@ export function DeleteWorkspace() {
   return (
     <Section
       title="Delete workspace"
-      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes the workspace in your local profile. Your hosted account remains separate.' : ''}`}
+      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes it from this computer only. Your hosted account and workspaces are not touched.' : ''}`}
     >
       <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace
       </Button>
       <TypedConfirm
-        key={workspaceId}
         open={asking}
         onOpenChange={setAsking}
         reopen="delete-workspace"
@@ -87,8 +90,7 @@ export function DeleteWorkspace() {
         description={
           <>
             For 14 days it stays read-only: nothing new is written, device keys and room codes stop, and any owner can
-            cancel. Then every message, issue, page, board, file and run in it is deleted.{' '}
-            {native ? 'This affects your local profile. Your hosted account remains separate.' : BACKUPS}
+            cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
           </>
         }
         label={`Type ${name} to confirm`}
@@ -132,8 +134,7 @@ export function DeleteAccount() {
           native ? (
             <>
               For 7 days your local profile is locked and your devices&apos; agents stop. Reopen this app to cancel.
-              Then your local profile, History and connections are deleted. Your hosted account and sign-in remain
-              separate.
+              Then your local profile, History and connections are deleted.
             </>
           ) : (
             <>
@@ -159,12 +160,10 @@ export function DeleteAccount() {
           </>
         }
         blocked={blockers.length > 0}
-        label={
-          native && !email ? 'Type DELETE LOCAL PROFILE to confirm' : `Type your email address, ${email}, to confirm`
-        }
+        label={native && !email ? `Type ${LOCAL_CONFIRM} to confirm` : `Type your email address, ${email}, to confirm`}
         matches={(typed) =>
           native && !email
-            ? typed.trim() === 'DELETE LOCAL PROFILE'
+            ? typed.trim() === LOCAL_CONFIRM
             : !!email && typed.trim().toLowerCase() === email.toLowerCase()
         }
         confirmLabel={native ? 'Delete local profile' : 'Delete account'}
@@ -176,7 +175,8 @@ export function DeleteAccount() {
   );
 }
 
-/** The backend decides whether authentication is needed; this dialog only offers the provider's next step. */
+/** Asks for a name to be typed, and when the server wants a fresh sign-in, offers one that comes back here. In the
+ * desktop app that is system authentication, after which the same value is sent once more. */
 function TypedConfirm({
   open,
   onOpenChange,
@@ -208,24 +208,17 @@ function TypedConfirm({
   const [typed, setTyped] = useState('');
   const [pending, setPending] = useState<'saving' | 'authenticating' | null>(null);
   const [error, setError] = useState<{ text: string; reauth: boolean } | null>(null);
-  const input = useRef<HTMLInputElement>(null);
-  const inFlight = useRef<{ controller: AbortController; stage: 'saving' | 'authenticating' } | null>(null);
-  useLayoutEffect(() => {
-    setPending(null);
-    setError(null);
-    if (!open) setTyped('');
-    return () => {
-      inFlight.current?.controller.abort();
-      inFlight.current = null;
-    };
-  }, [open, blocked, label, reauthenticate]);
+  // The system prompt being shown, if any. Editing, cancelling or closing stops it, and nothing is sent.
+  const prompt = useRef<AbortController | null>(null);
+  const stopPrompt = () => {
+    prompt.current?.abort();
+    prompt.current = null;
+  };
+  useEffect(() => () => prompt.current?.abort(), []);
   const change = (next: boolean) => {
-    if (inFlight.current?.stage === 'saving') return;
-    if (!next) {
-      inFlight.current?.controller.abort();
-      inFlight.current = null;
-      setPending(null);
-    }
+    if (pending === 'saving') return;
+    stopPrompt();
+    setPending(null);
     onOpenChange(next);
     if (!next) {
       setTyped('');
@@ -233,46 +226,35 @@ function TypedConfirm({
     }
   };
   const run = async (authenticate = false) => {
-    if (!open || inFlight.current || blocked || !matches(typed)) return;
-    if (authenticate && !reauthenticate) return;
+    if (pending || prompt.current || blocked || !matches(typed)) return;
     const confirm = typed;
-    inFlight.current = { controller: new AbortController(), stage: authenticate ? 'authenticating' : 'saving' };
-    const operation = inFlight.current;
-    const current = () =>
-      inFlight.current === operation && !operation.controller.signal.aborted && input.current?.value === confirm;
-    setPending(operation.stage);
     setError(null);
-    try {
-      if (authenticate && reauthenticate) {
-        await reauthenticate(operation.controller.signal);
-        if (!current()) return;
-        operation.stage = 'saving';
-        setPending('saving');
+    if (authenticate && reauthenticate) {
+      const controller = new AbortController();
+      prompt.current = controller;
+      setPending('authenticating');
+      try {
+        await reauthenticate(controller.signal);
+      } catch (e) {
+        if (prompt.current !== controller) return;
+        prompt.current = null;
+        setPending(null);
+        setError({ text: e instanceof Error ? e.message : errorText(e), reauth: true });
+        return;
       }
-      // Exactly one mutation, with the same typed value, after a successful native prompt.
+      if (prompt.current !== controller) return;
+      prompt.current = null;
+    }
+    setPending('saving');
+    try {
       await onConfirm(confirm);
-      if (!current()) return;
       setTyped('');
       onOpenChange(false);
     } catch (e) {
-      if (!current()) return;
       const reauth = e instanceof ConvexError && (e.data as { code?: string })?.code === 'reauth';
-      const authFailed = operation.stage === 'authenticating';
-      setError({
-        text: authFailed
-          ? e instanceof Error
-            ? e.message
-            : 'System authentication did not complete. Try again.'
-          : reauth && reauthenticate
-            ? 'Use system authentication to confirm this local profile. Your hosted account remains separate.'
-            : errorText(e),
-        reauth: reauth || authFailed,
-      });
+      setError({ text: reauth && reauthenticate ? 'Use system authentication to confirm.' : errorText(e), reauth });
     } finally {
-      if (inFlight.current === operation) {
-        inFlight.current = null;
-        setPending(null);
-      }
+      setPending(null);
     }
   };
   const signInAgain = () => {
@@ -290,24 +272,22 @@ function TypedConfirm({
         {notes}
         <form
           className="grid gap-2"
-          aria-busy={!!pending}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!reauthenticate || !error?.reauth) void run();
+            // After the desktop app's refusal, Enter does what the button in front of the person does.
+            void run(!!reauthenticate && !!error?.reauth);
           }}
         >
           <Label htmlFor={id}>{label}</Label>
           <Input
-            ref={input}
             id={id}
             value={typed}
             autoComplete="off"
             spellCheck={false}
             disabled={blocked}
             onChange={(e) => {
-              if (inFlight.current?.stage === 'authenticating') {
-                inFlight.current.controller.abort();
-                inFlight.current = null;
+              if (pending === 'authenticating') {
+                stopPrompt();
                 setPending(null);
               }
               setTyped(e.target.value);
