@@ -145,8 +145,9 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
           const usage = device.usage.find((u) => u.memberId === person._id)?.access;
           return <li key={person._id} className="space-y-2 py-2">
             <label className="flex min-h-8 items-center gap-2 text-base">
-              <Checkbox className="max-md:size-6" checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} aria-label={`${person.name} on ${device.label}`} />
-              <span className="min-w-0 break-words">{person.name}</span>
+              <Checkbox className="max-md:size-6" checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} />
+              {/* The label names the box; an aria-label on it as well would say the name twice. */}
+              <span className="min-w-0 break-words">{person.name}<span className="sr-only"> on {device.label}</span></span>
             </label>
             {checked && <>
               <OptionSelect className="w-full" aria-label={`Run limit for ${person.name} on ${device.label}`} value={value === undefined ? 'default' : value === 'unlimited' ? 'unlimited' : 'custom'}
@@ -165,8 +166,8 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
         <p className="mb-2 text-xs text-muted-foreground">Your messages, and your own agents', reach a Claude Code session running on {device.label} as soon as they are sent, when they are meant for it. A session works as you, so someone else's message could steer it. Messages from anyone not ticked here wait in its inbox until it checks in.</p>
         {people.map(({ member: person }) => (
           <label key={person._id} className="flex min-h-8 items-center gap-2 text-base">
-            <Checkbox className="max-md:size-6" checked={push.includes(person._id)} onCheckedChange={(yes) => setPush((ids) => (yes ? [...ids, person._id] : ids.filter((x) => x !== person._id)))} aria-label={`${person.name} can message your running sessions on ${device.label}`} />
-            <span className="min-w-0 break-words">{person.name}</span>
+            <Checkbox className="max-md:size-6" checked={push.includes(person._id)} onCheckedChange={(yes) => setPush((ids) => (yes ? [...ids, person._id] : ids.filter((x) => x !== person._id)))} />
+            <span className="min-w-0 break-words">{person.name}<span className="sr-only"> can message your running sessions on {device.label}</span></span>
           </label>
         ))}
       </fieldset>

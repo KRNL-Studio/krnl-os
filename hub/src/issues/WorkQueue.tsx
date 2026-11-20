@@ -174,7 +174,6 @@ export function WorkQueue({
                   <label className="flex min-h-8 items-start gap-2 text-sm" key={r.issue._id}>
                     <Checkbox
                       className="mt-0.5 max-md:size-6"
-                      aria-label={`${r.key}: ${r.issue.title}`}
                       checked={dependencies.includes(r.issue._id)}
                       onCheckedChange={(on) =>
                         setDependencies((d) => (on ? [...d, r.issue._id] : d.filter((id) => id !== r.issue._id)))

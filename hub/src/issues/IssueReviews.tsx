@@ -340,8 +340,9 @@ function RecordRound({
                     <Checkbox
                       checked={f.blocking}
                       onCheckedChange={(blocking) => edit(i, { blocking })}
-                      aria-label={`Finding ${i + 1} blocks`}
                     />
+                    {/* The label names the box, so it says which finding here rather than in an aria-label. */}
+                    <span className="sr-only">Finding {i + 1}: </span>
                     Blocking
                   </label>
                   <Button
