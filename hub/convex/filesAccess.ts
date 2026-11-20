@@ -250,6 +250,16 @@ export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   const claim = claims.find(c => c.docId === doc._id);
   if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');
   if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
+  if (doc.databaseRowId) {
+    const row = await ctx.db.get('databaseRows', doc.databaseRowId);
+    if (row?.pageId === doc._id) {
+      const database = await ctx.db.get('databases', row.databaseId);
+      if (database?.properties.some((p) => {
+        const value = row.values[p.id];
+        return p.type === 'files' && Array.isArray(value) && value.includes(a.storageId);
+      })) fail('bad_request', 'A Files property of this row still lists that file. Remove it there first.');
+    }
+  }
   if ((await revisionUses(ctx, doc._id, a.storageId)) || (await elsewhereUses(ctx, doc, a.storageId))) {
     await ctx.db.patch('docMedia', claim._id, { removedAt: Date.now() });
     await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });

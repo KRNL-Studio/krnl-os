@@ -78,8 +78,8 @@ async function start(bytes: Uint8Array, a: { docId?: string; sha256?: string; as
 type Session = Awaited<ReturnType<typeof start>>;
 const chunk = (session: Session, index: number, bytes: Uint8Array, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/chunk/${index}`, as, { method: 'PUT', headers: { 'x-atlas-upload-key': key }, body: bytes as BodyInit });
 const finish = (session: Session, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/finish`, as, { method: 'POST', headers: { 'x-atlas-upload-key': key } });
-async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner') {
-  const session = await start(bytes, { as });
+async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner', target = docId) {
+  const session = await start(bytes, { as, docId: target });
   for (let offset = 0, index = 0; offset < bytes.length; offset += session.chunkBytes, index++) expect((await chunk(session, index, bytes.subarray(offset, offset + session.chunkBytes), as)).status).toBe(200);
   const done = await finish(session, as); expect(done.status).toBe(200);
   return { session, file: await done.json() as { storageId: Id<'_storage'>; url: string; size: number; name: string; contentType: string } };
@@ -470,4 +470,23 @@ test('archived attachment bytes stay readable and exportable under their current
   expect((await download(file.url)).status).toBe(403);
   expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
   await expect(runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId })).rejects.toThrow(/cannot read/);
+});
+
+test('a Files property of a row keeps its attachment until the cell is cleared', async () => {
+  const mutate = (udfPath: string, args: Record<string, unknown>) =>
+    runMutation(newRoot(owner), { component: '', udfPath }, args);
+  const databaseId = await mutate('databases:create', {
+    workspaceId: ws, name: 'Files',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }, { id: 'files', name: 'Files', type: 'files' }],
+  });
+  const { ids: [rowId] } = await mutate('databases:rowsAdd', { databaseId, rows: [{ title: 'Item' }] });
+  const pageId = await mutate('databases:ensurePage', { databaseId, rowId });
+  const { file } = await uploaded(undefined, 'owner', pageId);
+  const detach = () => mutate('filesAccess:detach', { docId: pageId, storageId: file.storageId });
+  await mutate('databases:appendFiles', { databaseId, rowId, propertyId: 'files', storageIds: [file.storageId] });
+  await expect(detach()).rejects.toThrow('A Files property of this row still lists that file. Remove it there first.');
+  expect((await download(file.url)).status).toBe(200);
+  await mutate('databases:rowsUpdate', { databaseId, edits: [{ rowId, values: { files: [] } }] });
+  expect(await detach()).toBeNull();
+  expect((await download(file.url)).status).not.toBe(200);
 });
