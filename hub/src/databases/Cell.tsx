@@ -447,7 +447,7 @@ function TextCell({
         href={href}
         target={property.type === 'url' ? '_blank' : undefined}
         rel="noreferrer"
-        className={`text-primary ${wrap ? 'break-all' : 'truncate'}`}
+        className={`text-primary ${wrap ? 'break-all' : 'block truncate'}`}
       >
         {text}
       </a>

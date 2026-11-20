@@ -558,7 +558,10 @@ export function PropertyEditor({
                             onDragEnd={() => setDragging(null)}
                             onDragOver={(e) => e.preventDefault()}
                             onDrop={(e) => dropAt(e, i)}
-                            className={cn('flex items-center gap-1.5 p-1.5 pl-1', dragging === i && 'opacity-50')}
+                            className={cn(
+                              'flex items-center gap-1.5 p-1.5 pl-1 max-md:flex-wrap',
+                              dragging === i && 'opacity-50',
+                            )}
                           >
                             <span
                               className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
@@ -573,7 +576,7 @@ export function PropertyEditor({
                             />
                             <Input
                               aria-label="Option name"
-                              className="h-7 min-w-0 flex-1 max-md:min-h-11"
+                              className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:min-w-[calc(100%-6.5rem)]"
                               value={option.name}
                               onChange={(e) => patch({ name: e.target.value })}
                             />
