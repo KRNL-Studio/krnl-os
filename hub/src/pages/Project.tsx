@@ -32,7 +32,7 @@ import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { FolderPage } from '@/folders/FolderPage';
 import { FolderLock, FolderNameDialog } from '@/folders/FolderUI';
 import { useCanOrganise, useFolders } from '@/folders/model';
-import { cardVariants } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
 const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
@@ -189,7 +189,7 @@ function HomeCard({
   children: React.ReactNode;
 }) {
   return (
-    <section aria-label={title} className={cardVariants({ className: 'flex min-w-0 flex-col' })}>
+    <Card render={<section />} aria-label={title} className="flex min-w-0 flex-col">
       <header className="flex h-10 shrink-0 items-center gap-2 px-4">
         <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
         {count !== undefined && <span className="font-mono text-xs text-muted-foreground tabular-nums">{count}</span>}
@@ -201,7 +201,7 @@ function HomeCard({
         )}
       </header>
       <div className="flex min-w-0 flex-col px-2 pb-2">{children}</div>
-    </section>
+    </Card>
   );
 }
 

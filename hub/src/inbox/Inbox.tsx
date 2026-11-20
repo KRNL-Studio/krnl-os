@@ -24,7 +24,7 @@ import { OPEN_LIMIT } from '../../shared/inbox';
 import { groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze, useUnsnooze, type Item } from './actions';
 import { Group, Row, type Mode, type Tick } from './Rows';
 import { SnoozeItems } from './SnoozeItems';
-import { cardVariants } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 
 type Tab = 'open' | 'snoozed' | 'done';
 
@@ -126,8 +126,10 @@ export function Inbox() {
           )}
         </div>
         {tab === 'open' && groups.length > 0 && (
-          <ul
-            className={cardVariants({ variant: 'list', className: 'animate-rise mt-3' })}
+          <Card
+            render={<ul />}
+            variant="list"
+            className="animate-rise mt-3"
             aria-label="Open inbox items"
             data-selecting={checked.size ? '' : undefined}
           >
@@ -138,18 +140,20 @@ export function Inbox() {
                 <Row key={g[0].n._id} item={g[0]} mode="open" tick={tickFor(g)} />
               ),
             )}
-          </ul>
+          </Card>
         )}
         {tab !== 'open' && flat.length > 0 && (
-          <ul
-            className={cardVariants({ variant: 'list', className: 'animate-rise mt-3' })}
+          <Card
+            render={<ul />}
+            variant="list"
+            className="animate-rise mt-3"
             aria-label={tab === 'snoozed' ? 'Snoozed inbox items' : 'Done inbox items'}
             data-selecting={checked.size ? '' : undefined}
           >
             {flat.map((i) => (
               <Row key={i.n._id} item={i} mode={mode} tick={tickFor([i])} />
             ))}
-          </ul>
+          </Card>
         )}
         {tab === 'open' && !!olderGroups.length && (
           <Older groups={olderGroups} count={older.length} shown={olderShown} onShown={setOlderShown} tickFor={tickFor} />
@@ -229,11 +233,7 @@ function Older({
         Questions nobody has touched for a week. They stay here and no longer count in the badge.
       </p>
       {shown && (
-        <ul
-          id="inbox-older"
-          className={cardVariants({ variant: 'list' })}
-          aria-label="Older inbox items"
-        >
+        <Card render={<ul />} id="inbox-older" variant="list" aria-label="Older inbox items">
           {groups.map((g) =>
             g.length > 1 ? (
               <Group key={g[0].source.key} items={g} tick={tickFor(g)} />
@@ -241,7 +241,7 @@ function Older({
               <Row key={g[0].n._id} item={g[0]} mode="open" tick={tickFor(g)} />
             ),
           )}
-        </ul>
+        </Card>
       )}
     </section>
   );

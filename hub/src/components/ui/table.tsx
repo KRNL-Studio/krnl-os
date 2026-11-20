@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils';
 function Table({ className, ...props }: React.ComponentProps<'table'>) {
   return (
     <div data-slot="table-container" className="relative w-full overflow-x-auto overscroll-x-contain">
-      <table data-slot="table" className={cn('w-full caption-bottom text-sm tabular-nums', className)} {...props} />
+      <table data-slot="table" className={cn('w-full text-sm tabular-nums', className)} {...props} />
     </div>
   );
 }
@@ -19,12 +19,6 @@ function TableHeader({ className, ...props }: React.ComponentProps<'thead'>) {
 
 function TableBody({ className, ...props }: React.ComponentProps<'tbody'>) {
   return <tbody data-slot="table-body" className={cn('[&_tr:last-child]:border-0', className)} {...props} />;
-}
-
-function TableFooter({ className, ...props }: React.ComponentProps<'tfoot'>) {
-  return (
-    <tfoot data-slot="table-footer" className={cn('border-t bg-raised font-medium [&>tr]:last:border-b-0', className)} {...props} />
-  );
 }
 
 function TableRow({ className, ...props }: React.ComponentProps<'tr'>) {
@@ -60,8 +54,4 @@ function TableCell({ className, ...props }: React.ComponentProps<'td'>) {
   );
 }
 
-function TableCaption({ className, ...props }: React.ComponentProps<'caption'>) {
-  return <caption data-slot="table-caption" className={cn('mt-3 text-xs text-muted-foreground', className)} {...props} />;
-}
-
-export { Table, TableBody, TableCaption, TableCell, TableFooter, TableHead, TableHeader, TableRow };
+export { Table, TableBody, TableCell, TableHead, TableHeader, TableRow };
