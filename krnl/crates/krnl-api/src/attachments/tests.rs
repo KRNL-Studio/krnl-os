@@ -692,9 +692,11 @@ async fn run_uploads_keep_the_current_starter_seal_and_refuse_chat_runs() {
     }
 }
 
-// Existing native prerequisite, deliberately not replaced with a caller-picked OAuth origin.
+// TS: hub/server/files.test.ts:431 lets an MCP connection's write grant start an upload. The core
+// has no public MCP address yet, so mcpResource is unported (KOB-325) and any atlas_mcp_ token fails
+// the start with 500, leaving nothing behind.
 #[tokio::test]
-async fn a_stored_mcp_connection_still_refuses_without_the_native_mcp_resource_helper() {
+async fn an_mcp_connection_cannot_upload_until_mcp_resource_is_ported() {
     let w = World::new("attachment-mcp-resource");
     let d = doc(&w);
     let raw = "atlas_mcp_attachment_access";
