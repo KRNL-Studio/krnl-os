@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn nul_keys_refuse_local_mutations_and_skip_received_operations() {
+    fn nul_keys_refuse_local_mutations_and_are_dropped_from_received_values() {
         let store = Store::open(&temp_db("docs-key-refusal"), &[13u8; 32]).unwrap();
         let id = store.write(|w| w.insert(Table::Messages, obj(json!({"body":"before"})))).unwrap();
         let before = stored(&store, Table::Messages, &id);
@@ -1114,23 +1114,40 @@ mod tests {
                 assert_eq!(store.read(|r| r.count(Table::Messages, &[])).unwrap(), 1);
             }
         }
-        for (table, field, value) in [
-            (Table::Messages, "bad\u{0}field", json!("x")),
-            (Table::Messages, "meta", json!([{"bad\u{0}key": "x"}])),
-            (Table::DatabaseRows, "values", json!({"bad\u{0}cell": "x"})),
-            (Table::DatabaseRows, "values.bad\u{0}cell", json!("x")),
-        ] {
+        let mut expected_log = log.0;
+        for (counter, (table, field, value, expected)) in [
+            (Table::Messages, "bad\u{0}field", json!("x"), None),
+            (Table::Messages, "meta", json!([{"bad\u{0}key": "x", "good": "y"}]), Some(json!([{"good": "y"}]))),
+            (Table::DatabaseRows, "values", json!({"bad\u{0}cell": "x", "good": "y"}), Some(json!({"good": "y"}))),
+            (Table::DatabaseRows, "values.bad\u{0}cell", json!("x"), None),
+            (
+                Table::DatabaseRows,
+                "values.cell",
+                json!({"bad\u{0}key": "x", "good": "y"}),
+                Some(json!({"cell": {"good": "y"}})),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let op = crate::Op {
-                hlc: krnl_core::Hlc { millis: 2, counter: 0, device: 23 }.encode(),
+                hlc: krnl_core::Hlc { millis: 2, counter: counter as u32, device: 23 }.encode(),
                 table: table.number(),
                 id: new_id(table),
                 field: field.into(),
                 value: Some(value),
             };
-            assert_eq!(store.write(|w| w.apply(std::slice::from_ref(&op))).unwrap(), 0);
+            assert_eq!(store.write(|w| w.apply(std::slice::from_ref(&op))).unwrap(), usize::from(expected.is_some()));
             assert_eq!(stored(&store, Table::Messages, &id), before);
-            assert!(store.read(|r| r.get(table, &op.id)).unwrap().is_none());
-            assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+            let row = store.read(|r| r.get(table, &op.id)).unwrap();
+            if let Some(expected) = expected {
+                let field = field.split_once('.').map_or(field, |(field, _)| field);
+                assert_eq!(row.unwrap()[field], expected);
+                expected_log.push(op);
+            } else {
+                assert!(row.is_none());
+            }
+            assert_eq!(store.ops_since(0, 10000).unwrap().0, expected_log);
         }
     }
 }

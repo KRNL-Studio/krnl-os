@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::docs::{check_key, refuse_nul, strip_nul, Doc};
+use crate::docs::{refuse_nul, strip_nul, Doc};
 use crate::{track, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
@@ -42,12 +42,41 @@ fn per_key_field(table: Table, field: &str) -> Option<&str> {
     merged_per_key(table, whole).then_some(whole)
 }
 
-fn has_nul_key(field: &str, value: Option<&Value>) -> bool {
-    check_key(field).is_err() || value.is_some_and(|v| refuse_nul(v, false).is_err())
+fn drop_nul_keys(value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter_mut().fold(false, |dropped, item| drop_nul_keys(item) | dropped),
+        Value::Object(fields) => {
+            let mut dropped = false;
+            fields.retain(|key, value| {
+                if key.contains('\0') {
+                    dropped = true;
+                    false
+                } else {
+                    dropped |= drop_nul_keys(value);
+                    true
+                }
+            });
+            dropped
+        }
+        _ => false,
+    }
 }
 
-/// Exclude legacy changes with NUL keys from merges. Restore their affected fields from the
-/// remaining history while leaving the original log available for sealing or forwarding.
+fn warn_dropped_key(table: Table, id: &str, field: &str) {
+    tracing::warn!(table = table.name(), row_id = id, field = ?field, "Dropped a legacy key containing U+0000");
+}
+
+fn clean_op_value(table: Table, id: &str, field: &str, value: &mut Option<Value>) {
+    if let Some(value) = value {
+        if drop_nul_keys(value) {
+            warn_dropped_key(table, id, field);
+        }
+        strip_nul(value);
+    }
+}
+
+/// Restore fields affected by legacy keys from the original history. Exclude a change from
+/// merges when its field name is invalid, while keeping the original op available for sync.
 pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
     let mut affected: BTreeMap<(u32, String), BTreeSet<String>> = BTreeMap::new();
     let mut candidates = conn.prepare(
@@ -56,15 +85,25 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
     let mut candidates = candidates.query([r"\u0000"])?;
     let mut ignore = conn.prepare("insert into ignored_nul_ops (hlc) values (?1)")?;
     while let Some(row) = candidates.next()? {
+        let number = row.get(1)?;
+        let Some(table) = Table::from_number(number) else { continue };
+        let id: String = row.get(2)?;
         let field: String = row.get(3)?;
-        let value: Option<String> = row.get(4)?;
-        let value = value.as_deref().map(serde_json::from_str).transpose()?;
-        if has_nul_key(&field, value.as_ref()) {
-            ignore.execute([row.get::<_, String>(0)?])?;
-            let number = row.get(1)?;
-            let Some(table) = Table::from_number(number) else { continue };
+        let invalid_field = field.contains('\0');
+        let invalid_keys = if invalid_field {
+            false
+        } else {
+            let value: Option<String> = row.get(4)?;
+            let value: Option<Value> = value.as_deref().map(serde_json::from_str).transpose()?;
+            value.as_ref().is_some_and(|v| refuse_nul(v, false).is_err())
+        };
+        if invalid_field || invalid_keys {
+            warn_dropped_key(table, &id, &field);
+            if invalid_field || field == TOMBSTONE {
+                ignore.execute([row.get::<_, String>(0)?])?;
+            }
             let field = per_key_field(table, &field).map(str::to_owned).unwrap_or(field);
-            affected.entry((number, row.get(2)?)).or_default().insert(field);
+            affected.entry((number, id)).or_default().insert(field);
         }
     }
     for ((number, id), fields) in affected {
@@ -106,6 +145,7 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
             }
             match value {
                 Some(mut v) => {
+                    drop_nul_keys(&mut v);
                     strip_nul(&mut v);
                     doc.insert(field, v);
                 }
@@ -165,12 +205,14 @@ impl<'c> Write<'c> {
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
             self.store.clock.lock().unwrap().observe(hlc);
-            // Leave the signed batch intact. This operation never enters the materialized merge.
-            if has_nul_key(&op.field, op.value.as_ref()) {
-                continue;
-            }
             // A change to a local table never comes from another device; one that claims to is dropped.
             let Some(table) = Table::from_number(op.table).filter(|t| !t.is_local()) else { continue };
+            if op.field.contains('\0')
+                || (op.is_tombstone() && op.value.as_ref().is_some_and(|v| refuse_nul(v, false).is_err()))
+            {
+                warn_dropped_key(table, &op.id, &op.field);
+                continue;
+            }
             // Already here (sent twice, or came back by another path).
             let seen: Option<i64> = self
                 .conn
@@ -209,7 +251,9 @@ impl<'c> Write<'c> {
             if newest.is_some_and(|n| n > op.hlc) {
                 continue;
             }
-            self.set_field(table, &op.id, &op.field, op.value.as_ref())?;
+            let mut value = op.value.clone();
+            clean_op_value(table, &op.id, &op.field, &mut value);
+            self.set_field(table, &op.id, &op.field, value)?;
             changed += 1;
         }
         Ok(changed)
@@ -218,23 +262,20 @@ impl<'c> Write<'c> {
     fn settle_per_key(&self, table: Table, id: &str, field: &str) -> Result<bool> {
         let mut value = settled_per_key(self.conn(), id, field)?;
         // Compared as set_field stores it.
-        if let Some(value) = &mut value {
-            strip_nul(value);
-        }
+        clean_op_value(table, id, field, &mut value);
         let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
         if now == value {
             return Ok(false);
         }
-        self.set_field(table, id, field, value.as_ref())?;
+        self.set_field(table, id, field, value)?;
         Ok(true)
     }
 
-    /// Set one field of a row as a change from another device has it. Its value is stored as `insert`
-    /// stores one, without U+0000; the change log keeps it as it came, so it is passed on unchanged.
-    fn set_field(&self, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
+    /// Materialize a cleaned field. The original change stays in the log for sync.
+    fn set_field(&self, table: Table, id: &str, field: &str, value: Option<Value>) -> Result<()> {
         let before = self.read_untracked(table, id)?;
         if field == "_creationTime" {
-            let created = value.and_then(Value::as_f64).unwrap_or(0.0);
+            let created = value.as_ref().and_then(Value::as_f64).unwrap_or(0.0);
             self.conn
                 .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, '{{}}') on conflict (id) do update set created = ?2", table.name()))?
                 .execute(rusqlite::params![id, created])?;
@@ -244,11 +285,7 @@ impl<'c> Write<'c> {
                 None => Default::default(),
             };
             match value {
-                Some(v) => {
-                    let mut v = v.clone();
-                    strip_nul(&mut v);
-                    body.insert(field.to_owned(), v)
-                }
+                Some(v) => body.insert(field.to_owned(), v),
                 None => body.remove(field),
             };
             self.conn
