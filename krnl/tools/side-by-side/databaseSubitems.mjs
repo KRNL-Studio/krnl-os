@@ -1,9 +1,11 @@
 /* TS: hub/convex/databaseSubitems.ts. Own databases and rows: both mutations, attach/detach,
    descendants, all refusal messages, permission and argument checks, and atomic refused adds.
-   Conversion is kept open with more than 100 rows. The count limit uses its own 50,000-row database.
+   Conversion is kept open with more than 100 rows. The two small databases are new ones in the
+   shared workspace; no shared database or project is changed. The count limit uses a 50,000-row
+   database in a workspace of its own (suo's), so no later script reads past its rows.
    Legacy missing fields, archived database flags and archived descendants are seeded only in Rust
-   tests: public writes supply those fields, and databases have no public archive mutation. Timing and client read counts are not compared. UUID batch ids and
-   times are normalised by lib.mjs. No shared database or project is changed. */
+   tests: public writes supply those fields, and databases have no public archive mutation.
+   Timing and client read counts are not compared. UUID batch ids and times are normalised by lib.mjs. */
 import { by, m, missing, q, signIn } from './lib.mjs';
 
 const NO_DB = missing(10110);
@@ -63,11 +65,13 @@ export default [
   move(1, null), add(0),
   on('databases:cancelConversion'),
   // A canonical count limit cannot be reached with a small fixture through the public API.
-  m('databases:create', (s) => ({ workspaceId: s.ws, name: 'Sub-items count limit' }), 'subFull'),
-  ...Array.from({ length: 100 }, (_, batch) => m('databases:rowsAdd', (s) => ({
+  signIn('suo'),
+  by('suo', m('workspaces:create', () => ({ name: 'Sub-items count limit' }), 'subFullWs')),
+  by('suo', m('databases:create', (s) => ({ workspaceId: s.subFullWs, name: 'Sub-items count limit' }), 'subFull')),
+  ...Array.from({ length: 100 }, (_, batch) => by('suo', m('databases:rowsAdd', (s) => ({
     databaseId: s.subFull, batchId: `subitems-full-${batch}`,
     rows: Array.from({ length: 500 }, (_, i) => ({ title: `Full ${batch * 500 + i}` })),
-  }))),
-  m('databaseSubitems:add', (s) => ({ databaseId: s.subFull, rowId: NO_ROW })),
+  })))),
+  by('suo', m('databaseSubitems:add', (s) => ({ databaseId: s.subFull, rowId: NO_ROW }))),
   q('databases:get', (s) => ({ databaseId: s.subDb })),
 ];
