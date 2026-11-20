@@ -8,25 +8,30 @@
 .scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
-  button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
-  [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
-    min-height: 44px;
-    min-width: 44px;
+  /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,
+     so a control that sets its own (a list's min-w-0 title, a field's min-w-40) keeps it on a phone too. The touch
+     sizes stay for every control that sets none. */
+  @layer base {
+    /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
+    button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
+    [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
+      min-height: 44px;
+      min-width: 44px;
+    }
+    input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
+    textarea { min-width: 0; }
   }
   [data-slot='button']::before { content: none !important; }
   input:not([type='checkbox'], [type='radio']), textarea:not(.font-display), select, [contenteditable='true'] {
     font-size: 16px !important;
   }
-  input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
-  textarea { min-width: 0; }
   input[type='date'] { width: 160px; max-width: 100%; }
   label:has(> input[type='date']) { min-height: 44px; }
   [contenteditable='true'] { overflow-wrap: anywhere; }
   input[type='checkbox'], input[type='radio'] { width: 20px; height: 20px; }
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
   /* A list row's tick box has no label around it, so the box itself is the target. */
-  input.select-check { width: 24px; height: 24px; }
+  [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
   /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
   .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
@@ -219,9 +224,10 @@
   .board-library-preview { grid-column: 2; grid-row: 1 / 3; align-self: center; width: 56px; height: 48px; margin: 0; }
   .board-library-title { grid-column: 1; grid-row: 1; padding: 0; }
   .board-library-meta { grid-column: 1; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
-  /* A row with a tick box keeps room for it on the left, the box centred on the row (KOB-146). */
-  .doc-select, .board-select { top: 50%; left: 14px; translate: 0 -50%; }
-  li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 40px; }
+  /* A row with a tick box keeps room for it on the left (KOB-146): the box level with a one-line row's middle, so it
+     stays by the title on a taller row, and the row's 8px gap between it and what follows. */
+  .doc-select, .board-select { top: 32px; left: 12px; translate: 0 -50%; }
+  li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 44px; }
   .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
   .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }
   .search-result-title { grid-column: 2; grid-row: 1; }
