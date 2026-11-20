@@ -75,6 +75,7 @@ mod export_rows;
 mod export_walk;
 mod exports;
 mod file_move_in;
+mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
@@ -263,6 +264,7 @@ const MODULE_JOBS: &[Jobs] = &[
     doc_move_in::JOBS,
     docs_node::JOBS,
     file_move_in::JOBS,
+    file_sweep::JOBS,
     history::JOBS,
     inbox::JOBS,
     issue_aging::JOBS,
@@ -279,13 +281,20 @@ const MODULE_JOBS: &[Jobs] = &[
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
 /// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
 /// before the digest.
+/// - `files:sweep` (handler.ts:421 `sweepFiles`, its steps 1 and 4): first, as it runs before the due jobs.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
 /// - `files:moveIn` (core only): attachments an earlier import kept aside, into file storage
 ///   (file_move_in.rs).
-pub const PERIODIC: &[&str] =
-    &["clientErrors:digest", "issueAging:digest", "docContent:moveIn", "databases:moveIn", "files:moveIn"];
+pub const PERIODIC: &[&str] = &[
+    "files:sweep",
+    "clientErrors:digest",
+    "issueAging:digest",
+    "docContent:moveIn",
+    "databases:moveIn",
+    "files:moveIn",
+];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

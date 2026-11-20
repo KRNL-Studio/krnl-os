@@ -27,6 +27,48 @@ U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so i
 one of the page's links names it, where `main` lists it either way. Google writes whole characters,
 so only a page made to do this meets it.
 
+## 20 Nov 2026: the file sweep has no R2 notes to work on
+
+Decided by the orchestrator in the KOB-187 lane brief (S4).
+
+On `main`, `sweepFiles` (`hub/server/files.ts:234`) has four steps. Steps 2 and 3 remove the R2
+objects named in `file_blobs`: a deletion's bytes, and an upload's whose metadata never committed.
+The core keeps every file's bytes in its own encrypted database (`fileChunks`), as `main` does for a
+file whose `store` is `postgres`, and deletes them in the same write as their metadata
+(`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
+(`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
+other two.
+
+## 20 Nov 2026: write receipts go when the next one is kept
+
+Decided by the KOB-187 port lane L5 (S4), under the brief's rule: the code stays unless an answer
+differs.
+
+On `main`, a write sent with an `opId` keeps its first answer as a receipt, and a resend gets that
+answer. `cleanupWriteReceipts` (`hub/server/engine/runtime.ts:1114`) deletes receipts older than 24
+hours, the 5,000 oldest on each five-minute run of `/api/jobs`. The core deletes every receipt older
+than 24 hours each time it keeps one (`krnl/crates/krnl-api/src/rpc.rs:246`). Neither looks at a
+receipt's age when it replays it. So they differ only in when a receipt over 24 hours old goes: on
+`main` within five minutes (later when more than 5,000 are waiting), in the core at the next write
+that keeps a receipt.
+
+Only a resend more than 24 hours after its write could see that. The one client that sends `opId`s
+(`hub/src/backend/client.ts:184-246`) tries a write at most four times, 0.3 to 1.2 seconds apart, each
+try within 90 seconds. No periodic job was added. A computer asleep for a day between two tries is
+the one case left: `main` would run that write again, and the core would give its first answer.
+
+## 20 Nov 2026: no count of RPC calls to purge
+
+Recorded by the KOB-187 port lane L5 (S4).
+
+On `main`, `takeRpcCalls` (`hub/server/rpcLimit.ts:17`) counts each caller's `/api/rpc` calls a minute
+in the `rpc_calls` table, so every server instance shares one count, and `purgeRpcCalls` (`:43`, the
+first thing `/api/jobs` runs, `hub/server/handler.ts:417`) forgets callers not seen for an hour. The
+core has no `rpc_calls` table and counts no `/api/rpc` calls: it listens on 127.0.0.1 for the one
+window holding its launch token. Its only count by caller, the client error reports'
+(`krnl/crates/krnl-api/src/functions/client_errors/report.rs` `Reporting`), is kept in memory until
+the app quits. There is nothing to purge, so `purgeRpcCalls` is not ported.
+
 ## 20 Nov 2026: an imported attachment moves into storage without reserving any
 
 Decided by the orchestrator in the port plan of 20 Nov 2026 (D10, step 4 of the u12 review's design for
