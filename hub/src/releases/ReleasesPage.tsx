@@ -202,7 +202,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
       <GitHubFeeds wc={wc} projectId={projectId} changelog={changelog} />
 
       {canEdit && (
-        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-2 focus-within:ring-ring">
+        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 focus-within:ring-2 focus-within:ring-ring">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
           <NativeSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
           <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
@@ -237,8 +237,8 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
       )}
 
       {chosen.length > 0 && (
-        <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-lg" role="region" aria-label="Chosen changes">
-          <span className="grid min-w-6 place-items-center rounded-md bg-primary-fill px-1.5 py-0.5 font-bold tabular-nums text-primary-foreground">{chosen.length}</span>
+        <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-float" role="region" aria-label="Chosen changes">
+          <span className="grid min-w-6 place-items-center rounded-md bg-foreground px-1.5 py-0.5 font-bold tabular-nums text-background">{chosen.length}</span>
           {chosen.length === 1 ? 'change' : 'changes'} chosen
           <Button variant="ghost" size="sm" className="text-background/70 hover:bg-background/10 hover:text-background" onClick={() => setChosen([])}>Clear</Button>
           <Button size="sm" variant="secondary" onClick={() => navigate(wc.href('/new', { entries: chosen.join(',') }))}>Draft a release</Button>
@@ -378,7 +378,7 @@ function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged
   const stale = r.approvedRevision !== null && r.approvedRevision !== r.revision && r.state === 'draft';
   const failed = wc.snapshot?.deliveries.filter((d) => d.releaseId === r.id && (d.state === 'failed' || d.state === 'needs_check')).length ?? 0;
   return (
-    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 shadow-raised transition hover:-translate-y-0.5 hover:border-ink-300">
+    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 transition hover:-translate-y-0.5 hover:border-ink-300">
       <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <span className="rounded border border-border px-1.5 font-mono text-2xs text-muted-foreground">{r.version}</span>}</div>
       <p className="mt-2 text-sm font-semibold leading-snug">{r.title || 'Untitled release'}</p>
       {r.summary && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{r.summary}</p>}

@@ -122,7 +122,7 @@ function Overview() {
       </PageHeader>
       <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
         <div className="flex items-center gap-3.5">
-          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_4px_12px_-6px_rgb(0_0_0/0.35)]" style={{ background: `linear-gradient(155deg, color-mix(in oklch, ${project.color}, white 20%), ${project.color})` }} aria-hidden>
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white" style={{ background: project.color }} aria-hidden>
             {project.name[0]}
           </span>
           <div className="min-w-0">

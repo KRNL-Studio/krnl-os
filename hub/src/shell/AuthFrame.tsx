@@ -16,7 +16,7 @@ export function AuthFrame({ children, className }: { children: React.ReactNode; 
       <Link to="/" className="auth-home absolute top-5 left-5 flex items-center gap-2 font-display text-lg font-bold tracking-[-0.03em] sm:top-6 sm:left-6">
         <Logo className="size-6" /> KRNL OS
       </Link>
-      <div className={cn('animate-rise w-full max-w-sm rounded-2xl border bg-card/85 p-7 shadow-raised backdrop-blur-xl sm:p-8', className)}>
+      <div className={cn('animate-rise w-full max-w-sm rounded-2xl border bg-card/85 p-7 backdrop-blur-xl sm:p-8', className)}>
         {children}
       </div>
       <LegalLinks className="mt-6 text-sm text-muted-foreground" />

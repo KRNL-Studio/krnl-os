@@ -294,7 +294,7 @@ export const Composer = forwardRef<
           {onCancel ? (
             <><Check /> {action ?? 'Save'}</>
           ) : (
-            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:shadow-sm max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
+            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
               <ArrowUp className="max-md:size-[18px]" />
             </span>
           )}

@@ -81,7 +81,7 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
     );
 
   return (
-    <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6 shadow-raised" aria-label="Link what changed?">
+    <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6" aria-label="Link what changed?">
       <div>
         <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{current ? 'Link another product' : 'Link a what changed? product'}</h2>
         <p className="mt-1 text-sm text-muted-foreground">

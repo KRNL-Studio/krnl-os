@@ -140,7 +140,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
       {!published && stale && <p className="mb-4 rounded-lg bg-status-progress-bg px-3 py-2 text-sm text-status-progress-fg">This changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}</p>}
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <div className="relative min-w-0 rounded-2xl border border-border bg-card p-6 shadow-raised sm:p-8">
+        <div className="relative min-w-0 rounded-2xl border border-border bg-card p-6 sm:p-8">
           {(approved || published) && (
             <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-4 border-double px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : 'border-accent-500 text-accent-500')}>
               {published ? 'Sent' : 'Approved'}<small className="text-2xs tracking-[0.14em]">Revision {release?.approvedRevision}</small>
@@ -161,7 +161,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
             {!locked && (
               <span className="inline-flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
                 {(['write', 'preview'] as const).map((v) => (
-                  <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)} className={cn('rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors', view === v && 'bg-card text-foreground shadow-sm')}>{v === 'write' ? 'Write' : 'Preview'}</button>
+                  <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)} className={cn('rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors', view === v && 'bg-card text-foreground shadow-raised')}>{v === 'write' ? 'Write' : 'Preview'}</button>
                 ))}
               </span>
             )}
@@ -222,7 +222,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
                     const sent = sentTo.get(d.id);
                     return (
                       <li key={d.id}>
-                        <label className={cn('flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-sm', targets.includes(d.id) ? 'border-accent-500/50 bg-accent-50' : 'border-border', (!ready || !canPublish) && !sent && 'opacity-60')}>
+                        <label className={cn('flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-sm', targets.includes(d.id) ? 'border-foreground/40 bg-accent' : 'border-border', (!ready || !canPublish) && !sent && 'opacity-60')}>
                           <Checkbox checked={!!sent || targets.includes(d.id)} disabled={!!sent || !ready || !canPublish} onCheckedChange={(on) => setTargets(on ? [...targets, d.id] : targets.filter((x) => x !== d.id))} />
                           <DestinationLogo kind={d.kind} size={24} />
                           <span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span>{sent ? <span className="text-xs text-muted-foreground">{RECEIPT[sent.state].label}, revision {sent.revision}</span> : !ready && <span className="text-xs text-muted-foreground">{d.configured ? 'Paused' : 'Needs setup in what changed?'}</span>}</span>
