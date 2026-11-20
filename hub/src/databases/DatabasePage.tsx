@@ -75,7 +75,7 @@ export type DatabaseData = {
   request: ViewRequest;
 };
 
-type FormAction = 'properties' | 'forms' | 'import' | 'sheet' | 'export' | null;
+type FormAction = 'properties' | 'new-property' | 'forms' | 'import' | 'sheet' | 'export' | null;
 
 /** Personal changes to a shared view live here, per viewer, until they are saved for everyone. */
 const draftKey = (memberId: string | undefined, databaseId: string, viewId: string) =>
@@ -923,6 +923,9 @@ export function DatabaseView({
           setSearch={setSearch}
           matched={matched}
           totalRows={data.database.rowCount}
+          onAddProperty={
+            data.canEdit && !embedded && !data.database.conversion ? () => setAction('new-property') : undefined
+          }
           trailing={
             data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
           }
@@ -934,7 +937,8 @@ export function DatabaseView({
               properties={data.database.properties}
               conversion={data.database.conversion}
               returnFocus={returnFocus}
-              open={action === 'properties'}
+              open={action === 'properties' || action === 'new-property'}
+              startNew={action === 'new-property'}
               onOpenChange={(open) => {
                 if (!open) setAction(null);
               }}

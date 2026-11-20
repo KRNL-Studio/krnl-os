@@ -655,7 +655,7 @@ function PanelButton({
   count = 0,
   wide = false,
   variant = 'toolbar',
-  children,
+  children: content,
 }: {
   label: string;
   icon: ReactNode;
@@ -664,10 +664,12 @@ function PanelButton({
   summary?: string;
   count?: number;
   wide?: boolean;
-  children: ReactNode;
+  /** The panel, or a function given a way to close it, for a panel that hands off to a sheet. */
+  children: ReactNode | ((close: () => void) => ReactNode);
 }) {
   const mobile = useIsMobile();
   const [open, setOpen] = useState(false);
+  const children = typeof content === 'function' ? content(() => setOpen(false)) : content;
   const contents = (
     <>
       {icon}
@@ -724,7 +726,10 @@ export function ViewControls({
   totalRows,
   description = 'Shared with everyone who can see this database.',
   dock,
+  onAddProperty,
 }: {
+  /** Adds a property to the database, from the Properties panel. Only for someone who may change its properties. */
+  onAddProperty?: () => void;
   type?: ViewType;
   actions?: ReactNode;
   trailing?: ReactNode;
@@ -813,13 +818,22 @@ export function ViewControls({
             </div>
           </PanelButton>
           <PanelButton label="Properties" icon={<Columns3 />}>
-            <PropertiesPanel
-              properties={properties}
-              config={config}
-              change={change}
-              editable={editable}
-              visible={visible}
-            />
+            {(close) => (
+              <PropertiesPanel
+                properties={properties}
+                config={config}
+                change={change}
+                editable={editable}
+                visible={visible}
+                onAdd={
+                  onAddProperty &&
+                  (() => {
+                    close();
+                    onAddProperty();
+                  })
+                }
+              />
+            )}
           </PanelButton>
           <DropdownMenu>
             <DropdownMenuTrigger
@@ -981,12 +995,14 @@ function PropertiesPanel({
   change,
   editable,
   visible,
+  onAdd,
 }: {
   properties: Property[];
   config: ViewConfig;
   change: (config: ViewConfig) => void;
   editable: boolean;
   visible: string[];
+  onAdd?: () => void;
 }) {
   const shownProperties = visible.map((id) => properties.find((p) => p.id === id)).filter((p): p is Property => !!p);
   const hiddenProperties = properties.filter((p) => !visible.includes(p.id));
@@ -1052,6 +1068,12 @@ function PropertiesPanel({
         ))}
       </fieldset>
       <p className="px-1 pt-2 text-xs text-muted-foreground">Hidden properties keep their values.</p>
+      {onAdd && (
+        <Button variant="ghost" size="sm" className="mt-2" onClick={onAdd}>
+          <Plus />
+          Add property
+        </Button>
+      )}
     </div>
   );
 }

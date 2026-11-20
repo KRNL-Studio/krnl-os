@@ -52,8 +52,11 @@ export function PropertyEditor({
   open: controlledOpen,
   onOpenChange,
   returnFocus,
+  startNew = false,
 }: {
   open?: boolean;
+  /** Opens on choosing a new property's type rather than on the list (Add property in a view's Properties). */
+  startNew?: boolean;
   onOpenChange?: (open: boolean) => void;
   returnFocus?: () => HTMLElement | null;
   databaseId: Id<'databases'>;
@@ -191,6 +194,12 @@ export function PropertyEditor({
     setQuery('');
     setView({ step: 'type' });
   };
+  // Each time the sheet opens for a new property, it starts at the type step.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open && startNew) beginNew();
+  }
   const beginEdit = (p: Property) => {
     setIsNew(false);
     setDraft(structuredClone(p));
