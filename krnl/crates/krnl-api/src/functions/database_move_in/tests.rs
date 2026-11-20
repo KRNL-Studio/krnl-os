@@ -280,6 +280,36 @@ fn a_row_the_store_refuses_stays_kept() {
     assert!(w.app.store.read(|r| r.get(Table::DatabaseRows, &fine)).unwrap().is_some());
 }
 
+#[test]
+fn a_database_stays_kept_when_logging_its_move_fails() {
+    let w = World::new("database-move-in-log-failure");
+    let db = kept_database(&w, &w.ws, None);
+    let before = still_kept(&w);
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute_batch(&format!(
+                "create trigger refuse_moved_database before insert on ops
+                 when new.tbl = {} and new.field = 'workspaceId'
+                 begin select raise(abort, 'refuse moved database field'); end",
+                Table::Databases.number()
+            ))?)
+        })
+        .unwrap();
+
+    run(&w, json!({}));
+
+    assert_eq!(still_kept(&w), before);
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().is_none());
+    assert_eq!(logged(&w, &db), 0);
+
+    w.app.store.write(|t| Ok(t.conn().execute_batch("drop trigger refuse_moved_database")?)).unwrap();
+    run(&w, json!({}));
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().is_some());
+    assert!(logged(&w, &db) > 0);
+}
+
 /// A database whose formulas read the clock starts its round again once it has moved in, as one an
 /// import moves in does. TS: hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh
 #[test]

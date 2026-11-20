@@ -65,6 +65,7 @@
 //!
 //! `set_env` replaces the whole configuration: a name it does not list is unset.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
@@ -133,7 +134,7 @@ impl Outbound {
 }
 
 /// One request, as the TS passes it to `fetch`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     /// `init.method`, upper case: "GET", "POST", ...
     pub method: String,
@@ -146,6 +147,20 @@ pub struct Request {
     pub timeout: Duration,
     /// The most body the answer may have; past it the request fails with `Failure::TooLarge`.
     pub limit: usize,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_value_lengths: Vec<_> = self.headers.iter().map(|(name, value)| (name, value.len())).collect();
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("header_value_lengths", &header_value_lengths)
+            .field("body_len", &self.body.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }
 
 impl Request {

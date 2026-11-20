@@ -7,14 +7,16 @@
 //! Each row moves on its own: none of these tables holds another's rows, so a row never waits for its parent.
 //! The tables go in the order their rows point at each other (an installation before the repositories it reaches,
 //! a repository before the feeds it sends), so a run that stops part way leaves a feed's repository in already.
-//! A kept row whose project, issue or workspace was deleted for good went with it (purge.rs `drop_kept_under`,
-//! by krnl-core's `parents`), so what is still kept still has its home.
+//! Purge now takes kept rows with their project, issue or workspace (`purge.rs` `drop_kept_under`). The move
+//! also drops rows left behind by an earlier purge.
 
 use krnl_core::{table_number_of, AppResult, Table};
 use krnl_store::rusqlite::params;
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
+use super::database_move_in::{homeless, insert_kept, purged_parent};
+use super::purge::RootKind;
 use super::{Job, Jobs};
 use crate::App;
 
@@ -31,9 +33,9 @@ const BATCH: usize = 200;
 /// looked at.
 ///
 /// A row whose id this device has a change for already (it arrived by sync from a device that moved it in, and
-/// may have been deleted since) is not moved again: its kept copy goes. A row that cannot move (an id of another
-/// table, fields that do not read or the store refuses) keeps its place and is skipped, so it never holds the
-/// others up; the next periodic run tries it again.
+/// may have been deleted since) is not moved again: its kept copy goes, as does a row whose home was purged.
+/// A row that cannot move (an id of another table, fields that do not read or the store refuses) keeps its
+/// place and is skipped, so it never holds the others up; the next periodic run tries it again.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     let from = args.get("table").and_then(Value::as_str);
     let start = KEPT.iter().position(|t| Some(t.name()) == from).unwrap_or(0);
@@ -71,8 +73,7 @@ fn kept(w: &Write, table: Table, after: &str, n: usize) -> AppResult<Vec<(String
     Ok(rows.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
 }
 
-/// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
-/// already. As database_move_in.rs `move_one`.
+/// Moves one kept row into its table. Its kept copy goes when it moved in, is here already, or lost its home.
 fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
     if table_number_of(id) != Some(table.number()) {
         tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
@@ -85,12 +86,10 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         tracing::warn!(id, table = table.name(), "Kept row's fields do not read");
         return Ok(false);
     };
-    // The store checks a row before it writes anything of it.
-    if let Err(error) = w.insert_moved(table, id, created, fields) {
-        tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
-        return Ok(false);
+    if homeless(w, &fields)? || purged_parent(w, &fields, "issueId", RootKind::Issue)? {
+        return Ok(true);
     }
-    Ok(true)
+    insert_kept(w, table, id, created, fields)
 }
 
 #[cfg(test)]
