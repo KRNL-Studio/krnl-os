@@ -79,7 +79,10 @@ mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
+mod github;
+mod github_actions;
 mod github_issue_links;
+mod github_lib;
 mod github_management;
 mod github_move_in;
 mod github_read;
@@ -222,6 +225,8 @@ const MODULES: &[Functions] = &[
     exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github::FUNCTIONS,
+    github_actions::FUNCTIONS,
     github_issue_links::FUNCTIONS,
     github_management::FUNCTIONS,
     github_read::FUNCTIONS,

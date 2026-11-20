@@ -34,8 +34,8 @@ use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, require_member,
-    seen_member, viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
+    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, require_member, seen_member,
+    viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -55,9 +55,6 @@ pub const FUNCTIONS: Functions = &[
     ("issues:check", Run::Mutation(check_done_when)),
     ("issues:triage", Run::Mutation(triage)),
     ("issues:comment", Run::Mutation(comment)),
-    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub.
-    ("github:forProject", Run::Query(github_for_project)),
-    ("github:proposals", Run::Query(github_proposals)),
 ];
 
 const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
@@ -71,8 +68,8 @@ const OPEN_MAX: usize = 1000;
 const READ_MAX: usize = 5000;
 /// Labels offered to filter by.
 const LABEL_CHOICES: usize = 100;
-const LABEL_MAX: usize = 30;
-const LABELS_MAX: usize = 10;
+pub(crate) const LABEL_MAX: usize = 30;
+pub(crate) const LABELS_MAX: usize = 10;
 /// The most sub-issues one issue can have.
 const CHILDREN_MAX: usize = 100;
 /// Open issues My issues shows.
@@ -2464,52 +2461,6 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
         notify(w, &viewer, to, notice("comment"))?;
     }
     Ok(())
-}
-
-/* ------------------------------------------------------------------ what the issue pages ask of other modules */
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectArgs {
-    project_id: String,
-}
-
-/// `{ projectId: v.id('projects') }`, checked as the validator checks it.
-fn project_args(a: Value) -> AppResult<String> {
-    let ProjectArgs { project_id } = args(a)?;
-    id_arg(&project_id, Table::Projects, "projectId")?;
-    Ok(project_id)
-}
-
-/// github:forProject. The GitHub App is not set up on a device, so nothing is installed or connected; the github
-/// module's port fills these in. Who may read it is github.ts `readable`, which asks what readableProject asks.
-// TS: hub/convex/github.ts:120 (forProjectFor)
-pub fn github_for_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let project_id = project_args(a)?;
-    let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    // The browser's call has no `as`, so the caller decides for themself.
-    let manages = is_admin(p.me.get());
-    Ok(p.project.zip(p.me).map(|(project, _)| {
-        json!({
-            "canManage": manages,
-            "configured": false,
-            "installations": [],
-            "installed": false,
-            "noRepository": project.get("noRepository").filter(|v| !v.is_null()).cloned().unwrap_or(json!(false)),
-            "repos": [],
-            "strays": [],
-        })
-    }))
-}
-
-/// github:proposals: merged pull requests that would finish issues here, which only a connected repository makes.
-/// Each would be shown only if `r.ac.can(issue, 'issues', 'view')`.
-// TS: hub/convex/github.ts:572 (proposalsFor)
-pub fn github_proposals(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let project_id = project_args(a)?;
-    let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    let level = p.perms.issues;
-    Ok(p.project.map(|_| json!({ "canAccept": level >= Level::Edit, "rows": [] })))
 }
 
 #[cfg(test)]

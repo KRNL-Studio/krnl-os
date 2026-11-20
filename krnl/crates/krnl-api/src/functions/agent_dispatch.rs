@@ -248,7 +248,16 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         let reads = action == "github_repos";
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
-        return Ok(reply_of(AppError::Unported("github:agentCall")));
+        let nobody = nobody();
+        let by = super::github_actions::Caller {
+            token_hash: token_hash.to_owned(),
+            agent: d.agent.to_owned(),
+            grant_token_hash: d.grant_token_hash.map(str::to_owned),
+        };
+        return Ok(match super::github_actions::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args) {
+            Ok(v) => Reply::Result(v),
+            Err(e) => reply_of(e),
+        });
     }
     if RELEASES.contains(&action) {
         let reads = action == "release_products" || action == "release_drafts";

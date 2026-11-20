@@ -174,7 +174,7 @@ pub(super) fn project_or_new(ctx: &Ctx, w: &Write, me: &Doc, reference: &str, cr
 }
 
 /// The issue a project's number names. TS: lib/issueKeys.ts:6 issueAt
-fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Option<Doc>> {
+pub(crate) fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Option<Doc>> {
     let range = Index::get(Table::Issues, "by_projectId_and_number")?
         .eq("projectId", project_id)
         .eq("number", js_number(number));

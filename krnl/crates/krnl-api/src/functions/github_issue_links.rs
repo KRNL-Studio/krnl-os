@@ -32,30 +32,30 @@ struct Args {
 /// A row as `link` (github.ts:1310-1323) reads it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Link {
+pub(crate) struct Link {
     #[serde(rename = "_id")]
-    id: String,
-    kind: String,
-    repo: String,
-    title: String,
-    url: String,
-    at: f64,
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) repo: String,
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) at: f64,
     #[serde(default, deserialize_with = "optional")]
-    number: Option<f64>,
+    pub(crate) number: Option<f64>,
     #[serde(default, deserialize_with = "optional")]
-    sha: Option<String>,
+    pub(crate) sha: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    author: Option<String>,
+    pub(crate) author: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    state: Option<String>,
+    pub(crate) state: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    checks: Option<String>,
+    pub(crate) checks: Option<String>,
 }
 
 /// TS: github.ts:1328 linksOf. The issue's newest links by creation, by `by_issueId` desc, then by `at`.
-fn links_of(r: &Read, issue: &str) -> AppResult<Vec<Link>> {
+pub(crate) fn links_of(r: &Read, issue: &str) -> AppResult<Vec<Link>> {
     let range = Index::get(Table::GithubLinks, "by_issueId")?.eq("issueId", issue);
     // The issue's proof covers each of its links.
     let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };

@@ -52,6 +52,19 @@ pub(crate) fn retired_keys(r: &Read, workspace_id: &str) -> AppResult<Vec<Doc>> 
     retired_in(r, workspace_id, None, 1000)
 }
 
+/// `hadKey`: whether a key names this project, as its key now or one it used to have.
+// TS: hub/convex/lib/projectKeys.ts:24-33
+pub(crate) fn had_key(r: &Read, project: &Doc, key: &str) -> AppResult<bool> {
+    let upper = key.to_uppercase();
+    if str_of(project, "key").to_uppercase() == upper {
+        return Ok(true);
+    }
+    let range = Index::get(Table::RetiredKeys, "by_projectId_and_key")?
+        .eq("projectId", str_of(project, "_id"))
+        .eq("key", upper);
+    Ok(!take(r.walk(&range, Order::Asc, None)?, 1, |_| true).is_empty())
+}
+
 /// `projectsWithKey`: the projects that have a key now or, when none has it, the ones that used to (KOB-123): VAL-12
 /// still names Vale's issue after Vale became VLE.
 // TS: hub/convex/lib/projectKeys.ts:36
