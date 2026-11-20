@@ -35,7 +35,8 @@ function SelectTrigger({
       {...props}
     >
       {children}
-      <SelectPrimitive.Icon render={<ChevronDownIcon className="pointer-events-none size-4 text-muted-foreground" />} />
+      {/* Base UI puts a ▼ inside its icon by default: inside the chevron it read as part of the choice's text. */}
+      <SelectPrimitive.Icon render={<ChevronDownIcon className="pointer-events-none size-4 text-muted-foreground" />}>{null}</SelectPrimitive.Icon>
     </SelectPrimitive.Trigger>
   );
 }
