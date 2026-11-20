@@ -22,6 +22,8 @@ pub(crate) use page::{page_for, PageArgs};
 pub(crate) mod search;
 mod transfer;
 pub(crate) use transfer::{export_page_for, import_document_for, ImportArgs};
+#[cfg(test)]
+pub(crate) use transfer::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
@@ -64,7 +66,7 @@ pub(crate) struct KnowledgeCaller {
     pub mcp_token_hash: Option<String>,
 }
 
-/// TS: hub/convex/knowledge.ts:97 memberFor. `record` is the actual final Write, never a cast.
+/// TS: hub/convex/knowledge.ts:96 memberFor. `record` is the actual final Write, never a cast.
 fn member_for(
     ctx: &Ctx,
     r: &Read,
