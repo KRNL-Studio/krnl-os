@@ -1,0 +1,259 @@
+//! The route table tests answer from, and the real client against TLS servers on this machine,
+//! with the certificate link previews test with (functions/link_preview/fetch/tests.rs): an
+//! authority and a certificate for `preview.example` made for tests alone.
+
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use serde_json::json;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+use super::*;
+
+const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const CA: &[u8] = include_bytes!("../functions/link_preview/fetch/test-ca.pem");
+const LEAF: &[u8] = include_bytes!("../functions/link_preview/fetch/test-leaf.pem");
+const LEAF_KEY: &[u8] = include_bytes!("../functions/link_preview/fetch/test-leaf.key");
+const SECOND: Duration = Duration::from_secs(1);
+
+#[test]
+fn the_first_route_that_starts_the_key_answers_and_every_request_is_kept() {
+    let outbound = Outbound::default();
+    let routes = outbound.route(
+        Routes::new()
+            .json("GET https://api.github.com/repositories/501", json!({ "id": 501 }))
+            .on("POST https://changes.example/", |request| {
+                Ok(Response::of_json(201, &json!({ "got": request.text() })))
+            })
+            .on("GET https://docs.google.com/", |_| Err(Failure::Timeout))
+            .json("GET https://api.github.com/", json!({ "message": "the later, shorter route" })),
+    );
+    let get = |url: &str| outbound.send(&Request::new("GET", url, SECOND));
+
+    let repo = get("https://api.github.com/repositories/501?page=2").unwrap();
+    assert_eq!((repo.status, repo.json()), (200, Some(json!({ "id": 501 }))));
+    assert_eq!(repo.header("Content-Type").as_deref(), Some("application/json"));
+    assert_eq!(
+        get("https://api.github.com/repositories/5").unwrap().json().unwrap()["message"],
+        "the later, shorter route"
+    );
+    let posted = outbound
+        .send(
+            &Request::new("POST", "https://changes.example/api", SECOND).header("Authorization", "Bearer t").body("{}"),
+        )
+        .unwrap();
+    assert_eq!((posted.status, posted.ok()), (201, true));
+    assert_eq!(posted.json(), Some(json!({ "got": "{}" })));
+    assert_eq!(get("https://docs.google.com/spreadsheets/d/x/htmlview").unwrap_err(), Failure::Timeout);
+    // TS: tests/helpers/provisioning.ts:59, a request no route takes.
+    assert_eq!(
+        get("https://elsewhere.example/").unwrap_err(),
+        Failure::Network("The test closed the network: GET https://elsewhere.example/".into())
+    );
+    assert_eq!(
+        routes.keys(),
+        [
+            "GET https://api.github.com/repositories/501?page=2",
+            "GET https://api.github.com/repositories/5",
+            "POST https://changes.example/api",
+            "GET https://docs.google.com/spreadsheets/d/x/htmlview",
+            "GET https://elsewhere.example/",
+        ]
+    );
+    assert_eq!(routes.seen()[2].header_value("authorization"), Some("Bearer t"));
+    assert_eq!(routes.seen()[2].text(), "{}");
+}
+
+#[test]
+fn a_route_keyed_with_nothing_takes_every_request() {
+    let outbound = Outbound::default();
+    // fakeGitHub's answer to a path it has no route for (github.test.ts:39).
+    outbound.route(Routes::new().on("", |_| Ok(Response::new(404, r#"{"message":"Not Found"}"#))));
+    let answer = outbound.send(&Request::new("DELETE", "https://api.github.com/x", SECOND)).unwrap();
+    assert_eq!((answer.status, answer.ok(), answer.text()), (404, false, r#"{"message":"Not Found"}"#.into()));
+}
+
+#[test]
+fn the_configuration_a_test_sets_is_all_there_is() {
+    let outbound = Outbound::default();
+    outbound.set_env(&[("GITHUB_APP_ID", "123"), ("GITHUB_APP_SLUG", "")]);
+    assert_eq!(outbound.env("GITHUB_APP_ID").as_deref(), Some("123"));
+    assert_eq!(outbound.env("GITHUB_APP_SLUG").as_deref(), Some(""));
+    assert_eq!(outbound.env("PATH"), None);
+    outbound.set_env(&[]);
+    assert_eq!(outbound.env("GITHUB_APP_ID"), None);
+}
+
+#[test]
+fn an_answer_reads_as_fetch_reads_it() {
+    let answer = Response::new(302, b"\xEF\xBB\xBF{\"a\":1}".to_vec())
+        .with_header("Location", "https://docs.google.com/x")
+        .with_header("set-cookie", "a=1")
+        .with_header("Set-Cookie", "b=2");
+    assert!(answer.is_redirect() && !answer.ok());
+    assert_eq!(answer.header("location").as_deref(), Some("https://docs.google.com/x"));
+    assert_eq!(answer.header("set-cookie").as_deref(), Some("a=1, b=2"));
+    assert_eq!(answer.header("etag"), None);
+    assert_eq!(answer.json(), Some(json!({ "a": 1 })));
+    assert_eq!(Response::new(200, b"not json\xFF".to_vec()).text(), "not json\u{FFFD}");
+    assert_eq!(Response::new(200, "not json").json(), None);
+    assert!(!Response::new(304, "").is_redirect());
+}
+
+/// A TLS server on this machine with the test certificate. It reads one request, headers and
+/// body, answers it with `answer` after `pause`, and gives back what it read.
+fn serve(answer: Vec<u8>, pause: Duration) -> (u16, JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind((HERE, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let chain = vec![CertificateDer::from_pem_slice(LEAF).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(LEAF_KEY).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(config)).unwrap(), socket);
+        let got = request_of(&mut tls);
+        std::thread::sleep(pause);
+        let _ = tls.write_all(&answer);
+        let _ = tls.flush();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(Shutdown::Write);
+        got
+    });
+    (port, server)
+}
+
+/// What a client sent: its headers, and as much body as its content-length says.
+fn request_of(socket: &mut impl std::io::Read) -> Vec<u8> {
+    let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+    let ended = |got: &[u8]| {
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+        (got.len() >= end + 4 + length).then_some(())
+    };
+    while ended(&got).is_none() {
+        match socket.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    got
+}
+
+fn trusting_the_test_ca() -> TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(CA).unwrap()).unwrap();
+    tls(roots)
+}
+
+/// `request` sent to the server on `port`, whatever its host resolves to, trusting `tls`.
+fn sent(request: &Request, port: u16, tls: TlsConnector) -> Result<Response, Failure> {
+    run(request.timeout, async {
+        let url = target(request)?;
+        let tcp = TcpStream::connect((HERE, port)).await.map_err(failed)?;
+        exchange(tcp, &url, request, &tls).await
+    })
+}
+
+#[test]
+fn a_request_goes_out_as_fetch_sends_it_and_its_answer_comes_back_whole() {
+    let (port, server) = serve(
+        b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\nx-two: a\r\nx-two: b\r\ncontent-length: 11\r\n\r\n{\"ok\":true}".to_vec(),
+        Duration::ZERO,
+    );
+    let request = Request::new("POST", &format!("https://preview.example:{port}/api/command?x=1#not-sent"), SECOND)
+        .header("Content-Type", "application/json")
+        .header("user-agent", "KRNL-OS")
+        .body(r#"{"command":"workspace.get"}"#);
+    let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
+    assert_eq!(answer.status, 201);
+    assert_eq!(answer.json(), Some(json!({ "ok": true })));
+    assert_eq!(answer.header("x-two").as_deref(), Some("a, b"));
+    let got = String::from_utf8(server.join().unwrap()).unwrap();
+    assert_eq!(
+        got,
+        format!(
+            "POST /api/command?x=1 HTTP/1.1\r\nhost: preview.example:{port}\r\ncontent-type: application/json\r\n\
+             user-agent: KRNL-OS\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\n\
+             content-length: 27\r\n\r\n{{\"command\":\"workspace.get\"}}"
+        )
+    );
+
+    // A POST with no body says so, as fetch does.
+    let (port, server) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec(), Duration::ZERO);
+    let request =
+        Request::new("POST", &format!("https://preview.example:{port}/app/installations/7/access_tokens"), SECOND);
+    assert_eq!(sent(&request, port, trusting_the_test_ca()).unwrap().text(), "{}");
+    let got = String::from_utf8(server.join().unwrap()).unwrap();
+    assert!(got.ends_with("\r\nuser-agent: node\r\ncontent-length: 0\r\n\r\n"), "{got}");
+}
+
+#[test]
+fn a_redirect_comes_back_as_it_is() {
+    let (port, server) = serve(
+        b"HTTP/1.1 302 Found\r\nlocation: https://accounts.google.com/ServiceLogin\r\ncontent-length: 0\r\n\r\n"
+            .to_vec(),
+        Duration::ZERO,
+    );
+    let request = Request::new("GET", &format!("https://preview.example:{port}/spreadsheets/d/x/htmlview"), SECOND);
+    let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
+    assert!(answer.is_redirect());
+    assert_eq!(answer.header("location").as_deref(), Some("https://accounts.google.com/ServiceLogin"));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_body_past_the_limit_is_a_failure_and_one_at_it_is_not() {
+    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789".to_vec();
+    let (port, server) = serve(answer.clone(), Duration::ZERO);
+    let request = Request::new("GET", &format!("https://preview.example:{port}/"), SECOND).limit(9);
+    assert_eq!(sent(&request, port, trusting_the_test_ca()).unwrap_err(), Failure::TooLarge);
+    server.join().unwrap();
+    let (port, server) = serve(answer, Duration::ZERO);
+    let request = Request::new("GET", &format!("https://preview.example:{port}/"), SECOND).limit(10);
+    assert_eq!(sent(&request, port, trusting_the_test_ca()).unwrap().text(), "0123456789");
+    server.join().unwrap();
+    assert_eq!(Request::new("GET", "https://x.example/", SECOND).limit, MAX_BODY);
+}
+
+#[test]
+fn an_answer_too_slow_to_come_is_a_timeout() {
+    let (port, server) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec(), Duration::from_millis(1500));
+    let request = Request::new("GET", &format!("https://preview.example:{port}/"), Duration::from_millis(300));
+    let started = Instant::now();
+    assert_eq!(sent(&request, port, trusting_the_test_ca()).unwrap_err(), Failure::Timeout);
+    assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+    server.join().unwrap();
+}
+
+#[test]
+fn only_https_to_a_certificate_mozilla_trusts_is_sent() {
+    // The test authority is not one of Mozilla's roots.
+    let (port, server) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec(), Duration::ZERO);
+    let request = Request::new("GET", &format!("https://preview.example:{port}/"), SECOND);
+    assert!(matches!(sent(&request, port, TLS.clone()), Err(Failure::Network(_))));
+    drop(server);
+    // Nor a certificate for another name.
+    let (port, server) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec(), Duration::ZERO);
+    let request = Request::new("GET", &format!("https://other.example:{port}/"), SECOND);
+    assert!(matches!(sent(&request, port, trusting_the_test_ca()), Err(Failure::Network(_))));
+    drop(server);
+    for url in ["http://preview.example/", "not a url"] {
+        assert!(
+            matches!(Outbound::default().send(&Request::new("GET", url, SECOND)), Err(Failure::Network(_))),
+            "{url}"
+        );
+    }
+}

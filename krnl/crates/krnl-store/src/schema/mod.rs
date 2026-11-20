@@ -96,6 +96,7 @@ mod device_sign_ins;
 mod devmode;
 mod docs;
 mod files_access;
+mod github;
 mod history;
 mod import;
 pub use import::{kept_field, KEPT_FIELDS};
@@ -177,6 +178,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &database_forms::SCHEMA,
     &database_imports::SCHEMA,
     &issues::SCHEMA,
+    &github::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,
     &issue_moves::SCHEMA,

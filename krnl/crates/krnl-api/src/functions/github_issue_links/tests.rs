@@ -1,10 +1,9 @@
-//! Partial read mappings only. Retained fixtures do not exercise webhook production, automation,
+//! Partial read mappings only. Rows put in the table do not exercise webhook production, automation,
 //! issue imports, check-suite aggregation or delivery deduplication in github.test.ts.
 
-use krnl_core::id::new_id_numbered;
-use krnl_core::parents::number_of;
 use krnl_core::{new_id, AppError};
-use krnl_store::rusqlite::params;
+
+use super::super::fields;
 
 use super::*;
 use crate::functions::world::{person, World};
@@ -21,29 +20,17 @@ fn read(w: &World, who: &Identity, issue: &str) -> Value {
     w.ok(who, "github:issueLinks", json!({ "issueId": issue }))
 }
 
-fn raw(w: &World, id: &str, table: &str, created: f64, doc: &str, stamp: &str) {
-    w.app
-        .store
-        .write(|w| {
-            w.conn().execute(
-                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
-                params![id, table, created, doc, stamp],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn seed(w: &World, project: &str, issue: &str, stamp: &str, created: f64, at: f64, patch: Value) -> String {
-    let id = new_id_numbered(number_of(TABLE).unwrap());
+/// A link in the table, made at `created`.
+fn seed(w: &World, project: &str, issue: &str, created: f64, at: f64, patch: Value) -> String {
+    let id = new_id(Table::GithubLinks);
     let mut doc = json!({
         "workspaceId": w.ws, "projectId": project, "issueId": issue, "repoId": 73,
         "kind": "pull", "repo": "krnl/atlas", "title": "Add webhooks",
         "url": "https://example.test/pull/9", "at": at,
-        "private": "retained-only", "pullId": 81,
+        "private": "stored-only", "pullId": 81,
     });
     doc.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-    raw(w, &id, TABLE, created, &doc.to_string(), stamp);
+    w.app.store.write(|write| write.insert_moved(Table::GithubLinks, &id, created, fields(doc))).unwrap();
     id
 }
 
@@ -51,12 +38,13 @@ fn ids(rows: &Value) -> Vec<String> {
     rows.as_array().unwrap().iter().map(|row| row["_id"].as_str().unwrap().into()).collect()
 }
 
-// Keep raw rows, file bytes, queued jobs and the change log in the read-only assertion.
+// Keep the links, kept rows, file bytes, queued jobs and the change log in the read-only assertion.
 fn snapshot(w: &World) -> Vec<Vec<Vec<String>>> {
     w.app
         .store
         .read(|r| {
             [
+                "select id, created, doc from githubLinks order by id",
                 "select id, tbl, created, doc, workspaceId from importedRows order by id",
                 "select * from importedFiles order by id",
                 "select * from _scheduled_functions order by id",
@@ -108,7 +96,6 @@ fn pull_commit_and_imported_issue_projections_omit_stored_private_and_absent_opt
         &w,
         &project,
         &issue,
-        &w.ws,
         1.0,
         30.0,
         json!({
@@ -119,14 +106,13 @@ fn pull_commit_and_imported_issue_projections_omit_stored_private_and_absent_opt
         &w,
         &project,
         &issue,
-        &w.ws,
         2.0,
         20.0,
         json!({
             "kind": "commit", "sha": "c1", "title": "ATL-2: draft the changelog", "author": "priya",
         }),
     );
-    let imported = seed(&w, &project, &issue, &w.ws, 3.0, 10.0, json!({ "kind": "issue", "number": 3 }));
+    let imported = seed(&w, &project, &issue, 3.0, 10.0, json!({ "kind": "issue", "number": 3 }));
     let result = read(&w, &w.owner, &issue);
     assert_eq!(
         result,
@@ -136,25 +122,12 @@ fn pull_commit_and_imported_issue_projections_omit_stored_private_and_absent_opt
             { "_id": imported, "kind": "issue", "repo": "krnl/atlas", "number": 3, "title": "Add webhooks", "url": "https://example.test/pull/9", "at": 10 },
         ])
     );
-    // These are successive retained snapshots, not evidence of the missing check-suite producer.
+    // These are successive stored snapshots, not evidence of the missing check-suite producer.
     for checks in ["pending", "success", "failure"] {
-        w.app
-            .store
-            .write(|w| {
-                Ok(w.conn().execute(
-                    "update importedRows set doc = json_set(doc, '$.checks', ?1) where id = ?2",
-                    [checks, &pull],
-                )?)
-            })
-            .unwrap();
+        w.patch(Table::GithubLinks, &pull, json!({ "checks": checks }));
         assert_eq!(read(&w, &w.owner, &issue)[0]["checks"], checks);
     }
-    w.app
-        .store
-        .write(|w| {
-            Ok(w.conn().execute("update importedRows set doc = json_remove(doc, '$.checks') where id = ?1", [&pull])?)
-        })
-        .unwrap();
+    w.patch(Table::GithubLinks, &pull, json!({ "checks": null }));
     assert!(read(&w, &w.owner, &issue)[0].get("checks").is_none());
 }
 
@@ -164,7 +137,7 @@ fn newest_fifty_by_creation_are_selected_before_at_sort_and_equal_at_is_stable()
     let mut expected = Vec::new();
     for n in 0..55 {
         let at = if n < 5 { 10_000.0 } else { (n % 3) as f64 };
-        let id = seed(&w, &project, &issue, &w.ws, n as f64, at, json!({}));
+        let id = seed(&w, &project, &issue, n as f64, at, json!({}));
         if n >= 5 {
             expected.push((id, at));
         }
@@ -181,30 +154,19 @@ fn newest_fifty_by_creation_are_selected_before_at_sort_and_equal_at_is_stable()
 #[test]
 fn equal_creation_and_at_keep_descending_id_order() {
     let (w, project, issue) = world("github-links-ties");
-    let mut expected: Vec<_> = (0..3).map(|_| seed(&w, &project, &issue, &w.ws, 3.125, 0.0, json!({}))).collect();
+    let mut expected: Vec<_> = (0..3).map(|_| seed(&w, &project, &issue, 3.125, 0.0, json!({}))).collect();
     expected.sort_by(|a, b| b.cmp(a));
     assert_eq!(ids(&read(&w, &w.owner, &issue)), expected);
 }
 
-// Kept links are found by their workspace stamp and their issueId, as the TS finds them by issueId.
+// Links are found by their issueId, as the TS finds them, before the limit.
 #[test]
-fn workspace_stamp_and_exact_issue_filter_before_the_limit_and_reads_write_nothing() {
+fn exact_issue_filter_before_the_limit_and_reads_write_nothing() {
     let (w, project, issue) = world("github-links-owners");
-    let own = seed(&w, &project, &issue, &w.ws, 1.0, 1.0, json!({}));
-    let foreign = new_id(Table::Workspaces);
+    let own = seed(&w, &project, &issue, 1.0, 1.0, json!({}));
     for n in 0..55 {
-        seed(&w, &project, &issue, &foreign, n as f64 + 2.0, 999.0, json!({}));
-        seed(&w, &project, &new_id(Table::Issues), &w.ws, n as f64 + 2.0, 999.0, json!({}));
+        seed(&w, &project, &new_id(Table::Issues), n as f64 + 2.0, 999.0, json!({}));
     }
-    raw(&w, "malformed", "unported", 1000.0, "not json", &w.ws);
-    raw(
-        &w,
-        "wrong-table",
-        "changelogEntries",
-        1000.0,
-        &json!({ "workspaceId": w.ws, "issueId": issue }).to_string(),
-        &w.ws,
-    );
     w.app.store.write(|write| {
         write.conn().execute("insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values ('kept-file', ?1, 'text/plain', 3, 'fixture', X'010203')", [&w.ws])?;
         Ok(())
@@ -217,9 +179,9 @@ fn workspace_stamp_and_exact_issue_filter_before_the_limit_and_reads_write_nothi
 
 // TS: github.test.ts:596-603, foreign-reader assertion only; local controls cover folder/project access.
 #[test]
-fn current_folder_project_and_membership_gate_retained_links() {
+fn current_folder_project_and_membership_gate_links() {
     let (w, project, issue) = world("github-links-access");
-    seed(&w, &project, &issue, &w.ws, 1.0, 1.0, json!({}));
+    seed(&w, &project, &issue, 1.0, 1.0, json!({}));
     assert_eq!(read(&w, &person("unsigned"), &issue), json!([]));
     let foreign = person("foreign");
     w.put(Table::Users, json!({ "tokenIdentifier": foreign.token_identifier, "name": "Foreign" }));
@@ -247,7 +209,7 @@ fn current_folder_project_and_membership_gate_retained_links() {
 #[test]
 fn moved_issue_keeps_historical_project_links_without_a_connected_repository() {
     let (w, old, issue) = world("github-links-moved");
-    let link = seed(&w, &old, &issue, &w.ws, 1.0, 1.0, json!({}));
+    let link = seed(&w, &old, &issue, 1.0, 1.0, json!({}));
     let destination = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Destination" }));
     w.patch(Table::Issues, &issue, json!({ "projectId": destination }));
     w.patch(Table::Projects, &old, json!({ "deletingAt": 1 }));
@@ -283,9 +245,9 @@ fn argument_validation_precedes_access_and_browser_values_do_not_panic() {
 }
 
 #[test]
-fn missing_optional_fields_and_malformed_retained_rows_do_not_panic() {
+fn missing_optional_fields_and_malformed_rows_do_not_panic() {
     let (w, project, issue) = world("github-links-malformed");
-    let link = seed(&w, &project, &issue, &w.ws, 1.0, 1.0, json!({}));
+    let link = seed(&w, &project, &issue, 1.0, 1.0, json!({}));
     assert_eq!(
         read(&w, &w.owner, &issue),
         json!([{
@@ -304,27 +266,14 @@ fn missing_optional_fields_and_malformed_retained_rows_do_not_panic() {
         json!({ "branch": null }),
         json!({ "checks": null }),
     ] {
-        let id = seed(&w, &project, &issue, &w.ws, 2.0, 2.0, bad);
+        let id = seed(&w, &project, &issue, 2.0, 2.0, bad);
         assert!(matches!(
             w.call(&w.owner, "github:issueLinks", json!({ "issueId": issue })),
             Err(AppError::Internal(_))
         ));
-        // Unreadable callers still get [] before any malformed retained projection is read.
+        // Unreadable callers still get [] before any malformed projection is read.
         assert_eq!(read(&w, &person("unsigned"), &issue), json!([]));
-        w.app.store.write(|w| Ok(w.conn().execute("delete from importedRows where id = ?1", [&id])?)).unwrap();
+        w.app.store.write(|w| w.delete(Table::GithubLinks, &id).map(|_| ())).unwrap();
     }
-    raw(&w, "not-json", TABLE, 3.0, "not json", &w.ws);
     assert_eq!(ids(&read(&w, &w.owner, &issue)), [link]);
-    raw(
-        &w,
-        &new_id(Table::Issues),
-        TABLE,
-        4.0,
-        &json!({
-            "workspaceId": w.ws, "issueId": issue, "kind": "pull", "repo": "r", "title": "t", "url": "u", "at": 1,
-        })
-        .to_string(),
-        &w.ws,
-    );
-    assert!(matches!(w.call(&w.owner, "github:issueLinks", json!({ "issueId": issue })), Err(AppError::Internal(_))));
 }
