@@ -170,6 +170,30 @@ impl<'c> Read<'c> {
         Ok(Some(doc))
     }
 
+    /// Rows by id within one parent, in creation order. The read is pinned to that parent,
+    /// as it would be when walking all its rows.
+    pub fn get_by_ids(&self, table: Table, ids: &[Value], parent: (&str, &str)) -> Result<Vec<Doc>> {
+        let (key, value) = parent;
+        let pinned = track::note_range_read(self, table, &[(key.to_owned(), Value::from(value))])?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "select id, created, doc from {}
+             where id in (select value from json_each(?1) where type = 'text') and {} = ?2
+             order by created, id",
+            table.name(),
+            field(key),
+        ))?;
+        let mut rows = stmt.query((serde_json::to_string(ids)?, value))?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let doc = row_to_doc(row.get(0)?, row.get(1)?, &row.get::<_, String>(2)?)?;
+            if !pinned {
+                track::note_doc_read(self, table, &doc)?;
+            }
+            docs.push(doc);
+        }
+        Ok(docs)
+    }
+
     /// Rows whose fields equal `eq` (a null means the field is absent), walked in creation order
     /// from `after`. It is a `Walk`: the only way to a page of it is through an access check.
     pub fn scan<'r>(
