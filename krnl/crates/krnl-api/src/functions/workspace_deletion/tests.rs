@@ -85,7 +85,7 @@ fn end_runs_drains_queued_then_running_batches_with_one_time_and_preserves_other
     }
 }
 
-// TS: hub/convex/accountDeletion.ts:149-153 invokes membership-ending before endRuns.
+// TS: hub/convex/accountDeletion.ts:153-154 ends the membership before endRuns.
 #[test]
 fn end_runs_keeps_prior_membership_failure_tail_and_time() {
     let w = World::new("end-runs-member-first");
@@ -256,7 +256,10 @@ async fn owner_confirmation_real_os_proof_fourteen_days_and_other_owner_notifica
         "Only an owner can delete a workspace"
     );
     assert_eq!(ask(&w, "krnl").unwrap_err().to_string(), "Type the workspace name exactly as it is shown");
-    assert_eq!(ask(&w, "KRNL").unwrap_err().to_result()["errorData"]["code"], "reauth");
+    assert_eq!(
+        ask(&w, "KRNL").unwrap_err().to_result()["errorData"],
+        json!({ "code": "reauth", "message": crate::native_auth::REAUTH })
+    );
     assert_eq!(get(&w, Table::Workspaces, &w.ws).unwrap(), before);
     assert_eq!(w.app.store.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap(), 0);
     // A bound row of kind agent is not a human owner even if it has the owner role.
@@ -371,7 +374,7 @@ async fn closing_is_read_only_and_any_current_human_owner_can_cancel_without_pro
     assert_eq!(notices(&w, &w.me), told, "repeat cancel is silent");
 }
 
-// TS: hub/convex/workspaceDeletion.ts:54-74. First eligible project in stored order wins, then docs.
+// TS: hub/convex/workspaceDeletion.ts:52-72. First eligible project in stored order wins, then docs.
 #[tokio::test]
 async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans() {
     let w = native_world("workspace-links");
@@ -400,8 +403,8 @@ async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans
         })
         .unwrap();
     assert_eq!(
-        ask(&w, "KRNL").unwrap_err().to_result()["errorData"]["code"],
-        "reauth",
+        ask(&w, "KRNL").unwrap_err().to_result()["errorData"],
+        json!({ "code": "reauth", "message": crate::native_auth::REAUTH }),
         "proof precedes all link checks"
     );
     os_auth(&w).await;
@@ -663,7 +666,7 @@ async fn mutation_failures_roll_back_staged_schedule_jobs_notices_and_due_file_c
     assert!(get(&w, Table::Storage, &file).is_none());
 }
 
-// TS: hub/convex/workspaceDeletion.ts:29-38. The 50-owner cap is after role/removed filtering.
+// TS: hub/convex/workspaceDeletion.ts:32-38. The 50-owner cap is after role/removed filtering.
 #[tokio::test]
 async fn owner_notifications_keep_the_source_fifty_row_bound_and_notify_filters() {
     let w = native_world("workspace-owner-bound");
