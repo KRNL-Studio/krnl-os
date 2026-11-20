@@ -1,7 +1,7 @@
 //! Product docs: a project's link to its product in what's true? (TS: hub/convex/whatsTrue.ts, lib/whatsTrue.ts).
 //!
 //! Here, the Docs page's loading read. The library (seal, the one way to call what's true?, the commands KRNL OS
-//! may send) is `lib`; the public actions are `actions`.
+//! may send) is `lib`; the public actions are `actions`; the docs tools agents call are `agent`.
 //!
 //! The desktop holds no sealing key and has no provisioning (krnl/DECISIONS.md, 20 Nov 2026): `available` is
 //! false and `provisioning` null for everyone, including admins, as the TS answers with
@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 mod actions;
+pub(super) mod agent;
 mod lib;
 #[cfg(test)]
 mod standin;

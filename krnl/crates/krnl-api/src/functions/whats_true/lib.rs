@@ -378,7 +378,6 @@ pub(crate) fn remote(
 
 /// TS: lib/whatsTrue.ts:217-235 DOCS_TOOLS. Each docs tool, the command it sends with the project's token, and
 /// the arguments it passes on. Nothing else in what an agent sends reaches what's true?.
-#[cfg_attr(not(test), allow(dead_code, reason = "the docs tools (W4) are not wired to the agent API yet"))]
 pub(crate) const DOCS_TOOLS: [(&str, &str, &[&str]); 6] = [
     ("docs_list", "docs.list", &["tier", "status"]),
     ("docs_get", "docs.get", &["docId"]),
@@ -389,13 +388,11 @@ pub(crate) const DOCS_TOOLS: [(&str, &str, &[&str]); 6] = [
 ];
 
 /// TS: lib/whatsTrue.ts:215 only. The arguments of `a` a tool takes, those it was given (a null too).
-#[cfg_attr(not(test), allow(dead_code, reason = "the docs tools (W4) are not wired to the agent API yet"))]
 pub(crate) fn only(a: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     keys.iter().filter_map(|k| a.get(*k).map(|v| ((*k).to_owned(), v.clone()))).collect()
 }
 
 /// TS: lib/whatsTrue.ts:228-232, facts_get's answer. One fact by its key, or all of them.
-#[cfg_attr(not(test), allow(dead_code, reason = "the docs tools (W4) are not wired to the agent API yet"))]
 pub(crate) fn facts_answer(data: Value, a: &Map<String, Value>) -> AppResult<Value> {
     let Some(key) = a.get("key").and_then(Value::as_str) else { return Ok(data) };
     let thrown = || AppError::Internal(anyhow::anyhow!("what's true? listed facts that do not read"));
