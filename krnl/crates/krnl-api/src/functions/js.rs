@@ -60,7 +60,7 @@ pub fn date_parse(source: &str) -> f64 {
     use std::sync::OnceLock;
     static ISO: OnceLock<regex::Regex> = OnceLock::new();
     let re = ISO.get_or_init(|| regex::Regex::new(
-        r"^([0-9]{4}|[+-][0-9]{6})-([0-9]{2})-([0-9]{2})(?:[Tt]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))?|[Zz])?$"
+        r"^([0-9]{4}|[+-][0-9]{6})-([0-9]{2})-([0-9]{2})(?:[Tt]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(?:([Zz])|([+-])([0-9]{2}):?([0-9]{2}))?|[Zz])?$"
     ).unwrap());
     let Some(c) = re.captures(source) else { return f64::NAN };
     if &c[1] == "-000000" {
