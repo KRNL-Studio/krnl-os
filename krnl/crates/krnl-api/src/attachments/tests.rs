@@ -671,7 +671,7 @@ async fn device_credentials_preserve_current_access_and_revocation() {
     w.patch(Table::ApiKeys, &key_id, json!({"revoked":true}));
     assert_eq!(device_send("POST", &finish_path(&s), Some(key(&s)), b"").await.unwrap().status(), 403);
     assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.status, 403);
-    // Existing MCP resolver is reused; native mcpResource is still unported, so no successful OAuth claim.
+    // The MCP resolver is reused: an OAuth token that names no live connection claims nothing.
     assert_eq!(
         send(
             &w.app,
@@ -718,27 +718,21 @@ async fn run_uploads_keep_the_current_starter_seal_and_refuse_chat_runs() {
     }
 }
 
-// TS: hub/server/files.test.ts:431 lets an MCP connection's write grant start an upload. The core
-// has no public MCP address yet, so mcpResource is unported (KOB-325) and any atlas_mcp_ token fails
-// the start with 500, leaving nothing behind.
+// TS: hub/server/files.test.ts:431-451, the upload half: a read-only grant cannot start an upload, a write
+// grant can, and a revoked one cannot.
 #[tokio::test]
-async fn an_mcp_connection_cannot_upload_until_mcp_resource_is_ported() {
+async fn an_mcp_connection_starts_an_upload_with_a_write_grant_until_it_is_revoked() {
     let w = World::new("attachment-mcp-resource");
     let d = doc(&w);
     let raw = "atlas_mcp_attachment_access";
     let user = w.app.store.read(|r| Ok(r.get(Table::Members, &w.me)?.unwrap()["userId"].clone())).unwrap();
-    let grant=w.put(Table::McpGrants,json!({"workspaceId":w.ws,"memberId":w.me,"userId":user,"scope":"write","resource":"https://atlas.test/api/mcp"}));
-    w.put(Table::McpTokens,json!({"grantId":grant,"kind":"access","tokenHash":digest(raw.as_bytes()),"expiresAt":crate::functions::now_ms()+60000.0}));
-    let got = send(
-        &w.app,
-        "POST",
-        "/api/attachments/start",
-        Some(raw),
-        None,
-        start_body(&d, b"oauth").to_string().as_bytes(),
-    )
-    .await;
-    assert_eq!(got.error(), (500, "Attachment request failed".into()));
+    let grant=w.put(Table::McpGrants,json!({"clientId":"test-client","workspaceId":w.ws,"memberId":w.me,"userId":user,"scope":"read","resource":"https://atlas.test/api/mcp","createdAt":crate::functions::now_ms()}));
+    w.put(Table::McpTokens,json!({"grantId":grant,"kind":"access","tokenHash":digest(raw.as_bytes()),"expiresAt":crate::functions::now_ms()+60000.0,"family":"test-family"}));
+    let body = start_body(&d, b"oauth").to_string();
+    assert_eq!(send(&w.app, "POST", "/api/attachments/start", Some(raw), None, body.as_bytes()).await.status, 403);
     assert_eq!(count(&w.app, "fileUploads"), 0);
-    assert_eq!(count(&w.app, "fileChunks"), 0);
+    w.patch(Table::McpGrants, &grant, json!({"scope":"write"}));
+    assert_eq!(send(&w.app, "POST", "/api/attachments/start", Some(raw), None, body.as_bytes()).await.status, 200);
+    w.patch(Table::McpGrants, &grant, json!({"revokedAt":crate::functions::now_ms()}));
+    assert_eq!(send(&w.app, "POST", "/api/attachments/start", Some(raw), None, body.as_bytes()).await.status, 403);
 }

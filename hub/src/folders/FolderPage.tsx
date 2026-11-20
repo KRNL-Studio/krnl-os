@@ -18,7 +18,7 @@ import { NewChannel } from '@/chat/ChatPage';
 import { errorText } from '@/lib/errors';
 import { FolderLock, FolderMenu, FolderNameDialog, FolderPicker } from './FolderUI';
 import { dragProps, useCanOrganise, useFileItem, useFolders, type ItemKind } from './model';
-import { useChecked, useEscapeClears } from '@/lib/selection';
+import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 
@@ -184,7 +184,7 @@ export function FolderPage() {
                           {isDatabase ? (
                             <>
                               <span className="rounded-sm border px-1.5 py-px">Database</span>
-                              <span>{(i.rowCount ?? 0).toLocaleString('en-IN')} rows</span>
+                              <span>{plural(i.rowCount ?? 0, 'row')}</span>
                             </>
                           ) : (
                             <>

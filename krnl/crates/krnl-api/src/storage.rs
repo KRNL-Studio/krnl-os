@@ -406,10 +406,11 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
     let now = now_ms();
     let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
     if read_here {
-        // Files the importer kept aside are `_storage` rows on today's backend; here their sizes are
-        // in `importedFiles`, one row each, and their kept rows are not in `_storage`.
+        // Kept files already count through importedFiles. A synced _storage row can overlap
+        // before move-in, and it can arrive one field at a time.
         let stored = w.conn().query_row(
-            "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage)
+            "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage s
+                     where not exists (select 1 from importedFiles f where f.id = s.id))
              + (select coalesce(sum(size), 0) from importedFiles)",
             [],
             |r| r.get(0),
@@ -436,9 +437,11 @@ fn gb(bytes: u64) -> String {
 // TS: hub/server/blobs.ts:248
 pub fn reserve_quota(w: &Write, workspace_id: &str, bytes: u64, quota_bytes: u64, except_upload: &str) -> Result<()> {
     // The store's single writer serialises both stored bytes and pending reservations. Kept imported
-    // files count as the workspace's `_storage` rows do on today's backend.
+    // files count as the workspace's `_storage` rows do on today's backend, once per file ID.
     let stored: u64 = w.conn().query_row(
-        "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1)
+        "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0)
+                 from _storage s where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1
+                 and not exists (select 1 from importedFiles f where f.id = s.id))
          + (select coalesce(sum(size), 0) from importedFiles where workspaceId = ?1)",
         [workspace_id],
         |r| r.get(0),
@@ -472,6 +475,48 @@ pub fn reserve_storage(
     reserve_quota(w, workspace_id, bytes, limits.quota_bytes, except_upload)?;
     if except_upload.is_empty() {
         reserve_ceiling(w, app, bytes, limits.ceiling_bytes)?;
+    }
+    Ok(())
+}
+
+/// Moves the bytes of a file krnl-import kept aside (`importedFiles`) into `fileChunks` under `path`, a
+/// slice of `ATTACHMENT_CHUNK_BYTES` a chunk, and records it with the id and creation time it came with
+/// (file_move_in.rs). An empty file gets one empty chunk, as `put_bytes` writes it. Nothing is reserved:
+/// the bytes count for the workspace already, through `importedFiles` (D10).
+pub(crate) fn promote_imported(
+    w: &Write,
+    id: &str,
+    size: u64,
+    path: &str,
+    created: f64,
+    meta: krnl_store::Doc,
+) -> Result<()> {
+    copy_imported(w, id, size, path)?;
+    w.insert_moved(Table::Storage, id, created, meta)
+}
+
+/// Copies the bytes of kept file `id` into `fileChunks` under `path`, as `promote_imported` does, for a
+/// row that is here already.
+pub(crate) fn copy_imported(w: &Write, id: &str, size: u64, path: &str) -> Result<()> {
+    if size == 0 {
+        return put_bytes(w, path, &[]);
+    }
+    let mut stmt = w.conn().prepare_cached(
+        "insert into fileChunks (id, n, bytes) select ?1, ?2, substr(content, ?3, ?4) from importedFiles where id = ?5",
+    )?;
+    let mut at = 0u64;
+    let mut n = 0i64;
+    loop {
+        let length = (size - at).min(ATTACHMENT_CHUNK_BYTES as u64);
+        anyhow::ensure!(
+            stmt.execute(params![path, n, i64::try_from(at + 1)?, i64::try_from(length)?, id])? == 1,
+            "Imported bytes disappeared"
+        );
+        at += length;
+        if at == size {
+            break;
+        }
+        n += 1;
     }
     Ok(())
 }
@@ -1368,6 +1413,48 @@ mod tests {
         assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 100)).unwrap_err().to_string(), STORAGE_FULL);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = 0;
         app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+    }
+
+    // TS: hub/server/blobs.ts:223,248. Desktop sync can temporarily store metadata beside a kept file.
+    #[test]
+    fn storage_counts_a_sync_first_file_once_before_and_after_move_in() {
+        let test = app("imported-sync-quota");
+        let app = &test.app;
+        let id = krnl_core::new_id(Table::Storage);
+        let ws = "workspace";
+        app.store
+            .write(|w| {
+                w.conn().execute(
+                    "insert into importedFiles(id,workspaceId,contentType,size,sha256,content)
+                 values(?1,?2,'text/plain',6,'',x'010203040506')",
+                    params![id, ws],
+                )?;
+                w.insert_moved(
+                    Table::Storage,
+                    &id,
+                    1.0,
+                    json!({"workspaceId": ws, "path": "synced", "size": 6}).as_object().unwrap().clone(),
+                )?;
+                // The size alone cannot be used to deduplicate two different files.
+                w.insert(
+                    Table::Storage,
+                    json!({"workspaceId": ws, "path": "different", "size": 6}).as_object().unwrap().clone(),
+                )?;
+                reserve_quota(w, ws, 0, 12, "")?;
+                assert!(reserve_quota(w, ws, 1, 12, "").is_err());
+                reserve_ceiling(w, app, 0, 12)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 12);
+        app.store
+            .write(|w| {
+                copy_imported(w, &id, 6, "synced")?;
+                w.conn().execute("delete from importedFiles where id = ?1", [&id])?;
+                reserve_storage(w, app, ws, 1, "", Limits { quota_bytes: 13, ceiling_bytes: 13 })?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     // TS: hub/server/files.test.ts:395. Prove final bytes/metadata were staged before forcing rollback.

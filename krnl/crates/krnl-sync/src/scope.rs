@@ -52,6 +52,11 @@ impl Scope {
             | Table::DocRevisions
             | Table::DocUpdates
             | Table::Docs => Some(Scope::Docs),
+            // A project's what's true? link travels with the project (D9).
+            Table::WhatsTrueLinks => Some(Scope::Workspace),
+            // The events what's true? sent stay on the device that took them (D9); the issues they
+            // opened and moved travel as changes of their own.
+            Table::WhatsTrueEvents => None,
             // A stored file's row. Its bytes (`fileChunks`) do not travel yet: KOB-349.
             Table::Storage => Some(Scope::Workspace),
             Table::AgentSessions
@@ -75,6 +80,7 @@ impl Scope {
             | Table::ErrorDigests
             | Table::LiveSessions
             | Table::McpClients
+            | Table::McpCodes
             | Table::McpGrants
             | Table::McpTokens
             // Each is for one person, and every member's device opens the workspace's scopes
@@ -91,6 +97,9 @@ impl Scope {
             // Import jobs and the rows uploaded for them stay on the device that runs them
             // (Table::is_local). The rows an import adds travel as changes of their own.
             Table::DatabaseImportChunks | Table::DatabaseImports => None,
+            // The days this device's stale-issue digest ran, and how far it got (D9). The items it
+            // sends are notifications, which stay on the device too.
+            Table::StaleDigests => None,
             // The log of what this device deleted for good, and the job carrying each deletion on. The
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).
@@ -98,6 +107,23 @@ impl Scope {
             // Like deletion jobs, these carry local scheduled work; their issue changes travel.
             // TS: hub/convex/issueBulk.ts:234-255
             Table::IssueBulkJobs | Table::IssueBulkPieces => None,
+            // GitHub and releases (D9). What an export carries syncs with the workspace's structure or with its
+            // issues, as the reads that show it are gated. A pull request no connected repository sent and what
+            // connecting one found are shown to the project's members, who may be on other devices, so they go
+            // with the project and with the issue each proposal names.
+            Table::GithubInstallations => Some(Scope::Workspace),
+            Table::GithubRepos => Some(Scope::Workspace),
+            Table::ReleaseFeeds => Some(Scope::Workspace),
+            Table::GithubStrays => Some(Scope::Workspace),
+            Table::GithubLinks => Some(Scope::Issues),
+            Table::ChangelogEntries => Some(Scope::Issues),
+            Table::GithubProposals => Some(Scope::Issues),
+            // Webhook deliveries already handled, and the changes on their way to what changed?, stay with the
+            // device that handled the delivery and sends them. Each try's record goes with the workspace, so a
+            // project is not deleted for good on another device while a try may still reach what changed?.
+            Table::GithubDeliveries => None,
+            Table::ReleaseFeedQueue => None,
+            Table::ReleaseSends => Some(Scope::Workspace),
         }
     }
 
@@ -124,6 +150,14 @@ mod tests {
             assert_eq!(Scope::of(table), Some(Scope::Issues));
         }
         assert_eq!(Scope::of(Table::SiteConnections), None);
+    }
+
+    #[test]
+    fn tries_on_their_way_to_what_changed_go_with_the_workspace_and_the_changes_stay() {
+        assert_eq!(Scope::of(Table::ReleaseSends), Some(Scope::Workspace));
+        assert_eq!(Scope::of(Table::ReleaseFeeds), Some(Scope::Workspace));
+        assert_eq!(Scope::of(Table::ReleaseFeedQueue), None);
+        assert_eq!(Scope::of(Table::GithubDeliveries), None);
     }
 
     /// A table whose rows stay on their device (krnl-store never logs their changes) is in no scope,

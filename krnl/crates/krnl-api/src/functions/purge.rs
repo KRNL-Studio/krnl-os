@@ -7,8 +7,7 @@
 //! everything beneath, children before parents, the root last. The tests fail when a table is missing
 //! from the map, and when a link fixes fields its index does not start with.
 //!
-//! Only the core's tables are here. Today's map also has GitHub,
-//! releases, what's true? and database imports: each comes into the
+//! Only the core's tables are here. Today's map also has database imports: each comes into the
 //! map with its table. Until then the rows of those tables that krnl-import kept aside go with the row
 //! they hang under (`drop_kept_under`), and the census the confirm dialog reads (`census`, for
 //! deleteForever.ts's `whatGoes`) counts them under their tables' names.
@@ -287,6 +286,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Users, "by_userId", "userId"), in_workspace!("by_workspaceId")],
         ..ENTRY
     },
+    Entry { table: Table::McpCodes, parents: &[under!(McpGrants, "by_grantId", "grantId")], ..ENTRY },
     Entry { table: Table::McpTokens, parents: &[under!(McpGrants, "by_grantId", "grantId")], ..ENTRY },
     Entry { table: Table::Pairings, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
@@ -449,6 +449,10 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")],
         ..ENTRY
     },
+    // GitHub. The installation belongs to the workspace; a repository and its links to a project.
+    // TS: lib/purge.ts:269-271
+    Entry { table: Table::GithubInstallations, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    Entry { table: Table::GithubRepos, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
     // Exports as workspaceRows(), as in lib/purge.ts:272.
     Entry {
         table: Table::WorkingRules,
@@ -456,6 +460,59 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
             under!(Projects, "by_projectId", "projectId"),
         ],
+        ..ENTRY
+    },
+    // What a repository sends to a linked what changed? product, and what is on its way there. TS: lib/purge.ts:279-291
+    Entry {
+        table: Table::ReleaseFeeds,
+        parents: &[
+            under!(Projects, "by_projectId_and_productId", "projectId"),
+            under!(GithubRepos, "by_githubRepoId_and_productId", "githubRepoId"),
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::ReleaseFeedQueue, parents: &[under!(ReleaseFeeds, "by_feedId_and_state", "feedId")], ..ENTRY },
+    Entry { table: Table::ReleaseSends, parents: &[under!(Projects, "by_projectId_and_until", "projectId")], ..ENTRY },
+    // TS: lib/purge.ts:292-314
+    Entry {
+        table: Table::GithubLinks,
+        parents: &[
+            under!(Issues, "by_issueId", "issueId"),
+            under!(Projects, "by_projectId_and_repoId_and_mergedAt", "projectId"),
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::GithubStrays, parents: &[under!(Projects, "by_projectId_and_repoId", "projectId")], ..ENTRY },
+    Entry {
+        table: Table::GithubProposals,
+        parents: &[
+            under!(Issues, "by_issueId_and_repoId_and_number", "issueId"),
+            under!(Projects, "by_projectId_and_mergedAt", "projectId"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::ChangelogEntries,
+        parents: &[under!(Projects, "by_projectId_and_publishedAt", "projectId")],
+        references: &[(
+            "issueIds",
+            "the issues a release finished; one that is gone is left out of the list when it is read",
+        )],
+        ..ENTRY
+    },
+    // The what's true? product a project's docs are kept true in. Its sealed token never leaves the server.
+    // TS: lib/purge.ts:315-323
+    Entry { table: Table::WhatsTrueLinks, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
+    Entry {
+        table: Table::WhatsTrueEvents,
+        parents: &[under!(Projects, "by_projectId_and_eventId", "projectId")],
+        references: &[("issueId", "the issue an event opened; a close finds it gone and moves nothing")],
+        ..ENTRY
+    },
+    // TS: lib/purge.ts:325-329
+    Entry {
+        table: Table::GithubDeliveries,
+        unowned: Some("webhook deliveries already handled, kept a week; they name no workspace"),
         ..ENTRY
     },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
@@ -606,6 +663,12 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry { table: Table::HistoryItems, parents: &[under!(HistorySessions, "by_sessionId", "sessionId")], ..ENTRY },
     // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
     Entry { table: Table::ClientErrors, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    // TS: lib/purge.ts:470
+    Entry {
+        table: Table::StaleDigests,
+        unowned: Some("the days the stale-issue digest ran, for every workspace at once; a row names no person"),
+        ..ENTRY
+    },
     Entry {
         table: Table::ErrorDigests,
         unowned: Some("the days the error digest ran, for every workspace at once; a row names no person"),
@@ -823,10 +886,10 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
 /* ------------------------------------------------------------------ what krnl-import kept aside */
 
 // Rows krnl-import kept aside in `importedRows` (tables the core has no port of yet, media claims and their
-// files until KOB-181, a database's rows until databases:moveIn) would be rows of the workspace today, so
-// they go with the row they hang under, found by krnl-core's `parents`. Each lookup reads one range of a
-// kept field's index (krnl-store's `import/002-kept-fields`), and the queries here write the field as
-// `kept_field` does, or SQLite would not use it.
+// files until KOB-181, a database's rows until databases:moveIn, GitHub's and releases' until github:moveIn)
+// would be rows of the workspace today, so they go with the row they hang under, found by krnl-core's
+// `parents`. Each lookup reads one range of a kept field's index (krnl-store's `import/002-kept-fields`), and
+// the queries here write the field as `kept_field` does, or SQLite would not use it.
 //
 // `importedRows` is this device's alone (krnl-store's schema/import.rs): another device that imported the
 // same workspace keeps its own, which a purge here never reaches. Decided: tracked with the sync blockers,

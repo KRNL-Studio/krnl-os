@@ -882,35 +882,34 @@ fn a_project_with_a_what_changed_or_docs_link_change_still_going_is_not_deleted(
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
 }
 
-// TS: hub/convex/deleteForever.ts:185, with the link as krnl-import keeps it aside (the core has no whatsTrueLinks yet).
+// TS: hub/convex/deleteForever.ts:185 (a project with docs linked is refused until they are unlinked).
 #[test]
-fn an_imported_project_with_a_kept_whats_true_link_is_refused_until_it_is_unlinked() {
-    let x = Fx::new("df-kept-link");
+fn a_project_with_a_whats_true_link_is_refused_until_it_is_unlinked() {
+    let x = Fx::new("df-docs-link");
     x.archive_project(&x.vale);
-    let link = json!({ "workspaceId": x.s.ws, "projectId": x.vale, "origin": "https://true.example", "productId": "p1",
-                       "name": "Vale docs", "slug": "vale" });
-    let (ws, kept) = (x.s.ws.clone(), link.to_string());
-    let keep = |id: &str, doc: &str| {
-        x.w.app
-            .store
-            .write(|tx| {
-                Ok(tx.conn().execute(
-                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1.0, ?2, ?3)",
-                    [id, doc, ws.as_str()],
-                )?)
-            })
-            .unwrap();
-    };
     // Another project's link is not Vale's.
     let ridge = x.w.project(&x.s, "Ridge");
-    keep("kept-ridge", &json!({ "workspaceId": x.s.ws, "projectId": ridge }).to_string());
+    x.w.put(Table::WhatsTrueLinks, json!({ "workspaceId": x.s.ws, "projectId": ridge }));
     assert!(x.what_goes(&x.rohit, "project", &x.vale).get("refused").is_none());
-    keep("kept-vale", &kept);
+    let link = krnl_core::new_id(Table::WhatsTrueLinks);
+    let doc = json!({ "workspaceId": x.s.ws, "projectId": x.vale, "origin": "https://true.example", "productId": "p1",
+        "name": "Vale docs", "slug": "vale" });
+    x.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1, ?2, ?3)",
+                [&link, &doc.to_string(), &x.s.ws],
+            )?)
+        })
+        .unwrap();
     let words = "Unlink the project’s docs first, on its Docs page, so the token is revoked";
     assert_eq!(x.what_goes(&x.rohit, "project", &x.vale)["refused"], words);
     assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string(), words);
     assert!(!x.gone(Table::Projects, &x.vale));
-    x.w.app.store.write(|tx| Ok(tx.conn().execute("delete from importedRows where id = 'kept-vale'", [])?)).unwrap();
+    // A link an import brought has no token to revoke, so unlinking it asks what's true? nothing (D6).
+    let unlinked = x.ok(&x.rohit, "whatsTrue:unlink", json!({ "projectId": x.vale }));
+    assert_eq!(unlinked["revoked"], false);
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
     x.settle();
     assert!(x.gone(Table::Projects, &x.vale));

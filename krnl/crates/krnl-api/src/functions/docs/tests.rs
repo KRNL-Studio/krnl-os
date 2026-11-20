@@ -633,10 +633,12 @@ fn document_caller_checks_keep_their_order_before_lookup_and_unported_paths() {
         "unauthorized",
         "That key is not valid",
     );
-    assert!(matches!(
+    // A token that is no live connection. TS: prosemirror.ts:48-52
+    assert_error(
         ask(&id, DocumentCaller { mcp_token_hash: Some("m".into()), ..Default::default() }),
-        Err(AppError::Unported("documentAccess with an OAuth token"))
-    ));
+        "forbidden",
+        "OAuth grant does not allow this document operation",
+    );
     assert_error(
         ask(
             "invalid",

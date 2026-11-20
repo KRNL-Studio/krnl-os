@@ -573,14 +573,14 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert_eq!((code.as_str(), status), ("bad_request", 400));
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
-    let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", "github_status", json!({}))
-    else {
-        panic!()
-    };
-    assert_eq!(
-        (code.as_str(), status, message.as_str()),
-        ("unported", 501, "agentApi:github_status is not in the desktop app yet")
-    );
+    // An action not ported yet says so, while there is one: the ports take them one by one.
+    if let Some(unported) = ACTIONS.into_iter().find(|a| action_of(a).is_none()) {
+        let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", unported, json!({})) else {
+            panic!()
+        };
+        let said = format!("agentApi:{unported} is not in the desktop app yet");
+        assert_eq!((code.as_str(), status, message.as_str()), ("unported", 501, said.as_str()));
+    }
 }
 
 #[test]

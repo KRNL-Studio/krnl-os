@@ -9,14 +9,6 @@
         "agentLive agentLive:feed #5"
       ]
     },
-    "KOB-348": {
-      "why": "Today's backend in the verify skill serves no remote MCP: it answers 503 \"Remote MCP is not configured\". The core answers 401 for want of an agent key until KOB-181.",
-      "calls": [
-        "agentApi mcp:tools/list #1",
-        "agentApi mcp:tools/call #1",
-        "agentApi mcp:tools/call #2"
-      ]
-    },
     "KOB-364": {
       "why": "The harness does not normalise a run's clock readings and order (lib.mjs TIME_FIELDS: endedAt, releasedAt, heartbeatAt, order), so runs:list differs on .run.endedAt and .run.order, readings taken a few milliseconds apart on each side.",
       "calls": [

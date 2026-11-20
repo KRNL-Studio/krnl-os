@@ -9,10 +9,15 @@ import '../../src/index.css';
 // Stands in for the database page's ⋯ menu, which opens the import with a mode.
 function Harness() {
   const editable = !location.search.includes('viewer');
-  const [mode, setMode] = useState<'sheet' | null>(null);
+  const [mode, setMode] = useState<'import' | 'sheet' | null>(null);
   return (
     <>
-      {editable && <button onClick={() => setMode('sheet')}>Import from Google Sheets</button>}
+      {editable && (
+        <>
+          <button onClick={() => setMode('import')}>Import CSV</button>
+          <button onClick={() => setMode('sheet')}>Import from Google Sheets</button>
+        </>
+      )}
       <ImportExport
         mode={mode}
         onClose={() => setMode(null)}

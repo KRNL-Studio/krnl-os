@@ -11,6 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { NativeSelect } from '@/components/NativeSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { isFormIdentity } from '@/lib/members';
 
 type IssueRow = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type QueueRow = FunctionReturnType<typeof api.workQueue.list>['rows'][number];
@@ -48,7 +49,9 @@ export function WorkQueue({
   const sending = useRef(false);
   const available = issues.filter((r) => !r.issue.workQueue && ['todo', 'backlog'].includes(r.issue.status));
   const selected = available.find((r) => r.issue._id === issueId) ?? available[0];
-  const people = (members ?? []).map((m) => ({ value: m.member._id, label: m.member.name }));
+  const people = (members ?? [])
+    .filter((m) => !isFormIdentity(m.member))
+    .map((m) => ({ value: m.member._id, label: m.member.name }));
   const reviewers = (members ?? [])
     .filter((m) => m.member.kind === 'human')
     .map((m) => ({ value: m.member._id, label: m.member.name }));

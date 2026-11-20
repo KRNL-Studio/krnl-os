@@ -304,7 +304,7 @@ fn a_workspace_moves_in_with_every_row_accounted_for() {
     let want: BTreeMap<String, Count> = [
         ("_storage", count(1, 0, 1)),
         ("apiKeys", count(1, 0, 1)),
-        ("githubRepos", count(1, 0, 1)),
+        ("githubRepos", count(1, 1, 0)),
         ("issues", count(1, 1, 0)),
         ("members", count(2, 2, 0)),
         ("projects", count(1, 1, 0)),
@@ -343,17 +343,15 @@ fn a_workspace_moves_in_with_every_row_accounted_for() {
                 [],
                 |row| row.get(0),
             )?;
-            let mut want = [
-                format!("_storage {}", s.file),
-                format!("apiKeys {}", s.key),
-                format!("githubRepos {}", s.repo),
-                format!("runs {}", s.open_run),
-            ];
+            let mut want =
+                [format!("_storage {}", s.file), format!("apiKeys {}", s.key), format!("runs {}", s.open_run)];
             want.sort();
             assert_eq!(kept, want.join(", "));
-            let repo: String =
-                r.conn().query_row("select doc from importedRows where id = ?1", [&s.repo], |row| row.get(0))?;
-            assert_eq!(serde_json::from_str::<Value>(&repo)?, s.lines[REPO_ROW]["doc"]);
+            // A repository is in its table, as it came.
+            let mut repo = r.get(Table::GithubRepos, &s.repo)?.unwrap();
+            assert_eq!(repo.remove("_creationTime"), Some(json!(1793927224200_i64)));
+            repo.remove("_id");
+            assert_eq!(Value::Object(repo), s.lines[REPO_ROW]["doc"]);
             let (content, sha): (Vec<u8>, String) =
                 r.conn().query_row("select content, sha256 from importedFiles where id = ?1", [&s.file], |row| {
                     Ok((row.get(0)?, row.get(1)?))
@@ -418,7 +416,7 @@ fn another_workspaces_rows_are_out_of_reach() {
             b.edited(|l| l[ISSUE]["doc"]["links"] = json!([{ "runs": [a.ended_run] }])),
             "which is in this database already and not in the file",
         ),
-        ("A's repository, kept aside", b.edited(|l| l[REPO_ROW]["id"] = json!(a.repo)), "is in this database already"),
+        ("A's repository", b.edited(|l| l[REPO_ROW]["id"] = json!(a.repo)), "is in this database already"),
         (
             "a project saying it is A's",
             b.edited(|l| l[PROJECT]["doc"]["workspaceId"] = json!(a.ws)),
@@ -1089,15 +1087,11 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
             "names no workspace and no parent",
         ),
         (
-            "a feed of a repository it does not hold, kept aside",
-            with(vec![feed(feed_doc(&s, &other_id("githubRepos")))]),
+            "a feed of a repository it does not hold",
+            with(vec![feed(feed_doc(&s, &new_id(Table::GithubRepos)))]),
             "which is not in the export of Verify",
         ),
-        (
-            "a feed of no repository, kept aside",
-            with(vec![feed(json!({ "seq": 1 }))]),
-            "names no workspace and no parent",
-        ),
+        ("a feed of no workspace", with(vec![feed(json!({ "seq": 1 }))]), "is not of workspace"),
         (
             "a run of an issue it does not hold",
             s.edited(|l| l[ENDED_RUN]["doc"]["issueId"] = json!(elsewhere)),
@@ -1162,7 +1156,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
     assert_eq!(
         ["issueDescriptions", "issueActivity", "releaseFeeds", "messages"].map(|t| report.tables[t]),
-        [count(1, 1, 0), count(1, 1, 0), count(1, 0, 1), count(2, 2, 0)]
+        [count(1, 1, 0), count(1, 1, 0), count(1, 1, 0), count(2, 2, 0)]
     );
     let early = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().push(json!("issueActivity"));
@@ -2236,7 +2230,7 @@ fn schema_nested_optional_any_and_encoded_controls() {
         ),
         ("runs", "endedAt", json!("yesterday"), "doc.endedAt"),
         // A row kept aside as it came is checked all the same.
-        ("githubRepos", "fullName", json!(7), "doc.fullName"),
+        ("apiKeys", "label", json!(7), "doc.label"),
         (
             "issues",
             "workQueue",
@@ -2474,18 +2468,18 @@ fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
 #[test]
 fn schema_unknown_rows_remain_opaque_and_inert() {
     let s = sample();
-    let unknown = other_id("githubStrays");
+    let unknown = other_id("signIns");
     let raw = json!({"workspaceId":s.ws,"opaque":{"$notAnEncodedValue":true},"anything":null});
     let lines = s.edited(|l| {
         // An uncarried, non-native registry name also keeps the old opaque policy.
-        l[0]["tables"].as_array_mut().unwrap().extend([json!("futureTable"), json!("githubStrays")]);
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("futureTable"), json!("signIns")]);
         l.push(row("futureTable", "opaque-row-id", 123.5, raw.clone()));
-        l.push(row("githubStrays", &unknown, 124.5, raw.clone()));
+        l.push(row("signIns", &unknown, 124.5, raw.clone()));
     });
     let t = Temp::new("schema-opaque");
     let store = t.store();
     let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
-    for (table, id) in [("futureTable", "opaque-row-id"), ("githubStrays", unknown.as_str())] {
+    for (table, id) in [("futureTable", "opaque-row-id"), ("signIns", unknown.as_str())] {
         assert_eq!(report.tables[table], count(1, 0, 1));
         let text: String = store
             .read(|r| Ok(r.conn().query_row("select doc from importedRows where id=?1", [id], |r| r.get(0))?))
@@ -2516,36 +2510,42 @@ fn schema_late_refusal_leaves_nothing_staged() {
     assert_eq!(import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap().rows(), 51);
 }
 
-/// A GitHub installation is connected to one workspace whichever it is, so one an earlier import kept
-/// aside counts: only its installationId is read, and that row stays as it was. A page's claim on a file
-/// needs no such read, as the file itself must be new here: one an earlier import brought stops the import.
+/// A GitHub installation is connected to one workspace whichever it is, so one already here counts: in its
+/// table, or kept aside by an import from before the core had it. Only its installationId is read, and that row
+/// stays as it was. A page's claim on a file needs no such read, as the file itself must be new here: one an
+/// earlier import brought stops the import.
 // TS: github.ts:201-206 (by_installationId .unique(), "already connected to another workspace").
 #[test]
 fn schema_installations_count_earlier_imports_and_a_claimed_file_must_be_new() {
     let s = complete_sample();
-    // When the core ports the table, its rows must be read here too.
-    assert!(Table::ALL.iter().all(|t| t.name() != "githubInstallations"));
     let t = Temp::new("schema-earlier-installation");
     let store = t.store();
     let id = other_id("githubInstallations");
     // Deliberately old, incomplete data: only the key is read, and the row is not checked again.
     let old = json!({ "installationId": 1, "legacy": true }).to_string();
-    store
+    let (workspace, kept_ws) = (other_id("workspaces"), other_id("workspaces"));
+    let here = store
         .write(|w| {
             w.conn().execute(
                 "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'githubInstallations',1,?2,?3)",
-                params![id, old, other_id("workspaces")],
+                params![id, old, kept_ws],
             )?;
-            Ok(())
+            let fields = json!({ "workspaceId": workspace, "installationId": 3 }).as_object().unwrap().clone();
+            w.insert(Table::GithubInstallations, fields)
         })
         .unwrap();
+    let before = ops(&store);
     let e = format!("{:#}", import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err());
     assert!(e.contains(&format!("repeats identity (installationId) of row {id}")), "{e}");
-    assert_eq!(ops(&store), 0);
-    let lines = s.edited(|l| {
-        l.iter_mut().find(|l| l["table"] == "githubInstallations").unwrap()["doc"]["installationId"] = json!(2);
-    });
-    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(ops(&store), before);
+    let numbered = |n: u64| {
+        s.edited(|l| {
+            l.iter_mut().find(|l| l["table"] == "githubInstallations").unwrap()["doc"]["installationId"] = json!(n);
+        })
+    };
+    let e = format!("{:#}", import(&store, &t.file(&numbered(3)), "verify@atlas.test").unwrap_err());
+    assert!(e.contains(&format!("repeats identity (installationId) of row {here}")), "{e}");
+    import(&store, &t.file(&numbered(2)), "verify@atlas.test").unwrap();
     let kept: String = store
         .read(|r| Ok(r.conn().query_row("select doc from importedRows where id=?1", [&id], |r| r.get(0))?))
         .unwrap();

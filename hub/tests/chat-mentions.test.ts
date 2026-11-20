@@ -3,6 +3,7 @@ import { expect, test } from 'vitest';
 import { decodeMentions, encodeMentions, firstLine, mentionedIds, shiftMentions, type Mention } from '../src/chat/mentionText';
 import { agentDevice, agentMatches, agentOwnName, matchMentions, PICKER_LIMITS, type Candidate } from '../src/chat/mentionPicker';
 import { agentsToConfirm, askAgainFor, asksBeforeAssigning, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/confirmAgents';
+import { cellMembers, isAgent, isFormCandidate, isFormIdentity } from '../src/lib/members';
 
 const ALEX = 'alexid00000000000001';
 const SAM_A = 'samaaa0000000000001';
@@ -243,4 +244,22 @@ test('cutting a line never splits a character a person sees as one', () => {
   const cut = firstLine(technologist.repeat(100), 10);
   expect(cut).toBe(technologist.repeat(10) + '…');
   expect(firstLine('😀'.repeat(81), 80)).toBe('😀'.repeat(80) + '…');
+});
+
+test('a database form posts as an agent member but is no agent: nothing offers it to be mentioned, assigned or picked', () => {
+  // As convex/databaseForms.ts saveFormFor makes it: kind agent, no agent record, named after the form.
+  const form = { _id: 'formactor000000000001', kind: 'agent', name: 'Form: Lead capture', role: 'member' };
+  const agent = { _id: 'agentid0000000000001', kind: 'agent', name: 'Claude Code', role: 'member', agent: { runtime: 'claude-code' } };
+  const person = { _id: 'personid000000000001', kind: 'human', name: 'Asha', role: 'owner' };
+  expect([form, agent, person].map(isFormIdentity)).toEqual([true, false, false]);
+  expect([form, agent, person].map(isAgent)).toEqual([false, true, false]);
+  // The lean mention lists have no agent record to go by, only the name both backends give a form.
+  const candidates: Candidate[] = [form, agent, person].map((m) => ({ id: m._id, name: m.name, kind: m.kind as 'human' | 'agent' }));
+  expect(candidates.filter((c) => !isFormCandidate(c)).map((c) => c.name)).toEqual(['Claude Code', 'Asha']);
+  expect(isFormCandidate({ kind: 'human', name: 'Form: Lead capture' })).toBe(false);
+  // A database still names the rows a form sent, but marks it so no person picker offers it.
+  expect(cellMembers([{ member: form }, { member: agent }])).toEqual([
+    { id: form._id, name: 'Form: Lead capture', form: true },
+    { id: agent._id, name: 'Claude Code' },
+  ]);
 });

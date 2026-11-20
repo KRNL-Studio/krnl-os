@@ -116,19 +116,9 @@ pub(crate) struct Hop {
     pub membership: bool,
 }
 
-// TS: hub/convex/lib/purge.ts:270-319. These six tables remain raw rows in importedRows; an installation
-// belongs directly to a workspace.
+// The tables that remain raw rows in importedRows; none does now.
 type KeptHop = (&'static str, &'static str, &'static str, &'static str, Option<&'static str>);
-const KEPT: &[KeptHop] = &[
-    ("githubInstallations", "workspaces", "by_workspaceId", "workspaceId", None),
-    ("githubRepos", "projects", "by_projectId", "projectId", None),
-    ("releaseFeeds", "projects", "by_projectId_and_productId", "projectId", Some("productId")),
-    ("releaseFeeds", "githubRepos", "by_githubRepoId_and_productId", "githubRepoId", Some("productId")),
-    // Its project link, by_projectId_and_repoId_and_mergedAt, has two free fields, which hopFor refuses.
-    ("githubLinks", "issues", "by_issueId", "issueId", None),
-    ("changelogEntries", "projects", "by_projectId_and_publishedAt", "projectId", Some("publishedAt")),
-    ("whatsTrueLinks", "projects", "by_projectId", "projectId", None),
-];
+const KEPT: &[KeptHop] = &[];
 
 // TS: hub/convex/lib/exportWalk.ts:52 hopFor, 69 hopsFrom. Breadth first, map and parent order.
 pub(crate) fn hops_from(root: &str, target: &str) -> AppResult<Option<Vec<Hop>>> {

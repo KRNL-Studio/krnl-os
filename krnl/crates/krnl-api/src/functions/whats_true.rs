@@ -1,19 +1,39 @@
-//! Product docs' loading read. TS: hub/convex/whatsTrue.ts:45-81.
+//! Product docs: a project's link to its product in what's true? (TS: hub/convex/whatsTrue.ts, lib/whatsTrue.ts).
 //!
-//! Native has no provisioning or token-sealing service. `available` is false and `provisioning`
-//! is null for everyone, including admins, as the TS answers with `WHATS_TRUE_ENCRYPTION_KEY` unset.
-//! These fields describe this device's configuration, not whether an imported product exists.
+//! Here, the Docs page's loading read. The library (seal, the one way to call what's true?, the commands KRNL OS
+//! may send) is `lib`; the public actions are `actions`; the docs tools agents call are `agent`; the events
+//! what's true? sends are `events`.
+//!
+//! The desktop holds no sealing key and has no provisioning (krnl/DECISIONS.md, 20 Nov 2026): `available` is
+//! false and `provisioning` null for everyone, including admins, as the TS answers with
+//! `WHATS_TRUE_ENCRYPTION_KEY` unset. These fields describe this device's configuration, not whether an
+//! imported product exists. A project's link is in `whatsTrueLinks`; one an earlier import kept aside moves
+//! there with `whatsTrue:moveIn` (whats_true_move_in.rs).
 use super::args::{args, id_arg};
 use super::{str_of, Functions, Run};
-use crate::access::{access, is_admin, live_project, seen_member, Level};
+use crate::access::{access, is_admin, live_project, seen_member, take, Level};
 use crate::rpc::{Ctx, Reply};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::OptionalExtension;
-use krnl_store::{kept_field, Doc, Read};
+use krnl_store::rusqlite::ToSql;
+use krnl_store::{kept_field, Doc, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub const FUNCTIONS: Functions = &[("whatsTrue:status", Run::Query(status))];
+mod actions;
+pub(super) mod agent;
+pub(crate) mod events;
+mod lib;
+#[cfg(test)]
+mod standin;
+
+pub const FUNCTIONS: Functions = &[
+    ("whatsTrue:status", Run::Query(status)),
+    ("whatsTrue:products", Run::Action(actions::products)),
+    ("whatsTrue:enable", Run::Action(actions::enable)),
+    ("whatsTrue:link", Run::Action(actions::link)),
+    ("whatsTrue:unlink", Run::Action(actions::unlink)),
+    ("whatsTrue:overview", Run::Action(actions::overview)),
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -21,51 +41,86 @@ struct StatusArgs {
     project_id: String,
 }
 
-/// TS: whatsTrue.ts:45-47 linkOf: the project's first link by `by_projectId`, in creation order. The
-/// core has no `whatsTrueLinks` table yet: an export carries its rows without `credential` and
-/// `tokenId` (purge.ts:316-318), and krnl-import keeps them aside under the project's workspace. The
-/// table, workspace and kept projectId are the prefix of the kept rows' index (`importedRows_by_projectId`).
+/// TS: whatsTrue.ts:45-47 linkOf: the project's first link by `by_projectId`, in creation order.
 pub(crate) fn link_of(r: &Read, workspace: &str, project: &str) -> AppResult<Option<Doc>> {
-    let sql = format!(
-        "select doc from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 and ({}) = ?2
-         order by created, id limit 1",
-        kept_field("projectId")
-    );
-    let doc: Option<String> =
-        r.conn().query_row(&sql, [workspace, project], |row| row.get(0)).optional().map_err(anyhow::Error::from)?;
-    Ok(doc.map(|doc| serde_json::from_str(&doc)).transpose().map_err(anyhow::Error::from)?)
+    Ok(links(r, workspace, Some(project), 1)?.into_iter().next().map(|(doc, _)| doc))
 }
 
-/// TS: workspaceDeletion.ts:67 the workspace's first link by `by_workspaceId`, in creation order, from the
-/// same kept rows as `link_of`.
+/// TS: workspaceDeletion.ts:67 the workspace's first link by `by_workspaceId`, in creation order.
 pub(crate) fn first_link_in(r: &Read, workspace: &str) -> AppResult<Option<Doc>> {
-    let doc: Option<String> = r
-        .conn()
-        .query_row(
-            "select doc from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 order by created, id limit 1",
-            [workspace],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?;
-    Ok(doc.map(|doc| serde_json::from_str(&doc)).transpose().map_err(anyhow::Error::from)?)
+    Ok(links(r, workspace, None, 1)?.into_iter().next().map(|(doc, _)| doc))
 }
 
-/// TS: whatsTrue.ts:60 appUrl, :75 the product. Its returns validator refuses a link without a name or slug
-/// as text. A kept link never has `tokenId`, which the export leaves out, so it is never provisioned here.
-fn product(link: &Doc) -> AppResult<Value> {
-    let text = |key: &str| {
-        link.get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Invalid kept product docs link")))
+/// Links in index order, including those that still live in `importedRows`. The flag marks a kept row.
+/// A row already written through the change log (including one since deleted) has no kept copy to read.
+fn links(r: &Read, workspace: &str, project: Option<&str>, limit: usize) -> AppResult<Vec<(Doc, bool)>> {
+    let eq = match project {
+        Some(project) => ("projectId", json!(project)),
+        None => ("workspaceId", json!(workspace)),
     };
-    let (name, slug, origin) = (text("name")?, text("slug")?, text("origin")?);
-    Ok(json!({ "name": name, "slug": slug, "appUrl": format!("{origin}/app/p/{slug}"),
+    let stored = take(r.scan(Table::WhatsTrueLinks, &[eq], Order::Asc, None)?, limit, |_| true);
+    let mut links: Vec<_> = stored.into_iter().map(|doc| (doc, false)).collect();
+    let mut sql = format!(
+        "select id, created, doc from importedRows
+         where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?1
+         and not exists (select 1 from ops where ops.id = importedRows.id)",
+        kept_field("workspaceId")
+    );
+    let limit = limit as i64;
+    let mut bindings: Vec<&dyn ToSql> = vec![&workspace, &limit];
+    if let Some(p) = project.as_ref() {
+        sql += &format!(" and {} = ?3", kept_field("projectId"));
+        bindings.push(p);
+    }
+    sql += " order by created, id limit ?2";
+    let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
+    let rows = stmt
+        .query_map(bindings.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
+        })
+        .map_err(anyhow::Error::from)?;
+    for row in rows {
+        let (id, created, doc) = row.map_err(anyhow::Error::from)?;
+        let mut doc: Doc = serde_json::from_str(&doc).map_err(anyhow::Error::from)?;
+        doc.insert("_id".into(), json!(id));
+        doc.insert("_creationTime".into(), json!(created));
+        links.push((doc, true));
+    }
+    links.sort_by(|(a, _), (b, _)| {
+        a["_creationTime"]
+            .as_f64()
+            .unwrap_or_default()
+            .total_cmp(&b["_creationTime"].as_f64().unwrap_or_default())
+            .then_with(|| str_of(a, "_id").cmp(str_of(b, "_id")))
+    });
+    links.truncate(limit as usize);
+    Ok(links)
+}
+
+/// A text field of a link, which the schema's validator says is text (`name`, `slug`, `origin`). A row that
+/// breaks it fails as a returns validator would.
+pub(super) fn link_text<'a>(link: &'a Doc, key: &str) -> AppResult<&'a str> {
+    link.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Invalid product docs link")))
+}
+
+// TS: whatsTrue.ts:60 appUrl.
+pub(super) fn app_url(origin: &str, slug: &str) -> String {
+    format!("{origin}/app/p/{slug}")
+}
+
+/// TS: whatsTrue.ts:75 the product. Its returns validator refuses a link without a name or slug as text. A
+/// link an export brought has no `tokenId`, which the export leaves out, so it is not provisioned.
+fn product(link: &Doc) -> AppResult<Value> {
+    let (name, slug, origin) = (link_text(link, "name")?, link_text(link, "slug")?, link_text(link, "origin")?);
+    Ok(json!({ "name": name, "slug": slug, "appUrl": app_url(origin, slug),
         "provisioned": link.contains_key("tokenId") }))
 }
 
 // TS: whatsTrue.ts:50-58 (rights), :62-81 (status). Validation, live project, membership, human session,
 // knowledge access, then link projection, in that order. Admin status never skips project access.
+// `provisioning` is `docsProvisioning()`'s origin, which is null with provisioning off (D4).
 fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: StatusArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
@@ -80,7 +135,8 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Err(AppError::app("forbidden", "You need access to knowledge in this project"));
     }
     let product = link_of(r, workspace, &a.project_id)?.as_ref().map(product).transpose()?;
-    let out = json!({ "product": product, "canManage": is_admin(me.get()), "available": false, "provisioning": null });
+    let out = json!({ "product": product, "canManage": is_admin(me.get()), "available": lib::can_seal(workspace),
+        "provisioning": null });
     Ok(me.map(|_| out))
 }
 

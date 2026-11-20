@@ -4,6 +4,349 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a what's true? link's origin is checked at every send
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+On `main` the origin someone types is checked against the approved list when the link is made
+(`hub/convex/whatsTrue.ts:354`, `serviceOrigin`), and every later command goes to whatever origin the
+link row holds (`hub/convex/lib/whatsTrue.ts:181-192`). There the row can only have been written by that
+check. In the core a link row can also arrive from another device, so `remote` in
+`krnl/crates/krnl-api/src/functions/whats_true/lib.rs` checks the origin against this device's list
+again before it sends anything, the token included. what changed?'s `remote` already does this on `main`
+(`hub/convex/lib/whatChanged.ts:152-174`).
+
+The difference shows only for a link whose origin is no longer on the list (taken out of
+`WHATS_TRUE_ORIGINS` after linking, or never on this device's list): `main` would still call it, and the
+core answers `origin_not_approved` "Use an approved what's true? HTTPS origin. This address is not on the
+list this KRNL OS allows."
+
+## 21 Nov 2026: outside calls are not limited to public addresses
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+The security review asked whether the core's outbound client
+(`krnl/crates/krnl-api/src/outbound.rs`) should refuse a host that resolves to a private or loopback
+address, as link previews do (`functions/link_preview.rs`, `public_address`). It does not, and that is
+the same as `main`, whose `fetch` has no such check. Every host the client calls is either fixed in the
+code (`api.github.com`, `github.com`, `docs.google.com` and the `googleusercontent.com` hosts a sheet
+redirects to) or on a list the deployment sets (`WHATS_TRUE_ORIGINS`, `WHAT_CHANGED_ORIGINS`), checked
+at every send. Nobody can type a URL into it. A self-hosted what's true? or what changed? on a private
+network is a setup the lists exist for, and a check for public addresses would refuse it. Link previews,
+the one place that fetches an address someone typed, keep their own check and their own client.
+
+## 21 Nov 2026: hosted sign-in stays on the hosted server
+
+The KOB-187 port plan (`PORT-PLAN-20261120.md` §1g) keeps hosted sign-in on the server. TypeScript
+handles the WorkOS-backed `/api/auth/*` session endpoints and the `/api/auth/sso/*` endpoints for
+what changed? and what's true?
+(`hub/server/session.ts:315-319`, `hub/server/sso.ts:645-651`, `hub/server/handler.ts:274-306`).
+The core router omits both groups (`krnl/crates/krnl-api/src/lib.rs:500-523`). The desktop establishes
+a local identity at launch and installs its native reauthentication verifier
+(`krnl/crates/krnl-desktop/src/main.rs:274-288`).
+
+## 21 Nov 2026: the core runs scheduled jobs in process
+
+TypeScript's cron-protected `/api/jobs` runs housekeeping, due jobs, the release feed sweep and the
+digests (`hub/server/handler.ts:415-436`). The core starts its scheduler when the local server starts
+(`krnl/crates/krnl-api/src/lib.rs:543-550`). The scheduler runs due jobs and its own five-minute pass
+for upload cleanup, the file sweep, job cleanup, the release feed sweep, digests and move-in
+(`krnl/crates/krnl-api/src/scheduler.rs:154-165,425-453`,
+`krnl/crates/krnl-api/src/functions/mod.rs:311-320`). This keeps local jobs running from the desktop
+process without a hosted cron request. The hosted pass also purges RPC rate-limit rows and write
+receipts.
+
+## 21 Nov 2026: desktop health reports local liveness
+
+TypeScript checks Postgres reachability and reports the deployed commit and database timing on
+success. A cron-authorized `?deep=1` also checks hosted configuration
+(`hub/server/handler.ts:220-241,438`). The local `GET /api/health` returns `{ok: true, people: …}` for
+any query string (`krnl/crates/krnl-api/src/lib.rs:511`). It is a liveness check for the loopback
+server and reports whether the running build serves test identities. The desktop opens its local
+store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
+
+## 21 Nov 2026: desktop GitHub needs Device Flow and polling
+
+Under KOB-187 decision D1, TypeScript and the core read six `GITHUB_*` settings from the
+environment (`hub/convex/lib/github.ts:18-29`, `krnl/crates/krnl-api/src/functions/github_lib.rs:53-69`,
+`krnl/crates/krnl-api/src/outbound.rs:107-110`). The desktop starts the core without setting them
+(`krnl/crates/krnl-desktop/src/main.rs:274-288`). With those settings unset, connecting, listing
+available repositories, linking and importing use “GitHub is not set up here yet.” The project
+status reports `configured: false`, setup redirects to `/`, and the webhook returns 503 “GitHub is
+not set up” (`krnl/crates/krnl-api/src/functions/github_actions.rs:34-47`,
+`krnl/crates/krnl-api/src/functions/github.rs:143`,
+`krnl/crates/krnl-api/src/functions/github_http.rs:52-57,139-147,218-221`).
+The desktop listener is bound to loopback, so GitHub cannot deliver webhooks to it
+(`krnl/crates/krnl-desktop/src/main.rs:229-242`, `krnl/crates/krnl-api/src/lib.rs:536-540`).
+Device Flow would supply a user sign-in and polling would bring changes to the desktop.
+
+## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
+
+Decided in the KOB-187 G5 review brief.
+
+The TypeScript server reads the webhook body without an application limit (`hub/server/handler.ts:468`).
+The hosted route goes through a Vercel Function (`hub/vercel.json:24`), whose ingress returns HTTP 413
+`FUNCTION_PAYLOAD_TOO_LARGE` above its [4.5 MB limit](https://vercel.com/docs/functions/limitations#request-body-size).
+When GitHub is configured, the core caps the raw webhook stream at 4,500,000 bytes before signature
+verification and returns HTTP 413 with `FUNCTION_PAYLOAD_TOO_LARGE` as plain text above the cap.
+This bounds unauthenticated buffering in the core and adds the hosted limit when running without Vercel.
+With the webhook secret unset the core still returns 503 before reading the body. The setup route reads
+only the URL query.
+
+## 20 Nov 2026: an answer from GitHub in the wrong shape is a server error
+
+Decided by the KOB-187 coordinator during G5.
+
+Where `main` reads a field of what GitHub answered without checking it, an answer in the wrong shape makes
+it throw: a TypeError reading a field of something that is not an object, or a validator refusing a value of
+the wrong type in the step it is passed to. The caller gets "Server Error", or the setup page says the
+connection failed (`hub/convex/http.ts:252-254`). The core checks each field where it reads it and answers an
+internal error there instead (`shape` in `krnl/crates/krnl-api/src/functions/github_actions.rs`, `thrown` in
+`krnl/crates/krnl-api/src/functions/github_http.rs`), which the caller sees the same way.
+
+One place answers differently: the agent tool `github_repos`. On `main` it hands GitHub's list on with no
+validator on its result (`hub/convex/github.ts:866-869`), so a repository GitHub listed with no `id` or
+`full_name` comes back without `repo`, when it is the only one (sorting two such throws). The core refuses
+the whole list with an internal error. GitHub's API always gives both, so only an answer that breaks
+GitHub's own API can tell the two apart.
+
+## 20 Nov 2026: MCP's address is the desktop's own loopback address
+
+Decided in the KOB-187 port plan (D7).
+
+On `main` the MCP sign-in's issuer and audience come from `ATLAS_PUBLIC_URL`, or `ATLAS_MCP_DEV_ORIGIN` for
+a loopback address in development (`hub/server/mcpConfig.ts:2-13`), and with neither the MCP paths answer
+503 "Remote MCP is not configured" (`hub/server/handler.ts:307-309`). The desktop has no such variables.
+Instead it gives the core its own address, `http://127.0.0.1:<port>`, as the core's MCP address when it
+starts (`App::set_mcp_origin`, called from `krnl/crates/krnl-desktop/src/main.rs`), read as
+`ATLAS_MCP_DEV_ORIGIN` is read on `main`. The port is the one the database used last time, so the address
+stays the same between launches. If that port is taken and the app moves to another, every MCP connection
+made at the old address ends (its grant names the old resource) and has to be made again. A core never given
+an address (`krnl-serve`) reads the two variables from its environment, as `main` does, so the side-by-side
+check still gets 503 from an unconfigured core.
+
+`POST /api/pair` uses the configured MCP origin for the `mcp` and `api` URLs. With missing or invalid MCP
+configuration, it uses `http://127.0.0.1:<bound port>`. Both addresses come from the core under D7. On
+`main`, pairing uses the request URL's parsed origin (`hub/convex/http.ts:198`).
+
+## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
+
+Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
+
+The core now has `main`'s ten GitHub and release tables (`hub/convex/schema.ts:849-1043`). Before it
+had them, krnl-import kept the installations, repositories, release feeds, pull request links and
+changelog entries of an export aside in `importedRows`. An import now writes them straight into their
+tables. The rows an earlier import kept are moved in by `github:moveIn`, a job `main` has no copy of,
+which runs at start and every five minutes with the other periodic jobs
+(`krnl/crates/krnl-api/src/functions/github_move_in.rs`). Each row keeps its id and creation time and
+goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
+reads it with the live rows and deleting for good takes it with its project, issue or workspace.
+
+Which rows sync (D9): installations, repositories, release feeds, the records of the tries on their way
+to what changed? (`releaseSends`) and the pull requests no connected repository sent go with the
+workspace's structure; pull request links, changelog entries and proposals go with its issues. Handled
+webhook deliveries and the changes waiting for what changed? stay on the device that handled the
+delivery and sends them. The tries' records sync so that no device deletes a project for good while a
+try another device began may still reach what changed? (decided by the orchestrator during R4).
+
+On `main` a feed takes its changes with it in the same write (`hub/convex/lib/releaseFeeds.ts`
+`dropFeed`). Here a feed turned off or disconnected on another device arrives by sync without the
+changes this device holds for it. One still waiting is forgotten when its next try begins, as `main`
+forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
+had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
+changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
+need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
+cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
+
+## 20 Nov 2026: Enable releases is off in the core
+
+Decided in the KOB-187 port plan (D4).
+
+On `main`, Enable releases makes a what changed? product and its token for a project, and unlinking
+revokes that token, through `hub/convex/lib/provision.ts`, when the deployment has
+`WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET`, `WORKOS_API_KEY` and `ATLAS_PUBLIC_URL`. The desktop
+cannot hold that shared secret or ask WorkOS, so the core answers as `main` does without them.
+`whatChanged:status` has `provisioning: null`. `whatChanged:products` checks the person's rights, then
+answers `not_configured` "Enable releases is not set up on this KRNL OS. Use Self-hosted what changed?
+instead." `whatChanged:enable` checks the rights and its arguments, then the sealing key, which the core
+does not have yet (next section), so it answers that key's `not_configured`; given a key, it takes the
+project's lease, answers as products does and gives the lease back. Unlinking drops the link without
+revoking its token and says so: `{ revoked: false, notice }` with `PROVISION_MESSAGES.notRevoked`. The
+agent tools `release_products`, `release_enable` and `release_unlink` answer the same. A product is
+linked by hand with a scoped token (Self-hosted what changed?, `whatChanged:link`).
+
+The configured paths (`openSession` onwards, `spend`, the opened/settled records) are not in the core;
+porting them is unit R5 of the plan, which waits for this decision to change.
+
+## 20 Nov 2026: the core has no key to seal what changed? tokens yet
+
+Decided in the KOB-187 port plan (D5).
+
+On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
+bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
+`iv.tag.body` in base64, but takes the key from one seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
+open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
+configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
+token, enable stops there before it takes the project's lease, and a command or capture through a link
+saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
+scope key, so that every member's device can open a link, and the seam is where that goes. The core's
+tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
+
+## 20 Nov 2026: what's true? on the desktop holds no token and enables nothing
+
+Decided in the KOB-187 port plan (D4 and D5).
+
+On `main` a project links its docs to what's true? with a product token sealed under
+`WHATS_TRUE_ENCRYPTION_KEY` (`hub/convex/lib/whatsTrue.ts:152-174`), and Enable docs makes the product and
+its token through provisioning (`docsProvisioning`, :74-95), which needs WorkOS and a secret shared with
+what's true?. The desktop has neither. The key sits behind a seam, `sealing_key(workspace)` in
+`krnl/crates/krnl-api/src/functions/whats_true/lib.rs`, which has no key yet, and provisioning is always
+off. So every call answers as `main` does with both unset:
+
+- `whatsTrue:status` says `available: false` and `provisioning: null`.
+- `whatsTrue:products` answers `not_configured` "Enable docs is not set up on this KRNL OS. Link a
+  self-hosted what's true? with a token instead."
+- `whatsTrue:enable` and `whatsTrue:link` answer `not_configured` "what's true? encryption is not configured
+  on this KRNL OS" once their own checks pass, and `whatsTrue:overview` does for a linked project.
+- `whatsTrue:unlink` works, but never revokes the token, as no session to what's true? opens: it answers
+  `revoked: false` with the notice to revoke the token in what's true?.
+
+The rate limit Enable docs spends (`whatsTrue:spend`) is not ported: only an open session reaches it. The
+key is to come from the workspace's sync scope key, which every member device holds, so a link made on one
+device opens on another.
+
+## 20 Nov 2026: a what's true? link with no credential
+
+Decided in the KOB-187 port plan (D6).
+
+An export never carries a link's `credential` or `tokenId` (`hub/convex/lib/purge.ts:316-318`), so a link
+an import brought has neither. On `main` every link has a credential (`hub/convex/schema.ts`
+`whatsTrueLinks`). For a link without one the core answers:
+
+- `whatsTrue:status` shows it, not provisioned.
+- `whatsTrue:unlink` removes it without asking what's true? anything, which is what lets its project or
+  workspace be deleted for good. On `main` the lease's `claim` would refuse it, as its returns validator
+  wants a credential.
+- `whatsTrue:overview` and the docs tools answer `not_configured` "what's true? encryption is not
+  configured on this KRNL OS", where `main`'s `unseal(undefined, ...)` would throw.
+
+## 20 Nov 2026: outbound answers have a default size limit
+
+Recorded in the KOB-187 outbound client review (T0).
+
+On `main`, calls such as `gh` (`hub/convex/lib/github.ts:147-167`) read the full answer at any
+size with `res.text()` or `res.json()`. The Rust client's default cap is 32 MiB per response body
+to bound memory use. A request can set its own cap with `Request::limit`. The client returns
+`Failure::TooLarge` when the response body exceeds that request's cap.
+
+## 20 Nov 2026: outbound redirects use HTTPS only
+
+Recorded in the KOB-187 GitHub port review.
+
+On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
+(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
+The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
+time and fail the outbound request if a redirect points to HTTP. When that failure reaches
+the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
+`server_error`, and the setup callback redirects with `github=failed`.
+
+## 21 Nov 2026: Google Sheets redirects return from their headers
+
+On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
+successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
+headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
+success-only body buffering with the 20 MB cap
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
+`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
+without waiting for the response body.
+
+## 20 Nov 2026: half a surrogate pair in a sheet's tab name
+
+Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
+
+On `main`, a tab's name is read from Google's page with `JSON.parse` and its `&#…;` entities are
+replaced (`hub/server/googleSheets.ts:145-170`), and JavaScript keeps half of a UTF-16 surrogate pair
+as it is. A Rust string holds only whole characters. In the core
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs`), an entity that names half a pair becomes
+U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so it is listed only if
+one of the page's links names it, where `main` lists it either way. Google writes whole characters,
+so only a page made to do this meets it.
+
+## 20 Nov 2026: the file sweep has no R2 notes to work on
+
+Decided by the orchestrator in the KOB-187 lane brief (S4).
+
+On `main`, `sweepFiles` (`hub/server/files.ts:234`) has four steps. Steps 2 and 3 remove the R2
+objects named in `file_blobs`: a deletion's bytes, and an upload's whose metadata never committed.
+The core keeps local file bytes in its own encrypted database (`fileChunks`), as `main` does for a
+file whose `store` is `postgres`, and deletes them in the same write as their metadata
+(`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
+(`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
+other two.
+
+## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
+
+The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
+shared database before deleting. On the desktop, file metadata and its claims can arrive in different
+sync batches. Deleting the metadata writes a tombstone that removes it on every device.
+
+The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
+leave it alone, and the change log carries only the document fields. The desktop sweep requires local
+file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
+transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
+for a file that arrived by sync, each kept claim stays until a live row claims the same file.
+
+## 20 Nov 2026: write receipts go when the next one is kept
+
+Decided by the KOB-187 port lane L5 (S4), under the brief's rule: the code stays unless an answer
+differs.
+
+On `main`, a write sent with an `opId` keeps its first answer as a receipt, and a resend gets that
+answer. `cleanupWriteReceipts` (`hub/server/engine/runtime.ts:1114`) deletes receipts older than 24
+hours, the 5,000 oldest on each five-minute run of `/api/jobs`. The core deletes every receipt older
+than 24 hours each time it keeps one (`krnl/crates/krnl-api/src/rpc.rs:246`). Neither looks at a
+receipt's age when it replays it. So they differ only in when a receipt over 24 hours old goes: on
+`main` within five minutes (later when more than 5,000 are waiting), in the core at the next write
+that keeps a receipt.
+
+Only a resend more than 24 hours after its write could see that. The one client that sends `opId`s
+(`hub/src/backend/client.ts:184-246`) tries a write at most four times, 0.3 to 1.2 seconds apart, each
+try within 90 seconds. No periodic job was added. A computer asleep for a day between two tries is
+the one case left: `main` would run that write again, and the core would give its first answer.
+
+## 20 Nov 2026: no count of RPC calls to purge
+
+Recorded by the KOB-187 port lane L5 (S4).
+
+On `main`, `takeRpcCalls` (`hub/server/rpcLimit.ts:17`) counts each caller's `/api/rpc` calls a minute
+in the `rpc_calls` table, so every server instance shares one count, and `purgeRpcCalls` (`:43`, the
+first thing `/api/jobs` runs, `hub/server/handler.ts:417`) forgets callers not seen for an hour. The
+core has no `rpc_calls` table and counts no `/api/rpc` calls: it listens on 127.0.0.1 for the one
+window holding its launch token. Its only count by caller, the client error reports'
+(`krnl/crates/krnl-api/src/functions/client_errors/report.rs` `Reporting`), is kept in memory until
+the app quits. There is nothing to purge, so `purgeRpcCalls` is not ported.
+
+## 20 Nov 2026: an imported attachment moves into storage without reserving any
+
+Decided by the orchestrator in the port plan of 20 Nov 2026 (D10, step 4 of the u12 review's design for
+KOB-181).
+
+On `main`, every way bytes become a stored file first reserves room for them: the workspace's quota
+(`hub/server/blobs.ts:248` `reserveQuota`) and the instance's ceiling (`:223` `reserveCeiling`), through
+`reserveStorage` (`:266`). A file that does not fit is refused. The hosted app has no move-in. In the
+native app, `files:moveIn` (`krnl/crates/krnl-api/src/functions/file_move_in.rs`) moves each attachment
+krnl-import kept aside into file storage and reserves nothing. Its bytes are on this device already, and
+they already count against the workspace's quota and the ceiling through `importedFiles`, so the move
+takes them from one counted place to another. A workspace over its quota after an import still gets
+every imported file moved in, and its next upload is refused, as on `main`.
+
+On `main` a stored file's path is a random UUID (`hub/server/files.ts:116`). A moved-in file's path, and
+its key, is `imported-` and its id instead, so every device that imports the same export moves it in
+under the same path, and the row sync keeps names bytes each device has. Its row can reach a device by
+sync before that device moves its own copy in; the kept bytes are then copied under the row's key and
+the kept rows dropped, so the file counts once.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.

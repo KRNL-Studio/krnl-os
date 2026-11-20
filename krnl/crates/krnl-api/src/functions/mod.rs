@@ -18,6 +18,7 @@ pub mod people;
 mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
+mod agent_caller;
 mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
@@ -55,6 +56,7 @@ mod database_relations;
 mod database_row_copies;
 mod database_runtime;
 mod database_shared;
+mod database_sheets;
 mod database_subitems;
 mod database_templates;
 mod database_values;
@@ -73,23 +75,35 @@ mod export_map;
 mod export_rows;
 mod export_walk;
 mod exports;
+mod file_move_in;
+mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
+mod github;
+mod github_actions;
+pub(crate) mod github_http;
+mod github_ingest;
 mod github_issue_links;
+mod github_lib;
 mod github_management;
+mod github_move_in;
 mod github_read;
+mod github_store;
+mod google_sheets;
 mod history;
 mod history_web;
 mod knowledge;
 mod knowledge_restore;
 mod knowledge_transport;
 mod many;
+pub(crate) mod mcp_config;
 mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
 mod purge;
+mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -100,7 +114,8 @@ mod sessions;
 mod text_merge;
 mod users;
 mod what_changed;
-mod whats_true;
+pub(crate) mod whats_true;
+mod whats_true_move_in;
 mod work_queue;
 mod work_queue_state;
 mod working_rules;
@@ -122,6 +137,7 @@ pub(crate) use database_form_http::router as form_router;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
+mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
 #[cfg(test)]
@@ -204,6 +220,7 @@ const MODULES: &[Functions] = &[
     database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
+    database_sheets::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,
@@ -211,6 +228,9 @@ const MODULES: &[Functions] = &[
     exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github::FUNCTIONS,
+    github_actions::FUNCTIONS,
+    github_http::FUNCTIONS,
     github_issue_links::FUNCTIONS,
     github_management::FUNCTIONS,
     github_read::FUNCTIONS,
@@ -231,6 +251,7 @@ const MODULES: &[Functions] = &[
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    release_feeds::FUNCTIONS,
     reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
@@ -257,25 +278,47 @@ const MODULE_JOBS: &[Jobs] = &[
     deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
+    file_move_in::JOBS,
+    file_sweep::JOBS,
+    github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
+    issue_aging::JOBS,
     issue_bulk::JOBS,
+    mcp_oauth::JOBS,
     move_knowledge::JOBS,
     prosemirror::JOBS,
+    release_feeds::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
+    whats_true_move_in::JOBS,
     workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
-/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest, `issueAging:digest` after.
+/// Each is in a module's `JOBS`, added by that module's owner.
+/// - `files:sweep` (handler.ts:421 `sweepFiles`, its steps 1 and 4): first, as it runs before the due jobs.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+/// - `files:moveIn` (core only): attachments an earlier import kept aside, into file storage
+///   (file_move_in.rs).
+/// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
+///   (github_move_in.rs).
+/// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
+pub const PERIODIC: &[&str] = &[
+    "files:sweep",
+    "releaseFeeds:sweep",
+    "clientErrors:digest",
+    "issueAging:digest",
+    "docContent:moveIn",
+    "databases:moveIn",
+    "files:moveIn",
+    "github:moveIn",
+    "whatsTrue:moveIn",
+];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

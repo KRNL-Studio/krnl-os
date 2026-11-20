@@ -9,6 +9,7 @@ import {
   undoLabel,
   withPin,
   nextOptionColour,
+  defaultStatusOptions,
   optionSwatch,
   recordGroup,
   relativeDate,
@@ -31,6 +32,23 @@ describe('record page helpers', () => {
     // Blue and Violet are taken, so the first free swatch in palette order is Gray.
     expect(nextOptionColour(used)).toBe('#6e6878');
     expect(nextOptionColour([])).toBe('#6e6878');
+  });
+
+  it('starts a new status property with one option in each group, in a shape the server accepts', () => {
+    let n = 0;
+    const options = defaultStatusOptions(() => `o_${++n}`);
+    expect(options.map((o) => [o.name, o.group])).toEqual([
+      ['Not started', 'todo'],
+      ['In progress', 'in_progress'],
+      ['Done', 'done'],
+    ]);
+    // The checks in convex/lib/databaseValues.ts: ids are keys, colours are hex, and no two options share an id.
+    for (const o of options) {
+      expect(o.id).toMatch(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/);
+      expect(o.color).toMatch(/^#[0-9a-fA-F]{6}$/);
+    }
+    expect(new Set(options.map((o) => o.id)).size).toBe(3);
+    expect(new Set(options.map((o) => o.color)).size).toBe(3);
   });
 
   it('groups properties by type, with automatic and formula properties under Advanced', () => {

@@ -223,28 +223,28 @@ impl Drop for Core {
 }
 
 /// Listen on the port this database used last time, so the window keeps its origin and with it
-/// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
-/// when that port is taken does it move to a new one, and remember that.
-async fn listen(app: &Arc<App>, db: &Path) -> Result<u16, Failure> {
+/// everything the UI saved in the browser storage (the theme, view choices, unsent drafts), and MCP
+/// connections keep their address. Only when that port is taken does it move to a new one, and
+/// remember that.
+async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
     let mut name = db.as_os_str().to_owned();
     name.push(".port");
     let file = PathBuf::from(name);
     let last: Option<u16> = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse().ok());
-    let served = match last {
-        Some(p) => match krnl_api::serve(app.clone(), p).await {
-            Ok(s) => s,
-            Err(_) => krnl_api::serve(app.clone(), 0).await?,
+    let listener = match last {
+        Some(p) => match krnl_api::bind(p).await {
+            Ok(l) => l,
+            Err(_) => krnl_api::bind(0).await?,
         },
-        None => krnl_api::serve(app.clone(), 0).await?,
+        None => krnl_api::bind(0).await?,
     };
-    // The server task runs until the core stops (`Core`); its handle is not needed.
-    let (port, _task) = served;
+    let port = listener.local_addr().context("reading the port the core listens on")?.port();
     if last != Some(port) {
         std::fs::write(&file, port.to_string())
             .with_context(|| format!("saving the port in {}", file.display()))
             .at(Step::Files(file.clone()))?;
     }
-    Ok(port)
+    Ok((listener, port))
 }
 
 /// Everything from the shell being ready to the windows being open.
@@ -274,13 +274,18 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
     let name = identity.name.clone();
+    let core = Core::start()?;
+    let (listener, port) = core.block_on(listen(&db))?;
+    let origin = format!("http://127.0.0.1:{port}");
     let mut app = App::new(store, identity, Some(ui));
     app.started = started;
+    // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
+    // make is bound to this address (D7).
+    app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
     let app = Arc::new(app);
-    let core = Core::start()?;
-    let port = core.block_on(listen(&app, &db))?;
-    let origin = format!("http://127.0.0.1:{port}");
+    // The server task runs until the core stops (`Core`); its handle is not needed.
+    let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);

@@ -355,11 +355,15 @@ impl Identities {
         let Some(key) = tuple(table, doc) else { return Ok(()) };
         if table == "githubInstallations" && !self.earlier_installations {
             // An installation is connected to one workspace, whichever it is (github.ts:201-206), so the
-            // ones an earlier import kept aside count too. Only their installationId is read: those rows are
-            // never validated, changed or moved. Every other identity is of this workspace's rows alone,
-            // and a docMedia row's file must be new here (`ensure_points_inside`).
+            // ones already here count too: in their table, or kept aside by an import from before the core
+            // had it, until github:moveIn moves them there. Only their installationId is read. Every other
+            // identity is of this workspace's rows alone, and a docMedia row's file must be new here
+            // (`ensure_points_inside`).
             self.earlier_installations = true;
-            let mut query = w.conn().prepare("select id, doc from importedRows where tbl = 'githubInstallations'")?;
+            let mut query = w.conn().prepare(
+                "select id, doc from githubInstallations
+                 union all select id, doc from importedRows where tbl = 'githubInstallations'",
+            )?;
             let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (old_id, raw) = row?;

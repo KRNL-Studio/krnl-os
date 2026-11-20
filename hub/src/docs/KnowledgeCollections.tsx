@@ -24,6 +24,7 @@ import { FolderChip, FolderLock } from '@/folders/FolderUI';
 import type { FolderTree } from '@/folders/model';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
+import { plural } from '@/lib/selection';
 import type { LibraryDocument } from './DocsPage';
 
 type DatabaseDoc = Doc<'databases'>;
@@ -208,7 +209,7 @@ export function KnowledgeCollections({
                     >
                       <span className="min-w-0 flex-1 truncate">{d.name}</span>
                       <span className="shrink-0 text-xs text-muted-foreground">
-                        {d.rowCount.toLocaleString('en-IN')} rows
+                        {plural(d.rowCount, 'row')}
                       </span>
                     </Link>
                   </li>

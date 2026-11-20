@@ -34,7 +34,7 @@ import { cn } from '@/lib/utils';
 import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, folderTree, useFileItem, useFolders, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
-import { useChecked, useEscapeClears } from '@/lib/selection';
+import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar } from '@/components/ItemsBar';
 
@@ -808,7 +808,7 @@ function DocList({
                       <span className="block truncate font-medium">{d.name}</span>
                       <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                         <span className="rounded-sm border px-1.5 py-px">Database</span>
-                        <span>{d.rowCount.toLocaleString('en-IN')} rows</span>
+                        <span>{plural(d.rowCount, 'row')}</span>
                       </span>
                       {!root && (
                         <PlaceLine
