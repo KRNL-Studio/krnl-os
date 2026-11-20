@@ -1,16 +1,22 @@
-//! An agent's view of a project's GitHub connection, and the no-code flag. TS: hub/convex/agentApi.ts:2534-2599
-use super::args::need;
+//! An agent's view of a project's GitHub connection and what it decides there as its device's owner: disconnecting a
+//! repository, whether its merges move issues, the no-code flag, strays and proposals. TS: hub/convex/agentApi.ts:2534-2621
+use super::args::{fewer, need, need_max};
 use super::names::project_for;
 use super::shapes::{iso, template};
 use super::writes::{bool, plain};
 use super::{Args, Verified};
-use crate::functions::github::{for_project_for, proposals_for};
+use crate::functions::github::{
+    accept_proposals_for, dismiss_proposals_for, dismiss_stray_for, for_project_for, proposals_for, set_automation_for,
+    unlink_repo_for,
+};
 use crate::functions::github_management::set_no_repository_for;
+use crate::functions::github_store::connected_repo;
 use crate::functions::js::truthy;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
 use krnl_core::access::Visible;
-use krnl_core::{AppError, AppResult};
+use krnl_core::id::is_id_of;
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
@@ -102,4 +108,98 @@ pub(super) fn github_no_repository(
         .ok_or_else(|| AppError::app("bad_request", "no_repository is required: true or false"))?;
     set_no_repository_for(ctx, w, str_of(&project, "_id"), none, Some(me))?;
     Ok(plain(json!({ "project": project.get("name"), "noRepository": none })))
+}
+
+/// Disconnect a repository from a project; what it linked stays (KOB-140). The device owner's call.
+/// TS: agentApi.ts:2550-2556
+pub(super) fn github_unlink(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let project = project_for(ctx, w, me, Some(need(a, "project")?))?.expect("required project");
+    let repo = connected_repo(w, str_of(&project, "_id"), need_max(a, "repo", 200)?)?;
+    unlink_repo_for(ctx, w, str_of(&repo, "_id"), Some(me))?;
+    Ok(plain(json!({ "ok": true, "repo": repo.get("fullName"), "connected": false })))
+}
+
+/// Whether a connected repository's pull requests move this project's issues (KOB-140). The device owner's call.
+/// TS: agentApi.ts:2558-2565
+pub(super) fn github_automation(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let project = project_for(ctx, w, me, Some(need(a, "project")?))?.expect("required project");
+    let repo = connected_repo(w, str_of(&project, "_id"), need_max(a, "repo", 200)?)?;
+    let automation =
+        bool(a, "automation")?.ok_or_else(|| AppError::app("bad_request", "automation is required: true or false"))?;
+    set_automation_for(ctx, w, str_of(&repo, "_id"), automation, Some(me))?;
+    Ok(plain(json!({ "repo": repo.get("fullName"), "automation": automation })))
+}
+
+/// Say a repository that named this project's issues is not for it, by the id github_status gives (KOB-140). The
+/// device owner's call. TS: agentApi.ts:2576-2585
+pub(super) fn github_dismiss_stray(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &Args,
+    _: &Verified,
+) -> AppResult<Visible<Value>> {
+    let project = project_for(ctx, w, me, Some(need(a, "project")?))?.expect("required project");
+    let id = need_max(a, "stray", 100)?;
+    let stray = if is_id_of(id, Table::GithubStrays) { w.get(Table::GithubStrays, id)? } else { None };
+    let here = |s: &Doc| str_of(s, "projectId") == str_of(&project, "_id") && !truthy(s.get("dismissed"));
+    let Some(stray) = stray.filter(here) else {
+        return Err(AppError::app("not_found", "No such repository waiting here. github_status lists them as strays."));
+    };
+    dismiss_stray_for(ctx, w, &stray, Some(me))?;
+    Ok(plain(json!({ "ok": true, "repo": stray.get("repo") })))
+}
+
+/// The most proposals one list names. TS: agentApi.ts:2606 `fewer(k, x, 50)`
+const DECIDED_AT_ONCE: usize = 50;
+
+/// Accept some proposals, which links each pull request and moves its issue as the merge would have, and dismiss
+/// others (KOB-140). Needs edit on the issues. TS: agentApi.ts:2598-2621
+pub(super) fn github_proposals_decide(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &Args,
+    _: &Verified,
+) -> AppResult<Visible<Value>> {
+    let project = project_for(ctx, w, me, Some(need(a, "project")?))?.expect("required project");
+    let ids = |k: &str| -> AppResult<Vec<String>> {
+        let Some(x) = a.get(k) else { return Ok(Vec::new()) };
+        let listed = x.as_array().filter(|xs| xs.iter().all(|y| y.as_str().is_some_and(|y| !y.is_empty())));
+        let Some(xs) = listed else {
+            return Err(AppError::app(
+                "bad_request",
+                format!("{k} must be a list of proposal ids from github_proposals"),
+            ));
+        };
+        fewer(k, xs.len(), DECIDED_AT_ONCE)?;
+        xs.iter()
+            .filter_map(Value::as_str)
+            .map(|y| match is_id_of(y, Table::GithubProposals) {
+                true => Ok(y.to_owned()),
+                false => Err(AppError::app("not_found", format!("No proposal {y}. github_proposals lists them."))),
+            })
+            .collect()
+    };
+    let accept = ids("accept")?;
+    let dismiss = ids("dismiss")?;
+    if accept.is_empty() && dismiss.is_empty() {
+        return Err(AppError::app("bad_request", "Pass accept, dismiss or both: lists of ids from github_proposals"));
+    }
+    if accept.iter().any(|id| dismiss.contains(id)) {
+        return Err(AppError::app("bad_request", "A proposal cannot be accepted and dismissed at once"));
+    }
+    for id in accept.iter().chain(&dismiss) {
+        let p = w.get(Table::GithubProposals, id)?;
+        if p.is_none_or(|p| str_of(&p, "projectId") != str_of(&project, "_id")) {
+            let name = template(project.get("name"));
+            return Err(AppError::app(
+                "not_found",
+                format!("No proposal {id} in {name}. github_proposals lists them."),
+            ));
+        }
+    }
+    let accepted = accept_proposals_for(ctx, w, &accept, Some(me))?;
+    let dismissed = dismiss_proposals_for(ctx, w, &dismiss, Some(me))?;
+    Ok(plain(json!({ "accepted": accepted, "dismissed": dismissed })))
 }

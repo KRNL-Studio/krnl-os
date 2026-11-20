@@ -68,8 +68,8 @@ const OPEN_MAX: usize = 1000;
 const READ_MAX: usize = 5000;
 /// Labels offered to filter by.
 const LABEL_CHOICES: usize = 100;
-const LABEL_MAX: usize = 30;
-const LABELS_MAX: usize = 10;
+pub(crate) const LABEL_MAX: usize = 30;
+pub(crate) const LABELS_MAX: usize = 10;
 /// The most sub-issues one issue can have.
 const CHILDREN_MAX: usize = 100;
 /// Open issues My issues shows.
