@@ -65,6 +65,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await dialog.getByRole('button', { name: `Unlink ${name}` }).click();
     await ask.getByRole('heading', { name: `Unlink ${name}?` }).waitFor();
     await ask.getByRole('button', { name: 'Unlink', exact: true }).click();
+    // The question stays until the unlink has finished. While it shows, the dialog under it is hidden from role
+    // queries, so a wait for that dialog to go would end at once.
+    await ask.waitFor({ state: 'detached', timeout: 20_000 });
   };
   const say = (text) => console.error(text);
   // Let the dialog and page finish fading in, so a screenshot shows the state and not the animation.

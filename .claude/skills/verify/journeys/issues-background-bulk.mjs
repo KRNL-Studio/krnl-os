@@ -2,8 +2,16 @@
 // the whole of it. What the screen says is read back from the API.
 const COUNT = 620;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-/** Until every animation and transition on the page has ended: a toast sliding in, the bar moving up for it. */
-const still = (page) => page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
+/** Until the toast and the selection bar have stopped moving: the toast slides in, the bar makes room for it. Only
+ *  theirs: the list goes on animating rows for longer than the toast stays. */
+const still = (page) =>
+  page.evaluate(() =>
+    Promise.all(
+      [...document.querySelectorAll('[data-sonner-toast], .selection-bar')]
+        .flatMap((el) => el.getAnimations({ subtree: true }))
+        .map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   const projectId = state.ids.projectId;
@@ -38,7 +46,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.getByRole('menuitem', { name: 'In progress' }).click();
   await page.getByText(/Updating [\d,]+ of 620…/).waitFor({ timeout: 20_000 });
   await shot('progress');
-  await page.getByText(`Updated ${COUNT} issues`).waitFor({ timeout: 120_000 });
+  const updated = page.locator('[data-sonner-toast]', { hasText: `Updated ${COUNT} issues` });
+  await updated.waitFor({ timeout: 120_000 });
+  // The pointer rests on the toast as soon as it shows, as a person's would while reading it: a toast stays four
+  // seconds, and the shot and reading 620 issues back from the API below can take longer, which took Undo away.
+  await updated.hover();
   await still(page); // the toast slides in over the bar, then sits above it
   await shot('result');
 

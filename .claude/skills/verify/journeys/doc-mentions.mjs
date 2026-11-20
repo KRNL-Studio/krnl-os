@@ -89,8 +89,21 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const last = page.getByRole('textbox', { name: 'Document content' }).getByText('Paragraph 40 of the venue notes.');
     const box = await last.boundingBox();
     await last.click({ position: { x: box.width - 2, y: box.height / 2 } });
-    await page.waitForFunction(() => !!document.activeElement?.closest('[contenteditable="true"]'));
-    await page.keyboard.press('End');
+    // The editor takes the click's caret on its own schedule, and an End pressed before that is undone by it. So press
+    // End until the caret sits at the end of that paragraph, two frames running.
+    const atEnd = () =>
+      page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                const s = getSelection();
+                done(s?.focusNode?.textContent === 'Paragraph 40 of the venue notes.' && s.focusOffset === s.focusNode.textContent.length);
+              }),
+            ),
+          ),
+      );
+    await until(async () => (await atEnd()) || (await page.keyboard.press('End'), false), 'the caret at the end of the last paragraph', 5_000);
     await page.keyboard.press('Enter');
     await page.keyboard.type('Please review, @Verify P', { delay: 20 });
     const menu = page.locator('#bn-suggestion-menu');
