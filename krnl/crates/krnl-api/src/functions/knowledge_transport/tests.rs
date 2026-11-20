@@ -134,7 +134,6 @@ fn public_rich_create_append_replace_and_restore_use_current_live_guards() {
 }
 
 // TS: hub/convex/knowledgeTransport.test.ts:163, first-use and heartbeat control.
-// The source live-notice assertion is not represented by this native fixture.
 #[test]
 fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     let f = Fx::new("read-heartbeat");
@@ -144,13 +143,20 @@ fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     super::super::docs_node::seed(&action, json!({ "docId": id, "markdown": "Existing" })).unwrap();
     assert!(f.w.first(Table::Members, &[("name", json!(AGENT))]).is_none());
     assert_eq!(f.read(&id)["markdown"], "Existing\n");
+    let member = f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap();
     f.w.patch(Table::ApiKeys, &f.key_id, json!({ "lastUsedAt": 0 }));
+    let mut notices = f.w.app.hub.subscribe();
     assert_eq!(f.read(&id)["markdown"], "Existing\n");
     assert_eq!(f.w.first(Table::ApiKeys, &[("tokenHash", json!(f.key))]).unwrap()["lastUsedAt"], 0);
+    assert_eq!(f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap(), member);
+    while let Ok(notice) = notices.try_recv() {
+        let tables = notice.payload["tables"].as_array().cloned().unwrap_or_default();
+        assert!(!tables.contains(&json!("apiKeys")) && !tables.contains(&json!("members")), "{tables:?}");
+    }
 }
 
-// TS: hub/convex/knowledgeTransport.test.ts:177, read/write/export seal assertions.
-// Archive restore assertions remain in knowledge_restore::tests and the dispatch control below.
+// TS: hub/convex/knowledgeTransport.test.ts:177, all its assertions. The doc_write and doc_restore after the
+// run's restore are this port's own.
 #[test]
 fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
     let f = Fx::new("write-run-seals");
@@ -192,7 +198,7 @@ fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
     }
     assert!(matches!(
         f.w.dispatch(&token, "some-other-agent", "doc_read", json!({ "id": public["id"] })),
-        Reply::Refused { status: 403, .. }
+        Reply::Refused { status: 403, code, .. } if code == "forbidden"
     ));
     assert!(f.w.first(Table::Runs, &[("tokenHash", json!(token))]).unwrap().get("actedAt").is_none_or(|v| v.is_null()));
     let mut exported = Vec::new();
@@ -217,6 +223,27 @@ fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
         .unwrap()
         .get("actedAt")
         .is_none_or(|v| v.is_null()));
+    // TS :230-256: the run restores a copy, content then links. It stays archived, and it marks the run acted.
+    let source = json!({ "_id": "runRecoveryCopy", "title": "Run restored page", "markdown": "Public recovery", "archived": true });
+    let recovery = result(f.w.dispatch(
+        &token,
+        "",
+        "knowledge_restore",
+        json!({ "workspaceId": f.s.ws, "document": source, "mode": "copy", "phase": "content" }),
+    ));
+    result(f.w.dispatch(
+        &token,
+        "",
+        "knowledge_restore",
+        json!({ "workspaceId": f.s.ws, "document": source, "mode": "copy", "phase": "links",
+            "idMap": { "runRecoveryCopy": recovery["documentId"] }, "expectedRevision": recovery["revision"],
+            "baseVersion": recovery["baseVersion"] }),
+    ));
+    let owner = ActionCtx::new(&f.w.app, Some(&f.w.app.identity));
+    let restored = super::super::docs_node::read_document(&owner, json!({ "docId": recovery["documentId"] })).unwrap();
+    assert_eq!(restored["doc"]["archived"], true);
+    assert!(truthy(f.w.app.store.read(|r| r.get(Table::Runs, &run)).unwrap().unwrap().get("actedAt")));
+    f.w.patch(Table::Runs, &run, json!({ "actedAt": null }));
     let appended = result(f.w.dispatch(
         &token,
         "",

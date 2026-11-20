@@ -86,7 +86,7 @@ fn export_limit(a: &Args) -> AppResult<f64> {
     Ok(value.min(10.0))
 }
 
-// TS: hub/convex/knowledgeTransport.ts:65 explicitCreation
+// TS: hub/convex/knowledgeTransport.ts:61 explicitCreation
 fn explicit_creation(a: &Args) -> AppResult<bool> {
     if a.get("create").is_some_and(|v| !v.is_boolean()) {
         return Err(bad("create must be a boolean"));
@@ -103,7 +103,7 @@ fn explicit_creation(a: &Args) -> AppResult<bool> {
     Ok(true)
 }
 
-// TS: hub/convex/knowledgeTransport.ts:75 withoutTitleHeading. The class is JavaScript's \s.
+// TS: hub/convex/knowledgeTransport.ts:70 withoutTitleHeading. The class is JavaScript's \s.
 fn without_title_heading(markdown: &str, title: Option<&str>) -> String {
     let Some(title) = title.filter(|t| !js_trim(t).is_empty()) else { return markdown.to_owned() };
     static HEADING: OnceLock<Regex> = OnceLock::new();
@@ -123,7 +123,7 @@ fn without_title_heading(markdown: &str, title: Option<&str>) -> String {
     blank.replace(rest, "").into_owned()
 }
 
-// TS: hub/convex/knowledgeTransport.ts:83 input
+// TS: hub/convex/knowledgeTransport.ts:77 input
 fn input(a: &Args) -> AppResult<Value> {
     let markdown = text(a, "markdown", 900_000)?;
     if a.get("blocks").is_some_and(|v| !v.is_array()) {
@@ -204,7 +204,7 @@ fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
     Ok(Value::Array(blocks.as_array().into_iter().flatten().map(|v| block(v, &destination)).collect()))
 }
 
-/// The caller, read-only: None when the name has never called before. TS: knowledgeTransport.ts:125
+/// The caller, read-only: None when the name has never called before. TS: knowledgeTransport.ts:128
 /// member, for a device key.
 fn member(ctx: &Ctx, r: &Read, req: &Request, record: Option<&Write>) -> AppResult<Option<Doc>> {
     if !RICH_ACTIONS.contains(&req.action) {
@@ -224,7 +224,7 @@ fn member(ctx: &Ctx, r: &Read, req: &Request, record: Option<&Write>) -> AppResu
     }
 }
 
-/// TS: knowledgeTransport.ts:156 workspace: a workspace the call names must be the caller's.
+/// TS: knowledgeTransport.ts:153 workspace: a workspace the call names must be the caller's.
 fn workspace(a: &Args, me: &Doc) -> AppResult<()> {
     match text(a, "workspaceId", 200)? {
         Some(w) if w != str_of(me, "workspaceId") => Err(AppError::app("not_found", "No such workspace")),
@@ -241,7 +241,7 @@ struct Context {
     page: Option<Value>,
 }
 
-/// TS: knowledgeTransport.ts:172 context, device document and transfer branches.
+/// TS: knowledgeTransport.ts:169 context, device document and transfer branches.
 fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Context>> {
     let Some(me) = member(ctx, r, req, None)? else { return Ok(None) };
     let a = object(req.args)?;
@@ -297,7 +297,7 @@ fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Context>> {
     Ok(Some(Context { me, doc, historic, project_id, folder_id, page: None }))
 }
 
-/// TS: knowledgeTransport.ts:272 call
+/// TS: knowledgeTransport.ts:282 call
 pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     let a = object(req.args)?;
     if req.action == "knowledge_restore" {
@@ -305,7 +305,7 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     }
     let mut c = ctx.query(|c, r| context(c, r, req))?;
     if c.is_none() {
-        // TS: knowledgeTransport.ts:164 initializeCaller
+        // TS: knowledgeTransport.ts:160 initializeCaller
         ctx.mutation(|c, w| {
             if member(c, w, req, None)?.is_none() {
                 agent_for(c, w, req.token_hash, req.agent, false)?;
