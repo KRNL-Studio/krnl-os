@@ -9,6 +9,7 @@ import { liveDocument, initializeDocument } from './prosemirror';
 import { blocksNode } from './lib/document';
 import { automatic, type Property, type Values } from '../shared/databases';
 import { copyStoredFile } from '../server/engine/runtime';
+import { fileId } from './knowledgeRestore';
 
 type Ctx = QueryCtx | MutationCtx;
 // A token is a whole word: it starts the text or follows a space, so sales@meta.com is an address, not a token.
@@ -98,7 +99,7 @@ export async function templateFor(ctx: Ctx, me: Doc<'members'>, database: Doc<'d
   return template?.databaseId === database._id ? template : null;
 }
 async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>, target: Id<'docs'>) {
-  let content = JSON.stringify((await liveDocument(ctx, source)).doc.toJSON());
+  const document = (await liveDocument(ctx, source)).doc;
   const copied = new Map<string, string>();
   const { rows: files, truncated } = await takeVisible(
     ctx.db.query('docMedia').withIndex('by_docId', (q) => q.eq('docId', source)),
@@ -118,9 +119,13 @@ async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>
       contentType: file.contentType,
     });
     copied.set(file.storageId, storageId);
-    for (const prefix of ['atlas://file/', 'storageId='])
-      content = content.split(`${prefix}${file.storageId}`).join(`${prefix}${storageId}`);
   }
+  const content = JSON.stringify(document.toJSON(), (key: string, value: unknown) => {
+    if ((key !== 'url' && key !== 'href') || typeof value !== 'string') return value;
+    const id = fileId(value);
+    const copy = id && copied.get(id);
+    return copy ? `atlas://file/${copy}` : value;
+  });
   return { content, copied };
 }
 export function copyFileValues(properties: Property[], values: Values, copied: Map<string, string>): Values {

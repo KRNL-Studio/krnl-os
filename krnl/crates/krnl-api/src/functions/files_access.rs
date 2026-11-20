@@ -7,17 +7,20 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::agent_api::read_agent_member;
 use super::args::{args, id_arg};
 use super::js::{js_number, js_slice, js_trim, truthy};
+use super::knowledge_restore::file_id;
 use super::mcp_oauth::{agent_grant_live, principal_for};
 use super::prosemirror::{settle_edits, take_rows};
 use super::run_policy::CHAT_NO_FILES;
@@ -77,7 +80,7 @@ fn removed(m: &Doc) -> bool {
 }
 
 /// The member a file request speaks for: the signed-in person, an agent's key or run token, or a
-/// person's OAuth connection. TS: hub/convex/filesAccess.ts:20 fileMember
+/// person's OAuth connection. TS: hub/convex/filesAccess.ts:21 fileMember
 pub(crate) fn file_member(
     ctx: &Ctx,
     r: &Read,
@@ -110,7 +113,7 @@ pub(crate) fn file_member(
 }
 
 /// The page a file is uploaded to and who uploads it, who must be able to edit it.
-/// TS: hub/convex/filesAccess.ts:36 uploadTarget
+/// TS: hub/convex/filesAccess.ts:37 uploadTarget
 pub(crate) fn upload_target(
     ctx: &Ctx,
     r: &Read,
@@ -138,7 +141,7 @@ struct Attachment {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:47 attachmentFor
+/// TS: hub/convex/filesAccess.ts:48 attachmentFor
 fn attachment_for(
     ctx: &Ctx,
     r: &Read,
@@ -193,7 +196,7 @@ fn attachment_for(
 }
 
 /// A file's metadata, with a link to it, for a member who may see what holds it.
-/// TS: hub/convex/filesAccess.ts:76 readFileFor
+/// TS: hub/convex/filesAccess.ts:77 readFileFor
 pub(crate) fn read_file_for(ctx: &Ctx, r: &Read, me: &Doc, storage_id: &str) -> AppResult<Visible<Value>> {
     let attachment = attachment_for(ctx, r, storage_id, Some(me), None)?;
     let Some(Attachment { claim, name }) = attachment else { return Err(forbidden("No access to that file")) };
@@ -215,7 +218,7 @@ pub(crate) fn read_file_for(ctx: &Ctx, r: &Read, me: &Doc, storage_id: &str) -> 
     }))
 }
 
-/// The page's attachments, for a member who may read the page. TS: hub/convex/filesAccess.ts:85
+/// The page's attachments, for a member who may read the page. TS: hub/convex/filesAccess.ts:86
 /// listForMember
 pub(crate) fn list_for_member(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> AppResult<Visible<Vec<Value>>> {
     let doc = r.get(Table::Docs, doc_id)?;
@@ -240,7 +243,7 @@ pub(crate) fn list_for_member(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> Ap
 }
 
 /// A file name safe to keep and to send in a header: no control characters or path separators, at
-/// most 240 UTF-16 units. TS: hub/convex/filesAccess.ts:95 attachmentName
+/// most 240 UTF-16 units. TS: hub/convex/filesAccess.ts:96 attachmentName
 pub fn attachment_name(name: &str) -> String {
     let safe: String = name
         .chars()
@@ -255,11 +258,11 @@ pub fn attachment_name(name: &str) -> String {
 }
 
 /// Bytes an upload may have, and how long after it a file may still be attached.
-/// TS: hub/convex/filesAccess.ts:105
+/// TS: hub/convex/filesAccess.ts:106
 const ATTACH_MAX_BYTES: f64 = 100.0 * 1024.0 * 1024.0;
 const ATTACH_WITHIN_MS: f64 = 60.0 * 60_000.0;
 
-/// Claim an upload for a page. TS: hub/convex/filesAccess.ts:99 attachFile
+/// Claim an upload for a page. TS: hub/convex/filesAccess.ts:100 attachFile
 pub(crate) fn attach_file(
     ctx: &Ctx,
     w: &Write,
@@ -298,7 +301,7 @@ pub(crate) fn attach_file(
     }
     // Only the person who uploaded it may claim an upload, and only in its own workspace: a storage id
     // alone must not bring another workspace's file under this page's access (KOB-407).
-    // TS: hub/convex/filesAccess.ts:112
+    // TS: hub/convex/filesAccess.ts:113
     if meta.get("workspaceId") != doc.get("workspaceId") || meta.get("owner") != me.get("_id") {
         return Err(fail("bad_request", "No valid recent upload"));
     }
@@ -327,7 +330,7 @@ pub(crate) fn attach_file(
 }
 
 /// Whether the agent or connection may upload to the page: its workspace and the member it uploads
-/// as. Only the server calls it. TS: hub/convex/filesAccess.ts:121 canUpload
+/// as. Only the server calls it. TS: hub/convex/filesAccess.ts:122 canUpload
 pub(crate) fn can_upload(
     ctx: &Ctx,
     r: &Read,
@@ -347,7 +350,7 @@ pub(crate) struct Authorized {
 }
 
 /// Only the download route carries a signed caller into this read. It does not mint a new URL.
-/// TS: hub/convex/filesAccess.ts:127 authorize
+/// TS: hub/convex/filesAccess.ts:128 authorize
 pub(crate) fn authorize(
     ctx: &Ctx,
     r: &Read,
@@ -369,7 +372,7 @@ struct StorageArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:138 read
+/// TS: hub/convex/filesAccess.ts:139 read
 fn read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let StorageArgs { storage_id } = args(a)?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
@@ -400,7 +403,7 @@ struct DocArgs {
     doc_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:152 list
+/// TS: hub/convex/filesAccess.ts:153 list
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let DocArgs { doc_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -413,14 +416,14 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// Whether a page's saved content points at a file: an image, file block or link to it.
-/// TS: hub/convex/filesAccess.ts:158 contentUses
+/// TS: hub/convex/filesAccess.ts:159 contentUses
 fn content_uses(doc: &Doc, storage_id: &str) -> bool {
     shows(doc.get("markdown"), doc.get("blocks"), storage_id)
 }
 
 /// `markdown + JSON.stringify(blocks)` holds a link to the file. The text is only searched for a
 /// link, which no key order or JSON escaping changes; a %XX escape is read as its character.
-/// TS: hub/convex/filesAccess.ts:162 shows
+/// TS: hub/convex/filesAccess.ts:163 shows
 fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> bool {
     let mut text = match markdown {
         Some(Value::String(s)) => s.clone(),
@@ -436,7 +439,7 @@ fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> 
 
 /// Text with each %XX escape of an ASCII character read as that character, as a browser reads a
 /// link's query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
-/// TS: hub/convex/filesAccess.ts:171 unescaped
+/// TS: hub/convex/filesAccess.ts:172 unescaped
 fn unescaped(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |b: u8| (b as char).to_digit(16);
@@ -458,11 +461,11 @@ fn unescaped(text: &str) -> String {
 }
 
 /// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
-/// TS: hub/convex/filesAccess.ts:175
+/// TS: hub/convex/filesAccess.ts:176
 const REVISIONS_CHECKED: u32 = 2000;
 
 /// Whether a kept revision of the page shows the file, so restoring or reading it still needs it.
-/// TS: hub/convex/filesAccess.ts:180 revisionUses
+/// TS: hub/convex/filesAccess.ts:181 revisionUses
 fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
     let read = Cell::new(0);
@@ -478,13 +481,13 @@ fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
 }
 
 /// Past this many pages and revisions of other pages read, a file is kept rather than risk one not
-/// read. TS: hub/convex/filesAccess.ts:177
+/// read. TS: hub/convex/filesAccess.ts:178
 const OTHER_PAGES_CHECKED: u32 = 2000;
 
 /// Whether another page in the workspace, a kept revision of one, or typing on one not yet
 /// recorded, shows the file. Such a page reads it through this page's claim, so the claim and the
 /// bytes must stay (KOB-406).
-/// TS: hub/convex/filesAccess.ts:194 elsewhereUses
+/// TS: hub/convex/filesAccess.ts:195 elsewhereUses
 fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let read = Cell::new(0);
     // Each page and revision read counts; at the cap the file is kept.
@@ -525,29 +528,23 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     }
 }
 
-/// The files content points at: an image, file block or link to one, as
-/// `/atlas:\/\/file\/([A-Za-z0-9_-]+)/g` and `/storageId=([A-Za-z0-9_-]+)/g` each find them in
-/// `JSON.stringify(blocks)` with its escapes read. TS: hub/convex/filesAccess.ts:211 fileIdsIn
+/// The files content points at: an image, file block or link to one.
+/// TS: hub/convex/filesAccess.ts:212 fileIdsIn
 fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
-    let text = unescaped(&serde_json::to_string(blocks).unwrap_or_default());
-    let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let mut ids = BTreeSet::new();
-    for prefix in ["atlas://file/", "storageId="] {
-        for (at, _) in text.match_indices(prefix) {
-            let rest = &text[at + prefix.len()..];
-            let id = &rest[..rest.find(|c| !id_char(c)).unwrap_or(rest.len())];
-            if !id.is_empty() {
-                ids.insert(id.to_owned());
-            }
-        }
-    }
+    static ATLAS: OnceLock<Regex> = OnceLock::new();
+    static URLS: OnceLock<Regex> = OnceLock::new();
+    let text = serde_json::to_string(blocks).unwrap_or_default();
+    let atlas = ATLAS.get_or_init(|| Regex::new(r"atlas://file/([A-Za-z0-9_-]+)").expect("valid pattern"));
+    let urls = URLS.get_or_init(|| Regex::new(r#"(?i)(?:https?://|/)[^\s"\\<>]*"#).expect("valid pattern"));
+    let mut ids: BTreeSet<_> = atlas.captures_iter(&unescaped(&text)).map(|m| m[1].to_owned()).collect();
+    ids.extend(urls.find_iter(&text).filter_map(|m| file_id(m.as_str())));
     ids
 }
 
 /// A page shows only files attached to it (KOB-406). A file another page claims is read through
 /// that page's access and goes when it is taken off there, so content that newly shows one is
 /// refused: upload the file to this page instead. A file the page already showed keeps its place,
-/// so older pages stay editable. TS: hub/convex/filesAccess.ts:225 checkFileLinks
+/// so older pages stay editable. TS: hub/convex/filesAccess.ts:229 checkFileLinks
 pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
     let old = file_ids_in(previous);
     for id in file_ids_in(blocks) {
@@ -566,7 +563,7 @@ pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previou
 /// Takes a file off a page. A file the page still shows is kept: remove it from the page first. A
 /// file an older revision or another page shows leaves the attachment list but stays readable, so
 /// that revision still opens and restores whole and that page still shows it. Otherwise its bytes
-/// are deleted. TS: hub/convex/filesAccess.ts:241 detachFile
+/// are deleted. TS: hub/convex/filesAccess.ts:245 detachFile
 pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_id: &str) -> AppResult<Value> {
     let doc = w.get(Table::Docs, doc_id)?;
     let Some(doc) = doc.filter(|d| !archived(d) && d.get("workspaceId") == me.get("workspaceId") && !removed(me))
@@ -613,7 +610,7 @@ struct DetachArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:265 detach
+/// TS: hub/convex/filesAccess.ts:269 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DetachArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -630,7 +627,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:270 attach
+/// TS: hub/convex/filesAccess.ts:274 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;

@@ -193,7 +193,9 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":source,"storageId":storage_id,"name":"Image","size":3,"contentType":"image/png","createdBy":d.w.me}));
     d.body(&source,json!([
         {"type":"image","props":{"url":format!("atlas://file/{storage_id}")}},
-        {"type":"image","props":{"url":format!("https://atlas.test/api/storage/template-image?storageId={storage_id}")}}
+        {"type":"image","props":{"url":format!("https://atlas.test/api/storage/template-image?storageId={storage_id}&token=old-token")}},
+        {"type":"image","props":{"url":format!("https://example.com/image?storageId={storage_id}")}},
+        {"type":"paragraph","content":format!("Literal storageId={storage_id}")}
     ]));
     d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"files":[storage_id]}}));
     let other = d.w.ok(
@@ -228,9 +230,11 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert_eq!(history["page"][0]["kind"], "created");
     let markdown = d.markdown(&row["pageId"]);
     let copied = str_of(&attachment, "storageId");
-    assert!(markdown.contains(&format!("atlas://file/{copied}")));
-    assert!(markdown.contains(&format!("storageId={copied}")));
-    assert!(!markdown.contains(&storage_id));
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 2);
+    assert!(!markdown.contains("/api/storage/template-image"));
+    assert!(!markdown.contains("old-token"));
+    assert!(markdown.contains(&format!("https://example.com/image?storageId={storage_id}")));
+    assert!(markdown.contains(&format!("Literal storageId={storage_id}")));
     d.call("databaseTemplates:remove", json!({"templateId":id}));
     assert!(!d.w.ok(&d.w.owner, "docs:get", json!({"docId":row["pageId"]})).is_null());
     let count: i64 =
@@ -241,7 +245,7 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert_eq!(count, 3);
 }
 
-// TS: databaseTemplates.test.ts:219 "viewers cannot write templates or their bodies; current private folders govern every template path"
+// TS: databaseTemplates.test.ts:223 "viewers cannot write templates or their bodies; current private folders govern every template path"
 #[test]
 fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern_every_template_path() {
     let d = fixture("template-viewer");
@@ -284,7 +288,7 @@ fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern
     d.w.refused(&viewer, "prosemirror:getSnapshot", json!({"id":template["pageId"]}));
 }
 
-// TS: databaseTemplates.test.ts:262 "schema changes drop presets the new schema rejects, so rows still create and import"
+// TS: databaseTemplates.test.ts:266 "schema changes drop presets the new schema rejects, so rows still create and import"
 #[test]
 fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_import() {
     let d = fixture("template-schema");
@@ -303,7 +307,7 @@ fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_i
     assert_eq!(d.templates()[0]["values"], json!({"title":"Preset"}));
 }
 
-// TS: databaseTemplates.test.ts:289 "email addresses that contain a token are literal text, while standalone tokens still expand"
+// TS: databaseTemplates.test.ts:293 "email addresses that contain a token are literal text, while standalone tokens still expand"
 #[test]
 fn email_addresses_that_contain_a_token_are_literal_text_while_standalone_tokens_still_expand() {
     let me = fields(json!({"name":"Rohit","_id":"member-1"}));
@@ -381,7 +385,7 @@ fn template_pages_follow_the_database_place_and_refuse_missing_or_archived_owner
         if message == "No such template page"));
 }
 
-// TS: databaseTemplates.ts:145-151: an absent expectedRevision is omitted, and baseVersion still guards the copy.
+// TS: databaseTemplates.ts:150-156: an absent expectedRevision is omitted, and baseVersion still guards the copy.
 #[test]
 fn copying_a_template_to_a_page_without_revision_metadata_uses_its_live_version() {
     let d = fixture("template-no-revision");

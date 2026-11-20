@@ -342,7 +342,7 @@ fn doc_url(value: &str) -> Option<(String, String, bool)> {
     path.captures(value).map(|c| (c[1].into(), c.get(2).map_or("", |v| v.as_str()).into(), false))
 }
 // TS: hub/convex/knowledgeRestore.ts:225 fileId
-fn file_id(value: &str) -> Option<String> {
+pub(crate) fn file_id(value: &str) -> Option<String> {
     static ATLAS: OnceLock<Regex> = OnceLock::new();
     let atlas = ATLAS.get_or_init(|| {
         Regex::new(r"^atlas://file/([^/?#]+)(?:[?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern")

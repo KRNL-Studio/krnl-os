@@ -10,6 +10,7 @@ import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
+import { fileId } from './knowledgeRestore';
 
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
@@ -209,11 +210,14 @@ async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage
 
 /** The files content points at: an image, file block or link to one. */
 function fileIdsIn(blocks: unknown[]) {
-  const text = unescaped(JSON.stringify(blocks));
+  const text = JSON.stringify(blocks);
   const ids = new Set<string>();
-  // Each prefix on its own, so one inside the other (`storageId=atlas://file/...`) is still found.
-  for (const prefix of [/atlas:\/\/file\/([A-Za-z0-9_-]+)/g, /storageId=([A-Za-z0-9_-]+)/g])
-    for (const m of text.matchAll(prefix)) ids.add(m[1]);
+  for (const m of unescaped(text).matchAll(/atlas:\/\/file\/([A-Za-z0-9_-]+)/g)) ids.add(m[1]);
+  // A storageId query parameter only names a file on a download route.
+  for (const m of text.matchAll(/(?:https?:\/\/|\/)[^\s"\\<>]*/gi)) {
+    const id = fileId(m[0]);
+    if (id) ids.add(id);
+  }
   return ids;
 }
 

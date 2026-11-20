@@ -16,6 +16,7 @@ use super::database_shared::{automatic, field};
 use super::database_values::validate_values;
 use super::databases::{database_for, ensure_page_for, references};
 use super::js::{js_len, js_number, js_slice, js_trim, to_iso_string, truthy};
+use super::knowledge_restore::file_id;
 use super::prosemirror::{commit_prepared_document, initialize_document, live_document, settle_edits};
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -32,7 +33,7 @@ pub const FUNCTIONS: Functions = &[
 ];
 
 /// The matches of TOKEN, without consuming its leading space or trailing lookahead.
-/// TS: databaseTemplates.ts:15 TOKEN
+/// TS: databaseTemplates.ts:16 TOKEN
 fn tokens(text: &str) -> Vec<(usize, usize, &str)> {
     let whitespace = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
     text.match_indices('@')
@@ -55,16 +56,16 @@ fn tokens(text: &str) -> Vec<(usize, usize, &str)> {
         .collect()
 }
 
-/// TS: databaseTemplates.ts:17 hasToken
+/// TS: databaseTemplates.ts:18 hasToken
 pub(crate) fn has_token(text: &str) -> bool {
     !tokens(text).is_empty()
 }
 
-/// TS: databaseTemplates.ts:18 resolveTemplateValues
+/// TS: databaseTemplates.ts:19 resolveTemplateValues
 pub(crate) fn resolve_template_values(values: &Value, me: &Doc, now: f64) -> Value {
     let iso = to_iso_string(now).expect("valid current time");
     let today = &iso[..10];
-    // TS: databaseTemplates.ts:20 replace
+    // TS: databaseTemplates.ts:21 replace
     fn replace(value: &Value, me: &Doc, today: &str, iso: &str) -> Value {
         match value {
             Value::String(s) if s == "@me" => me.get("name").cloned().unwrap_or(Value::Null),
@@ -101,7 +102,7 @@ pub(crate) fn resolve_template_values(values: &Value, me: &Doc, now: f64) -> Val
     replace(values, me, today, &iso)
 }
 
-/// TS: databaseTemplates.ts:39 validPresets
+/// TS: databaseTemplates.ts:40 validPresets
 pub(crate) fn valid_presets(properties: &[Value], values: &Value, expand: impl Fn(&Value) -> Value) -> Value {
     let mut out = Map::new();
     for (id, value) in values.as_object().into_iter().flatten() {
@@ -118,7 +119,7 @@ pub(crate) fn valid_presets(properties: &[Value], values: &Value, expand: impl F
     Value::Object(out)
 }
 
-/// TS: databaseTemplates.ts:59 prunePresets
+/// TS: databaseTemplates.ts:60 prunePresets
 pub(crate) fn prune_presets(w: &Write, me: &Doc, database_id: &str, properties: &Value) -> AppResult<()> {
     for template in templates(w, database_id)? {
         let before = template.get("values").unwrap_or(&Value::Null);
@@ -146,7 +147,7 @@ pub(crate) fn prune_presets(w: &Write, me: &Doc, database_id: &str, properties: 
 }
 
 /// The bounded by_databaseId reads shared by prunePresets and listTemplatesFor.
-/// TS: databaseTemplates.ts:60-63,83-86
+/// TS: databaseTemplates.ts:61-64,84-87
 fn templates(r: &Read, database_id: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::DatabaseTemplates, "by_databaseId")?.eq("databaseId", database_id);
     let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
@@ -157,7 +158,7 @@ fn templates(r: &Read, database_id: &str) -> AppResult<Vec<Doc>> {
         .collect())
 }
 
-/// TS: databaseTemplates.ts:81 listTemplatesFor
+/// TS: databaseTemplates.ts:82 listTemplatesFor
 pub(crate) fn list_templates_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &str) -> AppResult<Vec<Doc>> {
     database_for(ctx, r, me, database_id, Level::View)?;
     let mut rows = templates(r, database_id)?;
@@ -165,7 +166,7 @@ pub(crate) fn list_templates_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &st
     Ok(rows)
 }
 
-/// TS: databaseTemplates.ts:89 templateFor
+/// TS: databaseTemplates.ts:90 templateFor
 pub(crate) fn template_for(
     ctx: &Ctx,
     r: &Read,
@@ -190,7 +191,7 @@ pub(crate) fn template_for(
     Ok(template.filter(|t| t.get("databaseId") == database.get("_id")))
 }
 
-/// TS: databaseTemplates.ts:100 copyBody
+/// TS: databaseTemplates.ts:101 copyBody
 fn copy_body(
     ctx: &Ctx,
     w: &Write,
@@ -198,7 +199,7 @@ fn copy_body(
     source: &str,
     target: &str,
 ) -> AppResult<(String, HashMap<String, String>)> {
-    let mut content = live_document(w, source)?.doc.to_json_string();
+    let document = live_document(w, source)?.doc;
     let mut copied = HashMap::new();
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", source);
     let (files, truncated) = take_visible(
@@ -226,15 +227,33 @@ fn copy_body(
             }
         }
         w.insert(Table::DocMedia, media)?;
-        for prefix in ["atlas://file/", "storageId="] {
-            content = content.replace(&format!("{prefix}{old}"), &format!("{prefix}{storage_id}"));
-        }
         copied.insert(old.to_owned(), storage_id);
     }
-    Ok((content, copied))
+    let mut content = document.to_json();
+    remap_file_links(&mut content, &copied);
+    Ok((content.to_string(), copied))
 }
 
-/// TS: databaseTemplates.ts:126 copyFileValues
+// TS: databaseTemplates.ts:123 (JSON.stringify replacer)
+fn remap_file_links(value: &mut Value, copied: &HashMap<String, String>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(key.as_str(), "url" | "href") {
+                    if let Some(copy) = value.as_str().and_then(file_id).and_then(|id| copied.get(&id)) {
+                        *value = json!(format!("atlas://file/{copy}"));
+                        continue;
+                    }
+                }
+                remap_file_links(value, copied);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(|value| remap_file_links(value, copied)),
+        _ => {}
+    }
+}
+
+/// TS: databaseTemplates.ts:131 copyFileValues
 pub(crate) fn copy_file_values(properties: &[Value], values: &Value, copied: &HashMap<String, String>) -> Value {
     let mut out = values.clone();
     for p in properties {
@@ -252,7 +271,7 @@ pub(crate) fn copy_file_values(properties: &[Value], values: &Value, copied: &Ha
     out
 }
 
-/// TS: databaseTemplates.ts:133 copyTemplatePage
+/// TS: databaseTemplates.ts:138 copyTemplatePage
 pub(crate) fn copy_template_page(
     ctx: &Ctx,
     w: &Write,
@@ -276,7 +295,7 @@ pub(crate) fn copy_template_page(
     Ok(copied)
 }
 
-/// TS: databaseTemplates.ts:155 signed
+/// TS: databaseTemplates.ts:160 signed
 fn signed(ctx: &Ctx, r: &Read, database_id: &str, edit: bool) -> AppResult<(Doc, Value)> {
     let database =
         r.get(Table::Databases, database_id)?.ok_or_else(|| AppError::app("not_found", "No such database"))?;
@@ -291,7 +310,7 @@ struct DatabaseArgs {
     database_id: String,
 }
 
-/// TS: databaseTemplates.ts:161 list
+/// TS: databaseTemplates.ts:166 list
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -319,7 +338,7 @@ struct SaveCall {
     template: SaveArgs,
 }
 
-/// TS: databaseTemplates.ts:166 save
+/// TS: databaseTemplates.ts:171 save
 fn save(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let SaveCall { database_id, template: a } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
@@ -330,7 +349,7 @@ fn save(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(save_template_for(ctx, w, &me, &database, a)?))
 }
 
-/// TS: databaseTemplates.ts:181 saveTemplateFor
+/// TS: databaseTemplates.ts:186 saveTemplateFor
 pub(crate) fn save_template_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: SaveArgs) -> AppResult<String> {
     let database_id = database["_id"].as_str().unwrap_or_default();
     database_for(ctx, w, me, database_id, Level::Edit)?;
@@ -423,7 +442,7 @@ struct ConfigureCall {
     template: ConfigureArgs,
 }
 
-/// TS: databaseTemplates.ts:230 configure
+/// TS: databaseTemplates.ts:235 configure
 fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ConfigureCall { database_id, template: a } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
@@ -440,7 +459,7 @@ fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// TS: databaseTemplates.ts:244 configureTemplatesFor
+/// TS: databaseTemplates.ts:249 configureTemplatesFor
 pub(crate) fn configure_templates_for(
     ctx: &Ctx,
     w: &Write,
@@ -483,7 +502,7 @@ struct TemplateArgs {
     template_id: String,
 }
 
-/// TS: databaseTemplates.ts:266 duplicate
+/// TS: databaseTemplates.ts:271 duplicate
 fn duplicate(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: TemplateArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -492,7 +511,7 @@ fn duplicate(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(duplicate_template_for(ctx, w, &me, &database, &a.template_id)?))
 }
 
-/// TS: databaseTemplates.ts:275 duplicateTemplateFor
+/// TS: databaseTemplates.ts:280 duplicateTemplateFor
 pub(crate) fn duplicate_template_for(
     ctx: &Ctx,
     w: &Write,
@@ -548,7 +567,7 @@ pub(crate) fn duplicate_template_for(
     Ok(id)
 }
 
-/// TS: databaseTemplates.ts:317 remove
+/// TS: databaseTemplates.ts:322 remove
 fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: TemplateArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -558,7 +577,7 @@ fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// TS: databaseTemplates.ts:327 removeTemplateFor
+/// TS: databaseTemplates.ts:332 removeTemplateFor
 pub(crate) fn remove_template_for(
     ctx: &Ctx,
     w: &Write,
