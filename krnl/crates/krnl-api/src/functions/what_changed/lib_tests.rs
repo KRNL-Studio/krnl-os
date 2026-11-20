@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::lib::*;
 use crate::functions::world::World;
-use crate::outbound::{Failure, Response, Routes};
+use crate::outbound::{tests::route_tls, Failure, Response, Routes, MAX_BODY};
 
 fn object(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap()
@@ -18,6 +18,42 @@ fn code(e: AppError) -> (String, String) {
         AppError::App { code, message } => (code.into(), message),
         other => panic!("not a refusal: {other:?}"),
     }
+}
+
+// TS: hub/convex/lib/whatChanged.ts:155-172 separates a redirect from a failed JSON read.
+#[test]
+fn remote_rejects_redirects_before_reading_and_classifies_failed_json_reads() {
+    let w = World::new("changed-remote-body-errors");
+    let origin = "https://preview.example";
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", origin)]);
+    let refused = |status: &str, hold| {
+        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 12\r\n\r\n{{\"ok\":true}}");
+        let server = route_tls(&w.app.outbound, answer.into_bytes(), hold, Duration::from_secs(1));
+        let got = remote(&w.app, origin, "test-token", &json!({}));
+        server.join().unwrap();
+        code(got.unwrap_err())
+    };
+    let stalled = Duration::from_millis(1_250);
+    assert_eq!(refused("302 Found", stalled), ("service_unreachable".into(), UNREACHABLE.into()));
+    assert_eq!(refused("200 OK", stalled), ("service_unreachable".into(), NOT_WHAT_CHANGED.into()));
+    assert_eq!(refused("200 OK", Duration::ZERO), ("service_unreachable".into(), NOT_WHAT_CHANGED.into()));
+}
+
+// TS: hub/convex/lib/whatChanged.ts:167 reads the JSON without a response size cap.
+#[test]
+fn remote_reads_valid_json_larger_than_the_default_body_limit() {
+    let w = World::new("changed-remote-large-body");
+    let origin = "https://preview.example";
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", origin)]);
+    let body_len = MAX_BODY + 1;
+    let mut answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {body_len}\r\n\r\n").into_bytes();
+    let header_len = answer.len();
+    answer.extend_from_slice(br#"{"ok":true}"#);
+    answer.resize(header_len + body_len, b' ');
+    let server = route_tls(&w.app.outbound, answer, Duration::ZERO, Duration::from_secs(10));
+    let got = remote(&w.app, origin, "test-token", &json!({}));
+    server.join().unwrap();
+    assert_eq!(got.unwrap(), json!({ "ok": true }));
 }
 
 // TS: hub/tests/what-changed-policy.test.ts:19-31 (permitted; delegatedRole :13-18 is ported in

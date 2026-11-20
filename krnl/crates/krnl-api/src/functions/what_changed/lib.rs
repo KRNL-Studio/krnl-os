@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::functions::js::js_trim;
-use crate::outbound::{Failure, Request};
+use crate::outbound::{Failure, Request, ResponseFailure};
 use crate::App;
 
 fn fail(code: &'static str, message: &str) -> AppError {
@@ -196,17 +196,17 @@ pub(crate) fn unseal(app: &App, workspace_id: &str, value: &str, project_id: &st
 pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppResult<Value> {
     let url = format!("{}/api/integration/krnl", service_origin(app, origin)?);
     let request = Request::new("POST", &url, Duration::from_secs(25))
+        .reject_redirects()
+        .limit(usize::MAX)
         .header("Content-Type", "application/json")
         .header("Authorization", &format!("Bearer {token}"))
         .body(krnl_mcp::js_text(body));
-    let response = match app.outbound.send(&request) {
-        // fetch with `redirect: 'error'` rejects a redirect with a TypeError.
-        Ok(response) if response.is_redirect() => return Err(fail("service_unreachable", UNREACHABLE)),
+    let response = match app.outbound.send_with_body_errors(&request) {
         Ok(response) => response,
-        Err(Failure::Timeout) => return Err(fail("service_unreachable", TIMED_OUT)),
-        Err(Failure::Network(_)) => return Err(fail("service_unreachable", UNREACHABLE)),
-        // TS reads an answer of any size. One past the cap reads as `response.json()` failing.
-        Err(Failure::TooLarge) => return Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
+        Err(ResponseFailure::Request(Failure::Timeout)) => return Err(fail("service_unreachable", TIMED_OUT)),
+        Err(ResponseFailure::Request(_)) => return Err(fail("service_unreachable", UNREACHABLE)),
+        // TS: lib/whatChanged.ts:167 catches any error from reading or parsing the JSON.
+        Err(ResponseFailure::Body(_)) => return Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
     };
     match response.json() {
         Some(result) if result.get("ok").is_some_and(Value::is_boolean) => Ok(result),
