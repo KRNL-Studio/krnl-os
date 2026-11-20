@@ -26,8 +26,8 @@ use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 pub enum Step {
     /// Taking the lock on the database at this path.
     Lock(PathBuf),
-    /// Getting the database's key from the keychain.
-    Key,
+    /// Getting the key of the database at this path.
+    Key(PathBuf),
     /// Opening the database at this path with its key.
     Open(PathBuf),
     /// Anything else before the first window.
@@ -56,6 +56,13 @@ impl<T> At<T> for anyhow::Result<T> {
         self.map_err(|error| Failure { step, error })
     }
 }
+
+/// krnl-keys' words when the database holds data but its key is nowhere krnl-keys looks: not in the key
+/// store (`Secret::missing`), or on Linux not in the systemd credential, with the key store out of
+/// reach (`Secret::out_of_reach`). krnl-keys' errors carry no type of their own. main.rs's tests make
+/// the Linux one for real.
+const KEY_NOT_KEPT: &str = "the database already exists, but its key is not in the";
+const KEY_OUT_OF_REACH: &str = "the database already exists, its key is not in the";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -117,7 +124,28 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
                 db.display()
             ),
         ),
-        Step::Key => (
+        Step::Key(db) if says(KEY_OUT_OF_REACH) => (
+            "KRNL OS can't find the key for your database",
+            format!(
+                "Your database is encrypted, and KRNL OS can't find its key. The key isn't saved next to the \
+                 database, and this computer's {store}, where it may be kept, isn't running. Start the {store}, \
+                 or sign in to your desktop so it starts, then open KRNL OS again. If the database was copied or \
+                 restored from another computer, its key stayed on that computer, and opening KRNL OS again won't \
+                 help. Nothing in the database has been changed. The database is {}.",
+                db.display()
+            ),
+        ),
+        Step::Key(db) if says(KEY_NOT_KEPT) => (
+            "The key for your database isn't on this computer",
+            format!(
+                "Your database is encrypted, and the key that opens it isn't in this computer's {store}. This \
+                 usually means the database was copied or restored from another computer, and its key stayed \
+                 there. Opening KRNL OS again won't help. Nothing in the database has been changed. The database \
+                 is {}.",
+                db.display()
+            ),
+        ),
+        Step::Key(_) => (
             "KRNL OS couldn't get your database key",
             format!(
                 "Your database is encrypted with a key that KRNL OS keeps in this computer's {store}, and the \
@@ -234,7 +262,7 @@ mod tests {
     #[test]
     fn a_keychain_failure_says_to_allow_or_unlock_it() {
         let failure = Failure {
-            step: Step::Key,
+            step: Step::Key(PathBuf::from("/data/krnl.db")),
             error: anyhow!("User canceled the operation.").context("reading the database key from the OS keychain"),
         };
         let n = notice(&failure, Some(Path::new("/logs/startup.log")));
@@ -242,6 +270,22 @@ mod tests {
         let store = key_store(std::env::consts::OS);
         assert!(n.message.contains(&format!("may use the {store}, open KRNL OS again and allow it")), "{}", n.message);
         assert!(n.message.ends_with("The details are in /logs/startup.log."), "{}", n.message);
+    }
+
+    #[test]
+    fn a_key_the_key_store_doesnt_have_is_told_as_not_on_this_computer() {
+        // krnl-keys' words on a Mac and on Windows, where no test can empty the key store.
+        let failure = Failure {
+            step: Step::Key(PathBuf::from("/data/krnl.db")),
+            error: anyhow!("the database already exists, but its key is not in the OS keychain"),
+        };
+        let n = notice(&failure, None);
+        assert_eq!(n.title, "The key for your database isn't on this computer");
+        let store = key_store(std::env::consts::OS);
+        assert!(n.message.contains(&format!("isn't in this computer's {store}")), "{}", n.message);
+        assert!(n.message.contains("Opening KRNL OS again won't help"), "{}", n.message);
+        assert!(n.message.contains("Nothing in the database has been changed"), "{}", n.message);
+        assert!(n.message.contains("The database is /data/krnl.db."), "{}", n.message);
     }
 
     #[test]
@@ -262,7 +306,8 @@ mod tests {
 
     #[test]
     fn without_a_log_the_dialog_keeps_the_details() {
-        let failure = Failure { step: Step::Key, error: anyhow!("the keychain is locked") };
+        let failure =
+            Failure { step: Step::Key(PathBuf::from("/data/krnl.db")), error: anyhow!("the keychain is locked") };
         let n = notice(&failure, None);
         assert!(n.message.ends_with("What went wrong: the keychain is locked"), "{}", n.message);
         let n = notice(&Failure::from(anyhow!("no app data folder")), None);
@@ -285,7 +330,18 @@ mod tests {
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
             Failure { step: Step::Lock(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
             Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
-            Failure { step: Step::Key, error: anyhow!("locked") },
+            Failure { step: Step::Key(db.clone()), error: anyhow!("locked") },
+            Failure {
+                step: Step::Key(db.clone()),
+                error: anyhow!("the database already exists, but its key is not in the OS keychain"),
+            },
+            Failure {
+                step: Step::Key(db.clone()),
+                error: anyhow!("no session bus: none here").context(
+                    "the database already exists, its key is not in the systemd credential, and the OS keychain \
+                     can't be reached",
+                ),
+            },
             Failure::from(anyhow!("anything")),
         ];
         let mut titles = Vec::new();

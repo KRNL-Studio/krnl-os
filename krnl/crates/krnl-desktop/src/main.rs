@@ -118,7 +118,7 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
     // The key's step checks the files too; a database whose files don't add up fails here instead,
     // so that step fails only for the keychain.
     krnl_keys::database_is_new(&db)?;
-    let key = krnl_keys::database_key_for(keys, &db).at(Step::Key)?;
+    let key = krnl_keys::database_key_for(keys, &db).at(Step::Key(db.clone()))?;
     tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
     let store = Store::open_locked(lock, &db, &key)
         .with_context(|| format!("opening {}", db.display()))
@@ -352,6 +352,46 @@ mod tests {
             .err()
             .expect("opened without a key");
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't get your database key");
+    }
+
+    /// Names the database `keyless_launch` opens.
+    #[cfg(target_os = "linux")]
+    const KEYLESS: &str = "KRNL_TEST_KEYLESS_DB";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_database_whose_key_is_nowhere_says_so() {
+        let db = temp_db("keyless");
+        // Its key given here, so it is kept nowhere: not in a key store, not beside it.
+        drop(open(&db, 7).unwrap());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::keyless_launch", "--ignored", "--nocapture"])
+            .env(KEYLESS, &db)
+            // A bus that isn't there: krnl-keys finds no keyring to ask, so this account's is never asked.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/krnl-desktop-test-bus")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed"), "keyless_launch did not run: {said}");
+    }
+
+    /// A launch on the database `KEYLESS` names with the key store out of reach, as
+    /// `a_database_whose_key_is_nowhere_says_so` runs it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_database_whose_key_is_nowhere_says_so, with no session bus"]
+    fn keyless_launch() {
+        let Ok(db) = std::env::var(KEYLESS) else { return };
+        let keys = KeySource::Keychain { profile: "test-keyless".into() };
+        let failure = open_database(Path::new(&db), &keys, Instant::now()).err().expect("opened with no key");
+        let n = notice(&failure, None);
+        assert_eq!(n.title, "KRNL OS can't find the key for your database", "{:#}", failure.error);
+        assert!(n.message.contains("this computer's keyring, where it may be kept, isn't running"), "{}", n.message);
+        let real = krnl_keys::real_path(Path::new(&db)).unwrap();
+        assert!(n.message.contains(&format!("The database is {}.", real.display())), "{}", n.message);
     }
 
     #[test]
