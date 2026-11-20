@@ -5,33 +5,16 @@
     "@convex-dev/rate-limiter": "0.4.0"
   },
   "sources": {
-    "hub/convex/boards.ts": "c0116b2eee89035df3c3013bdff48ffd1b8979dd02acf2b4ccf6c18ab18addcb",
-    "hub/convex/databases.ts": "684c8a6ae4cc7cabf3d2cb0ef9474dbda781c1c6b5ea9296090faf5616c2a6bc",
-    "hub/convex/docs.ts": "278a57077df0e11acbfcd02058d0ccb788be3bd82717f98ca863caec1d4b0d1e",
-    "hub/convex/filesAccess.ts": "f871502de4537158383e31be7c39538a5b3a8610e376a55f22dd409ca91607c1",
-    "hub/convex/github.ts": "b7f7a59695238987f574927ec537987bf090d6a0afc2baa29d062df283f3fcfb",
-    "hub/convex/issueBulk.ts": "b7b6056eb280c372689649cf2b733501dde2b0f095140559574d9f90f8143874",
-    "hub/convex/issues.ts": "ae16588eea41ec72b7598f947d9b79f04fd575cbf3e6bab7c627da5e93407d46",
-    "hub/convex/knowledge.ts": "7cbc744b24633f596bd93c5188a806989f19375c7e8eb49cffd16524927bcade",
-    "hub/convex/lib/access.ts": "bb03dfc6cd5ed866606045610f2bf291ce627378c6d608716ba1c8ad76174f8f",
-    "hub/convex/lib/databaseRelations.ts": "9806a948b90f5f2ce7b2e8c715117860c8dc01b26defa7784f01e1ca45474f56",
-    "hub/convex/lib/issueKeys.ts": "659dbf89b8abdf331a8b6d724583e1c67fdd6c2861ea0fd0f5a81c705f6db1c1",
-    "hub/convex/lib/media.ts": "3dda73477eb723f39c6898b65b9b61c4c5fd9bdfb0d20801d1cbdf3c2b3a287c",
-    "hub/convex/lib/projectKeys.ts": "aab42588972353f1ae53daa042fde7ba13f95fd0f5845ee7c2197d869c40f385",
     "hub/convex/lib/purge.ts": "26c4f99e239ab4262208aa07770eed97483bb475de3514af828ce088672f2ece",
-    "hub/convex/releaseFeeds.ts": "9e02bd00aa9cb867a956d52419b92b76dda2f7e36dbdd9868cc8455bac3c9e42",
-    "hub/convex/rooms.ts": "766b90d3f64f71961f37acb26ef9e75f312b72606e63bcc81db1577bada7834d",
     "hub/convex/schema.ts": "1b20a63914db84208063cc8c5b5c5abe3feca35343f2f09aefbc0463548e96c3",
-    "hub/convex/whatsTrue.ts": "35fcfc07f80ace50cb0e3afe7cf3c9d8652064a1e7810274a48e18ebccb98394",
-    "hub/convex/workingRules.ts": "7d1d34190bef842babf3ad11b3e90da697c6f40cd217a601ca12573ca593049d",
     "hub/package-lock.json": "7c54d6ef7998e592a5e0fc519401c9b9939474be564cbeec4693d6fd8c93e3b8",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
-    "hub/server/engine/sql.ts": "6d3909f33a47b0c6dc7a4aec373b6f1ed17bb50840632d35b33757955f515063",
     "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",
     "hub/shared/databases.ts": "cf7046bed3909c73435f2af9f87419fe402d675804ef917afceded4992a9c2f2",
     "hub/shared/issueView.ts": "40fd7b06cf46fa70aba077761651deea3e2cc3d9ac74292b2b6f0503219f8d4d",
-    "krnl/tools/export/export.mts": "abdb3f36c70261637d49324427ad8bc0ecfe7aa068f9b3ead7a50b81bf6a1f1c"
+    "krnl/tools/export/export.mts": "8fe704ce22848d1a9a84a2afc5a5c3f882f2347625465c63af4b6e5c62336e65",
+    "krnl/tools/export/schema-digest.mts": "750da584e6b196fc1a3e56867c64e25e22c674fbd8658e087340bacc4903b434"
   },
   "dependencySources": {
     "convex/src/values/value.ts": "421dc6427bbf5dcac24c8dce63188fe78e04ea77a35b59161698c5332777bca5",
@@ -39,6 +22,7 @@
     "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
+  "digest": "27e6c845e946dddeb3aca914976cc0e9a815fd42472e113fce1a8d8ecf65afbe",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,

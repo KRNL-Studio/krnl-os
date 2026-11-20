@@ -9,7 +9,8 @@
  * - each exported row equals the database's, apart from the fields the map removes,
  * - no removed field's value is anywhere in either file,
  * - each file's bytes are the stored ones (size and SHA-256 against the files table itself),
- * - the census names every table in the database.
+ * - the census names every table in the database,
+ * - the header's schemaDigest is the one krnl-import's snapshot has (row_schema.json), so the app reads the file.
  * Then, on a copy of the schema broken on purpose, that a row the map's links miss (a database row whose
  * database is gone) is still exported and counted, and that a row of another workspace reached by a link stops the export and leaves no file.
  */
@@ -31,6 +32,7 @@ const arg = (flag: string) => {
 };
 const ids = JSON.parse(readFileSync(arg('--ids'), 'utf8')) as { verify: string; other: string; schema: string };
 const out = arg('--out');
+const importerDigest = JSON.parse(readFileSync(new URL('../../crates/krnl-import/src/row_schema.json', import.meta.url), 'utf8')).digest;
 const url = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const sql = postgres(url, { max: 1, onnotice: () => {}, connection: { extra_float_digits: 3 } as never }) as unknown as Sql<Record<string, never>>;
 
@@ -67,6 +69,7 @@ try {
     const lines = read(file);
     const [header, footer] = [lines[0], lines.at(-1)!];
     check(header.kind === 'header' && footer.kind === 'footer', `${file}: a header first and a footer last`);
+    check(header.schemaDigest === importerDigest, `${file}: its schemaDigest ${header.schemaDigest} is not krnl-import's ${importerDigest}: rerun import-schema.mts`);
     const rows = lines.filter((l) => l.kind === 'row');
     const counted: Record<string, number> = {};
     for (const r of rows) counted[r.table] = (counted[r.table] ?? 0) + 1;

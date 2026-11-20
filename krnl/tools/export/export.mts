@@ -18,7 +18,7 @@
  *   editor's own copy of each page (prosemirrorSync), and the stored files with their bytes.
  *
  * The file is gzipped JSON Lines, one object per line, in this order:
- *   {kind: 'header', format, version, workspace, tables, skipped, removed, ...}
+ *   {kind: 'header', format, version, schemaDigest, workspace, tables, skipped, removed, ...}
  *   {kind: 'row', table, id, creationTime, doc}          doc in the engine's encoding, as stored
  *   {kind: 'file', id, size, sha256, contentType}        then its bytes:
  *   {kind: 'bytes', id, at, data}                        base64, in order, at most CHUNK bytes each
@@ -35,6 +35,8 @@ import { createGzip } from 'node:zlib';
 import type { Sql, TransactionSql } from 'postgres';
 import { cascade, engineTables, type ExportRule, type Link } from '../../../hub/convex/lib/purge';
 import { createBlobs, r2ConfigFromEnv, storedFileOf } from '../../../hub/server/blobs';
+import { allTables } from '../../../hub/server/engine/registry';
+import { carriedType, schemaDigest } from './schema-digest.mts';
 
 const postgres = createRequire(new URL('../../../hub/package.json', import.meta.url))('postgres') as typeof import('postgres');
 
@@ -224,6 +226,25 @@ async function* rowsById(tx: Tx, D: string, table: string, ids: string[]) {
   }
 }
 
+/** The tables the header lists: the map's, the members' persons, the editor's copies and the stored files. */
+const CARRIED = [...TABLES, 'users', ...EDITOR_TABLES, '_storage'];
+/** The validators the rows were made under, each less the fields left out of it (schema-digest.mts). The desktop
+ *  app compares it with its own (krnl-import's row_schema.json) before it reads a row. */
+export const SCHEMA_DIGEST = schemaDigest(
+  Object.fromEntries(
+    CARRIED.map((table) => {
+      const { documentType } = allTables().find((t) => t.key === table) ?? fail(`${table} is not in the engine's registry`);
+      const omitted =
+        table === 'users'
+          ? Object.keys(documentType.value).filter((f) => !(PEOPLE_FIELDS as readonly string[]).includes(f))
+          : inPlan.has(table)
+            ? (rule(table) as Open).never
+            : [];
+      return [table, carriedType(documentType, omitted)];
+    }),
+  ),
+);
+
 export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Args) {
   const D = `${args.schema}.documents`;
   const out = await output(args.out);
@@ -270,10 +291,11 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
         kind: 'header',
         format: FORMAT,
         version: VERSION,
+        schemaDigest: SCHEMA_DIGEST,
         exportedAt: new Date().toISOString(),
         schema: args.schema,
         workspace: { id: args.workspace, name: workspace?.name ?? null },
-        tables: [...TABLES, 'users', ...EDITOR_TABLES, '_storage'],
+        tables: CARRIED,
         skipped,
         removed,
         people: { table: 'users', fields: [...PEOPLE_FIELDS] },
