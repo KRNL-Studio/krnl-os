@@ -23,6 +23,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { SelectCheck } from '@/components/SelectionBar';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -233,14 +234,7 @@ function RowBody({
       )}
     >
       {tick && (
-        <input
-          type="checkbox"
-          className="select-check mt-1.5"
-          aria-label={rowAction('Select', row)}
-          checked={tick.checked}
-          onChange={() => undefined}
-          onClick={(e) => tick.onCheck(e.shiftKey)}
-        />
+        <SelectCheck className="mt-1.5" label={rowAction('Select', row)} checked={tick.checked} onCheck={tick.onCheck} />
       )}
       {actor ? (
         <Avatar name={actor.name} agent={actor.kind === 'agent'} size={nested ? 22 : 28} />

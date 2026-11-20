@@ -28,7 +28,7 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
-import { SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
@@ -698,7 +698,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
   const runName = `${r.agent.name}, ${ask}`;
   // A finished run cannot be ticked, but keeps the tick column, so every row's avatar lines up.
   const tick = !canUse ? null : live ? (
-    <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
+    <SelectCheck label={rowAction('Select', runName)} checked={checked} onCheck={onCheck} />
   ) : (
     <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
   );

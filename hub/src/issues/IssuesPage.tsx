@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Kbd } from '@/components/ui/kbd';
 import { OptionSelect } from '@/components/OptionSelect';
+import { SelectCheck } from '@/components/SelectionBar';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
@@ -366,7 +367,7 @@ function ListView({
                 if (mobile && selecting) return (
                   <label key={r.issue._id} className={cn('phone-issue-row phone-issue-pick', checked.has(r.issue._id) && 'bg-accent')}>
                     <span className="flex min-w-0 items-center gap-2.5">
-                      <input type="checkbox" className="select-check" aria-label={`Select ${r.key}`} checked={checked.has(r.issue._id)} onChange={() => onCheck(i, false)} />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={() => onCheck(i, false)} />
                       <span className="phone-list-title">{r.issue.title}</span>
                     </span>
                     {meta}
@@ -389,14 +390,7 @@ function ListView({
                     onMouseEnter={() => setCursor(i)}
                   >
                     {canEdit && (
-                      <input
-                        type="checkbox"
-                        className="select-check"
-                        aria-label={`Select ${r.key}`}
-                        checked={checked.has(r.issue._id)}
-                        onChange={() => undefined}
-                        onClick={(e) => onCheck(i, e.shiftKey)}
-                      />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(i, range)} />
                     )}
                     <PriorityPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
                     <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
@@ -511,14 +505,7 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
                 >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     {canEdit && (
-                      <input
-                        type="checkbox"
-                        className="select-check"
-                        aria-label={`Select ${r.key}`}
-                        checked={checked.has(r.issue._id)}
-                        onChange={() => undefined}
-                        onClick={(e) => onCheck(r.issue._id, e.shiftKey)}
-                      />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(r.issue._id, range)} />
                     )}
                     <span className="font-mono text-2xs tabular-nums">{r.key}</span>
                     <span className="ml-auto">

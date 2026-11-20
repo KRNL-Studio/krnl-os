@@ -44,16 +44,11 @@
 /* A row's tick box shows when the row is hovered, when it has focus or is ticked, and on every row once any is
    ticked, so a list at rest stays quiet (KOB-52). It is always there for the keyboard and screen readers. */
 .select-check {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
-  accent-color: var(--primary);
-  cursor: pointer;
   opacity: 0;
 }
 [data-select-row]:hover .select-check,
 .select-check:focus-visible,
-.select-check:checked,
+.select-check[data-checked],
 [data-selecting] .select-check {
   opacity: 1;
 }
@@ -62,13 +57,14 @@
     opacity: 1;
   }
 }
-/* Toasts sit above the bar while it shows, so its buttons stay in reach under an Undo toast. */
+/* Toasts sit above the bar while it shows, so its buttons stay in reach under an Undo toast. The bar says how tall
+   it is (--selection-bar-h, from SelectionBar), since on a phone it wraps onto more lines. */
 body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
-  bottom: calc(var(--offset-bottom) + 52px);
+  bottom: calc(var(--offset-bottom) + var(--selection-bar-h, 40px) + 12px);
 }
 @media (max-width: 600px) {
   body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
-    bottom: calc(var(--mobile-offset-bottom) + 52px);
+    bottom: calc(var(--mobile-offset-bottom) + var(--selection-bar-h, 40px) + 12px);
   }
 }
 /* A page that scrolls as a whole keeps its bar in a dock after the list (SelectionDock, KOB-147). */
@@ -77,4 +73,42 @@ body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
   bottom: 0;
   z-index: 14;
   height: 64px;
+}
+
+/* A phone: every action stays in sight. The bar spans the list and wraps, with the count and Clear on the first line
+   and the actions on the lines below, instead of scrolling sideways past some of them. */
+@media (max-width: 767px) {
+  .selection-bar {
+    flex-wrap: wrap;
+    width: calc(100% - 24px);
+    padding: 4px;
+    overflow-x: visible;
+  }
+  .selection-count {
+    order: -3;
+    padding-left: 10px;
+  }
+  .selection-bar > .ml-auto {
+    order: -2;
+    position: static;
+    margin-left: auto;
+  }
+  /* A line break after Clear, so the actions start a line of their own. */
+  .selection-bar:has(> .selection-count)::after {
+    content: '';
+    order: -1;
+    flex-basis: 100%;
+  }
+  /* In a dock the bar takes the room it needs, so the dock still keeps it clear of the last row. */
+  .selection-dock {
+    height: auto;
+    padding: 12px 0;
+  }
+  .selection-dock > .selection-bar {
+    position: relative;
+    bottom: auto;
+    left: auto;
+    margin-inline: auto;
+    transform: none;
+  }
 }

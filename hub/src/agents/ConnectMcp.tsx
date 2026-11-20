@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { rowAction } from '@/lib/labels';
-import { SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
@@ -444,17 +444,15 @@ export function McpConnections({
               {connection.revoked ? (
                 <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
               ) : (
-                <input
-                  type="checkbox"
-                  className="select-check mt-1"
-                  aria-label={rowAction(
+                <SelectCheck
+                  className="mt-1"
+                  label={rowAction(
                     'Select',
                     `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`,
                     120,
                   )}
                   checked={checked.has(connection.id)}
-                  onChange={() => undefined}
-                  onClick={(e) => toggle(live, live.indexOf(connection.id), e.shiftKey)}
+                  onCheck={(range) => toggle(live, live.indexOf(connection.id), range)}
                 />
               )}
               <div className="min-w-0 flex-1">

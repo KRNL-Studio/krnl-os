@@ -17,7 +17,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -266,18 +266,9 @@ function Members() {
   );
 }
 
-/** A row's tick box, for a list on this page: the same box every list uses (selection-bar.css). */
+/** A row's tick box, for a list on this page: the same box every list uses (SelectCheck). */
 function Tick({ ticks, id, name }: { ticks: Ticks; id: string; name: string }) {
-  return (
-    <input
-      type="checkbox"
-      className="select-check"
-      aria-label={`Select ${name}`}
-      checked={ticks.checked.has(id)}
-      onChange={() => undefined}
-      onClick={(e) => ticks.onCheck(id, e.shiftKey)}
-    />
-  );
+  return <SelectCheck name={name} checked={ticks.checked.has(id)} onCheck={(range) => ticks.onCheck(id, range)} />;
 }
 
 /** Role and Remove for the ticked people and agents (KOB-147). */
