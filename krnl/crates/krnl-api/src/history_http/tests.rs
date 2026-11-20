@@ -372,16 +372,21 @@ async fn nullish_defaults_and_selected_fields_do_not_forward_caller_authority() 
 }
 
 fn operations(item: &str) -> Vec<Value> {
+    let mut planted = session("planted");
+    planted["title"] = json!("Planted by an outsider");
+    planted["messages"][0]["text"] = json!("planted zebra text");
+    planted["messages"][1]["text"] = json!("ok");
     vec![
-        json!({ "sessions": [session("planted")] }),
+        json!({ "op": "ingest", "sessions": [planted] }),
         json!({ "op": "pending_write" }),
         json!({ "op": "pending_judge" }),
         json!({ "op": "crosscheck" }),
         json!({ "op": "pending_cluster" }),
         json!({ "op": "written", "written": [{ "source": "claude", "id": "s1", "count": 2,
-            "summary": "Planted summary", "topic": "Planted", "items": [] }] }),
-        json!({ "op": "judged", "judged": [] }),
-        json!({ "op": "retopic", "retopic": [] }),
+            "summary": "Planted summary", "topic": "Planted", "items": [{ "type": "open", "seq": 1, "text": "Planted item" }] }] }),
+        json!({ "op": "judged", "judged": [{ "source": "claude", "id": "s1", "kind": "planted", "outcome": "shipped",
+            "topic": "Planted", "conf": { "kind": 1, "outcome": 1, "topic": 1 }, "items": [] }] }),
+        json!({ "op": "retopic", "retopic": [{ "source": "claude", "id": "s1", "topic": "Planted" }] }),
         json!({ "op": "reproject", "reproject": { "source": "claude", "id": "s1", "project": "planted", "fromSeq": 0 } }),
         json!({ "op": "item_states", "states": [{ "id": item, "state": "resolved" }] }),
         json!({ "op": "watching", "claude": true }),
@@ -389,29 +394,72 @@ fn operations(item: &str) -> Vec<Value> {
     ]
 }
 
-// TS: hub/convex/history.test.ts:395-448. All HTTP operation refusals and own-key status controls;
-// pairing and direct internal/agent API assertions remain in the unchanged existing control groups.
+/// The oldest history item, as `ctx.db.query('historyItems').first()` reads it, and its state.
+fn first_item(h: &Hist) -> (String, Option<String>) {
+    h.w.app
+        .store
+        .read(|r| {
+            Ok(r.conn().query_row(
+                "select id, doc ->> '$.state' from historyItems order by created, id limit 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+// TS: hub/convex/history.test.ts:395-445, through the router. This file's sessions all say "zebra",
+// so the planted message is looked for by "planted".
 #[tokio::test]
 async fn every_operation_refuses_an_invited_key_without_reading_or_writing_history() {
     let h = world("history-http-invited");
     ok(&h, json!({ "sessions": [session("s1")] })).await;
+    let written = json!({ "op": "written", "written": [{ "source": "claude", "id": "s1", "count": 2,
+        "summary": "Fixed invoice rounding.", "topic": "Invoice Export",
+        "items": [{ "type": "open", "seq": 1, "text": "Check the tax line" }] }] });
+    assert_eq!(ok(&h, written).await, Value::Null);
+    let (item, _) = first_item(&h);
     let invite = h.w.ok(&h.w.owner, "keys:create", json!({ "workspaceId": h.w.ws, "label": "Outside fixture" }));
     h.w.patch(Table::ApiKeys, invite["id"].as_str().unwrap(), json!({ "invited": true }));
-    let item = krnl_core::new_id(Table::HistoryItems);
-    let before = list(&h, &h.w.owner);
+    let planted = || h.w.ok(&h.w.owner, "history:search", json!({ "q": "planted" }))["messages"].clone();
     for body in operations(&item) {
         assert_eq!(
             post(&h, invite["key"].as_str().unwrap(), body).await,
             (403, error("forbidden", "History is private to the owner's own devices; invited agents cannot read it"))
         );
     }
-    assert_eq!(list(&h, &h.w.owner), before);
+    let page = list(&h, &h.w.owner);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&page[0]["title"], &page[0]["summary"], &page[0]["topic"], &page[0]["project"]),
+        (
+            &json!("Owned invoice fixture"),
+            &json!("Fixed invoice rounding."),
+            &json!("Invoice Export"),
+            &json!("billing")
+        )
+    );
+    assert_eq!(planted(), json!([]));
+    assert_eq!(first_item(&h), (item.clone(), None));
     assert_eq!(h.w.ok(&h.w.owner, "history:watcher", json!({})), Value::Null);
+
+    // The same bodies work for the person's own device key.
     for body in operations(&item) {
         let status = post(&h, &h.key, body.clone()).await.0;
         assert_eq!(status, if body["op"] == "nope" { 400 } else { 200 }, "{body}");
     }
-    assert_eq!(list(&h, &h.w.owner).as_array().unwrap().len(), 2);
+    assert_eq!(planted().as_array().unwrap().len(), 1);
+    let page = list(&h, &h.w.owner);
+    let s1 = page.as_array().unwrap().iter().find(|s| s["title"] == "Owned invoice fixture").unwrap();
+    assert_eq!((&s1["summary"], &s1["project"]), (&json!("Planted summary"), &json!("planted")));
+    // `written` replaced the session's items, so the state change needs the new item.
+    let (fresh, _) = first_item(&h);
+    assert_ne!(fresh, item);
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": fresh, "state": "resolved" }] })).await.0,
+        200
+    );
+    assert_eq!(first_item(&h), (fresh, Some("resolved".to_owned())));
 }
 
 // TS: history.ts:153,163,354 and keys.ts:248. Resolve authority freshly on every call.
