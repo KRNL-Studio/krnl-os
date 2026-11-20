@@ -141,7 +141,7 @@ export function Group({ items, tick }: { items: Item[]; tick?: Tick }) {
   const unread = unreadIds.length > 0;
   return (
     // The tint goes on the whole group, so the row and its toggle read as one.
-    <li className={cn(unread && 'bg-primary/[0.035]')} data-select-row={tick ? '' : undefined}>
+    <li className={cn(unread && 'bg-brand/[0.035]')} data-select-row={tick ? '' : undefined}>
       <RowBody
         item={head}
         mode="open"
@@ -228,7 +228,7 @@ function RowBody({
       className={cn(
         'inbox-row group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40',
         nested && 'pl-14',
-        tinted && 'bg-primary/[0.035]',
+        tinted && 'bg-brand/[0.035]',
       )}
     >
       {tick && (
@@ -248,7 +248,7 @@ function RowBody({
       )}
       <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left">
         <span className="flex items-center gap-2 text-base">
-          {unread && <span className="size-2 shrink-0 rounded-full bg-primary" role="img" aria-label="Unread" />}
+          {unread && <span className="size-2 shrink-0 rounded-full bg-brand" role="img" aria-label="Unread" />}
           <span className={cn('inbox-title truncate', nested ? 'font-normal' : 'font-medium')}>{n.title}</span>
           {!!count && count > 1 && (
             <>

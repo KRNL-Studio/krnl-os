@@ -227,7 +227,7 @@ export const Composer = forwardRef<
       {unsent.length > 0 && (
         <ul aria-label="Messages not sent" className="mx-2 mt-2 space-y-1">
           {unsent.map((s, i) => (
-            <li key={i} className="flex items-center gap-2 rounded-md bg-amber-500/10 px-2 py-1 text-xs">
+            <li key={i} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs">
               <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
               <Button
                 type="button"
@@ -294,7 +294,7 @@ export const Composer = forwardRef<
           {onCancel ? (
             <><Check /> {action ?? 'Save'}</>
           ) : (
-            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:shadow-sm max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
+            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
               <ArrowUp className="max-md:size-[18px]" />
             </span>
           )}

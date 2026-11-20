@@ -48,7 +48,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
             Draft, not published. The highlighted facts are still to be confirmed.
           </p>
         )}
-        <h1 className="font-display text-[2rem] leading-tight font-bold tracking-[-0.03em]">{page.title}</h1>
+        <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">{page.title}</h1>
         <div className="legal-text mt-6 space-y-4 text-base leading-7 text-foreground/90">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}

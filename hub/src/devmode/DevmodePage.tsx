@@ -23,6 +23,7 @@ import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { devmodeShortcut, openWithDevmode } from './open';
+import { confirmAction } from '@/lib/confirm';
 
 type Site = {
   _id: Id<'sites'>;
@@ -123,7 +124,13 @@ function SiteCard({
     }
   };
   const remove = async () => {
-    if (!confirm(`Remove ${site.name}? Dev mode stops working on it at once. Its issues stay.`)) return;
+    const yes = await confirmAction({
+      title: `Remove ${site.name}?`,
+      description: 'Dev mode stops working on it at once. Its issues stay.',
+      confirmLabel: 'Remove',
+      destructive: true,
+    });
+    if (!yes) return;
     try {
       await archive({ siteId: site._id });
     } catch (e) {

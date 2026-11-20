@@ -1,15 +1,11 @@
-import { Bot } from 'lucide-react';
+import type { CSSProperties } from 'react';
 import { cn } from '@/lib/utils';
+import { hueOf } from '@/lib/identity';
 
-// The room colours, deep enough for white initials.
-const TONES = ['#5b4bff', '#1f7ae0', '#0e9f73', '#e0692a', '#e8466f', '#7c5cf5'];
-function tone(name: string) {
-  let h = 0;
-  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
-  return TONES[Math.abs(h) % TONES.length];
-}
-
-/** A person's picture or initials; an agent gets a robot on its colour. */
+/**
+ * A person's picture or initials. Initials sit on the person's identity tint (src/lib/identity.ts).
+ * People are round, agents are rounded squares with their initials in mono: the shape says which.
+ */
 export function Avatar({
   name,
   url,
@@ -23,9 +19,8 @@ export function Avatar({
   size?: number;
   className?: string;
 }) {
-  const style = { width: size, height: size, fontSize: Math.max(10, size * 0.42) };
   if (url && !agent) {
-    return <img src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={style} />;
+    return <img src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: size, height: size }} />;
   }
   const initials = name
     .split(/[\s@._-]+/)
@@ -33,17 +28,21 @@ export function Avatar({
     .slice(0, 2)
     .map((w) => w[0].toUpperCase())
     .join('');
+  const style = { width: size, height: size, '--h': hueOf(name) } as CSSProperties;
   return (
     <span
       aria-hidden
       className={cn(
-        'inline-flex shrink-0 items-center justify-center font-semibold tracking-tight text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.14),inset_0_1px_0_rgb(255_255_255/0.2)]',
-        agent ? 'rounded-[28%]' : 'rounded-full',
+        // On the type scale: 10 up to 26 px (text-3xs is for these only), then 11, then 12. Before leading-none,
+        // which a size class after it would replace.
+        size <= 26 ? 'text-3xs' : size <= 30 ? 'text-2xs' : 'text-xs',
+        'id-tint inline-flex shrink-0 items-center justify-center leading-none font-semibold',
+        agent ? 'rounded-[30%] font-mono font-medium' : 'rounded-full',
         className,
       )}
-      style={{ ...style, fontSize: Math.max(9, size * 0.38), background: `linear-gradient(155deg, color-mix(in oklch, ${tone(name)}, white 22%), ${tone(name)} 70%)` }}
+      style={style}
     >
-      {agent ? <Bot style={{ width: size * 0.6, height: size * 0.6 }} /> : initials}
+      {initials}
     </span>
   );
 }

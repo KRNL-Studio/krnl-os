@@ -271,7 +271,7 @@ function ScopeChips({
       type="button"
       aria-pressed={scope === value}
       onClick={() => onChange(value)}
-      className="inline-flex h-7 items-center rounded-full border px-3 text-sm transition-colors aria-pressed:border-accent-500 aria-pressed:bg-accent-50 aria-pressed:font-medium aria-pressed:text-accent-ink not-aria-pressed:border-border not-aria-pressed:text-muted-foreground not-aria-pressed:hover:text-foreground"
+      className="inline-flex h-7 items-center rounded-full border px-3 text-sm transition-colors aria-pressed:border-foreground/40 aria-pressed:bg-accent aria-pressed:font-medium aria-pressed:text-foreground not-aria-pressed:border-border not-aria-pressed:text-muted-foreground not-aria-pressed:hover:text-foreground"
     >
       {label}
     </button>

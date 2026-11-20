@@ -193,7 +193,7 @@ export function DocProperties({
           <span className="inline-flex items-center gap-1.5 text-foreground">
             <span
               aria-hidden
-              className="grid size-[18px] place-items-center rounded-full bg-ink-200 text-[9px] leading-none font-semibold text-ink-800"
+              className="grid size-[18px] place-items-center rounded-full bg-ink-200 text-3xs leading-none font-semibold text-ink-800"
             >
               {ownerName.slice(0, 1).toUpperCase()}
             </span>

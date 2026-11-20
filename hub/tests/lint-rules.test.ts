@@ -94,3 +94,52 @@ tester.run('atlas/no-smooth-scroll', atlas.rules['no-smooth-scroll'], {
     { code: `window.scrollTo({ top: 0, 'behavior': 'smooth' });`, errors: [{ messageId: 'found' }] },
   ],
 });
+
+const jsx = { languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } };
+
+tester.run('atlas/type-scale', atlas.rules['type-scale'], {
+  valid: [
+    // The fix: a step of the scale.
+    { code: `<p className="text-xs text-muted-foreground" />`, ...jsx },
+    `const title = cn('text-2xl font-bold tracking-[-0.03em]', big && 'sm:text-xl');`,
+    // em follows the parent's size, as inline code does inside prose.
+    `const code = 'font-mono text-[0.9em]';`,
+    // Arbitrary values that are not font sizes.
+    `const box = 'size-[18px] leading-[1.08] tracking-[0.14em] max-w-[12rem]';`,
+  ],
+  invalid: [
+    // KOB-166: 26 sizes had drifted in, such as these.
+    { code: `<span className="text-[11.5px] text-muted-foreground" />`, ...jsx, errors: [{ messageId: 'found', data: { size: '11.5px' } }] },
+    { code: `const title = 'font-display text-[1.5rem] font-bold sm:text-[1.75rem]';`, errors: [{ messageId: 'found', data: { size: '1.5rem' } }, { messageId: 'found', data: { size: '1.75rem' } }] },
+    { code: 'const pill = `rounded ${on ? "x" : "y"} text-[10px]!`;', errors: [{ messageId: 'found', data: { size: '10px' } }] },
+    // In a cva() variant or a lookup table, not only in className; and 14px written as rem (KOB-166 left 0.875rem in the database CSS).
+    { code: `const v = cva('', { variants: { size: { sm: 'max-md:text-[0.875rem]', md: 'text-[14px]' } } });`, errors: [{ messageId: 'found', data: { size: '0.875rem' } }, { messageId: 'found', data: { size: '14px' } }] },
+  ],
+});
+
+tester.run('atlas/token-colours', atlas.rules['token-colours'], {
+  valid: [
+    // The fix: tokens, which have a dark value and a contrast check.
+    { code: `<span className="text-danger-fg bg-success-bg border-accent-500/40 bg-brand" />`, ...jsx },
+    // A mix of tokens is still tokens.
+    `const hover = 'hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)]';`,
+    // White and black are not palette hues: overlays and text on a filled colour.
+    `const scrim = 'bg-black/25 text-white';`,
+    // A hex value that is data, not a class: a project's colour, a logo's fill.
+    `const TONES = ['#5b4bff', '#1f7ae0'];`,
+    // Words that only look like colours.
+    `const label = 'Ordered from-left to-right, gray area';`,
+    // The two shadow tokens: a hairline and the one soft shadow for floating layers.
+    `const lift = 'shadow-raised hover:shadow-float';`,
+  ],
+  invalid: [
+    // KOB-166: the releases pages wrote one orange six ways, none of them with a dark value.
+    { code: `const stamp = 'border-2 border-orange-500 text-orange-500';`, errors: [{ messageId: 'palette' }, { messageId: 'palette' }] },
+    { code: `<span className="text-red-600 dark:text-red-400" />`, ...jsx, errors: [{ messageId: 'palette' }, { messageId: 'palette' }] },
+    { code: `const tint = 'bg-emerald-500/12';`, errors: [{ messageId: 'palette' }] },
+    // A literal colour in the class.
+    { code: `const line = 'bg-[#e8e8ee] text-[rgb(23_20_31/0.6)]';`, errors: [{ messageId: 'literal' }, { messageId: 'literal' }] },
+    // Gradient stops, placeholders and shadows take colours too.
+    { code: `const glow = 'bg-linear-to-r from-sky-500 to-violet-500/40 placeholder:text-zinc-400 shadow-orange-500/20';`, errors: [{ messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }] },
+  ],
+});

@@ -29,7 +29,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
-import { ConfirmDialog } from './Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
@@ -769,13 +769,13 @@ function ToggleRow({
         onClick={() => onChange(!checked)}
         className={cn(
           'relative h-6 w-10 shrink-0 rounded-full transition-colors max-md:h-7 max-md:w-12',
-          checked ? 'bg-accent-500' : 'bg-ink-300',
+          checked ? 'bg-foreground' : 'bg-ink-300',
         )}
       >
         <span
           className={cn(
             'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform max-md:size-6',
-            checked && 'translate-x-4 max-md:translate-x-5',
+            checked && 'translate-x-4 bg-background max-md:translate-x-5',
           )}
         />
       </button>

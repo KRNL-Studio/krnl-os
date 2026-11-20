@@ -180,7 +180,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
         <section className="animate-rise flex flex-wrap items-center gap-4 rounded-2xl bg-foreground px-5 py-4 text-background" aria-label="Catch up">
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 font-display text-base font-bold tracking-[-0.01em]">
-              <span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-orange-400 opacity-60" /><span className="relative inline-flex size-2 rounded-full bg-orange-500" /></span>
+              <span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-brand opacity-60" /><span className="relative inline-flex size-2 rounded-full bg-brand" /></span>
               {fresh.length} new {seen ? `since you looked ${ago(seen)}` : 'to catch up on'}
             </p>
             <ul className="mt-2.5 flex flex-wrap gap-1.5">
@@ -202,7 +202,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
       <GitHubFeeds wc={wc} projectId={projectId} changelog={changelog} />
 
       {canEdit && (
-        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-2 focus-within:ring-ring">
+        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 focus-within:ring-2 focus-within:ring-ring">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
           <NativeSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
           <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
@@ -237,8 +237,8 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
       )}
 
       {chosen.length > 0 && (
-        <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-lg" role="region" aria-label="Chosen changes">
-          <span className="grid min-w-6 place-items-center rounded-md bg-orange-500 px-1.5 py-0.5 font-bold tabular-nums text-white">{chosen.length}</span>
+        <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-float" role="region" aria-label="Chosen changes">
+          <span className="grid min-w-6 place-items-center rounded-md bg-background/15 px-1.5 py-0.5 font-bold tabular-nums text-background">{chosen.length}</span>
           {chosen.length === 1 ? 'change' : 'changes'} chosen
           <Button variant="ghost" size="sm" className="text-background/70 hover:bg-background/10 hover:text-background" onClick={() => setChosen([])}>Clear</Button>
           <Button size="sm" variant="secondary" onClick={() => navigate(wc.href('/new', { entries: chosen.join(',') }))}>Draft a release</Button>
@@ -254,7 +254,7 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { entry: Ent
   const internal = e.kind === 'internal';
   return (
     <li className={cn('group relative flex items-start gap-3 border-b border-border/60 px-3.5 py-3 last:border-b-0 transition-colors hover:bg-muted/40', internal && 'bg-info-bg/40', chosen && 'bg-accent', e.state === 'released' && 'opacity-70')}>
-      {fresh && <span aria-label="New" className="absolute top-3 bottom-3 left-0 w-0.5 rounded-r bg-orange-500" />}
+      {fresh && <span aria-label="New" className="absolute top-4.5 left-1 size-1.5 rounded-full bg-brand" />}
       <Checkbox className="mt-1" checked={chosen} disabled={!canEdit || e.state === 'released'} onCheckedChange={toggle} aria-label={`Choose ${e.title} for a release`} />
       <AuthorMark author={a} size={26} className="mt-0.5" />
       <div className="min-w-0 flex-1">
@@ -337,7 +337,7 @@ function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<
 
 const COLUMNS: { key: string; label: string; states: Release['state'][]; dot: string }[] = [
   { key: 'draft', label: 'Drafts', states: ['draft'], dot: 'bg-ink-300' },
-  { key: 'approved', label: 'Approved', states: ['approved'], dot: 'bg-orange-500' },
+  { key: 'approved', label: 'Approved', states: ['approved'], dot: 'bg-brand' },
   { key: 'scheduled', label: 'On the way', states: ['scheduled', 'publishing'], dot: 'bg-info-fg' },
   { key: 'published', label: 'Sent', states: ['published'], dot: 'bg-status-done-fg' },
 ];
@@ -378,8 +378,8 @@ function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged
   const stale = r.approvedRevision !== null && r.approvedRevision !== r.revision && r.state === 'draft';
   const failed = wc.snapshot?.deliveries.filter((d) => d.releaseId === r.id && (d.state === 'failed' || d.state === 'needs_check')).length ?? 0;
   return (
-    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 shadow-raised transition hover:-translate-y-0.5 hover:border-ink-300">
-      <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <span className="rounded border border-border px-1.5 font-mono text-[11px] text-muted-foreground">{r.version}</span>}</div>
+    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 transition hover:-translate-y-0.5 hover:border-ink-300">
+      <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <span className="rounded border border-border px-1.5 font-mono text-2xs text-muted-foreground">{r.version}</span>}</div>
       <p className="mt-2 text-sm font-semibold leading-snug">{r.title || 'Untitled release'}</p>
       {r.summary && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{r.summary}</p>}
       <div className="mt-3 flex items-center justify-between gap-2">
@@ -389,7 +389,7 @@ function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged
           {failed > 0 && <span className="block font-medium text-status-blocked-fg">{failed} need{failed === 1 ? 's' : ''} a look</span>}
         </span>
       </div>
-      {r.state === 'approved' && <span aria-hidden className="absolute top-2.5 right-2.5 rotate-[-8deg] rounded border-2 border-double border-orange-500 px-1 text-[9px] font-extrabold tracking-widest text-orange-500 uppercase">Approved</span>}
+      {r.state === 'approved' && <span aria-hidden className="absolute top-2.5 right-2.5 rotate-[-8deg] rounded border-2 border-double border-accent-500 px-1 text-2xs font-extrabold tracking-widest text-accent-500 uppercase">Approved</span>}
     </Link>
   );
 }

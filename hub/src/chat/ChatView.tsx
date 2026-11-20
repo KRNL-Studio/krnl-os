@@ -16,7 +16,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace, isAdmin } from '@/shell/workspace';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { useEscapeClears } from '@/lib/selection';
 import { cn } from '@/lib/utils';
@@ -360,14 +360,14 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
   return (
     <div className={cn('message-tags flex items-center gap-1.5', className)}>
       {m.kind === 'result' && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-2xs font-medium text-emerald-700 dark:text-emerald-400">
+        <span className="inline-flex items-center gap-1 rounded-full bg-success-bg px-2 py-px text-2xs font-medium text-success-fg">
           <CheckCircle2 className="size-3" aria-hidden /> Result
         </span>
       )}
       {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-2xs font-medium text-muted-foreground">Status</span>}
       {m.needsReply && (
         <span
-          className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved || m.noOneAsked ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}
+          className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved || m.noOneAsked ? 'bg-muted text-muted-foreground' : 'bg-warning-bg text-warning-fg')}
           title={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : undefined}
         >
           {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}

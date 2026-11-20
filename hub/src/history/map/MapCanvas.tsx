@@ -33,7 +33,8 @@ const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 
 function readColors(el: Element): Colors {
   const cs = getComputedStyle(el);
   const v = (n: string, d: string) => cs.getPropertyValue(n).trim() || d;
-  return { bg: v('--background', '#fffefc'), fg: v('--foreground', '#17141f'), muted: v('--muted-foreground', '#6e6878'), border: v('--border', 'rgba(23,20,31,.09)'), hues: HUES.map((h) => v(h, '#5b4bff')), sun: v('--room-boards', '#f0a800'), peach: v('--room-inbox', '#ff8a4c') };
+  // Fallbacks are the light theme's values (src/index.css), used only if a token is missing.
+  return { bg: v('--background', '#ffffff'), fg: v('--foreground', '#1c1c1b'), muted: v('--muted-foreground', '#5e5e59'), border: v('--border', 'rgb(28 28 27 / 0.08)'), hues: HUES.map((h) => v(h, '#8f8f89')), sun: v('--room-boards', '#b0862a'), peach: v('--room-inbox', '#c4693a') };
 }
 
 const baseR = (n: MNode) => (n.kind === 'root' ? 15 : n.kind === 'project' ? Math.min(15, 8 + Math.sqrt(n.count) * 0.9) : n.kind === 'topic' ? Math.min(10, 4.5 + Math.sqrt(n.count) * 1.2) : n.kind === 'session' ? 3.6 : 3.2);

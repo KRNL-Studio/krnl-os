@@ -17,9 +17,9 @@ window.KRNL = (() => {
   /* Devices: an apiKeys row plus the agentStatus its runner reports. "via" is how this computer reaches it
      once the desktop app's daemon manages SSH (today every device runs its own runner and talks to the hub). */
   const machines = [
-    { id: 'mac', label: 'MacBook Air', host: 'rohits-macbook-air', via: 'This Mac', platform: 'macOS', kit: '3f9c2a7', online: true, load: 0.31, mem: '11.2 / 16 GB', running: 1, limit: 3, today: 6, daily: 20 },
-    { id: 'rog', label: 'ROG workstation', host: 'rog-workstation', via: 'SSH over Tailscale', platform: 'Ubuntu 26.04', kit: '3f9c2a7', online: true, load: 0.82, mem: '16.6 / 30 GB', running: 2, limit: 3, today: 23, daily: 30 },
-    { id: 'build', label: 'build-01', host: 'build-01.hetzner', via: 'SSH, key ~/.ssh/krnl_build', platform: 'Debian 13', kit: '3f9c2a7', online: true, load: 0.64, mem: '41 / 64 GB', running: 1, limit: 4, today: 9, daily: 40 },
+    { id: 'mac', label: 'MacBook Air', host: 'maya-laptop', via: 'This Mac', platform: 'macOS', kit: '3f9c2a7', online: true, load: 0.31, mem: '11.2 / 16 GB', running: 1, limit: 3, today: 6, daily: 20 },
+    { id: 'rog', label: 'ROG workstation', host: 'studio-tower', via: 'SSH over Tailscale', platform: 'Ubuntu 26.04', kit: '3f9c2a7', online: true, load: 0.82, mem: '16.6 / 30 GB', running: 2, limit: 3, today: 23, daily: 30 },
+    { id: 'build', label: 'build-01', host: 'build-01.example.net', via: 'SSH, key ~/.ssh/build_ed25519', platform: 'Debian 13', kit: '3f9c2a7', online: true, load: 0.64, mem: '41 / 64 GB', running: 1, limit: 4, today: 9, daily: 40 },
     { id: 'gpu', label: 'gpu-box', host: 'gpu-box.lan', via: 'SSH', platform: 'Ubuntu 24.04', kit: '2d81e0c', online: false, lastSeen: '3h ago', running: 0, limit: 2, today: 0, daily: 10, note: 'Kit out of date' },
   ];
 

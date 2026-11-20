@@ -59,7 +59,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await shot(`leave-ready${tag}`);
 
   await button.click();
-  const dialog = page.getByRole('dialog', { name: `Leave ${name}?` });
+  const dialog = page.getByRole('alertdialog', { name: `Leave ${name}?` });
   await dialog.waitFor();
   // The dialog fades in: shoot it once it has.
   await dialog.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));

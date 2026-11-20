@@ -29,7 +29,7 @@ function showUpdating() {
   el.setAttribute('role', 'status');
   el.textContent = 'KRNL OS was updated. Reloading…';
   el.style.cssText =
-    'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:var(--background,#fbf8f3);color:var(--foreground,#17141f);font:500 15px system-ui,sans-serif';
+    'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:var(--background,#ffffff);color:var(--foreground,#1c1c1b);font:500 15px system-ui,sans-serif';
   document.body.appendChild(el);
 }
 

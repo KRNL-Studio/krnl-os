@@ -29,10 +29,11 @@ import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
 import { SelectionDock } from '@/components/SelectionBar';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
 import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
+import { Card } from '@/components/ui/card';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 
@@ -192,20 +193,20 @@ export function AgentsPage() {
         <section className="min-w-0" aria-label="Agents">
           <h2 className="mb-2 text-base font-semibold">Agents</h2>
           {members && !agents.length ? (
-            <div className="rounded-xl bg-card p-4 text-base shadow-raised">
+            <Card variant="padded" className="text-base">
               <p className="font-medium">No agents yet</p>
               <p className="mt-1 text-muted-foreground">
                 Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make
                 named agents with standing instructions that run through them.
               </p>
-            </div>
+            </Card>
           ) : (
             <>
-              {active.length > 0 && <ul className={LIST}>{active.map(row)}</ul>}
+              {active.length > 0 && <Card render={<ul />} variant="list" className="animate-rise">{active.map(row)}</Card>}
               {members && !active.length && (
-                <p className="rounded-xl bg-card p-4 text-base text-muted-foreground shadow-raised">
+                <Card render={<p />} variant="padded" className="text-base text-muted-foreground">
                   No agent has been about in the last {IDLE_DAYS} days.
-                </p>
+                </Card>
               )}
               {idle.length > 0 && (
                 <Collapsible open={idleOpen} onOpenChange={setIdleOpen} className="mt-3">
@@ -215,7 +216,7 @@ export function AgentsPage() {
                   </CollapsibleTrigger>
                   <CollapsibleContent>
                     <p className="mt-1 mb-2 text-xs text-muted-foreground">Not about in the last {IDLE_DAYS} days.</p>
-                    <ul className={LIST}>{idle.map(row)}</ul>
+                    <Card render={<ul />} variant="list" className="animate-rise">{idle.map(row)}</Card>
                   </CollapsibleContent>
                 </Collapsible>
               )}
@@ -231,7 +232,7 @@ export function AgentsPage() {
           {(devices.length > 0 || !!policies?.length) && (
             <>
               <h2 className="mt-6 mb-2 text-base font-semibold">Devices</h2>
-              <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+              <Card render={<ul />} variant="list" className="animate-rise">
                 {devices.map((d) => {
                   const policy = policies?.find((p) => p.keyId === d.keyId);
                   return (
@@ -255,7 +256,7 @@ export function AgentsPage() {
                       <DeviceRunLimits device={policy} members={members ?? []} />
                     </li>
                   ))}
-              </ul>
+              </Card>
               <p className="mt-3 text-xs text-muted-foreground">
                 Each device's runner keeps its agent kit up to date by itself, between runs. Update asks it to do so
                 now.
@@ -300,7 +301,6 @@ export function AgentsPage() {
   );
 }
 
-const LIST = 'animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised';
 
 function AgentRow({
   m,
@@ -332,7 +332,7 @@ function AgentRow({
         <span
           className={cn(
             'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
-            st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
+            st.online ? 'bg-success-fg' : 'bg-muted-foreground/40',
           )}
           role="img"
           aria-label={st.online ? 'online' : 'offline'}
@@ -430,7 +430,7 @@ function ArchivedAgents({ rows, restore }: { rows: Archived[]; restore: (id: Id<
         <p className="mt-1 mb-2 text-xs text-muted-foreground">
           Off the pickers, and a device calling with one of these names is refused. Their posts keep their names.
         </p>
-        <ul className={LIST}>
+        <Card render={<ul />} variant="list" className="animate-rise">
           {rows.map((a) => (
             <li key={a.id} className="flex items-center gap-3 px-3 py-2.5">
               <Avatar name={a.name} agent size={30} />
@@ -447,7 +447,7 @@ function ArchivedAgents({ rows, restore }: { rows: Archived[]; restore: (id: Id<
               </Button>
             </li>
           ))}
-        </ul>
+        </Card>
       </CollapsibleContent>
     </Collapsible>
   );
@@ -470,7 +470,7 @@ function NotAsked({ agents }: { agents: Member[] }) {
         <p className="mt-1 mb-2 text-xs text-muted-foreground">
           In this browser, mentioning one of these agents or assigning it an issue starts a run straight away.
         </p>
-        <ul className={LIST}>
+        <Card render={<ul />} variant="list" className="animate-rise">
           {rows.map((m) => (
             <li key={m.member._id} className="flex items-center gap-3 px-3 py-2.5">
               <Avatar name={m.member.name} agent size={30} />
@@ -488,7 +488,7 @@ function NotAsked({ agents }: { agents: Member[] }) {
               </Button>
             </li>
           ))}
-        </ul>
+        </Card>
       </CollapsibleContent>
     </Collapsible>
   );
@@ -701,13 +701,10 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
       <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
     ) : null;
   return (
-    <li
+    <Card
+      render={<li />}
       data-select-row
-      className={cn(
-        'agent-run-row animate-rise overflow-hidden rounded-xl bg-card shadow-raised',
-        open && 'ring-2 ring-primary/40',
-        checked && 'bg-accent',
-      )}
+      className={cn('agent-run-row animate-rise overflow-hidden', open && 'ring-2 ring-primary/40', checked && 'bg-accent')}
     >
       {mobile ? (
         <div className="flex items-center gap-2 px-3 py-2">
@@ -809,6 +806,6 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
           )}
         </div>
       )}
-    </li>
+    </Card>
   );
 }

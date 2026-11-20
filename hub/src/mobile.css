@@ -25,6 +25,8 @@
   [contenteditable='true'] { overflow-wrap: anywhere; }
   input[type='checkbox'], input[type='radio'] { width: 20px; height: 20px; }
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
+  /* A list row's tick box has no label around it, so the box itself is the target. */
+  input.select-check { width: 24px; height: 24px; }
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
 

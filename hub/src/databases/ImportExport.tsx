@@ -12,6 +12,7 @@ import { errorText } from '@/lib/errors';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
 type Parsed = ReturnType<typeof readCsv>;
 type ImportJob = Doc<'databaseImports'>;
@@ -653,29 +654,27 @@ export function ImportExport({
                     </select>
                   </label>
                 </fieldset>
-                <div className="overflow-x-auto rounded border text-xs">
-                  <table className="min-w-full">
-                    <thead>
-                      <tr>
+                <div className="overflow-hidden rounded-md border">
+                  <Table className="text-xs">
+                    <TableHeader>
+                      <TableRow>
                         {parsed.headers.map((h) => (
-                          <th key={h} className="px-2 py-1 text-left">
-                            {h}
-                          </th>
+                          <TableHead key={h}>{h}</TableHead>
                         ))}
-                      </tr>
-                    </thead>
-                    <tbody>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
                       {parsed.records.slice(0, 5).map((r, i) => (
-                        <tr key={i}>
+                        <TableRow key={i}>
                           {parsed.headers.map((_, j) => (
-                            <td key={j} className="px-2 py-1 max-w-48 truncate">
+                            <TableCell key={j} className="h-8 max-w-48 truncate">
                               {r[j]}
-                            </td>
+                            </TableCell>
                           ))}
-                        </tr>
+                        </TableRow>
                       ))}
-                    </tbody>
-                  </table>
+                    </TableBody>
+                  </Table>
                 </div>
                 <Button disabled={busy || job?.status === 'done'} onClick={() => void start()}>
                   {busy ? 'Importing…' : 'Import rows'}

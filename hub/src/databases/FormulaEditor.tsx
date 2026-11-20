@@ -66,7 +66,7 @@ export function FormulaEditor({
           id={`${errorId}-expr`}
           ref={editor}
           spellCheck={false}
-          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-[13px] leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${preview?.error ? 'border-destructive' : 'border-input'}`}
+          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${preview?.error ? 'border-destructive' : 'border-input'}`}
           aria-label="Formula expression"
           aria-invalid={!!preview?.error}
           aria-describedby={preview?.error ? errorId : undefined}
@@ -102,7 +102,7 @@ export function FormulaEditor({
           (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
             <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
               <span className="min-w-0 truncate text-ink-600">{row.title}</span>
-              <span className={`ml-auto shrink-0 font-mono text-[13px] ${row.error ? 'text-destructive' : ''}`}>
+              <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-destructive' : ''}`}>
                 {row.error ?? (displayValue(row.value) || 'Empty')}
               </span>
             </p>

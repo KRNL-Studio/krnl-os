@@ -17,7 +17,7 @@ export function AccountClosing({ at }: { at: number }) {
   return (
     <AuthFrame className="text-center">
       <Logo className="mx-auto size-11 drop-shadow-[0_8px_24px_var(--glow)]" />
-      <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+      <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
         Your account is being deleted
       </h1>
       <p className="mt-2 text-base text-balance text-muted-foreground">

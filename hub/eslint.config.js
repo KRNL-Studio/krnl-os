@@ -99,7 +99,19 @@ export default defineConfig([
   {
     files: ['src/**/*.{ts,tsx}'],
     plugins: { atlas },
-    rules: { 'atlas/enter-while-composing': 'error', 'atlas/no-smooth-scroll': 'error' },
+    rules: {
+      'atlas/enter-while-composing': 'error',
+      'atlas/no-smooth-scroll': 'error',
+      'atlas/type-scale': 'error',
+      'atlas/token-colours': 'error',
+      // window.confirm, alert and prompt block the page and cannot be styled: use confirmAction (src/lib/confirm.ts).
+      'no-alert': 'error',
+    },
+  },
+  // The landing page is its own always-light look with its own palette and display sizes (src/pages/landing/landing.css).
+  {
+    files: ['src/pages/Landing.tsx', 'src/pages/landing/**/*.{ts,tsx}'],
+    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off' },
   },
   // The one place that may say 'smooth': it checks prefers-reduced-motion first.
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },

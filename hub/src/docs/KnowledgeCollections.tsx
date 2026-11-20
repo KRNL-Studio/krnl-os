@@ -168,7 +168,7 @@ export function KnowledgeCollections({
                       <li key={doc._id}>
                         <Link
                           to={`${base}/docs/${doc._id}`}
-                          className="flex min-h-9 items-center gap-2 py-1.5 text-base hover:text-accent-ink"
+                          className="flex min-h-9 items-center gap-2 py-1.5 text-base hover:underline"
                         >
                           <span className="min-w-0 flex-1 truncate">{doc.title}</span>
                           <DocStatusBadge status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />
@@ -204,7 +204,7 @@ export function KnowledgeCollections({
                   <li key={d._id}>
                     <Link
                       to={`${base}/databases/${d._id}`}
-                      className="flex min-h-9 items-center gap-2 py-1.5 text-base hover:text-accent-ink"
+                      className="flex min-h-9 items-center gap-2 py-1.5 text-base hover:underline"
                     >
                       <span className="min-w-0 flex-1 truncate">{d.name}</span>
                       <span className="shrink-0 text-xs text-muted-foreground">
@@ -285,7 +285,7 @@ function FolderFilterChip({
       className={cn(
         'inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border px-2.5 text-sm transition-colors',
         active
-          ? 'border-accent-500 bg-accent-50 font-medium text-accent-ink'
+          ? 'border-foreground/40 bg-accent font-medium text-foreground'
           : 'border-border text-muted-foreground hover:text-foreground',
       )}
     >
@@ -327,7 +327,7 @@ function ReviewRow({
   const due = doc.reviewDueAt !== undefined && doc.reviewDueAt < now;
   return (
     <li className="flex flex-wrap items-center gap-3 px-4 py-3">
-      <Link to={`${base}/docs/${doc._id}`} className="min-w-0 flex-1 hover:text-accent-ink">
+      <Link to={`${base}/docs/${doc._id}`} className="min-w-0 flex-1 hover:underline">
         <span className="block truncate font-medium">{doc.title}</span>
         <span className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <DocTypeTag docType={doc.docType} />

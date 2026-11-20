@@ -17,7 +17,7 @@ export const STATUS: Record<Status, { label: string; icon: typeof Circle; classN
 
 export const PRIORITIES = [
   { value: 0, label: 'No priority', icon: Minus, className: 'text-muted-foreground' },
-  { value: 1, label: 'Urgent', icon: AlertOctagon, className: 'text-red-600 dark:text-red-400' },
+  { value: 1, label: 'Urgent', icon: AlertOctagon, className: 'text-danger-fg' },
   { value: 2, label: 'High', icon: SignalHigh, className: 'text-foreground' },
   { value: 3, label: 'Medium', icon: SignalMedium, className: 'text-foreground' },
   { value: 4, label: 'Low', icon: SignalLow, className: 'text-foreground' },
@@ -59,7 +59,7 @@ export function DueLabel({ date, done }: { date: string; done?: boolean }) {
   const overdue = !done && date < t;
   const d = new Date(date + 'T00:00:00');
   const label = date === t ? 'Today' : date === tomorrow ? 'Tomorrow' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  return <span className={cn('text-xs', overdue ? 'font-medium text-red-600 dark:text-red-400' : 'text-muted-foreground')}>{overdue ? `Overdue · ${label}` : label}</span>;
+  return <span className={cn('text-xs', overdue ? 'font-medium text-danger-fg' : 'text-muted-foreground')}>{overdue ? `Overdue · ${label}` : label}</span>;
 }
 
 /** The server refuses longer labels, or more of them (convex/issues.ts). */

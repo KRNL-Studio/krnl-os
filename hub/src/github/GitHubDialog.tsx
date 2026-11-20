@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { Download, ExternalLink, Lock, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -8,6 +8,9 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { errorText } from '@/lib/errors';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+
+type Repo = { _id: Id<'githubRepos'>; fullName: string; defaultBranch: string; private: boolean; automation: boolean };
 
 type Available = {
   installationId: number;
@@ -49,7 +52,12 @@ export function GitHubDialog({
 function Manage({ projectId }: { projectId: Id<'projects'> }) {
   const data = useQuery(api.github.forProject, { projectId });
   const connectUrl = useMutation(api.github.connectUrl);
+  const unlink = useMutation(api.github.unlinkRepo);
   const [connecting, setConnecting] = useState(false);
+  // Asked here, inside the GitHub dialog, so it is a nested dialog: Escape closes only the question.
+  // It outlives the row, so after a disconnect focus goes to the list rather than to a button that is gone.
+  const [disconnect, setDisconnect] = useState<{ repo: Repo; from: HTMLElement; open: boolean } | null>(null);
+  const list = useRef<HTMLElement>(null);
   if (data === undefined) return <p className="py-6 text-sm text-muted-foreground">Loading…</p>;
   if (data === null) return <p className="py-6 text-sm text-muted-foreground">This project is not available.</p>;
   if (!data.configured)
@@ -72,14 +80,19 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
 
   return (
     <div className="mt-2 space-y-5">
-      <section aria-label="Connected repositories" className="space-y-2">
+      <section ref={list} tabIndex={-1} aria-label="Connected repositories" className="space-y-2 outline-none">
         <h3 className="text-sm font-medium">Repositories</h3>
         {data.repos.length === 0 ? (
           <p className="text-sm text-muted-foreground">None connected yet.</p>
         ) : (
           <ul className="divide-y rounded-lg border">
             {data.repos.map((r) => (
-              <ConnectedRepo key={r._id} repo={r} canManage={data.canManage} />
+              <ConnectedRepo
+                key={r._id}
+                repo={r}
+                canManage={data.canManage}
+                onDisconnect={(from) => setDisconnect({ repo: r, from, open: true })}
+              />
             ))}
           </ul>
         )}
@@ -127,6 +140,18 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
           </section>
         </>
       )}
+      {disconnect && (
+        <ConfirmDialog
+          open={disconnect.open}
+          onOpenChange={(open) => setDisconnect((d) => d && { ...d, open })}
+          title={`Disconnect ${disconnect.repo.fullName}?`}
+          description="What it already linked stays."
+          confirmLabel="Disconnect"
+          destructive
+          finalFocus={() => (disconnect.from.isConnected ? disconnect.from : list.current)}
+          onConfirm={() => unlink({ id: disconnect.repo._id })}
+        />
+      )}
     </div>
   );
 }
@@ -134,12 +159,13 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
 function ConnectedRepo({
   repo,
   canManage,
+  onDisconnect,
 }: {
-  repo: { _id: Id<'githubRepos'>; fullName: string; defaultBranch: string; private: boolean; automation: boolean };
+  repo: Repo;
   canManage: boolean;
+  onDisconnect: (from: HTMLElement) => void;
 }) {
   const setAutomation = useMutation(api.github.setAutomation);
-  const unlink = useMutation(api.github.unlinkRepo);
   const importIssues = useAction(api.github.importIssues);
   const [importing, setImporting] = useState(false);
   const run = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
@@ -164,10 +190,7 @@ function ConnectedRepo({
             className="ml-auto"
             aria-label={`Disconnect ${repo.fullName}`}
             title="Disconnect"
-            onClick={() => {
-              if (confirm(`Disconnect ${repo.fullName}? What it already linked stays.`))
-                void run(unlink({ id: repo._id }));
-            }}
+            onClick={(e) => onDisconnect(e.currentTarget)}
           >
             <Trash2 />
           </Button>
