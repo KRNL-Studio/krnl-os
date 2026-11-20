@@ -500,12 +500,6 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // TS: lib/purge.ts:325-329
-    Entry {
-        table: Table::GithubDeliveries,
-        unowned: Some("webhook deliveries already handled, kept a week; they name no workspace"),
-        ..ENTRY
-    },
     // The what's true? product a project's docs are kept true in. Its sealed token never leaves the server.
     // TS: lib/purge.ts:315-323
     Entry { table: Table::WhatsTrueLinks, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
@@ -513,6 +507,12 @@ pub(crate) static CASCADE: &[Entry] = &[
         table: Table::WhatsTrueEvents,
         parents: &[under!(Projects, "by_projectId_and_eventId", "projectId")],
         references: &[("issueId", "the issue an event opened; a close finds it gone and moves nothing")],
+        ..ENTRY
+    },
+    // TS: lib/purge.ts:325-329
+    Entry {
+        table: Table::GithubDeliveries,
+        unowned: Some("webhook deliveries already handled, kept a week; they name no workspace"),
         ..ENTRY
     },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
