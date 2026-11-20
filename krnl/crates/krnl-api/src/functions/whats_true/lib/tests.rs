@@ -88,6 +88,7 @@ fn remote_sends_one_command_and_reads_only_what_whats_true_answers() {
     assert_eq!(sent.timeout, Duration::from_secs(25));
     assert_eq!(sent.header_value("content-type"), Some("application/json"));
     assert_eq!(sent.header_value("authorization"), Some(format!("Bearer {token}").as_str()));
+    assert_eq!(sent.header_value("accept-encoding"), Some("br, gzip, deflate"));
     assert_eq!(sent.text(), r#"{"command":"docs.list","args":{"tier":"legal"}}"#);
 
     let json_answer = |v: Value| Ok(Response::of_json(200, &v));
@@ -120,6 +121,31 @@ fn remote_sends_one_command_and_reads_only_what_whats_true_answers() {
     assert_eq!(answered(&w, Ok(redirect)), unreachable);
     assert_eq!(answered(&w, Err(Failure::Network("refused".into()))), unreachable);
     assert_eq!(answered(&w, Err(Failure::Timeout)), Err(said("service_unreachable", messages::TIMED_OUT)));
+}
+
+// TS: hub/convex/lib/whatsTrue.ts:197-205. Fetch reads decoded text and applies the UTF-16 limit to it.
+#[test]
+fn remote_decodes_the_response_before_checking_the_character_limit() {
+    use std::io::Write;
+
+    let w = World::new("wt-remote-compressed");
+    for (encoding, body) in [
+        ("gzip", "1f8b0800000000000003ab56cacf56b22a292a4dd5514a492c4954b2522a4a4d4c494cca4955aa05007d96104f1d000000"),
+        ("deflate", "789cab56cacf56b22a292a4dd5514a492c4954b2522a4a4d4c494cca4955aa050090c109c9"),
+        ("deflate", "ab56cacf56b22a292a4dd5514a492c4954b2522a4a4d4c494cca4955aa0500"),
+        ("br", "0b0e807b226f6b223a747275652c2264617461223a227265616461626c65227d03"),
+    ] {
+        let response = Response::new(200, hex::decode(body).unwrap()).with_header("content-encoding", encoding);
+        assert_eq!(answered(&w, Ok(response)), Ok((Some(json!("readable")), None)), "{encoding}");
+    }
+    let oversized = format!(r#"{{"ok":true,"data":"{}"}}"#, "é".repeat(MAX_ANSWER_CHARS));
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(oversized.as_bytes()).unwrap();
+    let response = Response::new(200, gzip.finish().unwrap()).with_header("content-encoding", "gzip");
+    let refused = Err(said("service_unreachable", messages::NOT_WHATS_TRUE));
+    assert_eq!(answered(&w, Ok(response)), refused);
+    let broken = Response::new(200, r#"{"ok":true}"#).with_header("content-encoding", "gzip");
+    assert_eq!(answered(&w, Ok(broken)), refused);
 }
 
 // TS: hub/convex/whatsTrue.test.ts:363-381 (the signature checks), lib/whatsTrue.ts:21-31.
@@ -185,6 +211,25 @@ fn a_token_is_sealed_to_its_project_and_only_with_a_key() {
     assert_eq!(data(open("ws", None, "project").unwrap_err()), no_key);
     drop(key);
     assert_eq!(data(unseal("ws", &sealed, "project").unwrap_err()), no_key);
+}
+
+// TS: hub/convex/lib/whatsTrue.ts:168-173. Only the first three segments are used, each read as Node Base64.
+#[test]
+fn unseal_accepts_node_base64_and_ignores_extra_segments() {
+    let _key = TestKey;
+    TEST_KEY.with(|key| key.set(Some([0; 32])));
+    // Node's createCipheriv with the zero test key, this IV, and "project" as the AAD.
+    let (iv, tag, body) = ("+///+///+///+///", "OuIMgJQWa08X1qXGeQTOaA==", "POqny2H32A+/2w==");
+    for credential in [
+        format!("{iv}.{tag}.{body}.%%%"),
+        format!(" {iv}!\n.{tag}.{body}"),
+        format!("{iv}X.{tag}ignored.{body}"),
+        "-___-___-___-___.OuIMgJQWa08X1qXGeQTOaA.POqny2H32A-_2w".to_owned(),
+        format!("{iv}.OuIMgJQWa08X1qXGeQTOaB==.{body}"),
+        format!("ī///+///+///+///.{tag}.{body}"),
+    ] {
+        assert_eq!(unseal("ws", &credential, "project").unwrap(), "test token");
+    }
 }
 
 // TS: lib/whatsTrue.ts:51-57 approvedOrigins, :139-150 serviceOrigin.

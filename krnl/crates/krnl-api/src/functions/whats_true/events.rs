@@ -122,9 +122,15 @@ async fn events(State(app): State<Arc<App>>, req: Request) -> Response {
     }
 }
 
-/// `req.headers.get(name)`: a header's value, or none.
+/// TS: http.ts:402. Fetch joins repeated headers with a comma, which verifyEvent refuses.
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok().map(str::to_owned)
 }
 
 /// The status and body an event is answered with (TS `Result`).
@@ -224,7 +230,7 @@ fn receive(ctx: &Ctx, w: &Write, e: &Value) -> AppResult<Answer> {
     let project = if is_id_of(named, Table::Projects) { live_project(w, named)? } else { None };
     let Some(project) = project else { return Ok(refuse(404, "not_found", "No such project")) };
     let project_id = named;
-    let link = link_of(w, project_id)?;
+    let link = link_of(w, str_of(&project, "workspaceId"), project_id)?;
     let product = e.get("product").and_then(|p| p.get("id"));
     let Some(link) = link.filter(|l| l.get("productId") == product) else {
         return Ok(refuse(404, "not_linked", "That product is not linked to this project"));

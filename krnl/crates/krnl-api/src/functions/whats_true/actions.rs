@@ -6,16 +6,15 @@
 //! `enable` stop where today's backend does when provisioning is not set up, `link` where it does with
 //! no sealing key, and `unlink` never revokes the token, as no session to what's true? opens.
 
-use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::js::is_js_space;
 use krnl_docs::pm::model::js_string;
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::lib::{self, messages, Answer};
-use super::{app_url, link_of, link_text};
+use super::{app_url, link_of, link_text, links};
 use crate::access::{access, is_admin, live_project, require_member, Level};
 use crate::functions::args::{args, id_arg, optional};
 use crate::functions::database_relations::random_uuid;
@@ -54,14 +53,15 @@ pub(super) struct Rights {
 
 pub(super) fn rights(ctx: &Ctx, r: &Read, project_id: &str) -> AppResult<Rights> {
     let project = live_project(r, project_id)?.ok_or_else(|| fail("not_found", "No such project"))?;
-    let member = require_member(ctx, r, str_of(&project, "workspaceId"))?;
+    let workspace = str_of(&project, "workspaceId");
+    let member = require_member(ctx, r, workspace)?;
     if str_of(&member, "kind") != "human" {
         return Err(fail("forbidden", "Use a human session"));
     }
     if access(ctx, r, &member).perms(Some(project_id))?.docs < Level::View {
         return Err(fail("forbidden", "You need access to knowledge in this project"));
     }
-    Ok(Rights { can_manage: is_admin(&member), link: link_of(r, project_id)?, project, member })
+    Ok(Rights { can_manage: is_admin(&member), link: link_of(r, workspace, project_id)?, project, member })
 }
 
 /* ---- one change to the link at a time (as whatChanged.ts) ---- */
@@ -165,18 +165,19 @@ fn save(ctx: &Ctx, w: &Write, project_id: &str, lease: &str, changed_there: bool
         Some((id, until)) if id == lease && until > now_ms() => {}
         _ => return Err(fail("conflict", BUSY)),
     }
-    // `.take(10)` of the project's links: the store's own reads, which no one's access decides.
-    let nobody = Viewer { user_id: String::new(), memberships: Default::default() };
-    let old = w.scan(Table::WhatsTrueLinks, &[("projectId", json!(project_id))], Order::Asc, None)?.visible_take(
-        &nobody,
-        &|_: &Viewer, _: &Doc| true,
-        10,
-    );
-    for old in old.into_iter().map(Visible::into_inner) {
-        w.delete(Table::WhatsTrueLinks, str_of(&old, "_id"))?;
+    // TS: whatsTrue.ts:170-171. Take 10 across both stores so move-in cannot bring an unlinked row back.
+    let workspace = str_of(&project, "workspaceId");
+    for (old, kept) in links(w, workspace, Some(project_id), 10)? {
+        let id = str_of(&old, "_id");
+        if kept {
+            w.conn()
+                .execute("delete from importedRows where id = ?1 and tbl = 'whatsTrueLinks'", [id])
+                .map_err(anyhow::Error::from)?;
+        } else {
+            w.delete(Table::WhatsTrueLinks, id)?;
+        }
     }
     if let Some(mut put) = put {
-        let workspace = str_of(&project, "workspaceId");
         let me = match r {
             Some(r) => r.member,
             None => require_member(ctx, w, workspace)?,

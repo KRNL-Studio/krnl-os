@@ -11,10 +11,11 @@
 //! there with `whatsTrue:moveIn` (whats_true_move_in.rs).
 use super::args::{args, id_arg};
 use super::{str_of, Functions, Run};
-use crate::access::{access, is_admin, live_project, seen_member, Level};
+use crate::access::{access, is_admin, live_project, seen_member, take, Level};
 use crate::rpc::{Ctx, Reply};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read};
+use krnl_store::rusqlite::ToSql;
+use krnl_store::{kept_field, Doc, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -41,13 +42,59 @@ struct StatusArgs {
 }
 
 /// TS: whatsTrue.ts:45-47 linkOf: the project's first link by `by_projectId`, in creation order.
-pub(crate) fn link_of(r: &Read, project: &str) -> AppResult<Option<Doc>> {
-    Ok(r.first(Table::WhatsTrueLinks, &[("projectId", json!(project))])?)
+pub(crate) fn link_of(r: &Read, workspace: &str, project: &str) -> AppResult<Option<Doc>> {
+    Ok(links(r, workspace, Some(project), 1)?.into_iter().next().map(|(doc, _)| doc))
 }
 
 /// TS: workspaceDeletion.ts:67 the workspace's first link by `by_workspaceId`, in creation order.
 pub(crate) fn first_link_in(r: &Read, workspace: &str) -> AppResult<Option<Doc>> {
-    Ok(r.first(Table::WhatsTrueLinks, &[("workspaceId", json!(workspace))])?)
+    Ok(links(r, workspace, None, 1)?.into_iter().next().map(|(doc, _)| doc))
+}
+
+/// Links in index order, including those that still live in `importedRows`. The flag marks a kept row.
+/// A row already written through the change log (including one since deleted) has no kept copy to read.
+fn links(r: &Read, workspace: &str, project: Option<&str>, limit: usize) -> AppResult<Vec<(Doc, bool)>> {
+    let eq = match project {
+        Some(project) => ("projectId", json!(project)),
+        None => ("workspaceId", json!(workspace)),
+    };
+    let stored = take(r.scan(Table::WhatsTrueLinks, &[eq], Order::Asc, None)?, limit, |_| true);
+    let mut links: Vec<_> = stored.into_iter().map(|doc| (doc, false)).collect();
+    let mut sql = format!(
+        "select id, created, doc from importedRows
+         where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?1
+         and not exists (select 1 from ops where ops.id = importedRows.id)",
+        kept_field("workspaceId")
+    );
+    let limit = limit as i64;
+    let mut bindings: Vec<&dyn ToSql> = vec![&workspace, &limit];
+    if let Some(p) = project.as_ref() {
+        sql += &format!(" and {} = ?3", kept_field("projectId"));
+        bindings.push(p);
+    }
+    sql += " order by created, id limit ?2";
+    let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
+    let rows = stmt
+        .query_map(bindings.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
+        })
+        .map_err(anyhow::Error::from)?;
+    for row in rows {
+        let (id, created, doc) = row.map_err(anyhow::Error::from)?;
+        let mut doc: Doc = serde_json::from_str(&doc).map_err(anyhow::Error::from)?;
+        doc.insert("_id".into(), json!(id));
+        doc.insert("_creationTime".into(), json!(created));
+        links.push((doc, true));
+    }
+    links.sort_by(|(a, _), (b, _)| {
+        a["_creationTime"]
+            .as_f64()
+            .unwrap_or_default()
+            .total_cmp(&b["_creationTime"].as_f64().unwrap_or_default())
+            .then_with(|| str_of(a, "_id").cmp(str_of(b, "_id")))
+    });
+    links.truncate(limit as usize);
+    Ok(links)
 }
 
 /// A text field of a link, which the schema's validator says is text (`name`, `slug`, `origin`). A row that
@@ -87,7 +134,7 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if access(ctx, r, me.get()).perms(Some(&a.project_id))?.docs < Level::View {
         return Err(AppError::app("forbidden", "You need access to knowledge in this project"));
     }
-    let product = link_of(r, &a.project_id)?.as_ref().map(product).transpose()?;
+    let product = link_of(r, workspace, &a.project_id)?.as_ref().map(product).transpose()?;
     let out = json!({ "product": product, "canManage": is_admin(me.get()), "available": lib::can_seal(workspace),
         "provisioning": null });
     Ok(me.map(|_| out))

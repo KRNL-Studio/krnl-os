@@ -219,7 +219,7 @@ pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
 
 /// The project's what's true? link (TS: whatsTrue.ts:45 linkOf).
 fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
-    super::whats_true::link_of(r, id_of(project))
+    super::whats_true::link_of(r, str_of(project, "workspaceId"), id_of(project))
 }
 
 /// A lease (`{ until }`) that has not run out.
