@@ -24,7 +24,7 @@
     "hub/convex/schema.ts": "c560fd20be152ffc2a2ccf29a0f821dd4a1002cf5a8b5f3a0365cc76ead7b95a",
     "hub/convex/whatsTrue.ts": "35fcfc07f80ace50cb0e3afe7cf3c9d8652064a1e7810274a48e18ebccb98394",
     "hub/convex/workingRules.ts": "7d1d34190bef842babf3ad11b3e90da697c6f40cd217a601ca12573ca593049d",
-    "hub/package-lock.json": "7c54d6ef7998e592a5e0fc519401c9b9939474be564cbeec4693d6fd8c93e3b8",
+    "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
     "hub/server/engine/sql.ts": "6d3909f33a47b0c6dc7a4aec373b6f1ed17bb50840632d35b33757955f515063",
