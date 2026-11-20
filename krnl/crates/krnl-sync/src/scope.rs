@@ -80,6 +80,7 @@ impl Scope {
             | Table::ErrorDigests
             | Table::LiveSessions
             | Table::McpClients
+            | Table::McpCodes
             | Table::McpGrants
             | Table::McpTokens
             // Each is for one person, and every member's device opens the workspace's scopes

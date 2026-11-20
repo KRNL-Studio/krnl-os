@@ -1200,6 +1200,7 @@ fn a_workspace_reaches_every_table_that_names_one_and_an_account_its_history_and
         Table::HistoryMessages,
         Table::HistoryItems,
         Table::McpGrants,
+        Table::McpCodes,
         Table::McpTokens,
         Table::DeviceSignIns,
     ] {

@@ -876,10 +876,10 @@ async fn device_and_run_credentials_revalidate_revoked_keys_and_preserve_the_cur
     assert_eq!(download(&f, &device_url).await.status, StatusCode::FORBIDDEN);
 }
 
-// TS: files.test.ts:317. An OAuth connection needs the core's public MCP address, which it does not
-// have yet (KOB-325), so its links fail closed for now.
+// TS: server/files.test.ts:431-451, the download half: a link follows the person's grant and its
+// revocation. The upload half is the attachments route's.
 #[tokio::test]
-async fn an_oauth_download_link_fails_closed_until_the_core_serves_mcp() {
+async fn an_oauth_download_link_follows_the_human_grant_and_its_revocation() {
     let f = files("oauth");
     let file = f.uploaded(&f.w.owner);
     let id = file["storageId"].as_str().unwrap();
@@ -903,9 +903,10 @@ async fn an_oauth_download_link_fails_closed_until_the_core_serves_mcp() {
             grant: None,
         }),
     };
-    let got = download(&f, &f.link(id, context)).await;
-    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(got.json(), json!({ "error": "Attachment request failed" }));
+    let signed = f.link(id, context);
+    assert_eq!(download(&f, &signed).await.status, StatusCode::OK);
+    f.w.patch(Table::McpGrants, &grant, json!({ "revokedAt": now_ms() }));
+    assert_eq!(download(&f, &signed).await.status, StatusCode::FORBIDDEN);
     let granted = StorageContext {
         identity: None,
         credential: Some(StorageCredential {

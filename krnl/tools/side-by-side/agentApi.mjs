@@ -15,7 +15,8 @@
    history_session find nothing too.
 
    The verify instance serves http://127.0.0.1, so today's /api/mcp answers 503 "Remote MCP is not
-   configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP (KOB-348). */
+   configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP (KOB-348). The
+   core reads its MCP origin from the same configuration (KOB-187 M1), so it refuses alike. */
 
 import { agent, idOf, jobs, m, mayFail, mcp, q, step } from './lib.mjs';
 

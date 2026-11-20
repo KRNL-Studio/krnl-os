@@ -106,16 +106,28 @@ pub(crate) fn document_access(
     let doc = if krnl_core::id::is_id_of(id, Table::Docs) { r.get(Table::Docs, id)? } else { None };
     let doc =
         doc.filter(|d| !edit || !truthy(d.get("archived"))).ok_or_else(|| AppError::app("not_found", "No such doc"))?;
-    // TS: principalFor precedes the agent/member lookup, after the document lookup.
-    if caller.mcp_token_hash.is_some() {
-        krnl_core::unported!("documentAccess with an OAuth token");
-    }
-    let me = match (token, agent) {
-        (Some(token), Some(agent)) => Some(match record {
-            Some(w) => agent_for(ctx, w, token, agent, false)?.1,
-            None => read_agent_member(ctx, r, token, agent)?,
-        }),
-        _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
+    // TS: prosemirror.ts:47-52. principalFor precedes the agent/member lookup, after the document lookup.
+    let principal = match caller.mcp_token_hash.as_deref() {
+        Some(hash) if !hash.is_empty() => {
+            let principal = super::mcp_oauth::principal_for(r, hash)?;
+            let allowed =
+                principal.filter(|p| p.workspace_id == str_of(&doc, "workspaceId") && !(edit && p.scope != "write"));
+            if allowed.is_none() {
+                return Err(AppError::app("forbidden", "OAuth grant does not allow this document operation"));
+            }
+            allowed
+        }
+        _ => None,
+    };
+    let me = match principal {
+        Some(p) => Some(p.member),
+        None => match (token, agent) {
+            (Some(token), Some(agent)) => Some(match record {
+                Some(w) => agent_for(ctx, w, token, agent, false)?.1,
+                None => read_agent_member(ctx, r, token, agent)?,
+            }),
+            _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
+        },
     };
     let me = me
         .filter(|m| !truthy(m.get("removed")) && m.get("workspaceId") == doc.get("workspaceId"))

@@ -1,6 +1,5 @@
-//! The OAuth connections' tables (hub/convex/mcpOAuth.ts). mcpTokens' other indexes (by_family,
-//! by_grantId) and mcpGrants' indexes (by_workspaceId, by_clientId) come in a later
-//! migration of this module when the functions that read them are ported.
+//! The OAuth connections' tables (hub/convex/mcpOAuth.ts), with every index schema.ts:1126-1173
+//! declares for them.
 
 use super::{Migration, Schema};
 use crate::Index;
@@ -28,11 +27,38 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index mcpGrants_by_userId on mcpGrants (ix_userId_t, ix_userId_v, created, id);\n",
         ),
         },
+        Migration {
+            name: "mcpOAuth/003-codes-and-indexes",
+            // TS: schema.ts:1132-1173. The one-time codes consent makes, and the indexes deleting a
+            // workspace (by_workspaceId), letting a registration lapse (by_clientId) and walking a grant's
+            // codes and tokens (by_grantId, by_family) read.
+            sql: concat!(
+            "create table mcpCodes (id text primary key, created real not null, doc text not null) without rowid;\n",
+            key!("mcpCodes", "codeHash"),
+            "create index mcpCodes_by_codeHash on mcpCodes (ix_codeHash_t, ix_codeHash_v, created, id);\n",
+            key!("mcpCodes", "grantId"),
+            "create index mcpCodes_by_grantId on mcpCodes (ix_grantId_t, ix_grantId_v, created, id);\n",
+            key!("mcpGrants", "workspaceId"),
+            "create index mcpGrants_by_workspaceId on mcpGrants (ix_workspaceId_t, ix_workspaceId_v, created, id);\n",
+            key!("mcpGrants", "clientId"),
+            "create index mcpGrants_by_clientId on mcpGrants (ix_clientId_t, ix_clientId_v, created, id);\n",
+            key!("mcpTokens", "family"),
+            "create index mcpTokens_by_family on mcpTokens (ix_family_t, ix_family_v, created, id);\n",
+            key!("mcpTokens", "grantId"),
+            "create index mcpTokens_by_grantId on mcpTokens (ix_grantId_t, ix_grantId_v, created, id);\n",
+        ),
+        },
     ],
     indexes: &[
         Index::new(Table::McpTokens, "by_tokenHash", &["tokenHash"]),
         Index::new(Table::McpClients, "by_clientId", &["clientId"]),
         Index::new(Table::McpGrants, "by_userId", &["userId"]),
+        Index::new(Table::McpCodes, "by_codeHash", &["codeHash"]),
+        Index::new(Table::McpCodes, "by_grantId", &["grantId"]),
+        Index::new(Table::McpGrants, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::McpGrants, "by_clientId", &["clientId"]),
+        Index::new(Table::McpTokens, "by_family", &["family"]),
+        Index::new(Table::McpTokens, "by_grantId", &["grantId"]),
     ],
 };
 
@@ -184,9 +210,16 @@ mod tests {
                         table.name()
                     );
                 }
-                for (table, name, field) in
-                    [(Table::McpClients, "by_clientId", "clientId"), (Table::McpGrants, "by_userId", "userId")]
-                {
+                for (table, name, field) in [
+                    (Table::McpClients, "by_clientId", "clientId"),
+                    (Table::McpGrants, "by_userId", "userId"),
+                    (Table::McpCodes, "by_codeHash", "codeHash"),
+                    (Table::McpCodes, "by_grantId", "grantId"),
+                    (Table::McpGrants, "by_workspaceId", "workspaceId"),
+                    (Table::McpGrants, "by_clientId", "clientId"),
+                    (Table::McpTokens, "by_family", "family"),
+                    (Table::McpTokens, "by_grantId", "grantId"),
+                ] {
                     let ix = Index::get(table, name)?;
                     assert_eq!(ix.fields(), &[field]);
                     let sql_name = format!("{}_{}", table.name(), name);
@@ -200,6 +233,75 @@ mod tests {
                         vec![format!("ix_{field}_t"), format!("ix_{field}_v"), "created".into(), "id".into()]
                     );
                 }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    // Named old-db fixture: a database made before 003, with a grant and a token. The new indexes
+    // find those rows by the fields they already had, and no row changes.
+    #[test]
+    fn codes_and_indexes_reach_rows_written_before_them() {
+        let path = path("before-003");
+        let key = [44; 32];
+        let (grant, token) = (new_id(Table::McpGrants), new_id(Table::McpTokens));
+        let ws = new_id(Table::Workspaces);
+        let grant_doc = json!({ "clientId": "client-1", "userId": new_id(Table::Users), "workspaceId": ws,
+            "memberId": new_id(Table::Members), "scope": "read", "resource": "https://test/api/mcp", "createdAt": 1 });
+        let token_doc =
+            json!({ "tokenHash": "h", "grantId": grant, "kind": "refresh", "family": "f-1", "expiresAt": 9 });
+        {
+            let conn = connect(&path, &key).unwrap();
+            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid; pragma user_version=1000;").unwrap();
+            for m in schema::migrations().filter(|m| m.name != "mcpOAuth/003-codes-and-indexes") {
+                conn.execute_batch(m.sql).unwrap();
+                conn.execute("insert into migrations values (?1, 1.5)", [m.name]).unwrap();
+            }
+            conn.execute(
+                "insert into mcpGrants (id, created, doc) values (?1, 2.5, ?2)",
+                (&grant, grant_doc.to_string()),
+            )
+            .unwrap();
+            conn.execute(
+                "insert into mcpTokens (id, created, doc) values (?1, 3.5, ?2)",
+                (&token, token_doc.to_string()),
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
+        let found = |table: Table, index: &str, field: &str, value: &str| {
+            let range = Index::get(table, index).unwrap().eq(field, value);
+            store
+                .read(|r| {
+                    Ok(r.walk(&range, Order::Asc, None)?
+                        .visible_take(&viewer, &|_: &Viewer, _: &Doc| true, 2)
+                        .iter()
+                        .map(|d| d.get()["_id"].as_str().unwrap().to_owned())
+                        .collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(found(Table::McpGrants, "by_workspaceId", "workspaceId", &ws), std::slice::from_ref(&grant));
+        assert_eq!(found(Table::McpGrants, "by_clientId", "clientId", "client-1"), std::slice::from_ref(&grant));
+        assert_eq!(found(Table::McpTokens, "by_family", "family", "f-1"), std::slice::from_ref(&token));
+        assert_eq!(found(Table::McpTokens, "by_grantId", "grantId", &grant), std::slice::from_ref(&token));
+        assert!(found(Table::McpCodes, "by_grantId", "grantId", &grant).is_empty());
+        let code = store
+            .write(|w| {
+                w.insert(Table::McpCodes, json!({ "codeHash": "c", "grantId": grant }).as_object().unwrap().clone())
+            })
+            .unwrap();
+        assert_eq!(found(Table::McpCodes, "by_codeHash", "codeHash", "c"), std::slice::from_ref(&code));
+        assert_eq!(found(Table::McpCodes, "by_grantId", "grantId", &grant), [code]);
+        store
+            .read(|r| {
+                let mut kept = r.get(Table::McpTokens, &token)?.unwrap();
+                assert_eq!(kept.remove("_creationTime"), Some(json!(3.5)));
+                kept.remove("_id");
+                assert_eq!(kept, *token_doc.as_object().unwrap());
                 Ok(())
             })
             .unwrap();
