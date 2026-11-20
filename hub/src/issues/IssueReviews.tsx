@@ -337,10 +337,7 @@ function RecordRound({
                     className="min-h-14 flex-1"
                   />
                   <label className="flex h-9 shrink-0 items-center gap-1.5 text-sm">
-                    <Checkbox
-                      checked={f.blocking}
-                      onCheckedChange={(blocking) => edit(i, { blocking })}
-                    />
+                    <Checkbox checked={f.blocking} onCheckedChange={(blocking) => edit(i, { blocking })} />
                     {/* The label names the box, so it says which finding here rather than in an aria-label. */}
                     <span className="sr-only">Finding {i + 1}: </span>
                     Blocking
