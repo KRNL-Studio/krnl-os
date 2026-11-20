@@ -127,5 +127,11 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(rights.member.map(|_| out))
 }
 
+// The links (R2) are the first to call it.
+#[allow(dead_code)]
+mod lib;
+
+#[cfg(test)]
+mod lib_tests;
 #[cfg(test)]
 mod tests;
