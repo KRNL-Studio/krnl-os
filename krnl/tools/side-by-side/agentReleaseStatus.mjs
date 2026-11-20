@@ -48,11 +48,12 @@ export default [
   by('relpeer', m('rooms:enter', (s) => ({ code: s.rsInvite.display }))),
   by('relpeer', q('workspaces:get', (s) => ({ workspaceId: s.ws }), 'rsPeer', (value) => value.me)),
   by('relpeer', m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Rel peer' }), 'rsPeerKey')),
-  m('members:setRole', (s) => ({ memberId: s.rsPeer._id, role: 'member' })),
+  // Kept, so each change must succeed on both sides before the status after it is compared.
+  m('members:setRole', (s) => ({ memberId: s.rsPeer._id, role: 'member' }), 'rsPeerMember'),
   call((s) => ({ project: s.rsProject }), 'rsPeerKey', PEER),
-  m('members:setAccess', (s) => ({ memberId: s.rsPeer._id, perms: perms('none', 'none') })),
+  m('members:setAccess', (s) => ({ memberId: s.rsPeer._id, perms: perms('none', 'none') }), 'rsPeerNoWork'),
   call((s) => ({ project: s.rsProject }), 'rsPeerKey', PEER),
-  m('members:setAccess', (s) => ({ memberId: s.rsPeer._id, perms: { ...perms('none', 'none'), chat: 'none' } })),
+  m('members:setAccess', (s) => ({ memberId: s.rsPeer._id, perms: { ...perms('none', 'none'), chat: 'none' } }), 'rsPeerNothing'),
   call((s) => ({ project: s.rsProject }), 'rsPeerKey', PEER),
   // A project the agent cannot see (agentApi.ts:453), then a revoked key.
   m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: { ...perms('none', 'none'), chat: 'none' } })),

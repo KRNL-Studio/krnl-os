@@ -512,7 +512,7 @@ impl<'a, 'c> Run<'a, 'c> {
     /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
     /// someone in (a member, a project, a folder, a channel, a grant, a workspace), the row's parent,
     /// or a person a text mentions (`<@memberId>`): those must be among the file's own rows by its
-    /// end, so the import never makes a link into a workspace that only another device has. The
+    /// end (but for the project an issue once moved out of), so the import never makes a link into a workspace that only another device has. The
     /// hosted app deletes a row's children with it (lib/purge.ts), so an export has every parent.
     fn ensure_points_inside(&mut self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
         for &(field, parent) in parents(table) {
@@ -526,6 +526,10 @@ impl<'a, 'c> Run<'a, 'c> {
         for v in doc.values() {
             ids_in(v, &mut named);
         }
+        // The project an issue moved out of is history: the hosted app keeps the record under the issue
+        // when that project is later deleted (TS: hub/convex/issueBulk.ts:517, lib/purge.ts:252), so it
+        // may be in no export. One this database has from another workspace is still refused below.
+        let history = doc.get("projectId").and_then(Value::as_str).filter(|_| table == "issueMoves");
         for (other, mentioned) in named {
             if self.ids.contains_key(other) {
                 continue;
@@ -539,7 +543,7 @@ impl<'a, 'c> Run<'a, 'c> {
                 "{table} {id} points at {other}, which is in this database already and not in the file: \
                  an import only adds a workspace of its own"
             );
-            if mentioned || of.is_some_and(lets_in) {
+            if mentioned || (of.is_some_and(lets_in) && history != Some(other)) {
                 self.needed.push((format!("{table} {id}"), other.to_owned(), None));
             }
         }

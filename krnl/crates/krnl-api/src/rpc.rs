@@ -296,9 +296,9 @@ pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>
 
 /// The access of an agent key (a device's key as the agent kit sends it, or a workspace API key):
 /// the workspace it belongs to, and no user, so it hears no person's own topics. None for a key the
-/// agent API would refuse. TS: runtime.ts:421 agentTopicAccess, which asks only that the key is not
-/// revoked; here a workspace API key that has expired, or a key whose workspace is being deleted, is
-/// refused too (keys.ts keyFor), so it cannot go on listening once its calls are refused.
+/// agent API would refuse: a revoked key, a workspace API key that has expired, or a key whose workspace
+/// is being deleted (keys.ts keyFor), so it cannot go on listening once its calls are refused.
+/// TS: runtime.ts:421 agentTopicAccess
 pub(crate) fn agent_topic_access(r: &Read, token: &str) -> AppResult<Option<TopicAccess>> {
     if token.is_empty() {
         return Ok(None);
@@ -322,7 +322,7 @@ fn is_agent_live(call: &Value) -> bool {
     call["path"].as_str().is_some_and(|p| p.starts_with("agentLive:"))
 }
 
-fn calls_of(body: &Value) -> Vec<Value> {
+pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
     body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
 }
 

@@ -515,6 +515,8 @@ test('exports include owned attachment metadata and canonicalize only recognized
       content: [{ type: 'link', href: oldUrl, content: text('Download') }, ...text(`Literal ${oldUrl}`)],
     },
     { id: 'external', type: 'video', props: { url: 'https://example.com/video', caption: 'External media' } },
+    // Another site's address that starts with a slash is not this page's file.
+    { id: 'elsewhere', type: 'video', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
   ];
   await owner.action(internal.docsNode.writeDocument, { docId: page.id, blocks, expectedRevision: page.revision });
   await owner.mutation(api.docs.update, { docId: page.id, archived: true });
@@ -562,6 +564,7 @@ test('exports include owned attachment metadata and canonicalize only recognized
       { id: 'image', props: { url: `atlas://file/${storageId}`, caption: `Literal ${oldUrl}` } },
       { id: 'download', content: [{ href: `atlas://file/${storageId}` }, { text: `Literal ${oldUrl}` }] },
       { id: 'external', props: { url: 'https://example.com/video' } },
+      { id: 'elsewhere', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
     ]);
     expect(docs[0].markdown).toContain(`atlas://file/${storageId}`);
   } finally {

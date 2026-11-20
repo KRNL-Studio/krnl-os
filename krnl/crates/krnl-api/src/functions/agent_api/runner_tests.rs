@@ -455,6 +455,30 @@ fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
     );
 }
 
+// TS: hub/convex/agents.test.ts "a claim sent again with its nonce wins again with new secrets" and "a claim
+// sent again with its nonce after the runner has reported wins nothing and changes no secret" (KOB-384).
+#[test]
+fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() {
+    let f = Sealed::new("runner-claim-nonce");
+    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Scout the plan" }));
+    let claim = || {
+        let a = json!({ "id": run, "device": "mac", "runner": "r1", "hold": true, "levels": true, "nonce": "nonce-a" });
+        f.runner("run_claim", a)
+    };
+    let first = claim();
+    assert_eq!(first["won"], true);
+    // The answer was lost on its way back: the same nonce gets the same win, with a new token.
+    let second = claim();
+    assert_eq!(second["won"], true);
+    assert_ne!(second["token"], first["token"]);
+    let hash = |answer: &Value| json!(sha256(answer["token"].as_str().unwrap()));
+    assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
+    // The runner reports: its answer arrived, and the nonce wins nothing more.
+    f.runner("run_update", json!({ "id": run, "tail": "working" }));
+    assert_eq!(claim(), json!({ "won": false, "status": "running" }));
+    assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
+}
+
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
 // what it says is recorded against it.
 #[test]

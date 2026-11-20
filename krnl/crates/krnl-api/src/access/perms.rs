@@ -286,7 +286,9 @@ fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
     let scoped =
         Index::get(Table::Grants, "by_memberId_and_projectId")?.eq("memberId", id(m)).gt("projectId", Value::Null);
     let mut ids: Vec<String> = Vec::new();
-    for g in take(r.walk(&scoped, Order::Asc, None)?, 500, |_| true) {
+    // A grant of nothing shows no project, as workspace-wide (kob-451). TS: lib/access.ts:385-388
+    let granted = |g: &Doc| Perms::of(&g["perms"]).is_ok_and(|p| p.any());
+    for g in take(r.walk(&scoped, Order::Asc, None)?, 500, granted) {
         if let Some(p) = text(&g, "projectId") {
             if !ids.iter().any(|x| x == p) {
                 ids.push(p.to_owned());

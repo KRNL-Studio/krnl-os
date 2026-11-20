@@ -2912,9 +2912,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // A runner whose answer to a claim was lost asks again with the same nonce. This device already won the run with
     // it, so the same win comes back with a fresh token (and release secret). The lost ones were never handed out, and
     // the new ones replace the old, which stop working at once. Nothing else is re-checked: the run is already theirs.
+    // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
     const nonce = str(a, 'nonce', 200);
     const nonceHash = nonce ? await sha256(nonce) : undefined;
-    if (run.status === 'running' && nonceHash && run.claimNonceHash === nonceHash && run.deviceKeyId === me.agent?.keyId && (!run.foreignHold || a.hold === true)) {
+    if (run.status === 'running' && run.unstarted === true && nonceHash && run.claimNonceHash === nonceHash && run.deviceKeyId === me.agent?.keyId && (!run.foreignHold || a.hold === true)) {
       return await reissueClaim(ctx, run, a.hold === true);
     }
     if (run.status !== 'queued') return { won: false, status: run.status };

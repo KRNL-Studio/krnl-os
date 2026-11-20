@@ -104,12 +104,14 @@ export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   const meta = await ctx.db.system.get('_storage', a.storageId);
   if (!meta || meta.size > 100 * 1024 * 1024 || Date.now() - meta._creationTime > 60 * 60_000) fail('bad_request', 'No valid recent upload');
   const { docMedia: claims, count } = await claimsOf(ctx, a.storageId);
-  if (count !== claims.length || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
-  if (claims[0]) return await readFileFor(ctx, me, { storageId: a.storageId });
+  // The same page again gives the attachment it has, without a second claim.
+  if (count === claims.length && claims.length === 1 && claims[0].docId === doc._id) return await readFileFor(ctx, me, { storageId: a.storageId });
   // Only the person who uploaded it may claim an upload, and only in its own workspace: a storage id
-  // alone must not bring another workspace's file under this page's access (KOB-407).
+  // alone must not bring another workspace's file under this page's access (KOB-407). Someone else's
+  // upload is answered the same whether or not it is attached somewhere (KOB-440).
   const stored = meta as typeof meta & { workspaceId?: string; owner?: string };
   if (stored.workspaceId !== doc.workspaceId || stored.owner !== me._id) fail('bad_request', 'No valid recent upload');
+  if (count) fail('forbidden', 'This file belongs to another attachment');
   const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
   if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
   const name = attachmentName(a.name);

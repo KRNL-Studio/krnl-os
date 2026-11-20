@@ -148,7 +148,8 @@ test('a previously minted URL stops working after folder or workspace access is 
 test('attachment bytes cannot cross workspaces or be rebound to another document or board', async () => {
   const { file } = await uploaded();
   expect(await query(outsider, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
-  await expect(runMutation(newRoot(outsider), { component: '', udfPath: 'filesAccess:attach' }, { docId: foreignDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
+  // Someone else's upload is answered as one that is not there, attached or not (KOB-440).
+  await expect(runMutation(newRoot(outsider), { component: '', udfPath: 'filesAccess:attach' }, { docId: foreignDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow('No valid recent upload');
   await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:attach' }, { docId: otherDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
   const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
   await expect(runMutation(newRoot(owner), { component: '', udfPath: 'boards:addMedia' }, { boardId, storageId: file.storageId, name: 'a'.repeat(40) + '.png' })).rejects.toThrow(/another attachment/);

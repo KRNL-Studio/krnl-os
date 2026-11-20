@@ -431,7 +431,9 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     let nonce_hash = nonce.map(sha256_hex);
     let (viewer, _) = shown_to(me)?;
     let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
+    // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
     if str_of(&run, "status") == "running"
+        && run.get("unstarted") == Some(&Value::Bool(true))
         && nonce_hash.is_some()
         && run.get("claimNonceHash").and_then(Value::as_str) == nonce_hash.as_deref()
         && run.get("deviceKeyId") == key_id_of(me)
@@ -524,7 +526,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     }))
 }
 
-// TS: hub/convex/agentApi.ts:2981
+// TS: hub/convex/agentApi.ts:2982
 pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let run = w.get(Table::Runs, need(a, "id")?)?;
     let run = run

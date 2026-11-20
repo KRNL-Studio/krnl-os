@@ -163,7 +163,9 @@ fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
             return value.to_owned();
         };
         let Some(file) = files.get(storage_id.as_ref()) else { return value.to_owned() };
-        if parsed.path() != file.path() || (!value.starts_with('/') && parsed.origin() != file.origin()) {
+        // A path on this site carries no origin. `//host/...` starts with a slash too, and names another site.
+        let here = value.starts_with('/') && parsed.origin() == base.origin();
+        if parsed.path() != file.path() || (!here && parsed.origin() != file.origin()) {
             return value.to_owned();
         }
         format!("atlas://file/{storage_id}")

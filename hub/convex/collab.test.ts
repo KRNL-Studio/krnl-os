@@ -81,6 +81,22 @@ test('2. the author cannot edit an admin-deleted root back', async () => {
   expect(thread!.root.message.deletedAt).toBeTypeOf('number');
 });
 
+test('a project grant of nothing shows no project, as a workspace-wide grant of nothing shows none (kob-451)', async () => {
+  const w = await world();
+  const ops = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Ops' });
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const seen = async () => (await guest.who.query(api.workspaces.get, { workspaceId: w.ws }))!.projects.map((p) => p.project.name).sort();
+  expect(await seen()).toEqual(['Vale']);
+  const none = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } as const;
+  await w.t.run(async (ctx: any) => ctx.db.insert('grants', { workspaceId: w.ws, memberId: guest.id, projectId: ops, perms: none }));
+  expect(await seen()).toEqual(['Vale']);
+  await w.t.run(async (ctx: any) => {
+    const grant = (await ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q: any) => q.eq('memberId', guest.id).eq('projectId', ops)).take(1))[0];
+    await ctx.db.patch('grants', grant._id, { perms: { ...none, docs: 'view' } });
+  });
+  expect(await seen()).toEqual(['Ops', 'Vale']);
+});
+
 test('3. guests do not see what agents are doing', async () => {
   const w = await world();
   const bot = await agent(w, w.owner, 'codex@test', 'fixing SEC-12 in Payroll');

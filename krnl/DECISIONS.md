@@ -13,6 +13,17 @@ cannot address a field and is excluded from the merge. Warnings identify the tab
 field. The original log and signed batches retain their original values. Tombstones always
 delete their row, regardless of any value they carry.
 
+## 21 Nov 2026: the per-caller call limit is counted in memory
+
+Decided by the orchestrator (m-rpc-rate-limit).
+
+The hosted app counts each caller's `/api/rpc` calls a minute in Postgres (`hub/server/rpcLimit.ts`),
+so all its instances share one count, and forgets callers in its jobs sweep. A device is one
+process: the core keeps the same count in memory (`rpc_limit.rs`), with the same limit, windows,
+caller keys and refusal, and forgets callers not seen for an hour when the table grows. The count
+starts again when the app does. A request with no sign-in that asks for anything but the agent
+kit's live queries is refused unrun, as before, and is not counted.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.

@@ -1,9 +1,9 @@
-import { ConvexError } from 'convex/values';
-import type { Infer } from 'convex/values';
+import { ConvexError, type Infer } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
+import { takeVisible } from './scan';
 import { isDeleted } from './threads';
 import { closingText } from '../../shared/deletion';
 
@@ -382,10 +382,10 @@ async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'project
     .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
     .unique();
   if (wide && FEATURES.some((f) => wide.perms[f] !== 'none')) return 'all';
-  const scoped = await ctx.db
-    .query('grants')
-    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined))
-    .take(500);
+  const { rows: scoped } = await takeVisible(
+    ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined)),
+    500, (g) => FEATURES.some((f) => g.perms[f] !== 'none'), // a grant of nothing shows no project, as workspace-wide (kob-451)
+  );
   return new Set(scoped.map((g) => g.projectId!));
 }
 
@@ -611,13 +611,13 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       return true;
     },
     /** Whether this member may see a run: agents access to its project and to the projects its issue and channel
-     *  are in (a run asked for from a channel names no project of its own), and its sources open to them. The
-     *  browser and the agent API both ask this, so they cannot disagree. */
+     *  are in (a run asked for from a channel names no project of its own), its sources open to them, and its issue
+     *  and channel theirs to see. The browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
-      // Its own project first, which settles most refusals without reading where the run came from.
-      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
-      const issue = await source(run, 'issue');
-      const channel = await source(run, 'channel');
+      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false; // settles most
+      const [issue, channel] = [await source(run, 'issue'), await source(run, 'channel')];
+      if (issue && !(await a.can(issue, 'issues', 'view'))) return false; // its prompt quotes the issue (kob-513)
+      if (channel && !(await a.can(channel, 'chat', 'view'))) return false; // and the message that asked (kob-490)
       const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
       for (const projectId of projects.size ? projects : [undefined])
         if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
