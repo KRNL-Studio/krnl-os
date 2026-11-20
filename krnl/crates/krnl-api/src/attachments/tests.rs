@@ -613,6 +613,32 @@ async fn a_finish_copies_before_it_commits_and_what_a_stopped_one_left_is_reused
     assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
 }
 
+// A finish that fails after another finish of its session committed and the expired session was
+// swept (files.ts:216 sweeps finished sessions too) takes back none of the committed file's bytes.
+#[tokio::test]
+async fn a_finish_that_fails_after_its_committed_session_is_swept_keeps_the_file_bytes() {
+    let w = World::new("attachment-swept-finish");
+    let d = doc(&w);
+    let bytes: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 251) as u8).collect();
+    let s = start(&w.app, &d, &bytes).await;
+    for (n, part) in bytes.chunks(CHUNK).enumerate() {
+        assert_eq!(chunk(&w.app, &s, n, part).await.status, 200);
+    }
+    let file = finish(&w.app, &s).await.json();
+    let id = s["uploadId"].as_str().unwrap();
+    for n in 0..3 {
+        w.app.store.write(|tx| crate::storage::copy_staged_chunk(tx, id, n)).unwrap();
+    }
+    w.app.store.write(|tx| Ok(tx.conn().execute("update fileUploads set expires_at=0", [])?)).unwrap();
+    w.app.store.write(super::cleanup_expired_uploads).unwrap();
+    assert_eq!(count(&w.app, "fileUploads"), 0);
+    for n in 0..3 {
+        w.app.store.write(|tx| crate::storage::drop_copied_chunk(tx, id, n)).unwrap();
+    }
+    assert_eq!(count(&w.app, "fileChunks"), 3);
+    assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
+}
+
 // TS: hub/server/files.test.ts:410 (device/run credential checks), through the actual byte routes.
 #[tokio::test]
 async fn device_credentials_preserve_current_access_and_revocation() {

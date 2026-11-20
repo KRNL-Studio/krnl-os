@@ -584,12 +584,15 @@ pub(crate) fn copy_staged_chunk(w: &Write, upload_id: &str, n: usize) -> Result<
     Ok(())
 }
 
-/// Takes back a chunk `copy_staged_chunk` copied for a finish that did not commit, unless another
-/// finish of the same upload has committed it since.
+/// Takes back a chunk `copy_staged_chunk` copied for a finish that did not commit, only while its
+/// session is present and unfinished. Once another finish of the same upload has committed, the chunk
+/// is that file's. Once the session is gone, `cleanup_expired_uploads` has taken back its uncommitted
+/// copies in the write that removed it, and `copy_staged_chunk` copies nothing more, as the session's
+/// staged chunks went with it.
 pub(crate) fn drop_copied_chunk(w: &Write, upload_id: &str, n: usize) -> Result<()> {
     w.conn().execute(
         "delete from fileChunks where id = ?1 and n = ?2
-         and not exists (select 1 from fileUploads where id = ?1 and storage_id is not null)",
+         and exists (select 1 from fileUploads where id = ?1 and storage_id is null)",
         params![upload_id, n],
     )?;
     Ok(())
