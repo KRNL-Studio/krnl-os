@@ -253,7 +253,8 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                 <div className="db-panel-head">
                   <p className="font-medium">New view</p>
                 </div>
-                <div className="db-panel-body">
+                {/* The choices scroll and Create stays in sight, however short the window. */}
+                <div className="db-panel-body min-h-0 overflow-y-auto">
                   <label className="grid gap-1.5">
                     <span className="db-panel-label">Name</span>
                     <Input
