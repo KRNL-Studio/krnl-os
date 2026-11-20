@@ -22,6 +22,7 @@ import { agentDevice, agentOwnName, type Candidate } from '@/chat/mentionPicker'
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
+import { policy, policyText } from './install';
 import { devmodeShortcut, openWithDevmode } from './open';
 import { confirmAction } from '@/lib/confirm';
 
@@ -91,8 +92,57 @@ export function DevmodePage() {
             ),
           )
         )}
+        {data !== undefined && data.sites.length > 0 && <PolicyCard />}
       </div>
     </>
+  );
+}
+
+/** A snippet with its copy button. `label` says what is copied, for screen readers. */
+function CopyBlock({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error('Could not copy. Select the text and copy it.');
+    }
+  };
+  return (
+    <div className="flex items-start gap-2">
+      <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
+        {text}
+      </code>
+      <Button size="sm" variant="outline" onClick={() => void copy()} aria-label={`Copy ${label}`}>
+        {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+      </Button>
+    </div>
+  );
+}
+
+/** What an app that sets a Content-Security-Policy has to allow for dev mode. */
+function PolicyCard() {
+  const os = window.location.origin;
+  return (
+    <section className="rounded-lg border p-4" aria-label="Content-Security-Policy">
+      <h2 className="font-display text-lg font-semibold">If the app sets a Content-Security-Policy</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        Add these to the matching directives. The snippet is a file from {new URL(os).host}, so every page needs
+        script-src; the rest are used only while dev mode is open.
+      </p>
+      <div className="mt-3">
+        <CopyBlock text={policyText(os)} label="the directives" />
+      </div>
+      <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
+        {policy(os).map((p) => (
+          <li key={p.directive}>
+            <code className="font-mono text-xs">{p.directive}</code>: {p.why}.
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -110,19 +160,9 @@ function SiteCard({
   const archive = useMutation(api.devmode.archiveSite);
   const folders = useFolders(projectId);
   const people = useMentionables();
-  const [copied, setCopied] = useState(false);
   const assignee = people.find((p) => p.id === site.assigneeId);
   const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
   const shortcut = devmodeShortcut(isMac).join('+');
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(snippet);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error('Could not copy. Select the snippet and copy it.');
-    }
-  };
   const remove = async () => {
     const yes = await confirmAction({
       title: `Remove ${site.name}?`,
@@ -180,17 +220,10 @@ function SiteCard({
       </p>
       <div className="mt-4">
         <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
-        <div className="flex items-start gap-2">
-          <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
-            {snippet}
-          </code>
-          <Button size="sm" variant="outline" onClick={() => void copy()} aria-label="Copy the snippet">
-            {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-          </Button>
-        </div>
+        <CopyBlock text={snippet} label="the snippet" />
         <p className="mt-2 text-xs text-muted-foreground">
           It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a
-          Content-Security-Policy, allow {window.location.origin} in script-src and frame-src.
+          Content-Security-Policy, it needs the directives listed under the sites.
         </p>
       </div>
     </section>

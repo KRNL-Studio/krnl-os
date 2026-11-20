@@ -288,9 +288,10 @@ async function run(script, { strict = false } = {}) {
       state: s,
       url: (route) => new URL(route, s.url).href,
       settle: () => settle(page),
-      shot: async (name) => {
+      // A journey that opens more tabs passes the one to shoot.
+      shot: async (name, tab = page) => {
         const file = evidencePath(name);
-        await page.screenshot({ path: file });
+        await tab.screenshot({ path: file });
         shots.push(file);
         return file;
       },

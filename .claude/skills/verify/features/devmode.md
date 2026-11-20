@@ -20,6 +20,10 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs --phone
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/pinned.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/open.mjs
+DEVMODE_LOADER=hosted node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/open.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/snippet.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/snippet.mjs --phone
 ```
 
 - `journey.mjs`: connect through the popup, pin Save, and read the issue back: title, `pin` label,
@@ -56,9 +60,12 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
   with a path in its origin does not start it; and the frame answers protocol 0 with "Update
   @krnl/devmode to keep using dev mode", 9 with "newer", and 1 and 2 normally.
 
+- `open.mjs`: opening and closing dev mode (KOB-42), with the package's loader (`packages/devmode/src/script.ts`, bundled on the fly the way `npm run build` does and served by the test app) and the overlay from this instance, checked against the pinned hash. Each case is a fresh tab: a full load with `#krnl`; an async script; a hash-only move (and that nothing is on the page or sent to KRNL OS before it); a hash-only move after closing; the shortcut, and again to close; the shortcut while the page is still loading; the shortcut right after following a link; a redirect that drops the hash after the overlay arrived and before it; the shortcut on a page about to redirect; a page that takes dev mode's element out of the document (a framework rebuilding it), which the shortcut and the address both bring back; closing forgets it for the tab; a file that does not arrive, and one that does not match its hash (no run, forgotten, asking again works); and a test app with exactly the Content-Security-Policy the Dev mode page shows, taken through connecting and filing a pin with no violation. `DEVMODE_LOADER=hosted` runs the same cases against the hosted `/devmode.js`, which is how the failures were reproduced (the hash-only move after closing did nothing, and a file that did not arrive was remembered). The hosted loader has no hash to check, so there the case of a file that does not match its hash still fails.
+- `snippet.mjs`: the Dev mode page's install instructions (desktop and `--phone`): the hosted snippet with the site's id; the policy card with its five directives; each copy button puts exactly what is shown on the clipboard; nothing runs off the screen or scrolls sideways.
+
 - `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
   `packages/devmode/src` with the hub's esbuild and jose), mounted in the test app and checking this
-  instance's passes: the pass's claims, signing in as New user (the app's header says so after the
+  instance's passes: the pass's claims (with a `jti`), the same pass sent a second time answered with a 404, a new pass for every call the panel makes, signing in as New user (the app's header says so after the
   reload), a scenario (the app shows it after a reload), the access check finding the app's `/admin`
   bug as two mismatches, an app with nothing at its mount (`/elsewhere`, `data-mount="/nowhere"`),
   and disconnecting. With `--phone` it taps, and checks the panel is on screen with no sideways scroll.

@@ -28,6 +28,17 @@ import type { Config } from './protocol';
     const s = document.createElement('script');
     s.src = `${config.base}/devmode-overlay.js`;
     s.async = true;
+    // A file that did not arrive: forget it all, so the next ask tries again.
+    s.onerror = () => {
+      s.remove();
+      loaded = false;
+      delete w.__krnlDevmode;
+      try {
+        sessionStorage.removeItem(KEY);
+      } catch {
+        // Private windows may refuse storage.
+      }
+    };
     document.head.appendChild(s);
   };
 
@@ -39,8 +50,11 @@ import type { Config } from './protocol';
     remembered = false;
   }
   if (remembered || asked()) open();
+  // The address only ever shows dev mode, also after it was closed. The shortcut (`open`) flips it.
   window.addEventListener('hashchange', () => {
-    if (asked() && !loaded) open();
+    if (!asked()) return;
+    if (loaded) config.toggle?.(true);
+    else open();
   });
   window.addEventListener(
     'keydown',
