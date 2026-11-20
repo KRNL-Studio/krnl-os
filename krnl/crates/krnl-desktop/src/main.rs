@@ -205,12 +205,20 @@ impl Core {
 }
 
 impl Drop for Core {
+    /// Runs only when a start fails: a core that started is kept in Tauri's state until the process
+    /// exits, and the system lets go of its lock then. Here a task busy with the database gets a moment
+    /// to finish, so the database is closed rather than cut off mid-write when the failed app exits. One
+    /// that takes longer is left to run.
     fn drop(&mut self) {
-        // A task busy with the database gets a moment to finish, so the database is closed rather than
-        // cut off mid-write when the process ends. One that takes longer is left to run.
-        if let Some(runtime) = self.0.take() {
+        let Some(runtime) = self.0.take() else { return };
+        // The wait blocks the thread, which tokio refuses inside async code: there it lets go at once.
+        let in_async = tokio::runtime::Handle::try_current().is_ok();
+        if in_async {
+            runtime.shutdown_background();
+        } else {
             runtime.shutdown_timeout(std::time::Duration::from_secs(5));
         }
+        debug_assert!(!in_async, "the core was dropped inside async code, so its tasks had no moment to finish");
     }
 }
 
@@ -446,6 +454,15 @@ mod tests {
         let failure =
             open_database(&db, &KeySource::Hex("not hex".into()), Instant::now()).err().expect("opened without a key");
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't get your database key");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the core was dropped inside async code")]
+    fn the_core_is_never_dropped_inside_async_code() {
+        let core = Core::start().unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        outer.block_on(async move { drop(core) });
     }
 
     /// Names the database `keyless_launch` opens.
