@@ -167,6 +167,10 @@ pub(crate) fn database_rows_for(
                 && values.len() <= 500
                 && properties.as_array().is_some_and(|p| p.iter().any(|p| field(p, "id") == key)) =>
         {
+            // TS: hub/server/engine/runtime.ts:486 casts raw key values to JSONB.
+            for value in values {
+                krnl_store::refuse_nul(value, true)?;
+            }
             By::Key(key, values)
         }
         _ => return Err(engine_error("Invalid row lookup")),
@@ -247,13 +251,10 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
     for document in documents {
         let id = string(&document["_id"]);
         match w.get(table, id)? {
-            Some(before) => {
-                let mut fields: Doc =
-                    before.keys().filter(|k| !k.starts_with('_')).map(|k| (k.clone(), Value::Null)).collect();
-                for (k, v) in document.iter().filter(|(k, _)| !k.starts_with('_')) {
-                    fields.insert(k.clone(), v.clone());
-                }
-                w.patch(table, id, fields)?;
+            Some(_) => {
+                let fields =
+                    document.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect();
+                w.replace(table, id, fields)?;
             }
             None => w.announce(table, document)?,
         }
@@ -516,6 +517,10 @@ mod tests {
         let by_key =
             RowSelector { row_ids: None, key_property: Some("key"), key_values: Some(&values), with_archived: false };
         assert_eq!(Fixture::ids(&find(&by_key).unwrap()), vec![b.clone()]);
+        // TS: hub/server/engine/runtime.ts:486 refuses a raw NUL during the JSONB cast.
+        let nul = [json!("Same\0")];
+        let nul_key = RowSelector { key_values: Some(&nul), ..by_key };
+        assert!(find(&nul_key).unwrap_err().to_string().contains("U+0000"));
         let unknown = RowSelector { key_property: Some("nope"), ..by_key };
         assert_eq!(find(&unknown).unwrap_err().to_string(), "Invalid row lookup");
         let too_many: Vec<Value> = (0..501).map(|_| json!(a)).collect();
@@ -594,5 +599,54 @@ mod tests {
         assert_eq!(get(&a)["computedErrors"], json!({ "g": "bad" }));
         assert_eq!(get(&b)["values"], json!({}));
         assert_eq!(get(&b)["computedErrors"], json!({}));
+    }
+
+    #[test]
+    fn replacement_distinguishes_null_and_absence() {
+        let x = fixture("boundary-replace-null");
+        let id = x.row(&x.database, json!({"pageId":krnl_core::new_id(Table::Docs)}));
+        let mut row = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        row.remove("pageId");
+        row.insert("computedErrors".into(), Value::Null);
+        x.store
+            .write(|w| replace_documents(w, Table::DatabaseRows, &[row.clone()]).map_err(anyhow::Error::from))
+            .unwrap();
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), row);
+        x.store
+            .write(|w| {
+                w.patch(Table::DatabaseRows, &id, serde_json::from_value(json!({"computedErrors":null})).unwrap())
+            })
+            .unwrap();
+        assert!(!x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap().contains_key("computedErrors"));
+    }
+
+    #[test]
+    fn replacement_checks_the_batch_before_writes() {
+        let x = fixture("boundary-replace-batch");
+        let id = x.row(&x.database, json!({"computedErrors":null}));
+        let before = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        let log = x.store.ops_since(0, 10000).unwrap();
+        let mut changed = before.clone();
+        changed.insert("searchText".into(), json!("must roll back"));
+        let mut invalid = before.clone();
+        invalid.insert("_id".into(), json!(x.database));
+        let error = x
+            .store
+            .write(|w| {
+                replace_documents(w, Table::DatabaseRows, &[changed.clone(), invalid.clone()])
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("expected an ID in table"));
+        let too_many = vec![invalid; 501];
+        assert_eq!(
+            x.store
+                .write(|w| replace_documents(w, Table::DatabaseRows, &too_many).map_err(anyhow::Error::from))
+                .unwrap_err()
+                .to_string(),
+            "Batch is too large"
+        );
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), before);
+        assert_eq!(x.store.ops_since(0, 10000).unwrap(), log);
     }
 }

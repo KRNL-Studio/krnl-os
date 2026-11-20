@@ -450,15 +450,28 @@ impl<'c> Write<'c> {
 
     /// Change fields of a row: a value sets the field, null removes it. Returns the row after.
     pub fn patch(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
+        self.write_fields(table, id, fields, false)
+    }
+
+    /// Replaces the whole body, keeping explicit nulls and removing omitted fields.
+    // TS: hub/server/engine/runtime.ts:571 (replaceDocuments).
+    pub fn replace(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
+        self.write_fields(table, id, fields, true)
+    }
+
+    fn write_fields(&self, table: Table, id: &str, fields: Doc, replace: bool) -> Result<Doc> {
         let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
         let mut after = before.clone();
+        if replace {
+            after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
+        }
         for (k, v) in &fields {
             if k.starts_with('_') {
                 bail!("{k} cannot be changed");
             }
             own_field(table, k)?;
             check_key(k)?;
-            if v.is_null() {
+            if v.is_null() && !replace {
                 after.remove(k);
             } else {
                 refuse_nul(v, false)?;
@@ -476,6 +489,11 @@ impl<'c> Write<'c> {
         for k in fields.keys() {
             if before.get(k) != after.get(k) {
                 self.log_change(table, id, k, before.get(k), after.get(k))?;
+            }
+        }
+        if replace {
+            for (key, value) in before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k)) {
+                self.log_change(table, id, key, Some(value), None)?;
             }
         }
         track::note_write(self, table, Some(&before), Some(&after))?;

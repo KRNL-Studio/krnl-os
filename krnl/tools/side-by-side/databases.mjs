@@ -237,4 +237,16 @@ function others() {
   ];
 }
 
-export default [...making(), ...finding(), ...editing(), ...views(), ...schema(), ...pages(), ...others()];
+// Fresh staged text is cleaned when rows/history are stored, including a repeated existing key.
+function stagedText() {
+  return [
+    m('databases:create', (s) => ({ workspaceId: s.ws, name: 'Staged text', properties: [leads[0], leads[3]] }), 'stagingDb'),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.stagingDb, batchId: 'staging-create', rows: [{ title: 'Same', text: 'old' }] }), 'stagingRows'),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.stagingDb, batchId: 'staging-fresh', keyProperty: 'title', rows: [{ title: 'Same', text: 'new\0' }, { title: 'Same', text: 'final' }] })),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.stagingDb, batchId: 'staging-key-nul', keyProperty: 'title', rows: [{ title: 'Same\0', text: 'fresh' }] })),
+    q('databases:row', (s) => ({ databaseId: s.stagingDb, rowId: s.stagingRows.ids[0] })),
+    q('databases:history', (s) => ({ databaseId: s.stagingDb, rowId: s.stagingRows.ids[0] })),
+  ];
+}
+
+export default [...making(), ...finding(), ...editing(), ...views(), ...schema(), ...pages(), ...others(), ...stagedText()];
