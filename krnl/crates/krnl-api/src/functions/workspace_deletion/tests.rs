@@ -376,7 +376,7 @@ async fn closing_is_read_only_and_any_current_human_owner_can_cancel_without_pro
 
 // TS: hub/convex/workspaceDeletion.ts:52-72. First eligible project in stored order wins, then docs.
 #[tokio::test]
-async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans() {
+async fn release_refusals_precede_the_workspaces_docs_links_including_orphans() {
     let w = native_world("workspace-links");
     let later = w.put(
         Table::Projects,
@@ -388,20 +388,8 @@ async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans
     );
     let foreign = w.ok(&w.owner, "workspaces:create", json!({ "name": "Other" })).as_str().unwrap().to_owned();
     let orphan = krnl_core::new_id(Table::Projects);
-    w.app
-        .store
-        .write(|tx| {
-            tx.conn().execute(
-                "insert into importedRows values ('docs-target', 'whatsTrueLinks', 1, ?1, ?2)",
-                krnl_store::rusqlite::params![json!({ "workspaceId": foreign, "projectId": orphan }).to_string(), w.ws],
-            )?;
-            tx.conn().execute(
-                "insert into importedRows values ('docs-foreign', 'whatsTrueLinks', 0, ?1, ?2)",
-                krnl_store::rusqlite::params![json!({ "workspaceId": w.ws, "projectId": first }).to_string(), foreign],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let foreign_link = w.put(Table::WhatsTrueLinks, json!({ "workspaceId": foreign, "projectId": first }));
+    let target = w.put(Table::WhatsTrueLinks, json!({ "workspaceId": w.ws, "projectId": orphan }));
     assert_eq!(
         ask(&w, "KRNL").unwrap_err().to_result()["errorData"],
         json!({ "code": "reauth", "message": crate::native_auth::REAUTH }),
@@ -427,17 +415,8 @@ async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans
         ask(&w, "KRNL").unwrap_err().to_string(),
         "Unlink each project’s docs first, on its Docs page, so the token is revoked"
     );
-    // Named link uses the stored project's name, never a caller or a kept name field.
-    w.app
-        .store
-        .write(|tx| {
-            tx.conn().execute(
-                "update importedRows set doc = ?1 where id = 'docs-target'",
-                [json!({ "projectId": later }).to_string()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    // Named link uses the stored project's name, never a caller or a name field of the link.
+    w.patch(Table::WhatsTrueLinks, &target, json!({ "projectId": later, "name": "Not the project" }));
     assert_eq!(
         ask(&w, "KRNL").unwrap_err().to_string(),
         "Unlink Linked’s docs first, on its Docs page, so the token is revoked"
@@ -445,17 +424,9 @@ async fn release_refusals_precede_workspace_stamped_docs_links_including_orphans
     assert_eq!(w.app.store.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap(), 0);
     assert!(!get(&w, Table::Workspaces, &w.ws).unwrap().contains_key("deletion"));
     assert!(notices(&w, &w.me).is_empty());
-    w.app.store.write(|tx| Ok(tx.conn().execute("delete from importedRows where id = 'docs-target'", [])?)).unwrap();
+    w.app.store.write(|tx| tx.delete(Table::WhatsTrueLinks, &target)).unwrap();
     ask(&w, "KRNL").unwrap();
-    assert!(w
-        .app
-        .store
-        .read(|r| Ok(r.conn().query_row(
-            "select exists(select 1 from importedRows where id = 'docs-foreign')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?))
-        .unwrap());
+    assert!(get(&w, Table::WhatsTrueLinks, &foreign_link).is_some());
 }
 
 // TS: hub/convex/workspaceDeletion.test.ts:127-185. Local bytes/kept boundaries extend the source.

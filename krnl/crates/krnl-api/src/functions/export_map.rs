@@ -127,7 +127,6 @@ const KEPT: &[KeptHop] = &[
     // Its project link, by_projectId_and_repoId_and_mergedAt, has two free fields, which hopFor refuses.
     ("githubLinks", "issues", "by_issueId", "issueId", None),
     ("changelogEntries", "projects", "by_projectId_and_publishedAt", "projectId", Some("publishedAt")),
-    ("whatsTrueLinks", "projects", "by_projectId", "projectId", None),
 ];
 
 // TS: hub/convex/lib/exportWalk.ts:52 hopFor, 69 hopsFrom. Breadth first, map and parent order.

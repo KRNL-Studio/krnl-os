@@ -3,7 +3,6 @@ use crate::functions::find;
 use crate::functions::world::{person, World};
 use crate::Identity;
 use krnl_core::id::new_id;
-use krnl_store::rusqlite::params;
 
 const PATH: &str = "whatsTrue:status";
 
@@ -40,21 +39,8 @@ impl Fixture {
         (who, member, grant)
     }
 
-    fn keep(&self, workspace: &str, created: i64, doc: Value) -> String {
-        let id = format!("retained-{created}-{workspace}");
-        self.w
-            .app
-            .store
-            .write(|w| {
-                w.conn().execute(
-                    "insert into importedRows (id, tbl, created, doc, workspaceId)
-                values (?1, 'whatsTrueLinks', ?2, ?3, ?4)",
-                    params![id, created, doc.to_string(), workspace],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        id
+    fn keep(&self, doc: Value) -> String {
+        self.w.put(Table::WhatsTrueLinks, doc)
     }
 
     /// A link as an export carries it: without `credential` and `tokenId` (purge.ts:316-318).
@@ -145,18 +131,16 @@ fn knowledge_permissions_are_project_scoped_and_membership_must_be_live() {
     refused(f.read(&who), "forbidden", "You are not in this workspace");
 }
 
-// TS: whatsTrue.test.ts:197-198 (a link without tokenId is not provisioned). An export leaves out every
-// link's tokenId, so a kept link is never provisioned. Reading never changes the kept row.
+// TS: whatsTrue.test.ts:197-198 (a link without tokenId is not provisioned), :124 (one with it is). An export
+// leaves out every link's credential and tokenId, so a link it brought is never provisioned. Reading never
+// changes the link.
 #[test]
-fn retained_links_are_projected_without_private_fields_or_mutating_the_kept_data() {
+fn links_are_projected_without_private_fields_or_changing_the_link() {
     let f = Fixture::new("true-kept");
     let (who, _, _) = f.member("reader", "none", "view");
-    let id = f.keep(&f.w.ws, 10, f.link());
-    let before: String =
-        f.w.app
-            .store
-            .read(|r| Ok(r.conn().query_row("select doc from importedRows where id = ?1", [&id], |row| row.get(0))?))
-            .unwrap();
+    let id = f.keep(f.link());
+    let stored = || f.w.app.store.read(|r| r.get(Table::WhatsTrueLinks, &id)).unwrap();
+    let before = stored();
     let seen = f.read(&who).unwrap();
     assert_eq!(
         seen,
@@ -167,29 +151,28 @@ fn retained_links_are_projected_without_private_fields_or_mutating_the_kept_data
     for private in ["fixture-remote-workspace", "productId"] {
         assert!(!text.contains(private));
     }
-    let after: String =
-        f.w.app
-            .store
-            .read(|r| Ok(r.conn().query_row("select doc from importedRows where id = ?1", [&id], |row| row.get(0))?))
-            .unwrap();
-    assert_eq!(after, before);
+    assert_eq!(stored(), before);
+    f.w.patch(Table::WhatsTrueLinks, &id, json!({ "credential": "sealed", "tokenId": "tok_1" }));
+    let seen = f.read(&who).unwrap();
+    assert_eq!(seen["product"]["provisioned"], true);
+    for private in ["sealed", "tok_1"] {
+        assert!(!seen.to_string().contains(private));
+    }
 }
 
-// TS: whatsTrue.ts:45-47 linkOf, the first by `by_projectId`. Kept links are found by their workspace
-// stamp and their projectId.
+// TS: whatsTrue.ts:45-47 linkOf, the first by `by_projectId` in creation order. Only the project is matched:
+// another project's link is not this one's.
 #[test]
-fn the_workspace_stamp_and_the_project_match_before_the_first_row_is_selected() {
-    let f = Fixture::new("true-stamps");
-    let foreign = new_id(Table::Workspaces);
-    f.keep(&foreign, 2, f.link());
+fn the_project_matches_before_the_first_link_is_selected() {
+    let f = Fixture::new("true-first");
     let mut doc = f.link();
     doc["projectId"] = json!(new_id(Table::Projects));
-    f.keep(&f.w.ws, 3, doc);
+    f.keep(doc);
     assert_eq!(f.read(&f.w.owner).unwrap()["product"], Value::Null);
-    f.keep(&f.w.ws, 5, f.link());
+    f.keep(f.link());
     let mut later = f.link();
     later["name"] = json!("Later");
-    f.keep(&f.w.ws, 6, later);
+    f.keep(later);
     assert_eq!(f.read(&f.w.owner).unwrap()["product"]["name"], "Guide");
 }
 
@@ -199,8 +182,16 @@ fn corrupt_links_are_errors_not_hidden() {
     let f = Fixture::new("true-malformed");
     let mut link = f.link();
     link["name"] = Value::Null;
-    f.keep(&f.w.ws, 1, link);
+    f.keep(link);
     assert!(matches!(f.read(&f.w.owner), Err(AppError::Internal(_))));
     let (blocked, _, _) = f.member("blocked", "none", "none");
     refused(f.read(&blocked), "forbidden", "You need access to knowledge in this project");
+}
+
+// TS: tests/purge-map.test.ts:158-188 (a project reaches every table that carries a projectId), for this
+// module's two tables.
+#[test]
+fn a_project_reaches_its_docs_link_and_events() {
+    let reached = crate::functions::purge::reachable_from(Table::Projects);
+    assert!(reached.contains(&Table::WhatsTrueLinks) && reached.contains(&Table::WhatsTrueEvents));
 }

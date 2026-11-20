@@ -120,6 +120,7 @@ mod scheduler;
 mod search_test;
 mod slice;
 mod storage;
+mod whats_true;
 mod working_rules;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
@@ -169,6 +170,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &mcp_oauth::SCHEMA,
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
+    &whats_true::SCHEMA,
     &devmode::SCHEMA,
     &run_issues::SCHEMA,
     &files_access::SCHEMA,

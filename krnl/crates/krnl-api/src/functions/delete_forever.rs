@@ -4,10 +4,9 @@
 //! reads. Archiving stays the step that can be undone. `channels:remove` deletes a channel through
 //! `delete_forever_for` here, and the agent API's delete_forever through it and `remove_many_for`.
 //!
-//! Two things a project's rule reads are tables the core does not have yet: what's true?'s links
-//! (`whatsTrueLinks`, read by `link_of` from the rows krnl-import kept aside) and the changes on their way
+//! One thing a project's rule reads is a table the core does not have yet: the changes on their way
 //! to what changed? (`releaseSends`, which no export carries, read by `sending`). A project's own what
-//! changed? fields are read as today's backend reads them.
+//! changed? fields are read as today's backend reads them, and its what's true? link by `link_of`.
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
@@ -218,11 +217,9 @@ pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
     Ok(!matches!(state, Some("pending" | "inProgress")))
 }
 
-/// The project's what's true? link (TS: whatsTrue.ts:45 linkOf), from the rows krnl-import kept aside.
-/// Decided: such a project stays refused until what's true? is ported with its unlink, which revokes the
-/// token (tracked).
+/// The project's what's true? link (TS: whatsTrue.ts:45 linkOf).
 fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
-    super::whats_true::link_of(r, str_of(project, "workspaceId"), id_of(project))
+    super::whats_true::link_of(r, id_of(project))
 }
 
 /// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23

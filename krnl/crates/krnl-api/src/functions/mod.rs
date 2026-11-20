@@ -101,6 +101,7 @@ mod text_merge;
 mod users;
 mod what_changed;
 mod whats_true;
+mod whats_true_move_in;
 mod work_queue;
 mod work_queue_state;
 mod working_rules;
@@ -264,6 +265,7 @@ const MODULE_JOBS: &[Jobs] = &[
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
+    whats_true_move_in::JOBS,
     workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
@@ -275,7 +277,8 @@ const MODULE_JOBS: &[Jobs] = &[
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+/// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn", "whatsTrue:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

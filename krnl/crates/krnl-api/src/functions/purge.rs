@@ -8,7 +8,7 @@
 //! from the map, and when a link fixes fields its index does not start with.
 //!
 //! Only the core's tables are here. Today's map also has GitHub,
-//! releases, what's true? and database imports: each comes into the
+//! releases and database imports: each comes into the
 //! map with its table. Until then the rows of those tables that krnl-import kept aside go with the row
 //! they hang under (`drop_kept_under`), and the census the confirm dialog reads (`census`, for
 //! deleteForever.ts's `whatGoes`) counts them under their tables' names.
@@ -456,6 +456,15 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
             under!(Projects, "by_projectId", "projectId"),
         ],
+        ..ENTRY
+    },
+    // The what's true? product a project's docs are kept true in. Its sealed token never leaves the server.
+    // TS: lib/purge.ts:315-323
+    Entry { table: Table::WhatsTrueLinks, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
+    Entry {
+        table: Table::WhatsTrueEvents,
+        parents: &[under!(Projects, "by_projectId_and_eventId", "projectId")],
+        references: &[("issueId", "the issue an event opened; a close finds it gone and moves nothing")],
         ..ENTRY
     },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
