@@ -576,7 +576,7 @@ export function PropertyEditor({
                             />
                             <Input
                               aria-label="Option name"
-                              className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:min-w-[calc(100%-6.5rem)]"
+                              className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:basis-[calc(100%-6.5rem)]"
                               value={option.name}
                               onChange={(e) => patch({ name: e.target.value })}
                             />
