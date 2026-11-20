@@ -496,13 +496,6 @@
 @keyframes atlas-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .animate-rise { animation: atlas-rise 0.32s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 
-/* Behind sign in, welcome and join: a faded grid and a soft glow. */
-.auth-bg {
-  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 11%, transparent) 1px, transparent 1px);
-  background-size: 22px 22px;
-  mask-image: radial-gradient(ellipse 65% 65% at 50% 45%, black 25%, transparent 78%);
-}
-
 /* A board thumbnail's canvas. */
 .thumb-dots {
   background-color: var(--muted);

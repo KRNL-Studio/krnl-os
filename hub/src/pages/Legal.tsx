@@ -37,19 +37,20 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
   const page = LEGAL_PAGES.find((p) => p.slug === slug)!;
   return (
     <div className="min-h-dvh bg-background">
-      <header className="mx-auto flex max-w-3xl items-center px-4 pt-6 sm:px-6">
-        <Link to="/" className="flex items-center gap-2 font-display text-lg font-bold tracking-[-0.03em]">
+      <header className="mx-auto flex max-w-2xl items-center px-4 pt-6 sm:px-6">
+        <Link to="/" className="flex items-center gap-2 text-md font-semibold tracking-[-0.02em]">
           <Logo className="size-6" /> KRNL OS
         </Link>
       </header>
-      <main className="mx-auto max-w-3xl px-4 pt-10 pb-16 sm:px-6">
+      <main className="mx-auto max-w-2xl px-4 pt-10 pb-16 sm:px-6">
         {!LEGAL_LIVE && (
           <p role="note" className="mb-8 rounded-md bg-warning-bg px-3 py-2 text-base text-warning-fg">
             Draft, not published. The highlighted facts are still to be confirmed.
           </p>
         )}
-        <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">{page.title}</h1>
-        <div className="legal-text mt-6 space-y-4 text-base leading-7 text-foreground/90">
+        <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">{page.title}</h1>
+        {/* Prose to read, so 17px on a measure of about 70 characters, like a doc. */}
+        <div className="mt-6 space-y-4 text-lg text-foreground/90">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
@@ -64,7 +65,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
           </ReactMarkdown>
         </div>
       </main>
-      <footer className="mx-auto max-w-3xl border-t px-4 py-8 text-sm text-muted-foreground sm:px-6">
+      <footer className="mx-auto max-w-2xl border-t px-4 py-8 text-sm text-muted-foreground sm:px-6">
         <LegalLinks className="sm:justify-start" />
       </footer>
     </div>
