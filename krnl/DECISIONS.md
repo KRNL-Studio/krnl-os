@@ -83,6 +83,12 @@ they already count against the workspace's quota and the ceiling through `import
 takes them from one counted place to another. A workspace over its quota after an import still gets
 every imported file moved in, and its next upload is refused, as on `main`.
 
+On `main` a stored file's path is a random UUID (`hub/server/files.ts:116`). A moved-in file's path, and
+its key, is `imported-` and its id instead, so every device that imports the same export moves it in
+under the same path, and the row sync keeps names bytes each device has. Its row can reach a device by
+sync before that device moves its own copy in; the kept bytes are then copied under the row's key and
+the kept rows dropped, so the file counts once.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.

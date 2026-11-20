@@ -11,7 +11,7 @@ use axum::http::{header, Request, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use krnl_core::{new_id, Table};
 use krnl_store::rusqlite::params;
-use krnl_store::Store;
+use krnl_store::{Op, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -181,9 +181,13 @@ fn fixture() -> Fixture {
 
 /// The job, run as the five-minute runs start it, once more than there are files.
 fn promote(fx: &Fixture) {
-    for _ in 0..fx.files.len() + 1 {
+    promote_in(&fx.w, fx.files.len() + 1);
+}
+
+fn promote_in(world: &World, runs: usize) {
+    for _ in 0..runs {
         if let Some(f::Job::Mutation(job)) = f::job("files:moveIn") {
-            fx.w.app.store.write(|w| job(&fx.w.app, w, json!({})).map_err(anyhow::Error::from)).unwrap();
+            world.app.store.write(|w| job(&world.app, w, json!({})).map_err(anyhow::Error::from)).unwrap();
         }
     }
 }
@@ -322,10 +326,10 @@ async fn every_file_moves_in_with_its_ids_times_and_claims_and_a_second_run_chan
         // As exported.
         assert_eq!(meta["owner"], json!(fx.w.me));
         assert_eq!(meta["size"], json!(fx.bytes[i].len()));
-        // Stored here now, under a path of its own.
+        // Stored here now, under a path made from its id.
         assert_eq!(meta["store"], "postgres");
         assert_eq!(meta["path"], meta["key"]);
-        assert_ne!(meta["path"], json!(format!("export-{i}")));
+        assert_eq!(meta["path"], json!(format!("imported-{id}")));
         let key = meta["key"].as_str().unwrap().to_owned();
         let (count, max): (i64, i64) =
             fx.w.app
@@ -599,4 +603,198 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
             .read(|r| Ok(r.conn().query_row("select count(*) from fileChunks where id = ?1", [&key], |r| r.get(0))?))
             .unwrap();
     assert_eq!(chunks, 0);
+}
+
+/// The same export imported into a store of its own, as a second device would import it.
+fn import_again(fx: &Fixture) -> (World, Cleanup) {
+    let dir = std::env::temp_dir().join(format!("krnl-promotion-{}", new_id(Table::Users)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("krnl.db"), &[73; 32]).unwrap();
+    krnl_import::import(&store, &fx._cleanup.0.join("synthetic.jsonl.gz"), "promotion@example.test").unwrap();
+    let owner = Identity {
+        token_identifier: format!("local|{}", store.device()),
+        name: "Owner".into(),
+        email: "promotion@example.test".into(),
+    };
+    let app = Arc::new(App::new(store, owner.clone(), None));
+    (World { app, owner, ws: fx.w.ws.clone(), me: fx.w.me.clone(), general: String::new() }, Cleanup(dir))
+}
+
+/// The chunks under `key`, joined.
+fn bytes_at(w: &World, key: &str) -> Vec<u8> {
+    w.app
+        .store
+        .read(|r| {
+            let mut s = r.conn().prepare("select bytes from fileChunks where id = ?1 order by n")?;
+            let parts = s.query_map([key], |r| r.get::<_, Vec<u8>>(0))?;
+            Ok(parts.collect::<Result<Vec<_>, _>>()?.concat())
+        })
+        .unwrap()
+}
+
+fn key_of(w: &World, id: &str) -> String {
+    let row = w.app.store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+    row["key"].as_str().unwrap().to_owned()
+}
+
+/// Jobs still to run `files:moveIn`, with their arguments.
+fn pending_moves(fx: &Fixture) -> Vec<Value> {
+    let docs: Vec<String> =
+        fx.w.app
+            .store
+            .read(|r| {
+                let mut s = r.conn().prepare("select doc from _scheduled_functions order by id")?;
+                let docs = s.query_map([], |r| r.get(0))?;
+                Ok(docs.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+    docs.iter()
+        .map(|d| serde_json::from_str::<Value>(d).unwrap())
+        .filter(|d| d["name"] == "files:moveIn" && d["state"]["kind"] == "pending")
+        .map(|d| d["args"][0].clone())
+        .collect()
+}
+
+#[test]
+fn two_devices_that_import_the_same_export_move_each_file_in_under_the_same_path() {
+    let fx = fixture();
+    let (other, _other_dir) = import_again(&fx);
+    promote(&fx);
+    promote_in(&other, fx.files.len() + 1);
+    for (i, id) in fx.files.iter().enumerate() {
+        let here = stored(&fx, id).unwrap();
+        let there = other.app.store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+        assert_eq!(here["path"], json!(format!("imported-{id}")), "file {i}");
+        assert_eq!((&here["path"], &here["key"]), (&there["path"], &there["key"]), "file {i}");
+        assert_eq!(bytes_at(&other, &key_of(&other, id)), fx.bytes[i], "file {i}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_moved_in_elsewhere_that_arrives_by_sync_first_gets_the_kept_bytes_here() {
+    let fx = fixture();
+    let (other, _other_dir) = import_again(&fx);
+    promote_in(&other, fx.files.len() + 1);
+    // The other device's moved-in files and claims reach this one before it runs the job.
+    let ids: Vec<&String> = fx.files.iter().chain(fx.media.iter().flatten()).collect();
+    let ops: Vec<Op> = other
+        .app
+        .store
+        .read(|r| {
+            let mut s = r.conn().prepare("select hlc, tbl, id, field, value from ops order by seq")?;
+            let rows = s.query_map([], |r| {
+                let value: Option<String> = r.get(4)?;
+                Ok(Op {
+                    hlc: r.get(0)?,
+                    table: r.get(1)?,
+                    id: r.get(2)?,
+                    field: r.get(3)?,
+                    value: value.map(|v| serde_json::from_str(&v).unwrap()),
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|op| ids.contains(&&op.id))
+        .collect();
+    fx.w.app.store.write(|w| w.apply(&ops)).unwrap();
+    assert!(fx.files.iter().all(|id| stored(&fx, id).is_some()));
+    assert_eq!(bytes_at(&fx.w, &key_of(&fx.w, &fx.files[1])), Vec::<u8>::new());
+    assert_eq!(kept_files(&fx), 8);
+
+    promote(&fx);
+    assert!(kept_rows(&fx).is_empty());
+    assert_eq!(kept_files(&fx), 0);
+    for (i, id) in fx.files.iter().enumerate() {
+        assert_eq!(bytes_at(&fx.w, &key_of(&fx.w, id)), fx.bytes[i], "file {i}");
+    }
+    let read = fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":fx.files[1]}));
+    assert_eq!(get(&fx.w.app, read["url"].as_str().unwrap(), None).await, (StatusCode::OK, fx.bytes[1].clone()));
+    // Counted once: as a stored file, no longer as a kept one.
+    let sizes = fx.w.app.store.read(|r| storage::stored_files_in(r, &fx.w.ws, 100.0)).unwrap();
+    assert_eq!(sizes.iter().map(|s| s.size).sum::<u64>(), fx.bytes.iter().map(|b| b.len() as u64).sum::<u64>());
+}
+
+#[test]
+fn a_kept_row_without_a_size_moves_in_with_the_size_of_its_kept_bytes() {
+    let fx = fixture();
+    let sql = "update importedRows set doc = json_remove(doc, '$.size') where id = ?1";
+    fx.w.app.store.write(|w| Ok(w.conn().execute(sql, [&fx.files[1]])?)).unwrap();
+    promote(&fx);
+    assert_eq!(stored(&fx, &fx.files[1]).unwrap()["size"], json!(fx.bytes[1].len()));
+    let sizes = fx.w.app.store.read(|r| storage::stored_files_in(r, &fx.w.ws, 100.0)).unwrap();
+    let size = sizes.iter().find(|s| s.id == fx.files[1]).unwrap().size;
+    assert_eq!(size, fx.bytes[1].len() as u64);
+}
+
+#[test]
+fn a_run_hands_on_after_twenty_files_and_the_next_starts_after_the_last_it_looked_at() {
+    let fx = fixture();
+    // 25 more files on the page: 33 in all.
+    for i in 0..25 {
+        let (id, bytes) = (new_id(Table::Storage), format!("extra {i}"));
+        let hash = STANDARD.encode(Sha256::digest(&bytes));
+        let meta = json!({"workspaceId":fx.w.ws,"path":format!("extra-{i}"),"key":format!("extra-{i}"),"store":"r2","size":bytes.len(),"sha256":hash,"contentType":"text/plain"});
+        put_kept(&fx, Table::Storage, &id, meta);
+        let sql = "insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values (?1, ?2, 'text/plain', ?3, ?4, ?5)";
+        let size = bytes.len() as i64;
+        fx.w.app
+            .store
+            .write(|w| Ok(w.conn().execute(sql, params![id, fx.w.ws, size, hash, bytes.as_bytes()])?))
+            .unwrap();
+        let claim = json!({"workspaceId":fx.w.ws,"docId":fx.doc,"storageId":id,"createdBy":fx.w.me,"name":format!("extra {i}.txt"),"contentType":"text/plain","size":bytes.len()});
+        put_kept(&fx, Table::DocMedia, &new_id(Table::DocMedia), claim);
+    }
+    let mut ids: Vec<String> = kept_rows(&fx).into_iter().filter(|r| r.1 == "_storage").map(|r| r.0).collect();
+    ids.sort();
+    assert_eq!(ids.len(), 33);
+    // One run, as the five-minute runs start it: twenty files, then the next run after the twentieth.
+    if let Some(f::Job::Mutation(job)) = f::job("files:moveIn") {
+        fx.w.app.store.write(|w| job(&fx.w.app, w, json!({})).map_err(anyhow::Error::from)).unwrap();
+    }
+    let moved: Vec<bool> = ids.iter().map(|id| stored(&fx, id).is_some()).collect();
+    assert_eq!(moved, [vec![true; 20], vec![false; 13]].concat());
+    assert_eq!(pending_moves(&fx), [json!({ "after": ids[19] })]);
+    crate::scheduler::run_due(&fx.w.app, now_ms() + 1000.0).unwrap();
+    assert!(ids.iter().all(|id| stored(&fx, id).is_some()));
+    assert!(kept_rows(&fx).is_empty());
+    assert_eq!(pending_moves(&fx), Vec::<Value>::new());
+}
+
+#[test]
+fn a_kept_file_whose_bytes_are_not_here_stays_kept_while_the_others_move() {
+    let fx = fixture();
+    let sql = "delete from importedFiles where id = ?1";
+    fx.w.app.store.write(|w| Ok(w.conn().execute(sql, [&fx.files[1]])?)).unwrap();
+    promote(&fx);
+    assert!(stored(&fx, &fx.files[1]).is_none());
+    let kept: Vec<String> = kept_rows(&fx).into_iter().map(|r| r.0).collect();
+    let mut expected = vec![fx.files[1].clone(), fx.media[1].clone().unwrap()];
+    expected.sort();
+    assert_eq!(kept, expected);
+    assert!(fx.files.iter().enumerate().all(|(i, id)| i == 1 || stored(&fx, id).is_some()));
+}
+
+#[test]
+fn a_kept_copy_of_a_file_moved_in_here_already_stays_kept_and_changes_nothing() {
+    let fx = fixture();
+    promote(&fx);
+    // The file kept again, its bytes beside it, after this device moved it in with its own bytes.
+    let (id, bytes) = (&fx.files[1], &fx.bytes[1]);
+    let hash = STANDARD.encode(Sha256::digest(bytes));
+    put_kept(
+        &fx,
+        Table::Storage,
+        id,
+        json!({"workspaceId":fx.w.ws,"path":"export-1","key":"export-1","store":"r2","size":bytes.len(),"sha256":hash}),
+    );
+    let sql = "insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values (?1, ?2, null, ?3, ?4, ?5)";
+    fx.w.app
+        .store
+        .write(|w| Ok(w.conn().execute(sql, params![id, fx.w.ws, bytes.len() as i64, hash, bytes])?))
+        .unwrap();
+    let before = raw_state(&fx);
+    promote(&fx);
+    assert_eq!(raw_state(&fx), before);
 }

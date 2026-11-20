@@ -488,9 +488,15 @@ pub(crate) fn promote_imported(
     created: f64,
     meta: krnl_store::Doc,
 ) -> Result<()> {
+    copy_imported(w, id, size, path)?;
+    w.insert_moved(Table::Storage, id, created, meta)
+}
+
+/// Copies the bytes of kept file `id` into `fileChunks` under `path`, as `promote_imported` does, for a
+/// row that is here already.
+pub(crate) fn copy_imported(w: &Write, id: &str, size: u64, path: &str) -> Result<()> {
     if size == 0 {
-        put_bytes(w, path, &[])?;
-        return w.insert_moved(Table::Storage, id, created, meta);
+        return put_bytes(w, path, &[]);
     }
     let mut stmt = w.conn().prepare_cached(
         "insert into fileChunks (id, n, bytes) select ?1, ?2, substr(content, ?3, ?4) from importedFiles where id = ?5",
@@ -509,7 +515,7 @@ pub(crate) fn promote_imported(
         }
         n += 1;
     }
-    w.insert_moved(Table::Storage, id, created, meta)
+    Ok(())
 }
 
 // TS: hub/server/blobs.ts:125

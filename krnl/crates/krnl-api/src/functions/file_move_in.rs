@@ -1,8 +1,8 @@
 //! Moving in, for files (KOB-181): the attachments krnl-import kept aside before the core stored them.
 //! Each is a `_storage` row in `importedRows` with its bytes in `importedFiles`, and the media rows that
 //! claim it (`docMedia`, `boardMedia`, `issueMedia`) are kept beside it. This moves each file into file
-//! storage's own tables whole, in one write: its bytes into `fileChunks` under a fresh path, and its
-//! `_storage` row and every claim with the ids and creation times they came with, through the change log
+//! storage's own tables whole, in one write: its bytes into `fileChunks` under a path made from its id, and
+//! its `_storage` row and every claim with the ids and creation times they came with, through the change log
 //! (`Write::insert_moved`), as database_move_in.rs moves databases. After that an imported attachment is
 //! an ordinary file, and everything that reads files (`filesAccess:read`, `boards:media`, an agent's
 //! `file_read`, `exports:fileLinks`, detach, purge) treats it as today's backend does.
@@ -10,13 +10,21 @@
 //! The bytes are on this device and counted for the workspace already (`importedFiles`). Moving them is
 //! not an upload, so nothing is reserved (D10).
 //!
-//! A file stays kept, and the next one moves, when its bytes or its row do not read, it is here already,
-//! or one of its claims does not read, is here already or names a page, issue or board that is not here
+//! A file stays kept, and the next one moves, when its bytes or its row do not read, it is here already
+//! with bytes of its own, or one of its claims does not read, is here already or names a page, issue or board that is not here
 //! (purging that removes the kept claims under it). A board image whose name the board has already, added
 //! again after the import, is dropped as `boards:addMedia` drops a second upload of it, and so is its file
 //! when nothing else claims it (TS: hub/convex/boards.ts:330). A claim whose file the export reported
 //! missing has no kept file, so it stays kept, with no link, as it is today. A file nothing claims moves
 //! in too, and waits for the sweep (hub/server/files.ts:234 `sweepFiles`).
+//!
+//! Every device that imports the same export moves a file in under the same path (`path_of`), so the row
+//! sync keeps names bytes each of them has. A file another device moved in can reach this one by sync
+//! before this device moves its own copy: its row is here then, with no bytes under its key, and the kept
+//! bytes are copied there and the kept rows dropped, so they count once.
+
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 use krnl_core::{id::is_id_of, AppResult, Table};
 use krnl_store::rusqlite::{params, OptionalExtension, ToSql};
@@ -34,6 +42,10 @@ pub const JOBS: Jobs = &[("files:moveIn", Job::Mutation(move_in))];
 /// next run.
 const FILES: usize = 20;
 const BYTES: u64 = 64 * 1024 * 1024;
+
+/// The kept files this process has said stay kept. A file that cannot move is looked at again on every
+/// run, so it is told at `warn` once, then at `debug`.
+static TOLD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 /// A kept file's row in `importedFiles`, without its bytes.
 struct Stored {
@@ -75,16 +87,30 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
 /// Moves one kept file in, with every claim. Returns how many bytes it copied: none when it stays kept.
 fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
     let stays = |why: &str| {
-        tracing::warn!(id, why, "Kept file stays kept");
+        if TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
+            tracing::warn!(id, why, "Kept file stays kept");
+        } else {
+            tracing::debug!(id, why, "Kept file stays kept");
+        }
         Ok(0)
     };
     let Some(stored) = stored(w, id)? else { return stays("its bytes are not here") };
     let Ok(size) = u64::try_from(stored.size) else { return stays("its size does not read") };
     let Ok(mut meta) = serde_json::from_str::<Doc>(doc) else { return stays("its fields do not read") };
+    let [a, b, c] = MEDIA_TABLES;
     if !is_id_of(id, Table::Storage) || w.moved_in_already(id)? || w.get(Table::Storage, id)?.is_some() {
+        // Moved in on another device, and here by sync first: its bytes go where its row says.
+        if let Some(key) = here_without_bytes(w, id)? {
+            storage::copy_imported(w, id, size, &key)?;
+            for (claim_id, tbl, ..) in kept(w, &claims_sql(), params![a, b, c, id])? {
+                drop_kept(w, &claim_id, &tbl)?;
+            }
+            drop_kept(w, id, Table::Storage.name())?;
+            w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
+            return Ok(size);
+        }
         return stays("it is here already, or has an id of another table");
     }
-    let [a, b, c] = MEDIA_TABLES;
     let mut claims = Vec::new();
     for (claim_id, tbl, claim_created, claim_doc) in kept(w, &claims_sql(), params![a, b, c, id])? {
         let (table, parent, field) = match tbl.as_str() {
@@ -123,12 +149,15 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
         return Ok(0);
     }
 
-    let path = storage::new_path();
+    let path = path_of(id);
     meta.insert("store".into(), json!("postgres"));
     meta.insert("path".into(), json!(path));
     meta.insert("key".into(), json!(path));
     if blank(meta.get("workspaceId")) {
         meta.insert("workspaceId".into(), json!(stored.workspace_id));
+    }
+    if blank(meta.get("size")) {
+        meta.insert("size".into(), json!(size));
     }
     if blank(meta.get("sha256")) {
         meta.insert("sha256".into(), json!(stored.sha256));
@@ -144,6 +173,27 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
     drop_kept(w, id, Table::Storage.name())?;
     w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
     Ok(size)
+}
+
+/// Where a moved-in file's bytes go: the same on every device that imports it (krnl/DECISIONS.md, D10).
+fn path_of(id: &str) -> String {
+    format!("imported-{id}")
+}
+
+/// The key of file `id`'s row, when another device moved it in and this one has no bytes under that key.
+fn here_without_bytes(w: &Write, id: &str) -> AppResult<Option<String>> {
+    if !is_id_of(id, Table::Storage) || !w.moved_in_already(id)? {
+        return Ok(None);
+    }
+    let Some(row) = w.get(Table::Storage, id)? else { return Ok(None) };
+    // As storage::delete reads it. TS: hub/server/blobs.ts:65 storedFileOf
+    let field = |f: &str| row.get(f).and_then(Value::as_str);
+    let key = field("key").or_else(|| field("path")).unwrap_or("undefined").to_owned();
+    let chunks: i64 = w
+        .conn()
+        .query_row("select count(*) from fileChunks where id = ?1", [&key], |r| r.get(0))
+        .map_err(anyhow::Error::from)?;
+    Ok((chunks == 0).then_some(key))
 }
 
 /// A field that is missing, null or empty.
