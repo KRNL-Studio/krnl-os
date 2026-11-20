@@ -526,6 +526,27 @@ fn a_repository_sends_merged_pull_requests_to_the_product_as_github_and_nothing_
     assert_eq!((&queue[0]["state"], &queue[0]["tries"]), (&json!("stopped"), &json!(0)));
 }
 
+// TS: hub/server/engine/runtime.ts:96-105 and hub/convex/releaseFeeds.ts:275-284,379.
+#[test]
+fn queued_captures_strip_nuls_from_nested_strings_before_forwarding() {
+    let f = Feeds::new("feeds-capture-nuls");
+    f.choose("pulls").unwrap();
+    let mut payload = merged_payload(12);
+    payload["pull_request"]["title"] = json!("Faster\0 search");
+    payload["pull_request"]["body"] = json!("Search\0 answers");
+    payload["pull_request"]["html_url"] = json!("https://github.com/krnl/to\0ol/pull/12");
+    f.webhook("pull_request", payload);
+    let sent = f.sent();
+    let pull = &sent[0]["args"]["capture"]["pull"];
+    assert_eq!(pull["title"], "Faster search");
+    assert_eq!(pull["body"], "Search answers");
+    assert_eq!(pull["url"], "https://github.com/krnl/tool/pull/12");
+
+    f.choose("pushes").unwrap();
+    f.webhook("push", push_payload("refs/heads/main", 1, |_| "A new\0 change".into()));
+    assert_eq!(f.sent()[1]["args"]["capture"]["commits"][0]["message"], "A new change");
+}
+
 // TS: hub/convex/releaseFeeds.test.ts:261-279
 #[test]
 fn pushes_go_only_from_the_default_branch_with_how_many_commits_github_left_out() {

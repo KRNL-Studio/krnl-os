@@ -51,25 +51,22 @@ fn defined(m: &Map<String, Value>) -> Map<String, Value> {
     m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-// TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from webhook fields only as they are written.
+// TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from all string values as they are written.
 pub(super) fn stored(mut row: Doc) -> AppResult<Doc> {
     // TS: hub/server/engine/runtime.ts:1446,1469. A split surrogate fails the jsonb write.
-    fn check(value: &Value) -> AppResult<()> {
+    fn clean(value: &mut Value) -> AppResult<()> {
         if split_prefix(value).is_some() {
             return Err(anyhow::anyhow!("GitHub field ends in an unpaired UTF-16 surrogate").into());
         }
         match value {
-            Value::Object(fields) => fields.values().try_for_each(check),
-            Value::Array(values) => values.iter().try_for_each(check),
-            _ => Ok(()),
+            Value::Object(fields) => fields.values_mut().try_for_each(clean)?,
+            Value::Array(values) => values.iter_mut().try_for_each(clean)?,
+            Value::String(s) => s.retain(|c| c != '\0'),
+            _ => {}
         }
+        Ok(())
     }
-    for value in row.values_mut() {
-        check(value)?;
-        if let Value::String(s) = value {
-            s.retain(|c| c != '\0');
-        }
-    }
+    row.values_mut().try_for_each(clean)?;
     Ok(row)
 }
 
