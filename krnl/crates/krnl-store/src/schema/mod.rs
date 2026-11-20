@@ -120,6 +120,7 @@ mod scheduler;
 #[cfg(test)]
 mod search_test;
 mod slice;
+mod stale_digests;
 mod storage;
 mod whats_true;
 mod working_rules;
@@ -156,6 +157,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
+    &stale_digests::SCHEMA,
     &import::SCHEMA,
     &run_refusals::SCHEMA,
     &run_limits::SCHEMA,

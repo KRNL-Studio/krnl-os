@@ -109,6 +109,7 @@ tables! {
     Runs = 10014 => "runs",
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
+    StaleDigests = 10340 => "staleDigests",
     Users = 10016 => "users",
     WhatsTrueEvents = 10370 => "whatsTrueEvents",
     WhatsTrueLinks = 10360 => "whatsTrueLinks",
@@ -140,6 +141,7 @@ impl Table {
                 | Table::McpClients
                 | Table::McpCodes
                 | Table::McpTokens
+                | Table::StaleDigests
                 | Table::Users
                 | Table::WhatsTrueEvents
                 | Table::Workspaces

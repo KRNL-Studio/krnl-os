@@ -55,6 +55,7 @@ mod database_relations;
 mod database_row_copies;
 mod database_runtime;
 mod database_shared;
+mod database_sheets;
 mod database_subitems;
 mod database_templates;
 mod database_values;
@@ -73,6 +74,8 @@ mod export_map;
 mod export_rows;
 mod export_walk;
 mod exports;
+mod file_move_in;
+mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
@@ -81,6 +84,7 @@ mod github_management;
 mod github_move_in;
 mod github_read;
 mod github_store;
+mod google_sheets;
 mod history;
 mod history_web;
 mod knowledge;
@@ -126,6 +130,7 @@ pub(crate) use database_form_http::router as form_router;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
+mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
 #[cfg(test)]
@@ -208,6 +213,7 @@ const MODULES: &[Functions] = &[
     database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
+    database_sheets::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,
@@ -261,9 +267,12 @@ const MODULE_JOBS: &[Jobs] = &[
     deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
+    file_move_in::JOBS,
+    file_sweep::JOBS,
     github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
+    issue_aging::JOBS,
     issue_bulk::JOBS,
     mcp_oauth::JOBS,
     move_knowledge::JOBS,
@@ -278,15 +287,26 @@ const MODULE_JOBS: &[Jobs] = &[
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
 /// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest, `issueAging:digest` after.
+/// before the digest.
+/// - `files:sweep` (handler.ts:421 `sweepFiles`, its steps 1 and 4): first, as it runs before the due jobs.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
+/// - `files:moveIn` (core only): attachments an earlier import kept aside, into file storage
+///   (file_move_in.rs).
 /// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
 ///   (github_move_in.rs).
 /// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
-pub const PERIODIC: &[&str] =
-    &["clientErrors:digest", "docContent:moveIn", "databases:moveIn", "github:moveIn", "whatsTrue:moveIn"];
+pub const PERIODIC: &[&str] = &[
+    "files:sweep",
+    "clientErrors:digest",
+    "issueAging:digest",
+    "docContent:moveIn",
+    "databases:moveIn",
+    "files:moveIn",
+    "github:moveIn",
+    "whatsTrue:moveIn",
+];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

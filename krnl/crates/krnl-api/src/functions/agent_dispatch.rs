@@ -221,7 +221,17 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     if action == "db_import_sheet" {
         take(Limit::AgentWrite, token_hash, false)?;
         read_only_refusal()?;
-        return Ok(reply_of(AppError::Unported("databaseSheets:call")));
+        let nobody = nobody();
+        let req = super::database_sheets::Request {
+            token_hash,
+            agent: d.agent,
+            args: d.args,
+            grant_token_hash: d.grant_token_hash,
+        };
+        return Ok(match super::database_sheets::call(&ActionCtx::new(app, Some(&nobody)), &req) {
+            Ok(v) => Reply::Result(v),
+            Err(e) => reply_of(e),
+        });
     }
     if DOCS_TOOLS.contains(&action) {
         take(Limit::AgentRead, token_hash, true)?;

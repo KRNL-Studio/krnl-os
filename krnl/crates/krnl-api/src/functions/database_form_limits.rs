@@ -1,5 +1,6 @@
 //! The rate limits of the public form pages (TS: hub/convex/databaseFormLimits.ts, publicLimits.ts), of
-//! dev mode's calls (devmode.ts:51) and of MCP's OAuth sign-in (mcpOAuth.ts:30).
+//! dev mode's calls (devmode.ts:51), of MCP's OAuth sign-in (mcpOAuth.ts:30) and of Google Sheets imports
+//! (agentLimits.ts:18).
 //!
 //! As today's limiter (`@convex-dev/rate-limiter`, one shard) does, each bucket is a private row, written in
 //! the same transaction as the call that takes from it. The profile's encrypted SQLite file holds the
@@ -52,6 +53,10 @@ pub(crate) const DEVMODE_CONNECT: Limit =
     Limit { name: "devmodeConnect", kind: Kind::TokenBucket, rate: 10.0, period: MINUTE, capacity: 10.0 };
 pub(crate) const DEVMODE_PASS: Limit =
     Limit { name: "devmodePass", kind: Kind::TokenBucket, rate: 30.0, period: MINUTE, capacity: 30.0 };
+
+/// TS: agentLimits.ts:18. Shared by every way into a Sheets import, keyed by member.
+pub(crate) const SHEET_FETCH: Limit =
+    Limit { name: "sheetFetch", kind: Kind::TokenBucket, rate: 20.0, period: MINUTE, capacity: 20.0 };
 
 /// TS: databaseFormLimits.ts:7 formLimiter
 pub(crate) const FORM_IP: Limit =

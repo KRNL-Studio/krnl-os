@@ -663,6 +663,12 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry { table: Table::HistoryItems, parents: &[under!(HistorySessions, "by_sessionId", "sessionId")], ..ENTRY },
     // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
     Entry { table: Table::ClientErrors, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    // TS: lib/purge.ts:470
+    Entry {
+        table: Table::StaleDigests,
+        unowned: Some("the days the stale-issue digest ran, for every workspace at once; a row names no person"),
+        ..ENTRY
+    },
     Entry {
         table: Table::ErrorDigests,
         unowned: Some("the days the error digest ran, for every workspace at once; a row names no person"),
