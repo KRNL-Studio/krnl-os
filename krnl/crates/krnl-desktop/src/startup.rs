@@ -28,7 +28,10 @@ use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 /// The step of start-up that failed, which says more about what went wrong than the error's words.
 #[derive(Debug)]
 pub enum Step {
-    /// Making the app's data folder, or finding or looking at the database's files, at this path.
+    /// Finding where the database at this path really is: its folder, and where a link points.
+    Find(PathBuf),
+    /// Making the app's data folder, or reading or writing a file KRNL OS needs (the database's own,
+    /// the port file beside it, a file to import), at this path.
     Files(PathBuf),
     /// Taking the lock on the database at this path.
     Lock(PathBuf),
@@ -70,6 +73,15 @@ impl<T> At<T> for anyhow::Result<T> {
 const KEY_NOT_KEPT: &str = "the database already exists, but its key is not in the";
 const KEY_OUT_OF_REACH: &str = "the database already exists, its key is not in the";
 
+/// krnl-keys' words on Linux when the key's systemd credential beside the database can't be read
+/// (`secret_from`), and when, with no keyring to reach, a new key could not be kept in one either.
+const CREDENTIAL_UNREAD: &str = "reading the database key from the systemd credential";
+const CREDENTIAL_UNMADE: &str = "so the key went to the systemd credential, which failed";
+
+/// krnl-keys' words when the database file is empty but a log beside it holds pages
+/// (`database_is_new`).
+const LONE_LOG: &str = "is empty, but its ";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
@@ -88,9 +100,14 @@ fn key_store(os: &str) -> &'static str {
 
 /// What the dialog says about `failure`, and where the details are when they reached the log.
 pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
+    notice_on(std::env::consts::OS, failure, log)
+}
+
+/// `notice` as it reads on `os` (`std::env::consts::OS`).
+fn notice_on(os: &str, failure: &Failure, log: Option<&Path>) -> Notice {
     let error = &failure.error;
     let says = |words: &str| error.chain().any(|e| e.to_string().contains(words));
-    let store = key_store(std::env::consts::OS);
+    let store = key_store(os);
     let (title, message) = match &failure.step {
         Step::Open(db) if says(WRITTEN_BY_NEWER) => (
             "This database needs a newer version of KRNL OS",
@@ -98,11 +115,8 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
                 "Your database was last opened by a newer version of KRNL OS, so this version can't open it \
                  safely.\n\n\
                  Install the latest version of KRNL OS, then open it again.\n\n\
-                 To use this version instead, first move the database to another folder, and KRNL OS will start \
-                 with an empty one. The database is {}. Move every file next to it whose name starts with \"{}\" \
-                 along with it.",
-                db.display(),
-                db.file_name().unwrap_or_default().to_string_lossy()
+                 To use this version instead, first {}",
+                set_aside(db)
             ),
         ),
         Step::Lock(_) if says(ALREADY_OPEN) => (
@@ -112,22 +126,47 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
              again."
                 .to_owned(),
         ),
-        Step::Files(path) | Step::Lock(path) | Step::Open(path) if not_allowed(error) => (
-            "KRNL OS can't open your database file",
+        Step::Find(db) if not_there(error) => (
+            "The folder for your database isn't there",
             format!(
-                "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to do \
-                 both. Check that they belong to you and aren't on a read-only disk, then open KRNL OS again.",
-                path.display()
+                "KRNL OS was asked to open a database in {}, and there is no such folder. Check the path, or make \
+                 the folder, then open KRNL OS again. Nothing has been changed.",
+                db.parent().unwrap_or(db).display()
             ),
         ),
+        Step::Files(db) if says(LONE_LOG) => (
+            "Your database is incomplete",
+            format!(
+                "Your database file is empty, but the file next to it that holds its latest changes is not. This \
+                 happens when only some of the database's files were copied or restored. KRNL OS won't open it, \
+                 so that those changes aren't lost, and nothing has been changed. Put back the database file from \
+                 the same copy as the files next to it whose names start with \"{}\", then open KRNL OS again. The \
+                 database is {}.",
+                file_name(db),
+                db.display()
+            ),
+        ),
+        Step::Find(path) | Step::Files(path) | Step::Lock(path) | Step::Key(path) | Step::Open(path)
+            if not_allowed(error) =>
+        {
+            (
+                "KRNL OS isn't allowed to open a file it needs",
+                format!(
+                    "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to. \
+                     Check that they belong to you and aren't on a read-only disk, then open KRNL OS again.",
+                    path.display()
+                ),
+            )
+        }
         // The key store goes unnamed: on Linux the key may be a systemd credential beside the database.
         Step::Open(db) if sqlite_says(error, ErrorCode::NotADatabase) => (
             "The key on this computer doesn't open your database",
             format!(
                 "Your database is encrypted, and the key KRNL OS keeps for it on this computer doesn't open it. \
                  This happens when the database was copied from another computer, or when the file is damaged. \
-                 Nothing in it has been changed. The database is {}.",
-                db.display()
+                 KRNL OS can't open this copy here, and nothing in it has been changed.\n\n\
+                 To start again, {}",
+                set_aside(db)
             ),
         ),
         Step::Key(db) if says(KEY_OUT_OF_REACH) => (
@@ -135,10 +174,11 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
             format!(
                 "Your database is encrypted, and KRNL OS can't find its key. The key isn't saved next to the \
                  database, and this computer's {store}, where it may be kept, isn't running. Start the {store}, \
-                 or sign in to your desktop so it starts, then open KRNL OS again. If the database was copied or \
-                 restored from another computer, its key stayed on that computer, and opening KRNL OS again won't \
-                 help. Nothing in the database has been changed. The database is {}.",
-                db.display()
+                 or sign in to your desktop so it starts, then open KRNL OS again. Nothing in the database has \
+                 been changed.\n\n\
+                 If the database was copied or restored from another computer, its key stayed there, and KRNL OS \
+                 can't open this copy here. To start again, {}",
+                set_aside(db)
             ),
         ),
         Step::Key(db) if says(KEY_NOT_KEPT) => (
@@ -146,9 +186,39 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
             format!(
                 "Your database is encrypted, and the key that opens it isn't in this computer's {store}. This \
                  usually means the database was copied or restored from another computer, and its key stayed \
-                 there. Opening KRNL OS again won't help. Nothing in the database has been changed. The database \
-                 is {}.",
-                db.display()
+                 there. KRNL OS can't open this copy here, and opening it again won't help. Nothing in the \
+                 database has been changed.\n\n\
+                 To start again, {}",
+                set_aside(db)
+            ),
+        ),
+        Step::Key(db) if says(CREDENTIAL_UNREAD) => (
+            "KRNL OS can't read the key file next to your database",
+            format!(
+                "Your database is encrypted, and its key is kept in a file next to it that this computer couldn't \
+                 read. That file opens only on the computer and for the account that made it, and only with \
+                 systemd 256 or newer. If the database was copied or restored from another computer or account, \
+                 KRNL OS can't open this copy here. Nothing in the database has been changed.\n\n\
+                 To start again, {}",
+                set_aside(db)
+            ),
+        ),
+        Step::Key(_) if says(CREDENTIAL_UNMADE) => (
+            "KRNL OS has nowhere to keep your database key",
+            format!(
+                "KRNL OS keeps your database's key in this computer's {store}, which isn't running. Without it, \
+                 KRNL OS keeps the key in a file next to the database, and that failed too: it needs systemd 256 \
+                 or newer, and a folder your account can write to. Start the {store}, or sign in to your desktop \
+                 so it starts, then open KRNL OS again. Nothing has been changed."
+            ),
+        ),
+        // The Credential Manager asks no one and is never locked.
+        Step::Key(_) if os == "windows" => (
+            "KRNL OS couldn't get your database key",
+            format!(
+                "Your database is encrypted with a key that KRNL OS keeps in this computer's {store}, and Windows \
+                 didn't hand it over. Sign out of Windows, sign in again with the account you use KRNL OS with, \
+                 then open KRNL OS again. Nothing in the database has been changed."
             ),
         ),
         Step::Key(_) => (
@@ -156,7 +226,8 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
             format!(
                 "Your database is encrypted with a key that KRNL OS keeps in this computer's {store}, and the \
                  {store} didn't hand it over. If you were asked whether KRNL OS may use the {store}, open KRNL OS \
-                 again and allow it. If the {store} is locked, unlock it first."
+                 again and allow it. If the {store} is locked, unlock it first. Nothing in the database has been \
+                 changed."
             ),
         ),
         _ => {
@@ -176,8 +247,27 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
     Notice { title: title.into(), message: format!("{message}\n\n{details}") }
 }
 
+fn file_name(db: &Path) -> std::borrow::Cow<'_, str> {
+    db.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// How to set the database at `db` aside, every file of it, so KRNL OS starts with an empty one.
+fn set_aside(db: &Path) -> String {
+    format!(
+        "move the database to another folder, and KRNL OS will start with an empty one. The database is {}. Move \
+         every file next to it whose name starts with \"{}\" along with it.",
+        db.display(),
+        file_name(db)
+    )
+}
+
 fn logged_in(log: &Path) -> String {
     format!("The details are in {}.", log.display())
+}
+
+/// Whether the error is the system finding no such file or folder.
+fn not_there(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether the error is the system refusing access to a file (its permissions, a read-only disk).
@@ -346,9 +436,107 @@ mod tests {
         assert_eq!(n.title, "The key for your database isn't on this computer");
         let store = key_store(std::env::consts::OS);
         assert!(n.message.contains(&format!("isn't in this computer's {store}")), "{}", n.message);
-        assert!(n.message.contains("Opening KRNL OS again won't help"), "{}", n.message);
+        assert!(
+            n.message.contains("KRNL OS can't open this copy here, and opening it again won't help"),
+            "{}",
+            n.message
+        );
+        assert!(
+            n.message.contains(
+                "To start again, move the database to another folder, and KRNL OS will start with an empty one"
+            ),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("whose name starts with \"krnl.db\" along with it"), "{}", n.message);
         assert!(n.message.contains("Nothing in the database has been changed"), "{}", n.message);
         assert!(n.message.contains("The database is /data/krnl.db."), "{}", n.message);
+    }
+
+    #[test]
+    fn a_key_file_this_computer_cant_read_is_not_blamed_on_the_keyring() {
+        let failure = Failure {
+            step: Step::Key(PathBuf::from("/data/krnl.db")),
+            error: anyhow!("systemd-creds could not decrypt /data/krnl.db.key.cred: Failed to decrypt.")
+                .context("reading the database key from the systemd credential"),
+        };
+        let n = notice_on("linux", &failure, None);
+        assert_eq!(n.title, "KRNL OS can't read the key file next to your database");
+        assert!(
+            n.message.contains("its key is kept in a file next to it that this computer couldn't read"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("Nothing in the database has been changed"), "{}", n.message);
+        assert!(n.message.contains("To start again, move the database to another folder"), "{}", n.message);
+        assert!(!n.message.contains("keyring") && !n.message.contains("allow it"), "{}", n.message);
+    }
+
+    #[test]
+    fn no_keyring_and_no_key_file_is_told_as_nowhere_to_keep_the_key() {
+        let failure = Failure {
+            step: Step::Key(PathBuf::from("/data/krnl.db")),
+            error: anyhow!(
+                "systemd-creds could not encrypt the key (a user's credentials need systemd 256 or newer): no"
+            )
+            .context("saving the database key in the systemd credential")
+            .context(
+                "there is no OS keychain (no session bus: none), so the key went to the systemd credential, which \
+                     failed",
+            ),
+        };
+        let n = notice_on("linux", &failure, None);
+        assert_eq!(n.title, "KRNL OS has nowhere to keep your database key");
+        assert!(n.message.contains("needs systemd 256 or newer"), "{}", n.message);
+        assert!(n.message.contains("Start the keyring"), "{}", n.message);
+        assert!(!n.message.contains("allow it") && !n.message.contains("unlock"), "{}", n.message);
+    }
+
+    #[test]
+    fn on_windows_the_credential_manager_is_not_said_to_ask_or_lock() {
+        let failure =
+            Failure { step: Step::Key(PathBuf::from("C:\\data\\krnl.db")), error: anyhow!("Access is denied.") };
+        let n = notice_on("windows", &failure, None);
+        assert_eq!(n.title, "KRNL OS couldn't get your database key");
+        assert!(
+            n.message.contains("this computer's Credential Manager, and Windows didn't hand it over"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("Sign out of Windows"), "{}", n.message);
+        for word in ["allow", "asked", "lock"] {
+            assert!(!n.message.contains(word), "{word:?} in {}", n.message);
+        }
+        let mac = notice_on("macos", &failure, None);
+        assert!(mac.message.contains("If the keychain is locked, unlock it first"), "{}", mac.message);
+    }
+
+    #[test]
+    fn a_refused_file_is_named_at_every_step() {
+        let denied = || anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let port = PathBuf::from("/data/krnl.db.port");
+        let cases = [
+            (Step::Files(port.clone()), denied().context("saving the port in /data/krnl.db.port"), port.clone()),
+            (
+                Step::Key(PathBuf::from("/data/krnl.db")),
+                denied().context("looking for /data/krnl.db.key.cred"),
+                PathBuf::from("/data/krnl.db"),
+            ),
+            (
+                Step::Find(PathBuf::from("/links/krnl.db")),
+                denied().context("finding /links"),
+                PathBuf::from("/links/krnl.db"),
+            ),
+        ];
+        for (step, error, path) in cases {
+            let n = notice(&Failure { step, error }, None);
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
+            assert!(
+                n.message.contains(&format!("read or change {}, or the folder it is in", path.display())),
+                "{}",
+                n.message
+            );
+        }
     }
 
     #[test]
@@ -383,46 +571,73 @@ mod tests {
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't start");
     }
 
-    #[test]
-    fn the_wording_has_no_dashes_or_code_names() {
+    /// One failure of each kind the dialog tells apart, as krnl-store, krnl-keys and the system word them.
+    fn every_kind() -> Vec<Failure> {
         let db = PathBuf::from("/data/krnl.db");
         let io = |kind| anyhow::Error::from(std::io::Error::from(kind));
         let sqlite = |code| anyhow::Error::from(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
-        let failures = [
+        let key = |error| Failure { step: Step::Key(db.clone()), error };
+        vec![
             Failure { step: Step::Open(db.clone()), error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") },
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
-            Failure { step: Step::Files(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
-            Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
-            Failure { step: Step::Key(db.clone()), error: anyhow!("locked") },
             Failure {
-                step: Step::Key(db.clone()),
-                error: anyhow!("the database already exists, but its key is not in the OS keychain"),
+                step: Step::Find(PathBuf::from("/nowhere/krnl.db")),
+                error: io(std::io::ErrorKind::NotFound).context("finding /nowhere"),
             },
             Failure {
-                step: Step::Key(db.clone()),
-                error: anyhow!("no session bus: none here").context(
-                    "the database already exists, its key is not in the systemd credential, and the OS keychain \
-                     can't be reached",
+                step: Step::Files(db.clone()),
+                error: anyhow!(
+                    "/data/krnl.db is empty, but its write-ahead log holds 4120 bytes. SQLite would delete that log \
+                     on opening the empty file, so KRNL OS won't open it: put the database and its log back together."
                 ),
             },
+            Failure { step: Step::Files(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
+            Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
+            key(anyhow!("locked")),
+            key(anyhow!("the database already exists, but its key is not in the OS keychain")),
+            key(anyhow!("no session bus: none here").context(
+                "the database already exists, its key is not in the systemd credential, and the OS keychain can't \
+                 be reached",
+            )),
+            key(anyhow!("systemd-creds could not decrypt /data/krnl.db.key.cred: Failed to decrypt.")
+                .context("reading the database key from the systemd credential")),
+            key(anyhow!(
+                "systemd-creds could not encrypt the key (a user's credentials need systemd 256 or newer): no"
+            )
+            .context("saving the database key in the systemd credential")
+            .context(
+                "there is no OS keychain (no session bus: none here), so the key went to the systemd credential, \
+                     which failed",
+            )),
             Failure::from(anyhow!("anything")),
-        ];
-        let mut titles = Vec::new();
-        for failure in &failures {
-            let n = notice(failure, Some(Path::new("/logs/startup.log")));
-            for text in [&n.title, &n.message] {
-                assert!(!text.contains(['\u{2014}', '\u{2013}']), "a dash in {text:?}");
-                assert!(!text.contains("::") && !text.contains("Error"), "code words in {text:?}");
-                // The key store may be locked; the database is encrypted, never locked.
-                assert!(!text.contains("locked with") && !text.contains("unlock your"), "lock words in {text:?}");
-                assert!(!text.contains("send"), "an errand in {text:?}");
+        ]
+    }
+
+    #[test]
+    fn the_wording_has_no_dashes_or_code_names() {
+        let failures = every_kind();
+        for os in ["linux", "macos", "windows"] {
+            let mut titles = Vec::new();
+            for failure in &failures {
+                let n = notice_on(os, failure, Some(Path::new("/logs/startup.log")));
+                for text in [&n.title, &n.message] {
+                    assert!(!text.contains(['\u{2014}', '\u{2013}']), "a dash in {text:?}");
+                    assert!(!text.contains("::") && !text.contains("Error"), "code words in {text:?}");
+                    assert!(!text.contains("SQLite") && !text.contains("write-ahead"), "code words in {text:?}");
+                    // The key store may be locked; the database is encrypted, never locked.
+                    assert!(!text.contains("locked with") && !text.contains("unlock your"), "lock words in {text:?}");
+                    assert!(!text.contains("send"), "an errand in {text:?}");
+                }
+                assert!(!n.title.ends_with('.'), "{}", n.title);
+                // Only a failure nobody can name may go away by trying again.
+                let generic = matches!(failure.step, Step::Other);
+                assert_eq!(n.message.contains("try once more"), generic, "{os}: {}", n.message);
+                titles.push(n.title);
             }
-            assert!(!n.title.ends_with('.'), "{}", n.title);
-            titles.push(n.title);
+            titles.sort();
+            titles.dedup();
+            assert_eq!(titles.len(), failures.len(), "{os}: two failures share a title: {titles:?}");
         }
-        titles.sort();
-        titles.dedup();
-        assert_eq!(titles.len(), failures.len(), "two failures share a title: {titles:?}");
     }
 
     #[test]

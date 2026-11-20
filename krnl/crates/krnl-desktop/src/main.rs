@@ -105,14 +105,14 @@ struct Opened {
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
 fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
-    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Files(given.to_owned()));
+    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Find(given.to_owned()));
     // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
     let db = found(given)?;
     // The lock comes first: two launches at once must not both make a key.
     let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
     // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
     let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
-        Some(LinkLock(DbLock::take(given).at(Step::Lock(db.clone()))?))
+        Some(LinkLock(DbLock::take(given).at(Step::Lock(given.to_owned()))?))
     } else {
         None
     };
@@ -205,19 +205,27 @@ impl Core {
 }
 
 impl Drop for Core {
+    /// Runs only when a start fails: a core that started is kept in Tauri's state until the process
+    /// exits, and the system lets go of its lock then. Here a task busy with the database gets a moment
+    /// to finish, so the database is closed rather than cut off mid-write when the failed app exits. One
+    /// that takes longer is left to run.
     fn drop(&mut self) {
-        // A task busy with the database gets a moment to finish, so the database is closed rather than
-        // cut off mid-write when the process ends. One that takes longer is left to run.
-        if let Some(runtime) = self.0.take() {
+        let Some(runtime) = self.0.take() else { return };
+        // The wait blocks the thread, which tokio refuses inside async code: there it lets go at once.
+        let in_async = tokio::runtime::Handle::try_current().is_ok();
+        if in_async {
+            runtime.shutdown_background();
+        } else {
             runtime.shutdown_timeout(std::time::Duration::from_secs(5));
         }
+        debug_assert!(!in_async, "the core was dropped inside async code, so its tasks had no moment to finish");
     }
 }
 
 /// Listen on the port this database used last time, so the window keeps its origin and with it
 /// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
 /// when that port is taken does it move to a new one, and remember that.
-async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
+async fn listen(app: &Arc<App>, db: &Path) -> Result<u16, Failure> {
     let mut name = db.as_os_str().to_owned();
     name.push(".port");
     let file = PathBuf::from(name);
@@ -232,7 +240,9 @@ async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
     // The server task runs until the core stops (`Core`); its handle is not needed.
     let (port, _task) = served;
     if last != Some(port) {
-        std::fs::write(&file, port.to_string()).with_context(|| format!("saving the port in {}", file.display()))?;
+        std::fs::write(&file, port.to_string())
+            .with_context(|| format!("saving the port in {}", file.display()))
+            .at(Step::Files(file.clone()))?;
     }
     Ok(port)
 }
@@ -250,7 +260,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
-        let report = krnl_import::import(&store, Path::new(&file), &email)?;
+        let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
         print!("{report}");
         tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
     }
@@ -430,7 +440,12 @@ mod tests {
         drop(open(&db, 3).unwrap());
         let n = refused(&db, 4);
         assert_eq!(n.title, "The key on this computer doesn't open your database");
-        assert!(n.message.contains("Nothing in it has been changed"), "{}", n.message);
+        assert!(
+            n.message.contains("KRNL OS can't open this copy here, and nothing in it has been changed"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("To start again, move the database to another folder"), "{}", n.message);
     }
 
     #[test]
@@ -439,6 +454,15 @@ mod tests {
         let failure =
             open_database(&db, &KeySource::Hex("not hex".into()), Instant::now()).err().expect("opened without a key");
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't get your database key");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the core was dropped inside async code")]
+    fn the_core_is_never_dropped_inside_async_code() {
+        let core = Core::start().unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        outer.block_on(async move { drop(core) });
     }
 
     /// Names the database `keyless_launch` opens.
@@ -486,9 +510,26 @@ mod tests {
         let (_dir, db) = temp_db("lone-log");
         std::fs::write(&db, "").unwrap();
         std::fs::write(db.with_file_name("krnl.db-wal"), "pages").unwrap();
-        let n = refused(&db, 5);
-        assert_eq!(n.title, "KRNL OS couldn't start");
-        assert!(n.message.contains("write-ahead log"), "{}", n.message);
+        let failure = open(&db, 5).err().expect("opened an empty file beside a log");
+        let n = notice(&failure, Some(Path::new("/logs/startup.log")));
+        assert_eq!(n.title, "Your database is incomplete");
+        assert!(n.message.contains("next to it whose names start with \"krnl.db\""), "{}", n.message);
+        assert!(!n.message.contains("SQLite") && !n.message.contains("try once more"), "{}", n.message);
+    }
+
+    #[test]
+    fn a_database_in_a_folder_that_isnt_there_says_so() {
+        let dir = Scratch::new("no-folder");
+        let db = dir.path().join("not-there").join("krnl.db");
+        let n = refused(&db, 9);
+        assert_eq!(n.title, "The folder for your database isn't there");
+        let folder = dir.path().join("not-there");
+        assert!(
+            n.message.contains(&format!("a database in {}, and there is no such folder", folder.display())),
+            "{}",
+            n.message
+        );
+        assert!(!n.message.contains("try once more"), "{}", n.message);
     }
 
     #[cfg(unix)]
@@ -500,9 +541,32 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
         if kept_out("a_database_the_account_cant_read_says_so", std::fs::File::open(&db)) {
             let n = refused(&db, 6);
-            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
             let real = krnl_keys::real_path(&db).unwrap();
             assert!(n.message.contains(&format!("change {}, or the folder it is in", real.display())), "{}", n.message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_folder_the_account_cant_change_names_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("link-folder");
+        let (real, links) = (dir.path().join("real"), dir.path().join("links"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        drop(open(&real.join("krnl.db"), 10).unwrap());
+        let link = links.join("krnl.db");
+        std::os::unix::fs::symlink(real.join("krnl.db"), &link).unwrap();
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The link's own lock is made beside it, in the folder the account can't change.
+        if kept_out(
+            "a_link_whose_folder_the_account_cant_change_names_the_link",
+            std::fs::File::create(links.join("probe")),
+        ) {
+            let n = refused(&link, 10);
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", link.display())), "{}", n.message);
         }
     }
 
@@ -517,7 +581,7 @@ mod tests {
         if kept_out("a_folder_the_account_cant_open_says_so", std::fs::read_dir(&closed)) {
             let db = closed.join("krnl.db");
             let n = refused(&db, 8);
-            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
             assert!(n.message.contains(&format!("change {}, or the folder it is in", db.display())), "{}", n.message);
         }
     }
