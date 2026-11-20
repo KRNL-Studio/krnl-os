@@ -43,7 +43,7 @@ after(async () => {
 
 async function openToolbar(t, width, layout = '') {
   const table = layout === 'table';
-  const page = await browser.newPage({ viewport: { width, height: 850 } });
+  const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: layout === 'agents' });
   t.after(() => page.close());
   const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
   let added = false;
@@ -133,4 +133,28 @@ test('at phone width list properties show names and can scroll sideways', async 
   await page.mouse.wheel(400, 0);
   await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test('both device run limit checkboxes extend their tap targets past the visible squares', async (t) => {
+  const page = await openToolbar(t, 390, 'agents');
+  await page.locator('details > summary').click();
+  await expect(page.locator('details')).toHaveAttribute('open', '');
+  for (const name of ['Priya on Studio', 'Priya can message your running sessions on Studio']) {
+    const checkbox = page.locator(`[data-slot="checkbox"][aria-label="${name}"]`);
+    await checkbox.scrollIntoViewIfNeeded();
+    const target = await checkbox.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const area = getComputedStyle(element, '::after');
+      return {
+        width: rect.width - parseFloat(area.left) - parseFloat(area.right),
+        height: rect.height - parseFloat(area.top) - parseFloat(area.bottom),
+        x: rect.x + rect.width / 2,
+        y: rect.y - 5,
+      };
+    });
+    expect(target.width).toBeGreaterThanOrEqual(24);
+    expect(target.height).toBeGreaterThanOrEqual(24);
+    await page.touchscreen.tap(target.x, target.y);
+    await expect(checkbox).toHaveAttribute('aria-checked', 'true');
+  }
 });

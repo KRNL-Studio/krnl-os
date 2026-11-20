@@ -6,12 +6,15 @@ import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePag
 import { BlockNoteRender } from '../../src/docs/BlockNoteRender';
 import { atlasDocumentSchema, DatabaseBlockContext } from '../../src/docs/databaseBlock';
 import { ThemeProvider } from '../../src/lib/theme';
+import { DeviceRunLimits } from '../../src/agents/DeviceRunLimits';
+import type { ComponentProps } from 'react';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
 const table = new URLSearchParams(location.search).has('table');
 const doc = new URLSearchParams(location.search).has('doc');
 const list = new URLSearchParams(location.search).has('properties');
+const agents = new URLSearchParams(location.search).has('agents');
 const database = {
   _id: 'database',
   workspaceId: 'workspace',
@@ -28,18 +31,28 @@ const view = {
   type: table ? 'table' : 'list',
   config: table || list ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
-const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
+const workspace = { workspace: { _id: 'workspace' }, me: { _id: 'me', role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
 const editor = doc ? BlockNoteEditor.create({
   schema: atlasDocumentSchema,
   initialContent: [{ type: 'paragraph', content: 'Database notes' }, { type: 'databaseView' }],
 }) : undefined;
+const device = {
+  keyId: 'device',
+  label: 'Studio',
+  access: { used: 0, limit: null },
+  usage: [],
+  settings: { allowed: [], push: [], dailyLimit: 10, overrides: [] },
+} as ComponentProps<typeof DeviceRunLimits>['device'];
+const members = [{ member: { _id: 'second', kind: 'human', name: 'Priya' } }] as ComponentProps<typeof DeviceRunLimits>['members'];
 
 createRoot(document.getElementById('root')!).render(
   <ConvexProvider client={client}>
     <MemoryRouter>
       <WorkspaceContext value={workspace}>
-        {editor ? (
+        {agents ? (
+          <DeviceRunLimits device={device} members={members} />
+        ) : editor ? (
           <ThemeProvider>
             <DatabaseBlockContext.Provider value={{ docId: 'doc' as never, workspaceId: database.workspaceId, editable: true }}>
               <BlockNoteRender editor={editor} editable projectId={null} onInsertLink={() => {}} linkPickerOpen={false} />
