@@ -9,8 +9,6 @@
 //! ASCII, its `\s` is Unicode white space, and its `i` flag folds ASCII letters only. Each matcher
 //! says why backtracking finds nothing it misses.
 
-#![cfg_attr(not(test), allow(dead_code, reason = "the GitHub functions (G2 to G5) call these as they land"))]
-
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

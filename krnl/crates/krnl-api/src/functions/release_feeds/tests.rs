@@ -1,8 +1,9 @@
-//! hub/convex/releaseFeeds.test.ts. The App's webhook is not in the core yet (G5), so a change GitHub sends is the
-//! digest lib/github.ts makes of the test's payload, handed to `forward_to_releases` as the webhook hands it, or a
-//! row put in the queue as the tests put one. what changed? is a route table that answers as the tests' stubbed
-//! `fetch` does.
+//! hub/convex/releaseFeeds.test.ts. A change GitHub sends goes through the App's webhook (`Feeds::webhook`) as the
+//! tests' `send` posts it, or, in the tests ported before the webhook was in the core, is the digest lib/github.ts makes
+//! of the test's payload, handed to `forward_to_releases` as the webhook hands it, or a row put in the queue as the tests
+//! put one. what changed? is a route table that answers as the tests' stubbed `fetch` does.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
@@ -12,6 +13,7 @@ use krnl_store::Order;
 use serde_json::{json, Value};
 
 use super::{answered, begin, forward, forward_to_releases, sweep, Answer, Begun};
+use crate::functions::github_http::tests::{delivery, webhook, SECRET};
 use crate::functions::github_store::sending;
 use crate::functions::js::{date_parse, js_len, js_number};
 use crate::functions::keys::sha256;
@@ -65,6 +67,8 @@ struct Feeds {
     repo: String,
     reply: Arc<Mutex<Value>>,
     routes: Arc<Routes>,
+    /// The deliveries posted so far, which name the next one. TS: releaseFeeds.test.ts:112 `n`
+    deliveries: Cell<u32>,
 }
 
 impl Feeds {
@@ -91,7 +95,7 @@ impl Feeds {
                 .on(&format!("POST {ORIGIN}/api/integration/krnl"), standin(reply.clone()))
                 .on(&format!("POST {OTHER}/api/integration/krnl"), standin(reply.clone())),
         );
-        let f = Feeds { w, editor, outsider, project, repo: String::new(), reply, routes };
+        let f = Feeds { w, editor, outsider, project, repo: String::new(), reply, routes, deliveries: Cell::new(0) };
         f.env(ORIGIN, true);
         f.w.ok(
             &f.w.owner,
@@ -110,7 +114,7 @@ impl Feeds {
     /// WHAT_CHANGED_ORIGINS, and WHAT_CHANGED_ENCRYPTION_KEY unless `key` is false.
     fn env(&self, origins: &str, key: bool) {
         let sealing = STANDARD.encode([8u8; 32]);
-        let mut vars = vec![("WHAT_CHANGED_ORIGINS", origins)];
+        let mut vars = vec![("GITHUB_WEBHOOK_SECRET", SECRET), ("WHAT_CHANGED_ORIGINS", origins)];
         if key {
             vars.push(("WHAT_CHANGED_ENCRYPTION_KEY", sealing.as_str()));
         }
@@ -129,6 +133,16 @@ impl Feeds {
 
     fn reply(&self, reply: Value) {
         *self.reply.lock().unwrap() = reply;
+    }
+
+    /// A delivery GitHub signs and posts through the webhook, `payload` over the installation and krnl/tool, and every
+    /// job it left due, run. TS: releaseFeeds.test.ts:113-126 (send)
+    fn webhook(&self, event: &str, payload: Value) {
+        self.deliveries.set(self.deliveries.get() + 1);
+        let body = delivery(INSTALLATION, &repo_sent(), &payload);
+        let delivery = format!("d-{}", self.deliveries.get());
+        assert_eq!(webhook(&self.w.app, event, &delivery, SECRET, &body).status, 200);
+        self.finish();
     }
 
     /// The change GitHub sent, handed on as the webhook hands it, and every job it left due, run.
@@ -341,6 +355,47 @@ impl Feeds {
             json!({ "target": { "kind": "project", "id": self.project }, "confirm": "Tool" }),
         )
     }
+}
+
+/// releaseFeeds.test.ts:15 REPO, as GitHub names it in a delivery.
+fn repo_sent() -> Value {
+    json!({ "id": REPO, "full_name": "krnl/tool", "default_branch": "main", "private": true })
+}
+
+/// `payload` with `repository` in place of REPO: `{ ...payload, repository }`.
+fn from(mut payload: Value, repository: Value) -> Value {
+    payload["repository"] = repository;
+    payload
+}
+
+/// releaseFeeds.test.ts:176-192 `merged({ number })`, as GitHub sends it.
+fn merged_payload(number: i64) -> Value {
+    json!({
+        "action": "closed",
+        "pull_request": {
+            "number": number, "title": "Faster search", "body": "Search answers in under a second.",
+            "html_url": format!("https://github.com/krnl/tool/pull/{number}"), "user": { "login": "priya" },
+            "head": { "ref": "tool-1-search", "sha": "aaa" }, "draft": false, "merged": true,
+            "merged_at": "2026-10-10T10:00:00Z", "merge_commit_sha": format!("squash{number}"), "state": "closed",
+            "updated_at": "2026-10-10T10:00:00Z",
+        },
+    })
+}
+
+/// releaseFeeds.test.ts:193-202 `push(ref, count)`, as GitHub sends it, with each commit's message `message(i)`.
+fn push_payload(to: &str, count: usize, message: impl Fn(usize) -> String) -> Value {
+    let commits: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({ "id": format!("sha{i}"), "message": message(i),
+                "url": format!("https://github.com/krnl/tool/commit/sha{i}"), "timestamp": "2026-10-10T10:00:00Z",
+                "author": { "username": "priya" } })
+        })
+        .collect();
+    json!({ "ref": to, "commits": commits })
+}
+
+fn pushed(to: &str, count: usize) -> Value {
+    push_payload(to, count, |i| format!("Change {i}"))
 }
 
 fn said(result: AppResult<Value>) -> String {
@@ -627,11 +682,10 @@ fn a_project_is_not_deleted_while_a_change_may_still_be_on_its_way_to_what_chang
     assert!(f.w.app.store.read(|r| r.get(Table::Projects, &f.project)).unwrap().is_none());
 }
 
-// TS: hub/convex/releaseFeeds.test.ts:500-530. The `webhook` removal (installation_repositories) is the App's
-// webhook, not in the core yet (G5); it drops the repository as `repository` does here.
+// TS: hub/convex/releaseFeeds.test.ts:500-530
 #[test]
 fn each_try_of_a_change_holds_until_what_changed_answers_that_one_whatever_removes_its_feed() {
-    for removal in ["off", "repository"] {
+    for removal in ["off", "repository", "webhook"] {
         let f = Feeds::new(&format!("feeds-holds-{removal}"));
         f.choose("pulls").unwrap();
         let queue_id = f.waiting();
@@ -640,8 +694,15 @@ fn each_try_of_a_change_holds_until_what_changed_answers_that_one_whatever_remov
         let second = f.begun(&queue_id);
         if removal == "off" {
             f.choose("off").unwrap();
-        } else {
+        }
+        if removal == "repository" {
             f.write(|w| crate::functions::github_store::drop_repo(w, &f.repo));
+        }
+        if removal == "webhook" {
+            f.webhook(
+                "installation_repositories",
+                json!({ "action": "removed", "repositories_removed": [{ "id": REPO, "full_name": "krnl/tool" }] }),
+            );
         }
         assert!(f.rows(Table::ReleaseFeeds).is_empty(), "{removal}");
         // Each try, and a hold for the waiting change that went with its feed.
@@ -1085,13 +1146,122 @@ fn a_try_lost_with_the_server_that_ran_it_is_sent_again_by_the_sweep_and_one_sti
     assert_eq!(f.sweep(), json!(0));
 }
 
-// TS: hub/convex/releaseFeeds.test.ts:1108-1127, through the producer the App's webhook calls (`forward_to_releases`):
-// the webhook itself is G5's.
+// TS: hub/convex/releaseFeeds.test.ts:925-936
+#[test]
+fn a_push_with_no_default_branch_reads_the_one_this_installation_saved_for_a_project_still_here() {
+    let f = Feeds::new("feeds-saved-branch");
+    // The first row for the repository is a project being deleted, whose branch is no longer kept current.
+    let old = f.w.ok(&f.w.owner, "projects:create", json!({ "workspaceId": f.w.ws, "name": "Old" }));
+    let old = old.as_str().unwrap();
+    f.w.patch(Table::GithubRepos, &f.repo, json!({ "projectId": old, "defaultBranch": "master" }));
+    f.w.patch(Table::Projects, old, json!({ "status": "archived", "deletingAt": js_number(now_ms()) }));
+    f.choose_for("pushes", &f.repo_row(&f.project, REPO)).unwrap();
+    let mut unnamed = repo_sent();
+    unnamed.as_object_mut().unwrap().remove("default_branch");
+    f.webhook("push", from(pushed("refs/heads/main", 1), unnamed));
+    assert_eq!(f.sent().len(), 1);
+}
+
+// TS: hub/convex/releaseFeeds.test.ts:938-952
+#[test]
+fn a_rename_reaches_the_repository_row_of_a_project_still_here_past_fifty_being_deleted() {
+    let f = Feeds::new("feeds-rename-past-fifty");
+    let old = f.w.ok(&f.w.owner, "projects:create", json!({ "workspaceId": f.w.ws, "name": "Old" }));
+    let old = old.as_str().unwrap();
+    f.w.patch(Table::GithubRepos, &f.repo, json!({ "projectId": old }));
+    f.w.patch(Table::Projects, old, json!({ "status": "archived", "deletingAt": js_number(now_ms()) }));
+    for _ in 0..49 {
+        f.repo_row(old, REPO);
+    }
+    f.choose_for("pushes", &f.repo_row(&f.project, REPO)).unwrap();
+    let mut trunk = repo_sent();
+    trunk["default_branch"] = json!("trunk");
+    f.webhook("push", from(pushed("refs/heads/trunk", 1), trunk.clone()));
+    trunk.as_object_mut().unwrap().remove("default_branch");
+    f.webhook("push", from(pushed("refs/heads/trunk", 2), trunk));
+    assert_eq!(f.sent().len(), 2);
+}
+
+// TS: hub/convex/releaseFeeds.test.ts:954-1001
+#[test]
+fn an_edited_or_deleted_release_leaves_a_project_being_deleted_alone() {
+    let f = Feeds::new("feeds-release-deleting");
+    let old = f.w.ok(&f.w.owner, "projects:create", json!({ "workspaceId": f.w.ws, "name": "Old" }));
+    let old = old.as_str().unwrap();
+    let entry = |project: &str| {
+        f.w.put(
+            Table::ChangelogEntries,
+            json!({ "workspaceId": f.w.ws, "projectId": project, "repoId": REPO, "repo": "krnl/tool", "releaseId": 42,
+                "tag": "v1.0", "name": "First", "notes": "", "url": "https://github.com/krnl/tool/releases/v1.0",
+                "prerelease": false, "publishedAt": 1, "issueIds": [] }),
+        )
+    };
+    let live = entry(&f.project);
+    let going = entry(old);
+    f.w.patch(Table::Projects, old, json!({ "status": "archived", "deletingAt": js_number(now_ms()) }));
+    let release = |action: &str| {
+        json!({ "action": action, "release": { "id": 42, "tag_name": "v1.0.1", "name": "Renamed", "body": "New notes",
+            "html_url": "https://github.com/krnl/tool/releases/v1.0.1", "author": { "login": "priya" },
+            "prerelease": false, "draft": false, "published_at": "2026-10-02T00:00:00Z" } })
+    };
+    f.webhook("release", release("edited"));
+    let tags = || {
+        [&live, &going].map(|id| {
+            let entry = f.w.app.store.read(|r| r.get(Table::ChangelogEntries, id)).unwrap();
+            entry.map_or(Value::Null, |e| e["tag"].clone())
+        })
+    };
+    assert_eq!(tags(), [json!("v1.0.1"), json!("v1.0")]);
+    f.webhook("release", release("deleted"));
+    assert_eq!(tags(), [Value::Null, json!("v1.0")]);
+}
+
+// TS: hub/convex/releaseFeeds.test.ts:1084-1094
+#[test]
+fn a_merged_pull_request_carries_the_commit_it_left_on_the_default_branch_and_nothing_else_goes_to_what_changed() {
+    let f = Feeds::new("feeds-merge-sha");
+    f.choose("pulls").unwrap();
+    f.choose("pushes").unwrap();
+    f.choose("pulls").unwrap();
+    f.webhook("pull_request", merged_payload(12));
+    let capture = &f.sent()[0]["args"]["capture"];
+    assert_eq!(
+        (&capture["event"], &capture["pull"]["number"], &capture["pull"]["mergeSha"]),
+        (&json!("pull"), &json!(12), &json!("squash12"))
+    );
+    f.choose("off").unwrap();
+    f.w.ok(&f.w.owner, "github:unlinkRepo", json!({ "id": f.repo }));
+    f.finish();
+    let commands: Vec<Value> = f
+        .routes
+        .seen()
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.text()).unwrap()["command"].clone())
+        .filter(|c| c != "products.list" && c != "workspace.get")
+        .collect();
+    assert_eq!(commands, [json!("github.capture")]);
+}
+
+// TS: hub/convex/releaseFeeds.test.ts:1096-1106
+#[test]
+fn pushes_follow_the_default_branch_github_names_in_the_delivery_so_a_rename_is_followed_at_once() {
+    let f = Feeds::new("feeds-follow-rename");
+    f.choose("pushes").unwrap();
+    let mut renamed = repo_sent();
+    renamed["default_branch"] = json!("trunk");
+    f.webhook("push", from(pushed("refs/heads/main", 1), renamed.clone()));
+    assert!(f.sent().is_empty());
+    f.webhook("push", from(pushed("refs/heads/trunk", 1), renamed));
+    assert_eq!(f.sent().len(), 1);
+    assert_eq!(f.repo0()["defaultBranch"], "trunk");
+}
+
+// TS: hub/convex/releaseFeeds.test.ts:1108-1127
 #[test]
 fn a_push_too_big_for_what_changed_has_its_messages_shortened_and_one_as_big_as_github_sends_says_so() {
     let f = Feeds::new("feeds-big-push");
     f.choose("pushes").unwrap();
-    f.send(push_to(Some("main"), "main", 100, |_| "\u{1F600}".repeat(2500)));
+    f.webhook("push", push_payload("refs/heads/main", 100, |_| "\u{1F600}".repeat(2500)));
     let capture = f.sent()[0]["args"]["capture"].clone();
     assert!(krnl_mcp::js_text(&capture).len() <= 200 * 1024);
     let commits = capture["commits"].as_array().unwrap();
@@ -1101,14 +1271,14 @@ fn a_push_too_big_for_what_changed_has_its_messages_shortened_and_one_as_big_as_
         assert!(js_len(c["message"].as_str().unwrap()) > 100);
     }
 
-    f.send(push("main", 2048));
+    f.webhook("push", pushed("refs/heads/main", 2048));
     let sent = f.sent();
     assert_eq!(
         (&sent[1]["args"]["capture"]["dropped"], &sent[1]["args"]["capture"]["capped"]),
         (&json!(1948), &json!(true))
     );
     assert_eq!(sent[1]["args"]["capture"]["commits"].as_array().unwrap().len(), 100);
-    f.send(push("main", 2047));
+    f.webhook("push", pushed("refs/heads/main", 2047));
     assert!(f.sent()[2]["args"]["capture"].get("capped").is_none());
 }
 

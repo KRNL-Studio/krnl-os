@@ -227,6 +227,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             agent: d.agent,
             args: d.args,
             grant_token_hash: d.grant_token_hash,
+            mcp_token_hash: None,
         };
         return Ok(match super::database_sheets::call(&ActionCtx::new(app, Some(&nobody)), &req) {
             Ok(v) => Reply::Result(v),
@@ -249,7 +250,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
         let nobody = nobody();
-        let by = super::github_actions::Caller {
+        let by = super::agent_caller::Caller {
             token_hash: token_hash.to_owned(),
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),
@@ -264,7 +265,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
         let nobody = nobody();
-        let by = super::what_changed::Caller {
+        let by = super::agent_caller::Caller {
             token_hash: token_hash.to_owned(),
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),
@@ -618,11 +619,22 @@ impl Connections {
                 })
                 .await;
         }
-        // NOT PORTED: a person's Google Sheets import, TS handler.ts:350 `databaseSheets:call` with
-        // `{ mcpTokenHash, args }` (databaseSheets.test.ts:283-321). The core has no databaseSheets:call yet,
-        // for an agent either.
+        // TS: hub/server/handler.ts:350
         if action == "db_import_sheet" {
-            return Err(person_error(AppError::Unported("databaseSheets:call")));
+            let token_hash = token_hash.to_owned();
+            return self
+                .person_action(move |ctx| {
+                    let args = Value::Object(args);
+                    let req = super::database_sheets::Request {
+                        token_hash: "",
+                        agent: "",
+                        args: &args,
+                        grant_token_hash: None,
+                        mcp_token_hash: Some(&token_hash),
+                    };
+                    super::database_sheets::call(ctx, &req)
+                })
+                .await;
         }
         if DOCS_TOOLS.contains(&action) {
             let (token_hash, action) = (token_hash.to_owned(), action.to_owned());

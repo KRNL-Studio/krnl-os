@@ -6,12 +6,11 @@
 use krnl_core::{AppError, AppResult, Table};
 use serde_json::{json, Map, Value};
 
-use super::links::{
-    agent_member, dispatch, enable_for, issue_capture, js_string, products_for, unlink_for, Caller, EnableArgs,
-};
+use super::links::{dispatch, enable_for, issue_capture, js_string, products_for, unlink_for, EnableArgs};
 use super::links_of;
 use crate::access::access;
 use crate::functions::agent_api::names::{issue_for, project_for};
+use crate::functions::agent_caller::{agent_member, Caller};
 use crate::functions::js::{js_len, js_trim, to_iso_string};
 use crate::functions::str_of;
 use crate::rpc::ActionCtx;

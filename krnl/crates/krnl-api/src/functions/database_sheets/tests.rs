@@ -1,5 +1,5 @@
-//! hub/convex/databaseSheets.test.ts:60-282. The sheet is answered from a route table, as the TS tests
-//! answer it with a stubbed `fetch`. The OAuth person case (:283) comes with the remote MCP lane (M4).
+//! hub/convex/databaseSheets.test.ts. The sheet is answered from a route table, as the TS tests answer it
+//! with a stubbed `fetch`.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -407,4 +407,47 @@ fn each_argument_is_refused_in_order_with_todays_words() {
         panic!()
     };
     assert_eq!((code.as_str(), message.as_str(), status), ("bad_request", "args must be an object", 400));
+}
+
+// TS: hub/convex/databaseSheets.test.ts:283-321
+#[test]
+fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_import() {
+    let f = fixture("sheets-oauth");
+    let member = f.w.first(Table::Members, &[("workspaceId", json!(f.s.ws)), ("kind", json!("human"))]).unwrap();
+    let grant = f.w.put(
+        Table::McpGrants,
+        json!({ "clientId": "test-client", "userId": member["userId"], "memberId": member["_id"],
+                "workspaceId": f.s.ws, "scope": "read", "resource": "https://atlas.test/api/mcp",
+                "createdAt": now_ms() }),
+    );
+    let token_hash = key_hash("test-oauth-token");
+    f.w.put(
+        Table::McpTokens,
+        json!({ "tokenHash": token_hash, "grantId": grant, "kind": "access", "family": "test-family",
+                "expiresAt": now_ms() + 60_000.0 }),
+    );
+    let nobody = crate::functions::prosemirror::nobody();
+    let args = json!({ "database": f.database, "sheet_link": LINK, "key_property": "Name" });
+    let call = || {
+        let req = Request {
+            token_hash: "",
+            agent: "",
+            args: &args,
+            grant_token_hash: None,
+            mcp_token_hash: Some(&token_hash),
+        };
+        super::call(&ActionCtx::new(&f.w.app, Some(&nobody)), &req)
+    };
+    assert!(message(call().unwrap_err()).contains("write scope"));
+    assert_eq!(f.fetched(), 0);
+    f.w.patch(Table::McpGrants, &grant, json!({ "scope": "write" }));
+    matches(&call().unwrap(), json!({ "added": 2 }));
+    let revoked = grant.clone();
+    f.during(move |app| {
+        let patch = fields(json!({ "revokedAt": now_ms() }));
+        app.store.write(|w| w.patch(Table::McpGrants, &revoked, patch).map(|_| ())).unwrap();
+    });
+    f.set_csv("Name,Amount\nAcme,100");
+    assert!(message(call().unwrap_err()).contains("invalid or expired"));
+    assert_eq!(f.rows()[0]["values"]["amount"], json!(25));
 }

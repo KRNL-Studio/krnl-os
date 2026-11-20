@@ -1,7 +1,7 @@
 //! Moving issues to another project (KOB-52): hub/convex/issueBulk.test.ts's move cases, the agent API's issue_move
 //! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
-//! (projectKeys.test.ts). GitHub's links are put in the store as its webhook writes them; what a merge does after a
-//! move is the webhook's (G5), so those parts are left out.
+//! (projectKeys.test.ts). GitHub's links are put in the store as its webhook writes them; the parts that hand
+//! `github_ingest::ingest` a merge or a release after a move are not ported yet.
 
 use krnl_core::Table;
 use krnl_store::Doc;
@@ -286,7 +286,7 @@ fn a_held_issue_with_many_links_is_skipped_and_the_rest_still_move() {
 }
 
 // TS: hub/convex/issueBulk.test.ts:417-452 and :519-529. The pull requests' links are put in the store as the webhook
-// makes them on opening; what their merges and releases do after the move is the webhook's.
+// makes them on opening; what their merges and releases do after the move (:463-517) is not ported yet.
 #[test]
 fn a_pull_requests_link_goes_with_its_issue_where_the_new_project_is_connected_to_its_repository() {
     let m = Moves::new("move-links");

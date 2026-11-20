@@ -227,7 +227,7 @@ pub(crate) struct Principal {
 /// The address every OAuth grant is bound to, from the app's configuration (D7). Unconfigured, it throws,
 /// as mcpResource does, so a check that needs it fails rather than answering for some other address.
 /// TS: hub/server/mcpConfig.ts:64 mcpResource
-fn mcp_resource(app: &App) -> AppResult<String> {
+pub(crate) fn mcp_resource(app: &App) -> AppResult<String> {
     app.mcp.resource().map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
 }
 

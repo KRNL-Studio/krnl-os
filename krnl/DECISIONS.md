@@ -4,6 +4,23 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: an answer from GitHub in the wrong shape is a server error
+
+Decided by the KOB-187 coordinator during G5.
+
+Where `main` reads a field of what GitHub answered without checking it, an answer in the wrong shape makes
+it throw: a TypeError reading a field of something that is not an object, or a validator refusing a value of
+the wrong type in the step it is passed to. The caller gets "Server Error", or the setup page says the
+connection failed (`hub/convex/http.ts:252-254`). The core checks each field where it reads it and answers an
+internal error there instead (`shape` in `krnl/crates/krnl-api/src/functions/github_actions.rs`, `thrown` in
+`krnl/crates/krnl-api/src/functions/github_http.rs`), which the caller sees the same way.
+
+One place answers differently: the agent tool `github_repos`. On `main` it hands GitHub's list on with no
+validator on its result (`hub/convex/github.ts:866-869`), so a repository GitHub listed with no `id` or
+`full_name` comes back without `repo`, when it is the only one (sorting two such throws). The core refuses
+the whole list with an internal error. GitHub's API always gives both, so only an answer that breaks
+GitHub's own API can tell the two apart.
+
 ## 20 Nov 2026: MCP's address is the desktop's own loopback address
 
 Decided in the KOB-187 port plan (D7).
