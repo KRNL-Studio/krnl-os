@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: an imported attachment moves into storage without reserving any
+
+Decided by the orchestrator in the port plan of 20 Nov 2026 (D10, step 4 of the u12 review's design for
+KOB-181).
+
+On `main`, every way bytes become a stored file first reserves room for them: the workspace's quota
+(`hub/server/blobs.ts:248` `reserveQuota`) and the instance's ceiling (`:223` `reserveCeiling`), through
+`reserveStorage` (`:266`). A file that does not fit is refused. The hosted app has no move-in. In the
+native app, `files:moveIn` (`krnl/crates/krnl-api/src/functions/file_move_in.rs`) moves each attachment
+krnl-import kept aside into file storage and reserves nothing. Its bytes are on this device already, and
+they already count against the workspace's quota and the ceiling through `importedFiles`, so the move
+takes them from one counted place to another. A workspace over its quota after an import still gets
+every imported file moved in, and its next upload is refused, as on `main`.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.

@@ -476,6 +476,42 @@ pub fn reserve_storage(
     Ok(())
 }
 
+/// Moves the bytes of a file krnl-import kept aside (`importedFiles`) into `fileChunks` under `path`, a
+/// slice of `ATTACHMENT_CHUNK_BYTES` a chunk, and records it with the id and creation time it came with
+/// (file_move_in.rs). An empty file gets one empty chunk, as `put_bytes` writes it. Nothing is reserved:
+/// the bytes count for the workspace already, through `importedFiles` (D10).
+pub(crate) fn promote_imported(
+    w: &Write,
+    id: &str,
+    size: u64,
+    path: &str,
+    created: f64,
+    meta: krnl_store::Doc,
+) -> Result<()> {
+    if size == 0 {
+        put_bytes(w, path, &[])?;
+        return w.insert_moved(Table::Storage, id, created, meta);
+    }
+    let mut stmt = w.conn().prepare_cached(
+        "insert into fileChunks (id, n, bytes) select ?1, ?2, substr(content, ?3, ?4) from importedFiles where id = ?5",
+    )?;
+    let mut at = 0u64;
+    let mut n = 0i64;
+    loop {
+        let length = (size - at).min(ATTACHMENT_CHUNK_BYTES as u64);
+        anyhow::ensure!(
+            stmt.execute(params![path, n, i64::try_from(at + 1)?, i64::try_from(length)?, id])? == 1,
+            "Imported bytes disappeared"
+        );
+        at += length;
+        if at == size {
+            break;
+        }
+        n += 1;
+    }
+    w.insert_moved(Table::Storage, id, created, meta)
+}
+
 // TS: hub/server/blobs.ts:125
 pub fn put_bytes(w: &Write, key: &str, bytes: &[u8]) -> Result<()> {
     let mut stmt = w.conn().prepare_cached("insert into fileChunks (id, n, bytes) values (?1, ?2, ?3)")?;
