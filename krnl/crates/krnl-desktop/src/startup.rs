@@ -10,13 +10,17 @@
 //!
 //! A launch by a test or a script has nobody to answer a dialog, so it gets none (`shows_dialog`): the
 //! failure goes to stderr and the app ends at once, still with code 1 and the log entry.
+//!
+//! A start can fail once windows are open. The failure closes them, and from then on the app ends
+//! only through the dialog or its system's own Quit, and with code 1 either way (`on_event`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use krnl_store::rusqlite::ErrorCode;
 use krnl_store::{ALREADY_OPEN, WRITTEN_BY_NEWER};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
@@ -246,10 +250,21 @@ fn plan(failure: &Failure, log: Option<&Path>, args: &[String], no_dialog: Optio
     Plan { stderr, dialog }
 }
 
+/// The exit code of an app whose start failed, however it then ends.
+const EXIT_CODE: i32 = 1;
+
+/// Set once start-up has failed.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Logs `failure` and writes it to stderr, then tells the person in a dialog and ends the app with
 /// exit code 1 once they have answered it, or, with no one to answer (`shows_dialog`), ends it at once.
 /// Returns either way: the event loop runs on to show the dialog, or to exit.
 pub fn fail(handle: &AppHandle, failure: Failure) {
+    FAILED.store(true, Ordering::SeqCst);
+    // A window opened before the failure would be left on a core that has stopped.
+    for window in handle.webview_windows().into_values() {
+        let _ = window.destroy();
+    }
     // Writes to stderr are let fail (a closed pipe, say): what matters is that the app goes on to say so
     // in the dialog and exit.
     let entry = log_entry(&failure, &handle.package_info().version.to_string());
@@ -264,7 +279,7 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
     let plan = plan(&failure, log.as_deref(), &args, std::env::var("KRNL_NO_DIALOG").ok().as_deref());
     let _ = std::io::stderr().write_all(plan.stderr.as_bytes());
     let Some(notice) = plan.dialog else {
-        handle.exit(1);
+        handle.exit(EXIT_CODE);
         return;
     };
     let exit = handle.clone();
@@ -274,7 +289,30 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
         .title(notice.title)
         .kind(MessageDialogKind::Error)
         .buttons(MessageDialogButtons::Ok)
-        .show(move |_| exit.exit(1));
+        .show(move |_| exit.exit(EXIT_CODE));
+}
+
+/// The run loop's events. Once start-up has failed, the last window closing (`fail` closes them) no
+/// longer ends the app, and whatever does end it, the dialog's answer or a Mac's Quit (which has the
+/// system end the process with 0 once the loop is done), ends it with `EXIT_CODE`.
+pub fn on_event(handle: &AppHandle, event: &RunEvent) {
+    if !FAILED.load(Ordering::SeqCst) {
+        return;
+    }
+    match event {
+        RunEvent::ExitRequested { code, api, .. } if keeps_running(*code) => api.prevent_exit(),
+        RunEvent::Exit => {
+            handle.cleanup_before_exit();
+            std::process::exit(EXIT_CODE);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a failed app asked to exit with `code` keeps running: Tauri asks with no code when the
+/// last window has closed, and with one when the app asks (`AppHandle::exit`).
+fn keeps_running(code: Option<i32>) -> bool {
+    code.is_none()
 }
 
 #[cfg(test)]
@@ -434,6 +472,13 @@ mod tests {
         assert_eq!(person.dialog, Some(dialog_text(notice(&failure, log), MESSAGE_IS_A_FORMAT)));
         let script = plan(&failure, log, &args(&["krnl-desktop"]), Some("1"));
         assert_eq!(script, Plan { stderr: person.stderr, dialog: None });
+    }
+
+    #[test]
+    fn a_failed_app_ends_only_when_asked_and_with_code_one() {
+        assert!(keeps_running(None), "the last window closing ended it");
+        assert!(!keeps_running(Some(EXIT_CODE)), "the dialog's answer did not end it");
+        assert_eq!(EXIT_CODE, 1);
     }
 
     fn args(list: &[&str]) -> Vec<String> {

@@ -184,6 +184,36 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
     Ok(())
 }
 
+/// The core's own async runtime, so a start that fails once the core is serving can stop it: dropping
+/// this ends its tasks (the server, the scheduler), which lets go of the database, its lock and the
+/// port. On Tauri's runtime they would run on until the process ends.
+struct Core(Option<tokio::runtime::Runtime>);
+
+impl Core {
+    fn start() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("krnl-core")
+            .build()
+            .context("starting the core's threads")?;
+        Ok(Core(Some(runtime)))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // A task busy with the database gets a moment to finish, so the database is closed rather than
+        // cut off mid-write when the process ends. One that takes longer is left to run.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+}
+
 /// Listen on the port this database used last time, so the window keeps its origin and with it
 /// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
 /// when that port is taken does it move to a new one, and remember that.
@@ -199,10 +229,10 @@ async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
         },
         None => krnl_api::serve(app.clone(), 0).await?,
     };
-    // The server task runs for the life of the process; its handle is not needed.
+    // The server task runs until the core stops (`Core`); its handle is not needed.
     let (port, _task) = served;
     if last != Some(port) {
-        std::fs::write(&file, port.to_string())?;
+        std::fs::write(&file, port.to_string()).with_context(|| format!("saving the port in {}", file.display()))?;
     }
     Ok(port)
 }
@@ -218,9 +248,6 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
     let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
-    if let Some(link) = link {
-        tauri_app.manage(link);
-    }
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email)?;
@@ -241,7 +268,8 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     app.started = started;
     native_auth::install(&mut app);
     let app = Arc::new(app);
-    let port = tauri::async_runtime::block_on(listen(&app, &db))?;
+    let core = Core::start()?;
+    let port = core.block_on(listen(&app, &db))?;
     let origin = format!("http://127.0.0.1:{port}");
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
@@ -250,7 +278,12 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     for n in 0..windows {
         open_window(&handle, n, &origin, &script, started)?;
     }
+    // Kept only now: a failure before this lets go of the core, the database and its locks.
     tauri_app.manage(app);
+    tauri_app.manage(core);
+    if let Some(link) = link {
+        tauri_app.manage(link);
+    }
     update::check_in_background(handle);
     Ok(())
 }
@@ -265,7 +298,7 @@ fn main() -> Result<()> {
         .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {
@@ -275,8 +308,9 @@ fn main() -> Result<()> {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .context("running the window")?;
+        .build(tauri::generate_context!())
+        .context("building the app")?;
+    app.run(|handle, event| startup::on_event(handle, &event));
     Ok(())
 }
 
