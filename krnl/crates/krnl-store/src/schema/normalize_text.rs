@@ -10,8 +10,20 @@ use super::{Migration, Schema};
 use crate::docs::strip_nul;
 
 pub(crate) const NAME: &str = "normalizeText/001-strip-nul";
+pub(crate) const SKIP_KEYS: &str = "normalizeText/002-skip-nul-keys";
 
-pub(super) static SCHEMA: Schema = Schema { migrations: &[Migration { name: NAME, sql: "" }], indexes: &[] };
+pub(super) static SCHEMA: Schema = Schema {
+    migrations: &[
+        Migration { name: NAME, sql: "" },
+        Migration {
+            name: SKIP_KEYS,
+            sql: "create table ignored_nul_ops (hlc text primary key) without rowid;
+                  create view merge_ops as select * from ops
+                    where not exists (select 1 from ignored_nul_ops where ignored_nul_ops.hlc = ops.hlc);",
+        },
+    ],
+    indexes: &[],
+};
 
 pub(crate) fn run(conn: &Connection) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;

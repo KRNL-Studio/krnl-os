@@ -445,7 +445,7 @@ impl<'c> Write<'c> {
     pub fn moved_in_already(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn
-            .prepare_cached("select 1 from ops where id = ?1 limit 1")?
+            .prepare_cached("select 1 from merge_ops where id = ?1 limit 1")?
             .query_row([id], |_| Ok(()))
             .optional()?
             .is_some())
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn nul_keys_refuse_mutations_and_received_changes_atomically() {
+    fn nul_keys_refuse_local_mutations_and_skip_received_operations() {
         let store = Store::open(&temp_db("docs-key-refusal"), &[13u8; 32]).unwrap();
         let id = store.write(|w| w.insert(Table::Messages, obj(json!({"body":"before"})))).unwrap();
         let before = stored(&store, Table::Messages, &id);
@@ -1089,12 +1089,7 @@ mod tests {
                 field: field.into(),
                 value: Some(value),
             };
-            assert!(store
-                .write(|w| {
-                    w.patch(Table::Messages, &id, obj(json!({"body":"staged"})))?;
-                    w.apply(std::slice::from_ref(&op))
-                })
-                .is_err());
+            assert_eq!(store.write(|w| w.apply(std::slice::from_ref(&op))).unwrap(), 0);
             assert_eq!(stored(&store, Table::Messages, &id), before);
             assert!(store.read(|r| r.get(table, &op.id)).unwrap().is_none());
             assert_eq!(store.ops_since(0, 10000).unwrap(), log);

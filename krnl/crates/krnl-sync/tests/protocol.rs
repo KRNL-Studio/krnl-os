@@ -75,6 +75,59 @@ fn legacy_text_upgrade_matches_replay_and_keeps_signed_history() {
     assert_eq!(words(&a), words(&b));
 }
 
+#[test]
+fn legacy_nul_key_skips_one_operation_and_keeps_the_batch_chain() {
+    let mut a = owner("legacy-key");
+    let b = join_direct(&a, Role::Member, "replay-key");
+    let id =
+        a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "before", "description": "keep me"})))).unwrap();
+    send(&a, &b);
+    let hello = b.hello().unwrap();
+
+    let bad = json!({"nested": [{"bad\0key": 1}]});
+    a.store
+        .write(|w| {
+            w.patch(Table::Issues, &id, obj(json!({"title": "first"})))?;
+            w.patch(Table::Issues, &id, obj(json!({"description": "placeholder"})))?;
+            w.conn().execute("update ops set value = ?1 where seq = (select max(seq) from ops)", [bad.to_string()])?;
+            w.patch(Table::Issues, &id, obj(json!({"status": "third"})))?;
+            let legacy = json!({"title": "first", "description": bad, "status": "third"});
+            w.conn().execute("update issues set doc = ?2 where id = ?1", [&id, &legacy.to_string()])?;
+            w.conn().execute_batch(
+                "delete from migrations where name = 'normalizeText/002-skip-nul-keys';
+                 drop view merge_ops;
+                 drop table ignored_nul_ops;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+    a.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"priority": 2})))).unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+    let original = a.pack_for(&hello).unwrap();
+    assert_eq!(original.batches.len(), 2);
+    let history = a.store.ops_since(0, 100_000).unwrap();
+    a.close();
+    a.reopen();
+
+    let mut later = original.clone();
+    later.batches.remove(0);
+    let waiting = b.receive(&later).unwrap();
+    assert_eq!((waiting.batches, waiting.not_yet), (0, 1), "{waiting:?}");
+    let report = b.receive(&original).unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!((report.batches, report.rows_changed, report.not_yet), (2, 3, 0), "{report:?}");
+    assert_eq!(b.receive(&original).unwrap().rows_changed, 0);
+    assert_eq!(b.pack_for(&hello).unwrap().batches, original.batches);
+    assert_eq!(a.store.ops_since(0, 100_000).unwrap(), history);
+    let replayed = issue(&b, &id).unwrap();
+    assert_eq!(replayed["title"], "first");
+    assert_eq!(replayed["description"], "keep me");
+    assert_eq!(replayed["status"], "third");
+    assert_eq!(replayed["priority"], 2);
+    assert_eq!(issue(&a, &id).unwrap(), replayed);
+}
+
 /// Changed batches are refused, gaps wait, and receiving the same batches twice changes nothing.
 #[test]
 fn batches_arriving_out_of_order_twice_or_changed_in_transit() {

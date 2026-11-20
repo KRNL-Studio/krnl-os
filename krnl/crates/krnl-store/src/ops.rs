@@ -8,13 +8,15 @@
 //! tombstone falls among the row's changes, the row is gone, and a change that arrives after it never
 //! brings the row back.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Context, Result};
 use krnl_core::{Hlc, Table};
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::docs::{check_key, refuse_nul, strip_nul};
+use crate::docs::{check_key, refuse_nul, strip_nul, Doc};
 use crate::{track, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
@@ -38,6 +40,86 @@ pub fn key_field(field: &str, key: &str) -> String {
 fn per_key_field(table: Table, field: &str) -> Option<&str> {
     let whole = field.split_once('.').map_or(field, |(f, _)| f);
     merged_per_key(table, whole).then_some(whole)
+}
+
+fn has_nul_key(field: &str, value: Option<&Value>) -> bool {
+    check_key(field).is_err() || value.is_some_and(|v| refuse_nul(v, false).is_err())
+}
+
+/// Exclude legacy changes with NUL keys from merges. Restore their affected fields from the
+/// remaining history while leaving the original log available for sealing or forwarding.
+pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
+    let mut affected: BTreeMap<(u32, String), BTreeSet<String>> = BTreeMap::new();
+    let mut candidates = conn.prepare(
+        "select hlc, tbl, id, field, value from ops where instr(field, char(0)) > 0 or instr(value, ?1) > 0",
+    )?;
+    let mut candidates = candidates.query([r"\u0000"])?;
+    let mut ignore = conn.prepare("insert into ignored_nul_ops (hlc) values (?1)")?;
+    while let Some(row) = candidates.next()? {
+        let field: String = row.get(3)?;
+        let value: Option<String> = row.get(4)?;
+        let value = value.as_deref().map(serde_json::from_str).transpose()?;
+        if has_nul_key(&field, value.as_ref()) {
+            ignore.execute([row.get::<_, String>(0)?])?;
+            let number = row.get(1)?;
+            let Some(table) = Table::from_number(number) else { continue };
+            let field = per_key_field(table, &field).map(str::to_owned).unwrap_or(field);
+            affected.entry((number, row.get(2)?)).or_default().insert(field);
+        }
+    }
+    for ((number, id), fields) in affected {
+        let table = Table::from_number(number).expect("affected table was checked");
+        let name = table.name();
+        let existing: Option<(f64, String)> = conn
+            .query_row(&format!("select created, doc from {name} where id = ?1"), [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((mut created, body)) = existing else { continue };
+        // An edit can arrive before its row's creation. If the rejected edit was all we saw,
+        // replay would not have materialized a placeholder row.
+        if created == 0.0
+            && !conn
+                .query_row("select exists(select 1 from merge_ops where id = ?1)", [&id], |r| r.get::<_, bool>(0))?
+        {
+            conn.execute(&format!("delete from {name} where id = ?1"), [&id])?;
+            continue;
+        }
+        let mut doc: Doc = serde_json::from_str(&body)?;
+        for field in fields {
+            if field == TOMBSTONE {
+                continue;
+            }
+            let value = if merged_per_key(table, &field) {
+                settled_per_key(conn, &id, &field)?
+            } else {
+                let encoded: Option<String> = conn
+                    .prepare_cached(
+                        "select value from merge_ops where id = ?1 and field = ?2 order by hlc desc limit 1",
+                    )?
+                    .query_row([&id, &field], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                encoded.as_deref().map(serde_json::from_str).transpose()?
+            };
+            if field == "_creationTime" {
+                created = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                continue;
+            }
+            match value {
+                Some(mut v) => {
+                    strip_nul(&mut v);
+                    doc.insert(field, v);
+                }
+                None => {
+                    doc.remove(&field);
+                }
+            }
+        }
+        conn.execute(
+            &format!("update {name} set doc = ?2, created = ?3 where id = ?1"),
+            params![id, serde_json::to_string(&doc)?, created],
+        )?;
+    }
+    Ok(())
 }
 
 /// One field set (or removed, when `value` is None) on one row. Written as JSON, a removal leaves
@@ -79,17 +161,14 @@ impl<'c> Write<'c> {
 
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
-        // Validate before staging any received change. The raw log stays as received.
-        for op in ops {
-            check_key(&op.field)?;
-            if let Some(value) = &op.value {
-                refuse_nul(value, false)?;
-            }
-        }
         let mut changed = 0;
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
             self.store.clock.lock().unwrap().observe(hlc);
+            // Leave the signed batch intact. This operation never enters the materialized merge.
+            if has_nul_key(&op.field, op.value.as_ref()) {
+                continue;
+            }
             // A change to a local table never comes from another device; one that claims to is dropped.
             let Some(table) = Table::from_number(op.table).filter(|t| !t.is_local()) else { continue };
             // Already here (sent twice, or came back by another path).
@@ -103,12 +182,12 @@ impl<'c> Write<'c> {
             }
             let gone: Option<i64> = self
                 .conn
-                .prepare_cached("select 1 from ops where id = ?1 and field = ?2 limit 1")?
+                .prepare_cached("select 1 from merge_ops where id = ?1 and field = ?2 limit 1")?
                 .query_row([&op.id, TOMBSTONE], |r| r.get(0))
                 .optional()?;
             let newest: Option<String> = self
                 .conn
-                .prepare_cached("select max(hlc) from ops where id = ?1 and field = ?2")?
+                .prepare_cached("select max(hlc) from merge_ops where id = ?1 and field = ?2")?
                 .query_row([&op.id, &op.field], |r| r.get(0))?;
             // Kept even when it changes nothing here, so it is not applied twice and sync passes it on.
             self.log(&hlc, table, &op.id, &op.field, op.value.as_ref())?;
@@ -136,57 +215,8 @@ impl<'c> Write<'c> {
         Ok(changed)
     }
 
-    /// Set a field merged per key to what its logged changes make it, whatever order they came in.
-    /// Only a whole change to something that is not an object (a removal, say) clears the keys
-    /// before it. A whole change to an object sets the keys it holds and no others, so a device
-    /// that writes a cell before the row's other cells reach it never clears them. After the newest
-    /// clearing change, each key takes its newest change; with none, the field is what that
-    /// clearing change made it. Returns whether the row changed.
     fn settle_per_key(&self, table: Table, id: &str, field: &str) -> Result<bool> {
-        let lo = key_field(field, "");
-        // Every key's name sorts between `field.` and `field/`, so the change log's index finds them.
-        let hi = format!("{field}/");
-        let changes: Vec<(String, String, Option<String>)> = self
-            .conn
-            .prepare_cached(
-                "select hlc, field, value from ops where id = ?1 and (field = ?2 or (field >= ?3 and field < ?4))",
-            )?
-            .query_map(rusqlite::params![id, field, lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let parse = |v: &Option<String>| v.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
-        let changes: Vec<(&str, &str, Option<Value>)> =
-            changes.iter().map(|(hlc, f, v)| (hlc.as_str(), f.as_str(), parse(v))).collect();
-        let clearing = changes
-            .iter()
-            .filter(|(_, f, v)| *f == field && !matches!(v, Some(Value::Object(_))))
-            .max_by_key(|(hlc, _, _)| *hlc);
-        let since = clearing.map_or("", |(hlc, _, _)| *hlc);
-        // Each key's newest change after the clearing one: a change of the key itself, or a whole
-        // change to an object that holds it.
-        let mut keys: std::collections::BTreeMap<&str, (&str, Option<&Value>)> = Default::default();
-        let mut object = false;
-        for (hlc, f, v) in changes.iter().filter(|(hlc, _, _)| *hlc > since) {
-            let mut take = |key, v| {
-                if keys.get(key).is_none_or(|(h, _)| h < hlc) {
-                    keys.insert(key, (*hlc, v));
-                }
-            };
-            if let Some(key) = f.strip_prefix(lo.as_str()) {
-                object = true;
-                take(key, v.as_ref());
-            } else if let Some(Value::Object(cells)) = v {
-                object = true;
-                for (key, v) in cells {
-                    take(key.as_str(), Some(v));
-                }
-            }
-        }
-        let mut value = if object {
-            let cells = keys.into_iter().filter_map(|(key, (_, v))| Some((key.to_owned(), v?.clone()))).collect();
-            Some(Value::Object(cells))
-        } else {
-            clearing.and_then(|(_, _, v)| v.clone())
-        };
+        let mut value = settled_per_key(self.conn(), id, field)?;
         // Compared as set_field stores it.
         if let Some(value) = &mut value {
             strip_nul(value);
@@ -231,6 +261,58 @@ impl<'c> Write<'c> {
         let after = self.read_untracked(table, id)?;
         track::note_write(self, table, before.as_ref(), after.as_ref())
     }
+}
+
+/// Set a field merged per key to what its logged changes make it, whatever order they came in.
+/// Only a whole change to something that is not an object (a removal, say) clears the keys
+/// before it. A whole change to an object sets the keys it holds and no others, so a device
+/// that writes a cell before the row's other cells reach it never clears them. After the newest
+/// clearing change, each key takes its newest change; with none, the field is what that
+/// clearing change made it.
+fn settled_per_key(conn: &Connection, id: &str, field: &str) -> Result<Option<Value>> {
+    let lo = key_field(field, "");
+    // Every key's name sorts between `field.` and `field/`, so the change log's index finds them.
+    let hi = format!("{field}/");
+    let changes: Vec<(String, String, Option<String>)> = conn
+        .prepare_cached(
+            "select hlc, field, value from merge_ops where id = ?1 and (field = ?2 or (field >= ?3 and field < ?4))",
+        )?
+        .query_map(rusqlite::params![id, field, lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let parse = |v: &Option<String>| v.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
+    let changes: Vec<(&str, &str, Option<Value>)> =
+        changes.iter().map(|(hlc, f, v)| (hlc.as_str(), f.as_str(), parse(v))).collect();
+    let clearing = changes
+        .iter()
+        .filter(|(_, f, v)| *f == field && !matches!(v, Some(Value::Object(_))))
+        .max_by_key(|(hlc, _, _)| *hlc);
+    let since = clearing.map_or("", |(hlc, _, _)| *hlc);
+    // Each key's newest change after the clearing one: a change of the key itself, or a whole
+    // change to an object that holds it.
+    let mut keys: BTreeMap<&str, (&str, Option<&Value>)> = Default::default();
+    let mut object = false;
+    for (hlc, f, v) in changes.iter().filter(|(hlc, _, _)| *hlc > since) {
+        let mut take = |key, v| {
+            if keys.get(key).is_none_or(|(h, _)| h < hlc) {
+                keys.insert(key, (*hlc, v));
+            }
+        };
+        if let Some(key) = f.strip_prefix(lo.as_str()) {
+            object = true;
+            take(key, v.as_ref());
+        } else if let Some(Value::Object(cells)) = v {
+            object = true;
+            for (key, v) in cells {
+                take(key.as_str(), Some(v));
+            }
+        }
+    }
+    Ok(if object {
+        let cells = keys.into_iter().filter_map(|(key, (_, v))| Some((key.to_owned(), v?.clone()))).collect();
+        Some(Value::Object(cells))
+    } else {
+        clearing.and_then(|(_, _, v)| v.clone())
+    })
 }
 
 impl Store {
@@ -390,6 +472,52 @@ mod tests {
 
     fn row_values(store: &Store, id: &str) -> Option<Value> {
         store.read(|r| r.get(Table::DatabaseRows, id)).unwrap().unwrap().get("values").cloned()
+    }
+
+    #[test]
+    fn an_ignored_legacy_cell_does_not_return_on_the_next_merge() {
+        let path = temp_db("legacy-cell-key");
+        let key = [5u8; 32];
+        let a = Store::open(&path, &key).unwrap();
+        let b = Store::open(&temp_db("replay-cell-key"), &[6u8; 32]).unwrap();
+        let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"name": "good"}})))).unwrap();
+        let placeholder = krnl_core::new_id(Table::DatabaseRows);
+        a.write(|w| {
+            w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"name": "good", "other": "placeholder"}})))?;
+            w.conn()
+                .execute("update ops set field = ?1 where seq = (select max(seq) from ops)", ["values.bad\0key"])?;
+            let legacy = json!({"values": {"name": "good", "bad\0key": "placeholder"}});
+            w.conn().execute("update databaseRows set doc = ?2 where id = ?1", [&id, &legacy.to_string()])?;
+            w.conn().execute(
+                "insert into databaseRows (id, created, doc) values (?1, 0, ?2)",
+                [&placeholder, &json!({"values": {"bad\0key": "placeholder"}}).to_string()],
+            )?;
+            w.conn().execute(
+                "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, '\"placeholder\"')",
+                rusqlite::params![
+                    krnl_core::Hlc { millis: 2, counter: 0, device: 23 }.encode(),
+                    Table::DatabaseRows.number(),
+                    placeholder,
+                    "values.bad\0key"
+                ],
+            )?;
+            w.conn().execute_batch(
+                "delete from migrations where name = 'normalizeText/002-skip-nul-keys';
+                 drop view merge_ops;
+                 drop table ignored_nul_ops;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(a);
+        let a = Store::open(&path, &key).unwrap();
+        sync(&a, &b);
+        assert!(a.read(|r| r.get(Table::DatabaseRows, &placeholder)).unwrap().is_none());
+        assert_eq!(row_values(&a, &id), Some(json!({"name": "good"})));
+        assert_eq!(row_values(&a, &id), row_values(&b, &id));
+        b.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"name": "better"}})))).unwrap();
+        sync(&b, &a);
+        assert_eq!(row_values(&a, &id), Some(json!({"name": "better"})));
     }
 
     /// What a relation or computed refresh writes: the row's whole `values`, as this device holds
