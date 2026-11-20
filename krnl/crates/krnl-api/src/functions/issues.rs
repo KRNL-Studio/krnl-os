@@ -1381,7 +1381,8 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     doc.insert("creatorId", json!(str_of(me, "_id")));
     if let Some(d) = &a.description {
-        doc.insert("description", json!(js_slice(d, 50000)));
+        // TS: hub/convex/issues.ts:597 slices first; hub/server/engine/runtime.ts:100-104 strips NULs on write.
+        doc.insert("description", json!(js_slice(d, 50000).replace('\0', "")));
     }
     if let Some(d) = due {
         doc.insert("dueDate", json!(d));

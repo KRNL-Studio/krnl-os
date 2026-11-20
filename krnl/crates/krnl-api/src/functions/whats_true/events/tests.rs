@@ -187,6 +187,24 @@ async fn a_stale_support_doc_opens_one_docs_issue_a_repeat_is_answered_the_same_
     assert_eq!(f.send(&f.event("prd_1", "stale.cleared", json!({ "id": "stl_9" }))).await.1, moved_nothing);
 }
 
+// TS: hub/convex/whatsTrue.ts:642-645, issues.ts:597, hub/server/engine/runtime.ts:100-104.
+#[tokio::test]
+async fn an_event_description_is_truncated_before_nuls_are_removed() {
+    let f = Fx::new("wt-events-description", S1);
+    let prefix = "x".repeat(49_998);
+    let event = f.event(
+        "prd_1",
+        "stale.opened",
+        json!({ "id": "stl_1", "title": "Update Refunds", "body": format!("{prefix}\0!cut") }),
+    );
+    assert_eq!(f.send(&event).await.0, 200);
+    let issues = f.issues();
+    let description = issues[0]["description"].as_str().unwrap();
+    assert_eq!(description.len(), 49_999);
+    assert_eq!(description.strip_suffix('!').map(str::len), Some(prefix.len()));
+    assert!(!description.contains('\0'));
+}
+
 // TS: hub/convex/whatsTrue.test.ts:348-361.
 #[tokio::test]
 async fn a_legal_question_goes_to_a_person_who_may_approve_legal_docs_never_to_an_agent_and_a_dismissal_cancels_it() {
