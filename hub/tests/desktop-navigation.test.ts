@@ -1,0 +1,70 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, test, vi } from 'vitest';
+import { rememberDesktopPlace, restoreDesktopPlace, useSidebarBranch } from '../src/lib/desktopNavigation';
+
+const enterDesktop = () => Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
+const address = () => window.location.pathname + window.location.search + window.location.hash;
+const place = '/w/workspace/p/project/chat/channel?m=thread#reply';
+
+afterEach(() => {
+  Reflect.deleteProperty(window, '__KRNL_LOCAL__');
+  window.history.replaceState(null, '', '/');
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+test('a desktop launch at the root restores the workspace page with its search and fragment', () => {
+  enterDesktop();
+  rememberDesktopPlace(place);
+  restoreDesktopPlace();
+  expect(address()).toBe(place);
+});
+
+test('the saved place does not override a direct link or the hosted start', () => {
+  enterDesktop();
+  rememberDesktopPlace(place);
+  window.history.replaceState(null, '', '/w/workspace/inbox');
+  restoreDesktopPlace();
+  expect(address()).toBe('/w/workspace/inbox');
+  Reflect.deleteProperty(window, '__KRNL_LOCAL__');
+  window.history.replaceState(null, '', '/');
+  restoreDesktopPlace();
+  expect(address()).toBe('/');
+});
+
+test('only workspace paths on the same origin are restored', () => {
+  enterDesktop();
+  for (const path of ['//elsewhere.example/w/workspace/inbox', '/w/../connect/mcp']) {
+    rememberDesktopPlace(path);
+    restoreDesktopPlace();
+    expect(address()).toBe('/');
+  }
+});
+
+test.each(['project', 'folder'] as const)(
+  'a desktop %s keeps its open state when remounted away from it',
+  async (kind) => {
+    enterDesktop();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    function Branch() {
+      const [open, setOpen] = useSidebarBranch(kind, 'id', false);
+      return createElement('button', { 'onClick': () => setOpen(!open), 'aria-expanded': open });
+    }
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    try {
+      await act(() => root.render(createElement(Branch)));
+      expect(host.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
+      await act(() => host.querySelector('button')?.click());
+      await act(() => root.render(createElement(Branch, { key: 'reopened' })));
+      expect(host.querySelector('button')?.getAttribute('aria-expanded')).toBe('true');
+      await act(() => host.querySelector('button')?.click());
+      await act(() => root.render(createElement(Branch, { key: 'closed' })));
+      expect(host.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      await act(() => root.unmount());
+    }
+  },
+);

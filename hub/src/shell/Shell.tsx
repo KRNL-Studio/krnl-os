@@ -77,6 +77,7 @@ import { projectPages } from './projectPages';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
+import { rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -85,6 +86,12 @@ export function Shell() {
   const data = useQuery(api.workspaces.get, { workspaceId: workspaceId as Id<'workspaces'> });
   const visit = useMutation(api.workspaces.visit);
   const navigate = useNavigate();
+  const { pathname, search, hash } = useLocation();
+  const activeWorkspace = data?.workspace._id;
+
+  useEffect(() => {
+    if (activeWorkspace) rememberDesktopPlace(pathname + search + hash);
+  }, [activeWorkspace, pathname, search, hash]);
 
   useEffect(() => {
     if (data) void visit({ workspaceId: data.workspace._id }).catch(() => {});
@@ -302,10 +309,7 @@ function ProjectItem({
   const { pathname } = useLocation();
   const root = `${base}/p/${project._id}`;
   const here = pathname.startsWith(root);
-  const [open, setOpen] = useState(here);
-  useEffect(() => {
-    if (here) setOpen(true);
-  }, [here]);
+  const [open, setOpen] = useSidebarBranch('project', project._id, here);
   const tabs = projectPages(root, perms);
   // Dropping something on the project takes it out of its folder.
   const drop = useDropInto(project._id, null);

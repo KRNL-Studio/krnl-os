@@ -188,7 +188,7 @@ function SignedIn() {
   );
 }
 
-/** Open where you left off, or on the welcome screen with no workspace yet. */
+/** Open the last workspace, or the welcome screen with no workspace yet. */
 function Home() {
   const me = useQuery(api.users.me);
   const mine = useQuery(api.workspaces.mine);
