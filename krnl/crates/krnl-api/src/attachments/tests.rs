@@ -487,6 +487,47 @@ async fn pending_reservations_compete_with_board_uploads_and_concurrent_starts()
     assert_eq!(finish(&w.app, &s).await.status, 200);
 }
 
+// TS: hub/server/files-r2.test.ts:152,174 for a workspace moved in from today's app: the files the
+// importer kept aside count once, toward its quota and the ceiling, as their `_storage` rows do there.
+#[tokio::test]
+async fn kept_imported_files_count_once_toward_the_quota_and_the_ceiling() {
+    // A kept file as krnl-import keeps one: its row in `importedRows`, its bytes in `importedFiles`. Its
+    // size stands for bytes the test does not write.
+    let keep = |w: &World, workspace: &str, size: u64| {
+        w.app
+            .store
+            .write(|tx| {
+                let doc = json!({"size":size,"workspaceId":workspace}).to_string();
+                tx.conn().execute("insert into importedRows(id,tbl,created,doc,workspaceId) values('kept','_storage',1,?1,?2)", params![doc, workspace])?;
+                tx.conn().execute("insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values('kept',?1,'image/png',?2,'',x'00')", params![workspace, size])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let w = World::new("attachment-imported-quota");
+    let d = doc(&w);
+    keep(&w, &w.ws, crate::storage::WORKSPACE_QUOTA_BYTES - 100);
+    let s = start(&w.app, &d, &[1; 60]).await;
+    assert_eq!(
+        start_request(&w.app, &start_body(&d, &[2; 41])).await.error(),
+        (413, "This workspace has used its 5 GB of file storage. Delete some files to upload more.".into())
+    );
+    assert_eq!(chunk(&w.app, &s, 0, &[1; 60]).await.status, 200);
+    assert_eq!(finish(&w.app, &s).await.status, 200);
+    assert_eq!(start_request(&w.app, &start_body(&d, &[3; 40])).await.status, 200);
+
+    let w = World::new("attachment-imported-ceiling");
+    let d = doc(&w);
+    keep(&w, "foreign", crate::storage::STORAGE_CEILING_BYTES - 71);
+    let s = start(&w.app, &d, &[0; 71]).await;
+    assert_eq!(
+        start_request(&w.app, &start_body(&d, b"x")).await.error(),
+        (507, crate::storage::STORAGE_FULL.into())
+    );
+    assert_eq!(chunk(&w.app, &s, 0, &[0; 71]).await.status, 200);
+    assert_eq!(finish(&w.app, &s).await.status, 200);
+}
+
 // TS: hub/server/files.test.ts:395. Actual finish stages a file before attach_file's association cap.
 #[tokio::test]
 async fn failed_finish_rolls_back_bytes_metadata_claims_and_ops_but_keeps_staging_for_retry() {
