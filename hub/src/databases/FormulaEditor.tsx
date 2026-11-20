@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, ChevronRight } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
@@ -44,6 +44,8 @@ export function FormulaEditor({
     input?.focus();
   };
   const partial = formula.expression.match(/prop\(["']?([^"']*)$/)?.[1] ?? '';
+  // An empty expression is not wrong yet: the problem shows once something has been typed.
+  const error = formula.expression.trim() ? preview?.error : undefined;
   return (
     <div className="space-y-4">
       <div className="space-y-1.5">
@@ -68,18 +70,18 @@ export function FormulaEditor({
           id={`${errorId}-expr`}
           ref={editor}
           spellCheck={false}
-          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${preview?.error ? 'border-destructive' : 'border-input'}`}
+          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${error ? 'border-destructive' : 'border-input'}`}
           aria-label="Formula expression"
-          aria-invalid={!!preview?.error}
-          aria-describedby={preview?.error ? errorId : undefined}
+          aria-invalid={!!error}
+          aria-describedby={error ? errorId : undefined}
           maxLength={formulaLimits.length}
           value={formula.expression}
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
-        {preview?.error && (
+        {error && (
           <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
             <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-            <span className="min-w-0 break-words">{preview.error}</span>
+            <span className="min-w-0 break-words">{error}</span>
           </p>
         )}
       </div>
@@ -112,7 +114,13 @@ export function FormulaEditor({
         )}
       </div>
       <details className="group rounded-lg border p-3">
-        <summary className="cursor-pointer text-sm font-medium text-ink-700">Functions and syntax</summary>
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-ink-700 [&::-webkit-details-marker]:hidden">
+          <ChevronRight
+            aria-hidden
+            className="size-3.5 text-muted-foreground transition-transform group-open:rotate-90"
+          />
+          Functions and syntax
+        </summary>
         <p className="my-2 text-xs text-muted-foreground">
           Math: + − * / % ^. Comparisons: == != &gt; &gt;= &lt; &lt;=. Logic: and, or, not. Use parentheses to group
           expressions.

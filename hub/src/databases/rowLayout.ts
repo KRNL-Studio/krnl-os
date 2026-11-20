@@ -15,8 +15,8 @@ export const CHECK_GUTTER = 30;
 export const CHECK_SIZE = 14;
 export const NAME_COLUMN_WIDTH = 240;
 export const COLUMN_WIDTH = 160;
-/** Option pills inside a cell. */
-export const PILL_HEIGHT = 22;
+/** Option pills and relation chips inside a cell: Badge's height (h-5). */
+export const PILL_HEIGHT = 20;
 
 /** Where a title cell's hover controls sit, in pixels from the cell's left edge. */
 export function titleControls(width: number, menu: boolean) {

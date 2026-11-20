@@ -9,6 +9,7 @@ import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX } from '../../shared/databaseFormHtm
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Card } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
@@ -121,7 +122,10 @@ function FormBuilder({
   };
   return (
     <div className="space-y-5">
-      <Input aria-label="Form name" value={name} onChange={(e) => setName(e.target.value)} />
+      <div className="space-y-2">
+        <Label htmlFor="form-name">Form name</Label>
+        <Input id="form-name" value={name} onChange={(e) => setName(e.target.value)} />
+      </div>
       <fieldset className="space-y-3">
         <legend className="mb-2 text-sm font-medium">Questions</legend>
         {fields.length > 0 && (

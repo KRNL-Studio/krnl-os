@@ -183,10 +183,14 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
     setAddingView(false);
   };
   return (
-    // The phone's bottom bar is fixed over the page, so leave room under the last row.
-    <div className="flex min-w-0 flex-col max-md:pb-24">
+    // The phone's bottom bar is fixed over the page, so leave room under the last row. A table, gallery or
+    // list fills the work panel instead of scrolling with it (databases.css).
+    <div
+      className="db-page flex min-w-0 flex-col max-md:pb-24"
+      data-fill={view && ['table', 'gallery', 'list'].includes(view.type) ? '' : undefined}
+    >
       <PageHeader trail={databaseTrail(w, database)} />
-      <div className="min-w-0 px-4 pt-4 sm:px-6 sm:pt-5">
+      <div className="db-page-body min-w-0 px-4 pt-4 sm:px-6 sm:pt-5">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
             {database.icon ?? <Table2 />}

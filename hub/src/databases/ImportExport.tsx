@@ -12,6 +12,8 @@ import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
+import { plural } from '@/lib/selection';
+import { cn } from '@/lib/utils';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
@@ -109,7 +111,7 @@ function statusBody({
     return (
       <p className="text-sm" role="status">
         {earlier ? 'Last import: ' : ''}
-        {(job.added + job.updated).toLocaleString('en-IN')} rows imported
+        {plural(job.added + job.updated, 'row')} imported
         {job.updated
           ? ` (${job.updated.toLocaleString('en-IN')} updated, ${job.added.toLocaleString('en-IN')} new)`
           : ''}
@@ -289,7 +291,7 @@ export function ImportExport({
       const ended = await watchImport(backend, importId, setJob);
       if (ended.status === 'done') {
         imported(batchId);
-        toast.success(`${(ended.added + ended.updated).toLocaleString('en-IN')} rows imported`);
+        toast.success(`${plural(ended.added + ended.updated, 'row')} imported`);
       }
     } catch (error) {
       setNotice(error instanceof ImportProblem ? error.message : errorText(error));
@@ -570,7 +572,7 @@ export function ImportExport({
                     'Choose or drop a CSV file'
                   )}
                 </span>
-                <span className={buttonVariants({ variant: 'outline', size: 'sm' })} aria-hidden>
+                <span className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'text-foreground')} aria-hidden>
                   {fileName ? 'Choose another file' : 'Choose file'}
                 </span>
                 <input
@@ -588,7 +590,7 @@ export function ImportExport({
             {parsed && (
               <>
                 <p className="text-sm text-muted-foreground">
-                  {parsed.records.length.toLocaleString('en-IN')} rows · {parsed.headers.length} columns
+                  {plural(parsed.records.length, 'row')} · {plural(parsed.headers.length, 'column')}
                 </p>
                 <fieldset disabled={busy} className="space-y-3">
                   <Card variant="list">

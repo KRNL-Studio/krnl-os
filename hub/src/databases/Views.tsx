@@ -8,6 +8,7 @@ import {
   useSensors,
   useDroppable,
   useDraggable,
+  useDndContext,
   DragOverlay,
   closestCorners,
   type DragEndEvent,
@@ -27,7 +28,7 @@ import { Cell } from './Cell';
 import { nestedRows } from '../../shared/databaseHierarchy';
 import { SubitemToggle, RowMenu } from './Subitems';
 import { useRows } from './useRows';
-import { ChevronDown, ChevronRight, GripVertical, Plus } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, GripVertical, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Avatar } from '@/shell/Avatar';
@@ -77,15 +78,15 @@ export type ViewProps = {
   edit: (row: DatabaseRow, values: Values, order?: number) => void;
   open: (row: DatabaseRow) => void;
 };
-/** A card's properties: names in one column, values in the next, each pair on one line. */
+/** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
   return (
-    <div className="db-fields grid grid-cols-[5.5rem_minmax(0,1fr)] items-center gap-x-3 gap-y-1 text-xs">
+    <div className="db-fields grid grid-cols-[5.5rem_minmax(0,1fr)] items-start gap-x-3 gap-y-1 text-xs">
       {(only ?? props.properties)
         .filter((p) => p.type !== 'title')
         .map((p) => (
           <div key={p.id} className="contents">
-            <span className="truncate text-muted-foreground" title={p.name}>
+            <span className="db-field-label truncate text-muted-foreground" title={p.name}>
               {p.name}
             </span>
             <Cell
@@ -335,6 +336,10 @@ function BoardColumn({
   const [collapsed, setCollapsed] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const drop = useDroppable({ id: `column:${JSON.stringify([value, lane])}`, data: { column: value, lane } });
+  // The ring marks the column a card will land in, whether the pointer is over the column or over a card in it.
+  const target = useDndContext().over?.data.current as { column: CellValue; lane: CellValue } | undefined;
+  const landing =
+    drop.isOver || (!!target && JSON.stringify([target.column, target.lane]) === JSON.stringify([value, lane]));
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
@@ -346,7 +351,7 @@ function BoardColumn({
   return (
     <section
       ref={drop.setNodeRef}
-      className={`db-board-column w-72 shrink-0 rounded-xl bg-muted/60 p-2 ${drop.isOver ? 'ring-2 ring-ring' : ''}`}
+      className={`db-board-column w-72 shrink-0 rounded-xl bg-muted/60 p-2 ${landing ? 'ring-2 ring-ring' : ''}`}
     >
       <button
         className="w-full rounded-md px-1.5 py-1.5 text-left text-sm font-medium"
@@ -724,8 +729,15 @@ function Calendar(props: ViewProps) {
             </button>
           ))}
         </div>
-        <Button size="sm" variant="outline" onClick={() => move(-1)}>
-          Previous
+        {/* Today and the arrows, as on the timeline, so the bar fits one line on a phone. */}
+        <Button size="sm" variant="outline" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
+          Today
+        </Button>
+        <Button size="icon-sm" variant="ghost" aria-label="Previous" onClick={() => move(-1)}>
+          <ChevronLeft />
+        </Button>
+        <Button size="icon-sm" variant="ghost" aria-label="Next" onClick={() => move(1)}>
+          <ChevronRight />
         </Button>
         <span className="text-sm font-medium">
           {new Date(`${props.anchor}T00:00:00Z`).toLocaleDateString('en-IN', {
@@ -734,12 +746,6 @@ function Calendar(props: ViewProps) {
             timeZone: 'UTC',
           })}
         </span>
-        <Button size="sm" variant="outline" onClick={() => move(1)}>
-          Next
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
-          Today
-        </Button>
         <CalendarLegend props={props} />
       </div>
       <DndContext
@@ -805,7 +811,7 @@ export function OtherViews(props: ViewProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
   return (
-    <div className="db-controls">
+    <div className="db-controls db-view-rows">
       {props.type === 'calendar' && group && (
         <div className="mb-3">
           <GroupChips metadata={props.metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />

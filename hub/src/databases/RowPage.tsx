@@ -780,36 +780,36 @@ function CommentBox({
           _id: Id<'databaseComments'>;
           body: string;
           author: string;
+          by: string;
           _creationTime: number;
           canRemove: boolean;
-        }) => (
-          <article className="record-comment" key={c._id}>
-            <Avatar
-              name={c.author}
-              url={members.find((m) => m.name === c.author)?.url}
-              agent={members.find((m) => m.name === c.author)?.agent}
-              size={24}
-            />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">
-                {c.author}
-                <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
-              </p>
-              <div className="text-sm leading-5">
-                <Markdown body={c.body} />
+        }) => {
+          // The author is found by id, so two members with one name keep their own picture.
+          const who = members.find((m) => m.id === c.by);
+          return (
+            <article className="record-comment" key={c._id}>
+              <Avatar name={c.author} url={who?.url} agent={who?.agent} size={24} />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">
+                  {c.author}
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
+                </p>
+                <div className="text-sm leading-5">
+                  <Markdown body={c.body} />
+                </div>
+                {c.canRemove && (
+                  <button
+                    type="button"
+                    className="mt-1 text-xs text-muted-foreground hover:text-destructive"
+                    onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
+                  >
+                    Remove comment
+                  </button>
+                )}
               </div>
-              {c.canRemove && (
-                <button
-                  type="button"
-                  className="mt-1 text-xs text-muted-foreground hover:text-destructive"
-                  onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
-                >
-                  Remove comment
-                </button>
-              )}
-            </div>
-          </article>
-        ),
+            </article>
+          );
+        },
       )}
       {(previous.length > 0 || (comments && !comments.isDone)) && (
         <div className="flex gap-2">

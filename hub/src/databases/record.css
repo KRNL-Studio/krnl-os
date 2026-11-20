@@ -292,6 +292,19 @@
   margin-inline: -48px;
   min-height: 160px;
 }
+/* On a phone the editor keeps 12 pixels each side (index.css), so the notes start where the
+   properties do, in the peek as on the page. */
+@media (max-width: 767px) {
+  .record-peek .record-body {
+    margin-inline: -16px;
+  }
+}
+@media (max-width: 639px) {
+  .record-body,
+  .record-peek .record-body {
+    margin-inline: -12px;
+  }
+}
 
 .record-activity-item {
   display: flex;

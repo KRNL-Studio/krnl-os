@@ -8,6 +8,7 @@ import { automatic, type Values } from '../../shared/databases';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
 import { ChoiceSelect } from './ChoiceSelect';
@@ -16,7 +17,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Plus } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -98,8 +99,12 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
                 })
               }
             >
-              + Template
+              <Plus />
+              New template
             </Button>
+            {templates?.length === 0 && (
+              <p className="text-sm text-muted-foreground">No templates yet. New rows start blank.</p>
+            )}
             {!!templates?.length && (
               <Card variant="list" render={<ul />} aria-label="Templates">
                 {templates.map((t, i) => (
@@ -185,7 +190,10 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
   return (
     <div className="space-y-4 pb-6">
       <div className="px-5 space-y-3">
-        <Input aria-label="Template name" value={name} onChange={(e) => setName(e.target.value)} />
+        <div className="space-y-2">
+          <Label htmlFor="template-name">Template name</Label>
+          <Input id="template-name" value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
         <p className="text-xs text-muted-foreground">
           Text can include @today or @now. Date and person presets can follow the creator.
         </p>
@@ -194,7 +202,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           .map((p) => (
             <div key={p.id} className="flex flex-wrap items-center gap-3 min-h-9">
               <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-              <div className="flex-1 min-w-0 db-selected p-1">
+              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
                 <Cell
                   property={p}
                   value={values[p.id]}

@@ -3,11 +3,48 @@
   color: var(--foreground);
   touch-action: pan-x pan-y;
 }
-/* The grid, its "Showing" line and the page's foot fit the work panel when the view has no banner or chips. */
+/* A table, gallery or list fills the work panel from md up: the title, tabs, banner and chips take their
+   height and the rows take what is left, so the "Showing" line and the totals stay on screen. The other
+   views scroll with the page. */
+@media (min-width: 768px) {
+  .db-page[data-fill] {
+    height: var(--shell-h);
+  }
+  /* Only the rows give up height; the header, tabs, toolbars and footers keep theirs. */
+  .db-page[data-fill] > *,
+  .db-page[data-fill] > .db-page-body > *,
+  .db-page[data-fill] .db-database-toolbar > *,
+  .db-page[data-fill] .db-view-rows > *,
+  .db-page[data-fill] .db-table > * {
+    flex-shrink: 0;
+  }
+  .db-page[data-fill] .db-table,
+  .db-page[data-fill] .db-grid-frame {
+    flex: 0 1 auto;
+  }
+  .db-page[data-fill] > .db-page-body,
+  .db-page[data-fill] .db-database-toolbar,
+  .db-page[data-fill] .db-view-rows {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .db-page[data-fill] > .db-page-body {
+    padding-bottom: 16px;
+  }
+  .db-page[data-fill] .db-view-rows {
+    flex: 0 1 auto;
+  }
+  .db-page[data-fill] .db-card-scroll {
+    flex: 0 1 auto;
+  }
+}
+/* The scroller fills its frame; the frame takes the rows' height, or less when the panel is short. */
 .db-grid {
+  flex: 1 1 auto;
   overflow: auto;
-  max-height: calc(100dvh - 312px);
-  min-height: 240px;
+  min-height: 0;
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -206,11 +243,18 @@
 .db-cell-input:focus {
   border-color: var(--ring);
 }
+/* A linked row (RelationCell): a neutral chip, as the table's canvas paints it (CanvasRows.tsx), so its padding
+   belongs to the chip and its edge lines up with the values above and below it. */
 .db-option {
   border-radius: 4px;
   padding: 2px 6px;
   white-space: nowrap;
   font-size: 12px;
+  line-height: 16px;
+  background: var(--ink-100);
+}
+.db-option:hover {
+  background: var(--ink-200);
 }
 .db-grid-totals {
   position: sticky;
@@ -231,8 +275,13 @@
   white-space: nowrap;
   font-size: inherit;
 }
+/* One line: paragraphs run on inline, so a value cut at the edge ends in an ellipsis rather than a hard cut. */
 .db-inline-text p {
+  display: inline;
   margin: 0;
+}
+.db-inline-text p + p::before {
+  content: ' ';
 }
 /* The date editor is the popover itself: its edge and float shadow come from PopoverContent. */
 .db-date-editor {
@@ -285,9 +334,6 @@
   background: var(--background);
 }
 @media (max-width: 640px) {
-  .db-grid {
-    max-height: calc(100dvh - 300px);
-  }
   .db-cell-edit {
     opacity: 1;
   }
@@ -299,9 +345,14 @@
   }
 }
 .db-card-scroll {
-  max-height: calc(100dvh - 300px);
   min-height: 240px;
   overflow: auto;
+}
+/* On a phone the page scrolls as a whole, so the cards keep a screen's height of their own. */
+@media (max-width: 767px) {
+  .db-card-scroll {
+    max-height: calc(100dvh - 300px);
+  }
 }
 
 .db-timeline-toolbar {
@@ -343,21 +394,53 @@
   position: sticky;
   left: 0;
   z-index: 4;
+  flex: none;
   background: var(--background);
   overflow-x: auto;
   scrollbar-width: none;
   height: 100%;
   border-right: 1px solid var(--border);
 }
+/* An opaque gap after the pane, as wide as PANE_GAP in Timeline.tsx: bars and labels slide under
+   it, so they stop short of the pane's hairline. */
+.db-timeline-header:has(> .db-timeline-table),
+.db-timeline-row:has(> .db-timeline-table) {
+  display: flex;
+}
+.db-timeline-header:has(> .db-timeline-table)::after,
+.db-timeline-row:has(> .db-timeline-table)::after {
+  content: '';
+  position: sticky;
+  left: var(--timeline-pane);
+  z-index: 4;
+  flex: none;
+  width: 8px;
+  height: 100%;
+  background: var(--background);
+}
+.db-timeline-header:has(> .db-timeline-table)::after {
+  background: var(--muted);
+}
 .db-timeline-property {
   display: flex;
   align-items: center;
   height: 100%;
+  min-width: 0;
   padding: 0 8px;
   border-right: 1px solid var(--border);
   flex-shrink: 0;
   overflow: hidden;
   font-size: 12px;
+}
+/* A name or value that is too long for its column ends in an ellipsis (a row's name takes two lines first). */
+.db-timeline-property > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-timeline-header .db-timeline-property > * {
+  white-space: nowrap;
 }
 .db-timeline-tick {
   position: absolute;
@@ -380,6 +463,9 @@
 .db-timeline-lane button {
   position: sticky;
   left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 10px;
 }
 /* A bar is a quiet neutral with body text on it, the same in both themes; the row's own values say more. */
