@@ -6,7 +6,7 @@
   },
   "sources": {
     "hub/convex/boards.ts": "c0116b2eee89035df3c3013bdff48ffd1b8979dd02acf2b4ccf6c18ab18addcb",
-    "hub/convex/databases.ts": "652e83ff3c6260563df79462b63d760f8a6b8868bb6275a1ed0d42e34437195f",
+    "hub/convex/databases.ts": "684c8a6ae4cc7cabf3d2cb0ef9474dbda781c1c6b5ea9296090faf5616c2a6bc",
     "hub/convex/docs.ts": "278a57077df0e11acbfcd02058d0ccb788be3bd82717f98ca863caec1d4b0d1e",
     "hub/convex/filesAccess.ts": "f871502de4537158383e31be7c39538a5b3a8610e376a55f22dd409ca91607c1",
     "hub/convex/github.ts": "b7f7a59695238987f574927ec537987bf090d6a0afc2baa29d062df283f3fcfb",
@@ -21,7 +21,7 @@
     "hub/convex/lib/purge.ts": "26c4f99e239ab4262208aa07770eed97483bb475de3514af828ce088672f2ece",
     "hub/convex/releaseFeeds.ts": "9e02bd00aa9cb867a956d52419b92b76dda2f7e36dbdd9868cc8455bac3c9e42",
     "hub/convex/rooms.ts": "766b90d3f64f71961f37acb26ef9e75f312b72606e63bcc81db1577bada7834d",
-    "hub/convex/schema.ts": "c560fd20be152ffc2a2ccf29a0f821dd4a1002cf5a8b5f3a0365cc76ead7b95a",
+    "hub/convex/schema.ts": "1b20a63914db84208063cc8c5b5c5abe3feca35343f2f09aefbc0463548e96c3",
     "hub/convex/whatsTrue.ts": "35fcfc07f80ace50cb0e3afe7cf3c9d8652064a1e7810274a48e18ebccb98394",
     "hub/convex/workingRules.ts": "7d1d34190bef842babf3ad11b3e90da697c6f40cd217a601ca12573ca593049d",
     "hub/package-lock.json": "7c54d6ef7998e592a5e0fc519401c9b9939474be564cbeec4693d6fd8c93e3b8",
@@ -883,12 +883,6 @@
       "documentType": {
         "type": "object",
         "value": {
-          "importGroup": {
-            "fieldType": {
-              "type": "string"
-            },
-            "optional": true
-          },
           "workspaceId": {
             "fieldType": {
               "type": "id",
