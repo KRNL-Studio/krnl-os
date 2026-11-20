@@ -201,21 +201,13 @@ fn log_entry(failure: &Failure, version: &str) -> String {
     format!("{time} KRNL OS {version} could not start ({:?})\n{:?}\n\n", failure.step, failure.error)
 }
 
-/// Adds `entry` to `startup.log` in `folder`, making the folder if need be. The log's path, or `None`
-/// when it can't be written: start-up failing must still be told, whatever the disk does.
-fn write_log(folder: &Path, entry: &str) -> Option<PathBuf> {
+/// Adds `entry` to `startup.log` in `folder`, making the folder if need be, and gives the log's path.
+fn write_log(folder: &Path, entry: &str) -> std::io::Result<PathBuf> {
     let file = folder.join("startup.log");
-    let written = std::fs::create_dir_all(folder).and_then(|()| {
-        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
-        log.write_all(entry.as_bytes())
-    });
-    match written {
-        Ok(()) => Some(file),
-        Err(e) => {
-            tracing::warn!("could not write {}: {e}", file.display());
-            None
-        }
-    }
+    std::fs::create_dir_all(folder)?;
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
+    log.write_all(entry.as_bytes())?;
+    Ok(file)
 }
 
 /// Whether a start-up failure is told in a dialog, given the launch's arguments and its
@@ -225,19 +217,56 @@ fn shows_dialog(args: &[String], no_dialog: Option<&str>) -> bool {
     no_dialog != Some("1") && !args.iter().any(|a| a == "--smoke")
 }
 
+/// Whether the dialog's message is a printf format: rfd's GTK dialog (Linux and the BSDs) hands it to
+/// `gtk_message_dialog_format_secondary_text`. The title goes through "%s".
+const MESSAGE_IS_A_FORMAT: bool = cfg!(not(any(target_os = "macos", target_os = "windows")));
+
+/// `notice` as the dialog can take it. rfd's GTK dialog panics on a NUL in either text, and where the
+/// message is a printf format (`format`), a `%` in a path or an error would be read as a conversion.
+fn dialog_text(notice: Notice, format: bool) -> Notice {
+    let title = notice.title.replace('\0', "");
+    let message = notice.message.replace('\0', "");
+    let message = if format { message.replace('%', "%%") } else { message };
+    Notice { title, message }
+}
+
+/// What a failed start tells: the text for stderr, and the dialog when someone is there to answer it.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    stderr: String,
+    dialog: Option<Notice>,
+}
+
+/// What `failure` tells, given where its log entry went, and the launch's arguments and
+/// `KRNL_NO_DIALOG` (`shows_dialog`).
+fn plan(failure: &Failure, log: Option<&Path>, args: &[String], no_dialog: Option<&str>) -> Plan {
+    let notice = notice(failure, log);
+    let stderr = format!("{}\n\n{}\n\n{:?}\n", notice.title, notice.message, failure.error);
+    let dialog = shows_dialog(args, no_dialog).then(|| dialog_text(notice, MESSAGE_IS_A_FORMAT));
+    Plan { stderr, dialog }
+}
+
 /// Logs `failure` and writes it to stderr, then tells the person in a dialog and ends the app with
 /// exit code 1 once they have answered it, or, with no one to answer (`shows_dialog`), ends it at once.
 /// Returns either way: the event loop runs on to show the dialog, or to exit.
 pub fn fail(handle: &AppHandle, failure: Failure) {
+    // Writes to stderr are let fail (a closed pipe, say): what matters is that the app goes on to say so
+    // in the dialog and exit.
     let entry = log_entry(&failure, &handle.package_info().version.to_string());
-    let log = handle.path().app_log_dir().ok().and_then(|folder| write_log(&folder, &entry));
-    let notice = notice(&failure, log.as_deref());
-    eprintln!("{}\n\n{}\n\n{:?}", notice.title, notice.message, failure.error);
+    let log = handle.path().app_log_dir().ok().and_then(|folder| match write_log(&folder, &entry) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "could not write the start-up log in {}: {e}", folder.display());
+            None
+        }
+    });
     let args: Vec<String> = std::env::args().collect();
-    if !shows_dialog(&args, std::env::var("KRNL_NO_DIALOG").ok().as_deref()) {
+    let plan = plan(&failure, log.as_deref(), &args, std::env::var("KRNL_NO_DIALOG").ok().as_deref());
+    let _ = std::io::stderr().write_all(plan.stderr.as_bytes());
+    let Some(notice) = plan.dialog else {
         handle.exit(1);
         return;
-    }
+    };
     let exit = handle.clone();
     handle
         .dialog()
@@ -370,10 +399,41 @@ mod tests {
         assert!(entry.contains("KRNL OS 1.2.3 could not start"), "{entry}");
         assert!(entry.contains("opening /data/krnl.db") && entry.contains("newer KRNL OS (schema 4)"), "{entry}");
         assert!(entry.starts_with(|c: char| c.is_ascii_digit()), "no time first: {entry}");
-        let file = write_log(&dir, &entry).expect("the log is written, its folder made");
+        let file = write_log(&dir, &entry).expect("the log is not written, or its folder not made");
         write_log(&dir, "second\n").unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.starts_with(&entry) && text.ends_with("second\n"), "{text}");
+    }
+
+    #[test]
+    fn the_dialog_gets_its_text_as_written() {
+        let notice = || Notice { title: "100% \0full".into(), message: "/data/100%/krnl.db\0 %s %n".into() };
+        // GTK reads the message as a format and the title as an argument.
+        assert_eq!(
+            dialog_text(notice(), true),
+            Notice { title: "100% full".into(), message: "/data/100%%/krnl.db %%s %%n".into() }
+        );
+        assert_eq!(
+            dialog_text(notice(), false),
+            Notice { title: "100% full".into(), message: "/data/100%/krnl.db %s %n".into() }
+        );
+    }
+
+    #[test]
+    fn a_failed_start_tells_stderr_always_and_a_person_in_a_dialog() {
+        let failure = Failure::from(anyhow!("the disk is 100% full").context("opening /data"));
+        let log = Some(Path::new("/logs/startup.log"));
+        let told = notice(&failure, log);
+        let person = plan(&failure, log, &args(&["krnl-desktop"]), None);
+        assert_eq!(person.stderr, format!("{}\n\n{}\n\n{:?}\n", told.title, told.message, failure.error));
+        assert!(
+            person.stderr.contains("Caused by:") && person.stderr.contains("/logs/startup.log"),
+            "{}",
+            person.stderr
+        );
+        assert_eq!(person.dialog, Some(dialog_text(notice(&failure, log), MESSAGE_IS_A_FORMAT)));
+        let script = plan(&failure, log, &args(&["krnl-desktop"]), Some("1"));
+        assert_eq!(script, Plan { stderr: person.stderr, dialog: None });
     }
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -401,10 +461,10 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_cant_be_written_is_skipped() {
+    fn a_log_that_cant_be_written_is_an_error() {
         let scratch = Scratch::new("blocked");
         let blocked = scratch.path().join("a-file");
         std::fs::write(&blocked, "").unwrap();
-        assert_eq!(write_log(&blocked, "entry"), None);
+        assert!(write_log(&blocked, "entry").is_err());
     }
 }
