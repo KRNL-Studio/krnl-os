@@ -41,25 +41,35 @@ after(async () => {
   if (assets) await rm(assets, { recursive: true, force: true });
 });
 
-async function openToolbar(t, width) {
+async function openToolbar(t, width, table = false) {
   const page = await browser.newPage({ viewport: { width, height: 850 } });
   t.after(() => page.close());
+  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
+  let added = false;
+  const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1)) : [];
   await page.route('**/*', async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/rpc') {
       const results = route
         .request()
         .postDataJSON()
-        .calls.map(({ path: name }) => ({
-          status: 'success',
-          value: name === 'databases:view' ? { rows: [], total: 1, cursor: null, groups: [], aggregates: {} } : null,
-        }));
+        .calls.map(({ path: name }) => {
+          let value = null;
+          if (name === 'databases:view')
+            value = { rows, total: table ? 120 + Number(added) : 1, cursor: table ? 'more' : null, groups: [], aggregates: {} };
+          if (name === 'databases:rowsAdd') {
+            added = true;
+            value = { batchId: 'add', ids: ['row-121'] };
+          }
+          if (name === 'databases:row' && added) value = row(121);
+          return { status: 'success', value };
+        });
       return route.fulfill({ json: { results } });
     }
     const file = path.join(assets, pathname.startsWith('/assets/') ? pathname : entry);
     return route.fulfill({ path: file });
   });
-  await page.goto('https://krnl.test/toolbar');
+  await page.goto(`https://krnl.test/toolbar${table ? '?table' : ''}`);
   return page;
 }
 
@@ -89,4 +99,16 @@ test('the filter summary reads correctly when one row out of one matches', async
   const page = await openToolbar(t, 1100);
   await page.getByRole('button', { name: 'Filter', exact: true }).click();
   await expect(page.locator('.db-panel-foot')).toHaveText(/1 matching row out of 1/);
+});
+
+test('New scrolls to and edits a title past the currently loaded rows', async (t) => {
+  const page = await openToolbar(t, 1100, true);
+  const grid = page.getByRole('treegrid');
+  await expect(grid).toBeVisible();
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  const title = grid.getByRole('textbox', { name: 'Name' });
+  await expect(title).toBeFocused();
+  await expect(title).toBeInViewport();
+  await page.keyboard.type('New record');
+  await expect(title).toHaveValue('New record');
 });

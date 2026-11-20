@@ -100,6 +100,7 @@ export function RowContent({
   rowId,
   side = false,
   onOpenRow,
+  focusTitle = false,
 }: {
   data: RowData;
   rowId: Id<'databaseRows'>;
@@ -107,6 +108,7 @@ export function RowContent({
   side?: boolean;
   /** The peek passes this to step to another row without leaving the table. Without it, steps open the full page. */
   onOpenRow?: (rowId: Id<'databaseRows'>) => void;
+  focusTitle?: boolean;
 }) {
   const { database } = data;
   const databaseId = database._id;
@@ -299,6 +301,7 @@ export function RowContent({
       key={rowId}
       value={titleText}
       readOnly={!editable}
+      autoFocus={editable && focusTitle}
       onSave={(text) => {
         if (text !== titleText) void run(() => ({ [titleProperty.id]: text }));
       }}
@@ -419,10 +422,12 @@ export function RowContent({
 function RecordTitle({
   value,
   readOnly,
+  autoFocus,
   onSave,
 }: {
   value: string;
   readOnly: boolean;
+  autoFocus: boolean;
   onSave: (text: string) => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
@@ -433,6 +438,7 @@ function RecordTitle({
   return (
     <textarea
       ref={field}
+      autoFocus={autoFocus}
       aria-label="Row name"
       rows={1}
       defaultValue={value}

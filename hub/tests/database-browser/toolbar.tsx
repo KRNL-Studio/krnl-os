@@ -5,18 +5,19 @@ import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePag
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
+const table = new URLSearchParams(location.search).has('table');
 const database = {
   _id: 'database',
   workspaceId: 'workspace',
   name: 'Example',
-  rowCount: 1,
+  rowCount: table ? 120 : 1,
   properties: [{ id: 'title', name: 'Name', type: 'title' }],
 } as DatabaseData['database'];
 const view = {
   _id: 'view',
   name: 'List',
-  type: 'list',
-  config: { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
+  type: table ? 'table' : 'list',
+  config: table ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
 const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });

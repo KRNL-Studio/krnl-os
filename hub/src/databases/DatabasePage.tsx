@@ -794,8 +794,19 @@ export function DatabaseView({
     workspaceId: data.database.workspaceId,
   };
   const filtersOn = !!config.filters || !!search;
-  const newRow = useNewRow(databaseId, add, setLastBatch);
   const phone = useIsMobile();
+  const [newRowId, setNewRowId] = useState<Id<'databaseRows'>>();
+  const inlineTitle = view.type === 'table' && !phone && visible.some((property) => property.type === 'title');
+  const newRecord: DatabaseRow | null | undefined = useQuery(
+    api.databases.row,
+    newRowId && inlineTitle ? { databaseId, rowId: newRowId } : 'skip',
+  );
+  const newRow = useNewRow(databaseId, add, ({ batchId, ids }) => {
+    setLastBatch(batchId);
+    if (view.type !== 'table' || !ids[0]) return;
+    setNewRowId(ids[0]);
+    if (!inlineTitle) setPeekId(ids[0]);
+  });
   const draftRemoves = draft ? removedBySave(draft) : [];
   return (
     <>
@@ -944,7 +955,9 @@ export function DatabaseView({
               : undefined
           }
           trailing={
-            data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
+            data.canEdit && !embedded ? (
+              <TemplateMenu database={data.database} create={(template) => void newRow.create(template)} creating={newRow.pending} />
+            ) : undefined
           }
         />
         {data.canEdit && !embedded && (
@@ -1023,7 +1036,7 @@ export function DatabaseView({
                   Earlier rows
                 </Button>
               )}
-              {rows.metadata && rows.metadata.total === 0 ? (
+              {rows.metadata && rows.metadata.total === 0 && !newRecord ? (
                 <EmptyView
                   noRows={data.database.rowCount === 0}
                   canEdit={data.canEdit && !data.database.conversion}
@@ -1044,6 +1057,8 @@ export function DatabaseView({
                     properties={visible}
                     config={config}
                     metadata={rows.metadata}
+                    newRow={newRecord}
+                    onLeaveNewRow={() => setNewRowId(undefined)}
                     editable={data.canEdit && !data.database.conversion}
                     members={members}
                     loading={rows.loading}
@@ -1109,7 +1124,10 @@ export function DatabaseView({
       <Sheet
         open={!!peekId}
         onOpenChange={(open) => {
-          if (!open) setPeekId(null);
+          if (!open) {
+            setPeekId(null);
+            if (!inlineTitle) setNewRowId(undefined);
+          }
         }}
       >
         <SheetContent showCloseButton={false} className="db-row-peek w-full! max-w-2xl! overflow-y-auto p-0">
@@ -1119,7 +1137,7 @@ export function DatabaseView({
           </SheetHeader>
           {peekId && (
             <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
-              <RowContent key={peekId} data={data} rowId={peekId} side onOpenRow={setPeekId} />
+              <RowContent key={peekId} data={data} rowId={peekId} side onOpenRow={setPeekId} focusTitle={peekId === newRowId} />
             </Suspense>
           )}
         </SheetContent>
@@ -1131,20 +1149,19 @@ export function DatabaseView({
 /** A "New" action that cannot create two rows: a second press while one is pending does nothing. */
 function useNewRow(
   databaseId: Id<'databases'>,
-  add: (args: { databaseId: Id<'databases'>; rows: Values[] }) => Promise<{ batchId: string }>,
-  setLastBatch: (batch: string) => void,
+  add: (args: { databaseId: Id<'databases'>; rows: Values[]; template?: string }) => Promise<{ batchId: string; ids: Id<'databaseRows'>[] }>,
+  added: (result: { batchId: string; ids: Id<'databaseRows'>[] }) => void,
 ) {
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
   return {
     pending,
-    create: async () => {
+    create: async (template?: string) => {
       if (inFlight.current) return;
       inFlight.current = true;
       setPending(true);
       try {
-        const result = await add({ databaseId, rows: [{}] });
-        setLastBatch(result.batchId);
+        added(await add({ databaseId, rows: [{}], template }));
       } catch (e) {
         toast.error(errorText(e));
       } finally {
