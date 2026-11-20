@@ -12,7 +12,8 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
+use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -53,6 +54,7 @@ const AGAIN: [&str; 3] = ["service_unreachable", "internal", "rate_limited"];
 const BODY_MAX: usize = 200 * 1024;
 /// Stopped changes the sweep looks at for a feed that is gone, at a time (not in TS: `forget_orphans`).
 const STOPPED_SWEPT: usize = 1000;
+const STOPPED_SWEEP_CURSOR: &str = "releaseFeeds:stoppedSweepCursor";
 
 const LINK_CHANGING: &str = "Its link to what changed? was changing, so it goes again with the new one.";
 
@@ -811,10 +813,25 @@ fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
 /// disconnected leaves this device's changes behind. A waiting one is forgotten when its try begins, as TS forgets a
 /// change whose feed went first (`begin`'s `Gone`); a stopped one nothing would send or show again, so the sweep
 /// forgets it (krnl/DECISIONS.md, the GitHub and release tables).
-fn forget_orphans(w: &Write) -> AppResult<()> {
+fn forget_orphans(w: &Write) -> anyhow::Result<()> {
     let stopped = Index::get(Table::ReleaseFeedQueue, "by_state_and_due")?.eq("state", "stopped");
+    let previous: Option<String> =
+        w.conn().query_row("select value from meta where key = ?1", [STOPPED_SWEEP_CURSOR], |r| r.get(0)).optional()?;
+    let cursor = previous.as_deref().and_then(Cursor::decode);
+    let rows = crate::access::take(w.walk(&stopped, Order::Asc, cursor.as_ref())?, STOPPED_SWEPT, |_| true);
+    // Keep the cursor on this device, in the same transaction as the deletions. A short page
+    // reaches the end of the index, so the next sweep starts over and checks for new orphans.
+    if let Some(last) = rows.get(STOPPED_SWEPT - 1) {
+        let next = stopped.index().cursor(last).encode();
+        w.conn().execute(
+            "insert into meta (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value",
+            [STOPPED_SWEEP_CURSOR, &next],
+        )?;
+    } else if previous.is_some() {
+        w.conn().execute("delete from meta where key = ?1", [STOPPED_SWEEP_CURSOR])?;
+    }
     let mut gone: HashMap<String, bool> = HashMap::new();
-    for row in first(w, &stopped, STOPPED_SWEPT)? {
+    for row in rows {
         let feed_id = str_of(&row, "feedId");
         let feed_gone = match gone.get(feed_id) {
             Some(g) => *g,

@@ -1175,3 +1175,33 @@ fn the_sweep_forgets_a_stopped_change_whose_feed_another_device_turned_off() {
     let stopped: Vec<&Value> = repos.as_array().unwrap().iter().map(|r| &r["stopped"]).collect();
     assert_eq!(stopped, vec![&json!(0), &json!(1)]);
 }
+
+// TS: hub/convex/lib/releaseFeeds.ts:34-46 deletes stopped changes with their feed. A sync deletion
+// can leave stopped rows on this device, even after the first bounded page of the native sweep.
+#[test]
+fn the_stopped_orphan_sweep_advances_past_a_full_page_and_wraps() {
+    let f = Feeds::new("feeds-orphan-stopped-pages");
+    let live_feeds = super::STOPPED_SWEPT.div_ceil(super::QUEUE_MAX);
+    for i in 0..=live_feeds {
+        let repo = f.repo_row(&f.project, REPO + 1 + i as i64);
+        f.choose_for("pulls", &repo).unwrap();
+    }
+    let feeds: Vec<_> =
+        f.rows(Table::ReleaseFeeds).into_iter().map(|row| row["_id"].as_str().unwrap().to_owned()).collect();
+    let due = now_ms();
+    let kept: Vec<_> =
+        (0..super::STOPPED_SWEPT).map(|i| f.queued(&feeds[i / super::QUEUE_MAX], "stopped", due)).collect();
+    let tail_feed = &feeds[live_feeds];
+    let orphan = f.queued(tail_feed, "stopped", due + 1.0);
+    f.write(|w| Ok(w.delete(Table::ReleaseFeeds, tail_feed)?));
+
+    assert_eq!(f.sweep(), json!(0));
+    assert!(f.row(&orphan).is_some(), "the first sweep only examines 1,000 stopped rows");
+    f.write(|w| Ok(w.delete(Table::ReleaseFeeds, &feeds[0])?));
+    assert_eq!(f.sweep(), json!(0));
+    assert!(f.row(&orphan).is_none(), "the second sweep resumes after the first page");
+    assert!(f.row(&kept[0]).is_some(), "the second sweep does not wrap before reaching the end");
+    assert_eq!(f.sweep(), json!(0));
+    assert!(f.row(&kept[0]).is_none(), "the sweep revisits the first page after reaching the end");
+    assert!(f.row(&kept[super::QUEUE_MAX]).is_some());
+}
