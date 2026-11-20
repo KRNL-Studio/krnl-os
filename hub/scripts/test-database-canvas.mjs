@@ -161,11 +161,19 @@ try {
   await expect(page.locator('[data-cell="0:2"]')).toHaveText('Error: Division by zero');
   await expect(page.locator('[data-cell="0:2"]')).toHaveAttribute('aria-invalid', 'true');
   expect(await tree.textContent()).not.toContain('private-id');
+  await page.getByRole('button', { name: 'Toggle editing' }).click();
+  await page.mouse.click(box.x + 100, box.y + 18);
+  const parent = page.locator('[data-cell="0:0"]').locator('..');
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await surface.dispatchEvent('dblclick', { clientX: box.x + 100, clientY: box.y + 18 });
+  await expect(page.getByRole('textbox', { name: 'Name', exact: true })).toBeFocused();
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
   await clickChip(1, 'link');
   await expect(page.locator('#location')).toHaveText('/rows/target-0');
   await page.screenshot({ path: '/tmp/atlas-relations-canvas.png' });
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(surface).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Database rows' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(errors).toEqual([]);
   console.log(
