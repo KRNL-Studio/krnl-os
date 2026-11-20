@@ -13,6 +13,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Calendar } from '@/components/DateField';
 import { OptionSelect } from '@/components/OptionSelect';
 import { SelectionBar } from '@/components/SelectionBar';
 import { useWorkspace } from '@/shell/workspace';
@@ -188,9 +189,9 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>Due date</PopoverTrigger>
-      <PopoverContent align="start" className="grid w-64 gap-2 p-2">
-        <Input type="date" aria-label="Due date" value={date} onChange={(e) => setDate(e.target.value)} />
-        <div className="flex gap-1">
+      <PopoverContent align="start" className="grid w-auto gap-2 p-2">
+        <Calendar value={date} onSelect={setDate} />
+        <div className="flex gap-1 border-t pt-2">
           <Button size="sm" disabled={!date} onClick={() => void set(date)}>
             Set due date
           </Button>

@@ -720,7 +720,7 @@ try {
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: 'Edit Date', exact: true }).click();
       await shot('date', 'editor');
-      await page.getByLabel('Start', { exact: true }).press('Escape');
+      await page.getByRole('button', { name: /^Start: / }).press('Escape');
       await page.locator('.db-date-editor').waitFor({ state: 'hidden' });
       check('Escape closes date editor', !(await page.locator('.db-date-editor').isVisible()));
       check(
@@ -729,10 +729,10 @@ try {
       );
       await show(`${base}/rows/${rows.ids[1]}`);
       await page.getByRole('button', { name: 'Edit Date', exact: true }).click();
-      await page.getByLabel('Start', { exact: true }).fill('2026-10-03');
-      // Native date inputs keep Tab within their segments; focus End to commit Start on blur.
+      await page.getByRole('button', { name: /^Start: / }).click();
+      await page.getByRole('button', { name: 'Saturday 3 October 2026', exact: true }).click();
       const dateUpdate = savedRows();
-      await page.getByLabel('End', { exact: true }).focus();
+      await page.locator('.db-date-editor').getByRole('button', { name: 'Done', exact: true }).click();
       await dateUpdate;
       await settle();
       const editedDate = (await call('query', 'databases:row', { databaseId, rowId: rows.ids[1] })).values.date;

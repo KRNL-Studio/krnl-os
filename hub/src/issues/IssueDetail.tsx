@@ -43,6 +43,7 @@ import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Card } from '@/components/ui/card';
+import { DateField } from '@/components/DateField';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -201,15 +202,8 @@ function IssueDetailView() {
               </>
             )}
             <dt className="text-muted-foreground">Due</dt>
-            <dd className="flex items-center gap-1">
-              <input
-                type="date"
-                value={issue.dueDate ?? ''}
-                disabled={!canEdit}
-                onChange={(e) => void set({ dueDate: e.target.value || null })}
-                className="h-7 min-w-0 max-w-48 rounded-md border border-input bg-background px-2.5 text-base hover:bg-muted"
-                aria-label="Due date"
-              />
+            <dd className="min-w-0">
+              <DateField look="picker" value={issue.dueDate ?? ''} disabled={!canEdit} onChange={(due) => void set({ dueDate: due || null })} placeholder="No due date" aria-label="Due date" />
             </dd>
             <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
             <dd className="flex flex-wrap items-center gap-1">

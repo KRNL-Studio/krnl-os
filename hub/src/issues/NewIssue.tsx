@@ -18,6 +18,7 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import type { Status } from './meta';
 import { composing } from '@/lib/keys';
+import { DateField } from '@/components/DateField';
 
 export function NewIssueDialog({
   projectId,
@@ -122,10 +123,7 @@ export function NewIssueDialog({
               <StatusPicker value={status} onChange={setStatus} />
               <PriorityPicker value={priority} onChange={setPriority} />
               <AssigneePicker askBeforeRun={false} projectId={projectId} folderId={folderId ?? undefined} value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
-              <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted">
-                <span className="text-muted-foreground">Due</span>
-                <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="rounded-sm bg-transparent text-base" aria-label="Due date" />
-              </label>
+              <DateField look="picker" value={due} onChange={setDue} placeholder="No due date" aria-label="Due date" />
               <FolderPicker projectId={projectId} value={folderId ?? undefined} onChange={setFolderId} className="max-w-56" />
             </div>
             {who?.kind === 'agent' && (

@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { DateField } from '@/components/DateField';
 import { SelectionBar } from '@/components/SelectionBar';
 import { optionSwatch, type CellMember } from './presentation';
 import { Avatar } from '@/shell/Avatar';
@@ -255,18 +256,31 @@ function BulkValue({
         apply();
       }}
     >
-      <Input
-        autoFocus
-        aria-label={property.name}
-        aria-invalid={!!problem}
-        type={property.type === 'date' ? 'date' : property.type === 'email' ? 'email' : 'text'}
-        inputMode={property.type === 'number' ? 'decimal' : undefined}
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          setProblem('');
-        }}
-      />
+      {property.type === 'date' ? (
+        <DateField
+          autoFocus
+          aria-label={property.name}
+          aria-invalid={!!problem}
+          value={text}
+          onChange={(next) => {
+            setText(next);
+            setProblem('');
+          }}
+        />
+      ) : (
+        <Input
+          autoFocus
+          aria-label={property.name}
+          aria-invalid={!!problem}
+          type={property.type === 'email' ? 'email' : 'text'}
+          inputMode={property.type === 'number' ? 'decimal' : undefined}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            setProblem('');
+          }}
+        />
+      )}
       {problem && (
         <p role="alert" className="text-xs text-destructive">
           {problem}

@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { DateField } from '@/components/DateField';
 import {
   completeCondition,
   kindOf,
@@ -307,6 +308,16 @@ function ConditionRow({
       change(next);
     }
   };
+  // Values apply as they are typed, once they are complete. Nothing waits for blur.
+  const typed = (next: string) => {
+    setText(next);
+    const value = valueFromText(next, property, draft.op);
+    if (value === undefined) {
+      setInvalid(next.trim() !== '');
+      return;
+    }
+    commit({ ...draft, value });
+  };
   const options = ['person', 'created_by', 'edited_by'].includes(property.type)
     ? members
     : (property.settings?.options ?? []);
@@ -381,24 +392,17 @@ function ConditionRow({
             ]}
             onChange={(v) => commit({ ...draft, value: v === 'yes' })}
           />
+        ) : kind === 'date' || kind === 'time' ? (
+          <DateField className="db-rule-input" aria-label="Rule value" aria-invalid={invalid} placeholder="Pick a date" value={text} onChange={typed} />
         ) : (
           <Input
             className="db-rule-input"
             aria-label="Rule value"
             aria-invalid={invalid || undefined}
-            type={kind === 'date' || kind === 'time' ? 'date' : kind === 'number' ? 'number' : 'text'}
-            placeholder={kind === 'number' ? 'Number' : kind === 'text' ? 'Type a value' : undefined}
+            type={kind === 'number' ? 'number' : 'text'}
+            placeholder={kind === 'number' ? 'Number' : 'Type a value'}
             value={text}
-            onChange={(e) => {
-              // Values apply as they are typed, once they are complete. Nothing waits for blur.
-              setText(e.target.value);
-              const value = valueFromText(e.target.value, property, draft.op);
-              if (value === undefined) {
-                setInvalid(e.target.value.trim() !== '');
-                return;
-              }
-              commit({ ...draft, value });
-            }}
+            onChange={(e) => typed(e.target.value)}
           />
         ))}
       <Button variant="ghost" size="icon-sm" aria-label="Remove rule" onClick={remove}>

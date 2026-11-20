@@ -4,6 +4,7 @@ import { Markdown } from '@/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
+import { DateField } from '@/components/DateField';
 import { Avatar } from '@/shell/Avatar';
 import {
   presentValue,
@@ -533,7 +534,6 @@ function DateCell({
   };
   const text = presentValue(value, property);
   const shown = property.settings?.relative && current ? relativeDate(current.start) : text;
-  const inputType = withTime ? 'datetime-local' : 'date';
   return (
     <Popover
       open={open}
@@ -571,31 +571,31 @@ function DateCell({
           <input type="checkbox" className="db-check" checked={withTime} onChange={(e) => flip(e.target.checked)} />
           Include time
         </label>
-        <label className="grid gap-1 text-sm">
+        <div className="grid gap-1 text-sm">
           <span className="text-muted-foreground">Start</span>
-          <input
+          <DateField
             autoFocus
-            type={inputType}
-            className="db-cell-input"
+            withTime={withTime}
+            aria-label="Start"
             value={start}
-            onChange={(e) => {
-              setStart(e.target.value);
+            onChange={(next) => {
+              setStart(next);
               setProblem('');
             }}
           />
-        </label>
-        <label className="grid gap-1 text-sm">
+        </div>
+        <div className="grid gap-1 text-sm">
           <span className="text-muted-foreground">End (optional)</span>
-          <input
-            type={inputType}
-            className="db-cell-input"
+          <DateField
+            withTime={withTime}
+            aria-label="End"
             value={end}
-            onChange={(e) => {
-              setEnd(e.target.value);
+            onChange={(next) => {
+              setEnd(next);
               setProblem('');
             }}
           />
-        </label>
+        </div>
         <label className="grid gap-1 text-sm">
           <span className="text-muted-foreground">Time zone</span>
           <input

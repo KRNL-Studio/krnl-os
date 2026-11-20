@@ -9,6 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Card } from '@/components/ui/card';
+import { DateField } from '@/components/DateField';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
@@ -235,7 +236,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
                   })}
                 </ul>
               ) : <p className="text-sm text-muted-foreground">Add a destination in what changed? first.</p>}
-              <label className="block space-y-1 text-xs font-medium text-muted-foreground"><span>Schedule, optional</span><Input type="datetime-local" value={when} onChange={(e) => setWhen(e.target.value)} className="h-8" /><span className="block font-normal">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</span></label>
+              <div className="space-y-1 text-xs font-medium text-muted-foreground"><span className="block">Schedule, optional</span><DateField withTime value={when} onChange={setWhen} placeholder="Not scheduled" aria-label="Schedule" /><span className="block font-normal">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</span></div>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant={approved && canPublish ? 'default' : 'outline'} disabled={!approved || !canPublish || busy || !targets.length} onClick={() => void send()}>{when ? <Clock /> : <Send />} {when ? 'Schedule' : 'Send now'}</Button>
                 {release.state === 'scheduled' && <Button size="sm" variant="ghost" disabled={!canPublish || busy} onClick={() => void attempt('release.unschedule', { id: release.id }, 'Back in drafts.')}>Cancel schedule</Button>}
