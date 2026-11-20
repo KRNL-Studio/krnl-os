@@ -6,45 +6,75 @@
 //! sweep (releaseUnstarted in convex/agentApi.ts): nothing had started, so nothing is lost by that.
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::{random_uuid, Claim, Runner};
+use super::{random_uuid, write_private, Claim, Runner};
 
 const CLAIM_TRIES: u32 = 4;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimFile<T> {
+    id: T,
+    nonce: T,
+    at: u64,
+}
+
+// TS: atlas-runner.mjs forgetClaim
+fn forget_claim(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 impl Runner {
     /// TS: atlas-runner.mjs rememberClaim
     fn remember_claim(&self, id: &str, nonce: &str) -> io::Result<()> {
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let text = serde_json::json!({ "id": id, "nonce": nonce, "at": at as u64 }).to_string();
-        let tmp = self.claims_path.with_file_name("claims.json.tmp");
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &self.claims_path)
-    }
-
-    /// TS: atlas-runner.mjs forgetClaim
-    fn forget_claim(&self) -> io::Result<()> {
-        match fs::remove_file(&self.claims_path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        let text = serde_json::to_vec(&ClaimFile { id, nonce, at: at as u64 })?;
+        write_private(&self.claims_path, &text)
     }
 
     /// A claim left by a runner that stopped before its answer came back: that run is for the
     /// hub's sweep to release.
     pub(super) fn forget_leftover_claim(&self) -> io::Result<()> {
-        if self.claims_path.exists() {
-            tracing::info!("a claim was left unanswered when the runner last stopped; the hub releases the run if it never started");
-            self.forget_claim()?;
-        }
-        Ok(())
+        let cfg = &self.hub.cfg;
+        let legacy;
+        let path = match fs::symlink_metadata(&self.claims_path) {
+            Ok(_) => &self.claims_path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                legacy = cfg.path.with_file_name("claims.json");
+                if legacy == cfg.path {
+                    return Ok(());
+                }
+                match fs::symlink_metadata(&legacy) {
+                    Ok(st) if st.is_file() => {}
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+                // A neighbouring config can also be called claims.json.
+                let text = match fs::read(&legacy) {
+                    Ok(text) => text,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                if serde_json::from_slice::<ClaimFile<String>>(&text).is_err() {
+                    return Ok(());
+                }
+                &legacy
+            }
+            Err(e) => return Err(e),
+        };
+        tracing::info!(
+            "a claim was left unanswered when the runner last stopped; the hub releases the run if it never started"
+        );
+        forget_claim(path)
     }
 
     /// TS: atlas-runner.mjs claimRun. An answer that never came (no response, a dropped
@@ -78,7 +108,7 @@ impl Runner {
             }
         };
         // TS: `finally { forgetClaim() }`, whose own failure is the one thrown.
-        self.forget_claim()?;
+        forget_claim(&self.claims_path)?;
         Ok(serde_json::from_value(answer?)?)
     }
 }
