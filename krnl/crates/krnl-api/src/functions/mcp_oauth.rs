@@ -1,6 +1,6 @@
 //! OAuth connections to the MCP server (hub/convex/mcpOAuth.ts): a client registers, a person
 //! consents, the client exchanges the code (PKCE) and refreshes it, and every request checks the
-//! connection again. Consent is not ported yet.
+//! connection again.
 
 use std::collections::BTreeSet;
 
@@ -21,13 +21,16 @@ use super::js::{js_len, js_slice, js_trim, truthy};
 use super::keys::{caller_key, new_secret, sha256};
 use super::many::each_once;
 use super::mcp_config::{self, known_scopes, same_resource, valid_redirect};
+use super::members::PermsArg;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for};
+use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for, Perms};
 use crate::rpc::{Ctx, Reply};
 use crate::App;
 
 pub const FUNCTIONS: Functions = &[
+    ("mcpOAuth:consent", Run::Mutation(consent)),
     ("mcpOAuth:existingAgent", Run::Query(existing_agent)),
+    ("mcpOAuth:inspect", Run::Query(inspect)),
     ("mcpOAuth:list", Run::Query(list)),
     ("mcpOAuth:revoke", Run::Mutation(revoke)),
     ("mcpOAuth:revokeMany", Run::Mutation(revoke_many)),
@@ -664,6 +667,302 @@ fn authenticate_at(
         token_hash: token_hash.to_owned(),
         agent: None,
     }))
+}
+
+/* ------------------------------------------------------------------ consent */
+
+/// What an authorization request carries, as the connect screen relays it. TS: mcpOAuth.ts:14-22 requestArgs
+struct AuthorizationRequest<'a> {
+    redirect_uri: &'a str,
+    resource: &'a str,
+    challenge: &'a str,
+    response_type: &'a str,
+    challenge_method: &'a str,
+    requested_scope: Option<&'a str>,
+}
+
+/// TS: mcpOAuth.ts:72-74 stillOpen
+fn still_open(r: &Read, client: &Doc, now: f64) -> AppResult<bool> {
+    // `Date.now() - client.createdAt < CLIENT_TTL`
+    let fresh = client.get("createdAt").and_then(Value::as_f64).is_some_and(|at| now - at < CLIENT_TTL);
+    Ok(fresh || has_grant(r, str_of(client, "clientId"))?)
+}
+
+/// TS: mcpOAuth.ts:75-85 requestValid
+fn request_valid(
+    a: &AuthorizationRequest,
+    redirects: Option<&Value>,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> AppResult<bool> {
+    Ok(a.response_type == "code"
+        && a.challenge_method == "S256"
+        // `/^[A-Za-z0-9_-]{43}$/`
+        && is_secret(a.challenge, "")
+        && redirects.and_then(Value::as_array).is_some_and(|r| r.iter().any(|u| u.as_str() == Some(a.redirect_uri)))
+        && valid_redirect(a.redirect_uri)
+        && same_resource(Some(a.resource), &mcp_resource()?)
+        && known_scopes(a.requested_scope).is_some())
+}
+
+/// `requestedScopes(args.requestedScope)!.has('write')`, asked once requestValid has passed.
+fn asks_to_write(requested_scope: Option<&str>) -> bool {
+    known_scopes(requested_scope).is_some_and(|s| s.contains("write"))
+}
+
+// TS: mcpOAuth.ts:14-22 requestArgs
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InspectArgs {
+    client_id: String,
+    redirect_uri: String,
+    resource: String,
+    challenge: String,
+    response_type: String,
+    challenge_method: String,
+    #[serde(default, deserialize_with = "optional")]
+    requested_scope: Option<String>,
+}
+
+/// Validate before presenting consent. No caller-provided origin can change the audience.
+/// TS: mcpOAuth.ts:87-112 inspect
+fn inspect(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    inspect_at(ctx, r, a, now_ms(), &mcp_resource)
+}
+
+fn inspect_at(ctx: &Ctx, r: &Read, a: Value, now: f64, mcp_resource: &dyn Fn() -> AppResult<String>) -> Reply {
+    let a: InspectArgs = args(a)?;
+    require_user(ctx, r)?;
+    let request = AuthorizationRequest {
+        redirect_uri: &a.redirect_uri,
+        resource: &a.resource,
+        challenge: &a.challenge,
+        response_type: &a.response_type,
+        challenge_method: &a.challenge_method,
+        requested_scope: a.requested_scope.as_deref(),
+    };
+    let Some(client) = client_for(r, &a.client_id)? else { return Ok(Visible::empty()) };
+    if !request_valid(&request, client.get("redirectUris"), mcp_resource)? || !still_open(r, &client, now)? {
+        return Ok(Visible::empty());
+    }
+    // `new URL(args.redirectUri).hostname`: requestValid has parsed it already.
+    let host = url::Url::parse(&a.redirect_uri).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let reply = json!({
+        "name": client.get("name"),
+        "redirectUri": a.redirect_uri,
+        "host": host,
+        "verifiedAs": mcp_config::verified_app(&a.redirect_uri),
+        "resource": mcp_resource()?,
+        "canWrite": asks_to_write(a.requested_scope.as_deref()),
+    });
+    // Nobody's rows: the client's own registration and the configured audience, for anyone signed in.
+    Ok(Visible::empty().map(|_: Value| reply))
+}
+
+/// The scope a person grants. TS: mcpOAuth.ts:13 scopeV
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum GrantScope {
+    Read,
+    Write,
+}
+
+/// Whom the client joins as. TS: mcpOAuth.ts:209 `as`
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum JoinAs {
+    Me,
+    Agent,
+}
+
+// TS: mcpOAuth.ts:203-212
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConsentArgs {
+    client_id: String,
+    redirect_uri: String,
+    resource: String,
+    challenge: String,
+    response_type: String,
+    challenge_method: String,
+    #[serde(default, deserialize_with = "optional")]
+    requested_scope: Option<String>,
+    workspace_id: String,
+    scope: GrantScope,
+    // 'agent': the client joins as its own agent member (check in, chat, issues), not as the person.
+    #[serde(default, rename = "as", deserialize_with = "optional")]
+    join_as: Option<JoinAs>,
+    #[serde(default, deserialize_with = "optional")]
+    agent_name: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    agent_perms: Option<PermsArg>,
+}
+
+/// The person approves the request for one workspace, as themself or as an agent, and the client is given
+/// a code for it. TS: mcpOAuth.ts:203-257 consent
+fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    consent_at(ctx, w, a, now_ms(), &mcp_resource)
+}
+
+fn consent_at(
+    ctx: &Ctx,
+    w: &Write,
+    a: Value,
+    now: f64,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> AppResult<Value> {
+    let a: ConsentArgs = args(a)?;
+    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    let user = require_user(ctx, w)?;
+    let member = require_member(ctx, w, &a.workspace_id)?;
+    if str_of(&member, "kind") != "human"
+        || member.get("userId") != user.get("_id")
+        || w.get(Table::Workspaces, &a.workspace_id)?.is_none()
+    {
+        return Err(AppError::app("forbidden", "A current human membership is required"));
+    }
+    let request = AuthorizationRequest {
+        redirect_uri: &a.redirect_uri,
+        resource: &a.resource,
+        challenge: &a.challenge,
+        response_type: &a.response_type,
+        challenge_method: &a.challenge_method,
+        requested_scope: a.requested_scope.as_deref(),
+    };
+    let client = client_for(w, &a.client_id)?;
+    let Some(client) = client else { return Err(AppError::app("bad_request", "Invalid OAuth request")) };
+    if !request_valid(&request, client.get("redirectUris"), mcp_resource)?
+        || !still_open(w, &client, now)?
+        || (a.scope == GrantScope::Write && !asks_to_write(a.requested_scope.as_deref()))
+    {
+        return Err(AppError::app("bad_request", "Invalid OAuth request"));
+    }
+    let mut agent = None;
+    if a.join_as == Some(JoinAs::Agent) {
+        if !is_admin(&member) {
+            return Err(AppError::app("forbidden", "Only an owner or admin can connect an agent"));
+        }
+        if a.scope != GrantScope::Write {
+            return Err(AppError::app("bad_request", "An agent connection needs edit access"));
+        }
+        let name = a.agent_name.as_deref().unwrap_or(str_of(&client, "name"));
+        agent = Some(agent_key_for(w, &member, name, a.agent_perms.map(Perms::from))?);
+    }
+    let resource = mcp_resource()?;
+    let mut grant = fields(json!({
+        "clientId": client.get("clientId"),
+        "userId": user.get("_id"),
+        "memberId": member.get("_id"),
+        "workspaceId": a.workspace_id,
+        "scope": if a.scope == GrantScope::Write { "write" } else { "read" },
+        "resource": resource,
+        "createdAt": now,
+    }));
+    if let Some((key_id, name)) = agent {
+        grant.insert("agentKeyId".into(), json!(key_id));
+        grant.insert("agentName".into(), json!(name));
+    }
+    let grant_id = w.insert(Table::McpGrants, grant)?;
+    let code = new_secret("atlas_code_");
+    w.insert(
+        Table::McpCodes,
+        fields(json!({
+            "codeHash": sha256(&code),
+            "grantId": grant_id,
+            "clientId": client.get("clientId"),
+            "redirectUri": a.redirect_uri,
+            "resource": resource,
+            "challenge": a.challenge,
+            "expiresAt": now + 2.0 * MINUTE,
+        })),
+    )?;
+    Ok(json!({ "code": code, "redirectUri": a.redirect_uri }))
+}
+
+/// The agent's workspace-wide grant is the one its connection manages: approving the agent again sets it to
+/// the access chosen this time. Project grants (separately configured overrides) are left alone.
+/// TS: mcpOAuth.ts:148-155 setConnectionGrant
+fn set_connection_grant(w: &Write, member: &Doc, perms: &Value) -> AppResult<()> {
+    let row = w.first(Table::Grants, &[("memberId", json!(member.get("_id"))), ("projectId", Value::Null)])?;
+    match row {
+        Some(row) => {
+            w.patch(Table::Grants, str_of(&row, "_id"), fields(json!({ "perms": perms })))?;
+        }
+        None => {
+            w.insert(
+                Table::Grants,
+                fields(
+                    json!({ "workspaceId": member.get("workspaceId"), "memberId": member.get("_id"), "perms": perms }),
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The invited key a connection approved as an agent speaks with, and the agent's name. Approving the same
+/// name again (a reconnect) keeps the same agent and its history. Its access changes only to what the person
+/// chose this time: with nothing chosen, the key keeps what it had (a replacement for a revoked key too), and
+/// an agent with no past starts with edit access. TS: mcpOAuth.ts:161-201 agentKeyFor
+fn agent_key_for(w: &Write, me: &Doc, raw: &str, chosen: Option<Perms>) -> AppResult<(String, String)> {
+    let name = js_slice(js_trim(raw), 60);
+    if name.is_empty() || name.contains(['<', '>', '\n']) {
+        return Err(AppError::app("bad_request", "Name the agent"));
+    }
+    let existing = w.first(Table::Members, &[("workspaceId", json!(me.get("workspaceId"))), ("name", json!(name))])?;
+    if existing.as_ref().is_some_and(|e| str_of(e, "kind") == "human") {
+        return Err(AppError::app("conflict", format!("\"{name}\" is a person here; pick another name")));
+    }
+    if existing.as_ref().is_some_and(|e| truthy(e.get("removed"))) {
+        return Err(AppError::app("forbidden", format!("{name} was removed from this workspace; pick another name")));
+    }
+    let chosen = chosen.map(|p| json!(p));
+    let mut before = None;
+    if let Some(existing) = &existing {
+        let key_id = existing.get("agent").and_then(|a| a.get("keyId")).filter(|k| truthy(Some(k)));
+        let key = match key_id.and_then(Value::as_str) {
+            Some(id) => w.get(Table::ApiKeys, id)?,
+            None => None,
+        };
+        let Some(key) = key.filter(|k| truthy(k.get("invited"))) else {
+            return Err(AppError::app(
+                "conflict",
+                format!("{name} is an agent on one of your devices; pick another name"),
+            ));
+        };
+        if !truthy(key.get("revoked")) {
+            if let Some(chosen) = &chosen {
+                w.patch(Table::ApiKeys, str_of(&key, "_id"), fields(json!({ "perms": chosen })))?;
+                set_connection_grant(w, existing, chosen)?;
+            }
+            return Ok((str_of(&key, "_id").to_owned(), name.to_owned()));
+        }
+        before = key.get("perms").cloned();
+    }
+    // `chosen ?? before ?? ALL_EDIT`
+    let perms = chosen.or(before.filter(|p| !p.is_null())).unwrap_or_else(|| json!(Perms::ALL_EDIT));
+    // The key's secret is never shown or kept: only this connection's tokens reach it.
+    let secret = new_secret("atlas_");
+    let key_id = w.insert(
+        Table::ApiKeys,
+        fields(json!({
+            "workspaceId": me.get("workspaceId"),
+            "label": name,
+            "tokenHash": sha256(&secret),
+            "hint": &secret[secret.len() - 4..],
+            "perms": perms,
+            "createdBy": me.get("_id"),
+            "revoked": false,
+            "invited": true,
+        })),
+    )?;
+    if let Some(existing) = &existing {
+        // `{ ...existing.agent!, keyId }`
+        let mut agent = existing.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
+        agent.insert("keyId".into(), json!(key_id));
+        w.patch(Table::Members, str_of(existing, "_id"), fields(json!({ "agent": agent })))?;
+        set_connection_grant(w, existing, &perms)?;
+    }
+    Ok((key_id, name.to_owned()))
 }
 
 #[cfg(test)]

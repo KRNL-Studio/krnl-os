@@ -2,7 +2,6 @@
 //! TS: hub/server/mcpConfig.ts
 //!
 //! The origin is read from configuration on every call, never from a request's `Host` (D7).
-#![cfg_attr(not(test), allow(dead_code, reason = "registration, exchange and consent read the rest (KOB-187 M2, M3)"))]
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
