@@ -55,6 +55,7 @@ mod database_relations;
 mod database_row_copies;
 mod database_runtime;
 mod database_shared;
+mod database_sheets;
 mod database_subitems;
 mod database_templates;
 mod database_values;
@@ -80,6 +81,7 @@ mod form_turnstile;
 mod github_issue_links;
 mod github_management;
 mod github_read;
+mod google_sheets;
 mod history;
 mod history_web;
 mod knowledge;
@@ -206,6 +208,7 @@ const MODULES: &[Functions] = &[
     database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
+    database_sheets::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,

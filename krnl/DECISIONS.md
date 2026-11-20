@@ -4,6 +4,29 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: a Google Sheets answer is read to its end before its status is looked at
+
+Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
+
+On `main`, `request` (`hub/server/googleSheets.ts:83`) has `fetch` answer once Google's headers are in,
+looks at the redirect and the status, and reads a body only from a 2xx answer, stopping at 20 MB. The
+core's shared outbound client (`krnl/crates/krnl-api/src/outbound.rs`) hands over an answer only once it
+has its whole body, read up to the same 20 MB. So a redirect or an error page from Google whose own body
+passes 20 MB is refused as "This sheet is too big. Export at most 20 MB at a time.", where `main`
+answers from its status. Google's redirects and error pages are a few kilobytes.
+
+## 20 Nov 2026: half a surrogate pair in a sheet's tab name
+
+Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
+
+On `main`, a tab's name is read from Google's page with `JSON.parse` and its `&#…;` entities are
+replaced (`hub/server/googleSheets.ts:145-170`), and JavaScript keeps half of a UTF-16 surrogate pair
+as it is. A Rust string holds only whole characters. In the core
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs`), an entity that names half a pair becomes
+U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so it is listed only if
+one of the page's links names it, where `main` lists it either way. Google writes whole characters,
+so only a page made to do this meets it.
+
 ## 20 Nov 2026: an imported attachment moves into storage without reserving any
 
 Decided by the orchestrator in the port plan of 20 Nov 2026 (D10, step 4 of the u12 review's design for
