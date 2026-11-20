@@ -61,6 +61,8 @@ import {
 import './databases.css';
 import './tableViews.css';
 import { composing } from '@/lib/keys';
+import { plural } from '@/lib/selection';
+import { cellMembers } from '@/lib/members';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -74,7 +76,7 @@ export type DatabaseData = {
   request: ViewRequest;
 };
 
-type FormAction = 'properties' | 'forms' | 'import' | 'sheet' | 'export' | null;
+type FormAction = 'properties' | 'new-property' | 'forms' | 'import' | 'sheet' | 'export' | null;
 
 /** Personal changes to a shared view live here, per viewer, until they are saved for everyone. */
 const draftKey = (memberId: string | undefined, databaseId: string, viewId: string) =>
@@ -252,7 +254,8 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                 <div className="db-panel-head">
                   <p className="font-medium">New view</p>
                 </div>
-                <div className="db-panel-body">
+                {/* The choices scroll and Create stays in sight, however short the window. */}
+                <div className="db-panel-body min-h-0 overflow-y-auto">
                   <label className="grid gap-1.5">
                     <span className="db-panel-label">Name</span>
                     <Input
@@ -574,9 +577,9 @@ export function DatabaseView({
   const w = useWorkspace();
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
-  // Archived agents still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
+  // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
   const members = [
-    ...(membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name })),
+    ...cellMembers(membersData),
     ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
   ];
   const duplicateRows = useMutation(api.databaseRowCopies.duplicate);
@@ -860,9 +863,12 @@ export function DatabaseView({
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
                 </>
               )}
-              {lastBatch && (
+              {/* Always there for an editor, so the menu does not move when there is something to undo. */}
+              {data.canEdit && (
                 <DropdownMenuItem
+                  disabled={!lastBatch}
                   onClick={async () => {
+                    if (!lastBatch) return;
                     try {
                       await undoBatch(lastBatch);
                       setLastBatch(undefined);
@@ -921,6 +927,9 @@ export function DatabaseView({
           setSearch={setSearch}
           matched={matched}
           totalRows={data.database.rowCount}
+          onAddProperty={
+            data.canEdit && !embedded && !data.database.conversion ? () => setAction('new-property') : undefined
+          }
           trailing={
             data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
           }
@@ -932,7 +941,8 @@ export function DatabaseView({
               properties={data.database.properties}
               conversion={data.database.conversion}
               returnFocus={returnFocus}
-              open={action === 'properties'}
+              open={action === 'properties' || action === 'new-property'}
+              startNew={action === 'new-property'}
               onOpenChange={(open) => {
                 if (!open) setAction(null);
               }}
@@ -1066,7 +1076,7 @@ export function DatabaseView({
                     />
                     {rows.hasMore && (
                       <div className="db-table-footer">
-                        <span className="tabular-nums">{rows.metadata.total.toLocaleString('en-IN')} items</span>
+                        <span className="tabular-nums">{plural(rows.metadata.total, 'item')}</span>
                         <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
                           {rows.loading ? 'Loading…' : 'Load more'}
                         </Button>

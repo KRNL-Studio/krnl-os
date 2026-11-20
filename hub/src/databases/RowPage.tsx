@@ -37,6 +37,7 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 import { glideIntoView } from '@/lib/motion';
+import { cellMembers } from '@/lib/members';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -162,7 +163,7 @@ export function RowContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, databaseId, viewKey]);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
-  const names = useMemo(() => (members ?? []).map((m) => ({ id: m.member._id, name: m.member.name })), [members]);
+  const names = useMemo(() => cellMembers(members), [members]);
   const w = useWorkspace();
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;

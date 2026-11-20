@@ -17,8 +17,9 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 
-/** `archived` members name the values they are already in, and are offered only there, to be taken out. */
-type Member = { id: string; name: string; archived?: boolean };
+/** `archived` members, and a database form's identity (`form`), name the values they are already in, and are
+ *  offered only there, to be taken out. */
+type Member = { id: string; name: string; archived?: boolean; form?: boolean };
 type DateValue = Extract<CellValue, { start: string }>;
 
 export const Cell = memo(function Cell({
@@ -188,10 +189,10 @@ function OptionCell({
   const multiple = ['multi_select', 'person'].includes(property.type);
   const selected = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
   const [picked, setPicked] = useState<string[]>(selected);
-  // An archived agent is offered only where it is chosen already, so it can be taken out but not put in.
+  // An archived agent or a form is offered only where it is chosen already, so it can be taken out but not put in.
   const options: { id: string; name: string; color?: string }[] =
     property.type === 'person'
-      ? members.filter((m) => !m.archived || selected.includes(m.id) || picked.includes(m.id)).map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
+      ? members.filter((m) => !(m.archived || m.form) || selected.includes(m.id) || picked.includes(m.id)).map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
       : (property.settings?.options ?? []);
   const named: { id: string; name: string; color?: string }[] = property.type === 'person' ? members : options;
   const change = (next: string[]) => {
@@ -399,11 +400,16 @@ function TextCell({
       : undefined;
   const label = `Edit ${property.name}`;
   let body: React.ReactNode;
+  // A title opens its row where a cell is given `open`. The table gives none: there the name is edited in
+  // place (double-click or Enter), and the cell's Open button opens the row.
+  const titleClass = `font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`;
   if (property.type === 'title')
-    body = (
-      <button onClick={open} className={`font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`}>
+    body = open ? (
+      <button onClick={open} className={titleClass}>
         {text || 'Untitled'}
       </button>
+    ) : (
+      <span className={titleClass}>{text || 'Untitled'}</span>
     );
   else if (property.type === 'text' && text)
     body = wrap ? (

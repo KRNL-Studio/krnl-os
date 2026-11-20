@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
+import { ArrowLeft } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
+import { useEscapeGoesBack, useGoBack } from '@/lib/back';
 import { Logo } from '@/shell/Logo';
 import { AuthFrame } from '@/shell/AuthFrame';
 import { ROOM_CODE_LENGTH, normaliseRoomCode } from '../../shared/roomCode';
@@ -22,6 +24,9 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const enter = useMutation(api.rooms.enter);
   const navigate = useNavigate();
   const tried = useRef('');
+  // Reached from the account menu or the command menu, outside the shell: Back and Escape return there.
+  const back = useGoBack();
+  useEscapeGoesBack(back, !embedded && !busy);
 
   const submit = async (value = code) => {
     if (busy) return;
@@ -54,6 +59,15 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
 
   const body = (
     <div className="w-full max-w-md text-center">
+      {!embedded && (
+        <button
+          type="button"
+          onClick={back}
+          className="-mt-2 mb-4 flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft className="size-4" aria-hidden /> Back
+        </button>
+      )}
       {!embedded && <Logo className="mx-auto mb-8 size-10" />}
       <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">Enter a room code</h1>
       <p className="mt-2 text-muted-foreground">Eight letters and numbers, from whoever invited you. Paste it with or without the dash.</p>

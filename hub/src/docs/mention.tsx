@@ -11,6 +11,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { mentionConfig } from '../../shared/databaseBlock';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from '@/chat/mentionPicker';
 import { Avatar } from '@/shell/Avatar';
+import { isFormCandidate } from '@/lib/members';
 import { WorkspaceContext } from '@/shell/workspace';
 import type { DocumentEditor } from './databaseBlock';
 
@@ -46,10 +47,10 @@ export const mention = createReactInlineContentSpec(mentionConfig, {
 
 export type MentionItem = { candidate: Candidate; group: 'People' | 'Agents' };
 
-/** Who the page's @ menu can offer. Empty for someone who cannot edit it. */
+/** Who the page's @ menu can offer, never a database form's identity. Empty for someone who cannot edit it. */
 export function useDocMentionables(docId: Id<'docs'> | undefined, active: boolean): Candidate[] {
   const rows = useQuery(api.docs.mentionable, docId && active ? { docId } : 'skip');
-  return useMemo(() => rows ?? [], [rows]);
+  return useMemo(() => (rows ?? []).filter((c) => !isFormCandidate(c)), [rows]);
 }
 
 /** What the menu shows for what was typed after @: people, then agents, as in chat. */
