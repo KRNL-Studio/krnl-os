@@ -28,7 +28,9 @@ pub const JOBS: Jobs = &[("accountDeletion:due", Job::Mutation(due))];
 // TS: hub/shared/deletion.ts:8 and hub/convex/accountDeletion.ts:26.
 const ACCOUNT_GRACE_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 const BATCH: usize = 20;
-const LOCAL_CONFIRM: &str = "DELETE LOCAL PROFILE";
+// Native only: what a profile with no email types instead (krnl/DECISIONS.md, 20 Nov 2026). The
+// settings screen reads the same file, so the words it shows are the words checked here.
+const LOCAL_CONFIRM: &str = include_str!("../../../../../hub/src/pages/localProfileConfirm.txt").trim_ascii();
 
 struct Plan {
     mine: Vec<Doc>,
@@ -86,7 +88,7 @@ fn plan(r: &Read, viewer: &Viewer) -> AppResult<Plan> {
             })
             .is_empty();
         // The membership's check joined the existing workspace, so its place is visible too.
-        let place = row.map(|_| json!({ "workspaceId": ws["_id"], "name": ws["name"] }));
+        let place = row.map(|_| json!({ "workspaceId": ws.get("_id"), "name": ws.get("name") }));
         if alone {
             out.alone.push(place);
         } else if blocked {
@@ -136,7 +138,7 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if email.is_empty() {
         // Native profiles have no hosted email by default. This confirmation grants no OS proof.
         if js_trim(&confirm) != LOCAL_CONFIRM {
-            return Err(AppError::app("bad_request", "Type DELETE LOCAL PROFILE exactly as it is shown"));
+            return Err(AppError::app("bad_request", format!("Type {LOCAL_CONFIRM} exactly as it is shown")));
         }
     } else if js_trim(&confirm).to_lowercase() != email.to_lowercase() {
         return Err(AppError::app("bad_request", "Type your email address exactly as it is shown"));

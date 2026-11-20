@@ -263,7 +263,6 @@ const MODULE_JOBS: &[Jobs] = &[
     history::JOBS,
     inbox::JOBS,
     issue_bulk::JOBS,
-    knowledge_restore::JOBS,
     move_knowledge::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,

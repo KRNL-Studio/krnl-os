@@ -84,7 +84,7 @@ impl<'a> Exporter<'a> {
         let Some(d) = self.get(Table::DatabaseRows, id)? else { return Ok(false) };
         Ok(!truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
     }
-    // TS: hub/convex/lib/exportRows.ts:107 readers, each `sees` in its original short-circuit order.
+    // TS: hub/convex/lib/exportRows.ts:95 readers, each `sees` in its original short-circuit order.
     pub fn sees(&self, table: &str, d: &Doc) -> AppResult<bool> {
         Ok(match table {
             "projects" => self.project_ok(text(d, "_id")),
@@ -146,7 +146,7 @@ impl<'a> Exporter<'a> {
         }
         Ok(out)
     }
-    // TS: hub/convex/lib/exportRows.ts:120 messages.text, 136 issues.text, 173 docs.text.
+    // TS: hub/convex/lib/exportRows.ts:107 messages.text, 122 issues.text, 164 docs.text.
     pub fn files(&self, table: &str, d: &Doc) -> AppResult<Vec<Value>> {
         Ok(match table {
             "messages" => {

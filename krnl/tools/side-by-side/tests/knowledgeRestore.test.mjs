@@ -4,8 +4,8 @@ import steps from '../knowledgeRestore.mjs';
 
 test('restore fixture carries result IDs and revision guards through agent envelopes', () => {
   const state = {
-    ws: 'workspace', restoreProject: 'project', restoreFolder: 'folder',
-    restoreKeyResult: { key: 'fixture-key', id: 'key-id' },
+    ws: 'workspace', restoreProject: 'project', restoreFolder: 'folder', restoreElsewhere: 'elsewhere',
+    restoreKeyResult: { key: 'fixture-key', id: 'key-id' }, restoreViewKey: { key: 'viewer-key', id: 'viewer-id' },
     restoreForeignWorkspace: 'foreign-workspace', restoreForeignPage: 'foreign-page',
   };
   const results = {
@@ -14,16 +14,13 @@ test('restore fixture carries result IDs and revision guards through agent envel
     restoreLinked: { documentId: 'page', revision: 5, baseVersion: 6 },
     restoreUpdated: { documentId: 'page', revision: 7, baseVersion: 8 },
   };
-  let stale = 0;
-  let reads = 0;
+  const requests = [];
   for (const [kind, path, makeArgs, keep, pick] of steps) {
     if (kind !== 'agent') continue;
     // The runner serialises arguments and passes the HTTP body, { result }, to pick.
     const request = JSON.parse(JSON.stringify(makeArgs(state)));
-    if (path === 'agentApi:doc_read') {
-      assert.equal(request.args.id, 'page');
-      reads++;
-    }
+    requests.push({ path, keep, request, linked: 'restoreLinked' in state });
+    if (path === 'agentApi:doc_read') assert.equal(request.args.id, 'page');
     if (keep === 'restorePage') assert.equal(request.args.document.parentId, 'parent');
     if (keep === 'restoreLinked' || keep === 'restoreUpdated') {
       assert.equal(request.args.idMap.archivePage, 'page');
@@ -31,17 +28,26 @@ test('restore fixture carries result IDs and revision guards through agent envel
       assert.equal(request.args.expectedRevision, previous.revision);
       assert.equal(request.args.baseVersion, previous.baseVersion);
     }
-    if (request.args?.document?.title === 'Restored title' && !keep) {
-      assert.equal(request.args.expectedRevision, results.restorePage.revision);
-      assert.equal(request.args.baseVersion, results.restorePage.baseVersion);
-      stale++;
-    }
     if (keep) {
       const body = { result: results[keep] };
       state[keep] = pick ? pick(body, state) : body;
     }
   }
-  assert.equal(stale, 1);
-  assert.equal(reads, 3);
+  // After the links, the first replacement still carries the page's original guards.
+  const stale = requests.find(({ keep, request, linked }) => linked && !keep && request.agent === 'recovery@rog' && request.args.document?.title === 'Restored title' && request.args.folder === 'folder');
+  assert.equal(stale.request.args.expectedRevision, results.restorePage.revision);
+  assert.equal(stale.request.args.baseVersion, results.restorePage.baseVersion);
+  // The hierarchy refusal maps the target's parent to the page that hangs beneath the target.
+  const cycle = requests.find(({ request }) => request.args.document?._id === 'archiveParent' && request.args.phase === 'links');
+  assert.deepEqual(cycle.request.args.idMap, { archiveParent: 'parent', archivePage: 'page' });
+  const outside = requests.filter(({ request }) => request.args.folder === 'elsewhere');
+  assert.deepEqual(outside.map(({ request }) => request.args.mode), ['update', 'copy']);
+  assert.equal(outside[1].request.args.document.parentId, 'parent');
+  const viewer = requests.filter(({ request }) => request.agent === 'viewer@rog');
+  assert.ok(viewer.every(({ request }) => request.key === 'viewer-key'));
+  assert.deepEqual(viewer.map(({ request }) => request.args.mode), ['copy', 'update']);
+  // The view-only update names the restored page, so the target's own access is what refuses it.
+  assert.deepEqual(viewer[1].request.args.idMap, { archivePage: 'page' });
+  assert.equal(Object.keys(requests.find(({ request }) => request.args.idMap?.old0).request.args.idMap).length, 10_001);
   assert.deepEqual(state.restoreUpdated, results.restoreUpdated);
 });

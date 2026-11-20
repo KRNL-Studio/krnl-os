@@ -464,10 +464,12 @@ fn exact_internal_validators_and_rpc_visibility() {
     let mut missing = base;
     missing.as_object_mut().unwrap().remove("document");
     assert!(matches!(args::<RestoreArgs>(missing), Err(AppError::BadArgs(_))));
+    // Internal functions that knowledgeTransport.call runs directly (knowledgeRestore.ts:444, :449;
+    // knowledgeTransport.ts:296): nothing schedules them, so they are no scheduler job either.
     for (name, kind) in [("authorize", "mutation"), ("commit", "mutation"), ("call", "action")] {
         let path = format!("knowledgeRestore:{name}");
         assert!(find(&path, kind).is_none());
-        assert!(job(&path).is_some());
+        assert!(job(&path).is_none());
     }
 }
 
@@ -482,7 +484,38 @@ fn authorization_precedes_preparation_and_remains_its_own_transaction() {
     assert!(f.w.first(Table::Members, &[("name", json!("recovery@rog"))]).is_some());
     assert!(f.w.first(Table::Docs, &[("title", json!("Page"))]).is_none());
     f.w.patch(Table::ApiKeys, &f.key_id, json!({ "revoked": true }));
-    assert!(!f.restore(a).unwrap_err().to_string().contains("Document is too large"));
+    error(f.restore(a), "unauthorized", "That key is not valid");
+}
+
+// knowledgeRestore.ts:188: a copy into a place where the device can only view pages is refused at the
+// destination, before any page is made.
+#[test]
+fn copy_needs_edit_access_at_the_restore_destination() {
+    let f = RestoreWorld::new("restore-destination");
+    f.w.patch(
+        Table::ApiKeys,
+        &f.key_id,
+        json!({ "perms": { "chat": "edit", "issues": "edit", "docs": "view", "boards": "edit", "agents": "edit" } }),
+    );
+    let a = json!({ "document": { "_id": "old", "title": "Viewed only", "markdown": "Body" }, "mode": "copy", "phase": "content" });
+    error(f.restore(a), "forbidden", "You need edit access to docs here");
+    assert!(f.w.first(Table::Docs, &[("title", json!("Viewed only"))]).is_none());
+}
+
+// knowledgeRestore.ts:220, :222, :226: JavaScript's `.` matches no line terminator, so a link whose suffix holds
+// one is neither a page nor a file link, and the links phase keeps it as it is.
+#[test]
+fn links_with_a_line_terminator_in_their_suffix_are_kept_as_they_are() {
+    let f = RestoreWorld::new("restore-line-terminator");
+    for (i, href) in ["/docs/oldOther?x\ry", "atlas://doc/oldOther#a\u{2028}b", "atlas://file/oldFile?\u{2029}"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = json!({ "_id": "oldPage", "title": format!("Page {i}"), "blocks": [{ "id": "link", "type": "paragraph", "content": [{ "type": "link", "href": href, "content": text_blocks("Other") }] }] });
+        let copied = f.copy(source.clone());
+        f.restore(json!({ "document": source, "mode": "copy", "phase": "links", "idMap": { "oldPage": copied["documentId"] }, "expectedRevision": copied["revision"] })).unwrap();
+        assert_eq!(f.read(&copied["documentId"])["blocks"][0]["content"][0]["href"], href);
+    }
 }
 
 #[test]

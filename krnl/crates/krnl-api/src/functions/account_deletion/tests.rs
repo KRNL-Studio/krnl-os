@@ -157,7 +157,10 @@ fn two_hundred_visible_memberships_follow_workspace_order_instead_of_insertion_o
 // A failed workspace read or membership walk must fail, never supply an empty or partial plan.
 #[test]
 fn database_errors_are_propagated_from_the_preview() {
-    for table in ["members", "workspaces"] {
+    for (table, failure) in [
+        ("members", "reading members: Invalid column type Text at index: 1, name: created"),
+        ("workspaces", "invalid type: sequence, expected a map at line 1 column 0"),
+    ] {
         let w = World::new(&format!("account-preview-failure-{table}"));
         let id = if table == "members" { &w.me } else { &w.ws };
         w.app
@@ -173,7 +176,12 @@ fn database_errors_are_propagated_from_the_preview() {
             .unwrap();
         let ctx = Ctx::new(&w.app, &w.owner);
         let got = w.app.store.read(|r| Ok(super::preview(&ctx, r, json!({}))));
-        assert!(got.is_err() || got.unwrap().is_err(), "{table} read failure was suppressed");
+        let err = match got {
+            Err(e) => format!("{e:#}"),
+            Ok(Err(e)) => format!("{e:#}"),
+            Ok(Ok(_)) => panic!("{table} read failure was suppressed"),
+        };
+        assert_eq!(err, failure, "{table}");
     }
 }
 
@@ -299,7 +307,10 @@ async fn confirmation_owner_plan_and_seven_day_schedule_use_real_native_proof() 
     let ask = |confirm: &str| w.call(&w.owner, "accountDeletion:schedule", json!({ "confirm": confirm }));
     let before = get(&w, Table::Users, &user).unwrap();
     assert_eq!(ask("wrong").unwrap_err().to_string(), "Type your email address exactly as it is shown");
-    assert_eq!(ask("rohit@example.test").unwrap_err().to_result()["errorData"]["code"], "reauth");
+    assert_eq!(
+        ask("rohit@example.test").unwrap_err().to_result()["errorData"],
+        json!({ "code": "reauth", "message": crate::native_auth::REAUTH })
+    );
     assert_eq!(get(&w, Table::Users, &user).unwrap(), before);
     assert_eq!(w.app.store.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap(), 0);
     os_auth(&w).await;
@@ -334,17 +345,18 @@ async fn no_email_requires_literal_local_profile_confirmation_and_os_proof() {
     let w = native_world("account-no-email");
     let user = account(&w);
     assert_eq!(preview(&w)["email"], "");
-    for confirm in ["", "native@example.test", "delete local profile", "DELETE  LOCAL PROFILE"] {
+    let local = super::LOCAL_CONFIRM;
+    for confirm in ["".to_owned(), "native@example.test".to_owned(), local.to_lowercase(), local.replace(' ', "  ")] {
         assert_eq!(
             w.refused(&w.owner, "accountDeletion:schedule", json!({ "confirm": confirm })),
-            "Type DELETE LOCAL PROFILE exactly as it is shown"
+            format!("Type {local} exactly as it is shown")
         );
     }
-    let err = w.call(&w.owner, "accountDeletion:schedule", json!({ "confirm": "DELETE LOCAL PROFILE" })).unwrap_err();
-    assert_eq!(err.to_result()["errorData"]["code"], "reauth");
+    let err = w.call(&w.owner, "accountDeletion:schedule", json!({ "confirm": super::LOCAL_CONFIRM })).unwrap_err();
+    assert_eq!(err.to_result()["errorData"], json!({ "code": "reauth", "message": crate::native_auth::REAUTH }));
     assert!(get(&w, Table::Users, &user).unwrap().get("email").is_none());
     os_auth(&w).await;
-    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": " DELETE LOCAL PROFILE " }));
+    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": format!(" {local} ") }));
     assert!(get(&w, Table::Users, &user).unwrap().get("email").is_none());
 }
 
@@ -356,7 +368,7 @@ async fn pending_account_locks_access_and_cancel_restores_without_fresh_proof() 
     let (_, priya) = w.join("priya");
     w.patch(Table::Members, &priya, json!({ "role": "owner" }));
     os_auth(&w).await;
-    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": "DELETE LOCAL PROFILE" }));
+    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": super::LOCAL_CONFIRM }));
     let job = get(&w, Table::Users, &user).unwrap()["deletion"]["job"].as_str().unwrap().to_owned();
     assert_eq!(w.ok(&w.owner, "workspaces:get", json!({ "workspaceId": w.ws })), Value::Null);
     assert!(w.call(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "still here?" })).is_err());
@@ -378,7 +390,7 @@ async fn pending_account_locks_access_and_cancel_restores_without_fresh_proof() 
 }
 
 // TS: hub/convex/accountDeletion.test.ts:104-155, local/shared/history assertions only.
-// :111-116,145-152 and the entire :157 WorkOS retry test are excluded by the separate-host decision.
+// :111-116,145-152 (the WorkOS login) and the whole :157 retry test are left out by the separate-host decision.
 // Native time advances on disposable deletion metadata instead of the hosted fake Date (:117-118).
 #[tokio::test]
 async fn due_keeps_shared_authorship_and_purges_solo_history_bindings_and_local_files_only() {
@@ -422,8 +434,25 @@ async fn due_keeps_shared_authorship_and_purges_solo_history_bindings_and_local_
             tx.insert(Table::Storage, fields(json!({ "key": "account-shared-bytes", "workspaceId": w.ws, "size": 12 })))
         })
         .unwrap();
+    // Rows and files krnl-import kept aside go with their workspace: the solo one's with it, the shared one's stay.
+    w.app
+        .store
+        .write(|tx| {
+            for (id, ws) in [("account-kept-solo", solo.as_str()), ("account-kept-shared", w.ws.as_str())] {
+                tx.conn().execute(
+                    "insert into importedRows values (?1, 'releaseFeeds', 1, ?2, ?3)",
+                    krnl_store::rusqlite::params![id, json!({ "workspaceId": ws, "name": id }).to_string(), ws],
+                )?;
+                tx.conn().execute(
+                    "insert into importedFiles values (?1, ?2, 'text/plain', 4, 'held', ?3)",
+                    krnl_store::rusqlite::params![id, ws, b"held".as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
     os_auth(&w).await;
-    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": "DELETE LOCAL PROFILE" }));
+    w.ok(&w.owner, "accountDeletion:schedule", json!({ "confirm": super::LOCAL_CONFIRM }));
     let deletion = get(&w, Table::Users, &user).unwrap()["deletion"].clone();
     // Drive time on disposable deletion metadata, not OS proof or a production clock.
     w.patch(Table::Users, &user, json!({ "deletion": { "at": super::now_ms() - 1.0, "requestedAt": deletion["requestedAt"], "job": deletion["job"] } }));
@@ -485,25 +514,49 @@ async fn due_keeps_shared_authorship_and_purges_solo_history_bindings_and_local_
                 )?,
                 0
             );
-            // Same naming assertion as TS: only createdBy of the shared workspace may retain this user.
-            for table in Table::ALL.into_iter().filter(|t| !matches!(t, Table::ScheduledFunctions | Table::Deletions)) {
-                let mut query =
-                    r.conn().prepare(&format!("select id from {} where id = ?1 or doc like ?2", table.name()))?;
-                let ids = query
-                    .query_map(krnl_store::rusqlite::params![user, format!("%{user}%")], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                assert!(
-                    ids.is_empty() || (table == Table::Workspaces && ids == [w.ws.clone()]),
-                    "remaining account reference in {}: {ids:?}",
-                    table.name()
-                );
+            let tables: Vec<&str> = Table::ALL
+                .into_iter()
+                .filter(|t| !matches!(t, Table::ScheduledFunctions | Table::Deletions))
+                .map(|t| t.name())
+                .chain(["importedRows"])
+                .collect();
+            let found =
+                |sql: &str, params: &[&dyn krnl_store::rusqlite::ToSql]| -> anyhow::Result<Vec<(String, String)>> {
+                    let mut out = Vec::new();
+                    for table in &tables {
+                        let mut query = r.conn().prepare(&sql.replace("{table}", table))?;
+                        for id in query.query_map(params, |r| r.get::<_, String>(0))? {
+                            out.push((table.to_string(), id?));
+                        }
+                    }
+                    Ok(out)
+                };
+            // TS :132-138: nothing names the account any more, but the shared workspace's maker.
+            let naming = format!("%{user}%");
+            assert_eq!(
+                found("select id from {table} where id = ?1 or doc like ?2", &[&user, &naming])?,
+                [("workspaces".to_owned(), w.ws.clone())]
+            );
+            // TS :140-144: the workspace he was alone in is gone, kept rows included.
+            assert_eq!(
+                found("select id from {table} where id = ?1 or doc ->> '$.workspaceId' = ?1", &[&solo])?,
+                Vec::<(String, String)>::new()
+            );
+            for table in ["importedRows", "importedFiles"] {
+                let left = |ws: &str| {
+                    r.conn().query_row(&format!("select count(*) from {table} where workspaceId = ?1"), [ws], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                };
+                assert_eq!(left(&solo)?, 0, "{table}");
+                assert_eq!(left(&w.ws)?, 1, "{table}");
             }
             Ok(())
         })
         .unwrap();
 }
 
-// TS: hub/convex/accountDeletion.ts:134-143. More than 20 current memberships continue in another job.
+// TS: hub/convex/accountDeletion.ts:134-141. More than 20 current memberships continue in another job.
 #[test]
 fn due_settles_twenty_memberships_then_continues_and_ignores_missing_cancelled_and_early() {
     let w = World::new("account-due-batch");
@@ -566,7 +619,7 @@ fn lifecycle_validators_and_missing_users_refuse_before_any_scheduling_write() {
         assert!(matches!(w.call(&stranger, path, a), Err(AppError::BadArgs(_))), "{path}");
     }
     for (path, a) in [
-        ("accountDeletion:schedule", json!({ "confirm": "DELETE LOCAL PROFILE" })),
+        ("accountDeletion:schedule", json!({ "confirm": super::LOCAL_CONFIRM })),
         ("accountDeletion:cancel", json!({})),
     ] {
         assert_eq!(w.refused(&stranger, path, a), "Sign in first");

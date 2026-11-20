@@ -292,6 +292,16 @@ fn export_person(w: &World, who: &Identity) -> Value {
 #[test]
 fn carries_every_visible_row_and_layout() {
     let f = fixture("exports-every");
+    let plan = f.w.ok(&f.w.owner, "exports:plan", json!({"workspaceId":f.w.ws}));
+    let workspace_tables: Vec<_> = export_map::MAP
+        .iter()
+        .filter(|e| matches!(e.rule, Rule::Open { workspace: true, .. }))
+        .map(|e| e.table)
+        .collect();
+    assert_eq!(plan["tables"], json!(workspace_tables));
+    let workspace = f.w.app.store.read(|r| r.get(Table::Workspaces, &f.w.ws)).unwrap().unwrap();
+    assert!(workspace.get("name").is_some());
+    assert_eq!((plan.get("name"), plan.get("by")), (workspace.get("name"), Some(&json!("Rohit"))));
     let e = export_workspace(&f, &f.w.owner);
     for table in tables_for(false) {
         assert!(!e[table]["rows"].as_array().unwrap().is_empty(), "{table}");
@@ -343,18 +353,25 @@ fn carries_every_visible_row_and_layout() {
     assert_eq!(e["issues"]["files"].as_object().unwrap().len(), 2);
     assert!(docs.len() >= 3);
     assert!(docs.keys().any(|p| p.starts_with("docs/workspace/")));
-    let issue = e["issues"]["files"].as_object().unwrap().values().next().unwrap().as_str().unwrap();
+    let issue = e["issues"]["files"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_str)
+        .find(|t| t.contains("Plan: the \"first\" ZX9EXPORTA"))
+        .unwrap();
     assert!(issue.contains("assignee: \"Dave\""));
     assert!(issue.contains("**Rohit** commented on"));
     assert!(issue.contains("Mia commented in alpha"));
-    assert!(e["messages"]["files"].as_object().unwrap().keys().any(|p| regex::Regex::new(
-        r"^channels/ALPHA/general/\d{4}-\d{2}\.md$"
-    )
-    .unwrap()
-    .is_match(p)));
-    let channel = e["messages"]["files"].to_string();
-    assert!(channel.contains("replying to Mia"));
-    assert!(channel.contains("**Rohit**"));
+    let (path, month) = e["messages"]["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, t)| t.as_str().unwrap().contains("Mia in alpha ZX9EXPORTA"))
+        .unwrap();
+    assert!(regex::Regex::new(r"^channels/ALPHA/general/\d{4}-\d{2}\.md$").unwrap().is_match(path), "{path}");
+    assert!(month.as_str().unwrap().contains("**Rohit** ·"));
+    assert!(month.as_str().unwrap().contains("replying to Mia"));
     let attached: BTreeSet<_> = e
         .as_object()
         .unwrap()
@@ -414,6 +431,13 @@ fn carries_no_secret_and_reports_every_removed_field_and_skipped_table() {
             }
         }
     }
+    // TS :772: the one-time secrets a key, a pairing and a room code are made with.
+    let key = f.w.ok(&f.w.owner, "keys:create", json!({"workspaceId":f.w.ws,"label":"Device ZX9EXPORTA"}));
+    let pairing = f.w.ok(&f.w.owner, "keys:startPairing", json!({"workspaceId":f.w.ws,"label":"Pairing ZX9EXPORTA"}));
+    let room = f.w.ok(&f.w.owner, "rooms:createCode", json!({"workspaceId":f.w.ws,"projectId":f.seeded["projects"]}));
+    for value in [&key["key"], &pairing["code"], &room["display"]] {
+        sentinels.push(value.as_str().unwrap().to_owned());
+    }
     let workspace = export_workspace(&f, &f.w.owner);
     let personal = export_person(&f.w, &f.w.owner);
     let text = format!("{workspace}{personal}");
@@ -457,14 +481,20 @@ fn workspace_has_no_foreign_workspace_or_personal_history() {
 #[test]
 fn every_workspace_call_requires_a_human_owner_or_admin() {
     let f = fixture("exports-roles");
-    assert!(!export_workspace(&f, &f.dave)["messages"]["rows"].as_array().unwrap().is_empty());
-    for who in [&f.mia, &person("outside"), &person("signedout")] {
+    assert_eq!(export_workspace(&f, &f.dave)["messages"]["rows"].as_array().unwrap().len(), 5);
+    for (who, name) in [(&f.mia, "a member"), (&person("outside"), "someone outside"), (&person("signedout"), "nobody")]
+    {
         for (path, a) in [
             ("exports:plan", json!({"workspaceId":f.w.ws})),
             ("exports:page", json!({"workspaceId":f.w.ws,"table":"messages","cursor":null})),
             ("exports:fileLinks", json!({"workspaceId":f.w.ws,"storageIds":f.files})),
         ] {
-            assert!(f.w.call(who, path, a).is_err());
+            match f.w.call(who, path, a) {
+                Err(AppError::App { code, .. }) => {
+                    assert!(["forbidden", "unauthenticated", "unauthorized"].contains(&code), "{name} {path}: {code}")
+                }
+                other => panic!("{name} {path}: {other:?}"),
+            }
         }
     }
     refuse(
@@ -739,6 +769,9 @@ fn personal_profile_memberships_history_and_own_writing_only() {
         assert_eq!(rows.len(), n, "{t}");
         assert!(rows.iter().all(|r| r[field] == f.w.me));
     }
+    assert!(e["issueActivity"]["rows"].as_array().unwrap().iter().all(|a| a["kind"] == "comment"));
+    let bodies: Vec<_> = e["boardComments"]["rows"].as_array().unwrap().iter().map(|c| c["body"].clone()).collect();
+    assert_eq!(bodies, [json!("Body ZX9EXPORTA")]);
     assert_eq!(ids(&e["workspaces"]), BTreeSet::from([f.w.ws.clone(), f.own_other_ws.clone()]));
     let user = e["users"]["rows"][0]["_id"].clone();
     assert!(e["members"]["rows"].as_array().unwrap().iter().all(|r| r["userId"] == user));
@@ -765,27 +798,17 @@ fn personal_exports_have_no_signin_handles_or_workspace_secrets() {
 fn personal_writing_requires_current_project_and_workspace_access() {
     let f = fixture("exports-lost-access");
     let e = export_person(&f.w, &f.mia);
-    assert!(e.to_string().contains("Mia in alpha"));
-    assert!(e.to_string().contains("Mia commented in alpha"));
-    assert!(e.to_string().contains("Mia on the row"));
+    let text = e.to_string();
+    // Mia wrote in both projects and lost Beta (the fixture): only Alpha is in her export.
+    assert!(text.contains("Mia in alpha ZX9EXPORTA"));
+    assert!(!text.contains("Mia in beta ZX9EXPORTA"));
+    assert!(text.contains("Mia commented in alpha ZX9EXPORTA"));
+    assert!(!text.contains("Mia commented in beta ZX9EXPORTA"));
+    assert!(text.contains("Mia on the row ZX9EXPORTA"));
+    assert!(!text.contains("Alice replies"));
+    assert!(!text.contains("Alice in beta"));
     assert_eq!(e["historySessions"]["rows"], json!([]));
-    assert!(!e.to_string().contains("Alice replies"));
-    // Remove the workspace grant and give just one project. Chat in a second project is lost.
-    let other = f.w.put(Table::Projects, json!({"workspaceId":f.w.ws,"name":"Other","key":"OTHER","order":1}));
-    let channel = f.w.put(Table::Channels, json!({"workspaceId":f.w.ws,"projectId":other,"name":"other"}));
-    f.w.put(Table::Messages,json!({"workspaceId":f.w.ws,"channelId":channel,"authorId":f.mia_m,"body":"Mia in beta ZX9EXPORTA","kind":"note"}));
-    f.w.app
-        .store
-        .write(|w| {
-            w.conn().execute("delete from grants where json_extract(doc,'$.memberId')=?1", [&f.mia_m])?;
-            Ok(())
-        })
-        .unwrap();
-    f.w.put(Table::Grants,json!({"workspaceId":f.w.ws,"projectId":f.seeded["projects"],"memberId":f.mia_m,"perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}}));
-    let after = export_person(&f.w, &f.mia);
-    assert!(!after.to_string().contains("Mia in beta"));
-    assert!(after.to_string().contains("Mia commented in alpha"));
-    f.w.patch(Table::Members, &f.mia_m, json!({"removed":true}));
+    f.w.ok(&f.w.owner, "members:remove", json!({"memberId":f.mia_m}));
     let after = export_person(&f.w, &f.mia);
     for t in ["messages", "members", "workspaces"] {
         assert_eq!(after[t]["rows"], json!([]));
@@ -926,24 +949,6 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    // Diagnose the complete native walk contract before a fixture can stop at its first missing
-    // declaration. Hosted parent descriptors must resolve to real, registered native indexes.
-    let mut missing = Vec::new();
-    for e in export_map::MAP.iter().filter(|e| export_map::exportable(e.table)) {
-        let Some(table) = export_map::native(e.table) else { continue };
-        let Some(entry) = super::super::purge::entry(table) else { continue };
-        for link in entry.parents {
-            match link {
-                super::super::purge::Link::Under { index, keep: None, .. }
-                    if krnl_store::Index::get(table, index).is_err() =>
-                {
-                    missing.push(format!("{}.{index}", e.table));
-                }
-                _ => {}
-            }
-        }
-    }
-    assert!(missing.is_empty(), "native export indexes missing: {missing:?}");
     assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
     let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
@@ -1063,7 +1068,7 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
         json!({"workspaceId":f.w.ws,"createdBy":f.w.me,"tokenHash":hash,"label":"Export device","revoked":false,
             "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}}),
     );
-    let agent=f.w.put(Table::Members,json!({"workspaceId":f.w.ws,"kind":"agent","name":"ExportAgent","role":"admin","agent":{"keyId":api,"createdBy":f.w.me,"runtime":"local"}}));
+    f.w.put(Table::Members,json!({"workspaceId":f.w.ws,"kind":"agent","name":"ExportAgent","role":"admin","agent":{"keyId":api,"createdBy":f.w.me,"runtime":"local"}}));
     let credential = StorageCredential { token_hash: hash, agent: "ExportAgent".into(), mcp: false, grant: None };
     let credential_link =
         f.w.app
@@ -1088,7 +1093,6 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
     );
     f.w.patch(Table::Members, &f.w.me, json!({"removed":true}));
     assert_eq!(storage::serve_file(State(f.w.app.clone()), request(&app_link)).await.status(), StatusCode::FORBIDDEN);
-    assert!(!agent.is_empty());
 }
 
 // Direct refusal gaps: table refusal precedes root lookup, and only fileLinks catches read errors.
@@ -1233,4 +1237,268 @@ fn numeric_parent_keys_resume_after_json_cursor_round_trip() {
     let all = drain(|c| page(&w, &w.owner, "folders", c));
     assert_eq!(ids(&all), expected);
     assert_eq!(all["rows"].as_array().unwrap().len(), 250);
+}
+
+// u02 F2: an explicit null in a free index field sorts after an absent one, live or kept, and a page that stops on
+// such a row resumes past it. TS exportWalk.ts:105 `same` reads null and absent alike, and :122-125 skips the rows
+// at or before the position by creation time and id.
+#[test]
+fn explicit_null_in_a_free_index_field_is_read_once_across_pages() {
+    let w = World::new("exports-null-field");
+    let board = w.put(Table::Boards, json!({"workspaceId":w.ws,"name":"Board"}));
+    let hops = export_map::hops_from("workspaces", "boardMedia").unwrap().unwrap();
+    assert_eq!(hops.last().map(|h| (h.index, h.extra)), Some(("by_boardId_and_name", Some("name"))));
+    let insert = |n: usize, name: Option<&str>| -> Vec<String> {
+        w.app
+            .store
+            .write(|t| {
+                (0..n)
+                    .map(|_| {
+                        let mut row =
+                            fields(json!({"boardId":board,"storageId":krnl_core::id::new_id(Table::Storage)}));
+                        if let Some(name) = name {
+                            row.insert("name".into(), serde_json::from_str(name)?);
+                        }
+                        t.insert(Table::BoardMedia, row)
+                    })
+                    .collect()
+            })
+            .unwrap()
+    };
+    let held = kept(
+        &w,
+        "boardMedia",
+        Table::BoardMedia.number(),
+        json!({"boardId":board,"name":null,"storageId":krnl_core::id::new_id(Table::Storage)}),
+    );
+    let mut expected = insert(3, None);
+    expected.push(held);
+    expected.extend(insert(200, Some("null")));
+    for name in [r#""a""#, r#""b""#, r#""c""#] {
+        expected.extend(insert(1, Some(name)));
+    }
+    let first = page(&w, &w.owner, "boardMedia", None);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 200);
+    let cursor: Value = serde_json::from_str(first["cursor"].as_str().unwrap()).unwrap();
+    assert_eq!(cursor["pos"][1][0], Value::Null);
+    assert_eq!(cursor["pos"][1][2], json!(expected[199]));
+    let second = page(&w, &w.owner, "boardMedia", first["cursor"].as_str());
+    assert_eq!(second["cursor"], Value::Null);
+    let got: Vec<_> = first["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["rows"].as_array().unwrap())
+        .map(|r| r["_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(got, expected);
+}
+
+// u02 F1: one scan per parent reads the live index and the kept rows a batch at a time and merges them. 150 live and
+// 300 kept rows of one table, interleaved by creation time, come out once each and in creation order, across
+// batches and pages.
+#[test]
+fn kept_and_live_rows_interleaved_by_creation_time_keep_their_order_across_batches_and_pages() {
+    let w = World::new("exports-kept-interleaved");
+    let doc = w.put(
+        Table::Docs,
+        json!({"workspaceId":w.ws,"title":"Page","markdown":"Text","updatedBy":w.me,"updatedAt":1791027720000i64}),
+    );
+    let hops = export_map::hops_from("workspaces", "docMedia").unwrap().unwrap();
+    assert_eq!(hops.iter().map(|h| (h.index, h.extra)).collect::<Vec<_>>(), [("by_workspaceId", None)]);
+    let expected: Vec<String> = w
+        .app
+        .store
+        .write(|t| {
+            let mut ids = Vec::new();
+            for i in 0..450u32 {
+                let id = krnl_core::id::new_id(Table::DocMedia);
+                let created = 1000.0 + f64::from(i);
+                let row = json!({"workspaceId":w.ws,"docId":doc,"storageId":krnl_core::id::new_id(Table::Storage),"name":format!("File {i}")});
+                if i % 3 == 0 {
+                    t.insert_moved(Table::DocMedia, &id, created, fields(row))?;
+                } else {
+                    t.conn().execute(
+                        "insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'docMedia',?2,?3,?4)",
+                        params![id, created, row.to_string(), w.ws],
+                    )?;
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        })
+        .unwrap();
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    for size in [200, 200, 50] {
+        let p = page(&w, &w.owner, "docMedia", cursor.as_deref());
+        assert_eq!(p["rows"].as_array().unwrap().len(), size);
+        got.extend(p["rows"].as_array().unwrap().iter().map(|r| r["_id"].as_str().unwrap().to_owned()));
+        cursor = p["cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(cursor, None);
+    assert_eq!(got, expected);
+}
+
+// u02 T1: the way down to every table, as TS hopsFrom finds it (exportWalk.ts:69): the u02 review recomputed both
+// searches from the two maps and the two index lists. A reordered purge link must not change the route, and so the
+// `sees` checks on the way.
+#[test]
+fn every_table_is_reached_by_the_typescript_route() {
+    type Route = (&'static str, &'static str, &'static [(&'static str, &'static str, Option<&'static str>)]);
+    let routes: &[Route] = &[
+        ("workspaces", "apiKeys", &[("apiKeys", "by_workspaceId", None)]),
+        ("workspaces", "roomCodes", &[("roomCodes", "by_workspaceId", None)]),
+        ("workspaces", "grants", &[("grants", "by_workspaceId_and_projectId", Some("projectId"))]),
+        ("workspaces", "members", &[("members", "by_workspaceId_and_kind", Some("kind"))]),
+        ("workspaces", "projects", &[("projects", "by_workspaceId_and_order", Some("order"))]),
+        (
+            "workspaces",
+            "folders",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("folders", "by_workspaceId_and_projectId_and_order", Some("order")),
+            ],
+        ),
+        ("workspaces", "channels", &[("channels", "by_workspaceId_and_projectId", Some("projectId"))]),
+        ("workspaces", "messages", &[("messages", "by_workspaceId", None)]),
+        ("workspaces", "issues", &[("issues", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "issueDescriptions",
+            &[("issues", "by_workspaceId", None), ("issueDescriptions", "by_issueId_and_revision", Some("revision"))],
+        ),
+        ("workspaces", "issueActivity", &[("issues", "by_workspaceId", None), ("issueActivity", "by_issueId", None)]),
+        ("workspaces", "issueMedia", &[("issues", "by_workspaceId", None), ("issueMedia", "by_issueId", None)]),
+        (
+            "workspaces",
+            "reviews",
+            &[("issues", "by_workspaceId", None), ("reviews", "by_issueId_and_round", Some("round"))],
+        ),
+        ("workspaces", "issueMoves", &[("issues", "by_workspaceId", None), ("issueMoves", "by_issueId", None)]),
+        (
+            "workspaces",
+            "retiredKeys",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("retiredKeys", "by_projectId_and_key", Some("key")),
+            ],
+        ),
+        (
+            "workspaces",
+            "sites",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("sites", "by_projectId", None)],
+        ),
+        ("workspaces", "pins", &[("issues", "by_workspaceId", None), ("pins", "by_issueId", None)]),
+        ("workspaces", "githubInstallations", &[("githubInstallations", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "githubRepos",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("githubRepos", "by_projectId", None)],
+        ),
+        ("workspaces", "workingRules", &[("workingRules", "by_workspaceId_and_projectId", Some("projectId"))]),
+        (
+            "workspaces",
+            "releaseFeeds",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("releaseFeeds", "by_projectId_and_productId", Some("productId")),
+            ],
+        ),
+        ("workspaces", "githubLinks", &[("issues", "by_workspaceId", None), ("githubLinks", "by_issueId", None)]),
+        (
+            "workspaces",
+            "changelogEntries",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("changelogEntries", "by_projectId_and_publishedAt", Some("publishedAt")),
+            ],
+        ),
+        (
+            "workspaces",
+            "whatsTrueLinks",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("whatsTrueLinks", "by_projectId", None)],
+        ),
+        ("workspaces", "docs", &[("docs", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "docRevisions",
+            &[("docs", "by_workspaceId", None), ("docRevisions", "by_docId_and_revision", Some("revision"))],
+        ),
+        ("workspaces", "docLinks", &[("docs", "by_workspaceId", None), ("docLinks", "by_fromId", None)]),
+        ("workspaces", "docMedia", &[("docMedia", "by_workspaceId", None)]),
+        ("workspaces", "databases", &[("databases", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "databaseRows",
+            &[("databases", "by_workspaceId", None), ("databaseRows", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseComments",
+            &[
+                ("databases", "by_workspaceId", None),
+                ("databaseRows", "by_databaseId", None),
+                ("databaseComments", "by_rowId", None),
+            ],
+        ),
+        (
+            "workspaces",
+            "databaseRelationEdges",
+            &[
+                ("databases", "by_workspaceId", None),
+                ("databaseRows", "by_databaseId", None),
+                ("databaseRelationEdges", "by_sourceId_and_propertyId", Some("propertyId")),
+            ],
+        ),
+        (
+            "workspaces",
+            "databaseViews",
+            &[("databases", "by_workspaceId", None), ("databaseViews", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseForms",
+            &[("databases", "by_workspaceId", None), ("databaseForms", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseTemplates",
+            &[("databases", "by_workspaceId", None), ("databaseTemplates", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseChanges",
+            &[("databases", "by_workspaceId", None), ("databaseChanges", "by_databaseId_and_batchId", Some("batchId"))],
+        ),
+        ("workspaces", "boards", &[("boards", "by_workspaceId", None)]),
+        ("workspaces", "boardOps", &[("boards", "by_workspaceId", None), ("boardOps", "by_boardId", None)]),
+        ("workspaces", "boardComments", &[("boards", "by_workspaceId", None), ("boardComments", "by_boardId", None)]),
+        (
+            "workspaces",
+            "boardMedia",
+            &[("boards", "by_workspaceId", None), ("boardMedia", "by_boardId_and_name", Some("name"))],
+        ),
+        ("workspaces", "runs", &[("runs", "by_workspaceId_and_status", Some("status"))]),
+        ("users", "historySessions", &[("historySessions", "by_userId_and_endedAt", Some("endedAt"))]),
+        (
+            "users",
+            "historyMessages",
+            &[
+                ("historySessions", "by_userId_and_endedAt", Some("endedAt")),
+                ("historyMessages", "by_sessionId_and_seq", Some("seq")),
+            ],
+        ),
+        (
+            "users",
+            "historyItems",
+            &[("historySessions", "by_userId_and_endedAt", Some("endedAt")), ("historyItems", "by_sessionId", None)],
+        ),
+    ];
+    for &(root, table, route) in routes {
+        let hops = export_map::hops_from(root, table).unwrap().unwrap();
+        assert_eq!(hops.iter().map(|h| (h.table, h.index, h.extra)).collect::<Vec<_>>(), route, "{root} to {table}");
+    }
+    let workspace: BTreeSet<_> = routes.iter().filter(|r| r.0 == "workspaces").map(|r| r.1).collect();
+    assert_eq!(workspace, tables_for(false).into_iter().filter(|t| *t != "workspaces").collect());
 }

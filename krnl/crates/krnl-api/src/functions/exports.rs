@@ -46,8 +46,9 @@ fn tables_for(personal: bool) -> Vec<&'static str> {
         .map(|e| e.table)
         .collect()
 }
-// TS: hub/convex/exports.ts:56 planOf, 151 tableIn.
-fn plan_of(personal: bool, name: &str, by: &str) -> Value {
+// TS: hub/convex/exports.ts:54 planOf, 152 tableIn. The names are sent as they are stored; a missing one is
+// left out of the answer, as Convex leaves out an undefined field.
+fn plan_of(personal: bool, name: Option<&Value>, by: Option<&Value>) -> Value {
     let tables = tables_for(personal);
     let skipped = if personal {
         vec![]
@@ -70,7 +71,13 @@ fn plan_of(personal: bool, name: &str, by: &str) -> Value {
             (!fields.is_empty()).then(|| json!({"table":table,"fields":fields}))
         })
         .collect();
-    json!({"scope":if personal {"personal"} else {"workspace"},"name":name,"by":by,"tables":tables,"skipped":skipped,"removed":removed})
+    let mut plan = json!({"scope":if personal {"personal"} else {"workspace"},"tables":tables,"skipped":skipped,"removed":removed});
+    for (key, value) in [("name", name), ("by", by)] {
+        if let Some(value) = value {
+            plan[key] = value.clone();
+        }
+    }
+    plan
 }
 fn table_in(personal: bool, table: &str) -> AppResult<&'static str> {
     tables_for(personal)
@@ -197,11 +204,7 @@ fn plan(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let me = admin(ctx, r, &workspace_id)?;
     let workspace =
         r.get(Table::Workspaces, &workspace_id)?.ok_or_else(|| AppError::app("not_found", "No such workspace"))?;
-    let value = plan_of(
-        false,
-        super::export_format::required_text(&workspace, "name")?,
-        super::export_format::required_text(&me, "name")?,
-    );
+    let value = plan_of(false, workspace.get("name"), me.get("name"));
     workspace_reply(me, value)
 }
 #[derive(Deserialize)]
@@ -272,11 +275,7 @@ fn file_links(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 fn personal_plan(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
     let user = require_user(ctx, r)?;
-    let value = plan_of(
-        true,
-        super::export_format::required_text(&user, "name")?,
-        super::export_format::required_text(&user, "name")?,
-    );
+    let value = plan_of(true, user.get("name"), user.get("name"));
     personal_reply(user, value)
 }
 // TS: hub/convex/exports.ts:236 memberships. The hundred visible rows, after removed members are refused.

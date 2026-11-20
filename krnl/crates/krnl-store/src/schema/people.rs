@@ -89,7 +89,6 @@ mod tests {
                     r.walk(&range, Order::Asc, None)?.visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 10);
                 let ids: Vec<_> = rows.iter().map(|r| r.get()["_id"].as_str().unwrap()).collect();
                 assert_eq!(ids, ["workspace", "explicit-null", "project"]);
-                assert!(Index::get(Table::Grants, "by_memberId_and_projectId").is_ok());
                 let changed: i64 = r.conn().query_row(
                     "select count(*) from migrations where name != ?1 and at != 0",
                     [name],

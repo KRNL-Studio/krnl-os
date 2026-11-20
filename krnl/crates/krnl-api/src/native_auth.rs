@@ -1,5 +1,5 @@
 //! Native OS proof, separate from hosted account sign-in. There is no hosted counterpart to this
-//! route. Only the ten-minute freshness and `reauth` contract come from hub/convex/lib/signIns.ts.
+//! route. Only the ten-minute freshness and the `reauth` refusal come from hub/convex/lib/signIns.ts.
 //! Proof is private to one App, never stored, exported, imported or refreshed by ordinary reads.
 
 use std::future::Future;
@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::Next;
+use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::FutureExt;
 use krnl_core::{AppError, AppResult, Table};
@@ -21,10 +20,12 @@ use serde_json::json;
 use crate::rpc::Ctx;
 use crate::App;
 
-const PATH: &str = "/api/native/reauthenticate";
+pub(crate) const PATH: &str = "/api/native/reauthenticate";
 const FRESH: Duration = Duration::from_secs(600);
 const CHALLENGE_LIMIT: Duration = Duration::from_secs(60);
-const REAUTH: &str = "Authenticate with your operating system again to confirm. Deleting needs OS authentication from the last 10 minutes.";
+// TS: hub/convex/lib/signIns.ts:6 SIGN_IN_AGAIN. The same words as hosted: the native dialog shows its own
+// line for this refusal and offers OS authentication.
+pub(crate) const REAUTH: &str = "Sign in again to confirm. Deleting needs a sign-in from the last 10 minutes.";
 
 #[derive(Clone, Copy, Debug)]
 struct Moment {
@@ -281,28 +282,6 @@ fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
     crate::json_answer(status, json!({ "error": { "code": code, "message": message } }))
 }
 
-fn origin_ok(headers: &HeaderMap) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let Some(origin) = origins.next() else { return true };
-    origins.next().is_none()
-        && origin
-            .to_str()
-            .ok()
-            .zip(headers.get(header::HOST).and_then(|h| h.to_str().ok()))
-            .is_some_and(|(origin, host)| origin == format!("http://{host}"))
-}
-
-/// Also covers the existing outer host/HEAD middleware, method refusals and extractor limits.
-/// Other routes retain their existing headers and behaviour.
-pub(crate) async fn no_store(req: Request, next: Next) -> Response {
-    let native = req.uri().path() == PATH;
-    let mut response = next.run(req).await;
-    if native {
-        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    response
-}
-
 async fn read_profile(app: Arc<App>) -> Option<Profile> {
     tokio::task::spawn_blocking(move || app.store.read(|r| Ok(profile(&app, r)?))).await.ok()?.ok()?
 }
@@ -311,7 +290,9 @@ pub(crate) async fn reauthenticate(State(app): State<Arc<App>>, req: Request) ->
     if !crate::authorized(&app, req.headers()) {
         return refusal(StatusCode::UNAUTHORIZED, "unauthenticated", "Authenticate with this app's launch token.");
     }
-    if req.headers().contains_key(crate::PERSON) || !origin_ok(req.headers()) {
+    // Only the App's own person: a build that serves test people (crate::SERVES_TEST_PEOPLE) lets this
+    // header past the host check, and proof would be the App's, not theirs.
+    if req.headers().contains_key(crate::PERSON) {
         return refusal(StatusCode::FORBIDDEN, "forbidden", "Use this native profile's own window.");
     }
     let Ok(body) = axum::body::to_bytes(req.into_body(), 1024).await else {

@@ -811,7 +811,6 @@ pub(crate) const DELETED_USER: &str = "Deleted user";
 
 /// End the membership before removing its account link. Authored content keeps this member ID.
 // TS: hub/convex/members.ts:447-450
-#[allow(dead_code, reason = "the future account deletion settlement will consume this private helper")]
 pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     end_membership(ctx, w, m)?;
     w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;

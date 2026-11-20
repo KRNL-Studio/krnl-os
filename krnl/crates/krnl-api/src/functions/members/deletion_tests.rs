@@ -107,6 +107,8 @@ fn public_leave_and_reentry_keep_old_mcp_connections_revoked() {
     let back = row(&w, Table::Members, &member);
     assert_eq!(back["removed"], false);
     assert_eq!(back["userId"], user);
+    // TS :229-232: a member again, with what the new code gives.
+    assert_eq!(back["role"], "member");
     assert_eq!(row(&w, Table::McpGrants, &g), ended);
 }
 

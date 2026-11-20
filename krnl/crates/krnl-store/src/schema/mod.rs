@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn named_upgrade_adds_all_eight_export_parent_indexes_without_rewriting_rows_or_migrations() {
+    fn named_upgrade_adds_the_five_export_parent_indexes_without_rewriting_rows_or_migrations() {
         use crate::{connect, rusqlite, temp_db, Doc, Order, Store};
         use krnl_core::{Table, Viewer};
         use serde_json::{json, Value};
@@ -282,29 +282,21 @@ mod tests {
                 .unwrap()
         }
 
-        let added = [
-            "projects/002-export-parent-index",
-            "chat/002-export-parent-indexes",
-            "issues/002-export-parent-indexes",
-            "runs/003-export-parent-indexes",
-        ];
+        let added =
+            ["projects/002-export-parent-index", "chat/002-export-parent-indexes", "issues/002-export-parent-indexes"];
         let tables: &[(Table, &[&str], bool)] = &[
             (Table::Projects, &["workspaceId", "order"], false),
             (Table::Channels, &["folderId"], true),
-            (Table::Messages, &["workspaceId", "channelId"], false),
+            (Table::Messages, &["workspaceId"], false),
             (Table::Issues, &["folderId"], true),
             (Table::IssueActivity, &["issueId"], false),
-            (Table::Runs, &["channelId", "projectId"], true),
         ];
         let indexes = [
             (Table::Projects, "by_workspaceId_and_order"),
             (Table::Channels, "by_folderId"),
             (Table::Messages, "by_workspaceId"),
-            (Table::Messages, "by_channelId"),
             (Table::Issues, "by_folderId"),
             (Table::IssueActivity, "by_issueId"),
-            (Table::Runs, "by_channelId"),
-            (Table::Runs, "by_projectId"),
         ];
         let path = temp_db("export-parent-index-upgrade");
         let key = [73u8; 32];

@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, TryLockError};
 
 use block2::RcBlock;
 use krnl_api::native_auth::{Authenticated, Challenge, VerificationError, Verifier};
@@ -14,8 +14,9 @@ use objc2_local_authentication::{LAContext, LAPolicy};
 
 pub(super) struct LocalAuthentication;
 
-// A cancelled HTTP task may finish before its worker invalidates the context. A new worker fails
-// closed until the old worker retires it. There are never competing contexts, even across Apps.
+// A cancelled HTTP task may finish before its worker invalidates the context. A new worker fails,
+// and may be tried again, until the old worker retires it. There are never competing contexts, even
+// across Apps.
 static OS_OPERATION: Mutex<()> = Mutex::new(());
 
 impl Verifier for LocalAuthentication {
@@ -33,7 +34,16 @@ impl Verifier for LocalAuthentication {
 }
 
 fn evaluate(challenge: Challenge) -> Result<Authenticated, VerificationError> {
-    let _operation = OS_OPERATION.try_lock().map_err(|_| VerificationError::Unavailable)?;
+    let _operation = match OS_OPERATION.try_lock() {
+        Ok(operation) => operation,
+        // The previous prompt is still retiring its context: this one did not complete. Try again.
+        Err(TryLockError::WouldBlock) => return Err(VerificationError::Failed),
+        // A worker panicked while it held the lock, which guards no data: the next prompt may start.
+        Err(TryLockError::Poisoned(_)) => {
+            OS_OPERATION.clear_poison();
+            return Err(VerificationError::Failed);
+        }
+    };
     if challenge.is_cancelled() {
         return Err(VerificationError::Cancelled);
     }
