@@ -18,7 +18,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { webHref } from '@/releases/model';
 import { validAddress, type Workspace } from './model';
@@ -144,7 +144,7 @@ export function EnableDocsDialog({
             {workspaces.length > 1 ? (
               <div className="space-y-1.5">
                 <Label htmlFor="docs-workspace">what's true? workspace</Label>
-                <NativeSelect
+                <OptionSelect
                   id="docs-workspace"
                   className="w-full"
                   value={workspaceId}
