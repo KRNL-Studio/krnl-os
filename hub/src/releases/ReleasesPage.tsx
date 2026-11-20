@@ -238,7 +238,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
 
       {chosen.length > 0 && (
         <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-float" role="region" aria-label="Chosen changes">
-          <span className="grid min-w-6 place-items-center rounded-md bg-foreground px-1.5 py-0.5 font-bold tabular-nums text-background">{chosen.length}</span>
+          <span className="grid min-w-6 place-items-center rounded-md bg-background/15 px-1.5 py-0.5 font-bold tabular-nums text-background">{chosen.length}</span>
           {chosen.length === 1 ? 'change' : 'changes'} chosen
           <Button variant="ghost" size="sm" className="text-background/70 hover:bg-background/10 hover:text-background" onClick={() => setChosen([])}>Clear</Button>
           <Button size="sm" variant="secondary" onClick={() => navigate(wc.href('/new', { entries: chosen.join(',') }))}>Draft a release</Button>
