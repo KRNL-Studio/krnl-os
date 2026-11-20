@@ -337,7 +337,9 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
         }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
         let guard = StdinFile(Some(path));
-        made(cfg, &name);
+        if let Ok(st) = file.metadata().await {
+            made(cfg, &name, &st);
+        }
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
         args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\""));
