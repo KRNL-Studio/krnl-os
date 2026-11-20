@@ -8,6 +8,23 @@ import { LegalLinks } from './LegalLinks';
  * screen asks in the middle of it, like a lock screen. No card inside: the panel is the box. A phone has no chrome,
  * as in the app.
  */
+/** The title on every screen around the app, as on Sign in: 28 px. */
+export const authTitleClass = 'text-2xl leading-tight font-semibold tracking-[-0.035em]';
+
+/**
+ * How a screen around the app opens: the mark, the title, and a line under it. What the screen asks follows with mt-7.
+ * The screen's own alignment applies; a long form (an MCP client's access review) leaves the mark out.
+ */
+export function AuthHeading({ title, children, mark = true }: { title: React.ReactNode; children?: React.ReactNode; mark?: boolean }) {
+  return (
+    <>
+      {mark && <Logo className="mx-auto mb-6 size-11" />}
+      <h1 className={authTitleClass}>{title}</h1>
+      {children && <p className="mt-2 text-base text-balance text-muted-foreground">{children}</p>}
+    </>
+  );
+}
+
 export function AuthFrame({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
     <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">

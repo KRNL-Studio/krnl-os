@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
-import { AuthFrame } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading, authTitleClass } from '@/shell/AuthFrame';
 import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
@@ -29,10 +29,9 @@ const widens = (from: Perms, to: Perms) =>
 
 function InvalidRequest() {
   return (
-    <AuthFrame>
-      <h1 className="text-xl font-semibold">This connection request is invalid</h1>
-      <p className="mt-2 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
-      <Button className="mt-5" variant="outline" render={<Link to="/" />}>
+    <AuthFrame className="text-center">
+      <AuthHeading title="This connection request is invalid">Start the connection again from your MCP client.</AuthHeading>
+      <Button className="mt-7" variant="outline" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
     </AuthFrame>
@@ -44,11 +43,10 @@ export function McpSignIn() {
   const { signIn } = useAuth();
   if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
   return (
-    <AuthFrame>
-      <h1 className="text-xl font-semibold">Connect your MCP client</h1>
-      <p className="mt-2 text-base text-muted-foreground">Sign in to choose a workspace and review access.</p>
+    <AuthFrame className="text-center">
+      <AuthHeading title="Connect your MCP client">Sign in to choose a workspace and review access.</AuthHeading>
       <Button
-        className="mt-6 w-full"
+        className="mt-7 w-full"
         onClick={() => {
           if (!savePendingMcpRequest(search)) {
             toast.error(
@@ -124,11 +122,16 @@ function ConsentRequest({
   const chosenPerms = choice === 'current' ? undefined : PRESETS.find((p) => p.key === choice)!.perms;
   return (
     <AuthFrame className="max-w-lg">
-      <h1 className="text-xl font-semibold break-words">
-        Give
-        <span className="block py-1 text-2xl tracking-[-0.02em] break-all">{client.host}</span>
-        access to {selected?.name ?? 'a workspace'}?
-      </h1>
+      <AuthHeading
+        mark={false}
+        title={
+          <>
+            Give
+            <span className="block py-1 break-all">{client.host}</span>
+            access to {selected?.name ?? 'a workspace'}?
+          </>
+        }
+      />
       {client.verifiedAs ? (
         <p className="mt-4 flex items-start gap-2 rounded-lg bg-success-bg px-3 py-2 text-base text-success-fg">
           <BadgeCheck className="mt-0.5 size-4 shrink-0" aria-hidden />
@@ -386,10 +389,10 @@ export function McpConnections({
   return (
     <section aria-labelledby="mcp-connections-title" className="space-y-4">
       <div>
-        <Heading id="mcp-connections-title" className={standalone ? 'text-xl font-semibold' : 'text-md font-semibold'}>
+        <Heading id="mcp-connections-title" className={standalone ? authTitleClass : 'text-md font-semibold'}>
           MCP connections
         </Heading>
-        <p className="mt-1 text-base text-muted-foreground">
+        <p className={cn(standalone ? 'mt-2' : 'mt-1', 'text-base text-muted-foreground')}>
           Use this server URL in your MCP client, then choose a workspace and review access.
         </p>
         <label className="mt-4 block text-xs text-muted-foreground" htmlFor="mcp-server-url">

@@ -6,8 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
-import { Logo } from '@/shell/Logo';
-import { AuthFrame } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 import { ROOM_CODE_LENGTH, normaliseRoomCode } from '../../shared/roomCode';
 
 /** Enter a room code, like an old game lobby: eight characters and you're in. The field keeps what
@@ -54,11 +53,11 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
 
   const body = (
     <div className="w-full max-w-md text-center">
-      {!embedded && <Logo className="mx-auto mb-8 size-10" />}
-      <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">Enter a room code</h1>
-      <p className="mt-2 text-base text-muted-foreground">Eight letters and numbers, from whoever invited you. Paste it with or without the dash.</p>
+      <AuthHeading title="Enter a room code" mark={!embedded}>
+        Eight letters and numbers, from whoever invited you. Paste it with or without the dash.
+      </AuthHeading>
       <form
-        className="mt-8 flex flex-col items-center gap-6"
+        className="mt-7 flex flex-col items-center gap-6"
         onSubmit={(e) => {
           e.preventDefault();
           void submit();

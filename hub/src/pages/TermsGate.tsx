@@ -4,8 +4,7 @@ import { Link } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
-import { AuthFrame } from '@/shell/AuthFrame';
-import { Logo } from '@/shell/Logo';
+import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 import { errorText } from '@/lib/errors';
 import { TERMS_VERSION } from '../../shared/legal';
 
@@ -17,13 +16,9 @@ export function TermsGate({ again }: { again: boolean }) {
   const [error, setError] = useState<string | null>(null);
   return (
     <AuthFrame className="text-center">
-      <Logo className="mx-auto size-11" />
-      <h1 className="mt-6 text-2xl leading-tight font-semibold tracking-[-0.035em]">
-        {again ? 'Our Terms have changed' : 'Before you go on'}
-      </h1>
-      <p className="mt-2 text-base text-balance text-muted-foreground">
+      <AuthHeading title={again ? 'Our Terms have changed' : 'Before you go on'}>
         The Terms of Service say what you agree to, and the Privacy Policy what we do with your data.
-      </p>
+      </AuthHeading>
       <div className="mt-4 flex justify-center gap-5 text-sm">
         <Link to="/terms" target="_blank" className="underline underline-offset-2">
           Terms of Service

@@ -7,8 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
-import { AuthFrame } from '@/shell/AuthFrame';
-import { Logo } from '@/shell/Logo';
+import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 
 export function Welcome() {
   const me = useQuery(api.users.me);
@@ -38,13 +37,9 @@ export function Welcome() {
   return (
     <AuthFrame className="max-w-md text-center">
       <div>
-        <Logo className="mx-auto mb-6 size-11" />
-        <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">
-          Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}
-        </h1>
-        <p className="mt-2 text-base leading-relaxed text-balance text-muted-foreground">
+        <AuthHeading title={`Welcome${me ? `, ${me.name.split(' ')[0]}` : ''}`}>
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
-        </p>
+        </AuthHeading>
         <form onSubmit={submit} className="mt-7 space-y-2.5 text-left">
           <Label htmlFor="ws-name">Name your workspace</Label>
           <Input
