@@ -17,6 +17,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
 import { templates, type DocType } from '@/knowledge/templates';
 import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
 import type { KnowledgePage } from '@/knowledge/document';
@@ -113,15 +114,22 @@ export function KnowledgeCollections({
         </div>
       )}
 
-      <section aria-labelledby="needs-review-heading" className="rounded-xl border border-status-review-bg bg-card">
-        <div className="flex items-center gap-2 border-b border-border/70 px-4 py-3">
-          <ClipboardCheck className="size-4 text-status-review-fg" aria-hidden />
+      <Card render={<section />} aria-labelledby="needs-review-heading">
+        <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+          <ClipboardCheck className="size-4 text-muted-foreground" aria-hidden />
           <h2 id="needs-review-heading" className="text-base font-medium">
             Needs review
           </h2>
-          <Badge tone="review" className="ml-1">
-            {review ? (reviewMore ? `${review.page.length}+` : waiting.length) : '…'}
-          </Badge>
+          {canEdit && waiting.length > 0 ? (
+            // Waiting on the person looking: the one count in orange.
+            <span className="ml-1 inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-primary-fill px-1.5 text-2xs font-semibold text-primary-foreground tabular-nums">
+              {reviewMore ? `${review?.page.length}+` : waiting.length}
+            </span>
+          ) : (
+            <Badge tone="neutral" className="ml-1">
+              {review ? (reviewMore ? `${review.page.length}+` : waiting.length) : '…'}
+            </Badge>
+          )}
           <span className="ml-auto hidden text-xs text-muted-foreground sm:inline">Only a person can approve</span>
         </div>
         {!review ? (
@@ -129,7 +137,7 @@ export function KnowledgeCollections({
         ) : !waiting.length ? (
           <p className="px-4 py-4 text-base text-muted-foreground">Nothing is waiting for review.</p>
         ) : (
-          <ul className="divide-y divide-border/70">
+          <ul className="divide-y divide-border">
             {waiting.map((doc) => (
               <ReviewRow
                 key={doc._id}
@@ -142,7 +150,7 @@ export function KnowledgeCollections({
             ))}
           </ul>
         )}
-      </section>
+      </Card>
 
       <section aria-labelledby="by-type-heading">
         <h2 id="by-type-heading" className="mb-2 px-1 text-xs font-medium text-muted-foreground">
@@ -152,10 +160,12 @@ export function KnowledgeCollections({
           {COLLECTIONS.map(({ type, icon: Icon, hint }) => {
             const items = docs.filter((d) => (d.docType ?? 'note') === type).sort((a, b) => b.updatedAt - a.updatedAt);
             return (
-              <section
+              <Card
                 key={type}
+                render={<section />}
+                variant="padded"
                 aria-label={`${templates[type].label}s`}
-                className="flex flex-col rounded-xl border border-border/70 bg-card p-4"
+                className="flex flex-col"
               >
                 <div className="flex items-center gap-2">
                   <Icon className="size-4 text-muted-foreground" aria-hidden />
@@ -164,7 +174,7 @@ export function KnowledgeCollections({
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">{hint}</p>
                 {items.length > 0 ? (
-                  <ul className="mt-3 divide-y divide-border/70 border-t border-border/70">
+                  <ul className="mt-3 divide-y divide-border border-t border-border">
                     {items.slice(0, 3).map((doc) => (
                       <li key={doc._id}>
                         <Link
@@ -190,17 +200,17 @@ export function KnowledgeCollections({
                     View all {countLabel(items.length)} →
                   </Button>
                 )}
-              </section>
+              </Card>
             );
           })}
-          <section aria-label="Databases" className="flex flex-col rounded-xl border border-border/70 bg-card p-4">
+          <Card render={<section />} variant="padded" aria-label="Databases" className="flex flex-col">
             <div className="flex items-center gap-2">
-              <Database className="size-4 text-room-docs" aria-hidden />
+              <Database className="size-4 text-muted-foreground" aria-hidden />
               <h3 className="text-base font-medium">Databases</h3>
               <span className="ml-auto text-xs text-muted-foreground">{databases.length}</span>
             </div>
             {databases.length ? (
-              <ul className="mt-3 divide-y divide-border/70 border-t border-border/70">
+              <ul className="mt-3 divide-y divide-border border-t border-border">
                 {databases.slice(0, 5).map((d) => (
                   <li key={d._id}>
                     <Link
@@ -218,7 +228,7 @@ export function KnowledgeCollections({
             ) : (
               <p className="mt-3 text-base text-muted-foreground">No databases yet.</p>
             )}
-          </section>
+          </Card>
         </div>
       </section>
 
@@ -231,12 +241,12 @@ export function KnowledgeCollections({
         ) : !recent.length ? (
           <p className="px-1 text-base text-muted-foreground">No pages in this folder yet.</p>
         ) : (
-          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+          <Card variant="list" render={<ul />}>
             {recent.map((doc) => (
               <li key={doc._id}>
                 <Link to={`${base}/docs/${doc._id}`} className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50">
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{doc.title}</span>
+                    <span className="block truncate text-base font-medium">{doc.title}</span>
                     <span className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <DocTypeTag docType={doc.docType} />
                       {!projectId && projectNameOf(doc.projectId) && (
@@ -258,7 +268,7 @@ export function KnowledgeCollections({
                 </Link>
               </li>
             ))}
-          </ul>
+          </Card>
         )}
       </section>
     </div>
@@ -329,7 +339,7 @@ function ReviewRow({
   return (
     <li className="flex flex-wrap items-center gap-3 px-4 py-3">
       <Link to={`${base}/docs/${doc._id}`} className="min-w-0 flex-1 hover:underline">
-        <span className="block truncate font-medium">{doc.title}</span>
+        <span className="block truncate text-base font-medium">{doc.title}</span>
         <span className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <DocTypeTag docType={doc.docType} />
           {projectName && <span className="font-medium text-ink-700">{projectName}</span>}

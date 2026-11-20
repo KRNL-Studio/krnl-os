@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { agentState } from './AgentsPage';
@@ -60,7 +60,7 @@ export function SummonDialog({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
                 <Label htmlFor="run-agent">Agent</Label>
-                <NativeSelect
+                <OptionSelect
                   id="run-agent"
                   className="w-full"
                   value={chosen}
@@ -70,7 +70,7 @@ export function SummonDialog({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="run-project">Project</Label>
-                <NativeSelect
+                <OptionSelect
                   id="run-project"
                   className="w-full"
                   value={project}

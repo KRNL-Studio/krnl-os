@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
@@ -11,7 +11,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Kbd } from '@/components/ui/kbd';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
+import { SelectCheck } from '@/components/SelectionBar';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
@@ -156,6 +157,16 @@ export function IssuesPage() {
   const filtering = filterCount(filters) > 0;
   const bar = { projectId: projectId as Id<'projects'>, filters, set: change, replace: (next: IssueView) => { setCursor(0); replace(next); }, clearFilters: () => { setCursor(0); clearFilters(); }, labels: data?.labels ?? [], tree, sortable: view === 'list' };
 
+  const notices = projectName && (
+    <PanelBoundary label="GitHub banner">
+      <MergeBanner projectId={projectId as Id<'projects'>} projectName={projectName} />
+    </PanelBoundary>
+  );
+  // On a phone the notices scroll away at the top of the list or the queue, so they never hold half the screen. A
+  // board's columns scroll each on their own, so there they stay above it.
+  const listing = !!data && view === 'list' && data.rows.length > 0 && !(!rows.length && filtering);
+  const noticesInside = mobile && (listing || (!!data && view === 'queue'));
+
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader trail={[homeCrumb(w, projectId), { label: 'Issues' }]}>
@@ -165,11 +176,7 @@ export function IssuesPage() {
           </Button>
         )}
       </PageHeader>
-      {projectName && (
-        <PanelBoundary label="GitHub banner">
-          <MergeBanner projectId={projectId as Id<'projects'>} projectName={projectName} />
-        </PanelBoundary>
-      )}
+      {!noticesInside && notices}
       <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         {view !== 'queue' && <>
         <div className="relative">
@@ -191,7 +198,7 @@ export function IssuesPage() {
             {selecting ? 'Done' : 'Select'}
           </Button>
         )}
-        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
+        {mobile && <OptionSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List
@@ -209,20 +216,20 @@ export function IssuesPage() {
       ) : data === null ? (
         <Empty title="You cannot see issues here" />
       ) : view === 'queue' ? (
-        <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} />
+        <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} top={noticesInside && notices} />
       ) : !rows.length && filtering ? (
-        <Empty title="No issues match" action={<Button variant="outline" onClick={bar.clearFilters}>Clear filters</Button>}>
+        <Empty title="No issues match" action={{ label: 'Clear filters', onClick: bar.clearFilters }}>
           Nothing in this project fits the filters you have chosen.
         </Empty>
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"
-          action={data.canEdit && <Button aria-haspopup="dialog" onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
+          action={data.canEdit && { label: <><Plus /> Create the first one</>, 'aria-haspopup': 'dialog', onClick: () => setCreating('todo') }}
         >
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={listRows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
+        <ListView top={noticesInside && notices} rows={listRows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
       ) : (
         <BoardView rows={rows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
       )}
@@ -258,6 +265,7 @@ function useIssueActions() {
 }
 
 function ListView({
+  top,
   rows,
   canEdit,
   reviewRounds,
@@ -276,6 +284,8 @@ function ListView({
   onCheck,
   selecting,
 }: {
+  /** Shown first in the list's own scroll, so it scrolls away with the rows. */
+  top?: ReactNode;
   rows: readonly Row[];
   columns: Columns;
   onMore: () => void;
@@ -306,6 +316,7 @@ function ListView({
   let index = -1;
   return (
     <div className={cn('min-h-0 flex-1 overflow-y-auto transition-opacity', busy && 'opacity-60')} role="region" aria-label="Issues" aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
+      {top}
       {STATUSES.map((s) => {
         const group = rows.filter((r) => r.issue.status === s);
         if (!group.length) return null;
@@ -313,13 +324,13 @@ function ListView({
         return (
           <section key={s} aria-label={STATUS[s].label}>
             {mobile ? (
-              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
+              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted px-3">
                 <StatusIcon status={s} />
                 <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span></h2>
                 {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => onToggle(s)}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
               </div>
             ) : (
-              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
+              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted px-4">
                 <button
                   type="button"
                   className="flex items-center gap-2 text-sm font-medium"
@@ -356,7 +367,7 @@ function ListView({
                 if (mobile && selecting) return (
                   <label key={r.issue._id} className={cn('phone-issue-row phone-issue-pick', checked.has(r.issue._id) && 'bg-accent')}>
                     <span className="flex min-w-0 items-center gap-2.5">
-                      <input type="checkbox" className="size-4 shrink-0 accent-primary" aria-label={`Select ${r.key}`} checked={checked.has(r.issue._id)} onChange={() => onCheck(i, false)} />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={() => onCheck(i, false)} />
                       <span className="phone-list-title">{r.issue.title}</span>
                     </span>
                     {meta}
@@ -379,14 +390,7 @@ function ListView({
                     onMouseEnter={() => setCursor(i)}
                   >
                     {canEdit && (
-                      <input
-                        type="checkbox"
-                        className="select-check"
-                        aria-label={`Select ${r.key}`}
-                        checked={checked.has(r.issue._id)}
-                        onChange={() => undefined}
-                        onClick={(e) => onCheck(i, e.shiftKey)}
-                      />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(i, range)} />
                     )}
                     <PriorityPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
                     <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
@@ -501,14 +505,7 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
                 >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     {canEdit && (
-                      <input
-                        type="checkbox"
-                        className="select-check"
-                        aria-label={`Select ${r.key}`}
-                        checked={checked.has(r.issue._id)}
-                        onChange={() => undefined}
-                        onClick={(e) => onCheck(r.issue._id, e.shiftKey)}
-                      />
+                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(r.issue._id, range)} />
                     )}
                     <span className="font-mono text-2xs tabular-nums">{r.key}</span>
                     <span className="ml-auto">

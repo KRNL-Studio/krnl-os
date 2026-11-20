@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
   Dialog,
@@ -268,7 +269,7 @@ export function DocumentSettings({
         </div>
         {doc.reviewedAt !== undefined && (
           <p className="self-end pb-2 text-xs text-muted-foreground">
-            Reviewed {new Date(doc.reviewedAt).toLocaleDateString()}
+            Reviewed {new Date(doc.reviewedAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
           </p>
         )}
         <label className="grid min-w-0 gap-1.5 text-sm font-medium sm:col-span-2">
@@ -321,7 +322,7 @@ export function DocumentSettings({
         </div>
       )}
       {choosingSuccessor && canEdit && (
-        <div className="rounded-lg border p-3">
+        <Card className="p-3">
           <PagePicker
             workspaceId={doc.workspaceId}
             excludeId={doc._id}
@@ -333,7 +334,7 @@ export function DocumentSettings({
               setChoosingSuccessor(false);
             }}
           />
-        </div>
+        </Card>
       )}
       {canEdit && (
         <div className="flex flex-wrap items-center gap-3">
@@ -486,7 +487,12 @@ export function DatePicker({
               <button
                 key={key}
                 type="button"
-                aria-label={day.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+                aria-label={day.toLocaleDateString(undefined, {
+                  weekday: 'long',
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric',
+                })}
                 aria-pressed={chosen}
                 data-today={key === today || undefined}
                 onClick={() => pick(key)}
@@ -556,7 +562,7 @@ export function RevisionHistory({
           No revisions yet. The next edit saves the current version first.
         </p>
       ) : (
-        <ol className="divide-y rounded-lg border">
+        <Card variant="list" render={<ol />}>
           {revisions.page.map((revision) => {
             const open = expanded === revision._id;
             return (
@@ -566,7 +572,10 @@ export function RevisionHistory({
                     <p className="text-sm font-medium">Revision {revision.revision}</p>
                     <p className="text-xs text-muted-foreground">
                       <time dateTime={new Date(revision.createdAt).toISOString()}>
-                        {new Date(revision.createdAt).toLocaleString()}
+                        {new Date(revision.createdAt).toLocaleString(undefined, {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
                       </time>
                       {revision.createdByLabel ? ` · ${revision.createdByLabel}` : ''}
                     </p>
@@ -622,7 +631,7 @@ export function RevisionHistory({
               </li>
             );
           })}
-        </ol>
+        </Card>
       )}
       {(previous.length > 0 || (revisions && !revisions.isDone)) && (
         <nav className="mt-3 flex justify-between gap-2" aria-label="Revision pagination">
@@ -678,7 +687,7 @@ export function RevisionHistory({
               This revision is unavailable.
             </p>
           ) : (
-            <div className="min-w-0 rounded-lg border p-3">
+            <Card className="min-w-0 p-3">
               <p className="text-xs text-muted-foreground">
                 Saved revision {snapshot.revision}
                 {Array.isArray(snapshot.blocks) ? ` (${snapshot.blocks.length} content blocks)` : ''}
@@ -688,7 +697,7 @@ export function RevisionHistory({
                   <RevisionPreview docId={doc._id} workspaceId={doc.workspaceId} revision={snapshot} />
                 </Suspense>
               </div>
-            </div>
+            </Card>
           )}
           {notice && (
             <p role="alert" className="text-base text-destructive">
@@ -701,7 +710,7 @@ export function RevisionHistory({
             </p>
           )}
           {latest && (
-            <div className="min-w-0 rounded-lg border p-3">
+            <Card className="min-w-0 p-3">
               <p className="text-xs text-muted-foreground">
                 Current revision {latest.revision}, which will be replaced
               </p>
@@ -712,7 +721,7 @@ export function RevisionHistory({
                   <p className="text-base text-muted-foreground">The current page is empty.</p>
                 )}
               </div>
-            </div>
+            </Card>
           )}
           <DialogFooter>
             <Button variant="outline" disabled={busy} onClick={() => setSelected(null)}>

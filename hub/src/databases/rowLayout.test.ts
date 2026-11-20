@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import {
   CHECK_GUTTER,
   ROW_HEIGHT,
+  canvasHeight,
   TWO_LINE_ROW_HEIGHT,
   layoutRows,
   rowAt,
@@ -63,6 +64,30 @@ test('a row finds its index from a pixel offset, and the rows that overlap a ban
   expect(rowBand(layout, 20, 30)).toEqual({ first: 0, last: 2 });
   expect(rowBand(layout, 2 * ROW_HEIGHT, 10)).toEqual({ first: 2, last: 3 });
   expect(rowAt([], 10)).toBe(0);
+});
+
+test('scrolled to the end, the canvas paints the last row whole, with a totals row and without one', () => {
+  const layout = layoutRows(
+    Array.from({ length: 40 }, () => ({ title: 'Row', indent: 24 })),
+    400,
+    measure,
+  );
+  const header = 34;
+  const viewport = 500;
+  for (const footer of [0, 37]) {
+    const height = canvasHeight(viewport, header, footer, layout.total);
+    // The scroller holds the header, the rows and the totals row; this is as far as it goes.
+    const end = header + layout.total + footer - viewport;
+    expect(rowBand(layout, end, height).last).toBe(40);
+    expect(end + height).toBe(layout.total);
+  }
+});
+
+test('a short table: the canvas is only as tall as its rows, so it never makes the scroller grow', () => {
+  const layout = layoutRows([{ title: 'One', indent: 24 }], 400, measure);
+  expect(canvasHeight(500, 34, 0, layout.total)).toBe(ROW_HEIGHT);
+  expect(canvasHeight(500, 34, 37, layout.total)).toBe(ROW_HEIGHT);
+  expect(canvasHeight(20, 34, 0, layout.total)).toBe(0);
 });
 
 test('a title cell starts with the checkbox, then the tree control only when the view has sub-items', () => {

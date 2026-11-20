@@ -19,9 +19,3 @@ export function isAgent(member: { kind: string; agent?: unknown }): boolean {
 export function isFormCandidate(candidate: { kind: string; name: string }): boolean {
   return candidate.kind === 'agent' && candidate.name.startsWith('Form: ');
 }
-
-/** Members as a database's person cells take them: a form's identity still names the rows it sent, but no picker
- *  offers it (`form`, in databases/Cell.tsx and BulkActions.tsx). */
-export function cellMembers(rows: { member: { _id: string; name: string; kind: string; agent?: unknown } }[] | undefined) {
-  return (rows ?? []).map((m) => ({ id: m.member._id, name: m.member.name, ...(isFormIdentity(m.member) ? { form: true } : {}) }));
-}

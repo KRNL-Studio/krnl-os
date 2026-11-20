@@ -2,6 +2,16 @@
 // the whole of it. What the screen says is read back from the API.
 const COUNT = 620;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Until the toast and the selection bar have stopped moving: the toast slides in, the bar makes room for it. Only
+ *  theirs: the list goes on animating rows for longer than the toast stays. */
+const still = (page) =>
+  page.evaluate(() =>
+    Promise.all(
+      [...document.querySelectorAll('[data-sonner-toast], .selection-bar')]
+        .flatMap((el) => el.getAnimations({ subtree: true }))
+        .map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   const projectId = state.ids.projectId;
@@ -21,7 +31,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await settle();
   const box = page.getByRole('searchbox').or(page.getByPlaceholder(/filter|search/i)).first();
   if ((await box.count()) && !(await box.inputValue())) await box.fill(label);
-  await page.waitForTimeout(600);
+  // The filter has applied: this run's issues show, and the seeded one does not.
+  await page.getByText(/^Bulk \d+$/).first().waitFor();
+  await page.getByText('Write the launch checklist').waitFor({ state: 'hidden' });
 
   const phone = (page.viewportSize()?.width ?? 1200) < 700;
   if (phone) await page.getByRole('button', { name: 'Select', exact: true }).click();
@@ -34,8 +46,12 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.getByRole('menuitem', { name: 'In progress' }).click();
   await page.getByText(/Updating [\d,]+ of 620…/).waitFor({ timeout: 20_000 });
   await shot('progress');
-  await page.getByText(`Updated ${COUNT} issues`).waitFor({ timeout: 120_000 });
-  await page.waitForTimeout(500); // the toast slides in over the bar, then sits above it
+  const updated = page.locator('[data-sonner-toast]', { hasText: `Updated ${COUNT} issues` });
+  await updated.waitFor({ timeout: 120_000 });
+  // The pointer rests on the toast as soon as it shows, as a person's would while reading it: a toast stays four
+  // seconds, and the shot and reading 620 issues back from the API below can take longer, which took Undo away.
+  await updated.hover();
+  await still(page); // the toast slides in over the bar, then sits above it
   await shot('result');
 
   const mine = (rows) => rows.filter((r) => r.issue.labels.includes(label));
@@ -47,7 +63,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await rpc('mutation', 'issues:update', { issueId: after[7].issue._id, status: 'backlog' });
   await page.getByRole('button', { name: 'Undo' }).click();
   await page.getByText('Undone. 1 later change kept.').waitFor({ timeout: 120_000 });
-  await page.waitForTimeout(500);
+  await still(page);
   await shot('undone');
   const back = mine((await list()).rows);
   const todo = back.filter((r) => r.issue.status === 'todo').length;

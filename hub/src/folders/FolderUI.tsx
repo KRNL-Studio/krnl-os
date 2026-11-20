@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { Check, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, Lock, MoreHorizontal, Pencil, Trash2, Users } from 'lucide-react';
@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
@@ -23,7 +24,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -60,18 +61,14 @@ export function FolderFilter({ tree, value, onChange }: { tree: FolderTree; valu
     ...tree.flat.map(({ folder, depth }) => ({ value: folder._id, label: `${'\u00A0\u00A0'.repeat(depth)}${folder.name}` })),
   ];
   return (
-    <Select items={options} value={value} onValueChange={(next) => onChange(next ?? 'all')}>
-      <SelectTrigger size="sm" aria-label="Folder filter" className="folder-filter min-w-40">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {options.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
-            {option.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <OptionSelect
+      size="sm"
+      aria-label="Folder filter"
+      className="folder-filter min-w-40"
+      value={value}
+      onChange={(next) => onChange(next || 'all')}
+      options={options}
+    />
   );
 }
 
@@ -280,35 +277,23 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
 export function FolderDeleteDialog({ folder, onClose }: { folder: Folder; onClose: (deleted?: boolean) => void }) {
   const remove = useMutation(api.folders.remove);
   const tree = useFolders(folder.projectId);
-  const [busy, setBusy] = useState(false);
+  const deleted = useRef(false);
   const where = folder.parentId ? tree.byId.get(folder.parentId)?.name ?? 'the folder above' : 'the top of the project';
   const go = async () => {
-    setBusy(true);
-    try {
-      const { moved } = await remove({ folderId: folder._id });
-      toast.success(moved ? `${folder.name} deleted. ${moved} thing${moved === 1 ? '' : 's'} moved to ${where}.` : `${folder.name} deleted`);
-      onClose(true);
-    } catch (e) {
-      toast.error(errorText(e));
-      setBusy(false);
-    }
+    const { moved } = await remove({ folderId: folder._id });
+    deleted.current = true;
+    toast.success(moved ? `${folder.name} deleted. ${moved} thing${moved === 1 ? '' : 's'} moved to ${where}.` : `${folder.name} deleted`);
   };
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Delete {folder.name}?</DialogTitle>
-          <DialogDescription>
-            Nothing inside is deleted. Its folders, channels, issues, docs and boards move to {where}
-            {folder.restrictedTo ? ', where more people may see them' : ''}.
-          </DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
-          <Button type="button" variant="ghost" onClick={() => onClose()}>Cancel</Button>
-          <Button variant="destructive" onClick={() => void go()} disabled={busy}>Delete folder</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <ConfirmDialog
+      open
+      onOpenChange={(o) => !o && onClose(deleted.current)}
+      title={`Delete ${folder.name}?`}
+      description={`Nothing inside is deleted. Its folders, channels, issues, docs and boards move to ${where}${folder.restrictedTo ? ', where more people may see them' : ''}.`}
+      confirmLabel="Delete folder"
+      destructive
+      onConfirm={go}
+    />
   );
 }
 

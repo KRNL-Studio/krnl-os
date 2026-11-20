@@ -12,14 +12,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card } from '@/components/ui/card';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Avatar } from '@/shell/Avatar';
 import { errorText } from '@/lib/errors';
@@ -109,7 +103,7 @@ export function IssueChecklist({
           return (
             <li key={n} className="flex items-start gap-2.5" style={{ paddingLeft: `${item.depth * 1.25}rem` }}>
               <Checkbox
-                className="mt-0.5"
+                className="mt-0.5 max-md:size-6"
                 checked={!!tick}
                 disabled={!canEdit || busy !== null}
                 aria-label={`Done: ${words}`}
@@ -164,7 +158,7 @@ export function SubIssues({
         )}
       </div>
       {kids && kids.length > 0 && (
-        <ul className="divide-y rounded-lg border">
+        <Card variant="list" render={<ul />}>
           {kids.map((c) => (
             <li key={c._id}>
               <Link
@@ -189,7 +183,7 @@ export function SubIssues({
               </Link>
             </li>
           ))}
-        </ul>
+        </Card>
       )}
       <NewIssueDialog
         projectId={issue.projectId}
@@ -298,24 +292,14 @@ export function CloseParentDialog({
   onCancel: () => void;
 }) {
   return (
-    <Dialog open={closing !== null} onOpenChange={(o) => !o && onCancel()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{`${closing === 'canceled' ? 'Cancel' : 'Close'} ${issueKey} with sub-issues open?`}</DialogTitle>
-          <DialogDescription>
-            {openCount === 1 ? '1 of its sub-issues is still open.' : `${openCount} of its sub-issues are still open.`}{' '}
-            They stay open, and stay its sub-issues.
-          </DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onCancel}>
-            Keep it open
-          </Button>
-          <Button onClick={() => closing && onConfirm(closing)}>
-            {closing === 'canceled' ? 'Cancel it anyway' : 'Mark it done anyway'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <ConfirmDialog
+      open={closing !== null}
+      onOpenChange={(o) => !o && onCancel()}
+      title={`${closing === 'canceled' ? 'Cancel' : 'Close'} ${issueKey} with sub-issues open?`}
+      description={`${openCount === 1 ? '1 of its sub-issues is still open.' : `${openCount} of its sub-issues are still open.`} They stay open, and stay its sub-issues.`}
+      cancelLabel="Keep it open"
+      confirmLabel={closing === 'canceled' ? 'Cancel it anyway' : 'Mark it done anyway'}
+      onConfirm={() => closing && onConfirm(closing)}
+    />
   );
 }

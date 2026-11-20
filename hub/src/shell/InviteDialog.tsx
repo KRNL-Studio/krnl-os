@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
@@ -151,7 +151,7 @@ export function InviteDialog({
           </div>
         ) : made ? (
           <div className="space-y-4 py-2">
-            <div className="rounded-xl border bg-muted/50 py-6 text-center font-mono text-2xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
+            <div className="rounded-xl bg-muted py-6 text-center font-mono text-2xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
               {made}
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -170,8 +170,9 @@ export function InviteDialog({
           <div className="space-y-5 py-2">
             <div className="space-y-2">
               <Label htmlFor="invite-room">Room</Label>
-              <NativeSelect
+              <OptionSelect
                 id="invite-room"
+                aria-label="Room"
                 className="w-full"
                 value={room}
                 onChange={setRoom}
@@ -185,8 +186,9 @@ export function InviteDialog({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
                 <Label htmlFor="invite-uses">Can be used</Label>
-                <NativeSelect
+                <OptionSelect
                   id="invite-uses"
+                  aria-label="Can be used"
                   className="w-full"
                   value={uses}
                   onChange={setUses}
@@ -195,8 +197,9 @@ export function InviteDialog({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="invite-days">Expires</Label>
-                <NativeSelect
+                <OptionSelect
                   id="invite-days"
+                  aria-label="Expires"
                   className="w-full"
                   value={days}
                   onChange={setDays}
@@ -261,7 +264,7 @@ function AgentInviteReady({
   const state = status?.state ?? 'waiting';
   return (
     <div className="min-w-0 space-y-3 py-2">
-      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs break-all whitespace-pre-wrap">
+      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg bg-muted p-3 text-xs break-words whitespace-pre-wrap">
         {message}
       </pre>
       <Button

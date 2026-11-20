@@ -14,7 +14,7 @@ import { openerFrame, parseDevmodeRequest, savePendingDevmode, type DevmodeReque
 function Frame({ children }: { children: ReactNode }) {
   return (
     <main className="min-h-dvh px-5 py-6 sm:px-8">
-      <Link to="/" className="inline-flex items-center gap-2 font-display text-lg font-bold">
+      <Link to="/" className="inline-flex items-center gap-2 text-md font-semibold tracking-[-0.02em]">
         <Logo className="size-6" />
         KRNL OS
       </Link>
@@ -26,7 +26,7 @@ function Frame({ children }: { children: ReactNode }) {
 function Stop({ title, children }: { title: string; children: ReactNode }) {
   return (
     <Frame>
-      <h1 className="font-display text-xl font-bold">{title}</h1>
+      <h1 className="text-xl font-semibold">{title}</h1>
       <p className="mt-3 text-base text-muted-foreground">{children}</p>
       <Button className="mt-5" variant="outline" onClick={() => window.close()}>
         Close
@@ -43,7 +43,7 @@ export function DevmodeSignIn() {
     return <Stop title="This request is not valid">Open dev mode on the site again and press Connect.</Stop>;
   return (
     <Frame>
-      <h1 className="font-display text-xl font-bold">Connect dev mode</h1>
+      <h1 className="text-xl font-semibold">Connect dev mode</h1>
       <p className="mt-3 text-base text-muted-foreground">Sign in to KRNL OS to pin issues on this site.</p>
       <Button
         className="mt-6 w-full"
@@ -121,7 +121,7 @@ function Approve({ request }: { request: DevmodeRequest }) {
 
   return (
     <Frame>
-      <h1 className="font-display text-xl font-bold">Connect dev mode on {info.site}?</h1>
+      <h1 className="text-xl font-semibold">Connect dev mode on {info.site}?</h1>
       <p className="mt-3 text-base text-muted-foreground">
         As {info.member}, you will be able to pin anything on{' '}
         <span className="font-medium text-foreground">{info.origin}</span>. Each pin becomes an issue in {info.project},

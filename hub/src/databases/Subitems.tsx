@@ -1,4 +1,4 @@
-import { MoreHorizontal } from 'lucide-react';
+import { ChevronDown, ChevronRight, MoreHorizontal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -31,7 +31,7 @@ export function SubitemToggle({
     >
       {row.hasChildren ? (
         <button
-          className="w-6 h-7 text-xs"
+          className="inline-flex h-7 w-6 items-center justify-center"
           aria-label={`${collapsed ? 'Expand' : 'Collapse'} sub-items`}
           aria-expanded={!collapsed}
           onClick={(e) => {
@@ -39,7 +39,11 @@ export function SubitemToggle({
             toggle();
           }}
         >
-          {collapsed ? '▸' : '▾'}
+          {collapsed ? (
+            <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+          ) : (
+            <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+          )}
         </button>
       ) : (
         <span className="w-6" />

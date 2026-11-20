@@ -1,4 +1,7 @@
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
+import type { FunctionReturnType } from 'convex/server';
+import type { api } from '../../convex/_generated/api';
+import { isFormIdentity } from '../lib/members';
 import {
   automatic,
   displayValue,
@@ -34,6 +37,19 @@ export function presentValue(value: CellValue | undefined, property?: Property):
  * older colour snaps to the nearest swatch so every select and status pill uses the shared tones. */
 export type OptionTone =
   'neutral' | 'info' | 'review' | 'done' | 'progress' | 'blocked' | 'teal' | 'orange' | 'pink' | 'todo';
+/** Each Badge tone's fill and text, by token, so a pill here matches the Badge drawn over the active cell. */
+export const TONE_TOKENS: Record<OptionTone, [fill: string, text: string]> = {
+  neutral: ['--ink-100', '--ink-700'],
+  info: ['--info-bg', '--info-fg'],
+  review: ['--status-review-bg', '--status-review-fg'],
+  done: ['--status-done-bg', '--status-done-fg'],
+  progress: ['--status-progress-bg', '--status-progress-fg'],
+  blocked: ['--status-blocked-bg', '--status-blocked-fg'],
+  teal: ['--hue-teal-bg', '--hue-teal-fg'],
+  orange: ['--hue-orange-bg', '--hue-orange-fg'],
+  pink: ['--hue-pink-bg', '--hue-pink-fg'],
+  todo: ['--status-todo-bg', '--status-todo-fg'],
+};
 export const OPTION_COLOURS: { name: string; hex: string; tone: OptionTone }[] = [
   { name: 'Gray', hex: '#6e6878', tone: 'neutral' },
   { name: 'Blue', hex: '#1f5fbf', tone: 'info' },
@@ -90,6 +106,9 @@ export function defaultStatusOptions(newId: () => string) {
 
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
 export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
+
+/** A total's name in a menu or the totals row: "Sum", "Count". */
+export const totalLabel = (total: string) => total[0].toUpperCase() + total.slice(1);
 
 /* Record page. Automatic and formula properties sit in Advanced; everything else is one list. */
 export type RecordGroup = 'dates' | 'people' | 'details' | 'advanced';
@@ -184,3 +203,18 @@ export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
   const count = `${change.batchRows.toLocaleString('en-IN')}${change.batchMore ? '+' : ''}`;
   return { button: `Undo for all ${count} rows`, note: `Made to ${count} rows at once.` };
 }
+
+/**
+ * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members, and a
+ * database form's identity (`form`), name the values they are already in, and are offered only there, to be taken out.
+ */
+export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean; form?: boolean };
+
+export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
+  (list ?? []).map((m) => ({
+    id: m.member._id,
+    name: m.member.name,
+    agent: m.member.kind === 'agent',
+    url: m.avatarUrl,
+    ...(isFormIdentity(m.member) ? { form: true } : {}),
+  }));

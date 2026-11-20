@@ -62,7 +62,8 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
 - **Phone.** One `Filter` button (named `Filter, 3 on` when filters are set) opens the dialog
   `Filter and sort`: checkboxes for status, priority and label, `Pins`, the assignee select, two
   selects `Sort by` and `Sort order`, the saved views, and `Clear` and `Show N issues` pinned at the
-  bottom. Tap with `.tap()`; a menu or the sheet needs Escape to close.
+  bottom. Tap with `.tap()`; a menu or the sheet needs Escape to close. The selects here and in `Move`,
+  `Issue view` and the work queue are system Selects: click the `combobox`, then the `option` by its label.
 - **Journey.** `features/issues/filters.mjs` (with and without `--phone`) drives all of the above and
   checks each result against the address and `issues:list` / `issueViews:list`.
 - **Views.** Group `View` holds pressed-state buttons `List` and `Board`.
@@ -111,7 +112,7 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
 
 ## Bounded work queue
 
-- In `View`, choose `Work queue`. On a phone, choose `Work queue` from `Issue view`.
+- In `View`, choose `Work queue`. On a phone, choose `Work queue` from the `Issue view` combobox.
 - `Queue issue` selects an existing Todo or Backlog issue. Choose `Queue worker` and a different
   `Queue reviewer`, then set `Minutes per attempt` (5–240) and `Attempt limit` (1–5).
 - `Add to queue` freezes the issue scope. Optional dependency checkboxes only offer earlier queue

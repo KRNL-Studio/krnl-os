@@ -36,7 +36,7 @@ export function Avatar({
         // On the type scale: 10 up to 26 px (text-3xs is for these only), then 11, then 12. Before leading-none,
         // which a size class after it would replace.
         size <= 26 ? 'text-3xs' : size <= 30 ? 'text-2xs' : 'text-xs',
-        'id-tint inline-flex shrink-0 items-center justify-center leading-none font-semibold',
+        'id-tint inline-flex shrink-0 items-center justify-center leading-none font-semibold tracking-[0.01em]',
         agent ? 'rounded-[30%] font-mono font-medium' : 'rounded-full',
         className,
       )}

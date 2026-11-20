@@ -8,6 +8,7 @@ import {
   useSensors,
   useDroppable,
   useDraggable,
+  useDndContext,
   DragOverlay,
   closestCorners,
   type DragEndEvent,
@@ -27,16 +28,19 @@ import { Cell } from './Cell';
 import { nestedRows } from '../../shared/databaseHierarchy';
 import { SubitemToggle, RowMenu } from './Subitems';
 import { useRows } from './useRows';
+import { ChevronDown, ChevronLeft, ChevronRight, GripVertical, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Avatar } from '@/shell/Avatar';
+import { GroupChips } from './TableGrid';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { optionHex, optionTone } from './optionTone';
-import { presentValue } from './presentation';
+import { optionTone } from './optionTone';
+import { presentValue, type CellMember } from './presentation';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
 import {
   displayValue,
   groupId,
-  groupLabel,
   type CellValue,
   type DatabaseRow,
   type Property,
@@ -65,7 +69,7 @@ export type ViewProps = {
   allProperties: Property[];
   config: ViewConfig;
   metadata: ViewResult;
-  members: { id: string; name: string }[];
+  members: CellMember[];
   editable: boolean;
   request: ViewRequest;
   databaseId: Id<'databases'>;
@@ -75,14 +79,15 @@ export type ViewProps = {
   edit: (row: DatabaseRow, values: Values, order?: number) => void;
   open: (row: DatabaseRow) => void;
 };
+/** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
   return (
-    <div className="space-y-1">
+    <div className="db-fields grid grid-cols-[5.5rem_minmax(0,1fr)] items-start gap-x-3 gap-y-1 text-xs">
       {(only ?? props.properties)
         .filter((p) => p.type !== 'title')
         .map((p) => (
-          <div key={p.id} className="flex gap-2 items-center text-xs min-w-0">
-            <span className="text-muted-foreground w-20 shrink-0 break-words" title={p.name}>
+          <div key={p.id} className="contents">
+            <span className="db-field-label truncate text-muted-foreground" title={p.name}>
               {p.name}
             </span>
             <Cell
@@ -117,41 +122,35 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
       : undefined;
   return src ? <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" /> : null;
 }
-/** A gallery card: cover, a band in the status colour, the title, four key properties and the owner. */
+/** A gallery card: cover, the title, four key properties and the owner. */
 function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
-  const status = props.allProperties.find((p) => p.type === 'status');
   const owner = props.allProperties.find((p) => p.type === 'person');
   const cover = props.allProperties.find((p) => p.id === props.config.settings?.coverProperty);
-  const statusValue = status ? row.values[status.id] : undefined;
-  const color = status
-    ? optionHex(status.settings?.options?.find((o) => o.id === statusValue)?.color)
-    : '#8a8496';
   const keyProperties = props.properties.filter((p) => p.type !== 'title' && p !== owner).slice(0, 4);
   const ownerValue = owner ? row.values[owner.id] : undefined;
   const ownerId = Array.isArray(ownerValue) ? ownerValue[0] : ownerValue;
-  const ownerName = typeof ownerId === 'string' ? (props.members.find((m) => m.id === ownerId)?.name ?? 'Member') : '';
+  const member = typeof ownerId === 'string' ? props.members.find((m) => m.id === ownerId) : undefined;
+  const ownerName = typeof ownerId === 'string' ? (member?.name ?? 'Member') : '';
   return (
-    <article className="flex min-w-0 flex-col overflow-hidden rounded-lg border">
+    <Card render={<article />} className="flex min-w-0 flex-col overflow-hidden">
       {cover && <Cover row={row} property={cover} />}
-      <div className="h-1.5 shrink-0" style={{ background: color }} aria-hidden />
       <div className="flex-1 space-y-3 p-3">
-        <button className="text-left font-medium" onClick={() => props.open(row)}>
+        <button className="text-left text-md font-medium" onClick={() => props.open(row)}>
           {title(row, props)}
         </button>
         <Fields row={row} props={props} only={keyProperties} />
       </div>
       {owner && (
         <footer className="flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
-          <span
-            aria-hidden
-            className="grid size-5 place-items-center rounded-full bg-muted text-3xs font-medium text-foreground"
-          >
-            {ownerName ? ownerName.slice(0, 1).toUpperCase() : '–'}
-          </span>
+          {ownerName ? (
+            <Avatar name={ownerName} url={member?.url} agent={member?.agent} size={20} />
+          ) : (
+            <span aria-hidden className="size-5 rounded-full border border-dashed border-input" />
+          )}
           <span className="truncate">{ownerName || 'No owner'}</span>
         </footer>
       )}
-    </article>
+    </Card>
   );
 }
 
@@ -185,39 +184,18 @@ function VirtualCards(props: ViewProps) {
   // Cards remain bounded by the live page cache; list rows are virtualized individually.
   return (
     <>
-      <div className="mb-2 flex flex-wrap gap-2">
-        {group &&
-          props.metadata.groups.map((g) => {
-            const key = groupId(g.value);
-            return (
-              <button
-                key={key}
-                className="rounded border px-2 py-1 text-xs"
-                onClick={() =>
-                  setCollapsed((old) => {
-                    const next = new Set(old);
-                    if (next.has(key)) next.delete(key);
-                    else next.add(key);
-                    return next;
-                  })
-                }
-              >
-                {collapsed.has(key) ? '▸' : '▾'} {groupLabel(g.value, group) || 'Empty'} · {g.count}
-              </button>
-            );
-          })}
-        {props.metadata.groupsTruncated && (
-          <span className="text-xs text-muted-foreground">
-            +{(props.metadata.groupsTotal - props.metadata.groups.length).toLocaleString('en-IN')} more groups
-          </span>
-        )}
-      </div>
+      {group && (
+        <div className="mb-2">
+          <GroupChips metadata={props.metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />
+        </div>
+      )}
       {props.editable && props.add && (
-        <Button size="sm" variant="ghost" onClick={() => props.add!({})}>
-          + New
+        <Button size="sm" variant="ghost" className="mb-2" onClick={() => props.add!({})}>
+          <Plus />
+          New
         </Button>
       )}
-      <div ref={scroll} className="db-card-scroll">
+      <div ref={scroll} className="db-card-scroll p-px">
         {gallery ? (
           <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
             {virtual.getVirtualItems().map((v) => (
@@ -243,7 +221,7 @@ function VirtualCards(props: ViewProps) {
                   key={row._id}
                   ref={virtual.measureElement}
                   data-index={v.index}
-                  className="db-list-row absolute left-0 right-0 flex items-center gap-4 border-b px-3"
+                  className="db-list-row absolute right-0 left-0 flex items-center gap-4 border-b px-3"
                   style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
                 >
                   <SubitemToggle
@@ -260,7 +238,7 @@ function VirtualCards(props: ViewProps) {
                   />
                   {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                   <button
-                    className="font-medium text-base min-w-20 flex-1 text-left truncate"
+                    className="min-w-20 flex-1 truncate text-left text-sm font-medium"
                     title={title(row, props)}
                     onClick={() => props.open(row)}
                   >
@@ -270,7 +248,7 @@ function VirtualCards(props: ViewProps) {
                     {props.properties
                       .filter((p) => p.type !== 'title')
                       .map((p) => (
-                        <div className="min-w-24 max-w-48 text-xs" key={p.id}>
+                        <div className="db-fields max-w-48 min-w-24 text-xs" key={p.id}>
                           <Cell
                             property={p}
                             value={row.values[p.id]}
@@ -318,23 +296,24 @@ function BoardCard({
         transition: transition,
         opacity: isDragging ? 0.3 : 1,
       }}
-      className="rounded-lg border bg-background p-3 space-y-2"
     >
-      <div className="flex items-start gap-2">
-        <button
-          {...attributes}
-          {...listeners}
-          className="touch-none text-muted-foreground p-1"
-          aria-label={`Move ${title(row, props)}`}
-          disabled={!props.editable}
-        >
-          ⠿
-        </button>
-        <button className="font-medium text-base text-left" onClick={() => props.open(row)}>
-          {title(row, props)}
-        </button>
-      </div>
-      <Fields row={row} props={props} />
+      <Card className="space-y-2.5 p-3">
+        <div className="flex items-start gap-1">
+          <button
+            {...attributes}
+            {...listeners}
+            className="db-drag-handle -ml-1 grid size-6 shrink-0 touch-none place-items-center rounded-md text-muted-foreground hover:bg-muted"
+            aria-label={`Move ${title(row, props)}`}
+            disabled={!props.editable}
+          >
+            <GripVertical className="size-3.5" aria-hidden />
+          </button>
+          <button className="min-h-6 text-left text-sm font-medium" onClick={() => props.open(row)}>
+            {title(row, props)}
+          </button>
+        </div>
+        <Fields row={row} props={props} />
+      </Card>
     </article>
   );
 }
@@ -358,6 +337,10 @@ function BoardColumn({
   const [collapsed, setCollapsed] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const drop = useDroppable({ id: `column:${JSON.stringify([value, lane])}`, data: { column: value, lane } });
+  // The ring marks the column a card will land in, whether the pointer is over the column or over a card in it.
+  const target = useDndContext().over?.data.current as { column: CellValue; lane: CellValue } | undefined;
+  const landing =
+    drop.isOver || (!!target && JSON.stringify([target.column, target.lane]) === JSON.stringify([value, lane]));
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
@@ -369,17 +352,19 @@ function BoardColumn({
   return (
     <section
       ref={drop.setNodeRef}
-      className={`db-board-column w-72 shrink-0 rounded-lg bg-muted/50 p-2 ${drop.isOver ? 'ring-2 ring-primary' : ''}`}
+      className={`db-board-column w-72 shrink-0 rounded-xl bg-muted/60 p-2 ${landing ? 'ring-2 ring-ring' : ''}`}
     >
       <button
-        className="w-full text-left text-base font-medium px-2 py-2"
+        className="w-full rounded-md px-1.5 py-1.5 text-left text-sm font-medium"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
       >
         <span className="flex items-center gap-2">
-          <span aria-hidden className="text-muted-foreground">
-            {collapsed ? '▸' : '▾'}
-          </span>
+          {collapsed ? (
+            <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+          ) : (
+            <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+          )}
           <Badge tone={tone} className="max-w-none whitespace-normal">
             {label}
           </Badge>
@@ -387,7 +372,7 @@ function BoardColumn({
         </span>
       </button>
       {!collapsed && (
-        <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto">
+        <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto p-px">
           <SortableContext items={rows.map((r) => r._id)} strategy={verticalListSortingStrategy}>
             <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => (
@@ -409,6 +394,7 @@ function BoardColumn({
         <Button
           size="sm"
           variant="ghost"
+          className="w-full justify-start text-muted-foreground"
           onClick={() => {
             const group = props.allProperties.find((p) => p.id === props.config.groupBy);
             const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
@@ -420,7 +406,8 @@ function BoardColumn({
             });
           }}
         >
-          + New
+          <Plus />
+          New
         </Button>
       )}
     </section>
@@ -521,7 +508,9 @@ function Board(props: ViewProps) {
       {mobile && columns.length > 1 && (
         <div role="tablist" aria-label="Stage" className="db-stage-tabs">
           {columns.map((c, i) => {
-            const count = props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0);
+            const count = props.metadata.groups
+              .filter((g) => key(g.value) === c.value)
+              .reduce((n, g) => n + g.count, 0);
             return (
               <button
                 key={`${i}`}
@@ -551,7 +540,7 @@ function Board(props: ViewProps) {
       >
         {lanes.map((lane) => (
           <div key={JSON.stringify(lane)} className="mb-5">
-            {swimlane && <h3 className="text-base font-medium mb-2">{presentValue(lane, swimlane) || 'Empty'}</h3>}
+            {swimlane && <h3 className="mb-2 text-sm font-medium">{presentValue(lane, swimlane) || 'Empty'}</h3>}
             <div style={{ width: virtual.getTotalSize(), height: 'min(66dvh,660px)', position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => {
                 const c = columns[v.index];
@@ -586,7 +575,9 @@ function Board(props: ViewProps) {
       </div>
       <DragOverlay>
         {active && (
-          <div className="rounded-lg border bg-background p-4 shadow-float text-base w-64">{title(active, props)}</div>
+          <div className="w-64 rounded-xl bg-popover p-3 text-sm font-medium text-popover-foreground shadow-float">
+            {title(active, props)}
+          </div>
         )}
       </DragOverlay>
     </DndContext>
@@ -602,18 +593,18 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps;
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), opacity: isDragging ? 0.4 : 1 }}
-      className="flex rounded border bg-background text-xs p-1 gap-1"
+      className="flex min-w-0 items-center gap-0.5 rounded-md border bg-card py-0.5 pr-1.5 text-xs"
     >
       <button
         {...attributes}
         {...listeners}
-        className="touch-none"
+        className="db-drag-handle grid size-5 shrink-0 touch-none place-items-center text-muted-foreground"
         disabled={!props.editable}
         aria-label={`Reschedule ${title(row, props)}`}
       >
-        ⠿
+        <GripVertical className="size-3" aria-hidden />
       </button>
-      <button className="text-left truncate flex-1" title={title(row, props)} onClick={() => props.open(row)}>
+      <button className="min-w-0 flex-1 truncate text-left" title={title(row, props)} onClick={() => props.open(row)}>
         {title(row, props)}
       </button>
     </div>
@@ -628,25 +619,26 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
     <div
       ref={setNodeRef}
       data-has-rows={rows.length > 0}
-      className={`db-calendar-day min-h-28 min-w-0 border p-2 space-y-1 ${isOver ? 'bg-primary/10' : ''}`}
+      className={`db-calendar-day min-h-28 min-w-0 space-y-1 p-1.5 ${isOver ? 'bg-muted' : ''}`}
     >
-      <div className="text-xs text-muted-foreground mb-2">
+      <div className="flex min-h-6 items-center justify-between gap-1 pl-0.5 text-xs text-muted-foreground">
         {new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}
+        {props.editable && props.add && (
+          <button
+            className="db-calendar-new grid size-6 place-items-center rounded-md hover:bg-muted hover:text-foreground"
+            aria-label={`New row on ${day}`}
+            title="New row"
+            onClick={() => {
+              const property =
+                props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
+                props.allProperties.find((p) => p.type === 'date');
+              if (property) props.add!({ [property.id]: { start: day } });
+            }}
+          >
+            <Plus className="size-3.5" aria-hidden />
+          </button>
+        )}
       </div>
-      {props.editable && props.add && (
-        <button
-          className="text-xs text-muted-foreground"
-          aria-label={`New row on ${day}`}
-          onClick={() => {
-            const property =
-              props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
-              props.allProperties.find((p) => p.type === 'date');
-            if (property) props.add!({ [property.id]: { start: day } });
-          }}
-        >
-          + New
-        </button>
-      )}
       {shown.map((r) => (
         <CalendarCard key={r._id} row={r} props={props} day={day} />
       ))}
@@ -666,7 +658,8 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
 
 /** Counts of the loaded rows by status, so the calendar says what each colour means. */
 function CalendarLegend({ props }: { props: ViewProps }) {
-  const status = props.allProperties.find((p) => p.type === 'status') ?? props.allProperties.find((p) => p.type === 'select');
+  const status =
+    props.allProperties.find((p) => p.type === 'status') ?? props.allProperties.find((p) => p.type === 'select');
   if (!status) return null;
   const options = status.settings?.options ?? [];
   const counts = new Map<string, number>();
@@ -737,22 +730,23 @@ function Calendar(props: ViewProps) {
             </button>
           ))}
         </div>
-        <Button size="sm" variant="outline" onClick={() => move(-1)}>
-          Previous
+        {/* Today and the arrows, as on the timeline, so the bar fits one line on a phone. */}
+        <Button size="sm" variant="outline" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
+          Today
         </Button>
-        <span className="text-base font-medium">
+        <Button size="icon-sm" variant="ghost" aria-label="Previous" onClick={() => move(-1)}>
+          <ChevronLeft />
+        </Button>
+        <Button size="icon-sm" variant="ghost" aria-label="Next" onClick={() => move(1)}>
+          <ChevronRight />
+        </Button>
+        <span className="text-sm font-medium">
           {new Date(`${props.anchor}T00:00:00Z`).toLocaleDateString('en-IN', {
             month: 'long',
             year: 'numeric',
             timeZone: 'UTC',
           })}
         </span>
-        <Button size="sm" variant="outline" onClick={() => move(1)}>
-          Next
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
-          Today
-        </Button>
         <CalendarLegend props={props} />
       </div>
       <DndContext
@@ -770,7 +764,7 @@ function Calendar(props: ViewProps) {
           <div className="db-calendar-scroll min-w-0 flex-1 overflow-x-auto" tabIndex={0} aria-label="Calendar dates">
             <div className="db-calendar-grid grid grid-cols-7 min-w-[700px]">
               {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
-                <div key={d} className="text-xs text-muted-foreground p-2">
+                <div key={d} className="db-calendar-weekday">
                   {d}
                 </div>
               ))}
@@ -784,8 +778,8 @@ function Calendar(props: ViewProps) {
               ))}
             </div>
           </div>
-          <aside className="w-full lg:w-60 shrink-0 border rounded-lg p-3 space-y-2">
-            <h3 className="text-base font-medium">Undated · {undated?.total ?? 0}</h3>
+          <Card render={<aside />} variant="padded" className="w-full shrink-0 space-y-2 p-3 lg:w-60">
+            <h3 className="text-sm font-medium">Undated · {undated?.total ?? 0}</h3>
             {undated?.rows
               .filter((row) => !props.hiddenGroups?.has(groupId(row.values[props.config.groupBy ?? ''])))
               .map((row) => (
@@ -801,10 +795,14 @@ function Calendar(props: ViewProps) {
                 More undated rows
               </Button>
             )}
-          </aside>
+          </Card>
         </div>
         <DragOverlay>
-          {active && <div className="rounded border p-3 bg-background shadow-float text-base">{title(active, props)}</div>}
+          {active && (
+            <div className="rounded-md bg-popover px-2 py-1.5 text-xs font-medium text-popover-foreground shadow-float">
+              {title(active, props)}
+            </div>
+          )}
         </DragOverlay>
       </DndContext>
     </>
@@ -814,34 +812,10 @@ export function OtherViews(props: ViewProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
   return (
-    <div className="db-controls">
+    <div className="db-controls db-view-rows">
       {props.type === 'calendar' && group && (
-        <div className="flex flex-wrap gap-2 mb-3">
-          {props.metadata.groups.map((g) => {
-            const key = groupId(g.value);
-            return (
-              <button
-                key={key}
-                className="text-xs border rounded px-2 py-1"
-                aria-expanded={!collapsed.has(key)}
-                onClick={() =>
-                  setCollapsed((old) => {
-                    const next = new Set(old);
-                    if (next.has(key)) next.delete(key);
-                    else next.add(key);
-                    return next;
-                  })
-                }
-              >
-                {collapsed.has(key) ? '▸' : '▾'} {groupLabel(g.value, group) || 'Empty'} · {g.count}
-              </button>
-            );
-          })}
-          {props.metadata.groupsTruncated && (
-          <span className="text-xs text-muted-foreground">
-            +{(props.metadata.groupsTotal - props.metadata.groups.length).toLocaleString('en-IN')} more groups
-          </span>
-        )}
+        <div className="mb-3">
+          <GroupChips metadata={props.metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />
         </div>
       )}
       {props.type === 'board' ? (

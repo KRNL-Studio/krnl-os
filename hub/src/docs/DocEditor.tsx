@@ -6,6 +6,7 @@ import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { useDocumentAttachments } from '@/knowledge/attachments';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import {
   clearBackup,
   readBackup,
@@ -103,20 +104,19 @@ export function DocEditor({
     <DatabaseBlockContext.Provider value={{ docId, workspaceId, editable }}>
       <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening editor…</p>}>
         {backup && (
-          <div
-            role="alert"
-            className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]"
-          >
+          <Card role="alert" className="mx-3 mb-3 flex flex-wrap items-center gap-2 px-3 py-2 text-sm sm:mx-[54px]">
             <span className="min-w-0 flex-1">
-              This device has edits to this page from {new Date(backup.savedAt).toLocaleString()} that did not save.
+              This device has edits to this page from{' '}
+              {new Date(backup.savedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} that did
+              not save.
             </span>
-            <Button size="sm" onClick={restore}>
+            <Button size="sm" variant="outline" onClick={restore}>
               Restore them
             </Button>
             <Button size="sm" variant="ghost" onClick={discard}>
               Discard
             </Button>
-          </div>
+          </Card>
         )}
         <SaveStatusLine status={status} onRetry={retry} />
         {editable && open && (

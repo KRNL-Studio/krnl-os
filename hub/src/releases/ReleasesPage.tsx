@@ -9,7 +9,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -80,13 +81,13 @@ export function ReleasesPage() {
                 className={cn('inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', tab === key && 'bg-muted text-foreground')}
               >
                 <Icon className="size-4" aria-hidden /> {label}
-                {badge > 0 && <span className={cn('rounded-full px-1.5 text-xs tabular-nums', key === 'deliveries' ? 'bg-status-blocked-bg text-status-blocked-fg' : 'bg-ink-100 text-ink-700')}>{badge}</span>}
+                {badge > 0 && <span className={cn('inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-semibold tabular-nums', key === 'deliveries' && status?.role === 'publisher' ? 'bg-primary-fill text-primary-foreground' : 'bg-ink-100 text-ink-700')}>{badge}</span>}
               </button>
             );
           })}
           </div>
           {several && wc.current ? (
-            <NativeSelect
+            <OptionSelect
               aria-label="Product"
               className="ml-auto w-48 max-w-full"
               value={wc.current.productId}
@@ -117,13 +118,13 @@ export function ReleasesPage() {
         ) : !status.linked ? (
           <Empty
             title="Tell people what changed"
-            action={status.canManage && <Button onClick={() => setManaging(true)}><Link2 /> {connect}</Button>}
+            action={status.canManage && { label: <><Link2 /> {connect}</>, main: true, onClick: () => setManaging(true) }}
           >
             Link a what changed? product to keep a shared log of finished work, draft releases from it and send them, all from this project.
             {!status.canManage && ' An owner or admin can link one.'}
           </Empty>
         ) : loadError && !snapshot ? (
-          <Empty title="The linked product didn’t answer" action={<Button variant="outline" onClick={() => void wc.reload()}><RotateCcw /> Try again</Button>}>{loadError}</Empty>
+          <Empty title="The linked product didn’t answer" action={{ label: <><RotateCcw /> Try again</>, onClick: () => void wc.reload() }}>{loadError}</Empty>
         ) : !snapshot ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Opening the log…</p>
         ) : tab === 'log' ? (
@@ -175,9 +176,9 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
   }
 
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-5 sm:px-6">
+    <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-6 sm:px-6">
       {entries.length > 0 && (fresh.length ? (
-        <section className="animate-rise flex flex-wrap items-center gap-4 rounded-2xl bg-foreground px-5 py-4 text-background" aria-label="Catch up">
+        <Card render={<section />} className="animate-rise flex flex-wrap items-center gap-4 px-5 py-4" aria-label="Catch up">
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 font-display text-base font-bold tracking-[-0.01em]">
               <span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-brand opacity-60" /><span className="relative inline-flex size-2 rounded-full bg-brand" /></span>
@@ -185,14 +186,14 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
             </p>
             <ul className="mt-2.5 flex flex-wrap gap-1.5">
               {authors.slice(0, 5).map((a) => (
-                <li key={`${a.author.type}:${a.author.name}`} className="inline-flex items-center gap-1.5 rounded-full bg-background/10 py-0.5 pr-2.5 pl-0.5 text-xs font-medium">
+                <li key={`${a.author.type}:${a.author.name}`} className="inline-flex items-center gap-1.5 rounded-full bg-muted py-0.5 pr-2.5 pl-0.5 text-xs font-medium">
                   <AuthorMark author={a.author} size={20} className="rounded-full" /> {a.author.name} <b className="font-bold">{a.count}</b>
                 </li>
               ))}
             </ul>
           </div>
-          <Button variant="secondary" size="sm" onClick={markSeen}><Check /> Mark as caught up</Button>
-        </section>
+          <Button variant="outline" size="sm" onClick={markSeen}><Check /> Mark as caught up</Button>
+        </Card>
       ) : (
         <p className="inline-flex items-center gap-2 rounded-lg bg-status-done-bg px-3 py-1.5 text-sm font-medium text-status-done-fg"><CheckCircle2 className="size-4" aria-hidden /> You’re caught up{seen ? `. Last checked ${ago(seen)}.` : '.'}</p>
       ))}
@@ -202,11 +203,11 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
       <GitHubFeeds wc={wc} projectId={projectId} changelog={changelog} />
 
       {canEdit && (
-        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 focus-within:ring-2 focus-within:ring-ring">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
-          <NativeSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+        <Card render={<form onSubmit={(e) => void record(e)} />} className="flex items-center gap-2 p-1.5 focus-within:ring-2 focus-within:ring-ring">
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" />
+          <OptionSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
           <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
-        </form>
+        </Card>
       )}
 
       {!entries.length ? (
@@ -227,9 +228,9 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
           {groups.map(([label, items]) => (
             <section key={label} aria-label={label}>
               <h2 className="sticky top-0 z-[1] bg-background/90 py-2 text-xs font-semibold text-muted-foreground backdrop-blur">{label} <span className="font-normal">{items.length}</span></h2>
-              <ol className="overflow-hidden rounded-xl border border-border bg-card">
+              <Card variant="list" render={<ol />}>
                 {items.map((e) => <EntryRow key={e.id} entry={e} wc={wc} fresh={e.createdAt > seen} chosen={chosen.includes(e.id)} canEdit={canEdit} toggle={() => setChosen(chosen.includes(e.id) ? chosen.filter((x) => x !== e.id) : [...chosen, e.id])} />)}
-              </ol>
+              </Card>
             </section>
           ))}
           {!visible.length && <p className="py-8 text-center text-sm text-muted-foreground">Nothing matches.</p>}
@@ -253,12 +254,12 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { entry: Ent
   const release = e.releaseId ? wc.snapshot?.releases.find((r) => r.id === e.releaseId) : undefined;
   const internal = e.kind === 'internal';
   return (
-    <li className={cn('group relative flex items-start gap-3 border-b border-border/60 px-3.5 py-3 last:border-b-0 transition-colors hover:bg-muted/40', internal && 'bg-info-bg/40', chosen && 'bg-accent', e.state === 'released' && 'opacity-70')}>
+    <li className={cn('group relative flex items-start gap-3 px-3.5 py-3 transition-colors hover:bg-muted/40', internal && 'bg-muted/40', chosen && 'bg-accent', e.state === 'released' && 'opacity-70')}>
       {fresh && <span aria-label="New" className="absolute top-4.5 left-1 size-1.5 rounded-full bg-brand" />}
       <Checkbox className="mt-1" checked={chosen} disabled={!canEdit || e.state === 'released'} onCheckedChange={toggle} aria-label={`Choose ${e.title} for a release`} />
       <AuthorMark author={a} size={26} className="mt-0.5" />
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-semibold leading-snug">{e.title}</p>
+        <p className="text-base leading-snug font-medium">{e.title}</p>
         {e.body && <p className="mt-0.5 line-clamp-2 text-sm text-muted-foreground">{e.body}</p>}
         <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span className="font-medium text-foreground/80">{a.name}</span>
@@ -269,7 +270,7 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { entry: Ent
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
         <KindBadge kind={e.kind} />
-        {e.state === 'held' && <Badge tone="orange">On hold</Badge>}
+        {e.state === 'held' && <Badge tone="neutral">On hold</Badge>}
         {e.state === 'ready' && <Badge tone="done">Ready</Badge>}
       </div>
     </li>
@@ -303,24 +304,27 @@ function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<
     else toast.error(`${rows.length - ok} could not be captured. Check ${log} before trying again.`);
   }
   return (
-    <section className="animate-rise rounded-xl border border-dashed border-border bg-card/60 p-3" aria-label="Finished issues">
+    <Card render={<section />} className="animate-rise p-3" aria-label="Finished issues">
       <div className="flex flex-wrap items-center gap-2 px-1 pb-2">
         <CheckCircle2 className="size-4 text-status-done-fg" aria-hidden />
-        <h2 className="text-sm font-semibold">Finished, not in {log} yet</h2>
-        <Button variant="ghost" size="xs" className="ml-auto" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
-        <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
+        <h2 className="min-w-0 flex-1 text-sm font-semibold">Finished, not in {log} yet</h2>
+        <div className="ml-auto flex shrink-0 gap-1">
+          <Button variant="ghost" size="xs" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
+          <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
+        </div>
       </div>
       {several && (
-        <label className="flex flex-wrap items-center gap-2 px-1 pb-2 text-sm text-muted-foreground">
-          Capture to
-          <NativeSelect
+        <div className="flex flex-wrap items-center gap-2 px-1 pb-2 text-sm text-muted-foreground">
+          <label htmlFor="capture-to">Capture to</label>
+          <OptionSelect
+            id="capture-to"
             className="w-48 max-w-full"
             value={target.productId}
             disabled={working.length > 0}
             onChange={choose}
             options={wc.linkedProducts.map((p) => ({ value: p.productId, label: productLabel(p) }))}
           />
-        </label>
+        </div>
       )}
       <ul className="space-y-1">
         {waiting.map((row) => (
@@ -331,13 +335,13 @@ function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<
           </li>
         ))}
       </ul>
-    </section>
+    </Card>
   );
 }
 
 const COLUMNS: { key: string; label: string; states: Release['state'][]; dot: string }[] = [
   { key: 'draft', label: 'Drafts', states: ['draft'], dot: 'bg-ink-300' },
-  { key: 'approved', label: 'Approved', states: ['approved'], dot: 'bg-brand' },
+  { key: 'approved', label: 'Approved', states: ['approved'], dot: 'bg-foreground' },
   { key: 'scheduled', label: 'On the way', states: ['scheduled', 'publishing'], dot: 'bg-info-fg' },
   { key: 'published', label: 'Sent', states: ['published'], dot: 'bg-status-done-fg' },
 ];
@@ -347,7 +351,7 @@ function BoardTab({ wc }: { wc: WhatChanged }) {
   const canEdit = wc.status?.role !== 'viewer';
   const navigate = useNavigate();
   if (!releases.length) {
-    return <Empty title="No releases yet" action={canEdit && <Button onClick={() => navigate(wc.href('/new'))}><Plus /> Write a release</Button>}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
+    return <Empty title="No releases yet" action={canEdit && { label: <><Plus /> Write a release</>, main: true, onClick: () => void navigate(wc.href('/new')) }}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
   }
   return (
     <div className="px-4 py-5 sm:px-6">
@@ -363,7 +367,7 @@ function BoardTab({ wc }: { wc: WhatChanged }) {
               <h2 className="flex items-center gap-2 px-1.5 pt-0.5 pb-2 text-sm font-semibold"><span className={cn('size-2 rounded-full', column.dot)} aria-hidden />{column.label}<span className="ml-auto text-xs font-normal text-muted-foreground">{items.length}</span></h2>
               {items.length ? (
                 <ul className="space-y-2">{items.map((r) => <li key={r.id}><ReleaseCard release={r} wc={wc} to={wc.href(`/${r.id}`)} /></li>)}</ul>
-              ) : <p className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">Nothing here</p>}
+              ) : <p className="px-3 py-5 text-center text-xs text-muted-foreground">Nothing here</p>}
             </section>
           );
         })}
@@ -377,20 +381,23 @@ function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged
   const people = [...new Map(entries.map((e) => { const a = authorOf(e); return [a.name, a]; })).values()].slice(0, 4);
   const stale = r.approvedRevision !== null && r.approvedRevision !== r.revision && r.state === 'draft';
   const failed = wc.snapshot?.deliveries.filter((d) => d.releaseId === r.id && (d.state === 'failed' || d.state === 'needs_check')).length ?? 0;
+  // Approved and waiting to be sent: orange only for someone who can send it.
+  const mine = wc.status?.role === 'publisher';
   return (
-    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 transition hover:-translate-y-0.5 hover:border-ink-300">
-      <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <span className="rounded border border-border px-1.5 font-mono text-2xs text-muted-foreground">{r.version}</span>}</div>
-      <p className="mt-2 text-sm font-semibold leading-snug">{r.title || 'Untitled release'}</p>
+    <Card render={<Link to={to} />} className="group relative block p-3 transition-colors hover:bg-muted/40">
+      <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <Badge tone="neutral" variant="outline" className="font-mono">{r.version}</Badge>}</div>
+      <p className="mt-2 text-base leading-snug font-medium">{r.title || 'Untitled release'}</p>
       {r.summary && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{r.summary}</p>}
       <div className="mt-3 flex items-center justify-between gap-2">
-        <span className="flex -space-x-1.5">{people.map((a) => <AuthorMark key={a.name} author={a} size={18} className="ring-2 ring-card" />)}</span>
+        {/* Side by side: the identity tint's own hairline replaces a separating ring, so overlapping marks hid each other's initials. */}
+        <span className="flex gap-1">{people.map((a) => <AuthorMark key={a.name} author={a} size={18} />)}</span>
         <span className="text-right text-xs text-muted-foreground">
           {stale ? <span className="font-medium text-status-progress-fg">Edited after approval</span> : r.state === 'published' ? `Sent ${shortDate(r.publishedAt)}` : r.state === 'scheduled' ? `Sends ${shortDate(r.scheduledAt)}` : `Revision ${r.revision}`}
           {failed > 0 && <span className="block font-medium text-status-blocked-fg">{failed} need{failed === 1 ? 's' : ''} a look</span>}
         </span>
       </div>
-      {r.state === 'approved' && <span aria-hidden className="absolute top-2.5 right-2.5 rotate-[-8deg] rounded border-2 border-double border-accent-500 px-1 text-2xs font-extrabold tracking-widest text-accent-500 uppercase">Approved</span>}
-    </Link>
+      {r.state === 'approved' && <span aria-hidden className={cn('absolute top-2.5 right-2.5 rotate-[-8deg] rounded border-2 px-1 text-2xs font-extrabold tracking-widest uppercase', mine ? 'border-accent-500 text-accent-500' : 'border-foreground/60 text-foreground')}>Approved</span>}
+    </Card>
   );
 }
 
@@ -416,19 +423,19 @@ function DeliveriesTab({ wc }: { wc: WhatChanged }) {
     { label: 'Delivered', Icon: CheckCircle2, items: deliveries.filter((d) => d.state === 'published') },
   ];
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6">
+    <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6">
       {groups.filter((g) => g.items.length).map(({ label, Icon, items }) => (
         <section key={label} aria-label={label}>
           <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Icon className={cn('size-4', label === 'On the way' && 'animate-spin', label === 'Needs a look' && 'text-status-blocked-fg', label === 'Delivered' && 'text-status-done-fg')} aria-hidden />{label}<span className="text-xs font-normal text-muted-foreground">{items.length}</span></h2>
-          <ul className="overflow-hidden rounded-xl border border-border bg-card">
+          <Card variant="list" render={<ul />}>
             {items.map((d) => {
               const release = snapshot?.releases.find((r) => r.id === d.releaseId);
               const destination = snapshot?.destinations.find((t) => t.id === d.destinationId);
               return (
-                <li key={d.id} className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-3 last:border-b-0">
+                <li key={d.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
                   <DestinationLogo kind={destination?.kind ?? 'webhook'} size={32} />
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold">{destination?.name ?? 'A removed destination'}</p>
+                    <p className="text-base font-medium">{destination?.name ?? 'A removed destination'}</p>
                     <p className="truncate text-xs text-muted-foreground">{release ? <Link to={wc.href(`/${release.id}`)} className="hover:text-foreground">{release.title || 'Untitled release'}</Link> : 'A removed release'}, revision {d.revision} · {ago(d.updatedAt)}</p>
                     {d.error && <p className="mt-1 text-xs text-status-blocked-fg">{d.error}</p>}
                   </div>
@@ -444,7 +451,7 @@ function DeliveriesTab({ wc }: { wc: WhatChanged }) {
                 </li>
               );
             })}
-          </ul>
+          </Card>
         </section>
       ))}
       <p className="text-xs text-muted-foreground">A retry only touches the destination that failed. Check the provider before marking a timed-out send as posted, so nothing goes out twice.</p>

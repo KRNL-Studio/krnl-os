@@ -1,6 +1,8 @@
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { cn } from '@/lib/utils';
 import './selection-bar.css';
 
 /**
@@ -19,8 +21,22 @@ export function SelectionBar({
   children?: ReactNode;
   onClear: () => void;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Toasts sit above the bar (selection-bar.css), so they need its height: on a phone it wraps onto more lines.
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    if (!bar) return;
+    const measure = () => document.body.style.setProperty('--selection-bar-h', `${bar.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      document.body.style.removeProperty('--selection-bar-h');
+    };
+  }, []);
   return (
-    <div className="selection-bar" role="toolbar" aria-label={label}>
+    <div ref={ref} className="selection-bar" role="toolbar" aria-label={label}>
       <span className="selection-count tabular-nums" aria-live="polite">
         {count.toLocaleString('en-IN')} selected
       </span>
@@ -51,27 +67,46 @@ export function SelectionDock(props: Parameters<typeof SelectionBar>[0]) {
   );
 }
 
-/** A row's tick box (KOB-52): shown on hover or once any row is ticked; Shift ticks a range. */
+/**
+ * A row's tick box (KOB-52), the system Checkbox: shown on hover or once any row is ticked; Shift ticks a range.
+ * Every list that ticks rows uses this one, so they all look and answer the same.
+ */
 export function SelectCheck({
-  name,
   checked,
   onCheck,
   className,
-}: {
-  /** The row's name, for "Select Launch plan". */
-  name: string;
+  ...named
+}: (
+  | {
+      /** The row's name, for "Select Launch plan". */
+      name: string;
+      label?: undefined;
+    }
+  | {
+      /** The whole name instead, when the row has no name of its own to say which it is (`rowAction`). */
+      label: string;
+      name?: undefined;
+    }
+) & {
   checked: boolean;
   onCheck: (range: boolean) => void;
   className?: string;
 }) {
   return (
-    <input
-      type="checkbox"
-      className={className ? `select-check ${className}` : 'select-check'}
-      aria-label={`Select ${name}`}
+    <Checkbox
+      className={cn('select-check', className)}
+      aria-label={named.label ?? `Select ${named.name}`}
       checked={checked}
-      onChange={() => undefined}
-      onClick={(e) => onCheck(e.shiftKey)}
+      // The click (or Space) that ticked it: Shift held ticks every row from the last one ticked.
+      onCheckedChange={(_, { event }) => onCheck('shiftKey' in event && event.shiftKey === true)}
     />
   );
+}
+
+/**
+ * The room a tick box takes, in a row that cannot be ticked (your own, a revoked key, a finished run), so its avatar and
+ * name line up with the rows that can. It follows the box's size on a phone too (src/mobile.css).
+ */
+export function SelectCheckSpace() {
+  return <span className="select-check-space block w-4 shrink-0" aria-hidden />;
 }

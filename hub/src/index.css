@@ -395,6 +395,18 @@
 
 /* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
 .bn-button.bg-primary { color: var(--background); }
+/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar, and the menus, selects and popovers it
+   opens) come with Tailwind's stock shadows, a ring and sometimes a border too. What floats stands on the popover
+   ground with the one float shadow, whose hairline is its only edge; the controls inside have no shadow. Isolated, a
+   scrolled menu keeps its items inside its rounded edge: in Safari they showed through past the top. */
+.bn-shadcn .shadow-md, .bn-shadcn .shadow-lg,
+[data-slot$='content'].shadow-md, [data-slot$='content'].shadow-lg {
+  background-color: var(--popover);
+  border-color: transparent;
+  box-shadow: var(--elev-float);
+  isolation: isolate;
+}
+.bn-shadcn .shadow-xs, .bn-shadcn .shadow-sm, [data-slot$='content'] .shadow-xs { box-shadow: none; }
 
 @layer base {
   * {
@@ -479,11 +491,14 @@
 }
 
 /* Identity: a person's or agent's hue (--h, from src/lib/identity.ts), drawn at the theme's lightness and chroma,
-   as a tint behind their initials. */
-.id-tint {
-  color: oklch(var(--idt-l) var(--id-c) var(--h, 250));
-  background: oklch(var(--tint-l) var(--tint-c) var(--h, 250));
-  box-shadow: inset 0 0 0 1px oklch(var(--id-l) var(--id-c) var(--h, 250) / 0.3);
+   as a tint behind their initials. In the components layer, so a ring-* utility (an avatar on a coloured ground,
+   or a picked one) replaces the hairline instead of drawing a second line beside it. */
+@layer components {
+  .id-tint {
+    color: oklch(var(--idt-l) var(--id-c) var(--h, 250));
+    background: oklch(var(--tint-l) var(--tint-c) var(--h, 250));
+    box-shadow: inset 0 0 0 1px oklch(var(--id-l) var(--id-c) var(--h, 250) / 0.3);
+  }
 }
 
 /* Thin, quiet scrollbars. */
@@ -495,13 +510,6 @@
 /* Content arriving: a short rise and fade, used by pages inside the app. */
 @keyframes atlas-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .animate-rise { animation: atlas-rise 0.32s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-
-/* Behind sign in, welcome and join: a faded grid and a soft glow. */
-.auth-bg {
-  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 11%, transparent) 1px, transparent 1px);
-  background-size: 22px 22px;
-  mask-image: radial-gradient(ellipse 65% 65% at 50% 45%, black 25%, transparent 78%);
-}
 
 /* A board thumbnail's canvas. */
 .thumb-dots {

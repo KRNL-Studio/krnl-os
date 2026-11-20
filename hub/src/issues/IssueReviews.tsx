@@ -10,6 +10,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
@@ -22,7 +23,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 
@@ -140,7 +141,7 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
                 </span>
               </div>
               {r.findings.length > 0 && (
-                <ul className="divide-y rounded-lg border" aria-label={`Findings of round ${r.round}`}>
+                <Card render={<ul />} variant="list" aria-label={`Findings of round ${r.round}`}>
                   {r.findings.map((f, i) => (
                     <li key={i} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-3 py-2 text-base">
                       <p className="min-w-0 flex-1 break-words whitespace-pre-wrap">{f.text}</p>
@@ -174,7 +175,7 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
                       </span>
                     </li>
                   ))}
-                </ul>
+                </Card>
               )}
             </li>
           ))}
@@ -312,7 +313,7 @@ function RecordRound({
             </div>
             <div className="space-y-1">
               <Label htmlFor="review-verdict">Verdict</Label>
-              <NativeSelect
+              <OptionSelect
                 id="review-verdict"
                 className="w-full sm:w-56"
                 value={verdict}
@@ -336,11 +337,9 @@ function RecordRound({
                     className="min-h-14 flex-1"
                   />
                   <label className="flex h-9 shrink-0 items-center gap-1.5 text-sm">
-                    <Checkbox
-                      checked={f.blocking}
-                      onCheckedChange={(blocking) => edit(i, { blocking })}
-                      aria-label={`Finding ${i + 1} blocks`}
-                    />
+                    <Checkbox checked={f.blocking} onCheckedChange={(blocking) => edit(i, { blocking })} />
+                    {/* The label names the box, so it says which finding here rather than in an aria-label. */}
+                    <span className="sr-only">Finding {i + 1}: </span>
                     Blocking
                   </label>
                   <Button

@@ -8,7 +8,7 @@ export function Copyable({ text, label }: { text: string; label: string }) {
   return (
     <div className="relative">
       <pre
-        className="overflow-x-auto rounded-md border bg-muted/50 p-3 pr-12 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all"
+        className="overflow-x-auto rounded-lg bg-muted p-3 pr-12 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all"
         aria-label={label}
       >
         {text}

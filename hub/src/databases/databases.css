@@ -3,19 +3,59 @@
   color: var(--foreground);
   touch-action: pan-x pan-y;
 }
+/* A table, gallery or list fills the work panel from md up: the title, tabs, banner and chips take their
+   height and the rows take what is left, so the "Showing" line and the totals stay on screen. The other
+   views scroll with the page. */
+@media (min-width: 768px) {
+  .db-page[data-fill] {
+    height: var(--shell-h);
+  }
+  /* Only the rows give up height; the header, tabs, toolbars and footers keep theirs. */
+  .db-page[data-fill] > *,
+  .db-page[data-fill] > .db-page-body > *,
+  .db-page[data-fill] .db-database-toolbar > *,
+  .db-page[data-fill] .db-view-rows > *,
+  .db-page[data-fill] .db-table > * {
+    flex-shrink: 0;
+  }
+  .db-page[data-fill] .db-table,
+  .db-page[data-fill] .db-grid-frame {
+    flex: 0 1 auto;
+  }
+  .db-page[data-fill] > .db-page-body,
+  .db-page[data-fill] .db-database-toolbar,
+  .db-page[data-fill] .db-view-rows {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .db-page[data-fill] > .db-page-body {
+    padding-bottom: 16px;
+  }
+  .db-page[data-fill] .db-view-rows {
+    flex: 0 1 auto;
+  }
+  .db-page[data-fill] .db-card-scroll {
+    flex: 0 1 auto;
+  }
+}
+/* The scroller fills its frame; the frame takes the rows' height, or less when the panel is short. */
 .db-grid {
+  flex: 1 1 auto;
   overflow: auto;
-  max-height: calc(100dvh - 236px);
-  min-height: 240px;
+  min-height: 0;
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   outline: none;
   scrollbar-gutter: stable;
 }
+/* The focus line sits on the border, so focus shows one line, not a border with a ring around it. */
 .db-grid:focus-visible {
-  box-shadow: 0 0 0 2px var(--ring);
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 .db-grid-header {
   position: sticky;
@@ -33,7 +73,7 @@
   gap: 6px;
   border-right: 1px solid var(--border);
   padding: 0 10px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 500;
   color: var(--muted-foreground);
   background: var(--muted);
@@ -117,6 +157,10 @@
   color: var(--muted-foreground);
   padding: 5px;
 }
+.db-cell-edit svg {
+  width: 14px;
+  height: 14px;
+}
 .db-grid .db-cell-edit {
   display: inline-grid;
   width: 24px;
@@ -185,27 +229,32 @@
 .db-selected .db-cell-edit {
   opacity: 1;
 }
+/* A value being typed in a cell: the Input's hairline, in ink while it has focus. */
 .db-cell-input {
   width: 100%;
   min-width: 0;
-  height: 34px;
+  height: 32px;
   background: var(--background);
-  border: 1px solid var(--ring);
-  border-radius: 4px;
-  padding: 4px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  padding: 4px 8px;
   outline: none;
 }
-select.db-cell-input[multiple] {
-  position: absolute;
-  min-height: 130px;
-  z-index: 20;
-  box-shadow: var(--shadow-raised);
+.db-cell-input:focus {
+  border-color: var(--ring);
 }
+/* A linked row (RelationCell): a neutral chip, as the table's canvas paints it (CanvasRows.tsx), so its padding
+   belongs to the chip and its edge lines up with the values above and below it. */
 .db-option {
   border-radius: 4px;
   padding: 2px 6px;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  background: var(--ink-100);
+}
+.db-option:hover {
+  background: var(--ink-200);
 }
 .db-grid-totals {
   position: sticky;
@@ -214,7 +263,7 @@ select.db-cell-input[multiple] {
   background: var(--muted);
   z-index: 10;
   display: flex;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   color: var(--muted-foreground);
 }
 .db-grid-totals .db-grid-cell {
@@ -226,34 +275,17 @@ select.db-cell-input[multiple] {
   white-space: nowrap;
   font-size: inherit;
 }
+/* One line: paragraphs run on inline, so a value cut at the edge ends in an ellipsis rather than a hard cut. */
 .db-inline-text p {
+  display: inline;
   margin: 0;
 }
-.db-controls select {
-  max-width: 100%;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--background);
-  padding: 5px 7px;
-  font-size: 13px;
+.db-inline-text p + p::before {
+  content: ' ';
 }
+/* The date editor is the popover itself: its edge and float shadow come from PopoverContent. */
 .db-date-editor {
   width: min(300px, calc(100vw - 32px));
-  padding: 12px;
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: var(--shadow-raised);
-}
-.db-date-editor label {
-  display: block;
-  margin-bottom: 8px;
-  font-size: 12px;
-}
-.db-date-editor input:not([type='checkbox']) {
-  width: 100%;
-  border: 1px solid var(--border);
-  padding: 4px;
 }
 .db-property-value {
   min-height: 44px;
@@ -270,22 +302,38 @@ select.db-cell-input[multiple] {
   opacity: 1;
 }
 
-.db-cell-edit:focus-visible,
-.db-controls :is(input, select, textarea, button):focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
 .db-controls fieldset {
   min-width: 0;
+}
+
+/* Import progress: a thin ink bar on the muted track, never the browser's own bar. */
+.db-progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--muted);
+  color: var(--foreground);
+}
+.db-progress::-webkit-progress-bar {
+  background: var(--muted);
+}
+.db-progress::-webkit-progress-value {
+  background: var(--foreground);
+  border-radius: 999px;
+}
+.db-progress::-moz-progress-bar {
+  background: var(--foreground);
+  border-radius: 999px;
 }
 .db-controls input,
 .db-controls textarea {
   background: var(--background);
 }
 @media (max-width: 640px) {
-  .db-grid {
-    max-height: calc(100dvh - 300px);
-  }
   .db-cell-edit {
     opacity: 1;
   }
@@ -297,9 +345,14 @@ select.db-cell-input[multiple] {
   }
 }
 .db-card-scroll {
-  max-height: calc(100dvh - 300px);
   min-height: 240px;
   overflow: auto;
+}
+/* On a phone the page scrolls as a whole, so the cards keep a screen's height of their own. */
+@media (max-width: 767px) {
+  .db-card-scroll {
+    max-height: calc(100dvh - 300px);
+  }
 }
 
 .db-timeline-toolbar {
@@ -308,7 +361,7 @@ select.db-cell-input[multiple] {
   flex-wrap: wrap;
   align-items: center;
   margin-bottom: 12px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .db-timeline-toolbar label {
   display: flex;
@@ -326,7 +379,7 @@ select.db-cell-input[multiple] {
   min-width: 0;
   height: min(65dvh, 640px);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   overscroll-behavior: contain;
 }
 .db-timeline-header {
@@ -341,24 +394,66 @@ select.db-cell-input[multiple] {
   position: sticky;
   left: 0;
   z-index: 4;
+  flex: none;
   background: var(--background);
   overflow-x: auto;
   scrollbar-width: none;
   height: 100%;
   border-right: 1px solid var(--border);
 }
+/* An opaque gap after the pane, as wide as PANE_GAP in Timeline.tsx: bars and labels slide under
+   it, so they stop short of the pane's hairline. */
+.db-timeline-header:has(> .db-timeline-table),
+.db-timeline-row:has(> .db-timeline-table) {
+  display: flex;
+}
+.db-timeline-header:has(> .db-timeline-table)::after,
+.db-timeline-row:has(> .db-timeline-table)::after {
+  content: '';
+  position: sticky;
+  left: var(--timeline-pane);
+  z-index: 4;
+  flex: none;
+  width: 8px;
+  height: 100%;
+  background: var(--background);
+}
+.db-timeline-header:has(> .db-timeline-table)::after {
+  background: var(--muted);
+}
+/* In a row, the pane and its gap cover the row's hairline too and draw their own, so the today line, which runs
+   under them, never shows through the line between two rows. */
+.db-timeline-row > .db-timeline-table,
+.db-timeline-row:has(> .db-timeline-table)::after {
+  height: calc(100% + 1px);
+  border-bottom: 1px solid var(--border);
+}
 .db-timeline-property {
-  padding: 8px;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+  padding: 0 8px;
   border-right: 1px solid var(--border);
   flex-shrink: 0;
   overflow: hidden;
-  font-size: 12px;
+  font-size: var(--text-xs);
+}
+/* A name or value that is too long for its column ends in an ellipsis (a row's name takes two lines first). */
+.db-timeline-property > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-timeline-header .db-timeline-property > * {
+  white-space: nowrap;
 }
 .db-timeline-tick {
   position: absolute;
   top: 10px;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   color: var(--muted-foreground);
 }
 .db-timeline-row {
@@ -370,34 +465,54 @@ select.db-cell-input[multiple] {
   position: absolute;
   width: 100%;
   background: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .db-timeline-lane button {
   position: sticky;
   left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 10px;
 }
+/* A bar is a quiet neutral with body text on it, the same in both themes; the row's own values say more. */
 .db-timeline-bar {
   position: absolute;
   top: 7px;
   height: 30px;
   display: flex;
-  background: var(--primary);
-  color: var(--background);
-  border-radius: 5px;
+  align-items: stretch;
+  background: var(--ink-200);
+  color: var(--foreground);
+  border: 1px solid var(--input);
+  border-radius: 7px;
   min-width: 20px;
-  font-size: 12px;
-  overflow: hidden;
+  font-size: var(--text-xs);
+  overflow: clip;
+}
+.db-timeline-bar:hover {
+  background: var(--ink-300);
 }
 .db-timeline-move {
   flex: 1;
+  min-width: 0;
   text-align: left;
-  padding: 0 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding: 0 6px;
+  overflow: clip;
   white-space: nowrap;
   cursor: grab;
   touch-action: none;
+}
+/* A bar's name stays in view while the bar runs under the names pane: it sticks at the pane's edge. The bar and its
+   buttons clip rather than hide what overflows, which would make each of them the scroller the name sticks to. */
+.db-timeline-label {
+  position: sticky;
+  left: calc(var(--timeline-inset, 0px) + 6px);
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
 .db-timeline-edge {
   width: 9px;
@@ -407,8 +522,18 @@ select.db-cell-input[multiple] {
   background: color-mix(in srgb, currentColor 15%, transparent);
 }
 .db-timeline-open {
+  display: grid;
+  place-items: center;
   width: 24px;
   flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.db-timeline-open:hover {
+  color: var(--foreground);
+}
+.db-timeline-open svg {
+  width: 13px;
+  height: 13px;
 }
 .db-timeline-phone {
   display: none;
@@ -417,7 +542,7 @@ select.db-cell-input[multiple] {
   position: absolute;
   top: 40px;
   bottom: 0;
-  border-left: 2px solid var(--destructive);
+  border-left: 2px solid var(--primary);
   pointer-events: none;
   z-index: 3;
 }
@@ -426,17 +551,31 @@ select.db-cell-input[multiple] {
   max-height: min(65dvh, 640px);
   overflow-y: auto;
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .db-timeline-tray h3 {
+  font-size: var(--text-sm);
   font-weight: 500;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
-.db-timeline-tray > div {
-  border: 1px solid var(--border);
-  border-radius: 5px;
+.db-timeline-tray-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
   margin-bottom: 6px;
-  padding: 8px;
+  padding: 2px 2px 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card);
+}
+.db-timeline-tray-item > button:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .db-timeline button:focus-visible {
   outline: 2px solid var(--ring);
@@ -460,7 +599,7 @@ select.db-cell-input[multiple] {
   border: 1px solid var(--border);
   border-radius: 8px;
   width: 100%;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .db-linked-picker {
   display: flex;
@@ -489,7 +628,7 @@ select.db-cell-input[multiple] {
 }
 .db-view-group {
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   flex-shrink: 0;
   padding-right: 8px;
 }
@@ -524,16 +663,8 @@ select.db-cell-input[multiple] {
   }
 }
 
-.db-embed-controls {
-  opacity: 0;
-  transition: opacity 120ms;
-}
-.db-linked-view:hover .db-embed-controls,
-.db-linked-view:focus-within .db-embed-controls {
-  opacity: 1;
-}
 .db-row-title {
-  font-size: 28px;
+  font-size: var(--text-2xl);
   padding: 12px 0;
   field-sizing: content;
   resize: none;
@@ -596,8 +727,15 @@ select.db-cell-input[multiple] {
   .db-grid .db-subitem-toggle > span {
     width: 44px;
   }
-  .db-embed-controls {
-    opacity: 1;
+  /* Card fields keep 32 pixel targets: still easy to tap, and a board card stays shorter than the screen. */
+  .db-fields button,
+  .db-fields label:has(> input[type='checkbox']) {
+    min-height: 32px;
+    min-width: 32px;
+  }
+  .db-fields .db-cell-edit {
+    width: 32px;
+    height: 32px;
   }
   .db-list-row {
     height: 104px !important;
@@ -614,11 +752,15 @@ select.db-cell-input[multiple] {
   .db-list-row > [data-row-actions] {
     display: none;
   }
+  /* One line of values. One that does not fit wraps onto a second line, which is hidden, so it drops out whole and
+     a value is never cut part-way (40000 read as 4). */
   .db-list-properties {
     width: 100%;
     max-width: none;
+    flex-wrap: wrap;
+    max-height: 32px;
     overflow: hidden;
-    gap: 12px;
+    gap: 8px 12px;
   }
   .db-list-properties > div {
     min-width: 0;
@@ -636,15 +778,15 @@ select.db-cell-input[multiple] {
   }
   .db-calendar-day {
     min-height: 0;
-    border-radius: 6px;
     margin-bottom: 12px;
   }
   .db-calendar-day[data-has-rows='false'] {
     display: none;
   }
+  /* 36 pixels inside a 44 pixel row, so a bar never shows a sliver under the names column. */
   .db-timeline .db-timeline-bar {
-    height: 44px;
-    top: 0;
+    height: 36px;
+    top: 4px;
     overflow: visible;
   }
   .db-timeline-bar > button:not(.db-timeline-phone) {
@@ -654,24 +796,47 @@ select.db-cell-input[multiple] {
     display: block;
     position: absolute;
     inset: 0;
+    min-height: 0;
     min-width: 44px;
     padding: 0 8px;
     text-align: left;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow: clip;
   }
 }
 .db-linked-view {
   position: relative;
 }
-/* The toolbar takes its own line under the block's title and view tabs, as on a phone, instead of being
-   drawn over them. */
+/* A linked view's tools (Filter, Sort, Group, Search) are a line of their own under its header. Laid over the header,
+   they covered the database's name and New, and a touch screen never showed them. */
 .db-linked-view .db-embed-controls {
-  margin: 8px 0;
+  margin: 12px 0 8px;
+}
+/* A linked view lives inside the editor, which puts every icon back to its drawn 24 px (BlockNote's
+   `.bn-shadcn svg:not([class*=size-]) { width: revert }`). Its icons keep the sizes they have on the database page: a
+   Button's from its size (in the utilities layer, so revert-layer finds it), and the others from their own rules,
+   repeated here at the editor's weight. */
+.bn-shadcn .db-linked-view .group\/button svg:not([class*='size-']) {
+  width: revert-layer;
+  height: revert-layer;
+}
+.bn-shadcn .db-linked-view .db-linked-title svg,
+.bn-shadcn .db-linked-view .db-cell-edit svg {
+  width: 13px;
+  height: 13px;
+}
+.bn-shadcn .db-linked-view .db-filter-chip button svg {
+  width: 12px;
+  height: 12px;
+}
+.bn-shadcn .db-linked-view .db-title-actions [data-row-actions] svg,
+.bn-shadcn .db-linked-view .db-search-field > svg,
+.bn-shadcn .db-linked-view svg.db-header-icon {
+  width: 14px;
+  height: 14px;
 }
 @media (max-width: 639px) {
   .db-row-body .db-row-title {
-    font-size: 20px !important;
+    font-size: var(--text-xl) !important;
   }
 }

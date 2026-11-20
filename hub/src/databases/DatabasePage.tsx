@@ -33,10 +33,12 @@ import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
+import { OptionSelect } from '@/components/OptionSelect';
+import { cellMembers } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
-import { TemplateMenu } from './Templates';
+import { TemplateMenu, TemplatesSubmenu, type TemplateActions } from './Templates';
 import { Forms, WatchDatabase } from './Forms';
 import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
@@ -62,7 +64,6 @@ import './databases.css';
 import './tableViews.css';
 import { composing } from '@/lib/keys';
 import { plural } from '@/lib/selection';
-import { cellMembers } from '@/lib/members';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -183,10 +184,14 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
     setAddingView(false);
   };
   return (
-    // The phone's bottom bar is fixed over the page, so leave room under the last row.
-    <div className="flex min-w-0 flex-col max-md:pb-24">
+    // The phone's bottom bar is fixed over the page, so leave room under the last row. A table, gallery or
+    // list fills the work panel instead of scrolling with it (databases.css).
+    <div
+      className="db-page flex min-w-0 flex-col max-md:pb-24"
+      data-fill={view && ['table', 'gallery', 'list'].includes(view.type) ? '' : undefined}
+    >
       <PageHeader trail={databaseTrail(w, database)} />
-      <div className="min-w-0 px-4 pt-4 sm:px-6 sm:pt-5">
+      <div className="db-page-body min-w-0 px-4 pt-6 sm:px-6">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
             {database.icon ?? <Table2 />}
@@ -341,7 +346,9 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
               action={action}
               setAction={setAction}
               onDelete={() =>
-                onDelete(`/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`)
+                onDelete(
+                  `/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`,
+                )
               }
               onViewActions={
                 canEdit || view.visibility === 'personal'
@@ -370,69 +377,80 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                 : 'Shared with everyone who can see this database.'}
             </SheetDescription>
           </SheetHeader>
-          <div className="p-5 space-y-4">
-            <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
-            <Button
-              onClick={async () => {
-                try {
-                  await saveView({
-                    databaseId,
-                    viewId: view._id,
-                    name: viewName,
-                    type: view.type,
-                    config: view.config,
-                  });
-                  setViewActions(false);
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              Save name
-            </Button>
-            <Button
-              variant="outline"
-              disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
-              onClick={() => setConfirmDelete(true)}
-            >
-              <Trash2 />
-              Delete view
-            </Button>
-            {(canEdit || view.visibility === 'personal') && (
-              <>
-                <label className="flex items-center gap-2 text-base db-controls">
-                  Duplicate as
-                  <select
-                    aria-label="Duplicate view visibility"
-                    value={visibility}
-                    onChange={(event) => setVisibility(event.target.value as typeof visibility)}
-                  >
-                    {canEdit && <option value="shared">Shared</option>}
-                    <option value="personal">Personal</option>
-                  </select>
-                </label>
+          <div className="space-y-6 p-5">
+            <div className="space-y-2">
+              <p className="text-sm font-medium">Name</p>
+              <div className="flex gap-2">
+                <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
                 <Button
-                  variant="outline"
                   onClick={async () => {
                     try {
-                      const id = await saveView({
+                      await saveView({
                         databaseId,
-                        name: view.name,
+                        viewId: view._id,
+                        name: viewName,
                         type: view.type,
                         config: view.config,
-                        visibility,
                       });
-                      setViewId(id);
                       setViewActions(false);
                     } catch (e) {
                       toast.error(errorText(e));
                     }
                   }}
                 >
-                  Duplicate view
+                  Save name
                 </Button>
-              </>
+              </div>
+            </div>
+            {(canEdit || view.visibility === 'personal') && (
+              <div className="space-y-2">
+                <p className="text-sm font-medium">Duplicate as</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <OptionSelect
+                    size="sm"
+                    aria-label="Duplicate view visibility"
+                    className="w-36"
+                    value={visibility}
+                    onChange={(value) => setVisibility(value as typeof visibility)}
+                    options={[
+                      ...(canEdit ? [{ value: 'shared', label: 'Shared' }] : []),
+                      { value: 'personal', label: 'Personal' },
+                    ]}
+                  />
+                  <Button
+                    variant="outline"
+                    onClick={async () => {
+                      try {
+                        const id = await saveView({
+                          databaseId,
+                          name: view.name,
+                          type: view.type,
+                          config: view.config,
+                          visibility,
+                        });
+                        setViewId(id);
+                        setViewActions(false);
+                      } catch (e) {
+                        toast.error(errorText(e));
+                      }
+                    }}
+                  >
+                    Duplicate view
+                  </Button>
+                </div>
+              </div>
             )}
+            <div className="border-t pt-4">
+              <Button
+                variant="ghost"
+                className="text-destructive"
+                disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 />
+                Delete view
+              </Button>
+            </div>
           </div>
         </SheetContent>
       </Sheet>
@@ -470,7 +488,15 @@ function databaseTrail(w: WorkspaceData, database: Doc<'databases'>): Crumb[] {
 }
 
 /** The database name. A live update from another session does not replace a name the user is typing. */
-function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'databases'>; name: string; readOnly: boolean }) {
+function DatabaseName({
+  databaseId,
+  name,
+  readOnly,
+}: {
+  databaseId: Id<'databases'>;
+  name: string;
+  readOnly: boolean;
+}) {
   const rename = useMutation(api.databases.update);
   const [draft, setDraft] = useState(name);
   const editing = useRef(false);
@@ -581,7 +607,8 @@ export function DatabaseView({
   // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
   const members = [
     ...cellMembers(membersData),
-    ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
+    // Only agents are archived.
+    ...(archivedNames ?? []).map((a) => ({ ...a, agent: true, archived: true })),
   ];
   const duplicateRows = useMutation(api.databaseRowCopies.duplicate);
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
@@ -785,7 +812,14 @@ export function DatabaseView({
         const why = r.skipped.length ? `Skipped ${rowCount(r.skipped.length)}: ${r.skipped[0].reason}` : undefined;
         (r.done ? toast.success : toast.error)(`Duplicated ${rowCount(r.done)}`, {
           description: why,
-          ...(r.done ? { action: { label: 'Undo', onClick: () => void undoBatch(r.batchId).catch((e) => toast.error(errorText(e))) } } : {}),
+          ...(r.done
+            ? {
+                action: {
+                  label: 'Undo',
+                  onClick: () => void undoBatch(r.batchId).catch((e) => toast.error(errorText(e))),
+                },
+              }
+            : {}),
         });
       } catch (e) {
         toast.error(errorText(e));
@@ -796,6 +830,7 @@ export function DatabaseView({
   const filtersOn = !!config.filters || !!search;
   const newRow = useNewRow(databaseId, add, setLastBatch);
   const phone = useIsMobile();
+  const templateActions = useRef<TemplateActions>(null);
   const draftRemoves = draft ? removedBySave(draft) : [];
   return (
     <>
@@ -834,6 +869,7 @@ export function DatabaseView({
           ) : (
             <Button
               size="sm"
+              variant="outline"
               onClick={() => {
                 if (draftRemoves.length) setConfirmSave(true);
                 else void saveForEveryone().catch((e) => toast.error(errorText(e)));
@@ -869,6 +905,7 @@ export function DatabaseView({
                     Properties
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
+                  <TemplatesSubmenu database={data.database} actions={templateActions} />
                 </>
               )}
               {/* Always there for an editor, so the menu does not move when there is something to undo. */}
@@ -944,7 +981,9 @@ export function DatabaseView({
               : undefined
           }
           trailing={
-            data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
+            data.canEdit && !embedded ? (
+              <TemplateMenu ref={templateActions} database={data.database} added={setLastBatch} />
+            ) : undefined
           }
         />
         {data.canEdit && !embedded && (
@@ -1188,7 +1227,7 @@ function EmptyView({
       </p>
       {canEdit && noRows && (
         <div className="flex flex-wrap justify-center gap-2">
-          <Button size="sm" onClick={onNew}>
+          <Button size="sm" variant="outline" onClick={onNew}>
             <Plus />
             New row
           </Button>

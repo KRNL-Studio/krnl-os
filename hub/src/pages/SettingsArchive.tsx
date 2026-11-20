@@ -5,7 +5,8 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { OptionSelect } from '@/components/OptionSelect';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { useWorkspace } from '@/shell/workspace';
@@ -13,6 +14,7 @@ import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
+import { SettingsSection } from '@/pages/SettingsSection';
 
 type Project = Omit<Doc<'projects'>, 'whatChanged' | 'whatChangedLease'>;
 type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id: Id<'channels'> };
@@ -63,71 +65,71 @@ export function SettingsArchive() {
     );
   return (
     <section aria-labelledby="archived-projects" data-selecting={checked.size ? '' : undefined}>
-      <h2 id="archived-projects" className="text-lg font-semibold">
-        Archived projects
-      </h2>
-      <p className="mt-1 text-base text-muted-foreground">
-        Archived projects are out of the sidebar, with everything in them. Restore one to bring it back. Deleting one
-        forever cannot be undone, so move its docs, databases and boards to another project first if you want to keep
-        them.
-      </p>
-      {archived.length ? (
-        <ul className="mt-4 divide-y rounded-xl border">
-          {archived.map((project) => (
-            <li key={project._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
-              {tick({ kind: 'project', id: project._id, name: project.name })}
-              <div className="min-w-0 flex-1">
-                <ProjectMark name={project.name} color={project.color} />
-                {project.deletingAt ? (
-                  <p className="text-xs text-muted-foreground">Being deleted for good…</p>
-                ) : project.moving ? (
-                  <p className="text-xs text-muted-foreground">Moving its docs, databases and boards…</p>
-                ) : null}
-              </div>
-              <div className="flex shrink-0 gap-2">
-                {!project.deletingAt && (
+      <SettingsSection
+        id="archived-projects"
+        title="Archived projects"
+        desc="Archived projects are out of the sidebar, with everything in them. Restore one to bring it back. Deleting one forever cannot be undone, so move its docs, databases and boards to another project first if you want to keep them."
+      >
+        {archived.length ? (
+          <Card render={<ul />} variant="list" className="animate-rise">
+            {archived.map((project) => (
+              <li key={project._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
+                {tick({ kind: 'project', id: project._id, name: project.name })}
+                {/* At least 160px for the name: on a phone the actions go under it rather than squeezing it. */}
+                <div className="min-w-0 flex-1 basis-40 text-base font-medium">
+                  <ProjectMark name={project.name} color={project.color} />
+                  {project.deletingAt ? (
+                    <p className="text-xs font-normal text-muted-foreground">Being deleted for good…</p>
+                  ) : project.moving ? (
+                    <p className="text-xs font-normal text-muted-foreground">Moving its docs, databases and boards…</p>
+                  ) : null}
+                </div>
+                <div className="ml-auto flex shrink-0 gap-1">
+                  {!project.deletingAt && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy === project._id || !!project.moving}
+                      aria-label={`Restore ${project.name}`}
+                      onClick={() => void restore(project)}
+                    >
+                      <RotateCcw /> Restore
+                    </Button>
+                  )}
+                  {/* Being deleted already: the dialog says so, or, if a batch failed, carries it on. */}
                   <Button
-                    variant="outline"
+                    variant="ghost"
                     size="sm"
-                    disabled={busy === project._id || !!project.moving}
-                    aria-label={`Restore ${project.name}`}
-                    onClick={() => void restore(project)}
+                    className="text-destructive"
+                    aria-haspopup="dialog"
+                    aria-label={`Delete ${project.name} forever`}
+                    onClick={() => setDeleting({ kind: 'project', id: project._id })}
                   >
-                    <RotateCcw /> Restore
+                    <Trash2 /> Delete forever
                   </Button>
-                )}
-                {/* Being deleted already: the dialog says so, or, if a batch failed, carries it on. */}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="text-destructive"
-                  aria-haspopup="dialog"
-                  aria-label={`Delete ${project.name} forever`}
-                  onClick={() => setDeleting({ kind: 'project', id: project._id })}
-                >
-                  <Trash2 /> Delete forever
-                </Button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="mt-4 text-base text-muted-foreground">No project is archived.</p>
-      )}
+                </div>
+              </li>
+            ))}
+          </Card>
+        ) : (
+          <Card variant="padded" className="text-base text-muted-foreground">
+            No project is archived.
+          </Card>
+        )}
+      </SettingsSection>
       {!!workspaceChannels.length && (
-        <>
-          <h2 className="mt-8 text-lg font-semibold">Archived workspace channels</h2>
-          <ul className="mt-4 divide-y rounded-xl border">
+        <SettingsSection title="Archived workspace channels">
+          <Card render={<ul />} variant="list" className="animate-rise">
             {workspaceChannels.map((c) => (
-              <li key={c._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+              <li key={c._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 {tick({ kind: 'channel', id: c._id, name: `#${c.name}` })}
-                <p className="flex min-w-0 flex-1 items-center gap-1 font-medium">
+                <p className="flex min-w-0 flex-1 basis-40 items-center gap-1 text-base font-medium">
                   <Hash className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="truncate">{c.name}</span>
                 </p>
-                <div className="flex shrink-0 gap-2">
+                <div className="ml-auto flex shrink-0 gap-1">
                   <Button
-                    variant="outline"
+                    variant="ghost"
                     size="sm"
                     disabled={busy === c._id}
                     aria-label={`Restore #${c.name}`}
@@ -142,7 +144,7 @@ export function SettingsArchive() {
                     <RotateCcw /> Restore
                   </Button>
                   <Button
-                    variant="outline"
+                    variant="ghost"
                     size="sm"
                     className="text-destructive"
                     aria-haspopup="dialog"
@@ -154,8 +156,8 @@ export function SettingsArchive() {
                 </div>
               </li>
             ))}
-          </ul>
-        </>
+          </Card>
+        </SettingsSection>
       )}
       {picked.length > 0 && (
         <ItemsBar
@@ -186,7 +188,7 @@ export function SettingsArchive() {
   );
 }
 
-/** What to settle before a project goes: move its knowledge elsewhere, if it is wanted, and unlink what changed?. */
+/** What to settle before a project goes: move its knowledge elsewhere, if it is wanted, and unlink it from what changed? first. */
 function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
   const project = w.projects.find((p) => p.project._id === projectId)?.project;
@@ -242,7 +244,7 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
   if (!preview || preview.deleting) return null;
   const links = preview.links ?? [];
   return (
-    <div className="grid gap-3 rounded-lg border p-3 text-sm">
+    <div className="grid gap-3 rounded-lg bg-muted p-3 text-sm">
       <div className="grid gap-1.5">
         <p className="font-medium">Keep its docs, databases and boards</p>
         {project?.moving ? (
@@ -273,15 +275,18 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
               project.
             </p>
             <div className="flex flex-wrap gap-2">
-              <NativeSelect
+              <OptionSelect
                 aria-label="Move them to"
+                size="sm"
                 value={to}
                 onChange={setTo}
                 options={[
                   { value: '', label: 'Choose a project' },
                   ...others.map((p) => ({ value: p.project._id, label: p.project.name })),
                 ]}
-                className="min-w-0 flex-1"
+                // Its width comes from the row (w-0, then flex-1), never from the name chosen, so a long one is cut
+                // short instead of widening the dialog past a phone's screen.
+                className="w-0 flex-1"
               />
               <Button
                 type="button"
@@ -302,7 +307,7 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
         <div className="grid gap-1.5 border-t pt-3">
           <p className="font-medium">Linked to what changed?</p>
           <p className="text-muted-foreground">
-            Unlink each product first, so its token is revoked. The product stays in what changed?.
+            Unlink each product first, so its token is revoked. The product itself stays in what changed? as it is.
           </p>
           {links.map((l) => (
             <div key={l.productId} className="flex items-center gap-2">
