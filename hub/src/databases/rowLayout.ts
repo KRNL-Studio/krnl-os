@@ -121,6 +121,15 @@ export function rowAt(tops: readonly number[], y: number) {
   return found;
 }
 
+/**
+ * How tall the row canvas is: the scroller's height under the sticky header, less the totals row when there
+ * is one, and never taller than the rows. The rows' own box sets how far the scroller goes, so the canvas can't
+ * stretch it, and at the end of the scroll the canvas's lower edge is the last row's lower edge.
+ */
+export function canvasHeight(viewport: number, header: number, footer: number, total: number) {
+  return Math.max(0, Math.min(viewport - header - footer, total));
+}
+
 /** The first and one-past-last row that overlap the band from `top` to `top + height`. */
 export function rowBand(layout: RowLayout, top: number, height: number) {
   const first = rowAt(layout.tops, top);

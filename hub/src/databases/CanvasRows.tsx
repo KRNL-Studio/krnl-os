@@ -15,6 +15,7 @@ import {
   TITLE_RESERVED,
   TREE_CONTROL_WIDTH,
   TREE_INDENT,
+  canvasHeight,
   rowAt,
   rowBand,
   titleControls,
@@ -149,22 +150,50 @@ export function CanvasRows(props: Props) {
   const activeElement = useRef<HTMLDivElement>(null);
   const hovered = useRef<Coordinate | null>(null);
   const repaint = useRef<(() => void) | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0, header: 34 });
+  const [size, setSize] = useState({ width: 0, viewport: 0, header: 34, footer: 0 });
+  const height = canvasHeight(size.viewport, size.header, size.footer, layout.total);
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
   const navigate = useNavigate();
+  // The scroller's size, its sticky header and its totals row (none when the view has no totals). The totals
+  // row comes and goes with the view's settings while the scroller keeps its size, so its arrival is watched too.
   useEffect(() => {
     const el = scroll.current;
     if (!el) return;
-    const resize = () => {
-      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 34;
-      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 44;
-      setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
+    const measure = () => {
+      const next = {
+        width: el.clientWidth,
+        viewport: el.clientHeight,
+        header: el.querySelector<HTMLElement>(':scope > .db-grid-header')?.offsetHeight ?? 34,
+        footer: el.querySelector<HTMLElement>(':scope > .db-grid-totals')?.offsetHeight ?? 0,
+      };
+      setSize((old) =>
+        old.width === next.width &&
+        old.viewport === next.viewport &&
+        old.header === next.header &&
+        old.footer === next.footer
+          ? old
+          : next,
+      );
     };
-    const observer = new ResizeObserver(resize);
-    observer.observe(el);
-    return () => observer.disconnect();
+    const sizes = new ResizeObserver(measure);
+    const watch = () => {
+      sizes.disconnect();
+      sizes.observe(el);
+      for (const part of el.querySelectorAll<HTMLElement>(':scope > .db-grid-header, :scope > .db-grid-totals'))
+        sizes.observe(part);
+    };
+    const children = new MutationObserver(() => {
+      watch();
+      measure();
+    });
+    children.observe(el, { childList: true });
+    watch();
+    return () => {
+      sizes.disconnect();
+      children.disconnect();
+    };
   }, [scroll]);
   useLayoutEffect(() => {
     const el = scroll.current;
@@ -173,7 +202,7 @@ export function CanvasRows(props: Props) {
     const context = surface.getContext('2d')!;
     const ratio = window.devicePixelRatio || 1;
     surface.width = Math.round(size.width * ratio);
-    surface.height = Math.round(size.height * ratio);
+    surface.height = Math.round(height * ratio);
     const truncated = new Map<string, string>();
     const rich = new Map<string, ReturnType<typeof gridTextParts>>();
     let disposed = false;
@@ -184,17 +213,17 @@ export function CanvasRows(props: Props) {
       const background = css.backgroundColor;
       const foreground = css.color;
       const primary = gridCss.getPropertyValue('--primary').trim();
-      const errorColor = gridCss.getPropertyValue('--destructive').trim() || '#c44';
+      const errorColor = gridCss.getPropertyValue('--destructive').trim() || foreground;
       const border = gridCss.borderTopColor;
       const strong = gridCss.getPropertyValue('--muted-foreground').trim() || border;
       const selecting = props.checked.size > 0;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      context.clearRect(0, 0, size.width, size.height);
+      context.clearRect(0, 0, size.width, height);
       context.fillStyle = background;
-      context.fillRect(0, 0, size.width, size.height);
+      context.fillRect(0, 0, size.width, height);
       context.font = `13px ${css.fontFamily}`;
       context.textBaseline = 'middle';
-      const { first, last } = rowBand(layout, el.scrollTop, size.height);
+      const { first, last } = rowBand(layout, el.scrollTop, height);
       const pinned = widths.slice(0, frozen).reduce((a, b) => a + b, 0);
       // The interactive cell sits above the canvas; clip it at the same frozen edge.
       if (activeElement.current)
@@ -398,6 +427,7 @@ export function CanvasRows(props: Props) {
   }, [
     scroll,
     size,
+    height,
     rows,
     layout,
     tops,
@@ -530,14 +560,15 @@ export function CanvasRows(props: Props) {
     </div>
   );
   return (
-    <div style={{ height: Math.max(layout.total, size.height), width: totalWidth, position: 'relative' }}>
+    // The rows' own height, not the canvas's: the canvas fits inside it, so painting can never grow the scroller.
+    <div style={{ height: layout.total, width: totalWidth, position: 'relative' }}>
       <canvas
         ref={canvas}
         className="db-grid-canvas"
         aria-hidden="true"
         style={{
           width: size.width,
-          height: size.height,
+          height,
           position: 'sticky',
           top: size.header,
           left: 0,
