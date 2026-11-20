@@ -96,7 +96,7 @@ pub(crate) fn document_access(
     }
     if let Some(grant) = &caller.grant_token_hash {
         let live = match token {
-            Some(token) => super::mcp_oauth::agent_grant_live(r, grant, token)?,
+            Some(token) => super::mcp_oauth::agent_grant_live(ctx.app, r, grant, token)?,
             None => false,
         };
         if !live {
@@ -109,7 +109,7 @@ pub(crate) fn document_access(
     // TS: prosemirror.ts:47-52. principalFor precedes the agent/member lookup, after the document lookup.
     let principal = match caller.mcp_token_hash.as_deref() {
         Some(hash) if !hash.is_empty() => {
-            let principal = super::mcp_oauth::principal_for(r, hash)?;
+            let principal = super::mcp_oauth::principal_for(ctx.app, r, hash)?;
             let allowed =
                 principal.filter(|p| p.workspace_id == str_of(&doc, "workspaceId") && !(edit && p.scope != "write"));
             if allowed.is_none() {

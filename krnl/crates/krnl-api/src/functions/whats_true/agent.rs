@@ -3,7 +3,7 @@
 //! the arguments each tool takes.
 //!
 //! A person's remote MCP connection (`mcpTokenHash`, :530-533) reaches these tools only through the
-//! remote MCP endpoint, whose person path is not ported yet; the agent dispatcher never passes one.
+//! remote MCP endpoint (server/handler.ts:349, `person_call`); the agent dispatcher never passes one.
 
 use krnl_core::{AppError, AppResult};
 use krnl_store::Read;
@@ -30,6 +30,13 @@ pub(crate) struct Caller<'a> {
     pub(crate) grant_token_hash: Option<&'a str>,
 }
 
+/// Who asks (TS `callerArgs`, :516-522): an agent by its credential, or a person by the hash of their remote
+/// MCP connection's access token (`mcpTokenHash`), which server/handler.ts:349 sends alone.
+enum Asker<'a> {
+    Agent(&'a Caller<'a>),
+    Person(&'a str),
+}
+
 /// What a docs tool reads with: where, the sealed token, and the project's own id and workspace.
 struct Context {
     project_id: String,
@@ -38,20 +45,34 @@ struct Context {
     credential: Option<String>,
 }
 
-// TS: whatsTrue.ts:524-546 agentContext. The agent asking, the project it named (which it must be able to
-// see, knowledge included), and its link.
-fn agent_context(ctx: &Ctx, r: &Read, caller: &Caller, project: &str) -> AppResult<Context> {
-    if caller.token_hash.is_empty() {
-        return Err(fail("unauthorized", "A device key is required"));
-    }
-    if let Some(grant) = caller.grant_token_hash {
-        if !crate::functions::mcp_oauth::agent_grant_live(r, grant, caller.token_hash)? {
-            return Err(fail("forbidden", "This connection was revoked"));
+// TS: whatsTrue.ts:524-546 agentContext. The agent or connected person asking, the project they named (which
+// they must be able to see, knowledge included), and its link.
+fn agent_context(ctx: &Ctx, r: &Read, asker: &Asker, project: &str) -> AppResult<Context> {
+    let me = match asker {
+        // TS: whatsTrue.ts:530-533. A person's call has no `tokenHash` to refuse: the endpoint sends the
+        // connection's alone.
+        Asker::Person(mcp_token_hash) => {
+            if mcp_token_hash.is_empty() {
+                return Err(fail("forbidden", "This operation is unavailable to cloud clients"));
+            }
+            crate::functions::mcp_oauth::principal_for(ctx.app, r, mcp_token_hash)?
+                .map(|p| p.member)
+                .ok_or_else(|| fail("unauthorized", "OAuth access token is invalid or expired"))?
         }
-    }
-    let me = caller_for(ctx, r, caller.token_hash, caller.agent, false)?
-        .me
-        .ok_or_else(|| fail("unauthorized", "Check in before reading docs"))?;
+        Asker::Agent(caller) => {
+            if caller.token_hash.is_empty() {
+                return Err(fail("unauthorized", "A device key is required"));
+            }
+            if let Some(grant) = caller.grant_token_hash {
+                if !crate::functions::mcp_oauth::agent_grant_live(ctx.app, r, grant, caller.token_hash)? {
+                    return Err(fail("forbidden", "This connection was revoked"));
+                }
+            }
+            caller_for(ctx, r, caller.token_hash, caller.agent, false)?
+                .me
+                .ok_or_else(|| fail("unauthorized", "Check in before reading docs"))?
+        }
+    };
     let project = project_for(ctx, r, &me, Some(project))?
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("projectFor found no project for a name it was given")))?;
     let project_id = str_of(&project, "_id");
@@ -75,9 +96,20 @@ fn agent_context(ctx: &Ctx, r: &Read, caller: &Caller, project: &str) -> AppResu
     })
 }
 
+/// An agent's docs tool call, as the agent dispatcher sends it.
+pub(crate) fn agent_call(ctx: &ActionCtx, caller: &Caller, action: &str, args: &Value) -> AppResult<Value> {
+    call(ctx, &Asker::Agent(caller), action, args)
+}
+
+/// A person's docs tool call through their own remote MCP connection, `{ mcpTokenHash, action, args }` as
+/// server/handler.ts:349 sends it.
+pub(crate) fn person_call(ctx: &ActionCtx, mcp_token_hash: &str, action: &str, args: &Value) -> AppResult<Value> {
+    call(ctx, &Asker::Person(mcp_token_hash), action, args)
+}
+
 // TS: whatsTrue.ts:548-565 agentCall. One docs tool call. Only the commands in DOCS_TOOLS are sent, with only
 // the arguments each takes.
-pub(crate) fn agent_call(ctx: &ActionCtx, caller: &Caller, action: &str, args: &Value) -> AppResult<Value> {
+fn call(ctx: &ActionCtx, asker: &Asker, action: &str, args: &Value) -> AppResult<Value> {
     let Some(&(_, command, keys)) = lib::DOCS_TOOLS.iter().find(|(tool, ..)| *tool == action) else {
         return Err(fail("bad_request", "Unknown docs tool"));
     };
@@ -86,7 +118,7 @@ pub(crate) fn agent_call(ctx: &ActionCtx, caller: &Caller, action: &str, args: &
     let Some(project) = a.get("project").and_then(Value::as_str).filter(|p| !js_trim(p).is_empty()) else {
         return Err(fail("bad_request", "Name the project: its name, key or id"));
     };
-    let c = ctx.query(|ctx, r| agent_context(ctx, r, caller, project))?;
+    let c = ctx.query(|ctx, r| agent_context(ctx, r, asker, project))?;
     let token = lib::open(&c.workspace, c.credential.as_deref(), &c.project_id)?;
     let data = match lib::remote(ctx.app, &c.origin, &token, command, lib::only(a, keys))? {
         Answer::Ok(data) => data,

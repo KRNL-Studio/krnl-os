@@ -224,11 +224,11 @@ pub(crate) struct Principal {
     pub resource: String,
 }
 
-/// The address every OAuth grant is bound to, from configuration (D7). Unconfigured, it throws, as
-/// mcpResource does, so a check that needs it fails rather than answering for some other address.
+/// The address every OAuth grant is bound to, from the app's configuration (D7). Unconfigured, it throws,
+/// as mcpResource does, so a check that needs it fails rather than answering for some other address.
 /// TS: hub/server/mcpConfig.ts:64 mcpResource
-fn mcp_resource() -> AppResult<String> {
-    mcp_config::mcp_resource(&mcp_config::process_env).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+fn mcp_resource(app: &App) -> AppResult<String> {
+    app.mcp.resource().map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
 }
 
 /// The one row in an index range, as Convex's `.unique()` reads it: a second row is an error, not a
@@ -265,8 +265,8 @@ fn live_grant(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<Strin
 
 /// Checked in each read and final write transaction. This is always the consenting human; a
 /// connection approved as an agent never acts as them. TS: hub/convex/mcpOAuth.ts:271 principalFor
-pub(crate) fn principal_for(r: &Read, token_hash: &str) -> AppResult<Option<Principal>> {
-    principal_at(r, token_hash, &mcp_resource)
+pub(crate) fn principal_for(app: &App, r: &Read, token_hash: &str) -> AppResult<Option<Principal>> {
+    principal_at(r, token_hash, &|| mcp_resource(app))
 }
 
 /// principalFor at the resource the MCP request was served with (mcpResource() from its configuration),
@@ -296,8 +296,8 @@ fn principal_at(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<Str
 /// its consenting person still stands, and the key it speaks with is the one approved. Checked here
 /// as well as at each dispatch, so a revoke stops file links and document writes already on their way.
 /// TS: hub/convex/mcpOAuth.ts:286 agentGrantLive
-pub(crate) fn agent_grant_live(r: &Read, grant_token_hash: &str, key_token_hash: &str) -> AppResult<bool> {
-    agent_grant_live_at(r, grant_token_hash, key_token_hash, &mcp_resource)
+pub(crate) fn agent_grant_live(app: &App, r: &Read, grant_token_hash: &str, key_token_hash: &str) -> AppResult<bool> {
+    agent_grant_live_at(r, grant_token_hash, key_token_hash, &|| mcp_resource(app))
 }
 
 /// agentGrantLive with the resource given: `agent_grant_live` passes mcpResource, and tests a fixed
@@ -732,7 +732,7 @@ struct InspectArgs {
 /// Validate before presenting consent. No caller-provided origin can change the audience.
 /// TS: mcpOAuth.ts:87-112 inspect
 fn inspect(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    inspect_at(ctx, r, a, now_ms(), &mcp_resource)
+    inspect_at(ctx, r, a, now_ms(), &|| mcp_resource(ctx.app))
 }
 
 fn inspect_at(ctx: &Ctx, r: &Read, a: Value, now: f64, mcp_resource: &dyn Fn() -> AppResult<String>) -> Reply {
@@ -806,7 +806,7 @@ struct ConsentArgs {
 /// The person approves the request for one workspace, as themself or as an agent, and the client is given
 /// a code for it. TS: mcpOAuth.ts:203-257 consent
 fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    consent_at(ctx, w, a, now_ms(), &mcp_resource)
+    consent_at(ctx, w, a, now_ms(), &|| mcp_resource(ctx.app))
 }
 
 fn consent_at(

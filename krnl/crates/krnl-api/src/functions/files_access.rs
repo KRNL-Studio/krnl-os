@@ -87,7 +87,7 @@ pub(crate) fn file_member(
 ) -> AppResult<Doc> {
     let me = match credential {
         Some(c) if c.mcp => {
-            let p = principal_for(r, &c.token_hash)?;
+            let p = principal_for(ctx.app, r, &c.token_hash)?;
             match p {
                 Some(p) if !(edit && p.scope != "write") => Some(p.member),
                 _ => return Err(forbidden("This connection cannot access that file")),
@@ -95,7 +95,7 @@ pub(crate) fn file_member(
         }
         Some(c) => {
             if let Some(grant) = &c.grant {
-                if !agent_grant_live(r, grant, &c.token_hash)? {
+                if !agent_grant_live(ctx.app, r, grant, &c.token_hash)? {
                     return Err(forbidden(REVOKED_CONNECTION));
                 }
             }

@@ -1,5 +1,5 @@
 //! POST /api/pair over HTTP, as a device sends it: handler.test.ts:363 (the per-address limit),
-//! mcpIntegration.test.ts:309 (an invited agent pairs, and its code is then used) and
+//! mcpIntegration.test.ts:306-360 (an invited agent pairs, then works over MCP with its key) and
 //! deviceNames.test.ts:11 (pairing with what the device found), with the route's own refusals.
 
 use std::net::SocketAddr;
@@ -113,11 +113,23 @@ async fn a_forwarded_address_does_not_get_a_flood_round_the_limit() {
 }
 
 /// One request over a real connection to the served core: the status and the body.
-async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+pub(crate) async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+    send_as(port, &format!("127.0.0.1:{port}"), method, path, headers, body).await
+}
+
+/// `send`, naming `host` as the request's Host.
+async fn send_as(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -128,18 +140,45 @@ async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], bod
     (head[9..12].parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
-// TS: mcpIntegration.test.ts:309, up to the code being used: an invited agent trades the code for
-// its key with one request and no sign-in, then works with that key; the code is then used. Over a
-// real connection, so the caller's address reaches the route as `serve` gives it.
+/// The core built as the desktop builds it (krnl-desktop's `start`): bound first, given its loopback
+/// address as its MCP address, then served. The address and the server's task.
+pub(crate) fn desktop_core(app: Arc<App>, listener: tokio::net::TcpListener) -> (String, tokio::task::JoinHandle<()>) {
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    app.set_mcp_origin(&origin);
+    let (_, task) = crate::serve_on(app, listener).unwrap();
+    (origin, task)
+}
+
+/// A JSON-RPC call to /api/mcp with an agent's key, as a 2025-06-18 client that takes only JSON sends it.
+/// TS: mcpIntegration.test.ts:331-338
+async fn mcp(port: u16, key: &str, method: &str, params: Value) -> Value {
+    let bearer = format!("Bearer {key}");
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("accept", "application/json"),
+        ("content-type", "application/json"),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let (status, answer) = send(port, "POST", "/api/mcp", &headers, &body).await;
+    assert_eq!(status, 200, "{method}: {answer}");
+    answer
+}
+
+// TS: mcpIntegration.test.ts:306-360: an invited agent trades the code for its key with one request and no
+// sign-in, the code is then used, and the agent works over MCP with that key as its own agent. Over a real
+// connection to a core built as the desktop builds it, so the caller's address reaches the route as `serve`
+// gives it, and the MCP address is the desktop's own (D7).
 #[tokio::test]
-async fn an_invited_agent_pairs_with_no_sign_in_then_works_with_its_key_and_the_code_is_used() {
+async fn an_invited_agent_pairs_with_no_sign_in_then_works_over_mcp_with_its_key_and_the_code_is_used() {
     let w = World::new("pair-invited");
     let s = w.studio("Agent invite workspace");
     let perms = json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "view" });
     let code = start(&w, &s, json!({ "perms": perms, "invited": true }))["code"].as_str().unwrap().to_owned();
-    let World { app } = w;
-    let (port, task) = crate::serve(app, 0).await.unwrap();
-    let origin = format!("http://127.0.0.1:{port}");
+    let listener = crate::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (origin, task) = desktop_core(w.app.clone(), listener);
+    assert_eq!(origin, format!("http://127.0.0.1:{port}"));
     let json = [("content-type", "application/json")];
     let body = format!(r#"{{"code":"{code}","device":"grok"}}"#);
 
@@ -173,7 +212,93 @@ async fn an_invited_agent_pairs_with_no_sign_in_then_works_with_its_key_and_the_
     let (status, again) = send(port, "POST", "/api/pair/", &json, &body).await;
     assert_eq!(status, 403);
     assert!(message(&again).starts_with("That code is used or expired."));
+
+    // The MCP address the reply gave answers, and names itself as the resource its sign-in is for.
+    let (status, metadata) = send(port, "GET", "/.well-known/oauth-protected-resource/api/mcp", &[], "").await;
+    assert_eq!(status, 200, "{metadata}");
+    assert_eq!(metadata["resource"], format!("{origin}/api/mcp"));
+    assert_eq!(metadata["authorization_servers"], json!([origin]));
+    let init = mcp(
+        port,
+        key,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "grok", "version": "1" } }),
+    )
+    .await;
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("checkin"), "{init}");
+    let listed = mcp(port, key, "tools/list", json!({})).await;
+    let names: Vec<&str> =
+        listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for name in ["checkin", "post", "issue_add", "doc_write", "knowledge_search"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    for hidden in ["search_history", "history_session", "board_image"] {
+        assert!(!names.contains(&hidden), "{hidden}");
+    }
+    assert!(names.iter().all(|n| !n.contains("atlas_")), "{names:?}");
+    let checkin = mcp(port, key, "tools/call", json!({ "name": "checkin", "arguments": { "doing": "Joining" } })).await;
+    assert!(checkin["result"].get("isError").is_none(), "{checkin}");
+    let alias =
+        mcp(port, key, "tools/call", json!({ "name": "atlas_checkin", "arguments": { "doing": "Joining again" } }))
+            .await;
+    assert!(alias["result"].get("isError").is_none(), "{alias}");
+    let members = w.ui("members:list", json!({ "workspaceId": s.ws }));
+    assert!(
+        members
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["member"]["name"] == "Grok" && row["member"]["kind"] == "agent"),
+        "{members}"
+    );
+    // Its own error messages come through, and the owner's private history stays closed to it.
+    let history = json!({ "agent": "Grok", "action": "history_search", "args": { "query": "anything" } }).to_string();
+    let (_, history) = send(port, "POST", "/api/agent", &[("Authorization", bearer.as_str())], &history).await;
+    assert!(message(&history).contains("invited agents cannot read it"), "{history}");
+    let denied = mcp(port, key, "tools/call", json!({ "name": "issue", "arguments": { "id": "NOPE-1" } })).await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert_ne!(denied["result"]["content"][0]["text"], "KRNL OS denied or could not complete this request.");
     task.abort();
+}
+
+// D7: pairing hands out the configured MCP address whatever Host the request names; a core with none
+// configured hands out the address the caller reached, as http.ts:197 does.
+#[tokio::test]
+async fn pairing_hands_out_the_configured_address_whatever_host_says() {
+    let w = World::new("pair-host");
+    let s = w.studio("KRNL");
+    let listener = crate::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (origin, task) = desktop_core(w.app.clone(), listener);
+    let pair = |label: &str| {
+        let code = start(&w, &s, json!({ "label": label }))["code"].as_str().unwrap().to_owned();
+        json!({ "code": code, "device": "rog" }).to_string()
+    };
+    let urls = |paired: &Value| (paired["result"]["mcp"]["url"].clone(), paired["result"]["api"]["url"].clone());
+    let json = [("content-type", "application/json")];
+    let configured = (json!(format!("{origin}/api/mcp")), json!(format!("{origin}/api/agent")));
+    // The core takes only its own two names; both are given the one configured address.
+    for (host, label) in [(format!("127.0.0.1:{port}"), "Numbered"), (format!("localhost:{port}"), "Named")] {
+        let (status, paired) = send_as(port, &host, "POST", "/api/pair", &json, &pair(label)).await;
+        assert_eq!(status, 200, "{paired}");
+        assert_eq!(urls(&paired), configured, "{host}");
+    }
+    task.abort();
+    // The route alone, with no check on the name, as hosted behind another name.
+    let at = |host: &str, body: String| {
+        let req = Request::post("/api/pair").header("host", host).body(Body::from(body)).unwrap();
+        let routes = crate::pair::router().with_state(w.app.clone());
+        async move {
+            let res = routes.oneshot(req).await.unwrap();
+            serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+    };
+    assert_eq!(urls(&at("evil.example", pair("Elsewhere")).await), configured);
+    w.app.mcp.set(|_| None);
+    assert_eq!(
+        urls(&at("evil.example", pair("Unconfigured")).await),
+        (json!("http://evil.example/api/mcp"), json!("http://evil.example/api/agent"))
+    );
 }
 
 // TS: deviceNames.test.ts:11 and http.ts:179: what the device found is kept as the route cuts it,

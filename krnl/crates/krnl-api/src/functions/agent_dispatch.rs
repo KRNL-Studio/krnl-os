@@ -162,7 +162,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     let (token_hash, action) = (d.token_hash, d.action);
     // An agent acting through an OAuth connection: the connection must still be live for every call.
     if let Some(grant) = d.grant_token_hash {
-        match app.store.read(|r| Ok(super::mcp_oauth::agent_grant_live(r, grant, token_hash))) {
+        match app.store.read(|r| Ok(super::mcp_oauth::agent_grant_live(app, r, grant, token_hash))) {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return Ok(refused("forbidden", REVOKED_CONNECTION, 403)),
             Ok(Err(e)) => return Err(reply_of(e)),
@@ -277,6 +277,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             action,
             args: d.args,
             grant_token_hash: d.grant_token_hash,
+            mcp_token_hash: None,
         };
         return Ok(match knowledge_transport::call(&ctx, &req) {
             Ok(v) => Reply::Result(v),
@@ -591,15 +592,36 @@ impl Connections {
 impl Connections {
     /// A person's tool call through their own connection. TS: handler.ts:343-356
     async fn person(&self, token_hash: &str, action: &str, args: Map<String, Value>) -> Result<Value, CallError> {
-        // The knowledge transport, the Sheets import and the docs tools take no OAuth token in the core yet.
         if ["doc_read", "doc_write", "doc_restore", "knowledge_import", "knowledge_export"].contains(&action) {
-            return Err(person_error(AppError::Unported("knowledgeTransport:call with an OAuth token")));
+            let (token_hash, action) = (token_hash.to_owned(), action.to_owned());
+            return self
+                .person_action(move |ctx| {
+                    let args = Value::Object(args);
+                    let req = knowledge_transport::Request {
+                        token_hash: "",
+                        agent: "",
+                        action: &action,
+                        args: &args,
+                        grant_token_hash: None,
+                        mcp_token_hash: Some(&token_hash),
+                    };
+                    knowledge_transport::call(ctx, &req)
+                })
+                .await;
         }
+        // NOT PORTED: a person's Google Sheets import, TS handler.ts:350 `databaseSheets:call` with
+        // `{ mcpTokenHash, args }` (databaseSheets.test.ts:283-321). The core has no databaseSheets:call yet,
+        // for an agent either.
         if action == "db_import_sheet" {
             return Err(person_error(AppError::Unported("databaseSheets:call")));
         }
         if DOCS_TOOLS.contains(&action) {
-            return Err(person_error(AppError::Unported("whatsTrue:agentCall")));
+            let (token_hash, action) = (token_hash.to_owned(), action.to_owned());
+            return self
+                .person_action(move |ctx| {
+                    super::whats_true::agent::person_call(ctx, &token_hash, &action, &Value::Object(args))
+                })
+                .await;
         }
         let writes = [
             "doc_metadata",
@@ -663,6 +685,28 @@ impl Connections {
         match ran {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(e)) => Err(person_error(crate::rpc::app_error(e))),
+            Err(e) => {
+                tracing::error!("MCP: a person's call panicked: {e}");
+                Err(CallError { code: None, message: SERVER_ERROR.into() })
+            }
+        }
+    }
+
+    /// An internal action run for a person's call (`runAction(root, ...)` in handler.ts:343-349), off the
+    /// async threads. Its queries and mutations run as no one, as today's internal functions run.
+    async fn person_action(
+        &self,
+        f: impl FnOnce(&ActionCtx) -> krnl_core::AppResult<Value> + Send + 'static,
+    ) -> Result<Value, CallError> {
+        let app = self.agents.app.clone();
+        let ran = tokio::task::spawn_blocking(move || {
+            let nobody = nobody();
+            f(&ActionCtx::new(&app, Some(&nobody)))
+        })
+        .await;
+        match ran {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(person_error(e)),
             Err(e) => {
                 tracing::error!("MCP: a person's call panicked: {e}");
                 Err(CallError { code: None, message: SERVER_ERROR.into() })
@@ -821,15 +865,15 @@ impl krnl_mcp::Backend for Connections {
     }
 }
 
-/// The MCP paths, answered by krnl-mcp at the origin configuration names, never the `Host` a request
-/// gives (D7). TS: handler.ts:307-309
+/// The MCP paths, answered by krnl-mcp at the origin the app's configuration names, never the `Host` a
+/// request gives (D7). TS: handler.ts:307-309
 async fn mcp_route(State(app): State<Arc<App>>, req: Request) -> Response {
-    serve_mcp(app, req, &super::mcp_config::process_env).await
+    serve_mcp(app, req).await
 }
 
-/// `mcp_route` with the environment given: the process's for the app, fixtures in tests.
-pub(super) async fn serve_mcp(app: Arc<App>, req: Request, env: &super::mcp_config::Env) -> Response {
-    let Ok(origin) = super::mcp_config::configured_mcp_origin(env) else {
+/// `mcp_route`, for tests that hand it a request directly.
+pub(super) async fn serve_mcp(app: Arc<App>, req: Request) -> Response {
+    let Ok(origin) = app.mcp.origin() else {
         // handler.ts `json`: no-store, as every reply it makes.
         let mut res = json_reply(503, &json!({ "error": "Remote MCP is not configured" }), None);
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

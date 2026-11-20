@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: MCP's address is the desktop's own loopback address
+
+Decided in the KOB-187 port plan (D7).
+
+On `main` the MCP sign-in's issuer and audience come from `ATLAS_PUBLIC_URL`, or `ATLAS_MCP_DEV_ORIGIN` for
+a loopback address in development (`hub/server/mcpConfig.ts:2-13`), and with neither the MCP paths answer
+503 "Remote MCP is not configured" (`hub/server/handler.ts:307-309`). The desktop has no such variables.
+Instead it gives the core its own address, `http://127.0.0.1:<port>`, as the core's MCP address when it
+starts (`App::set_mcp_origin`, called from `krnl/crates/krnl-desktop/src/main.rs`), read as
+`ATLAS_MCP_DEV_ORIGIN` is read on `main`. The port is the one the database used last time, so the address
+stays the same between launches. If that port is taken and the app moves to another, every MCP connection
+made at the old address ends (its grant names the old resource) and has to be made again. A core never given
+an address (`krnl-serve`) reads the two variables from its environment, as `main` does, so the side-by-side
+check still gets 503 from an unconfigured core.
+
+`POST /api/pair` hands out the configured MCP address for the `mcp` and `api` URLs, whatever `Host` the
+request names. On `main` it hands out the address the request reached (`hub/convex/http.ts:197`). A core
+with no MCP address configured does the same, as `main` does.
+
 ## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
 
 Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
