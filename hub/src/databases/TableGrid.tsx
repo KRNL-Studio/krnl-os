@@ -13,7 +13,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
 import { gridLabels } from './gridLabels';
-import { presentValue } from './presentation';
+import { presentValue, totalLabel } from './presentation';
 import {
   COLUMN_WIDTH,
   NAME_COLUMN_WIDTH,
@@ -585,7 +585,7 @@ export function TableGrid({
               {visibleColumns.map((i) => (
                 <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
                   {config.totals?.[properties[i].id]
-                    ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
+                    ? `${totalLabel(config.totals[properties[i].id]!)}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
                     : ''}
                 </div>
               ))}

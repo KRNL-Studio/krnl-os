@@ -3,9 +3,10 @@
   color: var(--foreground);
   touch-action: pan-x pan-y;
 }
+/* The grid, its "Showing" line and the page's foot fit the work panel when the view has no banner or chips. */
 .db-grid {
   overflow: auto;
-  max-height: calc(100dvh - 236px);
+  max-height: calc(100dvh - 312px);
   min-height: 240px;
   width: 100%;
   border: 1px solid var(--border);
@@ -14,8 +15,10 @@
   outline: none;
   scrollbar-gutter: stable;
 }
+/* The focus line sits on the border, so focus shows one line, not a border with a ring around it. */
 .db-grid:focus-visible {
-  box-shadow: 0 0 0 2px var(--ring);
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 .db-grid-header {
   position: sticky;
@@ -185,21 +188,19 @@
 .db-selected .db-cell-edit {
   opacity: 1;
 }
+/* A value being typed in a cell: the Input's hairline, in ink while it has focus. */
 .db-cell-input {
   width: 100%;
   min-width: 0;
-  height: 34px;
+  height: 32px;
   background: var(--background);
-  border: 1px solid var(--ring);
-  border-radius: 4px;
-  padding: 4px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  padding: 4px 8px;
   outline: none;
 }
-select.db-cell-input[multiple] {
-  position: absolute;
-  min-height: 130px;
-  z-index: 20;
-  box-shadow: var(--shadow-raised);
+.db-cell-input:focus {
+  border-color: var(--ring);
 }
 .db-option {
   border-radius: 4px;
@@ -229,31 +230,9 @@ select.db-cell-input[multiple] {
 .db-inline-text p {
   margin: 0;
 }
-.db-controls select {
-  max-width: 100%;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--background);
-  padding: 5px 7px;
-  font-size: 13px;
-}
+/* The date editor is the popover itself: its edge and float shadow come from PopoverContent. */
 .db-date-editor {
   width: min(300px, calc(100vw - 32px));
-  padding: 12px;
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: var(--shadow-raised);
-}
-.db-date-editor label {
-  display: block;
-  margin-bottom: 8px;
-  font-size: 12px;
-}
-.db-date-editor input:not([type='checkbox']) {
-  width: 100%;
-  border: 1px solid var(--border);
-  padding: 4px;
 }
 .db-property-value {
   min-height: 44px;
@@ -270,11 +249,6 @@ select.db-cell-input[multiple] {
   opacity: 1;
 }
 
-.db-cell-edit:focus-visible,
-.db-controls :is(input, select, textarea, button):focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
 .db-controls fieldset {
   min-width: 0;
 }

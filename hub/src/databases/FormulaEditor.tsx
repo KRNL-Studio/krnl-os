@@ -5,6 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
 import { displayValue, type Property } from '../../shared/databases';
+import { ChoiceSelect } from './ChoiceSelect';
 
 export function FormulaEditor({
   databaseId,
@@ -45,19 +46,20 @@ export function FormulaEditor({
   const partial = formula.expression.match(/prop\(["']?([^"']*)$/)?.[1] ?? '';
   return (
     <div className="space-y-4">
-      <label className="block space-y-1.5">
-        <span className="text-sm font-medium">Result</span>
-        <select
-          className="db-cell-input w-full max-md:min-h-11"
-          aria-label="Formula result type"
+      <div className="space-y-1.5">
+        <span className="block text-sm font-medium">Result</span>
+        <ChoiceSelect
+          label="Formula result type"
+          className="w-full max-md:min-h-11"
+          size="default"
           value={formula.resultType}
-          onChange={(e) => change({ ...formula, resultType: e.target.value as typeof formula.resultType })}
-        >
-          {['number', 'text', 'date', 'checkbox'].map((type) => (
-            <option key={type}>{type}</option>
-          ))}
-        </select>
-      </label>
+          onChange={(value) => change({ ...formula, resultType: value as typeof formula.resultType })}
+          choices={(['number', 'text', 'date', 'checkbox'] as const).map((type) => ({
+            value: type,
+            label: type[0].toUpperCase() + type.slice(1),
+          }))}
+        />
+      </div>
       <div className="space-y-1.5">
         <label htmlFor={`${errorId}-expr`} className="text-sm font-medium">
           Expression

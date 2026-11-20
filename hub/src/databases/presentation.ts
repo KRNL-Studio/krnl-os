@@ -82,6 +82,9 @@ export function nextOptionColour(options: { color: string }[] = []) {
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
 export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
 
+/** A total's name in a menu or the totals row: "Sum", "Count". */
+export const totalLabel = (total: string) => total[0].toUpperCase() + total.slice(1);
+
 /* Record page. Automatic and formula properties sit in Advanced; everything else is one list. */
 export type RecordGroup = 'dates' | 'people' | 'details' | 'advanced';
 export function recordGroup(property: Property): RecordGroup {
