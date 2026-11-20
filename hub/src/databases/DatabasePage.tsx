@@ -862,9 +862,12 @@ export function DatabaseView({
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
                 </>
               )}
-              {lastBatch && (
+              {/* Always there for an editor, so the menu does not move when there is something to undo. */}
+              {data.canEdit && (
                 <DropdownMenuItem
+                  disabled={!lastBatch}
                   onClick={async () => {
+                    if (!lastBatch) return;
                     try {
                       await undoBatch(lastBatch);
                       setLastBatch(undefined);

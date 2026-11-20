@@ -3,6 +3,7 @@ import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
+import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -186,6 +187,7 @@ export function ImportExport({
   const [sheetNote, setSheetNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [parsed, setParsed] = useState<Parsed>();
+  const [fileName, setFileName] = useState('');
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
   const [busy, setBusy] = useState(false);
@@ -204,11 +206,13 @@ export function ImportExport({
   const reset = () => {
     setNotice('');
     setParsed(undefined);
+    setFileName('');
     setJob(undefined);
     setSent(0);
   };
   const load = async (file: File) => {
     reset();
+    setFileName(file.name);
     try {
       if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
       prepare(await file.text());
@@ -459,6 +463,13 @@ export function ImportExport({
             }
           }
         }}
+        // A closed import starts again from nothing, so the next file is not shown beside the last one's preview.
+        onOpenChangeComplete={(next) => {
+          if (next) return;
+          reset();
+          setMapping([]);
+          setKeyProperty('');
+        }}
       >
         <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
           <SheetHeader>
@@ -519,23 +530,31 @@ export function ImportExport({
                 )}
               </fieldset>
             ) : (
+              // The same drop area as the history import's, in place of the browser's own file control.
               <label
-                className="block border-2 border-dashed rounded-lg p-5 text-base"
+                className="flex cursor-pointer flex-col items-center gap-2 rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 keyboard-focus-within:ring-2 keyboard-focus-within:ring-ring"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
                   if (!busy && e.dataTransfer.files[0]) void load(e.dataTransfer.files[0]);
                 }}
               >
-                Choose or drop a CSV file
+                <Upload className="size-7 text-muted-foreground" aria-hidden />
+                <span className="text-base font-medium">
+                  {fileName ? 'Choose another CSV file, or drop it here' : 'Choose a CSV file, or drop it here'}
+                </span>
+                {fileName && <span className="max-w-full truncate text-xs text-muted-foreground">{fileName}</span>}
                 <input
                   disabled={busy}
                   type="file"
                   accept=".csv,text/csv"
                   aria-label="CSV file"
-                  className="block mt-2 max-w-full"
+                  className="sr-only"
                   onChange={(e) => {
-                    if (e.target.files?.[0]) void load(e.target.files[0]);
+                    const file = e.currentTarget.files?.[0];
+                    // Cleared, so choosing the same file again reads it again.
+                    e.currentTarget.value = '';
+                    if (file) void load(file);
                   }}
                 />
               </label>
