@@ -292,6 +292,16 @@ fn export_person(w: &World, who: &Identity) -> Value {
 #[test]
 fn carries_every_visible_row_and_layout() {
     let f = fixture("exports-every");
+    let plan = f.w.ok(&f.w.owner, "exports:plan", json!({"workspaceId":f.w.ws}));
+    let workspace_tables: Vec<_> = export_map::MAP
+        .iter()
+        .filter(|e| matches!(e.rule, Rule::Open { workspace: true, .. }))
+        .map(|e| e.table)
+        .collect();
+    assert_eq!(plan["tables"], json!(workspace_tables));
+    let workspace = f.w.app.store.read(|r| r.get(Table::Workspaces, &f.w.ws)).unwrap().unwrap();
+    assert!(workspace.get("name").is_some());
+    assert_eq!((plan.get("name"), plan.get("by")), (workspace.get("name"), Some(&json!("Rohit"))));
     let e = export_workspace(&f, &f.w.owner);
     for table in tables_for(false) {
         assert!(!e[table]["rows"].as_array().unwrap().is_empty(), "{table}");
@@ -343,18 +353,25 @@ fn carries_every_visible_row_and_layout() {
     assert_eq!(e["issues"]["files"].as_object().unwrap().len(), 2);
     assert!(docs.len() >= 3);
     assert!(docs.keys().any(|p| p.starts_with("docs/workspace/")));
-    let issue = e["issues"]["files"].as_object().unwrap().values().next().unwrap().as_str().unwrap();
+    let issue = e["issues"]["files"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_str)
+        .find(|t| t.contains("Plan: the \"first\" ZX9EXPORTA"))
+        .unwrap();
     assert!(issue.contains("assignee: \"Dave\""));
     assert!(issue.contains("**Rohit** commented on"));
     assert!(issue.contains("Mia commented in alpha"));
-    assert!(e["messages"]["files"].as_object().unwrap().keys().any(|p| regex::Regex::new(
-        r"^channels/ALPHA/general/\d{4}-\d{2}\.md$"
-    )
-    .unwrap()
-    .is_match(p)));
-    let channel = e["messages"]["files"].to_string();
-    assert!(channel.contains("replying to Mia"));
-    assert!(channel.contains("**Rohit**"));
+    let (path, month) = e["messages"]["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, t)| t.as_str().unwrap().contains("Mia in alpha ZX9EXPORTA"))
+        .unwrap();
+    assert!(regex::Regex::new(r"^channels/ALPHA/general/\d{4}-\d{2}\.md$").unwrap().is_match(path), "{path}");
+    assert!(month.as_str().unwrap().contains("**Rohit** ·"));
+    assert!(month.as_str().unwrap().contains("replying to Mia"));
     let attached: BTreeSet<_> = e
         .as_object()
         .unwrap()
@@ -414,6 +431,13 @@ fn carries_no_secret_and_reports_every_removed_field_and_skipped_table() {
             }
         }
     }
+    // TS :772: the one-time secrets a key, a pairing and a room code are made with.
+    let key = f.w.ok(&f.w.owner, "keys:create", json!({"workspaceId":f.w.ws,"label":"Device ZX9EXPORTA"}));
+    let pairing = f.w.ok(&f.w.owner, "keys:startPairing", json!({"workspaceId":f.w.ws,"label":"Pairing ZX9EXPORTA"}));
+    let room = f.w.ok(&f.w.owner, "rooms:createCode", json!({"workspaceId":f.w.ws,"projectId":f.seeded["projects"]}));
+    for value in [&key["key"], &pairing["code"], &room["display"]] {
+        sentinels.push(value.as_str().unwrap().to_owned());
+    }
     let workspace = export_workspace(&f, &f.w.owner);
     let personal = export_person(&f.w, &f.w.owner);
     let text = format!("{workspace}{personal}");
@@ -457,14 +481,20 @@ fn workspace_has_no_foreign_workspace_or_personal_history() {
 #[test]
 fn every_workspace_call_requires_a_human_owner_or_admin() {
     let f = fixture("exports-roles");
-    assert!(!export_workspace(&f, &f.dave)["messages"]["rows"].as_array().unwrap().is_empty());
-    for who in [&f.mia, &person("outside"), &person("signedout")] {
+    assert_eq!(export_workspace(&f, &f.dave)["messages"]["rows"].as_array().unwrap().len(), 5);
+    for (who, name) in [(&f.mia, "a member"), (&person("outside"), "someone outside"), (&person("signedout"), "nobody")]
+    {
         for (path, a) in [
             ("exports:plan", json!({"workspaceId":f.w.ws})),
             ("exports:page", json!({"workspaceId":f.w.ws,"table":"messages","cursor":null})),
             ("exports:fileLinks", json!({"workspaceId":f.w.ws,"storageIds":f.files})),
         ] {
-            assert!(f.w.call(who, path, a).is_err());
+            match f.w.call(who, path, a) {
+                Err(AppError::App { code, .. }) => {
+                    assert!(["forbidden", "unauthenticated", "unauthorized"].contains(&code), "{name} {path}: {code}")
+                }
+                other => panic!("{name} {path}: {other:?}"),
+            }
         }
     }
     refuse(
@@ -739,6 +769,9 @@ fn personal_profile_memberships_history_and_own_writing_only() {
         assert_eq!(rows.len(), n, "{t}");
         assert!(rows.iter().all(|r| r[field] == f.w.me));
     }
+    assert!(e["issueActivity"]["rows"].as_array().unwrap().iter().all(|a| a["kind"] == "comment"));
+    let bodies: Vec<_> = e["boardComments"]["rows"].as_array().unwrap().iter().map(|c| c["body"].clone()).collect();
+    assert_eq!(bodies, [json!("Body ZX9EXPORTA")]);
     assert_eq!(ids(&e["workspaces"]), BTreeSet::from([f.w.ws.clone(), f.own_other_ws.clone()]));
     let user = e["users"]["rows"][0]["_id"].clone();
     assert!(e["members"]["rows"].as_array().unwrap().iter().all(|r| r["userId"] == user));
@@ -765,27 +798,17 @@ fn personal_exports_have_no_signin_handles_or_workspace_secrets() {
 fn personal_writing_requires_current_project_and_workspace_access() {
     let f = fixture("exports-lost-access");
     let e = export_person(&f.w, &f.mia);
-    assert!(e.to_string().contains("Mia in alpha"));
-    assert!(e.to_string().contains("Mia commented in alpha"));
-    assert!(e.to_string().contains("Mia on the row"));
+    let text = e.to_string();
+    // Mia wrote in both projects and lost Beta (the fixture): only Alpha is in her export.
+    assert!(text.contains("Mia in alpha ZX9EXPORTA"));
+    assert!(!text.contains("Mia in beta ZX9EXPORTA"));
+    assert!(text.contains("Mia commented in alpha ZX9EXPORTA"));
+    assert!(!text.contains("Mia commented in beta ZX9EXPORTA"));
+    assert!(text.contains("Mia on the row ZX9EXPORTA"));
+    assert!(!text.contains("Alice replies"));
+    assert!(!text.contains("Alice in beta"));
     assert_eq!(e["historySessions"]["rows"], json!([]));
-    assert!(!e.to_string().contains("Alice replies"));
-    // Remove the workspace grant and give just one project. Chat in a second project is lost.
-    let other = f.w.put(Table::Projects, json!({"workspaceId":f.w.ws,"name":"Other","key":"OTHER","order":1}));
-    let channel = f.w.put(Table::Channels, json!({"workspaceId":f.w.ws,"projectId":other,"name":"other"}));
-    f.w.put(Table::Messages,json!({"workspaceId":f.w.ws,"channelId":channel,"authorId":f.mia_m,"body":"Mia in beta ZX9EXPORTA","kind":"note"}));
-    f.w.app
-        .store
-        .write(|w| {
-            w.conn().execute("delete from grants where json_extract(doc,'$.memberId')=?1", [&f.mia_m])?;
-            Ok(())
-        })
-        .unwrap();
-    f.w.put(Table::Grants,json!({"workspaceId":f.w.ws,"projectId":f.seeded["projects"],"memberId":f.mia_m,"perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}}));
-    let after = export_person(&f.w, &f.mia);
-    assert!(!after.to_string().contains("Mia in beta"));
-    assert!(after.to_string().contains("Mia commented in alpha"));
-    f.w.patch(Table::Members, &f.mia_m, json!({"removed":true}));
+    f.w.ok(&f.w.owner, "members:remove", json!({"memberId":f.mia_m}));
     let after = export_person(&f.w, &f.mia);
     for t in ["messages", "members", "workspaces"] {
         assert_eq!(after[t]["rows"], json!([]));
@@ -1045,7 +1068,7 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
         json!({"workspaceId":f.w.ws,"createdBy":f.w.me,"tokenHash":hash,"label":"Export device","revoked":false,
             "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}}),
     );
-    let agent=f.w.put(Table::Members,json!({"workspaceId":f.w.ws,"kind":"agent","name":"ExportAgent","role":"admin","agent":{"keyId":api,"createdBy":f.w.me,"runtime":"local"}}));
+    f.w.put(Table::Members,json!({"workspaceId":f.w.ws,"kind":"agent","name":"ExportAgent","role":"admin","agent":{"keyId":api,"createdBy":f.w.me,"runtime":"local"}}));
     let credential = StorageCredential { token_hash: hash, agent: "ExportAgent".into(), mcp: false, grant: None };
     let credential_link =
         f.w.app
@@ -1070,7 +1093,6 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
     );
     f.w.patch(Table::Members, &f.w.me, json!({"removed":true}));
     assert_eq!(storage::serve_file(State(f.w.app.clone()), request(&app_link)).await.status(), StatusCode::FORBIDDEN);
-    assert!(!agent.is_empty());
 }
 
 // Direct refusal gaps: table refusal precedes root lookup, and only fileLinks catches read errors.
