@@ -38,7 +38,8 @@ export function MergeBanner({
   const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
   if (!warn && !strays.length && !proposals.length) return null;
   return (
-    <section aria-label="GitHub" className="space-y-2 border-b border-border/70 bg-muted/50 px-4 py-2.5 text-base">
+    // Not just "GitHub": an issue's side panel has a GitHub section too, and two landmarks need two names.
+    <section aria-label="GitHub notices" className="space-y-2 border-b border-border/70 bg-muted/50 px-4 py-2.5 text-base">
       {warn && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
