@@ -82,6 +82,7 @@ tables! {
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
     McpClients = 10105 => "mcpClients",
+    McpCodes = 10107 => "mcpCodes",
     McpGrants = 10106 => "mcpGrants",
     McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
@@ -124,6 +125,7 @@ impl Table {
                 | Table::IssueBulkPieces
                 | Table::IssueDescriptions
                 | Table::McpClients
+                | Table::McpCodes
                 | Table::McpTokens
                 | Table::Users
                 | Table::Workspaces

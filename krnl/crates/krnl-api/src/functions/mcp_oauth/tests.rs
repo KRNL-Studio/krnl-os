@@ -131,19 +131,42 @@ fn a_grant_with_revoked_at_stops_before_the_resource() {
 
 // TS: mcpOAuth.ts:265 the resource is checked only after finding an unrevoked grant.
 #[test]
-fn another_resource_is_not_live_and_the_public_checks_reach_the_unported_resource() {
+fn another_resource_is_not_live_and_the_public_checks_read_the_configured_one() {
     let c = human_grant("oauth-resource");
+    let key_hash = sha256("atlas_key");
+    // The tests' configuration is mcpOAuth.test.ts's: ATLAS_PUBLIC_URL=https://atlas.test.
+    assert!(c.w.app.store.read(|r| Ok(principal_for(r, &c.token_hash)?)).unwrap().is_some());
     c.w.patch(Table::McpGrants, &c.grant, json!({ "resource": "https://other.test/api/mcp" }));
     assert!(principal(&c.w, &c.token_hash).is_none());
-    let key_hash = sha256("atlas_key");
     assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
     c.w.app
         .store
         .read(|r| {
-            assert!(matches!(principal_for(r, &c.token_hash), Err(AppError::Unported(what))
-                if what.starts_with("mcpConfig.ts mcpResource")));
-            assert!(matches!(agent_grant_live(r, &c.token_hash, &key_hash), Err(AppError::Unported(what))
-                if what.starts_with("mcpConfig.ts mcpResource")));
+            assert!(matches!(principal_for(r, &c.token_hash), Ok(None)));
+            assert!(matches!(agent_grant_live(r, &c.token_hash, &key_hash), Ok(false)));
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: mcpConfig.ts:5 configuredMcpOrigin throws when nothing is configured, so every check that
+// reaches the resource fails rather than answering for another address.
+#[test]
+fn with_no_configured_origin_the_resource_check_fails() {
+    let c = human_grant("oauth-unconfigured");
+    let unconfigured = || mcp_config::mcp_resource(&|_: &str| None).map_err(|e| AppError::Internal(anyhow::anyhow!(e)));
+    let key_hash = sha256("atlas_key");
+    c.w.app
+        .store
+        .read(|r| {
+            assert!(matches!(principal_at(r, &c.token_hash, &unconfigured), Err(AppError::Internal(e))
+                if e.to_string() == "Configure ATLAS_PUBLIC_URL for remote MCP"));
+            assert!(matches!(
+                agent_grant_live_at(r, &c.token_hash, &key_hash, &unconfigured),
+                Err(AppError::Internal(_))
+            ));
+            // A token that is not live stops before the resource is read.
+            assert!(matches!(principal_at(r, &sha256("atlas_missing"), &unconfigured), Ok(None)));
             Ok(())
         })
         .unwrap();
@@ -318,9 +341,10 @@ fn a_revoked_grant_ends_the_agent_connection_even_when_its_key_is_live() {
     assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
 }
 
-// TS: mcpOAuth.test.ts:288 (AG-5), dispatch: check the connection before making the agent a member.
+// TS: mcpOAuth.test.ts:288 (AG-5), dispatch: the connection is checked before the agent becomes a member,
+// and a revoked one stops the calls of a key that is still live.
 #[test]
-fn dispatch_refuses_a_missing_token_and_stops_a_live_grant_at_the_unported_resource_before_checkin() {
+fn dispatch_refuses_a_missing_or_revoked_connection_and_lets_a_live_one_check_in() {
     let (c, _, key_hash) = agent_grant("oauth-dispatch");
     let dispatch_with = |hash: &str| {
         dispatch(
@@ -345,8 +369,11 @@ fn dispatch_refuses_a_missing_token_and_stops_a_live_grant_at_the_unported_resou
             retry_after: None,
         }
     );
-    assert!(matches!(dispatch_with(&c.token_hash), Reply::Refused { code, status: 501, .. } if code == "unported"));
     assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_none());
+    assert!(matches!(dispatch_with(&c.token_hash), Reply::Result(_)));
+    assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_some());
+    assert!(agent_live(&c.w, &c.token_hash, &key_hash));
+    assert!(c.w.app.store.read(|r| Ok(agent_grant_live(r, &c.token_hash, &key_hash)?)).unwrap());
 
     c.w.patch(Table::McpGrants, &c.grant, json!({ "revokedAt": now_ms() }));
     assert_eq!(
@@ -358,7 +385,8 @@ fn dispatch_refuses_a_missing_token_and_stops_a_live_grant_at_the_unported_resou
             retry_after: None,
         }
     );
-    assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_none());
+    // The key is still live; only the connection that approved it is gone.
+    assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
 }
 
 // Source dispatcher regression: both ConnectMcp.tsx:392 (AgentsPage:283 and /connections) and
@@ -841,4 +869,36 @@ fn existing_agent_validates_before_membership_and_is_only_a_public_query() {
     for kind in ["mutation", "action"] {
         assert!(crate::functions::find("mcpOAuth:existingAgent", kind).is_none());
     }
+}
+
+/// A request to the MCP paths, as a client on another address sends it.
+fn mcp_get(path: &str) -> axum::extract::Request {
+    axum::http::Request::builder().uri(path).header("host", "evil.example").body(axum::body::Body::empty()).unwrap()
+}
+
+async fn body_of(res: axum::response::Response) -> Value {
+    serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
+}
+
+// TS: handler.ts:307-309, and D7: the MCP origin comes from configuration, never from the Host header.
+#[tokio::test]
+async fn the_mcp_paths_answer_at_the_configured_origin_and_refuse_without_one() {
+    use crate::functions::agent_dispatch::serve_mcp;
+    let w = World::new("oauth-origin");
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp"), &|_: &str| None).await;
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    assert_eq!(body_of(res).await, json!({ "error": "Remote MCP is not configured" }));
+    // A refused configuration is not configured either.
+    let http = |n: &str| (n == "ATLAS_PUBLIC_URL").then(|| "http://remote.test".to_owned());
+    assert_eq!(serve_mcp(w.app.clone(), mcp_get("/api/mcp"), &http).await.status(), 503);
+
+    let dev = |n: &str| (n == "ATLAS_MCP_DEV_ORIGIN").then(|| "http://127.0.0.1:5173".to_owned());
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-protected-resource/api/mcp"), &dev).await;
+    assert_eq!(res.status(), 200);
+    let metadata = body_of(res).await;
+    assert_eq!(metadata["resource"], "http://127.0.0.1:5173/api/mcp");
+    assert_eq!(metadata["authorization_servers"], json!(["http://127.0.0.1:5173"]));
+    let res = serve_mcp(w.app.clone(), mcp_get("/.well-known/oauth-authorization-server"), &dev).await;
+    assert_eq!(body_of(res).await["issuer"], "http://127.0.0.1:5173");
 }

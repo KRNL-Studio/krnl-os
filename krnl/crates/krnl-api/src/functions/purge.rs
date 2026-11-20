@@ -287,6 +287,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Users, "by_userId", "userId"), in_workspace!("by_workspaceId")],
         ..ENTRY
     },
+    Entry { table: Table::McpCodes, parents: &[under!(McpGrants, "by_grantId", "grantId")], ..ENTRY },
     Entry { table: Table::McpTokens, parents: &[under!(McpGrants, "by_grantId", "grantId")], ..ENTRY },
     Entry { table: Table::Pairings, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {

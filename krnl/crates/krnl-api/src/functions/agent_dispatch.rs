@@ -563,10 +563,20 @@ impl krnl_mcp::Backend for Agents {
     }
 }
 
-/// The MCP paths, answered by krnl-mcp. The origin is the address the caller reached.
+/// The MCP paths, answered by krnl-mcp at the origin configuration names, never the `Host` a request
+/// gives (D7). TS: handler.ts:307-309
 async fn mcp_route(State(app): State<Arc<App>>, req: Request) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_owned();
-    let origin = format!("http://{host}");
+    serve_mcp(app, req, &super::mcp_config::process_env).await
+}
+
+/// `mcp_route` with the environment given: the process's for the app, fixtures in tests.
+pub(super) async fn serve_mcp(app: Arc<App>, req: Request, env: &super::mcp_config::Env) -> Response {
+    let Ok(origin) = super::mcp_config::configured_mcp_origin(env) else {
+        // handler.ts `json`: no-store, as every reply it makes.
+        let mut res = json_reply(503, &json!({ "error": "Remote MCP is not configured" }), None);
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return res;
+    };
     let backend = Agents { app };
     let deps = krnl_mcp::Deps {
         origin: &origin,

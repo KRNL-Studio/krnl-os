@@ -3,7 +3,7 @@
 //! and refresh are not ported yet.
 
 use krnl_core::access::{check, Viewer, Visible};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional, required};
 use super::js::{js_slice, js_trim, truthy};
 use super::many::each_once;
+use super::mcp_config;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for};
 use crate::rpc::{Ctx, Reply};
@@ -208,10 +209,11 @@ pub(crate) struct Principal {
     pub resource: String,
 }
 
-/// The address every OAuth grant is bound to, from ATLAS_PUBLIC_URL today. The core has no public
-/// address yet, so it answers unported. TS: hub/server/mcpConfig.ts:64 mcpResource
+/// The address every OAuth grant is bound to, from configuration (D7). Unconfigured, it throws, as
+/// mcpResource does, so a check that needs it fails rather than answering for some other address.
+/// TS: hub/server/mcpConfig.ts:64 mcpResource
 fn mcp_resource() -> AppResult<String> {
-    unported!("mcpConfig.ts mcpResource (the core has no public MCP address yet, KOB-325)")
+    mcp_config::mcp_resource(&mcp_config::process_env).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
 }
 
 /// The one row in an index range, as Convex's `.unique()` reads it: a second row is an error, not a
