@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, STANDARD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use krnl_core::{AppError, AppResult};
@@ -293,15 +293,15 @@ pub(crate) fn seal(workspace: &str, token: &str, project_id: &str) -> AppResult<
     Ok([&iv[..], tag, body].map(|b| STANDARD.encode(b)).join("."))
 }
 
-/// TS: lib/whatsTrue.ts:168-174 unseal. A value that is not one `seal` made, or that was sealed to another
-/// project or with another key, does not open: an error, as Node's decipher throws.
+/// TS: lib/whatsTrue.ts:168-174 unseal. The decoder reads the seal, then the decipher authenticates
+/// it to this project and key.
 pub(crate) fn unseal(workspace: &str, value: &str, project_id: &str) -> AppResult<String> {
     let broken = || AppError::Internal(anyhow::anyhow!("a sealed what's true? token does not open"));
     // Reading the value never fails in TS (`Buffer.from` is lenient), so a missing key is the first refusal.
     let key = encryption_key(workspace)?;
-    let parts: Vec<Vec<u8>> =
-        value.split('.').map(|s| STANDARD.decode(s).map_err(|_| broken())).collect::<Result<_, _>>()?;
-    let [iv, tag, body, ..] = parts.as_slice() else { return Err(broken()) };
+    let mut parts = value.split('.').map(decode_node_base64);
+    let mut next = || parts.next().ok_or_else(broken)?.map_err(|_| broken());
+    let (iv, tag, body) = (next()?, next()?, next()?);
     let iv: [u8; 12] = iv.as_slice().try_into().map_err(|_| broken())?;
     if tag.len() != 16 {
         return Err(broken());
@@ -310,6 +310,28 @@ pub(crate) fn unseal(workspace: &str, value: &str, project_id: &str) -> AppResul
         .decrypt(&iv.into(), Payload { msg: &[body.as_slice(), tag.as_slice()].concat(), aad: project_id.as_bytes() })
         .map_err(|_| broken())?;
     Ok(String::from_utf8_lossy(&opened).into_owned())
+}
+
+// TS: lib/whatsTrue.ts:169. Buffer reads the low byte of each UTF-16 unit, accepts either alphabet,
+// skips other characters until the first '=', and drops any sextet left over on its own.
+fn decode_node_base64(part: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    const DECODER: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, NO_PAD.with_decode_allow_trailing_bits(true));
+    let mut clean: Vec<u8> = part
+        .encode_utf16()
+        .map(|unit| unit as u8)
+        .take_while(|&b| b != b'=')
+        .filter_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => Some(b),
+            b'-' => Some(b'+'),
+            b'_' => Some(b'/'),
+            _ => None,
+        })
+        .collect();
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    DECODER.decode(clean)
 }
 
 /// A link's token, opened from its credential (TS: `unseal(link.credential, projectId)`, whatsTrue.ts:466 and

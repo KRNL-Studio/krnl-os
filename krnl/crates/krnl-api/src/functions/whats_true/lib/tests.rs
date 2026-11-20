@@ -213,6 +213,25 @@ fn a_token_is_sealed_to_its_project_and_only_with_a_key() {
     assert_eq!(data(unseal("ws", &sealed, "project").unwrap_err()), no_key);
 }
 
+// TS: hub/convex/lib/whatsTrue.ts:168-173. Only the first three segments are used, each read as Node Base64.
+#[test]
+fn unseal_accepts_node_base64_and_ignores_extra_segments() {
+    let _key = TestKey;
+    TEST_KEY.with(|key| key.set(Some([0; 32])));
+    // Node's createCipheriv with the zero test key, this IV, and "project" as the AAD.
+    let (iv, tag, body) = ("+///+///+///+///", "OuIMgJQWa08X1qXGeQTOaA==", "POqny2H32A+/2w==");
+    for credential in [
+        format!("{iv}.{tag}.{body}.%%%"),
+        format!(" {iv}!\n.{tag}.{body}"),
+        format!("{iv}X.{tag}ignored.{body}"),
+        "-___-___-___-___.OuIMgJQWa08X1qXGeQTOaA.POqny2H32A-_2w".to_owned(),
+        format!("{iv}.OuIMgJQWa08X1qXGeQTOaB==.{body}"),
+        format!("ī///+///+///+///.{tag}.{body}"),
+    ] {
+        assert_eq!(unseal("ws", &credential, "project").unwrap(), "test token");
+    }
+}
+
 // TS: lib/whatsTrue.ts:51-57 approvedOrigins, :139-150 serviceOrigin.
 #[test]
 fn only_an_approved_https_origin_is_called() {
