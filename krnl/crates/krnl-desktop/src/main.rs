@@ -105,19 +105,20 @@ struct Opened {
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
 fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
+    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Files(given.to_owned()));
     // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
-    let db = krnl_keys::real_path(given)?;
+    let db = found(given)?;
     // The lock comes first: two launches at once must not both make a key.
     let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
     // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
-    let link = if krnl_keys::real_path(&lock_file(given))? != krnl_keys::real_path(&lock_file(&db))? {
+    let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
         Some(LinkLock(DbLock::take(given).at(Step::Lock(db.clone()))?))
     } else {
         None
     };
     // The key's step checks the files too; a database whose files don't add up fails here instead,
     // so that step fails only for the keychain.
-    krnl_keys::database_is_new(&db)?;
+    krnl_keys::database_is_new(&db).at(Step::Files(db.clone()))?;
     let key = krnl_keys::database_key_for(keys, &db).at(Step::Key(db.clone()))?;
     tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
     let store = Store::open_locked(lock, &db, &key)
@@ -212,7 +213,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let profile = key_profile()?;
     let handle = tauri_app.handle().clone();
     let data = handle.path().app_data_dir().context("no app data folder")?;
-    std::fs::create_dir_all(&data).with_context(|| format!("making {}", data.display()))?;
+    std::fs::create_dir_all(&data)
+        .with_context(|| format!("making {}", data.display()))
+        .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
     let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
     if let Some(link) = link {
@@ -281,12 +284,62 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+    use std::io::Write;
 
-    fn temp_db(name: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-desktop-open-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("krnl.db")
+    /// A folder of a test's own in the temp folder, removed with everything in it when dropped.
+    pub(crate) struct Scratch(PathBuf);
+
+    impl Scratch {
+        pub(crate) fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("krnl-desktop-{}-{name}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            let_in(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Gives back the permissions a test took from the folders under `path`, so they can be removed.
+    #[cfg(unix)]
+    fn let_in(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                let_in(&entry.path());
+            }
+        }
+    }
+
+    /// A database path, `krnl.db` in a scratch folder that goes when the first is dropped.
+    fn temp_db(name: &str) -> (Scratch, PathBuf) {
+        let dir = Scratch::new(name);
+        let db = dir.path().join("krnl.db");
+        (dir, db)
+    }
+
+    /// Whether the system kept this account out (`tried` failed). Root is let in everywhere, and then
+    /// `test` says on stderr, which the test harness leaves alone, that it checked nothing.
+    #[cfg(unix)]
+    fn kept_out<T>(test: &str, tried: std::io::Result<T>) -> bool {
+        if tried.is_ok() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{test}: checked nothing, as this account (root?) opens files and folders it has no permission to"
+            );
+        }
+        tried.is_err()
     }
 
     /// The `n`th of a few test keys.
@@ -306,7 +359,7 @@ mod tests {
 
     #[test]
     fn a_database_from_a_newer_build_says_to_update_or_move_it() {
-        let named = temp_db("newer-name");
+        let (_dir, named) = temp_db("newer-name");
         let opened = open(&named, 1).unwrap();
         opened
             .store
@@ -323,7 +376,7 @@ mod tests {
         assert!(n.message.contains("whose name starts with \"krnl.db\""), "{}", n.message);
         assert!(n.message.contains("which this build does not know"), "{}", n.message);
 
-        let counted = temp_db("newer-count");
+        let (_dir, counted) = temp_db("newer-count");
         let opened = open(&counted, 1).unwrap();
         opened.store.write(|w| Ok(w.conn().execute_batch("pragma user_version = 4")?)).unwrap();
         drop(opened);
@@ -332,14 +385,14 @@ mod tests {
 
     #[test]
     fn a_database_another_copy_holds_says_so() {
-        let db = temp_db("held");
+        let (_dir, db) = temp_db("held");
         let _held = open(&db, 2).unwrap();
         assert_eq!(refused(&db, 2).title, "KRNL OS is already open");
     }
 
     #[test]
     fn a_key_that_does_not_open_the_database_says_so() {
-        let db = temp_db("wrong-key");
+        let (_dir, db) = temp_db("wrong-key");
         drop(open(&db, 3).unwrap());
         let n = refused(&db, 4);
         assert_eq!(n.title, "The key on this computer doesn't open your database");
@@ -348,9 +401,9 @@ mod tests {
 
     #[test]
     fn a_key_that_cant_be_had_is_told_as_the_keychains() {
-        let failure = open_database(&temp_db("no-key"), &KeySource::Hex("not hex".into()), Instant::now())
-            .err()
-            .expect("opened without a key");
+        let (_dir, db) = temp_db("no-key");
+        let failure =
+            open_database(&db, &KeySource::Hex("not hex".into()), Instant::now()).err().expect("opened without a key");
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't get your database key");
     }
 
@@ -361,7 +414,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_database_whose_key_is_nowhere_says_so() {
-        let db = temp_db("keyless");
+        let (_dir, db) = temp_db("keyless");
         // Its key given here, so it is kept nowhere: not in a key store, not beside it.
         drop(open(&db, 7).unwrap());
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -396,7 +449,7 @@ mod tests {
 
     #[test]
     fn files_that_dont_add_up_are_not_blamed_on_the_keychain() {
-        let db = temp_db("lone-log");
+        let (_dir, db) = temp_db("lone-log");
         std::fs::write(&db, "").unwrap();
         std::fs::write(db.with_file_name("krnl.db-wal"), "pages").unwrap();
         let n = refused(&db, 5);
@@ -408,13 +461,30 @@ mod tests {
     #[test]
     fn a_database_the_account_cant_read_says_so() {
         use std::os::unix::fs::PermissionsExt;
-        let db = temp_db("unreadable");
+        let (_dir, db) = temp_db("unreadable");
         drop(open(&db, 6).unwrap());
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads it anyway, so there is nothing to refuse.
-        if std::fs::File::open(&db).is_err() {
-            assert_eq!(refused(&db, 6).title, "KRNL OS can't open your database file");
+        if kept_out("a_database_the_account_cant_read_says_so", std::fs::File::open(&db)) {
+            let n = refused(&db, 6);
+            assert_eq!(n.title, "KRNL OS can't open your database file");
+            let real = krnl_keys::real_path(&db).unwrap();
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", real.display())), "{}", n.message);
         }
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_account_cant_open_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("closed-folder");
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if kept_out("a_folder_the_account_cant_open_says_so", std::fs::read_dir(&closed)) {
+            let db = closed.join("krnl.db");
+            let n = refused(&db, 8);
+            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", db.display())), "{}", n.message);
+        }
     }
 }

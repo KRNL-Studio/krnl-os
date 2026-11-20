@@ -24,6 +24,8 @@ use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 /// The step of start-up that failed, which says more about what went wrong than the error's words.
 #[derive(Debug)]
 pub enum Step {
+    /// Making the app's data folder, or finding or looking at the database's files, at this path.
+    Files(PathBuf),
     /// Taking the lock on the database at this path.
     Lock(PathBuf),
     /// Getting the key of the database at this path.
@@ -106,12 +108,12 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
              again."
                 .to_owned(),
         ),
-        Step::Lock(db) | Step::Open(db) if not_allowed(error) => (
+        Step::Files(path) | Step::Lock(path) | Step::Open(path) if not_allowed(error) => (
             "KRNL OS can't open your database file",
             format!(
-                "KRNL OS isn't allowed to read or change your database at {}. Check that the file and the folder \
-                 it is in belong to your account, then open KRNL OS again.",
-                db.display()
+                "Your account isn't allowed to read or change {}, or the folder it is in, and KRNL OS needs to do \
+                 both. Check that they belong to you and aren't on a read-only disk, then open KRNL OS again.",
+                path.display()
             ),
         ),
         // The key store goes unnamed: on Linux the key may be a systemd credential beside the database.
@@ -249,15 +251,9 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Scratch;
     use anyhow::anyhow;
     use krnl_store::rusqlite;
-
-    fn folder(name: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-desktop-startup-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn a_keychain_failure_says_to_allow_or_unlock_it() {
@@ -328,7 +324,7 @@ mod tests {
         let failures = [
             Failure { step: Step::Open(db.clone()), error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") },
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
-            Failure { step: Step::Lock(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
+            Failure { step: Step::Files(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
             Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
             Failure { step: Step::Key(db.clone()), error: anyhow!("locked") },
             Failure {
@@ -364,7 +360,8 @@ mod tests {
 
     #[test]
     fn the_log_gains_an_entry_per_failure() {
-        let dir = folder("log").join("logs");
+        let scratch = Scratch::new("log");
+        let dir = scratch.path().join("logs");
         let failure = Failure {
             step: Step::Open(PathBuf::from("/data/krnl.db")),
             error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)").context("opening /data/krnl.db"),
@@ -405,7 +402,8 @@ mod tests {
 
     #[test]
     fn a_log_that_cant_be_written_is_skipped() {
-        let blocked = folder("blocked").join("a-file");
+        let scratch = Scratch::new("blocked");
+        let blocked = scratch.path().join("a-file");
         std::fs::write(&blocked, "").unwrap();
         assert_eq!(write_log(&blocked, "entry"), None);
     }
