@@ -594,7 +594,8 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
         for (who, credential) in [(&other, false), (&app.identity, true)] {
             let before = lifecycle_rows(&app);
             assert_eq!(
-                lifecycle_mutation(&app, who, credential, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
+                lifecycle_mutation(&app, who, credential, path, args.clone()).unwrap_err().to_result()["errorData"],
+                json!({ "code": "reauth", "message": REAUTH })
             );
             assert_eq!(lifecycle_rows(&app), before);
         }
@@ -625,7 +626,8 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
             .unwrap();
         let before = lifecycle_rows(&app);
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"],
+            json!({ "code": "reauth", "message": REAUTH })
         );
         assert_eq!(lifecycle_rows(&app), before);
     }
@@ -666,7 +668,9 @@ async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive
                 }));
                 let before = lifecycle_rows(&app);
                 assert_eq!(
-                    lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
+                    lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
+                        ["errorData"],
+                    json!({ "code": "reauth", "message": REAUTH })
                 );
                 assert_eq!(lifecycle_rows(&app), before);
             } else {
@@ -736,7 +740,9 @@ async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
             });
             let before = lifecycle_rows(&app);
             assert_eq!(
-                lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
+                lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
+                    ["errorData"],
+                json!({ "code": "reauth", "message": REAUTH })
             );
             assert_eq!(lifecycle_rows(&app), before);
             clock.set(Ok(at));
@@ -814,7 +820,8 @@ async fn headless_actual_schedules_stay_unavailable_after_ensure_and_caller_proo
         forged["proof"] = json!(true);
         assert!(matches!(lifecycle_mutation(&app, &app.identity, false, path, forged), Err(AppError::BadArgs(_))));
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"],
+            json!({ "code": "reauth", "message": REAUTH })
         );
     }
     assert_eq!(lifecycle_rows(&app), before);
