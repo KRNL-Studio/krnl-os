@@ -58,7 +58,6 @@ pub(crate) fn encode_uri_component(s: &str) -> String {
 /// TS: lib/whatsTrue.ts:21-31 verifyEvent. Whether an event is what's true?'s and recent:
 /// `sha256=<hex HMAC-SHA256 of "<timestamp>.<body>">` with any of the shared secrets (a rotation has two), and
 /// a timestamp within the window either way.
-#[cfg_attr(not(test), allow(dead_code, reason = "the events route (W5) is not ported yet"))]
 pub(crate) fn verify_event(
     secrets: &[String],
     timestamp: Option<&str>,
@@ -372,6 +371,34 @@ pub(crate) fn remote(
     let code = said("code").map_or("error", |c| js_slice(c, 60)).to_owned();
     let message = said("message").map_or("what's true? refused the request", |m| js_slice(m, 500)).to_owned();
     Ok(Answer::Refused { code, message })
+}
+
+/* ---- the secret events are signed with (lib/whatChanged.ts handOffFrom, as whatsTrueHandOff reads it) ---- */
+
+/// TS: lib/whatChanged.ts:81 MIN_SECRET_BYTES.
+const MIN_SECRET_BYTES: usize = 32;
+
+// TS: lib/whatChanged.ts:72-79 isHttpsOrigin.
+fn is_https_origin(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == value)
+}
+
+/// TS: lib/whatsTrue.ts:61-63 whatsTrueHandOff, through lib/whatChanged.ts:90-103 handOffFrom: the secrets KRNL OS
+/// shares with what's true? (comma separated during a rotation), when WHATS_TRUE_ORIGIN and WHATS_TRUE_SECRET
+/// can be used, and none when either is unset, the origin is not https or a secret is shorter than 32 bytes.
+/// Which of those it was is read only for provisioning's warning, and provisioning is off (D4).
+pub(crate) fn whats_true_hand_off(app: &App) -> Option<Vec<String>> {
+    let origin = app.outbound.env("WHATS_TRUE_ORIGIN");
+    let origin = origin.as_deref().map(js_trim).unwrap_or_default();
+    let raw = app.outbound.env("WHATS_TRUE_SECRET").unwrap_or_default();
+    let secrets: Vec<String> = raw.split(',').map(js_trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    if origin.is_empty() || secrets.is_empty() || !is_https_origin(origin) {
+        return None;
+    }
+    if secrets.iter().any(|s| s.len() < MIN_SECRET_BYTES) {
+        return None;
+    }
+    Some(secrets)
 }
 
 /* ---- the tools agents use (public/agent/atlas-tools.mjs) ---- */

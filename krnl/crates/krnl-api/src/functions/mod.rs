@@ -100,7 +100,7 @@ mod sessions;
 mod text_merge;
 mod users;
 mod what_changed;
-mod whats_true;
+pub(crate) mod whats_true;
 mod whats_true_move_in;
 mod work_queue;
 mod work_queue_state;
