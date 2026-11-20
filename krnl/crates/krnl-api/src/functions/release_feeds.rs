@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, no_args};
+use super::github_ingest::stored;
+use super::github_lib::split_prefix;
 use super::github_store::{drop_feed, project_repos, queued, FEEDS_PER_REPO, QUEUE_MAX, SENDING_MS};
 use super::js::{js_len, js_number, js_slice, truthy};
 use super::keys::sha256;
@@ -294,7 +296,7 @@ fn given(x: Option<&Value>) -> Option<&Value> {
 
 // TS: releaseFeeds.ts:170-199 captureOf: what a pull request's or push's digest (lib/github.ts `Digest`) gives a
 // product, in what changed?'s capture shape, or None when it gives nothing.
-fn capture_of(d: &Value, default_branch: &str) -> Option<Value> {
+fn capture_of(d: &Value, default_branch: Option<&Value>) -> Option<Value> {
     let repository = d.get("repo").and_then(|r| r.get("fullName"));
     let mut capture = Map::new();
     put(&mut capture, "repository", repository);
@@ -321,7 +323,7 @@ fn capture_of(d: &Value, default_branch: &str) -> Option<Value> {
     // A work branch is not a change yet: its commits arrive again when it is merged.
     let branch = d.get("branch");
     let commits = d.get("commits").and_then(Value::as_array);
-    if !truthy(branch) || branch.and_then(Value::as_str) != Some(default_branch) || commits.is_none_or(Vec::is_empty) {
+    if !truthy(branch) || branch != default_branch || commits.is_none_or(Vec::is_empty) {
         return None;
     }
     // The digest keeps 100 commits and counts the rest, so what changed? can say some were left out, and that GitHub
@@ -337,7 +339,18 @@ fn capture_of(d: &Value, default_branch: &str) -> Option<Value> {
 
 /// How many bytes `x` takes as JSON. TS: releaseFeeds.ts:201-202
 fn size(x: &Value) -> usize {
-    krnl_mcp::js_text(x).len()
+    fn surrogate_overhead(value: &Value) -> usize {
+        if let Some(prefix) = split_prefix(value) {
+            // JSON.stringify writes the high surrogate as a six-byte \uXXXX escape.
+            return krnl_mcp::js_text(value).len() - krnl_mcp::js_text(&json!(prefix)).len() - 6;
+        }
+        match value {
+            Value::Object(fields) => fields.values().map(surrogate_overhead).sum(),
+            Value::Array(values) => values.iter().map(surrogate_overhead).sum(),
+            _ => 0,
+        }
+    }
+    krnl_mcp::js_text(x).len() - surrogate_overhead(x)
 }
 
 /// The push with each commit's message replaced by `message` of it (`{ ...c, message }`).
@@ -369,21 +382,30 @@ fn fit(capture: Value) -> Value {
     let rest = size(&messages(&capture, |_| json!("")));
     let count = capture.get("commits").and_then(Value::as_array).map_or(0, Vec::len);
     let share = ((BODY_MAX as f64 - rest as f64) / count as f64).floor().max(200.0) as usize;
-    messages(&capture, |m| match m {
-        Value::String(text) => json!(cut(text, share)),
-        other => other.clone(),
-    })
+    messages(&capture, |m| cut(m, share))
 }
 
 // TS: releaseFeeds.ts:212-220 cut: `text`, shortened until it takes at most `max` bytes in JSON. Never splits a
-// character in two: `js_slice` leaves out a character the cut would halve, as the TS drops a lone high surrogate.
-fn cut(text: &str, max: usize) -> String {
+// character in two: drop a lone high surrogate after each slice, including one already in the digest.
+fn cut(message: &Value, max: usize) -> Value {
+    let bytes = size(message);
+    if bytes <= max {
+        return message.clone();
+    }
+    let text = if let Some(prefix) = split_prefix(message) {
+        let n = ((js_len(prefix) + 1) * max) / bytes;
+        js_slice(prefix, n)
+    } else if let Some(text) = message.as_str() {
+        text
+    } else {
+        return message.clone();
+    };
     let mut t = text.to_owned();
     while !t.is_empty() && size(&json!(t)) > max {
         let n = ((js_len(&t) * max) as f64 / size(&json!(t)) as f64).floor() as usize;
         t = js_slice(&t, n).to_owned();
     }
-    t
+    json!(t)
 }
 
 // TS: releaseFeeds.ts:222-245 forwardToReleases: called from the App's webhook for every pull request and push (the
@@ -406,8 +428,7 @@ pub(crate) fn forward_to_releases(w: &Write, d: &Value) -> AppResult<()> {
         })?;
         branch = rows.first().and_then(|r| r.get("defaultBranch")).cloned();
     }
-    let branch = branch.as_ref().and_then(Value::as_str).unwrap_or("");
-    if let Some(capture) = capture_of(d, branch) {
+    if let Some(capture) = capture_of(d, branch.as_ref()) {
         queue_feeds(w, installation, &repo_id, if push { "pushes" } else { "pulls" }, capture)?;
     }
     Ok(())
@@ -448,7 +469,7 @@ fn queue_feeds(w: &Write, installation: Option<&Value>, repo_id: &Value, want: &
         }
         let queue_id = w.insert(
             Table::ReleaseFeedQueue,
-            fields(json!({
+            stored(fields(json!({
                 "workspaceId": feed.get("workspaceId"),
                 "projectId": feed.get("projectId"),
                 "feedId": feed_id,
@@ -456,7 +477,7 @@ fn queue_feeds(w: &Write, installation: Option<&Value>, repo_id: &Value, want: &
                 "state": "waiting",
                 "tries": 0,
                 "due": js_number(now + LEASE),
-            })),
+            })))?,
         )?;
         crate::scheduler::run_after(w, 0.0, "releaseFeeds:forward", json!({ "queueId": queue_id }))?;
     }

@@ -180,7 +180,7 @@ fn a_pull_request_keeps_what_ingest_reads() {
             action: "closed".into(),
             number: 9.0,
             title: "Add webhooks".into(),
-            body: String::new(),
+            body: WebhookText::default(),
             url: "https://github.com/krnl/atlas/pull/9".into(),
             author: Some("priya".into()),
             branch: "atl-1-webhooks".into(),
@@ -206,7 +206,7 @@ fn a_pull_request_keeps_what_ingest_reads() {
     assert_eq!(state(json!({ "merged": "true" })), ("open", None, None));
     assert_eq!(state(json!({ "merged": true })), ("merged", Some(NOW), None));
     let cut = pull(json!({ "title": "é".repeat(400), "user": null, "head": null }));
-    assert_eq!((cut.title.chars().count(), cut.author, cut.branch, cut.at), (300, None, String::new(), AT));
+    assert_eq!((cut.title.as_str().chars().count(), cut.author, cut.branch.as_str(), cut.at), (300, None, "", AT));
     // A repository with no default branch or privacy keeps neither; one with no name is no repository.
     let mut bare = delivery(pr("opened", json!({})));
     bare["repository"] = json!({ "id": 501, "full_name": "krnl/atlas" });
@@ -240,7 +240,10 @@ fn a_push_keeps_a_hundred_commits_and_counts_the_rest() {
         d => panic!("{d:?}"),
     };
     let p = push(json!({ "ref": "refs/heads/main", "commits": commits }));
-    assert_eq!((p.branch.as_deref(), p.commits.len(), p.dropped, p.capped), (Some("main"), 99, Some(2), false));
+    assert_eq!(
+        (p.branch.as_ref().map(WebhookText::as_str), p.commits.len(), p.dropped, p.capped),
+        (Some("main"), 99, Some(2), false)
+    );
     assert_eq!(
         p.commits[0],
         Commit {
@@ -252,13 +255,20 @@ fn a_push_keeps_a_hundred_commits_and_counts_the_rest() {
         }
     );
     assert_eq!(
-        (p.commits[1].sha.as_str(), p.commits[1].author.as_deref(), p.commits[2].author.as_deref()),
+        (
+            p.commits[1].sha.as_str(),
+            p.commits[1].author.as_ref().map(WebhookText::as_str),
+            p.commits[2].author.as_ref().map(WebhookText::as_str)
+        ),
         ("sha2", Some("Priya"), None)
     );
     let p = push(json!({ "ref": "refs/heads/main", "commits": (0..GITHUB_PUSH_MAX).map(commit).collect::<Vec<_>>() }));
     assert_eq!((p.commits.len(), p.dropped, p.capped), (100, Some(1948), true));
     let p = push(json!({ "ref": "refs/heads/feature/x" }));
-    assert_eq!((p.branch.as_deref(), p.commits.len(), p.dropped, p.capped), (Some("feature/x"), 0, None, false));
+    assert_eq!(
+        (p.branch.as_ref().map(WebhookText::as_str), p.commits.len(), p.dropped, p.capped),
+        (Some("feature/x"), 0, None, false)
+    );
 }
 
 // TS: lib/github.ts:336-354
