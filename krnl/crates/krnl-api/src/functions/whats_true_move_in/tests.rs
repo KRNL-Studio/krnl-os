@@ -74,7 +74,10 @@ fn a_kept_link_moves_into_the_table_through_the_change_log() {
     let docs = project(&w, "Docs");
     let id = new_id(Table::WhatsTrueLinks);
     kept(&w, &id, 1793927225000.5, &link(&w, &docs).to_string(), &w.ws);
-    assert_eq!(w.ok(&w.owner, "whatsTrue:status", json!({ "projectId": docs }))["product"], Value::Null);
+    // TS: hub/convex/whatsTrue.ts:72-76. An imported link is visible before and after move-in.
+    let product =
+        json!({ "name": "Guide", "slug": "guide", "appUrl": "https://true.example/app/p/guide", "provisioned": false });
+    assert_eq!(w.ok(&w.owner, "whatsTrue:status", json!({ "projectId": docs }))["product"], product);
 
     run(&w, json!({}));
 
@@ -86,13 +89,26 @@ fn a_kept_link_moves_into_the_table_through_the_change_log() {
     want["_creationTime"] = json!(1793927225000.5);
     assert_eq!(Value::Object(row), want);
     assert!(logged(&w, &id) > 0);
-    assert_eq!(
-        w.ok(&w.owner, "whatsTrue:status", json!({ "projectId": docs }))["product"],
-        json!({ "name": "Guide", "slug": "guide", "appUrl": "https://true.example/app/p/guide", "provisioned": false })
-    );
+    assert_eq!(w.ok(&w.owner, "whatsTrue:status", json!({ "projectId": docs }))["product"], product);
     // A second run finds nothing to do.
     run(&w, json!({}));
     assert_eq!(w.app.store.read(|r| r.count(Table::WhatsTrueLinks, &[])).unwrap(), 1);
+}
+
+// TS: hub/convex/whatsTrue.ts:170-171,382-395. Unlink removes the link even before it has moved in.
+#[test]
+fn unlink_removes_a_kept_link_before_move_in() {
+    let w = World::new("whats-true-unlink-kept");
+    let docs = project(&w, "Docs");
+    let id = new_id(Table::WhatsTrueLinks);
+    kept(&w, &id, 1.0, &link(&w, &docs).to_string(), &w.ws);
+    let unlinked = w.ok(&w.owner, "whatsTrue:unlink", json!({ "projectId": docs }));
+    assert_eq!(unlinked["revoked"], false);
+    assert!(unlinked["notice"].is_string());
+    assert!(still_kept(&w).is_empty());
+    run(&w, json!({}));
+    assert!(w.app.store.read(|r| r.get(Table::WhatsTrueLinks, &id)).unwrap().is_none());
+    assert_eq!(w.ok(&w.owner, "whatsTrue:status", json!({ "projectId": docs }))["product"], Value::Null);
 }
 
 /// A link here already goes from the kept rows without a second copy, and so does one whose project was
@@ -140,8 +156,11 @@ fn links_that_cannot_move_stay_kept_and_hold_nothing_up() {
     assert!(get(&moves).is_some());
     assert_eq!(w.app.store.read(|r| r.count(Table::WhatsTrueLinks, &[])).unwrap(), 2);
     // The project's first link in creation order is still the one that was here.
-    let first =
-        w.app.store.read(|r| crate::functions::whats_true::link_of(r, &docs).map_err(anyhow::Error::from)).unwrap();
+    let first = w
+        .app
+        .store
+        .read(|r| crate::functions::whats_true::link_of(r, &w.ws, &docs).map_err(anyhow::Error::from))
+        .unwrap();
     assert_eq!(first.unwrap()["_id"], json!(here));
 }
 

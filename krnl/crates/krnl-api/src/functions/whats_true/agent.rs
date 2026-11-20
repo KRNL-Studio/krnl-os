@@ -79,7 +79,7 @@ fn agent_context(ctx: &Ctx, r: &Read, asker: &Asker, project: &str) -> AppResult
     if access(ctx, r, &me).perms(Some(project_id))?.docs < Level::View {
         return Err(fail("forbidden", "You need access to knowledge in this project"));
     }
-    let Some(link) = link_of(r, project_id)? else {
+    let Some(link) = link_of(r, str_of(&project, "workspaceId"), project_id)? else {
         return Err(fail(
             "not_found",
             format!(

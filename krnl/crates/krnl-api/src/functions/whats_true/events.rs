@@ -224,7 +224,7 @@ fn receive(ctx: &Ctx, w: &Write, e: &Value) -> AppResult<Answer> {
     let project = if is_id_of(named, Table::Projects) { live_project(w, named)? } else { None };
     let Some(project) = project else { return Ok(refuse(404, "not_found", "No such project")) };
     let project_id = named;
-    let link = link_of(w, project_id)?;
+    let link = link_of(w, str_of(&project, "workspaceId"), project_id)?;
     let product = e.get("product").and_then(|p| p.get("id"));
     let Some(link) = link.filter(|l| l.get("productId") == product) else {
         return Ok(refuse(404, "not_linked", "That product is not linked to this project"));

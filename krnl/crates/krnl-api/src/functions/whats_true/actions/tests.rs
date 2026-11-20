@@ -62,7 +62,7 @@ impl Fx {
     }
 
     fn link(&self) -> Option<Doc> {
-        self.w.app.store.read(|r| link_of(r, &self.project).map_err(anyhow::Error::from)).unwrap()
+        self.w.app.store.read(|r| link_of(r, &self.w.ws, &self.project).map_err(anyhow::Error::from)).unwrap()
     }
 
     fn project_row(&self) -> Doc {

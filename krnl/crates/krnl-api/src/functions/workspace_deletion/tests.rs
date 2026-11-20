@@ -432,7 +432,7 @@ async fn release_refusals_precede_the_workspaces_docs_links_including_orphans() 
 // TS: hub/convex/whatsTrue.test.ts:398-410. The link is the row Enable docs leaves (`enabled`); the desktop
 // cannot open a session to revoke its token (D4), so unlinking removes it and says the token is not revoked.
 #[tokio::test]
-async fn a_workspace_with_docs_linked_is_not_deleted_until_they_are_unlinked() {
+async fn a_workspace_with_whats_true_links_is_not_deleted_until_they_are_unlinked() {
     let w = native_world("workspace-docs-linked");
     let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Cube Arena" }));
     w.put(
@@ -448,6 +448,23 @@ async fn a_workspace_with_docs_linked_is_not_deleted_until_they_are_unlinked() {
     );
     let unlinked = w.ok(&w.owner, "whatsTrue:unlink", json!({ "projectId": project }));
     assert_eq!(unlinked["revoked"], false);
+    // The same guard applies to an older import's link before the move-in job runs.
+    let doc = json!({ "workspaceId": w.ws, "projectId": project, "origin": "https://true.krnl.studio", "productId": "prd_1",
+        "name": "Cube Arena", "slug": "cube-arena", "enabledBy": w.me });
+    w.app
+        .store
+        .write(|tx| {
+            Ok(tx.conn().execute(
+            "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1, ?2, ?3)",
+            [&krnl_core::new_id(Table::WhatsTrueLinks), &doc.to_string(), &w.ws],
+        )?)
+        })
+        .unwrap();
+    assert_eq!(
+        ask(&w, "KRNL").unwrap_err().to_string(),
+        "Unlink Cube Arena’s docs first, on its Docs page, so the token is revoked"
+    );
+    w.ok(&w.owner, "whatsTrue:unlink", json!({ "projectId": project }));
     assert!(ask(&w, "KRNL").unwrap()["at"].is_number());
 }
 
