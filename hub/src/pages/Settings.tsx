@@ -24,6 +24,7 @@ import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { PermsEditor } from '@/shell/PermsEditor';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { confirmAction } from '@/lib/confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
@@ -362,25 +363,29 @@ function MemberList({ rows, onEdit, ticks }: { rows: Row[]; onEdit?: (r: Row) =>
   const w = useWorkspace();
   return (
     <Card render={<ul />} variant="list" className="animate-rise" data-selecting={(ticks && ticks.checked.size > 0) || undefined}>
-      {rows.map((r) => (
-        <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticks?.checked.has(r.member._id) && 'bg-accent')}>
-          {ticks && (r.member._id === w.me._id ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
-          <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
-          <div className="min-w-0 flex-1">
-            <p className="member-list-title truncate text-base font-medium">
-              {r.member.name}
-              {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
-            </p>
-            <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
-          </div>
-          <Badge className="member-list-role capitalize">{r.member.role}</Badge>
-          {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
-            <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
-              Access
-            </Button>
-          )}
-        </li>
-      ))}
+      {rows.map((r) => {
+        const ticked = !!ticks?.checked.has(r.member._id);
+        return (
+          <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticked && 'bg-accent')}>
+            {ticks && (r.member._id === w.me._id ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
+            <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
+            <div className="min-w-0 flex-1">
+              <p className="member-list-title truncate text-base font-medium">
+                {r.member.name}
+                {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
+              </p>
+              <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
+            </div>
+            {/* The role pill's fill is the selection's, so on a ticked row it takes the card's to stay a pill. */}
+            <Badge className={cn('member-list-role capitalize', ticked && 'bg-card')}>{r.member.role}</Badge>
+            {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
+              <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
+                Access
+              </Button>
+            )}
+          </li>
+        );
+      })}
     </Card>
   );
 }
@@ -448,11 +453,12 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           )}
           <div className={isAgent ? 'hidden' : 'flex items-center justify-between gap-3'}>
             <Label htmlFor="member-role">Role</Label>
-            <div className="flex items-center gap-2">
+            {/* As wide as the Room select below, so the two start on one line. */}
+            <div className="flex w-56 items-center gap-2">
               <ChoiceSelect
                 id="member-role"
                 label="Role"
-                className="w-40"
+                className="min-w-0 flex-1"
                 value={role}
                 onChange={(v) => setRoleState(v as typeof role)}
                 choices={[
@@ -612,7 +618,16 @@ function Codes() {
                   <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{ends}</TableCell>
                   <TableCell className="w-0 text-right">
                     {!dead && (
-                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', `code ${c.display}`)} onClick={() => void revoke({ codeId: c._id }).then(() => toast.success('Code revoked'), (e) => toast.error(errorText(e)))}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive"
+                        aria-haspopup="dialog"
+                        aria-label={rowAction('Revoke', `code ${c.display}`)}
+                        onClick={() =>
+                          void askThenRevoke(`code ${c.display}`, 'Nobody can join with it any more. People already in stay in.', () => revoke({ codeId: c._id }), 'Code revoked')
+                        }
+                      >
                         Revoke
                       </Button>
                     )}
@@ -716,7 +731,7 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
         open={!!revoking?.open}
         onOpenChange={(open) => !open && setRevoking((r) => r && { ...r, open: false })}
         title={`Revoke ${names.length === 1 ? names[0] : plural(names.length, 'key')}?`}
-        description={`${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} stop working at once: every agent on them is cut off, and runs waiting for them end. This can’t be undone; a device connects again with a new key.`}
+        description={revokeText(names)}
         confirmLabel="Revoke"
         destructive
         onConfirm={async () => {
@@ -731,6 +746,40 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
         }}
       />
     </>
+  );
+}
+
+/** What revoking keys does, said before it happens, the same for one key in its row and for several ticked. */
+function revokeText(names: string[]) {
+  const one = names.length === 1;
+  const them = one ? 'it' : 'them';
+  return `${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} ${one ? 'stops' : 'stop'} working at once: every agent on ${them} is cut off, and runs waiting for ${them} end. This can’t be undone; a device connects again with a new key.`;
+}
+
+/** Revoking a code or a key cannot be undone, so its row asks first, as the bulk Revoke does. */
+async function askThenRevoke(name: string, description: string, revoke: () => Promise<unknown>, done: string) {
+  if (!(await confirmAction({ title: `Revoke ${name}?`, description, confirmLabel: 'Revoke', destructive: true }))) return;
+  try {
+    await revoke();
+    toast.success(done);
+  } catch (e) {
+    toast.error(errorText(e));
+  }
+}
+
+/** A key row's Revoke: asks, then revokes that one key. */
+function RevokeKey({ name, onRevoke }: { name: string; onRevoke: () => Promise<unknown> }) {
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="text-destructive"
+      aria-haspopup="dialog"
+      aria-label={rowAction('Revoke', name)}
+      onClick={() => void askThenRevoke(name, revokeText([name]), onRevoke, 'Key revoked')}
+    >
+      Revoke
+    </Button>
   );
 }
 
@@ -783,11 +832,7 @@ function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.l
                   <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{used}</TableCell>
                   <TableCell className="font-mono text-xs text-muted-foreground @max-xl:hidden">{k.agents.join(', ')}</TableCell>
                   <TableCell className="w-0 text-right">
-                    {!k.revoked && (
-                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.label)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
-                        Revoke
-                      </Button>
-                    )}
+                    {!k.revoked && <RevokeKey name={k.label} onRevoke={() => revoke({ keyId: k._id })} />}
                   </TableCell>
                 </TableRow>
               );
@@ -857,11 +902,7 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
                   <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{ends}</TableCell>
                   <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{used}</TableCell>
                   <TableCell className="w-0 text-right">
-                    {!k.revoked && (
-                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.name)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
-                        Revoke
-                      </Button>
-                    )}
+                    {!k.revoked && <RevokeKey name={k.name} onRevoke={() => revoke({ keyId: k._id })} />}
                   </TableCell>
                 </TableRow>
               );

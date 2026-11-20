@@ -177,9 +177,9 @@ function ReviewRulesEditor({ workspaceId, projectId }: { workspaceId: Id<'worksp
   const kinds = lines(blocking);
   if (!rules.canEdit) {
     return (
-      <p className="text-base text-muted-foreground">
+      <Card render={<p />} variant="padded" className="text-base">
         Up to {review.maxRounds} review {review.maxRounds === 1 ? 'round' : 'rounds'} per issue. Only these findings block: {review.blocking.join('; ') || 'none'}.
-      </p>
+      </Card>
     );
   }
   const submit = async () => {
@@ -195,8 +195,11 @@ function ReviewRulesEditor({ workspaceId, projectId }: { workspaceId: Id<'worksp
       setBusy(false);
     }
   };
+  // Its fields are one box, so the form is a Card.
   return (
-    <form
+    <Card
+      render={<form />}
+      variant="padded"
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault();
@@ -250,7 +253,7 @@ function ReviewRulesEditor({ workspaceId, projectId }: { workspaceId: Id<'worksp
           </Button>
         </div>
       </div>
-    </form>
+    </Card>
   );
 }
 
@@ -298,29 +301,32 @@ export function ProjectRules() {
   return (
     <>
       <PageHeader trail={[homeCrumb(w, projectId), { label: 'Working rules' }]} />
+      {/* The same sections as Settings → Working rules, so the two pages that edit rules look alike. */}
       <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
-        <p className="text-base text-muted-foreground">
-          How agents should work on {entry.project.name}, on top of the{' '}
-          <Link to={`/w/${w.workspace._id}/settings/rules`} className="font-medium text-primary hover:underline">
-            workspace rules
-          </Link>
-          . {ABOUT}
-        </p>
-        <div className="mt-6">
+        <SettingsSection
+          title="Working rules"
+          desc={
+            <>
+              How agents should work on {entry.project.name}, on top of the{' '}
+              <Link to={`/w/${w.workspace._id}/settings/rules`} className="font-medium text-primary hover:underline">
+                workspace rules
+              </Link>
+              . {ABOUT}
+            </>
+          }
+        >
           <RulesEditor
             workspaceId={w.workspace._id}
             projectId={entry.project._id}
             label={`Working rules for ${entry.project.name}`}
           />
-        </div>
-        <section className="mt-10" aria-label="Review rounds">
-          <h2 className="text-md font-semibold">Review rounds</h2>
-          <p className="mt-1 mb-4 text-base text-muted-foreground">
-            How many rounds of review an issue gets, and which findings stop it being done. Agents receive these with the
-            rules.
-          </p>
+        </SettingsSection>
+        <SettingsSection
+          title="Review rounds"
+          desc="How many rounds of review an issue gets, and which findings stop it being done. Agents receive these with the rules."
+        >
           <ReviewRulesEditor workspaceId={w.workspace._id} projectId={entry.project._id} />
-        </section>
+        </SettingsSection>
       </div>
     </>
   );

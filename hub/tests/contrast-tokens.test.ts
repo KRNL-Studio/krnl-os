@@ -129,8 +129,10 @@ const pairs: Pair[] = [
   // A ghost destructive action in a row of a card (Delete forever, Remove), at rest and hovered.
   ['destructive', 'card', TEXT],
   ['destructive', 'card', TEXT, [['muted', 1]]],
-  // A ticked row in a card or table (Settings members, keys, archive): its quiet facts on the selection fill.
+  // A ticked row in a card or table (Settings members, keys, archive): its quiet facts on the selection fill, and a
+  // key row's red Revoke there.
   ['muted-foreground', 'card', TEXT, [['accent', 1]]],
+  ['destructive', 'card', TEXT, [['accent', 1]]],
   ...['backlog', 'todo', 'progress', 'review', 'done', 'blocked', 'info'].map((n): Pair => [`status-${n}-fg`, `status-${n}-bg`, TEXT]),
   ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
   // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.

@@ -90,12 +90,21 @@ function Confirm({
   const [typed, setTyped] = useState('');
   const [error, setError] = useState('');
 
+  // An alert dialog has no X and ignores a click outside, so while it counts, Cancel is the way out (a phone has no
+  // Escape key).
   if (preview === undefined)
     return (
-      <AlertDialogHeader>
-        <AlertDialogTitle>Delete forever</AlertDialogTitle>
-        <AlertDialogDescription>Counting what goes with it…</AlertDialogDescription>
-      </AlertDialogHeader>
+      <>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete forever</AlertDialogTitle>
+          <AlertDialogDescription>Counting what goes with it…</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" onClick={onCancel}>
+            Cancel
+          </Button>
+        </AlertDialogFooter>
+      </>
     );
   if (preview === null)
     return (

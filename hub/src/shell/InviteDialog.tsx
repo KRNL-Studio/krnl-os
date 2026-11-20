@@ -264,7 +264,7 @@ function AgentInviteReady({
   const state = status?.state ?? 'waiting';
   return (
     <div className="min-w-0 space-y-3 py-2">
-      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg bg-muted p-3 text-xs break-all whitespace-pre-wrap">
+      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg bg-muted p-3 text-xs break-words whitespace-pre-wrap">
         {message}
       </pre>
       <Button

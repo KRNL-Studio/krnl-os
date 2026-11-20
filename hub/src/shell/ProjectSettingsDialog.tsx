@@ -158,27 +158,33 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
           </div>
         </fieldset>
         {isAdmin(w) && (
-          <div className="space-y-1">
-            <p className="text-sm font-medium">what changed?</p>
-            <p className="text-xs text-muted-foreground">
-              Link a product to edit and publish its releases inside this project.{' '}
-              <Link to={`/w/${w.workspace._id}/p/${project._id}/releases`} onClick={onDone} className="font-medium text-primary hover:underline">Manage linked product</Link>
-            </p>
-            <p className="text-sm font-medium">GitHub</p>
-            <p className="text-xs text-muted-foreground">
-              Connect repositories so pull requests and releases show up on issues and in the changelog.{' '}
-              <Link to={`/w/${w.workspace._id}/p/${project._id}/changelog?github=manage`} onClick={onDone} className="font-medium text-primary hover:underline">
-                Manage GitHub
-              </Link>
-            </p>
-            <p className="text-sm font-medium">Dev mode</p>
-            <p className="text-xs text-muted-foreground">
-              Let the team pin issues straight on the apps this project builds.{' '}
-              <Link to={`/w/${w.workspace._id}/p/${project._id}/devmode`} onClick={onDone} className="font-medium text-primary hover:underline">
-                Set up dev mode
-              </Link>
-            </p>
-          </div>
+          <>
+            <div className="space-y-1">
+              <p className="text-sm font-medium">what changed?</p>
+              <p className="text-xs text-muted-foreground">
+                Link a product to edit and publish its releases inside this project.{' '}
+                <Link to={`/w/${w.workspace._id}/p/${project._id}/releases`} onClick={onDone} className="font-medium text-primary hover:underline">Manage linked product</Link>
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-medium">GitHub</p>
+              <p className="text-xs text-muted-foreground">
+                Connect repositories so pull requests and releases show up on issues and in the changelog.{' '}
+                <Link to={`/w/${w.workspace._id}/p/${project._id}/changelog?github=manage`} onClick={onDone} className="font-medium text-primary hover:underline">
+                  Manage GitHub
+                </Link>
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-medium">Dev mode</p>
+              <p className="text-xs text-muted-foreground">
+                Let the team pin issues straight on the apps this project builds.{' '}
+                <Link to={`/w/${w.workspace._id}/p/${project._id}/devmode`} onClick={onDone} className="font-medium text-primary hover:underline">
+                  Set up dev mode
+                </Link>
+              </p>
+            </div>
+          </>
         )}
         <div className="space-y-1">
           <p className="text-sm font-medium">Working rules</p>

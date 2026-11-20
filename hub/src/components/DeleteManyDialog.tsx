@@ -87,12 +87,20 @@ function Confirm({
   const [error, setError] = useState('');
   const what = countOf(targets);
 
+  // No X and no click outside on an alert dialog: while it counts, Cancel is the way out.
   if (preview === undefined)
     return (
-      <AlertDialogHeader>
-        <AlertDialogTitle>Delete {what} forever</AlertDialogTitle>
-        <AlertDialogDescription>Counting what goes with them…</AlertDialogDescription>
-      </AlertDialogHeader>
+      <>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete {what} forever</AlertDialogTitle>
+          <AlertDialogDescription>Counting what goes with them…</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" onClick={onCancel}>
+            Cancel
+          </Button>
+        </AlertDialogFooter>
+      </>
     );
   const items = preview?.items ?? [];
   const going = items.filter((i) => !i.refused);

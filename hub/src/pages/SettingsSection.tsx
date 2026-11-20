@@ -26,7 +26,7 @@ export function SettingsSection({
           <h2 id={id} className="text-md font-semibold">
             {title}
           </h2>
-          {desc && <p className="mt-1 max-w-2xl text-base text-muted-foreground">{desc}</p>}
+          {desc && <p className="mt-1 max-w-2xl text-base text-pretty text-muted-foreground">{desc}</p>}
         </div>
         {action && <div className="flex shrink-0 gap-2">{action}</div>}
       </div>

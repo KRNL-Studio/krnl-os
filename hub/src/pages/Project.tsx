@@ -554,16 +554,17 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
   };
   return (
     <section className="project-folders" aria-label="Folders">
-      <div className="mb-2 flex h-7 items-center gap-2 px-1">
+      {/* Inset like a card's header, so "Folders" lines up with "Activity" above it, and "New folder" with "All knowledge". */}
+      <div className="mb-2 flex h-7 items-center gap-2 px-4">
         <h2 className="text-sm font-semibold tracking-tight">Folders</h2>
         {canOrganise && (
-          <Button variant="ghost" size="xs" className="ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
+          <Button variant="ghost" size="xs" className="-mr-2 ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <FolderPlus /> New folder
           </Button>
         )}
       </div>
       {!top.length ? (
-        <p className="px-1 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
+        <p className="px-4 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
       ) : (
         <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {top.map((f) => (

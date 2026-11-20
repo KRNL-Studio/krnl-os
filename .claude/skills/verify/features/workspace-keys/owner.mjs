@@ -60,6 +60,8 @@ export default async ({ page, url, state, settle, shot }) => {
   await page.goto(settings('agents'));
   await settle();
   await page.getByRole('button', { name: `Revoke: ${name}` }).click();
+  // It cannot be undone, so the row asks first, as the bulk Revoke does.
+  await page.getByRole('alertdialog', { name: `Revoke ${name}?` }).getByRole('button', { name: 'Revoke' }).click();
   await page.getByRole('row').filter({ hasText: name }).getByRole('cell', { name: 'Revoked' }).waitFor();
   const after = await agent('issues', { project: 'Launch' });
   if (after.status !== 401) throw new Error(`After revoking: ${JSON.stringify(after)}`);
