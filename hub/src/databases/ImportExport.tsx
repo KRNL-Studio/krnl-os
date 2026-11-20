@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
@@ -171,6 +171,13 @@ export function ImportExport({
   const [localOpen, setLocalOpen] = useState(false);
   const open = linkedSheet || (mode === undefined ? localOpen : mode === 'import' || mode === 'sheet');
   const source: 'csv' | 'sheet' = linkedSheet || mode === 'sheet' ? 'sheet' : 'csv';
+  const csvReadId = useRef(0);
+  // Invalidate pending reads when the panel closes, without waiting for its animation.
+  useLayoutEffect(() => {
+    return () => {
+      csvReadId.current += 1;
+    };
+  }, [open, source]);
   const setOpen = (next: boolean) => {
     if (next) {
       if (mode === undefined) setLocalOpen(true);
@@ -211,13 +218,16 @@ export function ImportExport({
     setSent(0);
   };
   const load = async (file: File) => {
+    if (!open) return;
+    const readId = ++csvReadId.current;
     reset();
     setFileName(file.name);
     try {
       if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
-      prepare(await file.text());
+      const text = await file.text();
+      if (readId === csvReadId.current) prepare(text);
     } catch (error) {
-      setNotice(errorText(error));
+      if (readId === csvReadId.current) setNotice(errorText(error));
     }
   };
   const fetchSheet = async (tabsOnly: boolean) => {
