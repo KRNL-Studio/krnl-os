@@ -63,13 +63,24 @@ pub struct Notice {
     pub message: String,
 }
 
+/// What people call the system's store of passwords and keys on `os` (`std::env::consts::OS`), where
+/// krnl-keys keeps the database key.
+fn key_store(os: &str) -> &'static str {
+    match os {
+        "macos" => "keychain",
+        "windows" => "Credential Manager",
+        _ => "keyring",
+    }
+}
+
 /// What the dialog says about `failure`, and where the details are when they reached the log.
 pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
     let error = &failure.error;
     let says = |words: &str| error.chain().any(|e| e.to_string().contains(words));
+    let store = key_store(std::env::consts::OS);
     let (title, message) = match &failure.step {
         Step::Open(db) if says(WRITTEN_BY_NEWER) => (
-            "This database needs a newer KRNL OS",
+            "This database needs a newer version of KRNL OS",
             format!(
                 "Your database was last opened by a newer version of KRNL OS, so this version can't open it \
                  safely.\n\n\
@@ -96,37 +107,43 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
                 db.display()
             ),
         ),
+        // The key store goes unnamed: on Linux the key may be a systemd credential beside the database.
         Step::Open(db) if sqlite_says(error, ErrorCode::NotADatabase) => (
-            "KRNL OS couldn't unlock your database",
+            "The key on this computer doesn't open your database",
             format!(
-                "The key kept in this computer's keychain doesn't open your database. This happens when the \
-                 database was copied from another computer, or when the file is damaged. Nothing in it has been \
-                 changed. The database is {}.",
+                "Your database is encrypted, and the key KRNL OS keeps for it on this computer doesn't open it. \
+                 This happens when the database was copied from another computer, or when the file is damaged. \
+                 Nothing in it has been changed. The database is {}.",
                 db.display()
             ),
         ),
         Step::Key => (
             "KRNL OS couldn't get your database key",
-            "Your database is locked with a key that KRNL OS keeps in this computer's keychain, and the keychain \
-             didn't hand it over. If your computer asked whether KRNL OS may use the keychain, open KRNL OS \
-             again and allow it. If the keychain is locked, unlock it first."
-                .to_owned(),
+            format!(
+                "Your database is encrypted with a key that KRNL OS keeps in this computer's {store}, and the \
+                 {store} didn't hand it over. If you were asked whether KRNL OS may use the {store}, open KRNL OS \
+                 again and allow it. If the {store} is locked, unlock it first."
+            ),
         ),
         _ => {
             let mut message = format!(
                 "Something went wrong while KRNL OS was starting:\n\n{error:#}\n\nOpen KRNL OS again to try once more."
             );
             if let Some(log) = log {
-                message += &format!(" If it keeps happening, send the KRNL team the log at {}.", log.display());
+                message += &format!("\n\n{}", logged_in(log));
             }
             return Notice { title: "KRNL OS couldn't start".into(), message };
         }
     };
     let details = match log {
-        Some(log) => format!("The details are in {}.", log.display()),
+        Some(log) => logged_in(log),
         None => format!("What went wrong: {error:#}"),
     };
     Notice { title: title.into(), message: format!("{message}\n\n{details}") }
+}
+
+fn logged_in(log: &Path) -> String {
+    format!("The details are in {}.", log.display())
 }
 
 /// Whether the error is the system refusing access to a file (its permissions, a read-only disk).
@@ -205,6 +222,7 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
 mod tests {
     use super::*;
     use anyhow::anyhow;
+    use krnl_store::rusqlite;
 
     fn folder(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -221,8 +239,16 @@ mod tests {
         };
         let n = notice(&failure, Some(Path::new("/logs/startup.log")));
         assert_eq!(n.title, "KRNL OS couldn't get your database key");
-        assert!(n.message.contains("allow it"), "{}", n.message);
+        let store = key_store(std::env::consts::OS);
+        assert!(n.message.contains(&format!("may use the {store}, open KRNL OS again and allow it")), "{}", n.message);
         assert!(n.message.ends_with("The details are in /logs/startup.log."), "{}", n.message);
+    }
+
+    #[test]
+    fn the_key_store_goes_by_its_name_on_each_system() {
+        assert_eq!(key_store("macos"), "keychain");
+        assert_eq!(key_store("windows"), "Credential Manager");
+        assert_eq!(key_store("linux"), "keyring");
     }
 
     #[test]
@@ -231,7 +257,7 @@ mod tests {
         let n = notice(&failure, Some(Path::new("/logs/startup.log")));
         assert_eq!(n.title, "KRNL OS couldn't start");
         assert!(n.message.contains("the UI is not built"), "{}", n.message);
-        assert!(n.message.contains("/logs/startup.log"), "{}", n.message);
+        assert!(n.message.ends_with("once more.\n\nThe details are in /logs/startup.log."), "{}", n.message);
     }
 
     #[test]
@@ -253,10 +279,12 @@ mod tests {
     fn the_wording_has_no_dashes_or_code_names() {
         let db = PathBuf::from("/data/krnl.db");
         let io = |kind| anyhow::Error::from(std::io::Error::from(kind));
+        let sqlite = |code| anyhow::Error::from(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
         let failures = [
             Failure { step: Step::Open(db.clone()), error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") },
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
             Failure { step: Step::Lock(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
+            Failure { step: Step::Open(db.clone()), error: sqlite(rusqlite::ffi::SQLITE_NOTADB) },
             Failure { step: Step::Key, error: anyhow!("locked") },
             Failure::from(anyhow!("anything")),
         ];
@@ -266,6 +294,9 @@ mod tests {
             for text in [&n.title, &n.message] {
                 assert!(!text.contains(['\u{2014}', '\u{2013}']), "a dash in {text:?}");
                 assert!(!text.contains("::") && !text.contains("Error"), "code words in {text:?}");
+                // The key store may be locked; the database is encrypted, never locked.
+                assert!(!text.contains("locked with") && !text.contains("unlock your"), "lock words in {text:?}");
+                assert!(!text.contains("send"), "an errand in {text:?}");
             }
             assert!(!n.title.ends_with('.'), "{}", n.title);
             titles.push(n.title);

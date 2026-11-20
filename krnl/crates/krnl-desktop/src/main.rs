@@ -316,7 +316,7 @@ mod tests {
             .unwrap();
         drop(opened);
         let n = refused(&named, 1);
-        assert_eq!(n.title, "This database needs a newer KRNL OS");
+        assert_eq!(n.title, "This database needs a newer version of KRNL OS");
         assert!(n.message.contains("Install the latest version of KRNL OS"), "{}", n.message);
         let real = krnl_keys::real_path(&named).unwrap();
         assert!(n.message.contains(&format!("The database is {}.", real.display())), "{}", n.message);
@@ -327,7 +327,7 @@ mod tests {
         let opened = open(&counted, 1).unwrap();
         opened.store.write(|w| Ok(w.conn().execute_batch("pragma user_version = 4")?)).unwrap();
         drop(opened);
-        assert_eq!(refused(&counted, 1).title, "This database needs a newer KRNL OS");
+        assert_eq!(refused(&counted, 1).title, "This database needs a newer version of KRNL OS");
     }
 
     #[test]
@@ -342,7 +342,7 @@ mod tests {
         let db = temp_db("wrong-key");
         drop(open(&db, 3).unwrap());
         let n = refused(&db, 4);
-        assert_eq!(n.title, "KRNL OS couldn't unlock your database");
+        assert_eq!(n.title, "The key on this computer doesn't open your database");
         assert!(n.message.contains("Nothing in it has been changed"), "{}", n.message);
     }
 
