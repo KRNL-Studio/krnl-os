@@ -572,18 +572,46 @@ fn record_new(w: &Write, f: NewFile<'_>, path: String, size: u64) -> Result<Stri
     )
 }
 
-/// TS: files.ts:113,341. Digest verification has already read one bounded chunk at a time.
-/// SQLite copies the staged blobs inside this transaction without collecting a whole file in Rust.
+/// One staged chunk of a complete upload, copied in a write of its own to the bytes of the file it
+/// becomes. That file's path is the upload's id, a random UUID as today's fileId is, so copies a finish
+/// never committed can be found and taken back.
+pub(crate) fn copy_staged_chunk(w: &Write, upload_id: &str, n: usize) -> Result<()> {
+    w.conn().execute(
+        "insert into fileChunks(id, n, bytes) select ?1, chunk_index, content from fileUploadChunks
+         where upload_id = ?1 and chunk_index = ?2 and not exists (select 1 from fileChunks where id = ?1 and n = ?2)",
+        params![upload_id, n],
+    )?;
+    Ok(())
+}
+
+/// Takes back a chunk `copy_staged_chunk` copied for a finish that did not commit, unless another
+/// finish of the same upload has committed it since.
+pub(crate) fn drop_copied_chunk(w: &Write, upload_id: &str, n: usize) -> Result<()> {
+    w.conn().execute(
+        "delete from fileChunks where id = ?1 and n = ?2
+         and not exists (select 1 from fileUploads where id = ?1 and storage_id is not null)",
+        params![upload_id, n],
+    )?;
+    Ok(())
+}
+
+/// TS: files.ts:113 storeNew, for a finished upload whose digest was checked and whose chunks were
+/// copied (`copy_staged_chunk`) before this write. Any chunk a failed finish of the same upload took
+/// back meanwhile is copied again here.
 pub(crate) fn store_pending(w: &Write, app: &App, f: NewFile<'_>, size: u64, limits: Limits) -> Result<String> {
     reserve_storage(w, app, f.workspace_id, size, f.upload_id, limits)?;
-    let path = new_path();
+    let path = f.upload_id.to_owned();
     if size == 0 {
         put_bytes(w, &path, &[])?;
     } else {
-        w.conn().execute(
-            "insert into fileChunks(id, n, bytes) select ?1, chunk_index, content from fileUploadChunks where upload_id = ?2",
-            params![path, f.upload_id],
-        )?;
+        let copied: u64 = w.conn().query_row("select count(*) from fileChunks where id = ?1", [&path], |r| r.get(0))?;
+        if copied < size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64) {
+            w.conn().execute(
+                "insert into fileChunks(id, n, bytes) select ?1, c.chunk_index, c.content from fileUploadChunks c
+                 where c.upload_id = ?1 and not exists (select 1 from fileChunks f where f.id = ?1 and f.n = c.chunk_index)",
+                [&path],
+            )?;
+        }
     }
     record_new(w, f, path, size)
 }
