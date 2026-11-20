@@ -238,6 +238,57 @@ fn the_webhook_answers_a_ping_ignores_what_it_does_not_use_and_refuses_what_is_n
     assert_eq!(fetch(app, req).status, 200);
 }
 
+// TS: hub/convex/http.ts:267-280 reads these through Fetch Headers.get.
+#[test]
+fn the_webhook_joins_repeated_header_values_in_order() {
+    let g = G::new("github-repeated-headers");
+    g.w.app.outbound.set_env(&ENV);
+    let body = delivery(INSTALLATION, &json!({}), &json!({ "action": "suspend" }));
+    let signed = signature(SECRET, &body);
+    let post = |event, id| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(WEBHOOK_PATH)
+            .header("x-hub-signature-256", &signed)
+            .header("x-github-event", event)
+            .header("x-github-delivery", id)
+    };
+    let duplicated_signature =
+        post("installation", "first").header("x-hub-signature-256", &signed).body(Body::from(body.clone())).unwrap();
+    let refused = fetch(&g.w.app, duplicated_signature);
+    assert_eq!(
+        (refused.status, refused.json()),
+        (401, json!({ "error": { "code": "unauthorized", "message": "Bad signature" } }))
+    );
+
+    let duplicated_event =
+        post("ping", "first").header("x-github-event", "installation").body(Body::from(body.clone())).unwrap();
+    let ignored = fetch(&g.w.app, duplicated_event);
+    assert_eq!((ignored.status, ignored.json()), (202, json!({ "result": "ignored" })));
+    assert_eq!(deliveries(&g), 0);
+
+    let duplicated_delivery =
+        post("installation", "first").header("x-github-delivery", "second").body(Body::from(body)).unwrap();
+    assert_eq!(fetch(&g.w.app, duplicated_delivery).status, 200);
+    assert_eq!(g.w.first(Table::GithubDeliveries, &[]).unwrap()["deliveryId"], "first, second");
+}
+
+// TS ingress: hub/vercel.json:24. The body is capped even when its length is unknown and it is unsigned.
+#[test]
+fn the_webhook_caps_the_raw_body_at_four_and_a_half_megabytes() {
+    let g = G::new("github-webhook-body-limit");
+    g.w.app.outbound.set_env(&ENV);
+    let app = &g.w.app;
+    let at_limit = "a".repeat(4_500_000);
+    assert_eq!(webhook(app, "ping", "d", SECRET, &at_limit).status, 200);
+
+    let chunks = [axum::body::Bytes::from(at_limit), axum::body::Bytes::from_static(b"a")];
+    let stream = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+    let unsigned = HttpRequest::builder().method("POST").uri(WEBHOOK_PATH).body(Body::from_stream(stream)).unwrap();
+    let refused = fetch(app, unsigned);
+    assert_eq!((refused.status, refused.body.as_str()), (413, "FUNCTION_PAYLOAD_TOO_LARGE"));
+}
+
 // TS: hub/server/handler.ts:247 and :482, with http.ts:219-220 and :260-261: one method on each path, with or without
 // trailing slashes, and anything else is no route.
 #[test]
@@ -271,6 +322,8 @@ fn the_setup_page_fails_on_a_bad_installation_or_code_and_reads_past_the_first_h
     for query in [
         "installation_id=0&code=abc",
         "installation_id=1.5&code=abc",
+        "installation_id=--1&code=abc",
+        "installation_id=%2B%2B1&code=abc",
         "installation_id=x&code=abc",
         "installation_id=9007199254740992&code=abc",
         "installation_id=77&code=",

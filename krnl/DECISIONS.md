@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
+
+Decided in the KOB-187 G5 review brief.
+
+The TypeScript server reads the webhook body without an application limit (`hub/server/handler.ts:468`).
+The hosted route goes through a Vercel Function (`hub/vercel.json:24`), whose ingress returns HTTP 413
+`FUNCTION_PAYLOAD_TOO_LARGE` above its [4.5 MB limit](https://vercel.com/docs/functions/limitations#request-body-size).
+When GitHub is configured, the core caps the raw webhook stream at 4,500,000 bytes before signature
+verification and returns HTTP 413 with `FUNCTION_PAYLOAD_TOO_LARGE` as plain text above the cap.
+This bounds unauthenticated buffering in the core and adds the hosted limit when running without Vercel.
+With the webhook secret unset the core still returns 503 before reading the body. The setup route reads
+only the URL query.
+
 ## 20 Nov 2026: an answer from GitHub in the wrong shape is a server error
 
 Decided by the KOB-187 coordinator during G5.

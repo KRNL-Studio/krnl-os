@@ -336,6 +336,30 @@ fn commits_link_once_and_checks_report_on_pull_requests() {
     assert_eq!(checks(), None);
 }
 
+// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1446. The write fails if slice splits a pair.
+#[test]
+fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
+    let g = world("ingest-split-commit-title");
+    g.connect(&g.project, true);
+    let push = |filler| {
+        json!({ "ref": "refs/heads/atl-1-webhooks", "commits": [
+            { "id": "first", "message": "A normal title", "url": "u" },
+            { "id": "second", "message": format!("{}🙂 suffix", "a".repeat(filler)), "url": "u" },
+        ] })
+    };
+
+    assert_eq!(g.send_as("push", push(299), Some("retry"), None), 500);
+    assert!(rows(&g, Table::GithubLinks).is_empty());
+    assert!(rows(&g, Table::GithubDeliveries).is_empty());
+
+    assert_eq!(g.send_as("push", push(298), Some("retry"), None), 200);
+    let links = rows(&g, Table::GithubLinks);
+    assert_eq!(links.len(), 2);
+    let second = links.iter().find(|l| l["sha"] == "second").unwrap();
+    assert_eq!(second["title"], format!("{}🙂", "a".repeat(298)));
+    assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1);
+}
+
 // TS: hub/convex/github.test.ts:417-471
 #[test]
 fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one() {
@@ -369,6 +393,55 @@ fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one
     g.send("release", release(1, "v1.0", "2026-10-02T00:00:00Z", "deleted"));
     let tags: Vec<Value> = changelog(&g).iter().map(|e| e["tag"].clone()).collect();
     assert_eq!(tags, [json!("v1.1")]);
+}
+
+// TS: hub/convex/github.ts:1163-1169,1199-1213 and hub/server/engine/runtime.ts:96-105.
+#[test]
+fn release_notes_lose_nuls_on_insert_and_after_truncation_on_edit() {
+    let g = world("ingest-release-nuls");
+    g.connect(&g.project, true);
+    let at = "2026-10-06T00:00:00Z";
+    let mut published = release(2, "v1\0.1", at, "published");
+    published["release"]["body"] = json!("first\0 notes");
+    assert_eq!(g.send("release", published), 200);
+    let entry = &rows(&g, Table::ChangelogEntries)[0];
+    assert_eq!((&entry["tag"], &entry["notes"]), (&json!("v1.1"), &json!("first notes")));
+
+    let mut edited = release(2, "v1.1", at, "edited");
+    let filler = "a".repeat(49_996);
+    edited["release"]["body"] = json!(format!("new\0{filler}cut"));
+    assert_eq!(g.send("release", edited), 200);
+    assert_eq!(rows(&g, Table::ChangelogEntries)[0]["notes"], format!("new{filler}"));
+}
+
+// TS: hub/convex/github.ts:1054-1106 and hub/server/engine/runtime.ts:96-105.
+#[test]
+fn pull_request_writes_drop_nuls_after_issue_keys_are_matched() {
+    let g = world("ingest-pull-nuls");
+    g.connect(&g.project, true);
+    let pull = pr(Pr { title: "AT\0L-1 Add webhooks", branch: "work", ..PR });
+    assert_eq!(g.send("pull_request", pull), 200);
+    assert!(rows(&g, Table::GithubLinks).is_empty());
+
+    let mut pull = pr(Pr { title: "Add\0 webhooks", branch: "work\0ing", body: "Fixes ATL-1", ..PR });
+    pull["pull_request"]["user"]["login"] = json!("pri\0ya");
+    pull["pull_request"]["html_url"] = json!("https://github.com/krnl/atlas/pu\0ll/9");
+    pull["repository"] = json!({ "id": 501, "full_name": "krnl/new\0name" });
+    assert_eq!(g.send("pull_request", pull), 200);
+    assert_eq!(rows(&g, Table::GithubRepos)[0]["fullName"], "krnl/newname");
+    let link = &rows(&g, Table::GithubLinks)[0];
+    assert_eq!(
+        (&link["title"], &link["branch"], &link["author"]),
+        (&json!("Add webhooks"), &json!("working"), &json!("priya"))
+    );
+    let activity: Vec<Value> =
+        rows(&g, Table::IssueActivity).into_iter().filter(|a| a.get("github").is_some()).collect();
+    assert_eq!(activity.len(), 2);
+    for a in activity {
+        assert_eq!(a["github"], json!({ "login": "priya", "url": "https://github.com/krnl/atlas/pull/9" }));
+        assert!(a["body"].as_str().unwrap().contains("krnl/newname#9"));
+        assert!(!a["body"].as_str().unwrap().contains('\0'));
+    }
 }
 
 // TS: hub/convex/github.test.ts:473-482
