@@ -147,6 +147,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_WAIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Session {
     /// Starts `cmd` in a new session. A spawn that fails leaves nothing behind: no process and
     /// no folder.
@@ -212,9 +217,8 @@ impl Session {
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
 
-        // The threads start before the process. Once it runs, the only step left that can fail
-        // is starting the wait thread, and until something reaps the process its group's id
-        // cannot be reused, so that failure can kill the whole group and reap it safely.
+        // Start all three threads before the process so a thread creation failure cannot lose a
+        // command that already ran.
         let (drained, drained_rx) = std_mpsc::channel::<()>();
         let s = session.clone();
         let keep_open = cmd.keep_open;
@@ -255,17 +259,10 @@ impl Session {
         for (k, v) in &cmd.env {
             builder.env(k, v);
         }
-        let mut child = pair
-            .slave
-            .spawn_command(builder)
-            .map_err(|e| session.abandon(anyhow::anyhow!("could not start {}: {e}", cmd.program)))?;
-        drop(pair.slave);
-        let pid = child.process_id();
-        *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
-        lock(&session.inner).view.pid = pid;
-
+        let (started, child_ready) = std_mpsc::channel::<(Box<dyn portable_pty::Child + Send + Sync>, Option<u32>)>();
         let s = session.clone();
-        let waiting = std::thread::Builder::new().name(format!("krnld-wait-{id}")).spawn(move || {
+        let wait = move || {
+            let Ok((mut child, pid)) = child_ready.recv() else { return };
             let signal_number = wait_without_reaping(pid);
             if let Some(pty) = lock(&s.pty).as_mut() {
                 pty.group = None;
@@ -280,18 +277,38 @@ impl Session {
                 Err(_) => Exit { code: None, signal: None, signal_number },
             };
             s.on_exit(exit);
-        });
-        if let Err(e) = waiting {
+        };
+        session.spawn_wait_thread(wait).map_err(|e| session.abandon(e.into()))?;
+
+        let child = pair
+            .slave
+            .spawn_command(builder)
+            .map_err(|e| session.abandon(anyhow::anyhow!("could not start {}: {e}", cmd.program)))?;
+        drop(pair.slave);
+        let pid = child.process_id();
+        *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
+        lock(&session.inner).view.pid = pid;
+        if started.send((child, pid)).is_err() {
             session.stop_now();
             reap(pid);
             *lock(&session.pty) = None;
-            return Err(session.abandon(e.into()));
+            return Err(session.abandon(anyhow::anyhow!("the wait thread did not take the started command")));
         }
         if let Err(e) = session.persist() {
             tracing::warn!(session = %id, "could not save the session: {e}");
         }
         let _ = session.changes.send(session.view());
         Ok(session)
+    }
+
+    fn spawn_wait_thread(&self, wait: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        #[cfg(all(test, unix))]
+        if FAIL_WAIT_THREAD.take() {
+            let point = if lock(&self.inner).view.pid.is_some() { "after" } else { "before" };
+            return Err(io::Error::other(format!("wait thread creation failed {point} command spawn")));
+        }
+        std::thread::Builder::new().name(format!("krnld-wait-{}", self.id)).spawn(wait)?;
+        Ok(())
     }
 
     /// Ends a session whose spawn failed, and returns why. It is ended under the lock output is
@@ -713,4 +730,54 @@ fn wait_without_reaping(pid: Option<u32>) -> Option<i32> {
     #[cfg(not(unix))]
     let _ = pid;
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon::Daemon;
+
+    #[test]
+    fn a_wait_thread_failure_leaves_the_command_unstarted_for_retry() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = Temp(std::env::temp_dir().join(format!("krnld-test-wait-{}", uuid::Uuid::now_v7().simple())));
+        let daemon = Daemon::open(&temp.0).unwrap();
+        let cmd = Command {
+            kind: Kind::Shell,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf started".into()],
+            cwd: temp.0.clone(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            title: "test".into(),
+            run: None,
+            key: Some("retry".into()),
+            cols: 80,
+            rows: 24,
+            tap: None,
+            keep_open: false,
+        };
+
+        FAIL_WAIT_THREAD.set(true);
+        let failure = daemon.spawn(cmd.clone()).err().expect("creation of the wait thread failed");
+        assert_eq!(failure.message, "wait thread creation failed before command spawn");
+        assert!(daemon.list().is_empty());
+        assert_eq!(fs::read_dir(temp.0.join("sessions")).unwrap().count(), 0);
+
+        let session = daemon.spawn(cmd.clone()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !session.settled() {
+            assert!(std::time::Instant::now() < deadline, "the retried session ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Arc::ptr_eq(&session, &daemon.spawn(cmd).unwrap()));
+        assert_eq!(session.read(0, 64).unwrap(), b"started");
+        assert_eq!(daemon.list().len(), 1);
+    }
 }
