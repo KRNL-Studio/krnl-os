@@ -127,7 +127,7 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
     await menu(/^Label/, /^seo\b/);
     await waitTitles(['Old redirects'], 'Done filtered by seo');
     check(same(await serverTitles({ labels: ['seo'], statuses: ['done'] }), ['Old redirects']), 'the server finds the done seo issue');
-    check(await issues.getByRole('region', { name: 'Done', exact: true }).getByRole('button', { name: 'Old redirects' }).isVisible(), 'the Done group is open');
+    check(await issues.getByRole('region', { name: 'Done', exact: true }).getByRole('button', { name: 'Old redirects', exact: true }).isVisible(), 'the Done group is open');
     await shot('filters-1c-done');
     await bar.getByRole('button', { name: /^Clear/ }).click();
     await waitTitles(everything, 'Clear again');
