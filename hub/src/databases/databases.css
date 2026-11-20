@@ -679,18 +679,9 @@
   .db-calendar-grid > :not(.db-calendar-day) {
     display: none;
   }
-  .db-calendar-grid {
-    border: 0;
-    border-radius: 0;
-    overflow: visible;
-    background: none;
-  }
-  .db-calendar-grid .db-calendar-day {
+  .db-calendar-day {
     min-height: 0;
-    border: 1px solid var(--border);
-    border-radius: 10px;
     margin-bottom: 12px;
-    background: var(--card);
   }
   .db-calendar-day[data-has-rows='false'] {
     display: none;

@@ -193,7 +193,7 @@ function VirtualCards(props: ViewProps) {
           New
         </Button>
       )}
-      <div ref={scroll} className="db-card-scroll">
+      <div ref={scroll} className="db-card-scroll p-px">
         {gallery ? (
           <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
             {virtual.getVirtualItems().map((v) => (
@@ -366,7 +366,7 @@ function BoardColumn({
         </span>
       </button>
       {!collapsed && (
-        <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto">
+        <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto p-px">
           <SortableContext items={rows.map((r) => r._id)} strategy={verticalListSortingStrategy}>
             <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => (

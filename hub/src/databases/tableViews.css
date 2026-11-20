@@ -114,10 +114,14 @@
   justify-items: center;
   gap: 6px;
   padding: 40px 16px;
+  font-size: 13px;
   text-align: center;
-  border: 1px dashed var(--border);
+  border: 1px solid var(--border);
   border-radius: 10px;
   margin-top: 12px;
+}
+.db-empty > :first-child {
+  font-size: 15px;
 }
 
 /* Table: a frame with a right-edge fade while more columns are off screen, and one footer. */
@@ -712,6 +716,20 @@
 }
 .db-calendar-day:nth-last-child(-n + 7) {
   border-bottom: 0;
+}
+/* On a phone the days stack as separate boxes, each with its own edge. */
+@media (max-width: 639px) {
+  .db-calendar-grid {
+    border: 0;
+    border-radius: 0;
+    overflow: visible;
+    background: none;
+  }
+  .db-calendar-grid .db-calendar-day {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+  }
 }
 /* A day's New button shows on hover or focus, so a month is not forty copies of it. Touch keeps it. */
 @media (hover: hover) {

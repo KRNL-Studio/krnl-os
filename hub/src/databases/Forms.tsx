@@ -212,7 +212,7 @@ function FormBuilder({
           .map((p) => (
             <div className="flex gap-3 items-center" key={p.id}>
               <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-              <div className="db-property-value min-w-0 flex-1 p-2 rounded">
+              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
                 <Cell
                   property={p}
                   value={defaults[p.id]}
