@@ -115,7 +115,8 @@ where
     if status == 204 || status == 205 {
         bail!("no body");
     }
-    let mut decoding = Decoding::from_header(&joined(response.headers(), CONTENT_ENCODING))?;
+    let mut decoding =
+        Decoding::from_header(&joined(response.headers(), CONTENT_ENCODING), MAX_HTML)?.with_final_chunk();
     let mut body = response.into_body();
     let mut kept = Vec::new();
     // TS: linkPreview.ts:89-95

@@ -39,9 +39,9 @@ fn remote_rejects_redirects_before_reading_and_classifies_failed_json_reads() {
     assert_eq!(refused("200 OK", Duration::ZERO), ("service_unreachable".into(), NOT_WHAT_CHANGED.into()));
 }
 
-// TS: hub/convex/lib/whatChanged.ts:167 reads the JSON without a response size cap.
+// TS: hub/convex/lib/whatChanged.ts:167. Native applies the outbound cap before parsing the JSON.
 #[test]
-fn remote_reads_valid_json_larger_than_the_default_body_limit() {
+fn remote_rejects_valid_json_larger_than_the_default_body_limit() {
     let w = World::new("changed-remote-large-body");
     let origin = "https://preview.example";
     w.app.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", origin)]);
@@ -53,7 +53,7 @@ fn remote_reads_valid_json_larger_than_the_default_body_limit() {
     let server = route_tls(&w.app.outbound, answer, Duration::ZERO, Duration::from_secs(10));
     let got = remote(&w.app, origin, "test-token", &json!({}));
     server.join().unwrap();
-    assert_eq!(got.unwrap(), json!({ "ok": true }));
+    assert_eq!(code(got.unwrap_err()), ("service_unreachable".into(), NOT_WHAT_CHANGED.into()));
 }
 
 // TS: hub/tests/what-changed-policy.test.ts:19-31 (permitted; delegatedRole :13-18 is ported in

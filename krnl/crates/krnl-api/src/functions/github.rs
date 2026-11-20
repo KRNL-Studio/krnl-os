@@ -656,13 +656,22 @@ pub(crate) fn import_batch(
             continue;
         }
         let mut labels: Vec<String> = Vec::new();
+        let mut split_label = false;
         for l in &i.labels {
-            let l = js_slice(&js_trim(l).to_lowercase(), LABEL_MAX).to_owned();
-            if !l.is_empty() && !labels.contains(&l) {
-                labels.push(l);
+            // TS: hub/convex/github.ts:797-798. Only the first distinct labels reach the insert.
+            if labels.len() == LABELS_MAX {
+                break;
+            }
+            let normalized = js_trim(l).to_lowercase();
+            let l = js_slice(&normalized, LABEL_MAX);
+            if l.len() < normalized.len() && js_len(l) < LABEL_MAX {
+                split_label = true;
+                break;
+            }
+            if !l.is_empty() && !labels.iter().any(|label| label == l) {
+                labels.push(l.to_owned());
             }
         }
-        labels.truncate(LABELS_MAX);
         let number = js_number_text(i.number);
         let opened = i.author.as_deref().filter(|a| !a.is_empty()).map(|a| format!(" (opened by {a})"));
         let source = format!("Imported from [{full_name}#{number}]({}){}.", i.url, opened.unwrap_or_default());
@@ -676,6 +685,11 @@ pub(crate) fn import_batch(
             ..CreateIssueArgs::default()
         };
         let Created { id: issue_id, .. } = create_issue(ctx, w, &me, &a)?;
+        // TS: hub/convex/github.ts:797 can leave a lone surrogate. The jsonb insert fails after
+        // issue validation (hub/server/engine/runtime.ts:1446), rolling back the page.
+        if split_label {
+            return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue label")));
+        }
         // TS: github.ts:803 leaves a lone surrogate when slice cuts a pair. The jsonb insert
         // (hub/server/engine/runtime.ts:1446) fails after issue validation, rolling back the page.
         if body.len() < i.body.len() && js_len(body) < IMPORTED_BODY {

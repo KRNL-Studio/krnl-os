@@ -115,12 +115,22 @@ fn remote_sends_one_command_and_reads_only_what_whats_true_answers() {
     assert_eq!(at(4_000_000).len(), 4_000_000);
     assert!(answered(&w, Ok(Response::new(200, at(4_000_000)))).is_ok());
     assert_eq!(answered(&w, Ok(Response::new(200, at(4_000_001)))), not_whats_true);
-    assert_eq!(answered(&w, Err(Failure::TooLarge)), not_whats_true);
     let unreachable = Err(said("service_unreachable", messages::UNREACHABLE));
     let redirect = Response::new(302, "").with_header("location", "https://elsewhere.example/");
     assert_eq!(answered(&w, Ok(redirect)), unreachable);
     assert_eq!(answered(&w, Err(Failure::Network("refused".into()))), unreachable);
     assert_eq!(answered(&w, Err(Failure::Timeout)), Err(said("service_unreachable", messages::TIMED_OUT)));
+}
+
+// TS: hub/convex/lib/whatsTrue.ts:197-205. A response whose body fails to arrive is invalid.
+#[test]
+fn remote_treats_body_read_failures_as_an_invalid_response() {
+    let w = World::new("wt-remote-body-errors");
+    for failure in [Failure::Timeout, Failure::Network("connection closed".into()), Failure::TooLarge] {
+        w.app.outbound.route(Routes::new().on_body_failure("", Response::new(200, ""), failure));
+        let got = remote(&w.app, TRUE, "test-token", "docs.list", Map::new());
+        assert_eq!(data(got.err().unwrap()), said("service_unreachable", messages::NOT_WHATS_TRUE));
+    }
 }
 
 // TS: hub/convex/lib/whatsTrue.ts:197-205. Fetch reads decoded text and applies the UTF-16 limit to it.

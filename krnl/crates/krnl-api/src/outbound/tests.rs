@@ -99,6 +99,43 @@ fn a_route_keyed_with_nothing_takes_every_request() {
 }
 
 #[test]
+fn routes_apply_the_network_read_limits_and_distinguish_body_failures() {
+    let outbound = Outbound::default();
+    let redirect = || Response::new(302, "redirect body").with_header("location", "https://elsewhere.example/");
+    outbound.route(
+        Routes::new()
+            .on("GET https://example.com/answer", |_| Ok(Response::new(200, "abc")))
+            .on("GET https://example.com/redirect", move |_| Ok(redirect()))
+            .on("GET https://example.com/no-headers", |_| Err(Failure::Timeout))
+            .on_body_failure("GET https://example.com/body-timeout", Response::new(200, ""), Failure::Timeout)
+            .on_body_failure("GET https://example.com/skip-redirect", redirect(), Failure::Timeout)
+            .on_body_failure("GET https://example.com/skip-error", Response::new(403, ""), Failure::Timeout)
+            .on_body_failure(
+                "GET https://example.com/declared",
+                Response::new(200, "").with_header("content-length", "3"),
+                Failure::Timeout,
+            ),
+    );
+    let request = |path| Request::new("GET", &format!("https://example.com/{path}"), SECOND);
+    let send = |request: Request| outbound.send_with_body_errors(&request);
+
+    assert_eq!(send(request("answer").limit(3)).unwrap().body, b"abc");
+    assert!(matches!(send(request("answer").limit(2)), Err(ResponseFailure::Body(Failure::TooLarge))));
+    assert!(matches!(send(request("declared").bounded_success_body(2)), Err(ResponseFailure::Body(Failure::TooLarge))));
+    assert!(matches!(send(request("no-headers")), Err(ResponseFailure::Request(Failure::Timeout))));
+    assert!(matches!(send(request("body-timeout")), Err(ResponseFailure::Body(Failure::Timeout))));
+    assert!(matches!(
+        send(request("skip-redirect").reject_redirects()),
+        Err(ResponseFailure::Request(Failure::Network(_)))
+    ));
+    let redirected = send(request("redirect").limit(0)).unwrap();
+    assert_eq!(redirected.header("location").as_deref(), Some("https://elsewhere.example/"));
+    assert!(redirected.body.is_empty());
+    assert!(send(request("skip-redirect").limit(0)).unwrap().body.is_empty());
+    assert!(send(request("skip-error").bounded_success_body(0)).unwrap().body.is_empty());
+}
+
+#[test]
 fn the_configuration_a_test_sets_is_all_there_is() {
     let outbound = Outbound::default();
     outbound.set_env(&[("GITHUB_APP_ID", "123"), ("GITHUB_APP_SLUG", "")]);
@@ -325,6 +362,25 @@ fn bounded_success_caps_decoded_bytes() {
         let headers = String::from_utf8(server.join().unwrap()).unwrap();
         assert!(headers.contains("\r\naccept-encoding: br, gzip, deflate\r\n"));
     }
+}
+
+#[test]
+fn a_bounded_read_finishes_when_the_innermost_decoder_ends() {
+    let plain = b"valid decoded data";
+    let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    deflate.write_all(plain).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&deflate.finish().unwrap()).unwrap();
+    let wire = gzip.finish().unwrap();
+    // The server never sends the extra byte it declared.
+    let mut answer =
+        format!("HTTP/1.1 200 OK\r\ncontent-encoding: deflate, gzip\r\ncontent-length: {}\r\n\r\n", wire.len() + 1)
+            .into_bytes();
+    answer.extend_from_slice(&wire);
+    let (port, server) = serve(answer, Duration::ZERO);
+    let request = Request::new("GET", &format!("https://preview.example:{port}/"), SECOND).bounded_success_body(128);
+    assert_eq!(sent(&request, port, trusting_the_test_ca()).unwrap().body, plain);
+    server.join().unwrap();
 }
 
 #[test]
