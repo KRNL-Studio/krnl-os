@@ -157,6 +157,9 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
     };
     let args = call.get("args").cloned().unwrap_or(json!({}));
     let Some(f) = functions::find(path, kind) else {
+        // The answer is today's; the line in the log is the core's own, so a screen that calls a
+        // function not ported yet names it there, rather than failing with nothing in the log.
+        tracing::warn!("{path}: the core has no {kind} by this name (not ported yet?)");
         return Done::Failed(
             json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") }),
         );
@@ -442,6 +445,36 @@ fn answer(app: &App, done: Vec<Done>, access: impl Fn(&Read, usize) -> Result<Op
 /// A query's reply: only something that passed an access check can be one.
 pub type Reply = AppResult<Visible<Value>>;
 
+/// What `f` writes to the app's log at the level the app logs at, with what it returns: for the
+/// tests of what reaches the log.
+#[cfg(test)]
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +570,29 @@ mod tests {
             Binding::Unbound
         );
         assert!(user(&app).is_none());
+    }
+
+    /// A screen that calls a function not ported yet gets today's answer, and the app's log names
+    /// the function, so the next such failure says which call it was.
+    #[test]
+    fn a_call_the_core_has_no_function_for_answers_as_today_and_is_named_in_the_log() {
+        let app = app("unregistered");
+        for (kind, path) in [("query", "nothing:here"), ("action", "nothing:here"), ("mutation", "users:me")] {
+            let call = json!({ "kind": kind, "path": path, "args": {} });
+            let (done, log) = logged(|| run_call(&app, &app.identity, &call, true));
+            let Done::Failed(answer) = done else { panic!("{kind} {path} was answered") };
+            // TS: hub/server/handler.ts:109
+            assert_eq!(
+                answer,
+                json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") })
+            );
+            assert!(log.contains(&format!("WARN krnl_api::rpc: {path}: the core has no {kind} by this name")), "{log}");
+        }
+        // A function the core has is not reported as missing.
+        let call = json!({ "kind": "query", "path": "users:me", "args": {} });
+        let (done, log) = logged(|| run_call(&app, &app.identity, &call, true));
+        assert!(matches!(done, Done::Query(..)));
+        assert!(!log.contains("the core has no"), "{log}");
     }
 
     #[test]

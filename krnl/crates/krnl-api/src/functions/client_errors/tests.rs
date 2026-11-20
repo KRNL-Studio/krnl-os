@@ -568,6 +568,27 @@ fn only_the_apps_own_page_can_send_a_report_and_without_the_launch_token_nothing
     assert_eq!(saved(&app).len(), 1);
 }
 
+/// The core's own line: what took a page down is in the app's log too, cleaned as the table keeps it.
+#[test]
+fn a_report_from_the_page_is_named_in_the_apps_log_cleaned_as_it_is_kept() {
+    let app = app("logged");
+    let body = json!({
+        "message": "Could not find public function for 'nothing:here'",
+        "route": "/w/abcdefghij0123456789/p/abcdefghij0123456789/product-docs?token=secret",
+    });
+    let (status, log) = crate::rpc::logged(|| post(&app, None, &body.to_string()));
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        log.contains("the page failed at /w/:id/p/:id/product-docs: Could not find public function for 'nothing:here'"),
+        "{log}"
+    );
+    assert!(!log.contains("secret") && !log.contains("abcdefghij"), "{log}");
+    // A report refused before it is kept is not logged either.
+    let (status, log) = crate::rpc::logged(|| post(&app, None, "not json"));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!log.contains("the page failed"), "{log}");
+}
+
 #[test]
 fn a_malformed_or_oversized_report_is_refused_and_nothing_is_kept() {
     let app = app("malformed");
