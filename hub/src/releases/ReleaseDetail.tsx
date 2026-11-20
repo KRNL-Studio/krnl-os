@@ -184,7 +184,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
             <ol className="space-y-2">
               {steps.map((s, i) => (
                 <li key={i} className={cn('flex items-center gap-2.5 text-sm', s.done ? 'text-foreground' : i === next ? 'font-medium text-foreground' : 'text-muted-foreground')}>
-                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-3xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? (mine ? 'border-accent-500 text-accent-500' : 'border-foreground text-foreground') : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
+                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-2xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? (mine ? 'border-accent-500 text-accent-500' : 'border-foreground text-foreground') : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
                   {s.label}
                 </li>
               ))}
@@ -193,7 +193,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
 
           <Card render={<section />} variant="padded" className="space-y-3" aria-label="Details">
             <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1 text-xs font-medium text-muted-foreground"><span>Version</span><Input value={version} disabled={locked} onChange={(e) => edit(setVersion)(e.target.value)} placeholder="2.4" className="h-8" /></label>
+              <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-version" className="block">Version</label><Input id="release-version" value={version} disabled={locked} onChange={(e) => edit(setVersion)(e.target.value)} placeholder="2.4" className="h-8" /></div>
               <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-kind" className="block">Type</label><OptionSelect id="release-kind" className="w-full" value={kind} disabled={locked} onChange={(v) => edit(setKind)(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} /></div>
             </div>
             <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-audience" className="block">Who can read it</label><OptionSelect id="release-audience" className="w-full" value={audience} disabled={locked} onChange={edit(setAudience)} options={[{ value: 'public', label: 'Everyone' }, { value: 'internal', label: 'Product members' }, ...(snapshot?.audiences ?? []).map((a) => ({ value: a.id, label: a.name }))]} /></div>

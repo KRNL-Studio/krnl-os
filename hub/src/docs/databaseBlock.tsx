@@ -187,8 +187,13 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
               onChange={setDatabaseId}
               options={[
                 { value: '', label: 'Choose database' },
+                // The chosen database stays in the list when the search hides it, so the trigger keeps its name.
                 ...(picker ?? [])
-                  .filter((item) => item.database.name.toLowerCase().includes(search.toLowerCase()))
+                  .filter(
+                    (item) =>
+                      item.database._id === databaseId ||
+                      item.database.name.toLowerCase().includes(search.toLowerCase()),
+                  )
                   .map((item) => ({ value: item.database._id, label: item.database.name })),
               ]}
             />

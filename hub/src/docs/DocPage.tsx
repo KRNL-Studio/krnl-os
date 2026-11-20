@@ -61,7 +61,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { DocProperties } from './DocProperties';
+import { DocProperties, type DocOwner } from './DocProperties';
 import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
@@ -373,10 +373,14 @@ function DocumentPage() {
   // Project › Knowledge › Folder › Parent › Page. A nested page's folder is its top page's.
   const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
   const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
-  const nameOf = (id?: string) =>
-    members?.find((m) => m.member._id === id)?.member.name ?? archivedNames?.find((a) => a.id === id)?.name;
-  const ownerName = nameOf(doc.createdBy);
-  const editorName = nameOf(doc.updatedBy);
+  const whoIs = (id?: string): DocOwner | undefined => {
+    const row = members?.find((m) => m.member._id === id);
+    if (row) return { name: row.member.name, agent: row.member.kind === 'agent', avatarUrl: row.avatarUrl };
+    const archived = archivedNames?.find((a) => a.id === id);
+    return archived && { name: archived.name, agent: true };
+  };
+  const owner = whoIs(doc.createdBy);
+  const editorName = whoIs(doc.updatedBy)?.name;
   // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
   // trail shows only the folder, with a back arrow to Knowledge.
   const trail: Crumb[] = [
@@ -551,12 +555,7 @@ function DocumentPage() {
               </div>
             )}
             <div className="mt-4 px-3 sm:px-[54px]">
-              <DocProperties
-                doc={doc}
-                canEdit={canEdit}
-                ownerName={ownerName}
-                onSettings={() => setSettingsOpen(true)}
-              />
+              <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
               <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening…</p>}>

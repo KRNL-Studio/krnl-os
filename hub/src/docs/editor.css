@@ -208,3 +208,16 @@
     --level: 1.5em;
   }
 }
+
+/* A chosen block (an image, a file, a database) is outlined in ink like the rest of the app's
+   selection. BlockNote draws it in blue. The ring covers the block's own border, so the two never
+   sit side by side. */
+.document-editor .bn-block-content.ProseMirror-selectednode > *::after,
+.document-editor .ProseMirror-selectednode > .bn-block-content > *::after,
+.document-editor .bn-block-content .ProseMirror-selectednode::after,
+.document-editor .bn-inline-content .ProseMirror-selectednode::after {
+  inset: -1px;
+  border-radius: inherit;
+  background-color: color-mix(in srgb, var(--foreground) 4%, transparent);
+  box-shadow: inset 0 0 0 2px var(--ring);
+}

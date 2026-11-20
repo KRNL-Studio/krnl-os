@@ -82,6 +82,9 @@ export function StatusBadge({ status, overdue }: { status: Status; overdue?: boo
 const triggerClass =
   "inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 -mx-1.5 text-sm text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60 max-sm:relative max-sm:h-full max-sm:-mx-0 max-sm:px-0 max-sm:hover:bg-transparent max-sm:before:absolute max-sm:before:-inset-y-1.5 max-sm:before:-inset-x-1 max-sm:before:content-['']";
 
+/** Who made a page: a person (round, with their photo if any) or an agent (a rounded square). */
+export type DocOwner = { name: string; agent: boolean; avatarUrl?: string };
+
 /**
  * Type, status, owner, tags and updated time, in one quiet row under the title. Type, status
  * and tags are edited in place; each change saves on its own.
@@ -89,12 +92,12 @@ const triggerClass =
 export function DocProperties({
   doc,
   canEdit,
-  ownerName,
+  owner,
   onSettings,
 }: {
   doc: Doc<'docs'>;
   canEdit: boolean;
-  ownerName?: string;
+  owner?: DocOwner;
   /** Opens the settings sheet at a field the page cannot set inline (a successor, a review date). */
   onSettings: (field: 'successor' | 'review') => void;
 }) {
@@ -189,11 +192,11 @@ export function DocProperties({
           </span>
         )}
       </Field>
-      {ownerName && (
+      {owner && (
         <Field label="Owner">
           <span className="inline-flex items-center gap-1.5 text-foreground">
-            <Avatar name={ownerName} size={18} />
-            {ownerName}
+            <Avatar name={owner.name} agent={owner.agent} url={owner.avatarUrl} size={18} />
+            {owner.name}
           </span>
         </Field>
       )}

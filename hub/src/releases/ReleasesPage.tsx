@@ -81,7 +81,7 @@ export function ReleasesPage() {
                 className={cn('inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', tab === key && 'bg-muted text-foreground')}
               >
                 <Icon className="size-4" aria-hidden /> {label}
-                {badge > 0 && <span className={cn('rounded-full px-1.5 text-xs tabular-nums', key === 'deliveries' && status?.role === 'publisher' ? 'bg-primary-fill font-semibold text-primary-foreground' : 'bg-ink-100 text-ink-700')}>{badge}</span>}
+                {badge > 0 && <span className={cn('inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-semibold tabular-nums', key === 'deliveries' && status?.role === 'publisher' ? 'bg-primary-fill text-primary-foreground' : 'bg-ink-100 text-ink-700')}>{badge}</span>}
               </button>
             );
           })}
@@ -204,7 +204,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
 
       {canEdit && (
         <Card render={<form onSubmit={(e) => void record(e)} />} className="flex items-center gap-2 p-1.5 focus-within:ring-2 focus-within:ring-ring">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" />
           <OptionSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
           <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
         </Card>
@@ -307,9 +307,11 @@ function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<
     <Card render={<section />} className="animate-rise p-3" aria-label="Finished issues">
       <div className="flex flex-wrap items-center gap-2 px-1 pb-2">
         <CheckCircle2 className="size-4 text-status-done-fg" aria-hidden />
-        <h2 className="text-sm font-semibold">Finished, not in {log} yet</h2>
-        <Button variant="ghost" size="xs" className="ml-auto" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
-        <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
+        <h2 className="min-w-0 flex-1 text-sm font-semibold">Finished, not in {log} yet</h2>
+        <div className="ml-auto flex shrink-0 gap-1">
+          <Button variant="ghost" size="xs" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
+          <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
+        </div>
       </div>
       {several && (
         <div className="flex flex-wrap items-center gap-2 px-1 pb-2 text-sm text-muted-foreground">

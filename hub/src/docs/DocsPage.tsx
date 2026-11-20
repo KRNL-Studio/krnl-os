@@ -762,7 +762,7 @@ function DocList({
             }
             action={
               canEdit && !archived && !filtering && page.isDone && !previous.length ? (
-                <Button disabled={creating} onClick={() => void onNewDoc()}>
+                <Button variant="outline" disabled={creating} onClick={() => void onNewDoc()}>
                   <Plus />
                   New document
                 </Button>

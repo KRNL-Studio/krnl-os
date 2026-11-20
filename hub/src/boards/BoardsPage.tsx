@@ -98,7 +98,7 @@ export function BoardsPage() {
             action={
               data.canEdit &&
               !mobile && (
-                <Button onClick={make}>
+                <Button variant="outline" onClick={make}>
                   <Plus /> Make the first one
                 </Button>
               )
