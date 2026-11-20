@@ -1,7 +1,8 @@
-/* github:changelog read: no repository configured, missing and unreadable projects, argument refusals.
-   Seeded retained release rows and cursor ordering are covered by the native unit tests. No network setup. */
+/* github:changelog read: no repository configured, missing and unreadable projects, a member who
+   cannot see issues, argument refusals. Seeded retained release rows and cursor ordering are covered
+   by the native unit tests. No network setup. */
 
-import { by, NO_PROJECT, q, signIn } from './lib.mjs';
+import { by, m, NO_PROJECT, q, signIn } from './lib.mjs';
 
 const page = (projectId, paginationOpts = { numItems: 20, cursor: null }) => ({ projectId, paginationOpts });
 
@@ -19,4 +20,8 @@ export default [
   signIn('chlog'),
   by('chlog', q('github:changelog', (s) => page(s.project))),
   by('chlog', q('github:changelog', (s) => page(s.project, { numItems: -1, cursor: 'invalid' }))),
+  m('rooms:createCode', (s) => ({ workspaceId: s.ws, perms: { chat: 'view', issues: 'none', docs: 'view', boards: 'none', agents: 'none' } }), 'chlogBlind', (v) => v.display),
+  signIn('chblind'),
+  by('chblind', m('rooms:enter', (s) => ({ code: s.chlogBlind }))),
+  by('chblind', q('github:changelog', (s) => page(s.project))),
 ];

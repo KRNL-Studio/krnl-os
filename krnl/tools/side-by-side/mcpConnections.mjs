@@ -1,4 +1,4 @@
-/* Stored MCP connection management (mcpOAuth.ts:520-603). There is no native consent/exchange
+/* Stored MCP connection management (mcpOAuth.ts:520-598). There is no native consent/exchange
    endpoint, so positive stored-grant fixtures live in mcp_oauth/tests.rs. These public calls compare
    the empty account, missing-connection refusals, pagination validation and batch bounds without
    creating registrations, credentials, OAuth sessions or runner work. */
@@ -7,6 +7,10 @@ import { by, m, missing, q, signIn } from './lib.mjs';
 const absent = missing(10106);
 const list = (opts) => q('mcpOAuth:list', () => ({ paginationOpts: opts }));
 export default [
+  // Someone who has not signed in yet: requireUser refuses each, after the arguments are checked.
+  by('mcanon', list({ numItems: 20, cursor: null })),
+  by('mcanon', m('mcpOAuth:revoke', () => ({ grantId: absent }))),
+  by('mcanon', m('mcpOAuth:revokeMany', () => ({ grantIds: [] }))),
   list({ numItems: 20, cursor: null }),
   list({ numItems: 1, cursor: '' }),
   list({ numItems: 50, cursor: '_end_cursor' }),

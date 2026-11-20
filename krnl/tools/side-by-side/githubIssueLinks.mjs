@@ -1,4 +1,5 @@
-/* github:issueLinks: public empty reads, missing/foreign/hidden issues and argument refusals.
+/* github:issueLinks: public empty reads, missing/foreign/hidden issues, a member who cannot see
+   issues, and argument refusals.
    No safe public producer seeds matching GitHub links on both backends. Populated retained-link
    projection, newest-50 ordering, ownership and migration coverage are Rust-only. This script
    claims no webhook, polling, repository connection or remote credential coverage. */
@@ -33,4 +34,8 @@ export default [
   by('gl', links('glIssue')),
   m('members:remove', (s) => ({ memberId: s.glMember })),
   by('gl', links('glIssue')),
+  m('rooms:createCode', (s) => ({ workspaceId: s.ws, perms: { chat: 'view', issues: 'none', docs: 'view', boards: 'none', agents: 'none' } }), 'glBlindCode', (v) => v.display),
+  signIn('glblind'),
+  by('glblind', m('rooms:enter', (s) => ({ code: s.glBlindCode }))),
+  by('glblind', links('i1')),
 ];
