@@ -62,6 +62,7 @@ import './databases.css';
 import './tableViews.css';
 import { composing } from '@/lib/keys';
 import { plural } from '@/lib/selection';
+import { cellMembers } from '@/lib/members';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -576,9 +577,9 @@ export function DatabaseView({
   const w = useWorkspace();
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
-  // Archived agents still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
+  // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
   const members = [
-    ...(membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name })),
+    ...cellMembers(membersData),
     ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
   ];
   const duplicateRows = useMutation(api.databaseRowCopies.duplicate);
