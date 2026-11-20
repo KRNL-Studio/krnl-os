@@ -24,6 +24,9 @@ function DialogClose({ ...props }: DialogPrimitive.Close.Props) {
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />
 }
 
+/** What is behind every dialog, question and sheet: one plain dim scrim, no blur. */
+export const scrimClass = "fixed inset-0 isolate z-50 bg-black/35 dark:bg-black/55"
+
 function DialogOverlay({
   className,
   ...props
@@ -32,7 +35,8 @@ function DialogOverlay({
     <DialogPrimitive.Backdrop
       data-slot="dialog-overlay"
       className={cn(
-        "fixed inset-0 isolate z-50 bg-black/25 dark:bg-black/55 duration-150 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        scrimClass,
+        "duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}
