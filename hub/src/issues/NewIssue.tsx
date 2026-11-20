@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -133,7 +134,7 @@ export function NewIssueDialog({
           </div>
           <DialogFooter className="items-center sm:justify-between">
             <label className="flex items-center gap-2 text-base text-muted-foreground">
-              <input type="checkbox" checked={more} onChange={(e) => setMore(e.target.checked)} /> Create more
+              <Checkbox className="max-md:size-6" checked={more} onCheckedChange={(on) => setMore(on === true)} /> Create more
             </label>
             <div className="flex gap-2">
               <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>

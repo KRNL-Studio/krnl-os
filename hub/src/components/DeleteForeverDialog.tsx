@@ -103,7 +103,9 @@ function Confirm({
       <>
         <AlertDialogHeader>
           <AlertDialogTitle>Delete forever</AlertDialogTitle>
-          <AlertDialogDescription>{busy ? 'Deleting…' : 'It has gone already, or you cannot see it.'}</AlertDialogDescription>
+          <AlertDialogDescription>
+            {busy ? 'Deleting…' : 'It has gone already, or you cannot see it.'}
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <Button variant="outline" onClick={onCancel}>

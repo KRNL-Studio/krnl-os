@@ -103,7 +103,7 @@ export function IssueChecklist({
           return (
             <li key={n} className="flex items-start gap-2.5" style={{ paddingLeft: `${item.depth * 1.25}rem` }}>
               <Checkbox
-                className="mt-0.5"
+                className="mt-0.5 max-md:size-6"
                 checked={!!tick}
                 disabled={!canEdit || busy !== null}
                 aria-label={`Done: ${words}`}

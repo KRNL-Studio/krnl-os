@@ -356,7 +356,7 @@ function ListView({
                 if (mobile && selecting) return (
                   <label key={r.issue._id} className={cn('phone-issue-row phone-issue-pick', checked.has(r.issue._id) && 'bg-accent')}>
                     <span className="flex min-w-0 items-center gap-2.5">
-                      <input type="checkbox" className="size-4 shrink-0 accent-primary" aria-label={`Select ${r.key}`} checked={checked.has(r.issue._id)} onChange={() => onCheck(i, false)} />
+                      <input type="checkbox" className="size-6! shrink-0 accent-primary" aria-label={`Select ${r.key}`} checked={checked.has(r.issue._id)} onChange={() => onCheck(i, false)} />
                       <span className="phone-list-title">{r.issue.title}</span>
                     </span>
                     {meta}

@@ -10,6 +10,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
@@ -140,7 +141,7 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
                 </span>
               </div>
               {r.findings.length > 0 && (
-                <ul className="divide-y rounded-lg border" aria-label={`Findings of round ${r.round}`}>
+                <Card render={<ul />} variant="list" aria-label={`Findings of round ${r.round}`}>
                   {r.findings.map((f, i) => (
                     <li key={i} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-3 py-2 text-base">
                       <p className="min-w-0 flex-1 break-words whitespace-pre-wrap">{f.text}</p>
@@ -174,7 +175,7 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
                       </span>
                     </li>
                   ))}
-                </ul>
+                </Card>
               )}
             </li>
           ))}
