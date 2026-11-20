@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 sync journal migration retains the native change log
+
+Decided for KOB-435 and KOB-449. The encrypted app store gains an independent v2 journal,
+indexed by operation ID and typed row, and a registry of row creation origins. Named migrations
+make builds that predate these tables refuse the file.
+
+The legacy journal view gives each original record a byte key from the JSON tuple
+`[1,hlc,table,row,field,rawValueHex]`, with SQL NULL represented separately from the original value bytes.
+Legacy U+0000 field exclusions are carried across by this key. A legacy row's earliest creation
+clock is retained as an audit hint. V2 creation origins must come from the verified baseline.
+The migration leaves materialized cells and original operations available to the native reader.
+
 ## 21 Nov 2026: local sign-in adoption follows the last assignment
 
 Decided for KOB-391. Native adoption replays the original user log in clock order. A token
