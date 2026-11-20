@@ -802,34 +802,9 @@ fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// TS: lib/purge.ts:617 removeRow
+/// TS: lib/purge.ts:619 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
-    // Native attachment sessions are private SQL, outside the domain cascade and its counts.
-    // Their chunk/account-link foreign keys cascade in this same deletion transaction.
-    let id = str_of(row, "_id");
-    match table {
-        Table::Docs => {
-            w.conn()
-                .execute(
-                    "delete from fileUploads where doc_id=?1 and workspace_id=?2",
-                    params![id, str_of(row, "workspaceId")],
-                )
-                .map_err(anyhow::Error::from)?;
-        }
-        Table::Workspaces => {
-            w.conn().execute("delete from fileUploads where workspace_id=?1", [id]).map_err(anyhow::Error::from)?;
-        }
-        Table::Users => {
-            w.conn()
-                .execute(
-                    "delete from fileUploads where id in (select upload_id from fileUploadUsers where user_id=?1)",
-                    [id],
-                )
-                .map_err(anyhow::Error::from)?;
-        }
-        _ => {}
-    }
-    w.delete(table, id)?;
+    w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
     if table == Table::Docs {
         remove_editor_text(w, row)?;

@@ -1,5 +1,5 @@
-//! Actual native router regressions for files.ts attachments. The baseline-only 404 probe is
-//! retained with its passing log in the unit's HDD evidence directory. No Mac runtime claim.
+//! The attachment routes (hub/server/files.ts:281-355) through the app's router, as files.test.ts
+//! drives handleAttachment.
 use crate::functions::world::World;
 use crate::{App, Identity};
 use axum::body::{to_bytes, Body};
@@ -104,8 +104,7 @@ fn reopen(mut w: World, identity: Identity) -> World {
     w
 }
 fn count(app: &Arc<App>, table: &str) -> u64 {
-    assert!(["ops", "_storage", "docMedia", "fileChunks", "fileUploads", "fileUploadChunks", "fileUploadUsers"]
-        .contains(&table));
+    assert!(["ops", "_storage", "docMedia", "fileChunks", "fileUploads", "fileUploadChunks"].contains(&table));
     app.store.read(|r| Ok(r.conn().query_row(&format!("select count(*) from {table}"), [], |r| r.get(0))?)).unwrap()
 }
 // TS: hub/server/files.test.ts:347,369; hub/server/handler.test.ts:81.

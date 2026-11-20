@@ -2,7 +2,6 @@
 //! Sessions, capabilities' hashes and pending chunks are private SQL sidecars in the encrypted
 //! store. Final bytes, metadata and their document claim commit together. No raw bearer is stored.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -126,20 +125,9 @@ fn start(app: &App, trusted: &StorageContext, owner_hash: &str, a: Start) -> Res
     let key = general_purpose::URL_SAFE_NO_PAD.encode(key);
     let name = attachment_name(&a.name);
     app.store.write(|w| {
-        // Keep the access snapshot and reservation in one native writer transaction. A purge
-        // cannot finish between the target check and insertion of a new local session.
+        // The access check, the count and the reservation in one write: nothing changes between them.
         let (workspace, member) = can_upload(&ctx, w, &a.doc, trusted.credential.as_ref())?;
         let content_type = storage::valid_content_type(&a.content_type)?;
-        let me = w.get(Table::Members, &member)?
-            .ok_or_else(|| error("Upload owner changed", StatusCode::FORBIDDEN))?;
-        // Account deletion anonymises members before purging the user. Reuse the current
-        // device owner/run parties from access, and keep only their user IDs for local purge.
-        let mut users = BTreeSet::new();
-        for me in std::iter::once(me.clone()).chain(crate::access::parties_of(&ctx, w, &me)?.into_iter().flatten()) {
-            if let Some(user) = me.get("userId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                users.insert(user.to_owned());
-            }
-        }
         let count: u64 = w.conn().query_row(
             "select count(*) from fileUploads where owner_hash=?1 and storage_id is null and expires_at>?2",
             params![owner_hash, now()], |r| r.get(0),
@@ -153,9 +141,6 @@ fn start(app: &App, trusted: &StorageContext, owner_hash: &str, a: Start) -> Res
              values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![id, digest(key.as_bytes()), owner_hash, a.doc, member, workspace, name, content_type, a.size, a.sha256, now()+UPLOAD_TTL_MS],
         )?;
-        for user in &users {
-            w.conn().execute("insert into fileUploadUsers(upload_id,user_id) values(?1,?2)", params![id,user])?;
-        }
         Ok(())
     })?;
     Ok(json!({"uploadId":id,"uploadKey":key,"chunkBytes":ATTACHMENT_CHUNK_BYTES}))
