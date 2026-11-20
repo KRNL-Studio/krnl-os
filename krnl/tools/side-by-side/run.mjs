@@ -260,30 +260,31 @@ const SERVED_HEADERS = ['content-type', 'content-length', 'content-range', 'cont
  *  { status, body }. A file served (200 or 206) is compared as its bytes, in base64 behind a prefix
  *  the normaliser leaves alone (never parsed as JSON, so `1.0` and `1e0` differ), with the headers
  *  that describe it. Any other answer is compared as JSON or text, or as its bytes when it is not
- *  UTF-8. */
+ *  UTF-8. The response headers a step names in `compare` are compared too, beside that body. */
 async function callHttp(side, req, who) {
-  const { url, method, headers, body, signIn } = typeof req === 'string' ? { url: req } : req;
+  const { url, method, headers, body, signIn, compare = [] } = typeof req === 'string' ? { url: req } : req;
   const res = await fetch(`${side.base}${url}`, {
     method,
     headers: { ...headers, ...(signIn ? side.signIn(who && personOf(who).letters) : {}) },
     body,
   });
+  const headersOf = (names) => Object.fromEntries(names.map((h) => [h, res.headers.get(h)]));
   const bytes = Buffer.from(await res.arrayBuffer());
   const raw = `base64:${bytes.toString('base64')}`;
   if (res.status === 200 || res.status === 206) {
-    const headers = Object.fromEntries(SERVED_HEADERS.map((h) => [h, res.headers.get(h)]));
-    return { status: res.status, body: { headers, bytes: raw } };
+    return { status: res.status, body: { headers: headersOf([...SERVED_HEADERS, ...compare]), bytes: raw } };
   }
+  const answer = (value) => ({ status: res.status, body: compare.length ? { headers: headersOf(compare), body: value } : value });
   let text;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    return { status: res.status, body: raw };
+    return answer(raw);
   }
   try {
-    return { status: res.status, body: JSON.parse(text) };
+    return answer(JSON.parse(text));
   } catch {
-    return { status: res.status, body: text };
+    return answer(text);
   }
 }
 
