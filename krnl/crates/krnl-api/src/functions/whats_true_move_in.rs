@@ -11,6 +11,7 @@ use krnl_store::rusqlite::params;
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
+use super::database_move_in::insert_kept;
 use super::{Job, Jobs};
 use crate::App;
 
@@ -88,12 +89,7 @@ fn settle(w: &Write, id: &str, created: f64, doc: &str, stamp: &str) -> AppResul
         tracing::warn!(id, "Kept docs link is not of its project's workspace");
         return Ok(false);
     }
-    // The store checks a row before it writes anything of it.
-    if let Err(error) = w.insert_moved(Table::WhatsTrueLinks, id, created, fields) {
-        tracing::warn!(id, %error, "Kept docs link could not move in");
-        return Ok(false);
-    }
-    Ok(true)
+    insert_kept(w, Table::WhatsTrueLinks, id, created, fields)
 }
 
 #[cfg(test)]
