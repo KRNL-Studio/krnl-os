@@ -273,6 +273,7 @@ export function ImportExport({
         batchId,
         total: parsed.records.length,
         columns: mapping.map((p) => p?.id ?? null),
+        headers: parsed.headers,
         newProperties: fresh,
         ...(keyProperty ? { keyProperty } : {}),
       });

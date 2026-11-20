@@ -370,6 +370,7 @@ export default defineSchema({
     // Rows checked while `checking`, rows added while `writing`.
     done: v.number(),
     columns: v.array(v.union(v.string(), v.null())),
+    headers: v.optional(v.array(v.string())),
     keyProperty: v.optional(v.string()),
     added: v.number(),
     updated: v.number(),

@@ -752,7 +752,7 @@ fn a_key_sent_with_nul_updates_the_row_without_it() {
     assert_eq!((rows[0]["values"]["title"].clone(), rows[0]["values"]["key"].clone()), (json!("Updated"), json!("ab")));
 }
 
-// TS: hub/convex/databaseImports.ts:205-214 count the records as sent; hub/server/engine/runtime.ts:100
+// TS: hub/convex/databaseImports.ts:208-217 count the records as sent; hub/server/engine/runtime.ts:100
 // (storedJson) then keeps them without U+0000, so people and text are matched and written without it.
 #[test]
 fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
@@ -791,7 +791,7 @@ fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "By name" && r["values"]["notes"] == "ab"));
 }
 
-// TS: hub/convex/databaseImports.ts:169 propertiesFor prunes template presets; a stored template without
+// TS: hub/convex/databaseImports.ts:171 propertiesFor prunes template presets; a stored template without
 // values must not panic, and a later refusal in start rolls the new property and the prune back.
 #[test]
 fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
@@ -829,7 +829,7 @@ fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
     assert_eq!(t.count(Table::DatabaseChanges), 0);
 }
 
-// TS: hub/convex/databaseImports.ts:59 (mappingOf) and :173. Null and empty columns are skipped, and a
+// TS: hub/convex/databaseImports.ts:59 (mappingOf) and :175. Null and empty columns are skipped, and a
 // property added after start changes nothing.
 #[test]
 fn skipped_columns_and_an_unrelated_new_property_import() {
@@ -847,60 +847,52 @@ fn skipped_columns_and_an_unrelated_new_property_import() {
     assert_eq!(t.rows()[0]["values"]["title"], "Keep");
 }
 
-// TS: hub/convex/databaseImports.ts:300 maps the columns against the properties as they stand when a
-// chunk is processed, and csvValues (hub/shared/databaseCsv.ts:64) skips a column with no property: a
-// property removed after start leaves its column out, and the import still ends as done.
+// TS: hub/convex/databaseImports.test.ts:180
 #[test]
-fn a_property_removed_after_start_leaves_its_column_out() {
-    let t = ImportWorld::new();
-    let mut a = t.start_args(1);
-    a["columns"] = json!(["title", "deal"]);
-    let id = t.call("start", a).as_str().unwrap().to_owned();
-    t.upload(&id, 0, json!([["Kept", "10"]]));
-    let without: Vec<_> = properties().as_array().unwrap().iter().filter(|p| p["id"] != "deal").cloned().collect();
-    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":without}));
-    t.call("run", json!({"importId":id}));
-    t.work(&id);
-    let job = t.job(&id);
-    assert_eq!(
-        (job["status"].clone(), job["added"].clone(), job["errorCount"].clone()),
-        (json!("done"), json!(1), json!(0))
-    );
-    let rows = t.rows();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["values"]["title"], "Kept");
-    assert!(rows[0]["values"].get("deal").is_none_or(Value::is_null));
-}
-
-// TS: hub/convex/databaseImports.ts:300 and hub/shared/databaseCsv.ts:64. A mapped property converted to
-// an automatic one after start is skipped as any automatic property is, and the import ends as done.
-#[test]
-fn a_property_made_automatic_after_start_is_skipped() {
+fn a_property_removed_after_start_stops_checking() {
     let t = ImportWorld::new();
     let mut a = t.start_args(1);
     a["newProperties"] = json!([{"id":"notes","name":"Notes","type":"text"}]);
     a["columns"] = json!(["title", "notes"]);
+    a["headers"] = json!(["Company", "Sales notes"]);
     let id = t.call("start", a).as_str().unwrap().to_owned();
-    t.upload(&id, 0, json!([["Made automatic", "Left out"]]));
+    t.upload(&id, 0, json!([["Acme", "Keep this"]]));
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":properties()}));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.job(&id)["message"], "The column Sales notes can no longer be imported: its property was removed.");
+    assert!(t.rows().is_empty());
+}
+
+// TS: hub/convex/databaseImports.test.ts:180
+#[test]
+fn a_property_made_automatic_after_checking_stops_writing() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(1);
+    a["newProperties"] = json!([{"id":"notes","name":"Notes","type":"text"}]);
+    a["columns"] = json!(["title", "notes"]);
+    a["headers"] = json!(["Company", "Sales notes"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Acme", "Keep this"]]));
+    t.call("run", json!({"importId":id}));
+    assert_eq!(t.step(&id).unwrap(), json!({"finished":false}));
+    assert_eq!(t.job(&id)["status"], "writing");
     t.w.ok(
         &t.w.owner,
         "databases:convertProperty",
         json!({"databaseId":t.db,"property":{"id":"notes","name":"Notes","type":"created_time"},"batchId":"make-automatic"}),
     );
-    t.call("run", json!({"importId":id}));
     t.work(&id);
-    let job = t.job(&id);
+    assert_eq!(t.job(&id)["status"], "failed");
     assert_eq!(
-        (job["status"].clone(), job["added"].clone(), job["errorCount"].clone()),
-        (json!("done"), json!(1), json!(0))
+        t.job(&id)["message"],
+        "The column Sales notes can no longer be imported: its property is now filled in automatically."
     );
-    let rows = t.rows();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["values"]["title"], "Made automatic");
-    assert!(rows[0]["values"]["notes"].is_number());
+    assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:291-298. process refuses a departed member before it looks for the
+// TS: hub/convex/databaseImports.ts:294-312. process refuses a departed member before it looks for the
 // chunk, and a lost chunk after that.
 #[test]
 fn process_refuses_a_departed_member_before_a_lost_chunk() {
@@ -923,7 +915,7 @@ fn process_refuses_a_departed_member_before_a_lost_chunk() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:150-153, :246-248 and :53. start needs a member with edit access;
+// TS: hub/convex/databaseImports.ts:151-154, :249-251 and :53. start needs a member with edit access;
 // latest, and get through mineFor, need a member.
 #[test]
 fn start_and_latest_refuse_outsiders_and_viewers() {
