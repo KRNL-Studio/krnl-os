@@ -113,7 +113,7 @@ async fn a_forwarded_address_does_not_get_a_flood_round_the_limit() {
 }
 
 /// One request over a real connection to the served core: the status and the body.
-async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+pub(crate) async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
     send_as(port, &format!("127.0.0.1:{port}"), method, path, headers, body).await
 }
 
@@ -142,7 +142,7 @@ async fn send_as(
 
 /// The core built as the desktop builds it (krnl-desktop's `start`): bound first, given its loopback
 /// address as its MCP address, then served. The address and the server's task.
-fn desktop_core(app: Arc<App>, listener: tokio::net::TcpListener) -> (String, tokio::task::JoinHandle<()>) {
+pub(crate) fn desktop_core(app: Arc<App>, listener: tokio::net::TcpListener) -> (String, tokio::task::JoinHandle<()>) {
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     app.set_mcp_origin(&origin);
     let (_, task) = crate::serve_on(app, listener).unwrap();

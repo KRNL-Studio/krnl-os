@@ -34,7 +34,14 @@ impl Fx {
         let nobody = prosemirror::nobody();
         call(
             &ActionCtx::new(&self.w.app, Some(&nobody)),
-            &Request { token_hash: &self.key, agent: AGENT, action, args: &a, grant_token_hash: None },
+            &Request {
+                token_hash: &self.key,
+                agent: AGENT,
+                action,
+                args: &a,
+                grant_token_hash: None,
+                mcp_token_hash: None,
+            },
         )
     }
     fn held_run(&self, who: &Identity) -> (String, String) {
@@ -346,6 +353,102 @@ fn public_final_write_rechecks_device_revoked_during_preparation() {
     assert_eq!(live["baseVersion"], before["baseVersion"]);
     assert_eq!(live["blocks"], before["blocks"]);
     assert_eq!(live["markdown"], "Before\n");
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:326-397, a person's remote MCP connection (`mcpTokenHash`).
+#[test]
+fn cloud_rich_calls_enforce_current_oauth_scope_member_access_caller_exclusivity_and_final_grant_revocation() {
+    let f = Fx::new("cloud-rich");
+    let page = f.create("Cloud page", "Initial content");
+    let code = f.w.ui("rooms:createCode", json!({ "workspaceId": f.s.ws }));
+    let sam = crate::functions::world::person("sam");
+    f.w.ui_as(&sam, "users:ensure", json!({})).unwrap();
+    f.w.ui_as(&sam, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+    let me = f.w.ui_as(&sam, "workspaces:get", json!({ "workspaceId": f.s.ws })).unwrap()["me"].clone();
+    let grant = |scope: &str, token_hash: &str| {
+        let grant = f.w.put(
+            Table::McpGrants,
+            json!({ "clientId": "test-client", "userId": me["userId"], "memberId": me["_id"], "workspaceId": f.s.ws,
+                    "resource": "https://atlas.test/api/mcp", "createdAt": now_ms(), "scope": scope }),
+        );
+        f.w.put(
+            Table::McpTokens,
+            json!({ "grantId": grant, "tokenHash": token_hash, "kind": "access", "expiresAt": now_ms() + 60_000.0,
+                    "family": token_hash }),
+        );
+        grant
+    };
+    grant("read", "read-token");
+    let write_grant = grant("write", "write-token");
+    let nobody = prosemirror::nobody();
+    let remote = |action: &str, a: Value, mcp_token_hash: &str| {
+        let req = Request {
+            token_hash: "",
+            agent: "",
+            action,
+            args: &a,
+            grant_token_hash: None,
+            mcp_token_hash: Some(mcp_token_hash),
+        };
+        call(&ActionCtx::new(&f.w.app, Some(&nobody)), &req)
+    };
+    assert_eq!(remote("doc_read", json!({ "id": page["id"] }), "read-token").unwrap()["id"], page["id"]);
+    error(
+        remote(
+            "doc_write",
+            json!({ "id": page["id"], "markdown": "Denied", "expectedRevision": page["revision"] }),
+            "read-token",
+        ),
+        "forbidden",
+        "The connection does not allow this operation",
+    );
+    let a = json!({ "id": page["id"] });
+    let both = Request {
+        token_hash: &f.key,
+        agent: AGENT,
+        action: "doc_read",
+        args: &a,
+        grant_token_hash: None,
+        mcp_token_hash: Some("write-token"),
+    };
+    error(
+        call(&ActionCtx::new(&f.w.app, Some(&nobody)), &both),
+        "forbidden",
+        "This operation is unavailable to cloud clients",
+    );
+    error(
+        remote("knowledge_restore", json!({ "document": {}, "mode": "copy", "phase": "content" }), "write-token"),
+        "forbidden",
+        "This operation is unavailable to cloud clients",
+    );
+    let perms =
+        |docs: &str| json!({ "chat": "edit", "issues": "edit", "docs": docs, "boards": "edit", "agents": "view" });
+    f.w.ui("members:setAccess", json!({ "memberId": me["_id"], "perms": perms("view") }));
+    let denied =
+        json!({ "id": page["id"], "markdown": "Denied by current membership", "expectedRevision": page["revision"] });
+    match remote("doc_write", denied, "write-token") {
+        Err(AppError::App { code: "forbidden", message }) => assert!(message.contains("edit access"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    f.w.ui("members:setAccess", json!({ "memberId": me["_id"], "perms": perms("edit") }));
+    let app = f.w.app.clone();
+    super::super::docs_node::AFTER_PREPARE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            app.store
+                .write(|w| w.patch(Table::McpGrants, &write_grant, fields(json!({ "revokedAt": now_ms() }))))
+                .unwrap();
+        }))
+    });
+    error(
+        remote(
+            "doc_write",
+            json!({ "id": page["id"], "markdown": "Revoked pending cloud edit", "expectedRevision": page["revision"] }),
+            "write-token",
+        ),
+        "forbidden",
+        "OAuth grant does not allow this document operation",
+    );
+    assert_eq!(f.read(&page["id"])["revision"], page["revision"]);
 }
 
 // TS: hub/convex/knowledgeTransport.test.ts:573, including the docs.update font controls.
@@ -793,8 +896,14 @@ fn device_grant_and_caller_refusals_precede_missing_document_and_keep_oauth_boun
     );
     for action in ["doc_write", "doc_restore"] {
         let a = json!({ "id": page["id"], "markdown": "Denied", "revision": 1, "expectedRevision": 1 });
-        let req =
-            Request { token_hash: &f.key, agent: AGENT, action, args: &a, grant_token_hash: Some("revoked-grant") };
+        let req = Request {
+            token_hash: &f.key,
+            agent: AGENT,
+            action,
+            args: &a,
+            grant_token_hash: Some("revoked-grant"),
+            mcp_token_hash: None,
+        };
         error(call(&ActionCtx::new(&f.w.app, Some(&nobody)), &req), "forbidden", REVOKED_CONNECTION);
     }
 }
@@ -856,6 +965,7 @@ fn knowledge_restore_public_dispatch_uses_restore_context_and_keeps_doc_read() {
             action: "knowledge_restore",
             args: &args,
             grant_token_hash: None,
+            mcp_token_hash: None,
         };
         assert_eq!(call(&ctx, &req).unwrap_err().to_string(), message);
     }
@@ -866,6 +976,7 @@ fn knowledge_restore_public_dispatch_uses_restore_context_and_keeps_doc_read() {
         action: "knowledge_restore",
         args: &args,
         grant_token_hash: Some("revoked"),
+        mcp_token_hash: None,
     };
     assert_eq!(call(&ctx, &req).unwrap_err().to_string(), REVOKED_CONNECTION);
 }
@@ -1074,6 +1185,7 @@ fn exports_include_owned_metadata_and_only_canonicalize_media_and_link_destinati
                     action: "knowledge_export",
                     args: &json!({}),
                     grant_token_hash: None,
+                    mcp_token_hash: None,
                 },
                 AGENT,
                 &id,
@@ -1431,6 +1543,7 @@ fn exports_filter_hidden_foreign_archived_links_and_refuse_attachment_and_link_o
                 action: "knowledge_export",
                 args: &json!({}),
                 grant_token_hash: None,
+                mcp_token_hash: None,
             },
             &me,
         ),
@@ -1503,6 +1616,7 @@ async fn private_file_info_signs_actual_device_and_run_context_and_downloads_rea
                     action: "knowledge_export",
                     args: &json!({}),
                     grant_token_hash: grant,
+                    mcp_token_hash: None,
                 },
                 agent,
                 id,
@@ -1607,6 +1721,7 @@ async fn private_file_info_signs_actual_device_and_run_context_and_downloads_rea
                     action: "knowledge_export",
                     args: &json!({}),
                     grant_token_hash: None,
+                    mcp_token_hash: None,
                 },
                 agent,
                 &private_id,

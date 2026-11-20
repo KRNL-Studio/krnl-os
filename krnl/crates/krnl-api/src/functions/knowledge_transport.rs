@@ -1,7 +1,8 @@
 //! hub/convex/knowledgeTransport.ts: rich document operations for a device's agents, which the
 //! agent dispatcher sends here (its `RICH` actions). Device keys can read live pages with their
-//! guards, write or restore revisions, import sources, export live pages and restore archives.
-//! OAuth callers remain explicitly unported.
+//! guards, write or restore revisions, import sources, export live pages and restore archives. A
+//! person's remote MCP connection (`mcp_token_hash`, server/handler.ts:345-347) does the same within
+//! its grant's scope, except restoring archives.
 
 use std::sync::OnceLock;
 
@@ -22,7 +23,7 @@ use super::knowledge::agent::doc_for;
 use super::knowledge::{
     export_page_for, import_document_for, page_for, safe_integer, ImportArgs, KnowledgeCaller, PageArgs,
 };
-use super::mcp_oauth::agent_grant_live;
+use super::mcp_oauth::{agent_grant_live, principal_for};
 use super::prosemirror::{initialize_document, unique_row};
 use super::str_of;
 use crate::access::{access, assert_can_at, Feature, Level, REVOKED_CONNECTION};
@@ -33,17 +34,23 @@ use crate::storage::StorageCredential;
 pub(crate) const RICH_ACTIONS: [&str; 6] =
     ["doc_read", "doc_write", "doc_restore", "knowledge_import", "knowledge_export", "knowledge_restore"];
 
+/// TS: knowledgeTransport.ts:33 writes
+const WRITES: [&str; 4] = ["doc_write", "doc_restore", "knowledge_import", "knowledge_restore"];
+
 fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)
 }
 
-/// One call, as the dispatcher sends it (TS `RequestArgs` for a device key).
+/// One call (TS `RequestArgs`): a device key's, as the dispatcher sends it, or a person's remote MCP
+/// connection's, `{ mcpTokenHash, action, args }` (server/handler.ts:346). TS leaves `tokenHash` and
+/// `agent` undefined for a person; here they are empty.
 pub(crate) struct Request<'a> {
     pub token_hash: &'a str,
     pub agent: &'a str,
     pub action: &'a str,
     pub args: &'a Value,
     pub grant_token_hash: Option<&'a str>,
+    pub mcp_token_hash: Option<&'a str>,
 }
 
 /// TS: knowledgeTransport.ts:34 object
@@ -205,10 +212,24 @@ fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
 }
 
 /// The caller, read-only: None when the name has never called before. TS: knowledgeTransport.ts:128
-/// member, for a device key.
+/// member
 fn member(ctx: &Ctx, r: &Read, req: &Request, record: Option<&Write>) -> AppResult<Option<Doc>> {
     if !RICH_ACTIONS.contains(&req.action) {
         return Err(bad("Unknown document operation"));
+    }
+    // TS: knowledgeTransport.ts:130-142, a person's remote MCP connection, checked in every transaction.
+    if let Some(mcp_token_hash) = req.mcp_token_hash {
+        if mcp_token_hash.is_empty()
+            || !req.token_hash.is_empty()
+            || !req.agent.is_empty()
+            || req.action == "knowledge_restore"
+        {
+            return Err(AppError::app("forbidden", "This operation is unavailable to cloud clients"));
+        }
+        return match principal_for(ctx.app, r, mcp_token_hash)? {
+            Some(p) if !(WRITES.contains(&req.action) && p.scope != "write") => Ok(Some(p.member)),
+            _ => Err(AppError::app("forbidden", "The connection does not allow this operation")),
+        };
     }
     if req.token_hash.is_empty() {
         return Err(AppError::app("unauthorized", "A device key is required"));
@@ -330,8 +351,9 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     if format != "markdown" && format != "blocks" {
         return Err(bad("format must be markdown or blocks"));
     }
-    let live =
-        read_document(ctx, json!({ "docId": doc["_id"], "tokenHash": req.token_hash, "agent": str_of(&me, "name") }))?;
+    let mut read = json!({ "docId": doc["_id"] });
+    read.as_object_mut().unwrap().extend(auth(req, &me));
+    let live = read_document(ctx, read)?;
     let mut out = json!({
         "id": live["doc"]["_id"],
         "title": live["doc"]["title"],
@@ -393,11 +415,23 @@ fn export_context(
 
 // TS: hub/convex/knowledgeTransport.ts:149 caller. Source auth omits grantTokenHash.
 fn caller(req: &Request, me: &Doc) -> KnowledgeCaller {
-    KnowledgeCaller {
-        token_hash: Some(req.token_hash.into()),
-        agent: Some(str_of(me, "name").into()),
-        ..Default::default()
+    match req.mcp_token_hash.filter(|hash| !hash.is_empty()) {
+        Some(hash) => KnowledgeCaller { mcp_token_hash: Some(hash.into()), ..Default::default() },
+        None => KnowledgeCaller {
+            token_hash: Some(req.token_hash.into()),
+            agent: Some(str_of(me, "name").into()),
+            ..Default::default()
+        },
     }
+}
+
+/// `...auth`: the caller's fields as an internal call takes them, only those it has.
+fn auth(req: &Request, me: &Doc) -> Map<String, Value> {
+    let c = caller(req, me);
+    [("tokenHash", c.token_hash), ("agent", c.agent), ("mcpTokenHash", c.mcp_token_hash)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), json!(value?))))
+        .collect()
 }
 
 // TS: hub/convex/knowledgeTransport.ts:343-367 knowledge_import.
@@ -492,22 +526,34 @@ fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> 
 }
 
 /// TS: hub/convex/knowledgeTransport.ts:397-406 fileInfo. This query is never a public function. Its
-/// arguments are the caller's alone (`callerArgs`, :17), so the connection grant is not checked here;
-/// the file's credential still carries it, as the action's root credential does.
+/// arguments are the caller's alone (`callerArgs`, :17, `...auth` at :373), so the connection grant is
+/// not checked here; the file's credential still carries it, as the action's root credential does.
 fn file_info(ctx: &Ctx, r: &Read, req: &Request, agent: &str, storage_id: &str) -> AppResult<Value> {
     super::args::id_arg(storage_id, Table::Storage, "storageId")?;
     let file_ctx = Ctx::new(ctx.app, ctx.identity);
     let args = json!({});
-    let caller =
-        Request { token_hash: req.token_hash, agent, action: "knowledge_export", args: &args, grant_token_hash: None };
+    let person = req.mcp_token_hash.filter(|hash| !hash.is_empty());
+    let caller = Request {
+        token_hash: if person.is_some() { "" } else { req.token_hash },
+        agent: if person.is_some() { "" } else { agent },
+        action: "knowledge_export",
+        args: &args,
+        grant_token_hash: None,
+        mcp_token_hash: person,
+    };
     let me = member(&file_ctx, r, &caller, None)?
         .ok_or_else(|| AppError::app("unauthorized", "Check in before reading files"))?;
-    let file_ctx = file_ctx.with_credential(StorageCredential {
-        token_hash: req.token_hash.to_owned(),
-        agent: str_of(&me, "name").to_owned(),
-        mcp: false,
-        grant: req.grant_token_hash.map(str::to_owned),
-    });
+    let credential = match person {
+        // The credential server/handler.ts:344 gives a person's call.
+        Some(hash) => StorageCredential { token_hash: hash.to_owned(), agent: String::new(), mcp: true, grant: None },
+        None => StorageCredential {
+            token_hash: req.token_hash.to_owned(),
+            agent: str_of(&me, "name").to_owned(),
+            mcp: false,
+            grant: req.grant_token_hash.map(str::to_owned),
+        },
+    };
+    let file_ctx = file_ctx.with_credential(credential);
     Ok(super::files_access::read_file_for(&file_ctx, r, &me, storage_id)?.into_inner())
 }
 
@@ -604,8 +650,7 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
     };
     let id = str_of(doc, "_id");
     content["docId"] = json!(id);
-    content["tokenHash"] = json!(req.token_hash);
-    content["agent"] = json!(str_of(&c.me, "name"));
+    content.as_object_mut().unwrap().extend(auth(req, &c.me));
     if let Some(grant) = req.grant_token_hash {
         content["grantTokenHash"] = json!(grant);
     }

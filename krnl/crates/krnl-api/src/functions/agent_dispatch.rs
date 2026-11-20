@@ -258,6 +258,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             action,
             args: d.args,
             grant_token_hash: d.grant_token_hash,
+            mcp_token_hash: None,
         };
         return Ok(match knowledge_transport::call(&ctx, &req) {
             Ok(v) => Reply::Result(v),
@@ -572,10 +573,24 @@ impl Connections {
 impl Connections {
     /// A person's tool call through their own connection. TS: handler.ts:343-356
     async fn person(&self, token_hash: &str, action: &str, args: Map<String, Value>) -> Result<Value, CallError> {
-        // The knowledge transport, the Sheets import and the docs tools take no OAuth token in the core yet.
         if ["doc_read", "doc_write", "doc_restore", "knowledge_import", "knowledge_export"].contains(&action) {
-            return Err(person_error(AppError::Unported("knowledgeTransport:call with an OAuth token")));
+            let (token_hash, action) = (token_hash.to_owned(), action.to_owned());
+            return self
+                .person_action(move |ctx| {
+                    let args = Value::Object(args);
+                    let req = knowledge_transport::Request {
+                        token_hash: "",
+                        agent: "",
+                        action: &action,
+                        args: &args,
+                        grant_token_hash: None,
+                        mcp_token_hash: Some(&token_hash),
+                    };
+                    knowledge_transport::call(ctx, &req)
+                })
+                .await;
         }
+        // The Sheets import and the docs tools take no OAuth token in the core yet.
         if action == "db_import_sheet" {
             return Err(person_error(AppError::Unported("databaseSheets:call")));
         }
@@ -644,6 +659,28 @@ impl Connections {
         match ran {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(e)) => Err(person_error(crate::rpc::app_error(e))),
+            Err(e) => {
+                tracing::error!("MCP: a person's call panicked: {e}");
+                Err(CallError { code: None, message: SERVER_ERROR.into() })
+            }
+        }
+    }
+
+    /// An internal action run for a person's call (`runAction(root, ...)` in handler.ts:343-349), off the
+    /// async threads. Its queries and mutations run as no one, as today's internal functions run.
+    async fn person_action(
+        &self,
+        f: impl FnOnce(&ActionCtx) -> krnl_core::AppResult<Value> + Send + 'static,
+    ) -> Result<Value, CallError> {
+        let app = self.agents.app.clone();
+        let ran = tokio::task::spawn_blocking(move || {
+            let nobody = nobody();
+            f(&ActionCtx::new(&app, Some(&nobody)))
+        })
+        .await;
+        match ran {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(person_error(e)),
             Err(e) => {
                 tracing::error!("MCP: a person's call panicked: {e}");
                 Err(CallError { code: None, message: SERVER_ERROR.into() })

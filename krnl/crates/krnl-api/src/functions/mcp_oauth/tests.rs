@@ -1851,8 +1851,8 @@ async fn person_tool(w: &World, tokens: &Value, name: &str, args: Value) -> Valu
 
 // The lane's end state: on an app given its loopback address as the desktop gives it, a client registers,
 // the person consents, the client exchanges the code and refreshes, and its tools read and write as the
-// person within the grant. TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no doc_read,
-// doc_write or db_import_sheet, which go through the knowledge transport and Sheets).
+// person within the grant. TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no
+// db_import_sheet, which goes through Sheets). The page steps are the test after this one.
 #[tokio::test]
 async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_within_the_grant() {
     use crate::functions::agent_dispatch::serve_mcp;
@@ -1949,6 +1949,125 @@ async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_
     let res = serve_mcp(w.app.clone(), mcp_rpc(write["access_token"].as_str().unwrap(), "tools/list", json!({}))).await;
     assert_eq!(res.status(), 401);
     assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("kind", json!("agent"))]).is_none());
+}
+
+/// `who`'s consent for `scope` at the address `port` serves, and the tokens its code is exchanged for there
+/// over the socket. TS: mcpIntegration.test.ts:154-175
+async fn connected_over(w: &World, port: u16, who: &Identity, ws: &str, client_id: &str, scope: &str) -> Value {
+    let resource = w.app.mcp.resource().unwrap();
+    let request = json!({ "clientId": client_id, "redirectUri": REDIRECT, "resource": resource,
+        "challenge": challenge_of(VERIFIER), "responseType": "code", "challengeMethod": "S256",
+        "requestedScope": "write", "workspaceId": ws, "scope": scope });
+    let code = w.ui_as(who, "mcpOAuth:consent", request).unwrap()["code"].as_str().unwrap().to_owned();
+    let form = format!(
+        "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&resource={resource}&code_verifier={VERIFIER}"
+    );
+    let form_type = [("content-type", "application/x-www-form-urlencoded")];
+    let (status, tokens) = crate::pair::tests::send(port, "POST", "/api/mcp/token", &form_type, &form).await;
+    assert_eq!(status, 200, "{tokens}");
+    tokens
+}
+
+/// `person_tool` over the socket, as a 2025-06-18 client that takes only JSON sends it.
+async fn person_tool_over(port: u16, tokens: &Value, name: &str, args: Value) -> Value {
+    let bearer = format!("Bearer {}", tokens["access_token"].as_str().unwrap());
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("accept", "application/json"),
+        ("content-type", "application/json"),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let body =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    let (status, body) = crate::pair::tests::send(port, "POST", "/api/mcp", &headers, &body.to_string()).await;
+    assert!([200, 403].contains(&status), "{name}: {status} {body}");
+    if body.get("error").is_some() {
+        return json!({ "error": body["error"] });
+    }
+    if body["result"]["isError"] == true {
+        return json!({ "denied": true });
+    }
+    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+// TS: mcpIntegration.test.ts:62-120 (the guest, its project grant and the pages) and the page steps at
+// :217-247 and :277-286, over a socket to a core served as the desktop serves it: a read connection reads a
+// page and cannot write it, under either name; a write connection edits with the current guards and is
+// refused a stale one; neither opens a page hidden from the person or in another workspace; and once the
+// person's access drops to view, they still read but no longer write.
+#[tokio::test]
+async fn at_the_desktops_address_a_persons_connection_reads_and_writes_pages_within_its_grant() {
+    let w = World::new("oauth-pages");
+    let s = w.studio("Allowed workspace");
+    let other = w.studio("Other workspace");
+    let project = w.project(&s, "Shared project");
+    let guest = Identity { token_identifier: "local|mcpguest".into(), name: "McpGuest".into(), email: String::new() };
+    let user = w.put(Table::Users, json!({ "tokenIdentifier": guest.token_identifier, "name": "McpGuest" }));
+    let guest_id = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "human", "userId": user, "name": "McpGuest", "role": "guest" }),
+    );
+    let perms =
+        |docs: &str| json!({ "chat": "none", "issues": "view", "docs": docs, "boards": "view", "agents": "none" });
+    let permission = w.put(
+        Table::Grants,
+        json!({ "workspaceId": s.ws, "memberId": guest_id, "projectId": project, "perms": perms("edit") }),
+    );
+    let restricted = w.put(
+        Table::Folders,
+        json!({ "workspaceId": s.ws, "projectId": project, "name": "Private", "order": 1, "restrictedTo": [s.owner] }),
+    );
+    let visible = w.ui("docs:create", json!({ "workspaceId": s.ws, "projectId": project, "title": "Visible page" }));
+    let hidden = w.ui(
+        "docs:create",
+        json!({ "workspaceId": s.ws, "projectId": project, "folderId": restricted, "title": "Hidden page" }),
+    );
+    let elsewhere = w.ui("docs:create", json!({ "workspaceId": other.ws, "title": "Other page" }));
+    // finishAllScheduledFunctions: a new page's first content is written in the background.
+    for action in crate::scheduler::run_due(&w.app, now_ms() + 1.0).unwrap().actions {
+        action.join().unwrap();
+    }
+    for (doc, markdown) in [(&visible, "Initial content"), (&hidden, "Private content"), (&elsewhere, "Other content")]
+    {
+        w.ui("docs:write", json!({ "docId": doc, "markdown": markdown, "mode": "append" }));
+    }
+    let listener = crate::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_, task) = crate::pair::tests::desktop_core(w.app.clone(), listener);
+    let register = json!({ "client_name": "Synthetic cloud client", "redirect_uris": [REDIRECT],
+        "token_endpoint_auth_method": "none" });
+    let json_type = [("content-type", "application/json")];
+    let (status, client) =
+        crate::pair::tests::send(port, "POST", "/api/mcp/register", &json_type, &register.to_string()).await;
+    assert_eq!(status, 201, "{client}");
+    let client_id = client["client_id"].as_str().unwrap();
+    let read = connected_over(&w, port, &guest, &s.ws, client_id, "read").await;
+    let write = connected_over(&w, port, &guest, &s.ws, client_id, "write").await;
+    let denied = json!({ "denied": true });
+
+    let append = |markdown: &str, id: &Value| json!({ "id": id, "markdown": markdown, "mode": "append" });
+    assert!(person_tool_over(port, &read, "doc_write", append("denied", &visible)).await.get("error").is_some());
+    let live = person_tool_over(port, &read, "doc_read", json!({ "id": visible })).await;
+    // The old name still reaches the same tool, with the same limits: a read grant cannot write through it.
+    assert_eq!(person_tool_over(port, &read, "atlas_doc_read", json!({ "id": visible })).await, live);
+    assert!(person_tool_over(port, &read, "atlas_doc_write", append("denied", &visible)).await.get("error").is_some());
+    assert!(live["markdown"].as_str().unwrap().contains("Initial content"), "{live}");
+    assert_eq!(person_tool_over(port, &read, "doc_read", json!({ "id": hidden })).await, denied);
+    assert_eq!(person_tool_over(port, &write, "doc_write", append("denied", &hidden)).await, denied);
+    assert_eq!(person_tool_over(port, &read, "doc_read", json!({ "id": elsewhere })).await, denied);
+    let guarded = |markdown: &str| {
+        json!({ "id": visible, "markdown": markdown, "expectedRevision": live["revision"],
+                "baseVersion": live["baseVersion"] })
+    };
+    let edited = person_tool_over(port, &write, "doc_write", guarded("Approved remote edit")).await;
+    assert!(edited["revision"].as_f64().unwrap() > live["revision"].as_f64().unwrap(), "{edited}");
+    assert_eq!(person_tool_over(port, &write, "doc_write", guarded("Stale overwrite")).await, denied);
+
+    w.patch(Table::Grants, &permission, json!({ "perms": perms("view") }));
+    assert_eq!(person_tool_over(port, &write, "doc_write", append("After permission removal", &visible)).await, denied);
+    let after = person_tool_over(port, &read, "doc_read", json!({ "id": visible })).await;
+    assert!(after["markdown"].as_str().unwrap().contains("Approved remote edit"), "{after}");
+    task.abort();
 }
 
 // TS: agentApi.ts:3155-3165 remoteMember, in its order.
