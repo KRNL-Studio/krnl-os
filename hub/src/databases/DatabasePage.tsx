@@ -38,7 +38,7 @@ import { cellMembers } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
-import { TemplateMenu } from './Templates';
+import { TemplateMenu, TemplatesSubmenu, type TemplateActions } from './Templates';
 import { Forms, WatchDatabase } from './Forms';
 import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
@@ -827,6 +827,7 @@ export function DatabaseView({
   const filtersOn = !!config.filters || !!search;
   const newRow = useNewRow(databaseId, add, setLastBatch);
   const phone = useIsMobile();
+  const templateActions = useRef<TemplateActions>(null);
   const draftRemoves = draft ? removedBySave(draft) : [];
   return (
     <>
@@ -894,6 +895,7 @@ export function DatabaseView({
                 <>
                   <DropdownMenuItem onClick={() => setAction('properties')}>Properties</DropdownMenuItem>
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
+                  <TemplatesSubmenu database={data.database} actions={templateActions} />
                 </>
               )}
               {lastBatch && (
@@ -958,7 +960,9 @@ export function DatabaseView({
           matched={matched}
           totalRows={data.database.rowCount}
           trailing={
-            data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
+            data.canEdit && !embedded ? (
+              <TemplateMenu ref={templateActions} database={data.database} added={setLastBatch} />
+            ) : undefined
           }
         />
         {data.canEdit && !embedded && (

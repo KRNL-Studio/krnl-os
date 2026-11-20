@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState } from 'react';
+import { lazy, Suspense, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref, type RefObject } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -24,10 +24,73 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubTrigger,
+  DropdownMenuSubContent,
 } from '@/components/ui/dropdown-menu';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
-export function TemplateMenu({ database, added }: { database: Doc<'databases'>; added: (batch: string) => void }) {
+
+/** What the database's actions menu reaches in TemplateMenu: a new row from a template, and the Templates sheet. */
+export type TemplateActions = { create: (template?: string) => void; manage: () => void };
+
+/** The template chooser: a blank row, a row from each template, and Manage templates. */
+function TemplateChoices({ database, actions }: { database: Doc<'databases'>; actions: TemplateActions }) {
+  const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
+  return (
+    <>
+      <DropdownMenuItem onClick={() => actions.create('')}>Blank row</DropdownMenuItem>
+      {templates?.map((t) => (
+        <DropdownMenuItem key={t._id} onClick={() => actions.create(t.name)}>
+          {t.name}
+          {database.defaultTemplateId === t._id ? ' · Default' : ''}
+        </DropdownMenuItem>
+      ))}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onClick={actions.manage}>Manage templates</DropdownMenuItem>
+    </>
+  );
+}
+
+// The toolbar's end (New and the template chooser) gives its room to search below 640px (tableViews.css).
+const narrowToolbar = '(max-width: 639px)';
+function useNarrowToolbar() {
+  return useSyncExternalStore(
+    (change) => {
+      const query = window.matchMedia(narrowToolbar);
+      query.addEventListener('change', change);
+      return () => query.removeEventListener('change', change);
+    },
+    () => window.matchMedia(narrowToolbar).matches,
+  );
+}
+
+/** Where the toolbar hides the template chooser, the database's actions menu holds the same chooser as Templates. */
+export function TemplatesSubmenu({ database, actions }: { database: Doc<'databases'>; actions: RefObject<TemplateActions | null> }) {
+  const narrow = useNarrowToolbar();
+  if (!narrow) return null;
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger>Templates</DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="min-w-56">
+        <TemplateChoices
+          database={database}
+          actions={{ create: (template) => actions.current?.create(template), manage: () => actions.current?.manage() }}
+        />
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  );
+}
+
+export function TemplateMenu({
+  database,
+  added,
+  ref,
+}: {
+  database: Doc<'databases'>;
+  added: (batch: string) => void;
+  ref?: Ref<TemplateActions>;
+}) {
   const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
   const add = useMutation(api.databases.rowsAdd);
   const save = useMutation(api.databaseTemplates.save);
@@ -60,6 +123,7 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
     });
   };
   const [doomed, setDoomed] = useState<Doc<'databaseTemplates'> | null>(null);
+  useImperativeHandle(ref, () => ({ create, manage: () => setManaging(true) }));
   return (
     <>
       <Button size="sm" disabled={creating} onClick={() => create()}>
@@ -70,15 +134,7 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
           <ChevronDown />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-56">
-          <DropdownMenuItem onClick={() => create('')}>Blank row</DropdownMenuItem>
-          {templates?.map((t) => (
-            <DropdownMenuItem key={t._id} onClick={() => create(t.name)}>
-              {t.name}
-              {database.defaultTemplateId === t._id ? ' · Default' : ''}
-            </DropdownMenuItem>
-          ))}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setManaging(true)}>Manage templates</DropdownMenuItem>
+          <TemplateChoices database={database} actions={{ create, manage: () => setManaging(true) }} />
         </DropdownMenuContent>
       </DropdownMenu>
       <Sheet open={managing} onOpenChange={setManaging}>
