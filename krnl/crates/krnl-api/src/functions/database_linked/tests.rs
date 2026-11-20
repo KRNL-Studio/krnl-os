@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::functions::database_computed::sync_stored_computed;
-use crate::functions::database_subitems::set_parent_for;
 use crate::functions::docs_node;
 use crate::functions::world::{person, World};
 use crate::rpc::ActionCtx;
@@ -89,18 +88,11 @@ impl Fixture {
         self.w.ok(&self.w.owner, "databases:prepareView", json!({"databaseId":self.db,"request":config}));
     }
     fn nest(&self, ids: &Value) {
-        self.transaction(|ctx, w| {
-            let me = w.get(Table::Members, &self.w.me)?.unwrap();
-            set_parent_for(
-                ctx,
-                w,
-                &me,
-                &self.db,
-                ids[1].as_str().unwrap(),
-                Some(ids[0].as_str().unwrap()),
-                "linked-parent",
-            )
-        });
+        self.w.ok(
+            &self.w.owner,
+            "databaseSubitems:setParent",
+            json!({"databaseId":self.db,"rowId":ids[1],"parentId":ids[0]}),
+        );
     }
 }
 
@@ -139,9 +131,8 @@ fn a_page_never_stores_a_linked_database_name_or_url() {
     assert_eq!(stored["blocks"][0]["props"]["databaseName"], "");
 }
 
-// TS: hub/convex/databaseLinked.test.ts:30. Agent reads, Markdown round trip, export and local
-// query answers. knowledgeTransport:call still has no doc_write port, so the guarded Markdown
-// replacement uses the human docs:write action. No agent-write transport is asserted here.
+// TS: hub/convex/databaseLinked.test.ts:30. Agent reads, the agent's guarded Markdown write,
+// export and local query answers.
 #[test]
 fn linked_reads_use_local_settings_without_changing_source_settings() {
     let f = fixture("linked-settings");
@@ -185,7 +176,7 @@ fn linked_reads_use_local_settings_without_changing_source_settings() {
     assert_eq!(blocks[0]["props"]["databaseId"], f.db);
     assert_eq!(blocks[0]["props"]["viewId"], f.view);
     assert!(document_markdown(&node).unwrap().contains(&f.db));
-    f.w.ok(&f.w.owner, "docs:write", json!({"docId":f.doc,"markdown":markdown,"expectedRevision":current["revision"]}));
+    http("doc_write", json!({"id":f.doc,"markdown":markdown,"expectedRevision":current["revision"]}));
     let exported = f.w.ok(&f.w.owner, "knowledge:exportPage", json!({"docId":f.doc}));
     assert_eq!(exported["blocks"][0]["type"], "databaseView");
     assert_eq!(exported["blocks"][0]["props"]["databaseId"], f.db);
@@ -278,7 +269,7 @@ fn open_refuses_null_config() {
     assert_eq!(f.open(Value::Null), json!({"status":"invalid_config"}));
 }
 
-// TS: hub/convex/databasePersonal.test.ts:6. Only databaseLinked picker/open answers are in this
+// TS: hub/convex/databasePersonal.test.ts:5. Only databaseLinked picker/open answers are in this
 // unit. Personal-view administration/export assertions belong to their modules. The owner
 // writes a personal linked view before the other reader opens it, as the TS does.
 #[test]
@@ -308,8 +299,7 @@ fn personal_views_are_creator_only_in_picker_and_open() {
 }
 
 // TS: hub/convex/databaseCombined.test.ts:6. All linked open answers and the write that prepares
-// local computed keys. set_parent_for is the existing helper behind the still unregistered
-// setParent mutation. Other API refusals at the end of the TS test are outside this unit.
+// local computed keys. Other API refusals at the end of the TS test are outside this unit.
 #[test]
 fn linked_nested_pages_hydrate_relations_errors_and_local_computed_keys() {
     let f = fixture("linked-combined");
@@ -679,7 +669,7 @@ fn docs_node_describes_nested_links_projects_and_hidden_or_missing_views() {
     assert_eq!(props["url"], "");
 }
 
-// TS: databaseValues.ts:393, databases.ts:890 and databaseRelations.ts:365. A null stored config
+// TS: hub/convex/lib/databaseValues.ts:392, databases.ts:890 and lib/databaseRelations.ts:365. A null stored config
 // throws in both schema-sync callers. Their transactions must roll back any preceding work.
 #[test]
 fn database_values_null_config_fails_schema_sync_and_paired_removal() {
