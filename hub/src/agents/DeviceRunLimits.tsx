@@ -3,12 +3,13 @@ import { useMutation } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { toast } from 'sonner';
 import { formatDistanceToNowStrict } from 'date-fns';
+import { ChevronRight } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { rowAction } from '@/lib/labels';
@@ -59,8 +60,8 @@ function HeldRuns({ device }: { device: Device }) {
     <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
     <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
     {held.unreadable && <p className="text-destructive">More runs are held here than KRNL OS reads at once, so this device reaches nothing restricted until they are released.</p>}
-    <ul className="space-y-1">
-      {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 rounded-md border p-2">
+    <ul className="divide-y divide-border/70">
+      {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 py-2">
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{r.agent}</span>
           <span className="block text-muted-foreground">
@@ -106,8 +107,11 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
     if (!yes) setOverrides((prev) => { const next = { ...prev }; delete next[id]; return next; });
     if (!yes) setLevels((prev) => { const next = { ...prev }; delete next[id]; return next; });
   };
-  return <details className="border-t border-border/70 px-3 py-3">
-    <summary className="cursor-pointer text-base font-medium" aria-label={rowAction('Who can start runs', device.label)}>Who can start runs</summary>
+  return <details className="group border-t border-border/70 px-3 py-3">
+    <summary className="flex cursor-pointer items-center gap-1.5 text-base font-medium" aria-label={rowAction('Who can start runs', device.label)}>
+      <ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" aria-hidden />
+      Who can start runs
+    </summary>
     <form className="mt-3 space-y-3" onSubmit={async (e) => {
       e.preventDefault();
       setSaving(true);
@@ -135,17 +139,17 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
         <p className="mb-2 text-xs text-muted-foreground">At chat only, someone's runs here have the KRNL OS tools and nothing else: no shell, and no files on this device. At edit, they also get a shell and can change files in your projects folder, working as your user account, so they could read your files, this device's KRNL OS key and your browser's sign-ins. Only let people edit whom you would hand this machine to.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
-        {people.map(({ member: person }) => {
+        {people.length > 0 && <ul className="divide-y divide-border/70 border-y border-border/70">{people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);
           const value = overrides[person._id];
           const usage = device.usage.find((u) => u.memberId === person._id)?.access;
-          return <div key={person._id} className="space-y-2 rounded-md border p-2">
+          return <li key={person._id} className="space-y-2 py-2">
             <label className="flex min-h-8 items-center gap-2 text-base">
-              <Checkbox checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} aria-label={`${person.name} on ${device.label}`} />
+              <Checkbox className="max-md:size-6" checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} aria-label={`${person.name} on ${device.label}`} />
               <span className="min-w-0 break-words">{person.name}</span>
             </label>
             {checked && <>
-              <NativeSelect className="w-full" aria-label={`Run limit for ${person.name} on ${device.label}`} value={value === undefined ? 'default' : value === 'unlimited' ? 'unlimited' : 'custom'}
+              <OptionSelect className="w-full" aria-label={`Run limit for ${person.name} on ${device.label}`} value={value === undefined ? 'default' : value === 'unlimited' ? 'unlimited' : 'custom'}
                 onChange={(mode) => setOverrides((prev) => { const next = { ...prev }; if (mode === 'default') delete next[person._id]; else next[person._id] = mode === 'unlimited' ? 'unlimited' : daily; return next; })}
                 options={[{ value: 'default', label: `Default (${daily} per day)` }, { value: 'custom', label: 'Custom daily limit' }, { value: 'unlimited', label: 'Unlimited' }]} />
               {value !== undefined && value !== 'unlimited' && <Input type="number" min={0} step={1} required value={value} aria-label={`Custom daily limit for ${person.name} on ${device.label}`}
@@ -153,15 +157,15 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
               {usage && <p className="text-xs text-muted-foreground">{usageText(usage)} today (rolling 24 hours)</p>}
               <PersonLevels name={person.name} device={device.label} agents={agentsHere} value={levelOf(person._id)} onChange={(next) => setLevels((prev) => ({ ...prev, [person._id]: next }))} />
             </>}
-          </div>;
-        })}
+          </li>;
+        })}</ul>}
       </fieldset>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Who can message your running sessions</legend>
         <p className="mb-2 text-xs text-muted-foreground">Your messages, and your own agents', reach a Claude Code session running on {device.label} as soon as they are sent, when they are meant for it. A session works as you, so someone else's message could steer it. Messages from anyone not ticked here wait in its inbox until it checks in.</p>
         {people.map(({ member: person }) => (
           <label key={person._id} className="flex min-h-8 items-center gap-2 text-base">
-            <Checkbox checked={push.includes(person._id)} onCheckedChange={(yes) => setPush((ids) => (yes ? [...ids, person._id] : ids.filter((x) => x !== person._id)))} aria-label={`${person.name} can message your running sessions on ${device.label}`} />
+            <Checkbox className="max-md:size-6" checked={push.includes(person._id)} onCheckedChange={(yes) => setPush((ids) => (yes ? [...ids, person._id] : ids.filter((x) => x !== person._id)))} aria-label={`${person.name} can message your running sessions on ${device.label}`} />
             <span className="min-w-0 break-words">{person.name}</span>
           </label>
         ))}
@@ -179,12 +183,12 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
 /** A person's level on a device, and per agent when it has more than one: Default follows their level. */
 function PersonLevels({ name, device, agents, value, onChange }: { name: string; device: string; agents: NonNullable<Device['agents']>; value: PersonLevel; onChange: (next: PersonLevel) => void }) {
   return <>
-    <NativeSelect className="w-full" aria-label={`Level for ${name} on ${device}`} value={value.level} onChange={(level) => onChange({ ...value, level: level as Level })} options={LEVELS} />
+    <OptionSelect className="w-full" aria-label={`Level for ${name} on ${device}`} value={value.level} onChange={(level) => onChange({ ...value, level: level as Level })} options={LEVELS} />
     {agents.length > 1 && <div className="space-y-1">
       {agents.map((a) => (
-        <label key={a.agentId} className="flex min-h-8 items-center gap-2 text-xs">
+        <div key={a.agentId} className="flex min-h-8 items-center gap-2 text-xs">
           <span className="min-w-0 flex-1 truncate">{a.name}</span>
-          <NativeSelect aria-label={`${name}'s level for ${a.name}`} value={value.agents[a.agentId] ?? 'default'}
+          <OptionSelect aria-label={`${name}'s level for ${a.name}`} value={value.agents[a.agentId] ?? 'default'}
             onChange={(mode) => {
               const next = { ...value.agents };
               if (mode === 'default') delete next[a.agentId];
@@ -192,7 +196,7 @@ function PersonLevels({ name, device, agents, value, onChange }: { name: string;
               onChange({ ...value, agents: next });
             }}
             options={[{ value: 'default', label: `Default (${SHORT[value.level]})` }, { value: 'chat', label: 'Chat only' }, { value: 'edit', label: 'Edit' }]} />
-        </label>
+        </div>
       ))}
     </div>}
   </>;

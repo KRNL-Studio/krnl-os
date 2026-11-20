@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Kbd } from '@/components/ui/kbd';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
@@ -191,7 +191,7 @@ export function IssuesPage() {
             {selecting ? 'Done' : 'Select'}
           </Button>
         )}
-        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
+        {mobile && <OptionSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List

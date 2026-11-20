@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 
@@ -102,7 +102,7 @@ export function WorkQueue({
             <h3 className="font-medium">Add an issue</h3>
             <label className="block space-y-1">
               <span>Issue</span>
-              <NativeSelect
+              <OptionSelect
                 className="w-full"
                 aria-label="Queue issue"
                 value={selected?.issue._id ?? ''}
@@ -116,7 +116,7 @@ export function WorkQueue({
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block space-y-1">
                 <span>Worker</span>
-                <NativeSelect
+                <OptionSelect
                   className="w-full"
                   aria-label="Queue worker"
                   value={workerId}
@@ -126,7 +126,7 @@ export function WorkQueue({
               </label>
               <label className="block space-y-1">
                 <span>Human reviewer</span>
-                <NativeSelect
+                <OptionSelect
                   className="w-full"
                   aria-label="Queue reviewer"
                   value={reviewerId}

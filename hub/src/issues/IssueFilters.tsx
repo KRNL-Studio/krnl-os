@@ -19,7 +19,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { FolderFilter } from '@/folders/FolderUI';
 import type { FolderTree } from '@/folders/model';
 import { errorText } from '@/lib/errors';
@@ -306,7 +306,7 @@ function SortFields({ filters, set }: Pick<FilterProps, 'filters' | 'set'>) {
   const { sort } = filters;
   return (
     <div className="flex gap-2">
-      <NativeSelect
+      <OptionSelect
         className="min-w-0 flex-1"
         aria-label="Sort by"
         value={sort?.by ?? BOARD_ORDER}
@@ -316,7 +316,7 @@ function SortFields({ filters, set }: Pick<FilterProps, 'filters' | 'set'>) {
         options={SORT_CHOICES}
       />
       {sort && (
-        <NativeSelect
+        <OptionSelect
           className="min-w-0 flex-1"
           aria-label="Sort order"
           value={sort.dir}
@@ -580,7 +580,7 @@ export function FilterBar(p: FilterProps & { sortable: boolean }) {
   const { filters: f, set } = p;
   return (
     <>
-      <NativeSelect
+      <OptionSelect
         className="issue-assignee-filter"
         aria-label="Assignee filter"
         value={f.who}
@@ -674,7 +674,7 @@ function FilterSheetBody(p: FilterProps & { sortable: boolean }) {
   return (
     <div className="issue-filter-body flex flex-col gap-4">
       <Field label="Assignee">
-        <NativeSelect
+        <OptionSelect
           aria-label="Assignee filter"
           value={f.who}
           onChange={(who) => set({ who: who as Who })}

@@ -22,7 +22,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 
@@ -312,7 +312,7 @@ function RecordRound({
             </div>
             <div className="space-y-1">
               <Label htmlFor="review-verdict">Verdict</Label>
-              <NativeSelect
+              <OptionSelect
                 id="review-verdict"
                 className="w-full sm:w-56"
                 value={verdict}

@@ -13,7 +13,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { SelectionBar } from '@/components/SelectionBar';
 import { useWorkspace } from '@/shell/workspace';
 import { useFolders } from '@/folders/model';
@@ -284,7 +284,7 @@ function MoveTo({
         Move
       </PopoverTrigger>
       <PopoverContent align="start" className="grid w-72 max-w-[calc(100vw-2rem)] gap-2 p-2">
-        <NativeSelect
+        <OptionSelect
           aria-label="Project to move them to"
           value={target}
           onChange={(v) => {
@@ -294,7 +294,7 @@ function MoveTo({
           options={others.map((p) => ({ value: p.project._id, label: p.project.name }))}
         />
         {tree.flat.length > 0 && (
-          <NativeSelect
+          <OptionSelect
             aria-label="Folder"
             value={folder}
             onChange={setFolder}
