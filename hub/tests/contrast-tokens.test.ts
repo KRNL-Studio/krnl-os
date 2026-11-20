@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { coloursOf } from '../src/boards/useBoardPresence';
+import { TONE_TOKENS } from '../src/databases/presentation';
 
 /*
  * The colour tokens in src/index.css, measured. Every text colour must reach 4.5:1 on the grounds it is
@@ -142,6 +144,8 @@ const pairs: Pair[] = [
   ['destructive', 'card', TEXT, [['accent', 1]]],
   ...['backlog', 'todo', 'progress', 'review', 'done', 'blocked', 'info'].map((n): Pair => [`status-${n}-fg`, `status-${n}-bg`, TEXT]),
   ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
+  // An option's colour swatch (PropertyEditor) is its tone's ink: a graphic, 3:1 on the popover it is picked in.
+  ...Object.values(TONE_TOKENS).map(([, ink]): Pair => [ink.slice(2), 'popover', LINE]),
   // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.
   ...SURFACES.map((s): Pair => ['ring', s, LINE]),
   ...SURFACES.map((s): Pair => ['destructive', s, LINE]),
@@ -185,6 +189,20 @@ describe.each(['light', 'dark'] as const)('identity tints, %s mode', (theme) => 
       const r = (hi + 0.05) / (lo + 0.05);
       if (r < TEXT) failing.push(`${h}: ${r.toFixed(2)}`);
     }
+    expect(failing).toEqual([]);
+  });
+});
+
+// People on a board (src/boards/useBoardPresence.ts) wear white initials and a pointer with a white edge, the same
+// in both themes, on whichever colour they get.
+describe('people on a board', () => {
+  it('white reaches 4.5:1 on every colour a person can get', () => {
+    const colours = [...coloursOf(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']).values()];
+    const failing = colours.filter((c) => {
+      const [l, ch, h] = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(c)!.slice(1).map(Number);
+      return 1.05 / (oklchLuminance([l, ch, h]) + 0.05) < TEXT;
+    });
+    expect(new Set(colours).size).toBe(8);
     expect(failing).toEqual([]);
   });
 });
