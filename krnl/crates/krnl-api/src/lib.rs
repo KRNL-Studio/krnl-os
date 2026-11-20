@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{RawQuery, Request, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -367,6 +367,9 @@ fn content_type(path: &Path) -> &'static str {
 /// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
 /// shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
+    if req.extensions().get::<FromMcpPath>().is_some() {
+        return no_route();
+    }
     let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
     let path = req.uri().path();
     if path.starts_with("/api/") {
@@ -432,8 +435,56 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     next.run(req).await
 }
 
+// An MCP request routed to a different path still gets the API's fallback when no route matches.
+#[derive(Clone)]
+struct FromMcpPath;
+
+fn is_mcp_path(path: &str) -> bool {
+    path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
+}
+
+// TS: hub/server/handler.ts:244-250,307. The parsed pathname or the rewrite selects the route.
+// Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
+async fn route_mcp(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let raw = req.uri().path();
+    let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
+    url.set_path(raw);
+    let rewritten = req.uri().query().and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "__path")
+            .filter(|(_, path)| !path.is_empty())
+            .map(|(_, path)| {
+                let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
+                format!("{prefix}{path}")
+            })
+    });
+    let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    let mcp = is_mcp_path(path);
+    if !mcp && !is_mcp_path(raw) && !is_mcp_path(url.path()) {
+        return next.run(req).await;
+    }
+
+    if path != url.path() {
+        let path = path.to_owned();
+        url.set_path(&path);
+    }
+    let path = url.path();
+    if raw != path {
+        let mut parts = req.uri().clone().into_parts();
+        // Only the pathname changes here. The authorize endpoint handles its own query.
+        let target = req.uri().query().map_or_else(|| path.to_owned(), |query| format!("{path}?{query}"));
+        parts.path_and_query = Some(target.parse().expect("valid pathname and request query"));
+        *req.uri_mut() = Uri::from_parts(parts).expect("valid request URI with normalized pathname");
+    }
+    if mcp {
+        return app.mcp_route(req).await;
+    }
+    req.extensions_mut().insert(FromMcpPath);
+    next.run(req).await
+}
+
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route(native_auth::PATH, post(native_auth::reauthenticate))
@@ -455,8 +506,11 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui)
-        .layer(middleware::from_fn_with_state(app.clone(), local_only))
-        .with_state(app)
+        .with_state(app.clone());
+    Router::new()
+        .fallback_service(routes)
+        .layer(middleware::from_fn_with_state(app.clone(), route_mcp))
+        .layer(middleware::from_fn_with_state(app, local_only))
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's

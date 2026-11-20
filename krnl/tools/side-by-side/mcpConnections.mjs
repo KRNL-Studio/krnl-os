@@ -66,4 +66,7 @@ export default [
   endpoint('mcpOAuth:metadata', '/.well-known/oauth-protected-resource/api/mcp///'),
   endpoint('mcpOAuth:route', '/api/mcp/other'),
   endpoint('mcpOAuth:route', '/.well-known/oauth-authorization-server/other'),
+  endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=mcp%2Ftoken'),
+  endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=.well-known/oauth-authorization-server'),
+  endpoint('mcpOAuth:rewrite', '/api/mcp?__path=unknown'),
 ];
