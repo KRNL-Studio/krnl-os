@@ -2061,3 +2061,32 @@ fn a_persons_call_is_checked_against_its_connection_in_the_source_order() {
     let projects = read(&f.w, &hash, "projects", Value::Null).unwrap();
     assert_eq!(read(&f.w, &hash, "projects", json!({ "workspaceId": f.s.ws })).unwrap(), projects);
 }
+
+// TS: prosemirror.ts:47-60, a person's live connection: pages of its own workspace, edits only with write.
+#[test]
+fn a_persons_connection_opens_its_workspaces_pages_and_edits_them_only_with_write() {
+    use crate::functions::prosemirror::{document_access, DocumentCaller};
+    let c = human_grant("oauth-document-access");
+    let page = c.w.ui("docs:create", json!({ "workspaceId": c.s.ws, "title": "Visible page" }));
+    let other = c.w.studio("Other");
+    let foreign = c.w.ui("docs:create", json!({ "workspaceId": other.ws, "title": "Other page" }));
+    let ask = |id: &Value, edit: bool| {
+        let caller = DocumentCaller { mcp_token_hash: Some(c.token_hash.clone()), ..Default::default() };
+        let nobody = nobody();
+        let ctx = Ctx::new(&c.w.app, &nobody);
+        c.w.app
+            .store
+            .read(|r| {
+                Ok(document_access(&ctx, r, id.as_str().unwrap(), edit, &caller, None).map(|a| a.me["_id"].clone()))
+            })
+            .unwrap()
+    };
+    let denied = ("forbidden".to_owned(), "OAuth grant does not allow this document operation".to_owned());
+    assert_eq!(ask(&page, true).unwrap(), json!(c.s.owner));
+    assert_eq!(refusal(ask(&foreign, false)), denied);
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "scope": "read" }));
+    assert_eq!(ask(&page, false).unwrap(), json!(c.s.owner));
+    assert_eq!(refusal(ask(&page, true)), denied);
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "revokedAt": now_ms() }));
+    assert_eq!(refusal(ask(&page, false)), denied);
+}
