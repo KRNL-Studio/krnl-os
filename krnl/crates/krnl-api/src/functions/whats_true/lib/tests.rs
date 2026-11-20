@@ -122,6 +122,26 @@ fn remote_sends_one_command_and_reads_only_what_whats_true_answers() {
     assert_eq!(answered(&w, Err(Failure::Timeout)), Err(said("service_unreachable", messages::TIMED_OUT)));
 }
 
+// Not in TS (krnl/DECISIONS.md, "a what's true? link's origin is checked at every send"). An origin that is
+// not on this device's list is refused before anything is sent, token included.
+#[test]
+fn remote_refuses_an_origin_that_is_not_approved_before_sending_anything() {
+    let w = World::new("wt-remote-origin");
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = sent.clone();
+    w.app.outbound.route(Routes::new().on("", move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Response::of_json(200, &json!({ "ok": true, "data": {} })))
+    }));
+    for origin in
+        ["https://elsewhere.example", "http://true.krnl.studio", "https://true.krnl.studio/path", "https://127.0.0.1"]
+    {
+        let got = remote(&w.app, origin, "test-token", "docs.list", Map::new());
+        assert_eq!(data(got.err().unwrap()), said("origin_not_approved", messages::ORIGIN), "{origin}");
+    }
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 // TS: hub/convex/lib/whatsTrue.ts:197-205. A response whose body fails to arrive is invalid.
 #[test]
 fn remote_treats_body_read_failures_as_an_invalid_response() {

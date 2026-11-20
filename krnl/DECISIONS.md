@@ -4,6 +4,37 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a what's true? link's origin is checked at every send
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+On `main` the origin someone types is checked against the approved list when the link is made
+(`hub/convex/whatsTrue.ts:354`, `serviceOrigin`), and every later command goes to whatever origin the
+link row holds (`hub/convex/lib/whatsTrue.ts:181-192`). There the row can only have been written by that
+check. In the core a link row can also arrive from another device, so `remote` in
+`krnl/crates/krnl-api/src/functions/whats_true/lib.rs` checks the origin against this device's list
+again before it sends anything, the token included. what changed?'s `remote` already does this on `main`
+(`hub/convex/lib/whatChanged.ts:152-174`).
+
+The difference shows only for a link whose origin is no longer on the list (taken out of
+`WHATS_TRUE_ORIGINS` after linking, or never on this device's list): `main` would still call it, and the
+core answers `origin_not_approved` "Use an approved what's true? HTTPS origin. This address is not on the
+list this KRNL OS allows."
+
+## 21 Nov 2026: outside calls are not limited to public addresses
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+The security review asked whether the core's outbound client
+(`krnl/crates/krnl-api/src/outbound.rs`) should refuse a host that resolves to a private or loopback
+address, as link previews do (`functions/link_preview.rs`, `public_address`). It does not, and that is
+the same as `main`, whose `fetch` has no such check. Every host the client calls is either fixed in the
+code (`api.github.com`, `github.com`, `docs.google.com` and the `googleusercontent.com` hosts a sheet
+redirects to) or on a list the deployment sets (`WHATS_TRUE_ORIGINS`, `WHAT_CHANGED_ORIGINS`), checked
+at every send. Nobody can type a URL into it. A self-hosted what's true? or what changed? on a private
+network is a setup the lists exist for, and a check for public addresses would refuse it. Link previews,
+the one place that fetches an address someone typed, keep their own check and their own client.
+
 ## 21 Nov 2026: hosted sign-in stays on the hosted server
 
 The KOB-187 port plan (`PORT-PLAN-20261120.md` §1g) keeps hosted sign-in on the server. TypeScript

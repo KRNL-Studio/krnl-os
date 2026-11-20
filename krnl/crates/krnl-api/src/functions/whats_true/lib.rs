@@ -400,6 +400,10 @@ pub(crate) fn remote(
     if !permitted(command) {
         return Err(AppError::app("forbidden", "KRNL OS does not send that command to what's true?"));
     }
+    // Not in TS, which sends to whatever origin the link row holds. A link row can arrive from another
+    // device, so the origin is checked against this device's list at every send, as what changed?'s
+    // `remote` does (krnl/DECISIONS.md, "a what's true? link's origin is checked at every send").
+    let origin = service_origin(origin, &approved_origins(app.outbound.env("WHATS_TRUE_ORIGINS").as_deref()))?;
     let unreachable = || AppError::app("service_unreachable", messages::UNREACHABLE);
     let not_whats_true = || AppError::app("service_unreachable", messages::NOT_WHATS_TRUE);
     // `JSON.stringify({ command, args })`, `command` first.
