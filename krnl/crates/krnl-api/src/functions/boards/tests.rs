@@ -270,6 +270,17 @@ fn board_write_refusals_keep_their_order_and_messages() {
             "Only things in a project go in its folders",
         ),
         ("boards:create", json!({"workspaceId":w.ws,"board":"{"}), "Board is not valid JSON"),
+        // Not in TS (krnl/DECISIONS.md, "board JSON past 512 levels is refused unread").
+        (
+            "boards:create",
+            json!({"workspaceId":w.ws,"board":format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))}),
+            "Board is not valid JSON",
+        ),
+        (
+            "boards:saveSnapshot",
+            json!({"boardId":b,"at":1,"board":format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))}),
+            "Board is not valid JSON",
+        ),
         ("boards:create", json!({"workspaceId":w.ws,"board":"x".repeat(MAX_BOARD+1)}), "That board is too large"),
         ("boards:appendOps", json!({"boardId":b,"ops":vec![op("x");201]}), "Too many ops at once"),
         (

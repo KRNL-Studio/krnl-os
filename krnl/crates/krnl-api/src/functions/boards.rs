@@ -33,6 +33,9 @@ pub const FUNCTIONS: Functions = &[
     ("boards:media", Run::Query(media)),
 ];
 fn parse_json(text: &str) -> serde_json::Result<Value> {
+    if let Some(refused) = super::board_ops::too_deep(text) {
+        return Err(refused);
+    }
     let mut de = serde_json::Deserializer::from_str(text);
     de.disable_recursion_limit();
     let value = Value::deserialize(&mut de)?;

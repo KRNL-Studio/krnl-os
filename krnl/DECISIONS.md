@@ -24,6 +24,25 @@ caller keys and refusal, and forgets callers not seen for an hour when the table
 starts again when the app does. A request with no sign-in that asks for anything but the agent
 kit's live queries is refused unrun, as before, and is not counted.
 
+## 21 Nov 2026: board JSON past 512 levels is refused unread
+
+Decided by the orchestrator (register issue: a deeply nested board could stop the app).
+
+On `main` a board's snapshot and each change are read with `JSON.parse`, which has no nesting limit,
+and the checks after it refuse anything nested past 200 levels with "Board nesting is too deep"
+(`hub/convex/lib/boardOps.ts`, `safeIds`). The core read the same text with serde_json's nesting limit
+turned off, and its reader takes a stack frame for every level: text nested deeply enough runs the
+thread out of stack (serde_json's own documentation of `disable_recursion_limit` warns of it), which
+stops the whole app, not the one call.
+
+Board text that nests deeper than 512 levels is now refused before it is read, as JSON that does not
+parse: "Invalid board snapshot", "Invalid board change", "Board is not valid JSON" or "That change is
+not valid JSON", by where it arrived. It is the limit pages already have
+(`krnl/crates/krnl-docs/src/document.rs`, `MAX_STORED_JSON_DEPTH`), counted without parsing. Between
+201 and 512 levels the answer is still `main`'s "Board nesting is too deep". Past 512, `main` would say
+"Board nesting is too deep" where its other checks pass, and the core says the text is not valid. No
+board the app makes nests past a few dozen levels.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.
