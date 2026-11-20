@@ -193,7 +193,7 @@ describe.each(['light', 'dark'] as const)('identity tints, %s mode', (theme) => 
   });
 });
 
-// People on a board (src/boards/useBoardPresence.ts) wear white initials and a pointer with a white edge, the same
+// People's pointers on a board (src/boards/useBoardPresence.ts) carry their name in white and a white edge, the same
 // in both themes, on whichever colour they get.
 describe('people on a board', () => {
   it('white reaches 4.5:1 on every colour a person can get', () => {
@@ -204,6 +204,17 @@ describe('people on a board', () => {
     });
     expect(new Set(colours).size).toBe(8);
     expect(failing).toEqual([]);
+  });
+});
+
+// The calendar's picked day (src/components/DateField.tsx) is an ink fill, and focus lands on it when the field has a
+// value. A ring drawn on the fill measured 1.8:1 in light and 1.5:1 in dark, so it stands 2px off the day on the
+// popover, as a selected colour swatch's does (PropertyEditor), and is measured there.
+describe('the calendar focus ring', () => {
+  it.each(['light', 'dark'] as const)('stands off the picked day, on the popover, at 3:1 or more (%s)', (theme) => {
+    expect(ratio(theme, 'ring', 'popover')).toBeGreaterThanOrEqual(LINE);
+    const day = readFileSync(new URL('../src/components/DateField.tsx', import.meta.url), 'utf8');
+    expect(day).toMatch(/focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover/);
   });
 });
 

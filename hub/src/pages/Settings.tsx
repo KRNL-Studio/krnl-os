@@ -60,8 +60,8 @@ export function Settings() {
     const link = activeTab.current;
     const nav = link?.parentElement;
     if (!link || !nav) return;
-    // 16px is the bar's scroll-px-4.
-    const show = () => reveal(link, 16);
+    // As far in from the bar's edge as its scroll padding (16px on a phone, 24px from 640px).
+    const show = () => reveal(link, parseFloat(getComputedStyle(nav).scrollPaddingLeft) || 0);
     show();
     const observer = new ResizeObserver(show);
     observer.observe(nav);
@@ -72,7 +72,7 @@ export function Settings() {
     <>
       <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'Settings' }]} />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6 md:flex-row">
-        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
+        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] sm:-mx-6 sm:scroll-px-6 sm:px-6 md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink
               key={t.key}

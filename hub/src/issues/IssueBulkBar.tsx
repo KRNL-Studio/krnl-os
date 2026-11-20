@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import type { FunctionArgs, FunctionReturnType } from 'convex/server';
@@ -182,6 +182,7 @@ export function IssueBulkBar({
 function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string | null) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [date, setDate] = useState('');
+  const gridId = useId();
   const set = async (due: string | null) => {
     await onSet(due);
     setOpen(false);
@@ -189,8 +190,13 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>Due date</PopoverTrigger>
-      <PopoverContent align="start" className="grid w-auto gap-2 p-2">
-        <Calendar value={date} onSelect={setDate} />
+      {/* Focus starts on the day, as in every date field, so the arrow keys move it at once. */}
+      <PopoverContent
+        align="start"
+        className="grid w-auto gap-2 p-2"
+        initialFocus={() => document.getElementById(gridId)?.querySelector<HTMLElement>('[tabindex="0"]') ?? true}
+      >
+        <Calendar id={gridId} value={date} onSelect={setDate} />
         <div className="flex gap-1 border-t pt-2">
           <Button size="sm" disabled={!date} onClick={() => void set(date)}>
             Set due date

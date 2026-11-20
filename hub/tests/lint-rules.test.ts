@@ -198,9 +198,10 @@ tester.run('atlas/system-select', atlas.rules['system-select'], {
     { code: `<Select value={v}><SelectTrigger><SelectValue /></SelectTrigger></Select>`, ...jsx },
     // A property type called select is data, not a control.
     `const status = properties.find((p) => p.type === 'select');`,
-    // Dates: the DateField, and the inputs that are not dates (a time inside DateField's own popover).
+    // Dates: the DateField, and the inputs that are not dates.
     { code: `<DateField value={due} onChange={setDue} placeholder="No due date" aria-label="Due date" />`, ...jsx },
-    { code: `<><Input type="time" value={time} /><Input type={kind === 'number' ? 'number' : 'text'} /></>`, ...jsx },
+    { code: `<DateField withTime value={when} onChange={setWhen} placeholder="Not scheduled" aria-label="Schedule" />`, ...jsx },
+    { code: `<><Input inputMode="numeric" placeholder="09:00" value={time} /><Input type={kind === 'number' ? 'number' : 'text'} /></>`, ...jsx },
     `const type = property.type === 'date' ? 'date' : 'text';`,
   ],
   invalid: [
@@ -220,6 +221,9 @@ tester.run('atlas/system-select', atlas.rules['system-select'], {
       ...jsx,
       errors: [{ messageId: 'date', data: { type: 'datetime-local' } }, { messageId: 'date', data: { type: 'date' } }],
     },
+    // The time inside DateField's calendar until the review of KOB-166: '12:00 AM' with the browser's clock icon, under
+    // a field that read 00:00.
+    { code: `<Input type="time" value={time || '09:00'} disabled={!day} className="h-8 w-28" />`, ...jsx, errors: [{ messageId: 'date', data: { type: 'time' } }] },
   ],
 });
 

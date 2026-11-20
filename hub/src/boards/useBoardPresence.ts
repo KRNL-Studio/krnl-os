@@ -20,8 +20,9 @@ const POINTER_MS = 80;
 /** Tells this page apart from the same person's other tabs. */
 const TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
-/** Colours for people on a board: the identity hues (src/lib/identity.ts) dark enough for white initials and the
- *  white edge of a pointer (4.5:1 or more on each), in both themes, and never the orange kept for what waits on you. */
+/** Colours for people's pointers on a board: the identity hues (src/lib/identity.ts) dark enough for the white name
+ *  on a pointer and its white edge (4.5:1 or more on each), in both themes, and never the orange kept for what waits
+ *  on you. The list of who is here shows their avatars instead. */
 const COLOURS = HUES.map((h) => `oklch(0.48 0.13 ${h})`);
 const hashOf = (memberId: string) => {
   let h = 0;
@@ -43,7 +44,7 @@ export function coloursOf(memberIds: Iterable<string>) {
   return out;
 }
 
-export type BoardPerson = { memberId: string; name: string; colour: string; me: boolean };
+export type BoardPerson = { memberId: string; name: string; me: boolean };
 /** Someone else's page on the board: where its pointer is on the board (null when off it) and its selected card. */
 export type BoardActivity = {
   tab: string;
@@ -101,12 +102,12 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
     const publish = () => {
       if (!live) return;
       colours = coloursOf([memberId, ...[...heard.values()].map((h) => h.memberId)]);
-      const list: BoardPerson[] = [{ memberId, name, colour: colours.get(memberId)!, me: true }];
+      const list: BoardPerson[] = [{ memberId, name, me: true }];
       const seen = new Set<string>([memberId]);
       for (const h of [...heard.values()].sort((a, b) => a.name.localeCompare(b.name))) {
         if (seen.has(h.memberId)) continue;
         seen.add(h.memberId);
-        list.push({ memberId: h.memberId, name: h.name, colour: colours.get(h.memberId)!, me: false });
+        list.push({ memberId: h.memberId, name: h.name, me: false });
       }
       setHeardPeople(list);
       report.current(others());
@@ -215,12 +216,7 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
 
   // You first, then everyone else by name.
   const people = useMemo(
-    () =>
-      heardPeople.length
-        ? heardPeople
-        : memberId && name
-          ? [{ memberId, name, colour: coloursOf([memberId]).get(memberId)!, me: true }]
-          : [],
+    () => (heardPeople.length ? heardPeople : memberId && name ? [{ memberId, name, me: true }] : []),
     [memberId, name, heardPeople],
   );
   const send = useCallback((a: Partial<Activity>) => tell.current(a), []);

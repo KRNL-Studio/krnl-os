@@ -375,9 +375,10 @@ const systemDialog = {
 /**
  * A choice is the system Select. A native <select> opens the browser's own menu, which takes none of the tokens,
  * looks different on every system and has no phone sheet. KOB-166 replaced the last of them (NativeSelect and the
- * two ChoiceSelects).
+ * two ChoiceSelects). A time is the browser's control too: it read '12:00 AM' with its own clock icon inside the
+ * calendar, under a field that read 00:00.
  */
-const DATE_INPUTS = new Set(['date', 'datetime-local', 'month', 'week']);
+const DATE_INPUTS = new Set(['date', 'datetime-local', 'month', 'week', 'time']);
 
 const systemSelect = {
   meta: {
@@ -388,8 +389,8 @@ const systemSelect = {
         'A native <select> takes none of the tokens and has no phone sheet. Use OptionSelect (@/components/OptionSelect) ' +
         'for a short list, or Select from @/components/ui/select.',
       date:
-        "A native {{type}} input takes none of the tokens, and an empty one shows today's date in Safari. Use DateField " +
-        '(@/components/DateField), or its Calendar inside a popover.',
+        "A native {{type}} input takes none of the tokens, and an empty date shows today's in Safari. Use DateField " +
+        '(@/components/DateField), with withTime for a time, or its Calendar inside a popover.',
     },
     schema: [],
   },

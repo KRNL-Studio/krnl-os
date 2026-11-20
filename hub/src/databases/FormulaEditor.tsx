@@ -114,7 +114,7 @@ export function FormulaEditor({
           ),
         )}
       </div>
-      <Card variant="padded" render={<details />} className="group p-3">
+      <Card render={<details />} className="group p-3">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-ink-700 [&::-webkit-details-marker]:hidden">
           <ChevronRight
             aria-hidden

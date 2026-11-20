@@ -4,6 +4,7 @@ import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { composing } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 
 /*
@@ -28,6 +29,66 @@ function dateLabel(value: string): string {
   if (!day) return '';
   const time = value.length > 10 ? value.slice(11, 16) : '';
   return `${format(day, 'd MMM yyyy')}${time ? `, ${time}` : ''}`;
+}
+
+/**
+ * A typed time as 'HH:mm' on the 24-hour clock, or null. `whole` takes only a time written out in full (9:30, 09:30,
+ * 0930); otherwise an hour alone (9) or three digits (930) read too.
+ */
+function readTime(text: string, whole: boolean): string | null {
+  const t = text.trim();
+  const m = whole ? /^(\d{1,2})[:.](\d{2})$|^(\d{2})(\d{2})$/.exec(t) : /^(\d{1,2})(?:[:.](\d{2}))?$|^(\d{1,2})(\d{2})$/.exec(t);
+  if (!m) return null;
+  const hour = Number(m[1] ?? m[3]);
+  const minute = Number(m[2] ?? m[4] ?? 0);
+  if (hour > 23 || minute > 59) return null;
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+/**
+ * The time in a date field, on the 24-hour clock as the field reads it, in the app's own input. A time written out
+ * in full is written as it is typed, as the browser's time input did, so Enter in a cell editor saves it; a short
+ * one (9) is written out (09:00) on Enter or on leaving, and anything else goes back to the time before.
+ */
+function TimeInput({ value, disabled, onChange }: { value: string; disabled: boolean; onChange: (time: string) => void }) {
+  const [draft, setDraft] = useState(value);
+  // A new time from outside (a day picked, Today) replaces what is typed, during render rather than in an effect.
+  const [held, setHeld] = useState(value);
+  if (held !== value) {
+    setHeld(value);
+    setDraft(value);
+  }
+  const settle = () => {
+    const next = readTime(draft, false);
+    setDraft(next ?? value);
+    if (next && next !== value) onChange(next);
+    return next !== value;
+  };
+  return (
+    <Input
+      inputMode="numeric"
+      autoComplete="off"
+      placeholder="09:00"
+      maxLength={5}
+      value={draft}
+      disabled={disabled}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const next = readTime(e.target.value, true);
+        if (next && next !== value) onChange(next);
+      }}
+      onBlur={() => settle()}
+      onKeyDown={(e) => {
+        if (e.key !== 'Enter' || composing(e)) return;
+        e.preventDefault();
+        // A time just written out, or one put back, is not yet what the field holds: this Enter settles it and stops
+        // short of a cell editor's save. A time already written goes on to the save, as it did.
+        if (settle()) e.stopPropagation();
+      }}
+      // The label round it is muted; a time that is set reads in full ink, as the date above it does.
+      className="h-8 w-20 text-foreground tabular-nums"
+    />
+  );
 }
 
 /**
@@ -114,8 +175,9 @@ export function Calendar({ value, onSelect, id, className }: { value: string; on
                     aria-current={key === today ? 'date' : undefined}
                     onClick={() => onSelect(key)}
                     onFocus={() => key !== focused && setFocus(day)}
+                    // The ring stands 2px off the day, on the popover: on the picked day's ink fill it would not show.
                     className={cn(
-                      'mx-auto grid size-8 place-items-center rounded-md text-sm tabular-nums outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring max-md:size-11',
+                      'relative mx-auto grid size-8 place-items-center rounded-md text-sm tabular-nums outline-none hover:bg-muted focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover max-md:size-11',
                       key === today && 'font-semibold underline decoration-1 underline-offset-4',
                       key === picked && 'bg-foreground text-background hover:bg-foreground',
                     )}
@@ -181,11 +243,12 @@ export function DateField({
         autoFocus={autoFocus}
         aria-label={label ? `${label}: ${shown || placeholder}` : undefined}
         aria-invalid={invalid || undefined}
+        // Its own ink and weight, whatever the label round it uses: only the placeholder is muted.
         className={cn(
-          'inline-flex min-w-0 items-center gap-1.5 text-left text-base whitespace-nowrap outline-none disabled:pointer-events-none disabled:opacity-50 aria-expanded:bg-muted [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-muted-foreground',
+          'inline-flex min-w-0 items-center gap-1.5 text-left font-normal whitespace-nowrap text-foreground outline-none disabled:pointer-events-none disabled:opacity-50 aria-expanded:bg-muted [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-muted-foreground',
           look === 'field'
-            ? 'h-8 w-full rounded-lg border border-input bg-transparent px-2.5 hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive dark:bg-input/30'
-            : 'h-7 rounded-md px-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
+            ? 'h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-md hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive md:text-base dark:bg-input/30'
+            : 'h-7 rounded-md px-1.5 text-base hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
           className,
         )}
       >
@@ -208,13 +271,7 @@ export function DateField({
         {withTime && (
           <label className="flex items-center justify-between gap-2 px-1 text-sm text-muted-foreground">
             Time
-            <Input
-              type="time"
-              value={time || '09:00'}
-              disabled={!day}
-              onChange={(e) => e.target.value && onChange(`${day}T${e.target.value}`)}
-              className="h-8 w-28"
-            />
+            <TimeInput value={time} disabled={!day} onChange={(next) => onChange(`${day}T${next}`)} />
           </label>
         )}
         <div className="flex items-center justify-between gap-2 border-t pt-2">
