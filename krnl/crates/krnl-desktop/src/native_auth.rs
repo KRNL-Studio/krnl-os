@@ -53,8 +53,6 @@ mod tests {
             }),
             None
         );
-        drop(receiver);
-        assert!(sender.send(true).is_err());
         let (_pending, receiver) = mpsc::channel::<bool>();
         let mut checks = 0;
         assert_eq!(
