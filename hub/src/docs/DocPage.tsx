@@ -606,7 +606,8 @@ function DocumentPage() {
       )}
       {mobile && (
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-          <SheetContent side="bottom" className="h-[85dvh] gap-0 p-0">
+          {/* The panel has its own close button beside its tabs. */}
+          <SheetContent side="bottom" showCloseButton={false} className="h-[85dvh] gap-0 p-0">
             <SheetHeader className="sr-only">
               <SheetTitle>Page panel</SheetTitle>
               <SheetDescription>Outline, backlinks, activity and revisions</SheetDescription>
