@@ -44,6 +44,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { plural } from '@/lib/selection';
 import {
   resultType,
   type CellValue,
@@ -540,10 +541,10 @@ function FilterPanel({
         <span className="tabular-nums">
           {matched !== undefined && totalRows !== undefined && count > 0 ? (
             <>
-              <strong>{matched.toLocaleString('en-IN')}</strong> of {totalRows.toLocaleString('en-IN')} rows match
+              <strong>{matched.toLocaleString('en-IN')}</strong> of {plural(totalRows, 'row')} match
             </>
           ) : (
-            `${(totalRows ?? 0).toLocaleString('en-IN')} rows`
+            plural(totalRows ?? 0, 'row')
           )}
         </span>
         {count > 0 && editable && (

@@ -61,6 +61,7 @@ import {
 import './databases.css';
 import './tableViews.css';
 import { composing } from '@/lib/keys';
+import { plural } from '@/lib/selection';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -1066,7 +1067,7 @@ export function DatabaseView({
                     />
                     {rows.hasMore && (
                       <div className="db-table-footer">
-                        <span className="tabular-nums">{rows.metadata.total.toLocaleString('en-IN')} items</span>
+                        <span className="tabular-nums">{plural(rows.metadata.total, 'item')}</span>
                         <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
                           {rows.loading ? 'Loading…' : 'Load more'}
                         </Button>
