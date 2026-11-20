@@ -318,7 +318,6 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
-    use std::io::Write;
 
     /// A folder of a test's own in the temp folder, removed with everything in it when dropped.
     pub(crate) struct Scratch(PathBuf);
@@ -367,6 +366,7 @@ mod tests {
     /// `test` says on stderr, which the test harness leaves alone, that it checked nothing.
     #[cfg(unix)]
     fn kept_out<T>(test: &str, tried: std::io::Result<T>) -> bool {
+        use std::io::Write;
         if tried.is_ok() {
             let _ = writeln!(
                 std::io::stderr(),
