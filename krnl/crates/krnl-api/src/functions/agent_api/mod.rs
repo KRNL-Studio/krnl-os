@@ -51,7 +51,7 @@ pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
 pub(crate) use caller::{agent_for, agent_key_label, existing_agent, key_for, read_only, HEARTBEAT_MS};
 use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
-pub(crate) use remote::{remote_call, remote_read};
+pub(crate) use remote::{remote_call, remote_member, remote_read};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};

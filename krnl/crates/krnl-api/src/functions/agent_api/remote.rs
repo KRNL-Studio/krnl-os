@@ -64,7 +64,14 @@ fn knowledge_record(args: &Value) -> AppResult<Args> {
 
 /// The person a live connection speaks for, if it may take this action. `resource` is mcpResource(), from
 /// the configuration the request was served with. TS: agentApi.ts:3155 remoteMember
-fn remote_member(r: &Read, token_hash: &str, action: &str, args: &Args, edit: bool, resource: &str) -> AppResult<Doc> {
+pub(crate) fn remote_member(
+    r: &Read,
+    token_hash: &str,
+    action: &str,
+    args: &Args,
+    edit: bool,
+    resource: &str,
+) -> AppResult<Doc> {
     let Some(principal) = principal_with(r, token_hash, resource)? else {
         return Err(AppError::app("unauthorized", "OAuth access token is invalid or expired"));
     };

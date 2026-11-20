@@ -1,13 +1,11 @@
 //! Importing a public Google Sheet into a database (hub/convex/databaseSheets.ts): the app's
 //! `databaseSheets:load`, which lists a sheet's tabs or reads one as CSV for the import screen, and the
-//! agent tool `db_import_sheet` (`call`, which the agent dispatcher sends here), which imports it.
+//! agent tool `db_import_sheet` (`call`, which the agent dispatcher and a person's own MCP connection send
+//! here), which imports it.
 //!
 //! The sheet is fetched outside any transaction (google_sheets.rs). Before it, `authorize` checks the
 //! caller may edit the database and takes one of their 20 sheet requests a minute, a budget every way
 //! in shares; after it, `apply` checks the caller and their access again as it writes.
-//!
-//! The person path over OAuth (TS `mcpTokenHash`, through `remoteMember`) comes with the remote MCP
-//! connections (lane L4, M4): until then only an agent key or the app's person reaches this.
 
 use std::collections::HashMap;
 
@@ -18,8 +16,8 @@ use krnl_store::{Doc, Index, Order, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::agent_api::agent_for;
 use super::agent_api::args::Args;
+use super::agent_api::{agent_for, remote_member};
 use super::args::{args, id_arg, optional};
 use super::database_computed::properties;
 use super::database_csv::{csv_values, inferred_property, read_csv};
@@ -32,7 +30,7 @@ use super::databases::{add_for, database_for, properties_for, AddRows};
 use super::google_sheets::{sheet_csv, sheet_tabs, SheetCsv};
 use super::js::{js_len, js_number, truthy};
 use super::keys::sha256;
-use super::mcp_oauth::agent_grant_live;
+use super::mcp_oauth::{agent_grant_live, mcp_resource};
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{require_member, Level, REVOKED_CONNECTION};
@@ -49,12 +47,13 @@ fn bad(message: impl Into<String>) -> AppError {
     fail("bad_request", message)
 }
 
-/// Who is importing into which database (TS `callerArgs`): an agent by its key, or else the person
-/// signed in to the app.
+/// Who is importing into which database (TS `callerArgs`): a person through their own MCP connection,
+/// an agent by its key, or else the person signed in to the app.
 struct Caller<'a> {
     database: &'a str,
     token_hash: Option<&'a str>,
     agent: Option<&'a str>,
+    mcp_token_hash: Option<&'a str>,
     grant_token_hash: Option<&'a str>,
 }
 
@@ -69,6 +68,10 @@ fn text<'a>(value: Option<&'a Value>, label: &str, max: usize) -> AppResult<&'a 
 // TS: databaseSheets.ts:31 context. Run in each mutation: before the fetch and after it.
 fn context(ctx: &Ctx, w: &Write, req: &Caller) -> AppResult<(Doc, Doc)> {
     let token_hash = req.token_hash.filter(|t| !t.is_empty());
+    let mcp_token_hash = req.mcp_token_hash.filter(|t| !t.is_empty());
+    if mcp_token_hash.is_some() && (token_hash.is_some() || req.agent.is_some_and(|a| !a.is_empty())) {
+        return Err(fail("forbidden", "Use one caller credential"));
+    }
     if let Some(grant) = req.grant_token_hash {
         let live = match token_hash {
             Some(key) => agent_grant_live(ctx.app, w, grant, key)?,
@@ -80,9 +83,10 @@ fn context(ctx: &Ctx, w: &Write, req: &Caller) -> AppResult<(Doc, Doc)> {
     }
     let found = if is_id_of(req.database, Table::Databases) { w.get(Table::Databases, req.database)? } else { None };
     let Some(found) = found else { return Err(fail("not_found", "No such database")) };
-    let me = match token_hash {
-        Some(key) => agent_for(ctx, w, key, req.agent.unwrap_or_default(), false)?.1,
-        None => require_member(ctx, w, str_of(&found, "workspaceId"))?,
+    let me = match (mcp_token_hash, token_hash) {
+        (Some(hash), _) => remote_member(w, hash, "db_import_sheet", &Args::new(), true, &mcp_resource(ctx.app)?)?,
+        (None, Some(key)) => agent_for(ctx, w, key, req.agent.unwrap_or_default(), false)?.1,
+        (None, None) => require_member(ctx, w, str_of(&found, "workspaceId"))?,
     };
     let database = database_for(ctx, w, &me, str_of(&found, "_id"), Level::Edit)?;
     Ok((me, database))
@@ -114,7 +118,13 @@ struct LoadArgs {
 fn load(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: LoadArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
-    let caller = Caller { database: &a.database_id, token_hash: None, agent: None, grant_token_hash: None };
+    let caller = Caller {
+        database: &a.database_id,
+        token_hash: None,
+        agent: None,
+        mcp_token_hash: None,
+        grant_token_hash: None,
+    };
     ctx.mutation(|c, w| authorize(c, w, &caller))?;
     if a.tabs_only == Some(true) {
         return sheet_tabs(&ctx.app.outbound, &a.link);
@@ -123,17 +133,19 @@ fn load(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     Ok(json!({ "id": id, "gid": gid, "csv": csv }))
 }
 
-/// One `db_import_sheet` call, as the agent dispatcher sends it.
+/// One `db_import_sheet` call, as the agent dispatcher sends it, or a person's own MCP connection with
+/// only `mcp_token_hash` (server/handler.ts:350).
 pub(crate) struct Request<'a> {
     pub token_hash: &'a str,
     pub agent: &'a str,
     pub args: &'a Value,
     pub grant_token_hash: Option<&'a str>,
+    pub mcp_token_hash: Option<&'a str>,
 }
 
 /// TS: databaseSheets.ts:89 call
 pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
-    if req.token_hash.is_empty() {
+    if req.token_hash.is_empty() && req.mcp_token_hash.is_none_or(str::is_empty) {
         return Err(fail("unauthorized", "A caller credential is required"));
     }
     // The dispatcher hands on `args ?? {}` (agentDispatch.ts:82).
@@ -146,6 +158,7 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
         database: text(a.get("database"), "database", 200)?,
         token_hash: Some(req.token_hash),
         agent: Some(req.agent),
+        mcp_token_hash: req.mcp_token_hash,
         grant_token_hash: req.grant_token_hash,
     };
     let link = text(a.get("sheet_link"), "sheet link", 2000)?;
