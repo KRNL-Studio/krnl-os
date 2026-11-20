@@ -4,7 +4,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
-use super::js::{date_parse, js_len, js_number, js_number_text, js_slice, js_trim, to_iso_string, truthy};
+use super::js::{date_parse, js_len, js_number, js_number_text, js_slice, js_trim, number_in, to_iso_string, truthy};
 
 pub const PROPERTY_TYPES: &[&str] = &[
     "title",
@@ -179,7 +179,7 @@ pub(super) fn js_string(value: Option<&Value>) -> String {
         Some(Value::Array(a)) => {
             a.iter().map(|v| if v.is_null() { String::new() } else { js_string(Some(v)) }).collect::<Vec<_>>().join(",")
         }
-        Some(Value::Object(_)) => "[object Object]".into(),
+        Some(v @ Value::Object(_)) => number_in(v).map_or_else(|| "[object Object]".into(), number_text),
     }
 }
 
@@ -201,8 +201,10 @@ pub(super) fn ordered_keys(m: &Map<String, Value>, stable: bool) -> Vec<&str> {
 
 /// JSON.stringify, including integer keys before other keys and JavaScript number text.
 pub(super) fn stringify(v: &Value, stable: bool) -> String {
+    if let Some(n) = number_in(v) {
+        return if n.is_finite() { number_text(n) } else { "null".into() };
+    }
     match v {
-        Value::Number(n) => number_text(n.as_f64().unwrap()),
         Value::Array(a) => format!("[{}]", a.iter().map(|v| stringify(v, stable)).collect::<Vec<_>>().join(",")),
         Value::Object(m) => format!(
             "{{{}}}",
@@ -343,7 +345,7 @@ pub fn display_value(value: Option<&Value>, property: Option<&Value>) -> String 
             })
             .collect::<Vec<_>>()
             .join(", "),
-        Value::Object(_) => format!(
+        Value::Object(_) if number_in(value).is_none() => format!(
             "{}{}",
             js_string(value.get("start")),
             if truthy(value.get("end")) { format!(" → {}", js_string(value.get("end"))) } else { String::new() }
@@ -552,6 +554,9 @@ pub fn row_keys(row: &Value, request: &Value) -> Value {
     Value::Array(values)
 }
 pub fn compare_cell(a: &Value, b: &Value) -> f64 {
+    if let (Some(a), Some(b)) = (number_in(a), number_in(b)) {
+        return a - b;
+    }
     match (a, b) {
         (Value::Array(a), Value::Array(b)) => {
             if a.len() != b.len() {
@@ -573,7 +578,6 @@ pub fn compare_cell(a: &Value, b: &Value) -> f64 {
             }
             js_len(a) as f64 - js_len(b) as f64
         }
-        (Value::Number(a), Value::Number(b)) => a.as_f64().unwrap() - b.as_f64().unwrap(),
         (Value::Bool(a), Value::Bool(b)) => f64::from(u8::from(*a)) - f64::from(u8::from(*b)),
         _ => match stable_serialize(a).encode_utf16().cmp(stable_serialize(b).encode_utf16()) {
             std::cmp::Ordering::Less => -1.0,

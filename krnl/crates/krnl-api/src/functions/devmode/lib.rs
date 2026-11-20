@@ -1,6 +1,6 @@
 //! hub/convex/lib/devmode.ts: origins, pin bounds, issue text and browser names.
+pub(super) use crate::functions::js::{engine_number, number_in};
 use crate::functions::js::{js_len, js_number, js_trim};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde_json::{json, Value};
 use url::Url;
@@ -82,23 +82,6 @@ fn rounded(v: &Value) -> f64 {
     let n = v.as_f64().unwrap_or(0.0);
     let r = (n * 1000.0 + 0.5).floor();
     (if r == 0.0 && n.is_sign_negative() { -0.0 } else { r }) / 1000.0
-}
-/// A number as today's engine stores and answers it: as itself, or, when JSON cannot hold it (Infinity,
-/// -0), in Convex's `$float` form, the little-endian bytes in base64, which the app's client decodes back
-/// to the same number (hub/server/engine/runtime.ts documentJson).
-pub(super) fn engine_number(n: f64) -> Value {
-    if n.is_finite() && !(n == 0.0 && n.is_sign_negative()) {
-        js_number(n)
-    } else {
-        json!({"$float": STANDARD.encode(n.to_le_bytes())})
-    }
-}
-/// A number `engine_number` wrote, back as itself.
-pub(crate) fn number_in(v: &Value) -> Option<f64> {
-    v.as_f64().or_else(|| {
-        let bytes = STANDARD.decode(v.get("$float")?.as_str()?).ok()?;
-        Some(f64::from_le_bytes(bytes.try_into().ok()?))
-    })
 }
 // TS: hub/convex/lib/devmode.ts:58 (cleanPin)
 pub(super) fn clean_pin(p: &Value) -> Value {

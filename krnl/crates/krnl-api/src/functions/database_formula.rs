@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 use super::database_shared::{field, includes, js_string, string, stringify, valid_date};
-use super::js::{civil_date, civil_days, date_parse, js_len, js_number, js_slice, js_trim, to_iso_string};
+use super::js::{civil_date, civil_days, date_parse, js_len, js_number, js_slice, js_trim, number_in, to_iso_string};
 
 type FormulaResult<T> = Result<T, String>;
 pub const FORMULA_LIMITS: FormulaLimits =
@@ -330,10 +330,10 @@ fn same_value(a: &Value, b: &Value) -> bool {
     stringify(a, false) == stringify(b, false)
 }
 fn number(v: &Value) -> FormulaResult<f64> {
-    v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| "Expected a number".into())
+    number_in(v).filter(|n| n.is_finite()).ok_or_else(|| "Expected a number".into())
 }
 fn numeric(v: &Value) -> bool {
-    v.is_null() || v.is_number()
+    v.is_null() || number_in(v).is_some()
 }
 fn text(v: &Value) -> FormulaResult<&str> {
     if is_option(v) {
@@ -351,7 +351,7 @@ fn formatted(v: &Value) -> String {
         string(field(v, "label")).into()
     } else if let Value::Array(a) = v {
         a.iter().map(formatted).collect::<Vec<_>>().join(", ")
-    } else if v.is_object() {
+    } else if v.is_object() && number_in(v).is_none() {
         string(field(v, "start")).into()
     } else {
         js_string(Some(v))
@@ -391,6 +391,9 @@ fn iso(ms: f64) -> FormulaResult<Value> {
     to_iso_string(ms).map(|s| json!({"start":s})).ok_or_else(|| "Invalid time value".into())
 }
 fn safe(v: Value) -> FormulaResult<Value> {
+    if number_in(&v).is_some_and(|n| !n.is_finite()) {
+        return Err("Math result is not finite".into());
+    }
     if v.as_str().is_some_and(|s| js_len(s) > FORMULA_LIMITS.output)
         || v.as_array().is_some_and(|a| a.len() > FORMULA_LIMITS.output)
     {
@@ -490,7 +493,7 @@ impl Evaluator<'_, '_> {
                     let comparable = |v: &Value| -> FormulaResult<Value> {
                         if is_option(v) {
                             Ok(field(v, "option").clone())
-                        } else if v.is_object() {
+                        } else if v.is_object() && number_in(v).is_none() {
                             Ok(js_number(date(v)?))
                         } else {
                             Ok(v.clone())
@@ -499,18 +502,18 @@ impl Evaluator<'_, '_> {
                     let a = comparable(&a)?;
                     let b = comparable(&b)?;
                     let c = match (&a, &b) {
-                        (Value::String(a), Value::String(b)) => a.encode_utf16().cmp(b.encode_utf16()),
-                        (Value::Number(a), Value::Number(b)) => {
-                            a.as_f64().unwrap().partial_cmp(&b.as_f64().unwrap()).unwrap()
-                        }
-                        _ => return Err("Compare values of the same type".into()),
+                        (Value::String(a), Value::String(b)) => Some(a.encode_utf16().cmp(b.encode_utf16())),
+                        _ => match (number_in(&a), number_in(&b)) {
+                            (Some(a), Some(b)) => a.partial_cmp(&b),
+                            _ => return Err("Compare values of the same type".into()),
+                        },
                     };
-                    return Ok(json!(match op.as_str() {
+                    return Ok(json!(c.is_some_and(|c| match op.as_str() {
                         ">" => c.is_gt(),
                         ">=" => c.is_ge(),
                         "<" => c.is_lt(),
                         _ => c.is_le(),
-                    }));
+                    })));
                 }
                 if op == "+" && (a.is_string() || is_option(&a)) && (b.is_string() || is_option(&b)) {
                     return safe(json!(format!("{}{}", text(&a)?, text(&b)?)));
