@@ -18,7 +18,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
@@ -376,13 +376,13 @@ export function PropertyEditor({
                 {draft.type === 'relation' && (
                   <label className="block space-y-1.5">
                     <span className="text-sm font-medium">Database</span>
-                    <ChoiceSelect
-                      label="Relation database"
+                    <OptionSelect
+                      aria-label="Relation database"
                       className="w-full max-md:min-h-11"
                       size="default"
                       value={settings.relation?.databaseId ?? ''}
                       onChange={(value) => setSettings({ relation: { databaseId: value, twoWay: true } })}
-                      choices={[
+                      options={[
                         { value: '', label: 'Choose database' },
                         ...(targets ?? []).map((t: { id: string; name: string }) => ({ value: t.id, label: t.name })),
                       ]}
@@ -401,8 +401,8 @@ export function PropertyEditor({
                   <div className="space-y-3">
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Relation</span>
-                      <ChoiceSelect
-                        label="Rollup relation"
+                      <OptionSelect
+                        aria-label="Rollup relation"
                         className="w-full max-md:min-h-11"
                         size="default"
                         value={settings.rollup?.relationId ?? ''}
@@ -411,7 +411,7 @@ export function PropertyEditor({
                             rollup: { relationId: value, operation: settings.rollup?.operation ?? 'count' },
                           })
                         }
-                        choices={[
+                        options={[
                           { value: '', label: 'Choose relation' },
                           ...properties
                             .filter((p) => p.type === 'relation')
@@ -421,8 +421,8 @@ export function PropertyEditor({
                     </label>
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Calculate</span>
-                      <ChoiceSelect
-                        label="Rollup operation"
+                      <OptionSelect
+                        aria-label="Rollup operation"
                         className="w-full max-md:min-h-11"
                         size="default"
                         value={settings.rollup?.operation ?? 'count'}
@@ -435,14 +435,14 @@ export function PropertyEditor({
                             },
                           })
                         }
-                        choices={rollupOperations.map((op) => ({ value: op, label: sentence(op) }))}
+                        options={rollupOperations.map((op) => ({ value: op, label: sentence(op) }))}
                       />
                     </label>
                     {settings.rollup?.operation !== 'count' && (
                       <label className="block space-y-1.5">
                         <span className="text-sm font-medium">Property</span>
-                        <ChoiceSelect
-                          label="Related property"
+                        <OptionSelect
+                          aria-label="Related property"
                           className="w-full max-md:min-h-11"
                           size="default"
                           value={settings.rollup?.propertyId ?? ''}
@@ -455,7 +455,7 @@ export function PropertyEditor({
                               },
                             })
                           }
-                          choices={[
+                          options={[
                             { value: '', label: 'Choose property' },
                             ...(
                               targets?.find(
@@ -475,13 +475,13 @@ export function PropertyEditor({
                   <div className="space-y-3">
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Format</span>
-                      <ChoiceSelect
-                        label="Number format"
+                      <OptionSelect
+                        aria-label="Number format"
                         className="w-full max-md:min-h-11"
                         size="default"
                         value={settings.format ?? 'plain'}
                         onChange={(value) => setSettings({ format: value as 'plain' })}
-                        choices={['plain', 'comma', 'currency', 'percent'].map((v) => ({
+                        options={['plain', 'comma', 'currency', 'percent'].map((v) => ({
                           value: v,
                           label: sentence(v),
                         }))}
@@ -490,13 +490,13 @@ export function PropertyEditor({
                     {settings.format === 'currency' && (
                       <label className="block space-y-1.5">
                         <span className="text-sm font-medium">Currency</span>
-                        <ChoiceSelect
-                          label="Currency"
+                        <OptionSelect
+                          aria-label="Currency"
                           className="w-full max-md:min-h-11"
                           size="default"
                           value={settings.currency ?? '₹'}
                           onChange={(value) => setSettings({ currency: value as '₹' | '$' })}
-                          choices={[
+                          options={[
                             { value: '₹', label: '₹' },
                             { value: '$', label: '$' },
                           ]}
@@ -581,12 +581,13 @@ export function PropertyEditor({
                               onChange={(e) => patch({ name: e.target.value })}
                             />
                             {draft.type === 'status' && (
-                              <ChoiceSelect
-                                label={`Group for ${option.name}`}
+                              <OptionSelect
+                                size="sm"
+                                aria-label={`Group for ${option.name}`}
                                 className="w-28 min-w-0 flex-none max-md:min-h-11"
                                 value={option.group ?? 'todo'}
                                 onChange={(value) => patch({ group: value as 'todo' })}
-                                choices={[
+                                options={[
                                   { value: 'todo', label: 'To do' },
                                   { value: 'in_progress', label: 'In progress' },
                                   { value: 'done', label: 'Done' },

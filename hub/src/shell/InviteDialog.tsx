@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { ChoiceSelect } from '@/components/ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
@@ -170,13 +170,13 @@ export function InviteDialog({
           <div className="space-y-5 py-2">
             <div className="space-y-2">
               <Label htmlFor="invite-room">Room</Label>
-              <ChoiceSelect
+              <OptionSelect
                 id="invite-room"
-                label="Room"
+                aria-label="Room"
                 className="w-full"
                 value={room}
                 onChange={setRoom}
-                choices={[
+                options={[
                   { value: 'workspace', label: `${w.workspace.name} (whole workspace)` },
                   ...w.projects.map((p) => ({ value: p.project._id, label: `${p.project.name} (project only)` })),
                 ]}
@@ -186,24 +186,24 @@ export function InviteDialog({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
                 <Label htmlFor="invite-uses">Can be used</Label>
-                <ChoiceSelect
+                <OptionSelect
                   id="invite-uses"
-                  label="Can be used"
+                  aria-label="Can be used"
                   className="w-full"
                   value={uses}
                   onChange={setUses}
-                  choices={INVITE_USES}
+                  options={INVITE_USES}
                 />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="invite-days">Expires</Label>
-                <ChoiceSelect
+                <OptionSelect
                   id="invite-days"
-                  label="Expires"
+                  aria-label="Expires"
                   className="w-full"
                   value={days}
                   onChange={setDays}
-                  choices={INVITE_EXPIRY}
+                  options={INVITE_EXPIRY}
                 />
               </div>
             </div>

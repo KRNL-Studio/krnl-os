@@ -6,7 +6,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { ChoiceSelect } from '@/components/ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { useWorkspace } from '@/shell/workspace';
@@ -275,12 +275,12 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
               project.
             </p>
             <div className="flex flex-wrap gap-2">
-              <ChoiceSelect
-                label="Move them to"
+              <OptionSelect
+                aria-label="Move them to"
                 size="sm"
                 value={to}
                 onChange={setTo}
-                choices={[
+                options={[
                   { value: '', label: 'Choose a project' },
                   ...others.map((p) => ({ value: p.project._id, label: p.project.name })),
                 ]}

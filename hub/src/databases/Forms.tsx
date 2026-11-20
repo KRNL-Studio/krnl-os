@@ -17,7 +17,7 @@ import { Cell } from './Cell';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { cellMembers } from './presentation';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { PropertyIcon } from './PropertyIcon';
 
 const publicTypes = [
@@ -64,13 +64,13 @@ export function Forms({
             <SheetDescription>Collect responses as rows. Public links start off.</SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
-            <ChoiceSelect
-              label="Choose a form"
+            <OptionSelect
+              aria-label="Choose a form"
               className="w-full sm:w-64"
               size="default"
               value={selected}
               onChange={(value) => setSelected(value as Id<'databaseForms'> | 'new')}
-              choices={[
+              options={[
                 { value: 'new', label: 'New form' },
                 ...(forms ?? []).map((f) => ({ value: f._id, label: f.name })),
               ]}
@@ -188,8 +188,9 @@ function FormBuilder({
             })}
           </Card>
         )}
-        <ChoiceSelect
-          label="Add a question"
+        <OptionSelect
+          size="sm"
+          aria-label="Add a question"
           className="w-full sm:w-64"
           value=""
           onChange={(value) => {
@@ -201,7 +202,7 @@ function FormBuilder({
               setDefaults(next);
             }
           }}
-          choices={[
+          options={[
             { value: '', label: 'Add a question…' },
             ...database.properties
               .filter((p) => publicTypes.includes(p.type) && !fields.some((f) => f.propertyId === p.id))

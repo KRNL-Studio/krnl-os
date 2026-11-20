@@ -33,7 +33,7 @@ import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { cellMembers } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
@@ -404,12 +404,13 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
               <div className="space-y-2">
                 <p className="text-sm font-medium">Duplicate as</p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <ChoiceSelect
-                    label="Duplicate view visibility"
+                  <OptionSelect
+                    size="sm"
+                    aria-label="Duplicate view visibility"
                     className="w-36"
                     value={visibility}
                     onChange={(value) => setVisibility(value as typeof visibility)}
-                    choices={[
+                    options={[
                       ...(canEdit ? [{ value: 'shared', label: 'Shared' }] : []),
                       { value: 'personal', label: 'Personal' },
                     ]}

@@ -5,7 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
 import { displayValue, type Property } from '../../shared/databases';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 
 export function FormulaEditor({
   databaseId,
@@ -50,13 +50,13 @@ export function FormulaEditor({
     <div className="space-y-4">
       <div className="space-y-1.5">
         <span className="block text-sm font-medium">Result</span>
-        <ChoiceSelect
-          label="Formula result type"
+        <OptionSelect
+          aria-label="Formula result type"
           className="w-full max-md:min-h-11"
           size="default"
           value={formula.resultType}
           onChange={(value) => change({ ...formula, resultType: value as typeof formula.resultType })}
-          choices={(['number', 'text', 'date', 'checkbox'] as const).map((type) => ({
+          options={(['number', 'text', 'date', 'checkbox'] as const).map((type) => ({
             value: type,
             label: type[0].toUpperCase() + type.slice(1),
           }))}

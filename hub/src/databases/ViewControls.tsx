@@ -44,7 +44,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { ChoiceSelect, type Choice } from './ChoiceSelect';
+import { OptionSelect, type SelectOption } from '@/components/OptionSelect';
 import { totalLabel } from './presentation';
 import {
   resultType,
@@ -70,7 +70,7 @@ function ChoiceMenu({
 }: {
   label: string;
   value: string;
-  choices: Choice[];
+  choices: SelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;
@@ -142,7 +142,7 @@ function labelFor(op: Leaf['op'], kind: string): string {
   }
 }
 
-function operatorChoices(property: Property): Choice[] {
+function operatorChoices(property: Property): SelectOption[] {
   const kind = kindOf(property);
   const ops: Leaf['op'][] =
     kind === 'number'
@@ -219,7 +219,7 @@ function MultiChoiceMenu({
 }: {
   label: string;
   value: string[];
-  choices: Choice[];
+  choices: SelectOption[];
   onChange: (value: string[]) => void;
 }) {
   const named = (id: string) => choices.find((c) => c.value === id)?.label ?? id;
@@ -919,8 +919,9 @@ export function ViewControls({
                   {properties.map((p) => (
                     <div key={p.id} className="flex min-h-9 items-center gap-3 text-sm">
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      <ChoiceSelect
-                        label={`Total for ${p.name}`}
+                      <OptionSelect
+                        size="sm"
+                        aria-label={`Total for ${p.name}`}
                         className="w-36"
                         value={config.totals?.[p.id] ?? ''}
                         onChange={(value) => {
@@ -929,7 +930,7 @@ export function ViewControls({
                           else delete totals[p.id];
                           change({ ...config, totals });
                         }}
-                        choices={[
+                        options={[
                           { value: '', label: 'No total' },
                           { value: 'count', label: 'Count' },
                           ...(resultType(p) === 'number'
@@ -1075,12 +1076,13 @@ function LayoutSettings({
   ) => (
     <div className="flex min-h-9 items-center gap-3 text-sm">
       <span className="flex-1">{label}</span>
-      <ChoiceSelect
-        label={label}
+      <OptionSelect
+        size="sm"
+        aria-label={label}
         className="w-40"
         value={String(settings[key] ?? fallback)}
         onChange={(value) => change({ ...config, settings: { ...settings, [key]: value || undefined } })}
-        choices={[
+        options={[
           { value: '', label: key === 'swimlane' ? 'None' : key === 'endDateProperty' ? 'Date range' : 'Automatic' },
           ...choices.map((choice) => ({ value: choice.id, label: choice.name })),
         ]}

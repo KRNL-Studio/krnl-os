@@ -18,7 +18,7 @@ import { automatic, localDay, viewerZone, type Property, type ViewRequest } from
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { typeLabel } from './propertyTypes';
 
 type Parsed = ReturnType<typeof readCsv>;
@@ -529,8 +529,8 @@ export function ImportExport({
                   <>
                     <div className="flex items-center gap-2 text-sm font-medium">
                       Tab
-                      <ChoiceSelect
-                        label="Sheet tab"
+                      <OptionSelect
+                        aria-label="Sheet tab"
                         className="w-56 min-w-0"
                         size="default"
                         value={tab}
@@ -538,7 +538,7 @@ export function ImportExport({
                           setTab(value);
                           reset();
                         }}
-                        choices={[
+                        options={[
                           ...(tabs.some((t) => t.gid === tab) ? [] : [{ value: tab, label: 'Linked tab' }]),
                           ...tabs.map((t) => ({ value: t.gid, label: t.name })),
                         ]}
@@ -605,8 +605,8 @@ export function ImportExport({
                               {parsed.records[0]?.[i]}
                             </span>
                           </span>
-                          <ChoiceSelect
-                            label={`Map ${name}`}
+                          <OptionSelect
+                            aria-label={`Map ${name}`}
                             className="w-full min-w-0"
                             size="default"
                             value={property?.id ?? ''}
@@ -622,7 +622,7 @@ export function ImportExport({
                                   : (existing ?? null);
                               setMapping(mapping.map((p, j) => (j === i ? next : p)));
                             }}
-                            choices={[
+                            options={[
                               { value: '', label: 'Skip' },
                               ...database.properties
                                 .filter((p) => !automatic(p.type))
@@ -643,8 +643,8 @@ export function ImportExport({
                                   )
                                 }
                               />
-                              <ChoiceSelect
-                                label={`Type for ${name}`}
+                              <OptionSelect
+                                aria-label={`Type for ${name}`}
                                 className="w-1/2 min-w-0"
                                 size="default"
                                 value={property.type}
@@ -659,7 +659,7 @@ export function ImportExport({
                                     setNotice(errorText(error));
                                   }
                                 }}
-                                choices={(
+                                options={(
                                   [
                                     'text',
                                     'number',
@@ -686,13 +686,13 @@ export function ImportExport({
                   </Card>
                   <div className="flex items-center gap-2 text-sm font-medium">
                     Key column
-                    <ChoiceSelect
-                      label="Import key column"
+                    <OptionSelect
+                      aria-label="Import key column"
                       className="w-56 min-w-0"
                       size="default"
                       value={keyProperty}
                       onChange={setKeyProperty}
-                      choices={[
+                      options={[
                         { value: '', label: 'Add every row' },
                         ...mapping
                           .filter((p): p is Property => !!p && !['person', 'multi_select', 'files'].includes(p.type))

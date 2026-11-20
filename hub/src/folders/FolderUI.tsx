@@ -24,7 +24,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -61,18 +61,14 @@ export function FolderFilter({ tree, value, onChange }: { tree: FolderTree; valu
     ...tree.flat.map(({ folder, depth }) => ({ value: folder._id, label: `${'\u00A0\u00A0'.repeat(depth)}${folder.name}` })),
   ];
   return (
-    <Select items={options} value={value} onValueChange={(next) => onChange(next ?? 'all')}>
-      <SelectTrigger size="sm" aria-label="Folder filter" className="folder-filter min-w-40">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {options.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
-            {option.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <OptionSelect
+      size="sm"
+      aria-label="Folder filter"
+      className="folder-filter min-w-40"
+      value={value}
+      onChange={(next) => onChange(next || 'all')}
+      options={options}
+    />
   );
 }
 

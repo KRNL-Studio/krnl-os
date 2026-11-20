@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { OptionSelect } from '@/components/OptionSelect';
 import { statuses, templates, type DocType } from '@/knowledge/templates';
 import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
 import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
@@ -291,33 +291,6 @@ function ScopeChips({
   );
 }
 
-function FilterSelect({
-  label,
-  value,
-  onChange,
-  options,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  options: { value: string; label: string }[];
-}) {
-  return (
-    <Select items={options} value={value} onValueChange={(next) => onChange(next ?? '')}>
-      <SelectTrigger size="sm" aria-label={label} className="min-w-36">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {options.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
-            {option.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-}
-
 function FilterPanel({
   typeFilter,
   onType,
@@ -335,8 +308,10 @@ function FilterPanel({
 }) {
   return (
     <Card id="document-filters" className="flex flex-wrap items-center gap-3 p-3">
-      <FilterSelect
-        label="Type"
+      <OptionSelect
+        size="sm"
+        className="min-w-36"
+        aria-label="Type"
         value={typeFilter}
         onChange={(next) => onType(next as DocType | '')}
         options={[
@@ -344,8 +319,10 @@ function FilterPanel({
           ...Object.entries(templates).map(([value, item]) => ({ value: value as DocType, label: item.label })),
         ]}
       />
-      <FilterSelect
-        label="Status"
+      <OptionSelect
+        size="sm"
+        className="min-w-36"
+        aria-label="Status"
         value={statusFilter}
         onChange={(next) => onStatus(next as Status | '')}
         options={[

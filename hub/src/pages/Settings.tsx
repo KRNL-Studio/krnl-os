@@ -15,7 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { ChoiceSelect } from '@/components/ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { SelectionDock } from '@/components/SelectionBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -455,13 +455,13 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
             <Label htmlFor="member-role">Role</Label>
             {/* As wide as the Room select below, so the two start on one line. */}
             <div className="flex w-56 items-center gap-2">
-              <ChoiceSelect
+              <OptionSelect
                 id="member-role"
-                label="Role"
+                aria-label="Role"
                 className="min-w-0 flex-1"
                 value={role}
                 onChange={(v) => setRoleState(v as typeof role)}
-                choices={[
+                options={[
                   ...(w.me.role === 'owner' ? [{ value: 'owner', label: 'Owner' }] : []),
                   { value: 'admin', label: 'Admin' },
                   { value: 'member', label: 'Member' },
@@ -491,13 +491,13 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
             <div className="space-y-4 border-t pt-5">
               <div className="flex items-center justify-between gap-3">
                 <Label htmlFor="member-room">Room</Label>
-                <ChoiceSelect
+                <OptionSelect
                   id="member-room"
-                  label="Room"
+                  aria-label="Room"
                   className="w-56"
                   value={room}
                   onChange={pickRoom}
-                  choices={[
+                  options={[
                     { value: 'workspace', label: 'Whole workspace' },
                     ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name })),
                   ]}
@@ -1011,13 +1011,13 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
             </fieldset>
             <div className="flex items-center justify-between gap-3">
               <Label htmlFor="key-days">Expires after</Label>
-              <ChoiceSelect
+              <OptionSelect
                 id="key-days"
-                label="Expires after"
+                aria-label="Expires after"
                 className="w-40"
                 value={days}
                 onChange={setDays}
-                choices={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
+                options={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
               />
             </div>
           </div>

@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
-import { ChoiceSelect } from './ChoiceSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { cellMembers } from './presentation';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
@@ -231,14 +231,15 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
                 />
               </div>
               {['date', 'person'].includes(p.type) && (
-                <ChoiceSelect
-                  label={`Dynamic ${p.name}`}
+                <OptionSelect
+                  size="sm"
+                  aria-label={`Dynamic ${p.name}`}
                   className="w-28 min-w-0"
                   value=""
                   onChange={(value) => {
                     if (value) setValues({ ...values, [p.id]: p.type === 'date' ? { start: value } : ['@me'] });
                   }}
-                  choices={[
+                  options={[
                     { value: '', label: 'Preset…' },
                     ...(p.type === 'date'
                       ? [
