@@ -211,8 +211,10 @@ test('template attachments are privately copied and survive template removal', a
     expect(copiedPage.split(`atlas://file/${attachment!.storageId}`)).toHaveLength(3);
     expect(copiedPage).not.toContain('/api/storage/template-image');
     expect(copiedPage).not.toContain('old-token');
-    expect(copiedPage).toContain(`https://example.com/image?storageId=${sourceMedia!.storageId}`);
-    expect(copiedPage).toContain(`Literal storageId=${sourceMedia!.storageId}`);
+    // Other text that names the source's file names the copy: the page shows only files it holds (KOB-406).
+    expect(copiedPage).toContain(`https://example.com/image?storageId=${attachment!.storageId}`);
+    expect(copiedPage).toContain(`Literal storageId=${attachment!.storageId}`);
+    expect(copiedPage).not.toContain(sourceMedia!.storageId);
     await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: id });
     expect(await owner.query(api.docs.get, { docId: pageId })).toBeTruthy();
     expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(3);

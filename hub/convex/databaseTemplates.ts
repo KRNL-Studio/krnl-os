@@ -120,12 +120,16 @@ async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>
     });
     copied.set(file.storageId, storageId);
   }
-  const content = JSON.stringify(document.toJSON(), (key: string, value: unknown) => {
+  // A download link becomes the copy's own link, without the source's path and token (KOB-443).
+  let content = JSON.stringify(document.toJSON(), (key: string, value: unknown) => {
     if ((key !== 'url' && key !== 'href') || typeof value !== 'string') return value;
     const id = fileId(value);
     const copy = id && copied.get(id);
     return copy ? `atlas://file/${copy}` : value;
   });
+  // Any other text that names a source file names the copy, so the page never shows a file it does not hold.
+  for (const [old, copy] of copied)
+    for (const prefix of ['atlas://file/', 'storageId=']) content = content.split(`${prefix}${old}`).join(`${prefix}${copy}`);
   return { content, copied };
 }
 export function copyFileValues(properties: Property[], values: Values, copied: Map<string, string>): Values {
