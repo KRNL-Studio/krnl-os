@@ -993,3 +993,42 @@ fn every_media_table_the_core_has_is_claimed_through_its_storage_index() {
     let ctx = Ctx::new(f.app(), &f.w.owner);
     assert_eq!(f.app().store.read(|r| Ok(authorize(&ctx, r, &id, None)?)).unwrap(), None);
 }
+
+// TS: hub/server/files.test.ts:475
+#[tokio::test]
+async fn attachments_kept_for_revision_reads_leave_room_at_the_active_limit() {
+    let f = files("active-attachment-limit");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.w.put(
+        Table::DocRevisions,
+        json!({ "docId": f.doc, "workspaceId": f.w.ws, "revision": 1, "markdown": format!("![](atlas://file/{id})"),
+                "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" }),
+    );
+    f.app()
+        .store
+        .write(|w| {
+            for _ in 0..499 {
+                w.insert(
+                    Table::DocMedia,
+                    fields(json!({ "docId": f.doc, "workspaceId": f.w.ws, "storageId": krnl_core::new_id(Table::Storage),
+                                   "createdBy": f.w.me, "name": "active.pdf", "size": 1, "contentType": "application/pdf" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    let attach = |storage_id: &str| {
+        f.w.call(
+            &f.w.owner,
+            "filesAccess:attach",
+            json!({ "docId": f.doc, "storageId": storage_id, "name": "new.pdf" }),
+        )
+    };
+    let fresh = f.stored(b"small", "application/pdf");
+    assert_eq!(attach(&fresh).unwrap()["storageId"], fresh);
+    let extra = f.stored(b"small", "application/pdf");
+    assert_eq!(attach(&extra).unwrap_err().to_string(), "Document has too many attachments");
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}

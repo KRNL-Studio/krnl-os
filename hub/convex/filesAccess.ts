@@ -110,7 +110,7 @@ export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   // alone must not bring another workspace's file under this page's access (KOB-407).
   const stored = meta as typeof meta & { workspaceId?: string; owner?: string };
   if (stored.workspaceId !== doc.workspaceId || stored.owner !== me._id) fail('bad_request', 'No valid recent upload');
-  const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
+  const { rows: existing } = await takeVisible(ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)), 500, a => !a.removedAt);
   if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
   const name = attachmentName(a.name);
   await ctx.db.insert('docMedia', { docId: doc._id, workspaceId: me.workspaceId, storageId: a.storageId, createdBy: me._id, name, size: meta.size, contentType: meta.contentType ?? 'application/octet-stream' });

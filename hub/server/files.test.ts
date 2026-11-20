@@ -471,3 +471,21 @@ test('archived attachment bytes stay readable and exportable under their current
   expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
   await expect(runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId })).rejects.toThrow(/cannot read/);
 });
+
+test('attachments kept for revision reads leave room at the active attachment limit', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.insert('docRevisions', { docId, workspaceId: ws, revision: 1, markdown: `![](atlas://file/${file.storageId})`, createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+    for (let i = 0; i < 499; i++) {
+      const path = `active-${i}`;
+      const storageId = await recordUpload({ path, store: 'postgres', key: path, workspaceId: ws, owner: ownerId, contentType: 'application/pdf', size: 1, sha256: 'unused' }) as Id<'_storage'>;
+      await ctx.db.insert('docMedia', { docId, workspaceId: ws, storageId, createdBy: ownerId, name: 'active.pdf', size: 1, contentType: 'application/pdf' });
+    }
+  });
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  const attach = (storageId: Id<'_storage'>) => runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:attach' }, { docId, storageId, name: 'new.pdf' });
+  const fresh = await legacyUpload(ownerId, ws);
+  await expect(attach(fresh)).resolves.toMatchObject({ storageId: fresh });
+  await expect(attach(await legacyUpload(ownerId, ws))).rejects.toThrow('Document has too many attachments');
+  expect((await download(file.url)).status).toBe(200);
+});

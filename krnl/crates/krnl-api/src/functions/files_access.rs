@@ -303,7 +303,8 @@ pub(crate) fn attach_file(
         return Err(fail("bad_request", "No valid recent upload"));
     }
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", str_of(&doc, "_id"));
-    if take_rows(w.walk(&range, Order::Asc, None)?, 500).len() >= 500 {
+    let active = |_: &Viewer, a: &Doc| !truthy(a.get("removedAt"));
+    if w.walk(&range, Order::Asc, None)?.visible_take(&viewer_for(me), &active, 500).len() >= 500 {
         return Err(fail("bad_request", "Document has too many attachments"));
     }
     w.insert(
