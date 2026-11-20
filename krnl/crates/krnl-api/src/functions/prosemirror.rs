@@ -15,13 +15,17 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use super::agent_api::read_agent_member;
+use super::agent_api::{agent_for, read_agent_member};
 use super::args::{args, id_arg, optional};
+use super::database_computed::prepare_local_computed;
+use super::database_shared::js_string;
+use super::database_values::validate_config;
+use super::databases::visible_view;
 use super::doc_content::{self, Live};
 use super::files_access;
 use super::js::{js_number, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{access, in_workspace, member_of, viewer_for, Level, REVOKED_CONNECTION};
+use crate::access::{access, in_workspace, member_of, viewer_for, Feature, Level, Place, REVOKED_CONNECTION};
 use crate::rpc::{Ctx, Identity, Reply};
 use crate::App;
 
@@ -78,7 +82,7 @@ pub(crate) fn document_access(
     id: &str,
     edit: bool,
     caller: &DocumentCaller,
-    record_action: bool,
+    record: Option<&Write>,
 ) -> AppResult<DocumentAccess> {
     let token = caller.token_hash.as_deref().filter(|s| !s.is_empty());
     let agent = caller.agent.as_deref().filter(|s| !s.is_empty());
@@ -90,25 +94,40 @@ pub(crate) fn document_access(
     if caller.mcp_token_hash.as_deref() == Some("") {
         return Err(AppError::app("unauthenticated", "Invalid OAuth token"));
     }
-    if caller.grant_token_hash.is_some() {
-        if token.is_none() {
+    if let Some(grant) = &caller.grant_token_hash {
+        let live = match token {
+            Some(token) => super::mcp_oauth::agent_grant_live(ctx.app, r, grant, token)?,
+            None => false,
+        };
+        if !live {
             return Err(AppError::app("forbidden", REVOKED_CONNECTION));
         }
-        krnl_core::unported!("agentGrantLive");
     }
     let doc = if krnl_core::id::is_id_of(id, Table::Docs) { r.get(Table::Docs, id)? } else { None };
     let doc =
         doc.filter(|d| !edit || !truthy(d.get("archived"))).ok_or_else(|| AppError::app("not_found", "No such doc"))?;
-    // TS: principalFor precedes the agent/member lookup, after the document lookup.
-    if caller.mcp_token_hash.is_some() {
-        krnl_core::unported!("documentAccess with an OAuth token");
-    }
-    let me = match (token, agent) {
-        (Some(_), Some(_)) if record_action => {
-            krnl_core::unported!("documentAccess for an agent key that records its action")
+    // TS: prosemirror.ts:47-52. principalFor precedes the agent/member lookup, after the document lookup.
+    let principal = match caller.mcp_token_hash.as_deref() {
+        Some(hash) if !hash.is_empty() => {
+            let principal = super::mcp_oauth::principal_for(ctx.app, r, hash)?;
+            let allowed =
+                principal.filter(|p| p.workspace_id == str_of(&doc, "workspaceId") && !(edit && p.scope != "write"));
+            if allowed.is_none() {
+                return Err(AppError::app("forbidden", "OAuth grant does not allow this document operation"));
+            }
+            allowed
         }
-        (Some(token), Some(agent)) => Some(read_agent_member(ctx, r, token, agent)?),
-        _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
+        _ => None,
+    };
+    let me = match principal {
+        Some(p) => Some(p.member),
+        None => match (token, agent) {
+            (Some(token), Some(agent)) => Some(match record {
+                Some(w) => agent_for(ctx, w, token, agent, false)?.1,
+                None => read_agent_member(ctx, r, token, agent)?,
+            }),
+            _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
+        },
     };
     let me = me
         .filter(|m| !truthy(m.get("removed")) && m.get("workspaceId") == doc.get("workspaceId"))
@@ -347,7 +366,13 @@ fn settle(app: &App, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 // TS: hub/convex/databaseLinked.ts:78 checkLinkedBlocks
-fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
+pub(crate) fn check_linked_blocks(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    blocks: &[Value],
+    previous: &[Value],
+) -> AppResult<()> {
     // TS: hub/convex/databaseLinked.ts:84 refs
     fn refs<'a>(items: &'a [Value], out: &mut Vec<&'a Value>) {
         for block in items {
@@ -362,6 +387,12 @@ fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Valu
     let (mut old, mut current) = (Vec::new(), Vec::new());
     refs(previous, &mut old);
     refs(blocks, &mut current);
+    // `===`: missing differs from null, and objects compare by identity, not their contents.
+    let same = |a: Option<&Value>, b: Option<&Value>| match (a, b) {
+        (Some(a @ (Value::Array(_) | Value::Object(_))), Some(b)) => std::ptr::eq(a, b),
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64().is_some_and(|a| Some(a) == b.as_f64()),
+        _ => a == b,
+    };
     for block in current {
         let prop = |name| block.get("props").and_then(|p| p.get(name));
         let config = prop("config").filter(|v| !v.is_null());
@@ -369,14 +400,46 @@ fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Valu
             continue;
         }
         if old.iter().any(|b| {
-            b.get("id") == block.get("id")
+            same(b.get("id"), block.get("id"))
                 && ["databaseId", "viewId", "config"]
                     .iter()
-                    .all(|name| b.get("props").and_then(|p| p.get(name)) == prop(name))
+                    .all(|name| same(b.get("props").and_then(|p| p.get(name)), prop(name)))
         }) {
             continue;
         }
-        krnl_core::unported!("checkLinkedBlocks for a linked database");
+        let id = js_string(prop("databaseId"));
+        let database =
+            if krnl_core::id::is_id_of(&id, Table::Databases) { w.get(Table::Databases, &id)? } else { None };
+        let database = match database {
+            Some(database)
+                if !truthy(database.get("archived"))
+                    && database.get("workspaceId") == me.get("workspaceId")
+                    && access(ctx, w, me).can(&Place::of(&database), Feature::Docs, Level::View)? =>
+            {
+                database
+            }
+            _ => return Err(AppError::app("forbidden", "You cannot link this database")),
+        };
+        let view_id = js_string(prop("viewId"));
+        let view = if krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
+            w.get(Table::DatabaseViews, &view_id)?
+        } else {
+            None
+        };
+        if view
+            .is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&Value::Object(view), me))
+        {
+            return Err(AppError::app("not_found", "No such view"));
+        }
+        let text = match prop("config") {
+            Some(Value::String(text)) => text.as_str(),
+            None => "{}",
+            Some(_) => "",
+        };
+        let config: Value =
+            serde_json::from_str(text).map_err(|_| AppError::app("bad_request", "Invalid linked view settings"))?;
+        validate_config(database.get("properties").unwrap_or(&Value::Null), &config)?;
+        prepare_local_computed(ctx, w, me, &Value::Object(database), &config)?;
     }
     Ok(())
 }
@@ -397,7 +460,7 @@ pub(crate) fn accept_steps(
 ) -> AppResult<DocumentResult> {
     let accepted = transform_steps(&live.doc, steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
-    check_linked_blocks(w, me, &blocks, &previous)?;
+    check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:347
     if options.kind != Some(RevisionKind::Restore) {
@@ -546,7 +609,7 @@ pub(crate) fn initialize_document(
     let accepted = parse_document(content)?;
     let creator = w.get(Table::Members, created_by)?.ok_or_else(|| AppError::app("not_found", "No such member"))?;
     let blocks = document_blocks(&accepted)?;
-    check_linked_blocks(w, &creator, &blocks, &[])?;
+    check_linked_blocks(ctx, w, &creator, &blocks, &[])?;
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:443
     if kind != RevisionKind::Restore {
@@ -585,7 +648,7 @@ struct AuthorizeArgs {
 pub(crate) fn authorize_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: AuthorizeArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, w, &a.doc_id, a.edit.unwrap_or(false), &a.caller, false)?;
+    let allowed = document_access(ctx, w, &a.doc_id, a.edit.unwrap_or(false), &a.caller, None)?;
     let doc = if settle_edits(ctx, w, &a.doc_id)?.is_some() {
         w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?
     } else {
@@ -621,7 +684,7 @@ struct CommitArgs {
 pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: CommitArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, w, &a.doc_id, true, &a.caller, true)?;
+    let allowed = document_access(ctx, w, &a.doc_id, true, &a.caller, Some(w))?;
     settle_edits(ctx, w, &a.doc_id)?;
     let doc = w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
     let live = live_document(w, &a.doc_id)?;
@@ -683,7 +746,7 @@ fn accept_typing(
     }
     let accepted = transform_steps(&live.doc, steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
-    check_linked_blocks(w, me, &blocks, &previous)?;
+    check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
     files_access::check_file_links(w, doc_id, &blocks, &previous)?;
     let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
@@ -724,7 +787,7 @@ fn accept_typing(
 /// TS: hub/convex/prosemirror.ts:456 checkRead, which the component's sync queries run before they
 /// answer: documentAccess for the signed-in member.
 fn check_read(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<()>> {
-    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
     check(&viewer_for(&allowed.me), allowed.doc, &in_workspace)
         .map(|seen| seen.map(|_| ()))
         .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))
@@ -829,7 +892,7 @@ struct SubmitSnapshotArgs {
 // client's snapshot would only write the whole page again. It is checked and not stored.
 fn submit_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitSnapshotArgs = args(a)?;
-    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
     let live = live_document(w, &a.id)?;
     if a.version != live.version as f64 || parse_document(&a.content)?.to_json_string() != live.doc.to_json_string() {
         return Err(AppError::app("conflict", "Snapshot does not match the live document"));
@@ -859,7 +922,7 @@ struct SubmitStepsArgs {
 // TS: hub/convex/prosemirror.ts:481 submitSteps
 fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitStepsArgs = args(a)?;
-    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
     valid_version(Some(a.version))?;
     let live = live_document(w, &a.id)?;
     if a.version < 1.0 || a.version > live.version as f64 {

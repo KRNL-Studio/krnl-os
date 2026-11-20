@@ -190,7 +190,7 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
-.db-title-cell [data-cell-text] > button {
+.db-title-cell [data-cell-text] > :is(button, span) {
   line-height: 17px;
 }
 .db-title-actions {
@@ -820,10 +820,16 @@
   width: revert-layer;
   height: revert-layer;
 }
-.bn-shadcn .db-linked-view .db-linked-title svg {
+.bn-shadcn .db-linked-view .db-linked-title svg,
+.bn-shadcn .db-linked-view .db-cell-edit svg {
   width: 13px;
   height: 13px;
 }
+.bn-shadcn .db-linked-view .db-filter-chip button svg {
+  width: 12px;
+  height: 12px;
+}
+.bn-shadcn .db-linked-view .db-title-actions [data-row-actions] svg,
 .bn-shadcn .db-linked-view .db-search-field > svg,
 .bn-shadcn .db-linked-view svg.db-header-icon {
   width: 14px;

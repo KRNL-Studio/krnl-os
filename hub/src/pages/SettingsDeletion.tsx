@@ -1,7 +1,7 @@
-// Deleting a workspace or your account (KOB-17). Both ask for a typed name and a sign-in from the last 10 minutes,
-// then wait before anything goes: 14 days read-only for a workspace, 7 days locked for an account. Either can be
-// cancelled until then.
-import { useEffect, useId, useState, type ReactNode } from 'react';
+// Deleting a workspace or your account (KOB-17). Both ask for a typed name and a sign-in from the last 10 minutes
+// (in the desktop app, system authentication), then wait before anything goes: 14 days read-only for a workspace,
+// 7 days locked for an account. Either can be cancelled until then.
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useLocation, useSearchParams } from 'react-router';
 import { ConvexError } from 'convex/values';
@@ -23,9 +23,14 @@ import { CancelWorkspaceDeletion } from '@/shell/ClosingBanner';
 import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
+import { useAuth } from '@/auth';
+import localProfile from './localProfileConfirm.txt?raw';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
+
+/** What a desktop profile with no email types to delete it. The core checks the same file (krnl/DECISIONS.md). */
+const LOCAL_CONFIRM = localProfile.trim();
 
 /** Signing in again comes back to Settings with this, and the dialog opens again. */
 const REOPEN = 'confirm';
@@ -54,6 +59,7 @@ function useReopen(which: string) {
 }
 
 export function DeleteWorkspace() {
+  const native = !!useAuth().reauthenticate;
   const w = useWorkspace();
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
@@ -71,7 +77,7 @@ export function DeleteWorkspace() {
   return (
     <Section
       title="Delete workspace"
-      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.`}
+      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes it from this computer only. Your hosted account and workspaces are not touched.' : ''}`}
     >
       <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace
@@ -84,7 +90,7 @@ export function DeleteWorkspace() {
         description={
           <>
             For 14 days it stays read-only: nothing new is written, device keys and room codes stop, and any owner can
-            cancel. Then every message, issue, page, board, file and run in it is deleted. {BACKUPS}
+            cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
           </>
         }
         label={`Type ${name} to confirm`}
@@ -100,6 +106,7 @@ export function DeleteWorkspace() {
 }
 
 export function DeleteAccount() {
+  const native = !!useAuth().reauthenticate;
   const preview = useQuery(api.accountDeletion.preview);
   const schedule = useMutation(api.accountDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-account');
@@ -108,22 +115,33 @@ export function DeleteAccount() {
   const list = (places: { name: string }[]) => places.map((p) => p.name).join(', ');
   return (
     <Section
-      title="Delete account"
-      desc="Your account, your History and your sign-in go. In workspaces shared with others, what you wrote stays, under Deleted user."
+      title={native ? 'Delete local profile' : 'Delete account'}
+      desc={
+        native
+          ? 'Your local profile and History go. Your hosted account and sign-in remain separate. In workspaces shared with others, what you wrote stays, under Deleted user.'
+          : 'Your account, your History and your sign-in go. In workspaces shared with others, what you wrote stays, under Deleted user.'
+      }
     >
       <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
-        Delete account
+        {native ? 'Delete local profile' : 'Delete account'}
       </Button>
       <TypedConfirm
         open={asking}
         onOpenChange={setAsking}
         reopen="delete-account"
-        title="Delete your account?"
+        title={native ? 'Delete your local profile?' : 'Delete your account?'}
         description={
-          <>
-            For 7 days it is locked: nothing reaches it, your devices&apos; agents stop, and signing in offers to
-            cancel. Then your profile, History and connections are deleted, and so is your sign-in. {BACKUPS}
-          </>
+          native ? (
+            <>
+              For 7 days your local profile is locked and your devices&apos; agents stop. Reopen this app to cancel.
+              Then your local profile, History and connections are deleted.
+            </>
+          ) : (
+            <>
+              For 7 days it is locked: nothing reaches it, your devices&apos; agents stop, and signing in offers to
+              cancel. Then your profile, History and connections are deleted, and so is your sign-in. {BACKUPS}
+            </>
+          )
         }
         notes={
           <>
@@ -135,15 +153,20 @@ export function DeleteAccount() {
             )}
             {alone.length > 0 && (
               <p className="rounded-md bg-muted px-3 py-2 text-base">
-                Nobody else is in {list(alone)}, so {alone.length > 1 ? 'they go' : 'it goes'} with your account.
+                Nobody else is in {list(alone)}, so {alone.length > 1 ? 'they go' : 'it goes'} with your{' '}
+                {native ? 'local profile' : 'account'}.
               </p>
             )}
           </>
         }
         blocked={blockers.length > 0}
-        label={`Type your email address, ${email}, to confirm`}
-        matches={(typed) => !!email && typed.trim().toLowerCase() === email.toLowerCase()}
-        confirmLabel="Delete account"
+        label={native && !email ? `Type ${LOCAL_CONFIRM} to confirm` : `Type your email address, ${email}, to confirm`}
+        matches={(typed) =>
+          native && !email
+            ? typed.trim() === LOCAL_CONFIRM
+            : !!email && typed.trim().toLowerCase() === email.toLowerCase()
+        }
+        confirmLabel={native ? 'Delete local profile' : 'Delete account'}
         onConfirm={async (confirm) => {
           await schedule({ confirm });
         }}
@@ -152,7 +175,8 @@ export function DeleteAccount() {
   );
 }
 
-/** Asks for a name to be typed, and when the server wants a fresh sign-in, offers one that comes back here. */
+/** Asks for a name to be typed, and when the server wants a fresh sign-in, offers one that comes back here. In the
+ * desktop app that is system authentication, after which the same value is sent once more. */
 function TypedConfirm({
   open,
   onOpenChange,
@@ -179,31 +203,58 @@ function TypedConfirm({
   onConfirm: (typed: string) => Promise<void>;
 }) {
   const id = useId();
+  const { reauthenticate } = useAuth();
   const { pathname } = useLocation();
   const [typed, setTyped] = useState('');
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<'saving' | 'authenticating' | null>(null);
   const [error, setError] = useState<{ text: string; reauth: boolean } | null>(null);
+  // The system prompt being shown, if any. Editing, cancelling or closing stops it, and nothing is sent.
+  const prompt = useRef<AbortController | null>(null);
+  const stopPrompt = () => {
+    prompt.current?.abort();
+    prompt.current = null;
+  };
+  useEffect(() => () => prompt.current?.abort(), []);
   const change = (next: boolean) => {
-    if (pending) return;
+    if (pending === 'saving') return;
+    stopPrompt();
+    setPending(null);
     onOpenChange(next);
     if (!next) {
       setTyped('');
       setError(null);
     }
   };
-  const run = async () => {
-    if (pending || blocked || !matches(typed)) return;
-    setPending(true);
+  const run = async (authenticate = false) => {
+    if (pending || prompt.current || blocked || !matches(typed)) return;
+    const confirm = typed;
     setError(null);
+    if (authenticate && reauthenticate) {
+      const controller = new AbortController();
+      prompt.current = controller;
+      setPending('authenticating');
+      try {
+        await reauthenticate(controller.signal);
+      } catch (e) {
+        if (prompt.current !== controller) return;
+        prompt.current = null;
+        setPending(null);
+        setError({ text: e instanceof Error ? e.message : errorText(e), reauth: true });
+        return;
+      }
+      if (prompt.current !== controller) return;
+      prompt.current = null;
+    }
+    setPending('saving');
     try {
-      await onConfirm(typed);
+      await onConfirm(confirm);
       setTyped('');
       onOpenChange(false);
     } catch (e) {
       const reauth = e instanceof ConvexError && (e.data as { code?: string })?.code === 'reauth';
-      setError({ text: errorText(e), reauth });
+      setError({ text: reauth && reauthenticate ? 'Use system authentication to confirm.' : errorText(e), reauth });
     } finally {
-      setPending(false);
+      setPending(null);
     }
   };
   const signInAgain = () => {
@@ -223,7 +274,8 @@ function TypedConfirm({
           className="grid gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            void run();
+            // After the desktop app's refusal, Enter does what the button in front of the person does.
+            void run(!!reauthenticate && !!error?.reauth);
           }}
         >
           <Label htmlFor={id}>{label}</Label>
@@ -234,6 +286,10 @@ function TypedConfirm({
             spellCheck={false}
             disabled={blocked}
             onChange={(e) => {
+              if (pending === 'authenticating') {
+                stopPrompt();
+                setPending(null);
+              }
               setTyped(e.target.value);
               setError(null);
             }}
@@ -249,10 +305,19 @@ function TypedConfirm({
             </p>
           )}
           <DialogFooter className="mt-2">
-            <Button type="button" variant="outline" disabled={pending} onClick={() => change(false)}>
+            <Button type="button" variant="outline" disabled={pending === 'saving'} onClick={() => change(false)}>
               Cancel
             </Button>
-            {error?.reauth ? (
+            {reauthenticate && (error?.reauth || pending === 'authenticating') ? (
+              <Button
+                key="confirm"
+                type="button"
+                disabled={!!pending || blocked || !matches(typed)}
+                onClick={() => void run(true)}
+              >
+                {pending === 'authenticating' ? 'Authenticating…' : 'Use system authentication'}
+              </Button>
+            ) : error?.reauth ? (
               <Button key="again" type="button" onClick={signInAgain}>
                 Sign in again
               </Button>
@@ -261,7 +326,7 @@ function TypedConfirm({
                 key="confirm"
                 type="submit"
                 variant="destructive"
-                disabled={pending || blocked || !matches(typed)}
+                disabled={!!pending || blocked || !matches(typed)}
               >
                 {pending ? 'Working…' : confirmLabel}
               </Button>

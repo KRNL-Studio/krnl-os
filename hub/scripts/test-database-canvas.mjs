@@ -79,6 +79,24 @@ try {
   await page.goto('http://atlas.test/canvas');
   const surface = page.locator('.db-grid-canvas[data-first-row]');
   await expect(surface).toBeVisible();
+  const grid = page.getByRole('treegrid', { name: 'Database table' });
+  await grid.focus();
+  await page.keyboard.press('Enter');
+  const name = page.getByRole('textbox', { name: 'Name', exact: true });
+  await expect(name).toBeFocused();
+  await name.fill('Renamed');
+  await page.keyboard.press('Enter');
+  await expect(grid).toBeFocused();
+  await expect(page.locator('#last-edit')).toHaveText('{"rowId":"source-0","values":{"title":"Renamed"}}');
+  await page.keyboard.press('Enter');
+  await expect(name).toBeFocused();
+  await name.fill('Discard this');
+  await page.keyboard.press('Escape');
+  await expect(grid).toBeFocused();
+  await expect(page.locator('[data-cell="0:0"]')).toContainText('Renamed');
+  await expect(page.locator('#last-edit')).toHaveText('{"rowId":"source-0","values":{"title":"Renamed"}}');
+  await page.reload();
+  await expect(surface).toBeVisible();
   await expect(page.getByRole('gridcell', { name: 'Error: Division by zero' })).toHaveAttribute('aria-invalid', 'true');
   expect(await page.evaluate(() => window.drawn.some((r) => r.text === 'Acme'))).toBe(true);
   expect(await page.evaluate(() => window.drawn.some((r) => r.text === '1 restricted'))).toBe(true);
@@ -105,7 +123,6 @@ try {
   await expect(page.locator('#last-edit')).toContainText('target-3');
   expect(JSON.parse(await page.locator('#last-edit').textContent()).values.rel).not.toContain('target-1');
   await page.getByRole('button', { name: 'Done', exact: true }).click();
-  const grid = page.getByRole('treegrid', { name: 'Database table' });
   await grid.focus();
   await grid.press('Enter');
   await expect(page.getByRole('textbox', { name: 'Search related rows' })).toBeVisible();
@@ -161,6 +178,14 @@ try {
   await expect(page.locator('[data-cell="0:2"]')).toHaveText('Error: Division by zero');
   await expect(page.locator('[data-cell="0:2"]')).toHaveAttribute('aria-invalid', 'true');
   expect(await tree.textContent()).not.toContain('private-id');
+  await page.getByRole('button', { name: 'Toggle editing' }).click();
+  await page.mouse.click(box.x + 100, box.y + 18);
+  const parent = page.locator('[data-cell="0:0"]').locator('..');
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await surface.dispatchEvent('dblclick', { clientX: box.x + 100, clientY: box.y + 18 });
+  await expect(page.getByRole('textbox', { name: 'Name', exact: true })).toBeFocused();
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
   await clickChip(1, 'link');
   await expect(page.locator('#location')).toHaveText('/rows/target-0');
   await page.screenshot({ path: '/tmp/atlas-relations-canvas.png' });
@@ -186,7 +211,7 @@ try {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(errors).toEqual([]);
   console.log(
-    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas, nested collapse/context with relation links/errors, the last row, and the phone card list.',
+    'Canvas integration passed: title editing by keyboard and double-click, painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas, nested collapse/context with relation links/errors, the last row, and the phone card list.',
   );
 } finally {
   await browser?.close();

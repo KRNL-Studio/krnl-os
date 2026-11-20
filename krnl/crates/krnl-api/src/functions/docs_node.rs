@@ -3,14 +3,17 @@
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::blocknote::{blocks_to_markdown, markdown_to_blocks};
 use krnl_docs::document::{blocks_node, document_blocks, document_markdown, parse_document};
-use krnl_store::Write;
+use krnl_store::{Doc, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
+use super::database_shared::js_string;
+use super::databases::visible_view;
 use super::js::{js_len, js_number, truthy};
 use super::prosemirror::{self, DocumentCaller, RestoreKind};
 use super::{Job, Jobs};
+use crate::access::{access, Feature, Level, Place};
 use crate::rpc::{ActionCtx, Ctx};
 
 pub const JOBS: Jobs = &[("docsNode:seed", Job::Action(seed))];
@@ -53,26 +56,79 @@ struct ReadArgs {
 
 // TS: hub/convex/databaseLinked.ts:130 describe
 fn describe(ctx: &Ctx, w: &Write, doc_id: &str, caller: &DocumentCaller, blocks: Vec<Value>) -> AppResult<Value> {
-    let allowed = prosemirror::document_access(ctx, w, doc_id, false, caller, false)?;
+    let allowed = prosemirror::document_access(ctx, w, doc_id, false, caller, None)?;
     // TS: hub/convex/databaseLinked.ts:135 map
-    fn map(items: Vec<Value>) -> AppResult<Vec<Value>> {
+    fn map(ctx: &Ctx, w: &Write, me: &Doc, items: Vec<Value>) -> AppResult<Vec<Value>> {
         let mut results = Vec::new();
         for mut block in items {
-            if block.get("type").and_then(Value::as_str) == Some("databaseView") {
-                krnl_core::unported!("describe for a linked database");
+            if block.get("type").and_then(Value::as_str) != Some("databaseView") {
+                if truthy(block.get("children")) {
+                    let children = block
+                        .get("children")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("block children are not an array")))?;
+                    block["children"] = json!(map(ctx, w, me, children.clone())?);
+                }
+                results.push(block);
+                continue;
             }
-            if truthy(block.get("children")) {
-                let children = block
-                    .get("children")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| AppError::Internal(anyhow::anyhow!("block children are not an array")))?;
-                block["children"] = json!(map(children.clone())?);
+            let props = block.get("props").cloned().unwrap_or(Value::Null);
+            let id = js_string(props.get("databaseId"));
+            let database =
+                if krnl_core::id::is_id_of(&id, Table::Databases) { w.get(Table::Databases, &id)? } else { None };
+            let allowed = match database.as_ref() {
+                Some(database) => {
+                    !truthy(database.get("archived"))
+                        && database.get("workspaceId") == me.get("workspaceId")
+                        && access(ctx, w, me).can(&Place::of(database), Feature::Docs, Level::View)?
+                }
+                None => false,
+            };
+            let view_id = js_string(props.get("viewId"));
+            let view = if allowed && krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
+                w.get(Table::DatabaseViews, &view_id)?.map(Value::Object)
+            } else {
+                None
+            };
+            let mut props = props.as_object().cloned().unwrap_or_default();
+            props.remove("databaseName");
+            if let Some(name) =
+                if allowed { database.as_ref().and_then(|d| d.get("name")).cloned() } else { Some(json!("No access")) }
+            {
+                props.insert("databaseName".into(), name);
             }
+            let view = view.filter(|view| {
+                visible_view(view, me) && view.get("databaseId") == database.as_ref().and_then(|d| d.get("_id"))
+            });
+            props.remove("viewName");
+            if let Some(name) = match view {
+                Some(view) => view.get("name").cloned(),
+                None => Some(json!("")),
+            } {
+                props.insert("viewName".into(), name);
+            }
+            let url = match database.as_ref().filter(|_| allowed) {
+                Some(database) => {
+                    let project = if truthy(database.get("projectId")) {
+                        format!("/p/{}", js_string(database.get("projectId")))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "/w/{}{project}/databases/{}",
+                        js_string(database.get("workspaceId")),
+                        js_string(database.get("_id"))
+                    )
+                }
+                None => String::new(),
+            };
+            props.insert("url".into(), json!(url));
+            block["props"] = Value::Object(props);
             results.push(block);
         }
         Ok(results)
     }
-    let blocks = super::doc_mentions::with_current_names(ctx, w, &allowed.me, map(blocks)?)?;
+    let blocks = super::doc_mentions::with_current_names(ctx, w, &allowed.me, map(ctx, w, &allowed.me, blocks)?)?;
     Ok(json!({ "markdown": blocks_to_markdown(&blocks), "blocks": blocks }))
 }
 
@@ -126,8 +182,11 @@ struct WriteArgs {
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(usize)>;
 #[cfg(test)]
+type PrepareHook = Box<dyn FnOnce()>;
+#[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_COMMIT: std::cell::RefCell<Option<CommitHook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_PREPARE: std::cell::RefCell<Option<PrepareHook>> = const { std::cell::RefCell::new(None) };
 }
 
 // TS: hub/convex/docsNode.ts:44 writeDocument
@@ -148,6 +207,10 @@ pub(crate) fn write_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         input["blocks"] = json!(blocks);
     }
     let prepared = prepare_document(input)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_PREPARE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     let incoming = parse_document(prepared["content"].as_str().unwrap())?;
     let can_retry = a.mode == Some(Mode::Append) && a.expected_revision.is_none() && a.base_version.is_none();
     for attempt in 0.. {

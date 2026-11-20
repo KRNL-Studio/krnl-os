@@ -87,17 +87,15 @@ fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) -> AppResult<
     }
 }
 
-/// TS: agentApi.ts:1195 knowledgeOrigin: absolute links when a public origin is configured. The
-/// core has no public address yet (KOB-325), so links stay relative, as today's backend gives them
-/// with no ATLAS_PUBLIC_URL set.
-fn knowledge_origin() -> Option<String> {
-    None
+/// TS: hub/convex/agentApi.ts:1195 knowledgeOrigin. D7 uses the core's configured MCP origin.
+fn knowledge_origin(ctx: &Ctx) -> Option<url::Url> {
+    ctx.app.mcp.origin().ok().and_then(|origin| url::Url::parse(&origin).ok())
 }
 
-fn absolute(url: &str) -> String {
-    match knowledge_origin() {
-        Some(origin) => format!("{origin}{url}"),
-        None => url.to_owned(),
+fn absolute(url: &str, origin: Option<&url::Url>) -> AppResult<String> {
+    match origin {
+        Some(origin) => origin.join(url).map(String::from).map_err(|e| AppError::Internal(e.into())),
+        None => Ok(url.to_owned()),
     }
 }
 
@@ -123,6 +121,7 @@ pub fn knowledge_search(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Vi
         kind,
     };
     let result = search_for(ctx, r, me, &args)?;
+    let origin = knowledge_origin(ctx);
     try_map(result, |v| {
         let mut results = Vec::new();
         for hit in v["page"].as_array().into_iter().flatten() {
@@ -133,7 +132,7 @@ pub fn knowledge_search(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Vi
                     out.insert(k.into(), x.clone());
                 }
             }
-            out.insert("url".into(), json!(absolute(hit["url"].as_str().unwrap_or_default())));
+            out.insert("url".into(), json!(absolute(hit["url"].as_str().unwrap_or_default(), origin.as_ref())?));
             if hit["type"] == "doc" {
                 for k in ["revision", "status", "docType"] {
                     if let Some(x) = hit.get(k) {
@@ -154,10 +153,11 @@ pub fn knowledge_search(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Vi
 pub fn knowledge_fetch(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let wanted = knowledge_text(a, "id", 200, true)?.unwrap_or_default();
     let hit = fetch_for(ctx, r, me, wanted)?;
+    let origin = knowledge_origin(ctx);
     try_map(hit, |v| {
         let Value::Object(mut v) = v else { unreachable!("a hit is an object") };
         let updated = updated_iso(&v)?;
-        let url = absolute(v["url"].as_str().unwrap_or_default());
+        let url = absolute(v["url"].as_str().unwrap_or_default(), origin.as_ref())?;
         let full = format!("{}:{}", v["type"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default());
         v.insert("id".into(), json!(full));
         v.insert("url".into(), json!(url));

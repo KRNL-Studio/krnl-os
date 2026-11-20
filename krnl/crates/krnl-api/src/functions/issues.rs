@@ -34,8 +34,8 @@ use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, require_member,
-    seen_member, viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
+    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, require_member, seen_member,
+    viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -55,10 +55,6 @@ pub const FUNCTIONS: Functions = &[
     ("issues:check", Run::Mutation(check_done_when)),
     ("issues:triage", Run::Mutation(triage)),
     ("issues:comment", Run::Mutation(comment)),
-    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub.
-    ("github:forProject", Run::Query(github_for_project)),
-    ("github:proposals", Run::Query(github_proposals)),
-    ("github:issueLinks", Run::Query(empty_for_issue)),
 ];
 
 const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
@@ -72,8 +68,8 @@ const OPEN_MAX: usize = 1000;
 const READ_MAX: usize = 5000;
 /// Labels offered to filter by.
 const LABEL_CHOICES: usize = 100;
-const LABEL_MAX: usize = 30;
-const LABELS_MAX: usize = 10;
+pub(crate) const LABEL_MAX: usize = 30;
+pub(crate) const LABELS_MAX: usize = 10;
 /// The most sub-issues one issue can have.
 const CHILDREN_MAX: usize = 100;
 /// Open issues My issues shows.
@@ -187,16 +183,20 @@ fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) 
 
 /// A project the caller may read issues in, with their membership, their perms there and their access
 /// (issues.ts readableProject).
-struct Readable<'a> {
+pub(super) struct Readable<'a> {
     viewer: Viewer,
     me: Visible<Doc>,
-    project: Visible<Doc>,
+    pub(super) project: Visible<Doc>,
     perms: Perms,
-    ac: Access<'a>,
+    pub(super) ac: Access<'a>,
 }
 
 // TS: hub/convex/issues.ts:53
-fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> AppResult<Option<Readable<'a>>> {
+pub(super) fn readable_project<'a>(
+    ctx: &'a Ctx<'a>,
+    r: &'a Read<'a>,
+    project_id: &str,
+) -> AppResult<Option<Readable<'a>>> {
     let Some(project) = r.get(Table::Projects, project_id)? else { return Ok(None) };
     let Some((viewer, me)) = seen_member(ctx, r, str_of(&project, "workspaceId"))? else { return Ok(None) };
     let ac = access(ctx, r, me.get());
@@ -211,7 +211,7 @@ fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> 
 /// An issue the caller may see: its project is readable and its folder lets them in (`readableProject`, then
 /// `r.ac.open(issue.folderId)`, as get, children and the rest ask it).
 // TS: hub/convex/issues.ts:250
-fn readable_issue<'a>(
+pub(super) fn readable_issue<'a>(
     ctx: &'a Ctx<'a>,
     r: &'a Read<'a>,
     issue_id: &str,
@@ -864,13 +864,37 @@ pub fn description_history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /* ------------------------------------------------------------------ making and changing */
 
+/// A line on an issue's activity written by a member: `add_activity_by` with `By::Member`.
+pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &str, body: &str) -> AppResult<()> {
+    add_activity_by(w, issue_id, By::Member(author_id), kind, body)
+}
+
+/// Who wrote a line on an issue's activity (lib/issueActivity.ts `ActivityLine`): a member (`authorId`), or with
+/// no member GitHub (`github`, docs/github.md) or a linked service (`source`, docs/whats-true.md).
+pub(crate) enum By<'a> {
+    Member(&'a str),
+    GitHub { login: Option<&'a str>, url: &'a str },
+    Service { name: &'a str, url: &'a str },
+}
+
 /// The one way to write on an issue's activity (lib/issueActivity.ts addActivity). It also stamps the issue as
 /// updated now and raises its revision, which a time cannot do for two lines in the same millisecond.
-pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &str, body: &str) -> AppResult<()> {
-    w.insert(
-        Table::IssueActivity,
-        fields(json!({ "authorId": author_id, "body": body, "issueId": issue_id, "kind": kind })),
-    )?;
+// TS: lib/issueActivity.ts:13-17
+pub(crate) fn add_activity_by(w: &Write, issue_id: &str, by: By, kind: &str, body: &str) -> AppResult<()> {
+    let mut line = fields(json!({ "body": body, "issueId": issue_id, "kind": kind }));
+    match by {
+        By::Member(author_id) => line.insert("authorId".into(), json!(author_id)),
+        // A login GitHub did not send is no field at all, as Convex drops an undefined one.
+        By::GitHub { login, url } => {
+            let mut github = json!({ "url": url });
+            if let Some(login) = login {
+                github["login"] = json!(login);
+            }
+            line.insert("github".into(), github)
+        }
+        By::Service { name, url } => line.insert("source".into(), json!({ "name": name, "url": url })),
+    };
+    w.insert(Table::IssueActivity, line)?;
     let revision = w.get(Table::Issues, issue_id)?.and_then(|i| f64_of(&i, "revision")).unwrap_or(0.0);
     w.patch(
         Table::Issues,
@@ -879,6 +903,86 @@ pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &st
     )?;
     Ok(())
 }
+
+/// Where a change GitHub made came from: the person on GitHub, and the pull request (TS `GitHubCause`).
+pub(crate) struct GitHubCause<'a> {
+    pub login: Option<&'a str>,
+    pub url: &'a str,
+    pub what: &'a str,
+}
+
+/// GitHub moves an issue (docs/github.md): a linked pull request opened or merged. Written on the activity as
+/// GitHub's, with no member. The caller decides the move is forward only.
+// TS: issues.ts:825-827
+pub(crate) fn move_from_github(w: &Write, issue: &Doc, status: &str, cause: &GitHubCause) -> AppResult<()> {
+    let by = By::GitHub { login: cause.login, url: cause.url };
+    move_from_outside(w, issue, status, by, cause.what, "on GitHub")
+}
+
+/// A linked service moves an issue it opened (what's true?, docs/whats-true.md). Written on the activity as the
+/// service's, with no member, and linked to the record that moved it.
+// TS: issues.ts:831-833
+pub(crate) fn move_from_service(
+    w: &Write,
+    issue: &Doc,
+    status: &str,
+    name: &str,
+    url: &str,
+    what: &str,
+) -> AppResult<()> {
+    move_from_outside(w, issue, status, By::Service { name, url }, what, &format!("in {name}"))
+}
+
+// TS: issues.ts:835-873
+fn move_from_outside(w: &Write, issue: &Doc, status: &str, by: By, what: &str, place: &str) -> AppResult<()> {
+    // A pull request event cannot stand in for the queue's independent review.
+    if open_queue_job(issue) {
+        return Ok(());
+    }
+    let was = str_of(issue, "status");
+    if was == status {
+        return Ok(());
+    }
+    let issue_id = str_of(issue, "_id");
+    let project_id = str_of(issue, "projectId");
+    let now = now_ms();
+    w.patch(
+        Table::Issues,
+        issue_id,
+        fields(json!({
+            "status": status,
+            "statusAt": js_number(now),
+            "rank": js_number(next_rank(w, project_id, status)?),
+            "completedAt": if status == "done" { js_number(now) } else { Value::Null },
+        })),
+    )?;
+    recount_children(w, opt_str(issue, "parentId"))?;
+    let body = format!("moved it from {} to {}: {what}", status_label(was), status_label(status));
+    add_activity_by(w, issue_id, by, "change", &body)?;
+    // Done, or In review because a merge left a "Done when" list to confirm: either way its creator hears.
+    if status == "done" || status == "in_review" {
+        // TS `(await ctx.db.get('projects', issue.projectId))!`: an issue's project is there.
+        let project = w
+            .get(Table::Projects, project_id)?
+            .ok_or_else(|| anyhow::anyhow!("issue {issue_id} names project {project_id}, which is gone"))?;
+        // It is the app's notice, from no one, so no caller's access routes it.
+        let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+        let notice = Notice {
+            workspace_id: str_of(issue, "workspaceId").to_owned(),
+            kind: "comment",
+            title: format!("{} {}", key_of(&project, issue), str_of(issue, "title")),
+            preview: Some(format!("{} {place}: {what}", status_label(status))),
+            issue_id: Some(issue_id.to_owned()),
+            ..Notice::default()
+        };
+        notify(w, &anyone, str_of(issue, "creatorId"), notice)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "issues_outside_tests.rs"]
+mod outside_tests;
 
 /// A change its activity has no line for (moving a card within its column) still raises the revision, so an Undo
 /// from before it no longer applies (lib/issueActivity.ts touchIssue).
@@ -1272,7 +1376,8 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     doc.insert("creatorId", json!(str_of(me, "_id")));
     if let Some(d) = &a.description {
-        doc.insert("description", json!(js_slice(d, 50000)));
+        // TS: hub/convex/issues.ts:597 slices first; hub/server/engine/runtime.ts:100-104 strips NULs on write.
+        doc.insert("description", json!(js_slice(d, 50000).replace('\0', "")));
     }
     if let Some(d) = due {
         doc.insert("dueDate", json!(d));
@@ -2352,62 +2457,6 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
         notify(w, &viewer, to, notice("comment"))?;
     }
     Ok(())
-}
-
-/* ------------------------------------------------------------------ what the issue pages ask of other modules */
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectArgs {
-    project_id: String,
-}
-
-/// `{ projectId: v.id('projects') }`, checked as the validator checks it.
-fn project_args(a: Value) -> AppResult<String> {
-    let ProjectArgs { project_id } = args(a)?;
-    id_arg(&project_id, Table::Projects, "projectId")?;
-    Ok(project_id)
-}
-
-/// github:forProject. The GitHub App is not set up on a device, so nothing is installed or connected; the github
-/// module's port fills these in. Who may read it is github.ts `readable`, which asks what readableProject asks.
-// TS: hub/convex/github.ts:120 (forProjectFor)
-pub fn github_for_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let project_id = project_args(a)?;
-    let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    // The browser's call has no `as`, so the caller decides for themself.
-    let manages = is_admin(p.me.get());
-    Ok(p.project.zip(p.me).map(|(project, _)| {
-        json!({
-            "canManage": manages,
-            "configured": false,
-            "installations": [],
-            "installed": false,
-            "noRepository": project.get("noRepository").filter(|v| !v.is_null()).cloned().unwrap_or(json!(false)),
-            "repos": [],
-            "strays": [],
-        })
-    }))
-}
-
-/// github:proposals: merged pull requests that would finish issues here, which only a connected repository makes.
-/// Each would be shown only if `r.ac.can(issue, 'issues', 'view')`.
-// TS: hub/convex/github.ts:572 (proposalsFor)
-pub fn github_proposals(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let project_id = project_args(a)?;
-    let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    let level = p.perms.issues;
-    Ok(p.project.map(|_| json!({ "canAccept": level >= Level::Edit, "rows": [] })))
-}
-
-/// github:issueLinks: an issue's pull requests, which only a connected repository makes.
-// TS: hub/convex/github.ts:1352
-pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let issue_id = issue_args(a)?;
-    let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(issue.map(|_| json!([])))
 }
 
 #[cfg(test)]

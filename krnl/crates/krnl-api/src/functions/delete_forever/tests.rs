@@ -1,7 +1,8 @@
 //! hub/convex/deleteForever.test.ts, the deleteForever parts of knowledgeBulk.test.ts, and the cases of
 //! issues.test.ts, runs.test.ts and subIssues.test.ts that delete an issue for good. Moving a project's
-//! knowledge (moveKnowledge.ts) is not in the core yet: where today's tests move it, the project's
-//! `moving` and `movingIn` are set, and docs moved, as that move leaves them.
+//! knowledge (moveKnowledge.ts) is ported in move_knowledge.rs and tested in move_knowledge/tests.rs. Where
+//! today's tests move it, these set the project's `moving` and `movingIn` and move rows by hand, as that move
+//! leaves them, only to isolate the deleteForever answers.
 
 use std::collections::HashMap;
 
@@ -304,8 +305,9 @@ fn an_issue_is_deleted_for_good_by_its_key() {
 }
 
 // TS: hub/convex/deleteForever.test.ts:171, its delete forever part: who may, archiving first, and that the deletion
-// takes the issue and leaves what moved out. moveKnowledge is not in the core yet, so its refusals, the copied folders
-// and their access are not tested here; a page and a database are put in Ridge by hand, as the move leaves them.
+// takes the issue and leaves what moved out. Its moveKnowledge part (the refusals, the copied folders and their access)
+// is tested in move_knowledge/tests.rs, archived_project_moves_knowledge_under_restricted_folder_copies; here a page
+// and a database are put in Ridge by hand, as the move leaves them.
 #[test]
 fn a_project_is_deleted_only_once_archived_and_what_moved_out_stays() {
     let x = Fx::new("df-project");
@@ -337,7 +339,8 @@ fn a_project_is_deleted_only_once_archived_and_what_moved_out_stays() {
 }
 
 // TS: hub/convex/deleteForever.test.ts:253, only its "still moving" refusal, with the move marked on the project by hand
-// as moveKnowledge.start marks it. The move carrying on in batches is moveKnowledge's, not ported yet.
+// as moveKnowledge.start marks it. The move carrying on in batches is tested in move_knowledge/tests.rs,
+// batches_lock_both_projects_and_clear_their_marks_after_scheduler_completion.
 #[test]
 fn a_project_cannot_be_deleted_while_its_knowledge_is_still_moving() {
     let x = Fx::new("df-moving");
@@ -383,8 +386,8 @@ fn nobody_who_may_not_delete_a_project_is_told_what_it_holds() {
 }
 
 // TS: hub/convex/deleteForever.test.ts:484: not restored and not deleted again while it goes, then gone. Its
-// moveKnowledge.start refusal (not moved into) is left out: moveKnowledge is not in the core yet. Here each call is its
-// own transaction, where today's runs them in one.
+// moveKnowledge.start refusal (not moved into, :499) is tested in move_knowledge/tests.rs,
+// deleting_target_is_refused_before_any_move. Here each call is its own transaction, where today's runs them in one.
 #[test]
 fn a_project_being_deleted_for_good_is_not_restored_or_deleted_again() {
     let x = Fx::new("df-going");
@@ -462,7 +465,8 @@ fn a_deleted_root_goes_once_its_last_reply_has_however_that_reply_went() {
 
 // TS: hub/convex/deleteForever.test.ts:567, only its deleteForever refusal ("moving into this project"), with movingIn
 // set by hand as moveKnowledge.start sets it. The copied folder, shareMention's refusal and movingIn clearing when the
-// move ends are moveKnowledge's, not ported yet.
+// move ends are tested in move_knowledge/tests.rs,
+// batches_lock_both_projects_and_clear_their_marks_after_scheduler_completion.
 #[test]
 fn a_move_into_a_project_keeps_it_from_being_deleted() {
     let x = Fx::new("df-moving-in");
@@ -547,9 +551,9 @@ fn a_project_being_deleted_takes_no_run_even_one_asked_for_by_its_channel_alone(
     assert!(x.gone(Table::Projects, &x.vale));
 }
 
-// TS: hub/convex/deleteForever.test.ts:682: the run is kept but listed nowhere (runs:list, the agent's runs), and the
-// database, if still there, is not opened. exports:page (not in the core yet) is left out, and the failed batch is made
-// by marking the step's job failed.
+// TS: hub/convex/deleteForever.test.ts:682: the run is kept but listed nowhere (runs:list, the agent's runs, the
+// workspace export), and the database, if still there, is not opened. The failed batch is made by marking the step's
+// job failed.
 #[test]
 fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_deleted() {
     let x = Fx::new("df-finished-run");
@@ -579,6 +583,8 @@ fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_delete
     assert!(!listed.as_array().unwrap().iter().any(|r| r["run"]["_id"] == json!(run)), "{listed}");
     let runs = x.w.ok(&key, agent, "runs", json!({}));
     assert!(!runs.to_string().contains(&run), "{runs}");
+    let exported = x.ok(&x.rohit, "exports:page", json!({ "workspaceId": x.s.ws, "table": "runs", "cursor": null }));
+    assert!(!exported["rows"].as_array().unwrap().iter().any(|r| r["_id"] == json!(run)), "{exported}");
     if !x.gone(Table::Databases, &database) {
         let refusal = x.no(&x.rohit, "databases:open", json!({ "databaseId": database }));
         assert!(refusal.contains("No such database"), "{refusal}");
@@ -876,35 +882,34 @@ fn a_project_with_a_what_changed_or_docs_link_change_still_going_is_not_deleted(
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
 }
 
-// TS: hub/convex/deleteForever.ts:185, with the link as krnl-import keeps it aside (the core has no whatsTrueLinks yet).
+// TS: hub/convex/deleteForever.ts:185 (a project with docs linked is refused until they are unlinked).
 #[test]
-fn an_imported_project_with_a_kept_whats_true_link_is_refused_until_it_is_unlinked() {
-    let x = Fx::new("df-kept-link");
+fn a_project_with_a_whats_true_link_is_refused_until_it_is_unlinked() {
+    let x = Fx::new("df-docs-link");
     x.archive_project(&x.vale);
-    let link = json!({ "workspaceId": x.s.ws, "projectId": x.vale, "origin": "https://true.example", "productId": "p1",
-                       "name": "Vale docs", "slug": "vale" });
-    let (ws, kept) = (x.s.ws.clone(), link.to_string());
-    let keep = |id: &str, doc: &str| {
-        x.w.app
-            .store
-            .write(|tx| {
-                Ok(tx.conn().execute(
-                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1.0, ?2, ?3)",
-                    [id, doc, ws.as_str()],
-                )?)
-            })
-            .unwrap();
-    };
     // Another project's link is not Vale's.
     let ridge = x.w.project(&x.s, "Ridge");
-    keep("kept-ridge", &json!({ "workspaceId": x.s.ws, "projectId": ridge }).to_string());
+    x.w.put(Table::WhatsTrueLinks, json!({ "workspaceId": x.s.ws, "projectId": ridge }));
     assert!(x.what_goes(&x.rohit, "project", &x.vale).get("refused").is_none());
-    keep("kept-vale", &kept);
+    let link = krnl_core::new_id(Table::WhatsTrueLinks);
+    let doc = json!({ "workspaceId": x.s.ws, "projectId": x.vale, "origin": "https://true.example", "productId": "p1",
+        "name": "Vale docs", "slug": "vale" });
+    x.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1, ?2, ?3)",
+                [&link, &doc.to_string(), &x.s.ws],
+            )?)
+        })
+        .unwrap();
     let words = "Unlink the project’s docs first, on its Docs page, so the token is revoked";
     assert_eq!(x.what_goes(&x.rohit, "project", &x.vale)["refused"], words);
     assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string(), words);
     assert!(!x.gone(Table::Projects, &x.vale));
-    x.w.app.store.write(|tx| Ok(tx.conn().execute("delete from importedRows where id = 'kept-vale'", [])?)).unwrap();
+    // A link an import brought has no token to revoke, so unlinking it asks what's true? nothing (D6).
+    let unlinked = x.ok(&x.rohit, "whatsTrue:unlink", json!({ "projectId": x.vale }));
+    assert_eq!(unlinked["revoked"], false);
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
     x.settle();
     assert!(x.gone(Table::Projects, &x.vale));

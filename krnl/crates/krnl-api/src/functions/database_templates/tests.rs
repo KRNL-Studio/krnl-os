@@ -4,6 +4,25 @@ use crate::functions::world::{person, World};
 use crate::storage::{self, UploadRecord};
 use krnl_docs::document::{blocks_node, document_markdown};
 
+#[test]
+fn a_member_without_a_name_in_a_preset_does_not_panic() {
+    let d = fixture("nameless-template");
+    let id = d.save("Missing name", json!({"text":"@me","person":["@me"]}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    // A stored member row without its name: resolve_template_values reads it with get, not by index.
+    d.w.patch(Table::Members, &d.w.me, json!({"name":null}));
+    let added = d.call("databases:rowsAdd", json!({"rows":[{"title":"Normal row"}]}));
+    let row = d.row(&added["ids"][0]);
+    assert_eq!(row["values"]["text"], Value::Null);
+    assert_eq!(row["values"]["person"], json!([d.w.me]));
+    // With only the id token, the template still adds rows.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"ID only","values":{"person":["@me"]}}));
+    d.call("databases:rowsAdd", json!({"rows":[{"title":"Still usable"}]}));
+    // A required title cannot take an absent name as its value.
+    d.w.patch(Table::DatabaseTemplates, id.as_str().unwrap(), json!({"values":{"title":"@me"}}));
+    assert_eq!(d.refused("databases:rowsAdd", json!({"rows":[{}]})), "Title is required");
+}
+
 struct Fixture {
     w: World,
     db: Value,

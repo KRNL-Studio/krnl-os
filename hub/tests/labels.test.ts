@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { rowAction } from '../src/lib/labels';
+import { plural } from '../src/lib/selection';
 
 describe('rowAction: the name of a button that acts on one row of a list', () => {
   it('says what it does and to what, keeping the visible words first', () => {
@@ -34,5 +35,14 @@ describe('rowAction: the name of a button that acts on one row of a list', () =>
   it('leaves a title that fits exactly as it is', () => {
     const exact = 'x'.repeat(80);
     expect(rowAction('Open', exact)).toBe(`Open: ${exact}`);
+  });
+});
+
+describe('plural: a count and its noun, as database row counts show them', () => {
+  it('says one row, never one rows', () => {
+    expect(plural(1, 'row')).toBe('1 row');
+    expect(plural(0, 'row')).toBe('0 rows');
+    expect(plural(2, 'column')).toBe('2 columns');
+    expect(plural(12000, 'row')).toBe('12,000 rows');
   });
 });

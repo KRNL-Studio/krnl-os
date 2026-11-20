@@ -10,11 +10,11 @@ use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::ingest::{ingest, SessionIn, SESSIONS};
+use super::ingest::{ingest, SessionIn, SESSION_IN};
 use super::labels::{self, ItemState, JudgedIn, ReprojectIn, RetopicIn, StateIn, WrittenIn};
-use super::{objects_where, owner, Nested};
+use super::{owner, validate, V};
 use crate::access::{assert_open, deletion_day, foreign_starters, unique, HISTORY_CLOSED};
-use crate::functions::args::{args, id_arg, optional};
+use crate::functions::args::{args, optional};
 use crate::functions::js::truthy;
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
@@ -134,9 +134,12 @@ struct IngestArgs {
     sessions: Vec<SessionIn>,
 }
 
+/// TS: history.ts:164
+const INGEST_WITH_KEY: V = V::Object(&[("tokenHash", false, V::String), ("sessions", false, V::Array(&SESSION_IN))]);
+
 /// The CLI's upload. TS: history.ts:163 ingestWithKey
 pub(super) fn ingest_with_key(app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    objects_where(&a, SESSIONS)?;
+    validate(&INGEST_WITH_KEY, &a, "")?;
     let IngestArgs { token_hash, sessions } = args(a)?;
     let user_id = owner_of_key(app, w, &token_hash)?;
     if let Err(retry_after) = take_upload(&token_hash, now_ms()) {
@@ -175,30 +178,88 @@ struct LabelOpArgs {
     states: Option<Vec<StateIn>>,
 }
 
-/// Where labelOp's validator nests objects: each result, its items and Jev's confidence, the move to
-/// another project, and each item state. TS: history.ts:355
-const LABEL_OP: &[(&str, Nested)] = &[
-    ("written", Nested::Each(&Nested::Object(&[("items", Nested::Each(&Nested::Object(&[])))]))),
+const ITEM_STATE: V = V::Union(&[V::Literal("superseded"), V::Literal("resolved")]);
+
+/// `writtenIn`, with `itemIn`. TS: history.ts:180-182
+const WRITTEN_IN: V = V::Object(&[
+    ("source", false, V::String),
+    ("id", false, V::String),
+    ("summary", false, V::String),
+    ("topic", false, V::String),
+    ("kind", true, V::String),
+    ("outcome", true, V::String),
+    ("count", false, V::Number),
     (
-        "judged",
-        Nested::Each(&Nested::Object(&[("conf", Nested::Object(&[])), ("items", Nested::Each(&Nested::Object(&[])))])),
+        "items",
+        false,
+        V::Array(&V::Object(&[
+            ("type", false, V::Union(&[V::Literal("decision"), V::Literal("open")])),
+            ("seq", false, V::Number),
+            ("text", false, V::String),
+        ])),
     ),
-    ("retopic", Nested::Each(&Nested::Object(&[]))),
-    ("reproject", Nested::Object(&[])),
-    ("states", Nested::Each(&Nested::Object(&[]))),
-];
+]);
+
+/// `judgedIn`. TS: history.ts:183-191
+const JUDGED_IN: V = V::Object(&[
+    ("source", false, V::String),
+    ("id", false, V::String),
+    ("kind", false, V::String),
+    ("outcome", false, V::String),
+    ("topic", false, V::String),
+    (
+        "conf",
+        false,
+        V::Object(&[("kind", false, V::Number), ("outcome", false, V::Number), ("topic", false, V::Number)]),
+    ),
+    (
+        "items",
+        false,
+        V::Array(&V::Object(&[
+            ("id", false, V::Id(Table::HistoryItems)),
+            ("conf", false, V::Number),
+            ("state", true, ITEM_STATE),
+        ])),
+    ),
+]);
+
+/// TS: history.ts:355
+const LABEL_OP: V = V::Object(&[
+    ("tokenHash", false, V::String),
+    ("op", false, V::String),
+    ("limit", true, V::Number),
+    ("idleMs", true, V::Number),
+    ("claude", true, V::Boolean),
+    ("jev", true, V::Boolean),
+    ("written", true, V::Array(&WRITTEN_IN)),
+    ("judged", true, V::Array(&JUDGED_IN)),
+    (
+        "retopic",
+        true,
+        V::Array(&V::Object(&[
+            ("source", false, V::String),
+            ("id", false, V::String),
+            ("topic", false, V::String),
+            ("heading", true, V::String),
+        ])),
+    ),
+    (
+        "reproject",
+        true,
+        V::Object(&[
+            ("source", false, V::String),
+            ("id", false, V::String),
+            ("project", false, V::String),
+            ("fromSeq", false, V::Number),
+        ]),
+    ),
+    ("states", true, V::Array(&V::Object(&[("id", false, V::Id(Table::HistoryItems)), ("state", false, ITEM_STATE)]))),
+]);
 
 /// The CLI's calls beyond importing, all under the device key. TS: history.ts:354 labelOp
 pub(super) fn label_op(app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    objects_where(&a, LABEL_OP)?;
+    validate(&LABEL_OP, &a, "")?;
     let a: LabelOpArgs = args(a)?;
-    // `v.id('historyItems')`, checked with the rest of the arguments before anything runs.
-    for item in a.judged.iter().flatten().flat_map(|j| &j.items) {
-        id_arg(&item.id, Table::HistoryItems, "id")?;
-    }
-    for s in a.states.iter().flatten() {
-        id_arg(&s.id, Table::HistoryItems, "id")?;
-    }
     let user_id = owner_of_key(app, w, &a.token_hash)?;
     let viewer = owner(&user_id);
     let limit = a.limit.unwrap_or(20.0).min(40.0);

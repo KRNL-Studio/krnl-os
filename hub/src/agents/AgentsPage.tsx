@@ -31,6 +31,7 @@ import { rowAction } from '@/lib/labels';
 import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
+import { isAgent } from '@/lib/members';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
 import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 import { Card } from '@/components/ui/card';
@@ -98,7 +99,7 @@ export function AgentsPage() {
   useEscapeClears(checkedRuns.size > 0, clearRuns);
   const liveRuns = useMemo(() => (runs ?? []).filter((r) => isLive(r.run)).map((r) => r.run._id as string), [runs]);
   const now = refreshAt * 60_000;
-  const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
+  const agents = useMemo(() => (members ?? []).filter((m) => isAgent(m.member)), [members]);
   const devices = useMemo(() => devicesOf(agents), [agents]);
   const latestKit = useLatestKit();
   const runBlocked = whyNoRun(agents, availability, now);

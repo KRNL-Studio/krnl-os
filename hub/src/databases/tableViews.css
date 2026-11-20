@@ -40,8 +40,9 @@
   background: var(--accent);
   color: var(--foreground);
 }
+/* No taller than the room under (or over) its button, which the popover gives as --available-height. */
 .db-panel {
-  max-height: min(70dvh, 640px);
+  max-height: min(70dvh, 640px, var(--available-height, 100dvh));
   overflow-y: auto;
   font-size: var(--text-sm);
 }

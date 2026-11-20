@@ -197,11 +197,11 @@ function OptionCell({
   const multiple = ['multi_select', 'person'].includes(property.type);
   const selected = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
   const [picked, setPicked] = useState<string[]>(selected);
-  // An archived agent is offered only where it is chosen already, so it can be taken out but not put in.
+  // An archived agent or a form is offered only where it is chosen already, so it can be taken out but not put in.
   const options: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
     property.type === 'person'
       ? members
-          .filter((m) => !m.archived || selected.includes(m.id) || picked.includes(m.id))
+          .filter((m) => !(m.archived || m.form) || selected.includes(m.id) || picked.includes(m.id))
           .map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
       : (property.settings?.options ?? []);
   const named: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
@@ -343,6 +343,13 @@ function TextCell({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [problem, setProblem] = useState('');
+  const focusAfterEditing = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!editing) {
+      focusAfterEditing.current?.focus({ preventScroll: true });
+      focusAfterEditing.current = null;
+    }
+  }, [editing]);
   const names = Object.fromEntries(members.map((m) => [m.id, m.name]));
   const canEdit = editable && !automatic(property.type);
   const begin = () => {
@@ -351,10 +358,14 @@ function TextCell({
     setProblem('');
     setEditing(true);
   };
-  const save = () => {
+  const finish = (input?: HTMLInputElement) => {
+    focusAfterEditing.current = input?.closest<HTMLElement>('[role="treegrid"]') ?? null;
+    setEditing(false);
+  };
+  const save = (input?: HTMLInputElement) => {
     try {
       commit(parseCell(draft, property));
-      setEditing(false);
+      finish(input);
     } catch (error) {
       setProblem(error instanceof Error ? error.message : 'Check the value');
     }
@@ -382,16 +393,16 @@ function TextCell({
             setDraft(e.target.value);
             setProblem('');
           }}
-          onBlur={save}
+          onBlur={() => save()}
           onKeyDown={(event) => {
             event.stopPropagation();
             if (event.key === 'Enter' && !composing(event)) {
               event.preventDefault();
-              save();
+              save(event.currentTarget);
             }
             if (event.key === 'Escape') {
               event.preventDefault();
-              setEditing(false);
+              finish(event.currentTarget);
             }
           }}
         />
@@ -428,11 +439,16 @@ function TextCell({
       : undefined;
   const label = `Edit ${property.name}`;
   let body: React.ReactNode;
+  // A title opens its row where a cell is given `open`. The table gives none: there the name is edited in
+  // place (double-click or Enter), and the cell's Open button opens the row.
+  const titleClass = `font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`;
   if (property.type === 'title')
-    body = (
-      <button onClick={open} className={`font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`}>
+    body = open ? (
+      <button onClick={open} className={titleClass}>
         {text || 'Untitled'}
       </button>
+    ) : (
+      <span className={titleClass}>{text || 'Untitled'}</span>
     );
   else if (property.type === 'text' && text)
     body = wrap ? (

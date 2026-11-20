@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { isFormCandidate } from '@/lib/members';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, shiftMentions, type Mention } from './mentionText';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
@@ -15,11 +16,11 @@ import { composing } from '@/lib/keys';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
-/** Everyone who can be @mentioned in this workspace. */
+/** Everyone who can be @mentioned or assigned in this workspace: not a database form's identity. */
 export function useMentionables(): Candidate[] {
   const w = useWorkspace();
   const rows = useQuery(api.members.mentionable, { workspaceId: w.workspace._id });
-  return useMemo(() => rows ?? [], [rows]);
+  return useMemo(() => (rows ?? []).filter((c) => !isFormCandidate(c)), [rows]);
 }
 
 /** A send that failed while the box already holds another draft: kept aside, not merged into it. */

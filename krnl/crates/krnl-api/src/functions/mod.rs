@@ -15,8 +15,10 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
+mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
+mod agent_caller;
 mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
@@ -37,11 +39,16 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
 mod database_computed;
+mod database_csv;
 mod database_export;
+mod database_form_html;
+mod database_form_http;
 mod database_form_limits;
 mod database_forms;
 mod database_formula;
 mod database_formulas;
+mod database_imports;
+mod database_linked;
 mod database_move_in;
 mod database_pages;
 mod database_query;
@@ -49,6 +56,7 @@ mod database_relations;
 mod database_row_copies;
 mod database_runtime;
 mod database_shared;
+mod database_sheets;
 mod database_subitems;
 mod database_templates;
 mod database_values;
@@ -56,23 +64,46 @@ mod databases;
 mod delete_forever;
 mod deletions;
 mod devmode;
+mod devmode_http;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
 mod docs;
 mod docs_node;
+mod export_format;
+mod export_map;
+mod export_rows;
+mod export_walk;
+mod exports;
+mod file_move_in;
+mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
+mod form_turnstile;
+mod github;
+mod github_actions;
+pub(crate) mod github_http;
+mod github_ingest;
+mod github_issue_links;
+mod github_lib;
+mod github_management;
+mod github_move_in;
+mod github_read;
+mod github_store;
+mod google_sheets;
 mod history;
 mod history_web;
 mod knowledge;
+mod knowledge_restore;
 mod knowledge_transport;
 mod many;
+pub(crate) mod mcp_config;
 mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
 mod purge;
+mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -82,11 +113,15 @@ mod session_route;
 mod sessions;
 mod text_merge;
 mod users;
+mod what_changed;
+pub(crate) mod whats_true;
+mod whats_true_move_in;
 mod work_queue;
 mod work_queue_state;
 mod working_rules;
 #[cfg(test)]
 mod working_rules_tests;
+mod workspace_deletion;
 mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
@@ -98,8 +133,11 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+pub(crate) use database_form_http::router as form_router;
+pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
+mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
 #[cfg(test)]
@@ -116,6 +154,7 @@ mod live_sessions;
 mod members;
 #[cfg(test)]
 mod messages_tests;
+mod move_knowledge;
 mod presence;
 mod prosemirror;
 mod reviews;
@@ -163,6 +202,7 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    account_deletion::FUNCTIONS,
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
@@ -172,17 +212,28 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     database_export::FUNCTIONS,
     database_forms::FUNCTIONS,
+    database_imports::FUNCTIONS,
     database_formulas::FUNCTIONS,
+    database_linked::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
+    database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
+    database_sheets::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,
     docs::FUNCTIONS,
+    exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github::FUNCTIONS,
+    github_actions::FUNCTIONS,
+    github_http::FUNCTIONS,
+    github_issue_links::FUNCTIONS,
+    github_management::FUNCTIONS,
+    github_read::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
@@ -194,48 +245,80 @@ const MODULES: &[Functions] = &[
     knowledge::FUNCTIONS,
     link_preview::FUNCTIONS,
     live_sessions::FUNCTIONS,
+    mcp_oauth::FUNCTIONS,
     members::FUNCTIONS,
+    move_knowledge::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    release_feeds::FUNCTIONS,
     reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
     search::FUNCTIONS,
     users::FUNCTIONS,
+    what_changed::FUNCTIONS,
+    whats_true::FUNCTIONS,
     work_queue::FUNCTIONS,
     working_rules::FUNCTIONS,
+    workspace_deletion::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
 const MODULE_JOBS: &[Jobs] = &[
+    account_deletion::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,
+    database_imports::JOBS,
     database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
+    file_move_in::JOBS,
+    file_sweep::JOBS,
+    github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
+    issue_aging::JOBS,
     issue_bulk::JOBS,
+    mcp_oauth::JOBS,
+    move_knowledge::JOBS,
     prosemirror::JOBS,
+    release_feeds::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
+    whats_true_move_in::JOBS,
+    workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
-/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest, `issueAging:digest` after.
+/// Each is in a module's `JOBS`, added by that module's owner.
+/// - `files:sweep` (handler.ts:421 `sweepFiles`, its steps 1 and 4): first, as it runs before the due jobs.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+/// - `files:moveIn` (core only): attachments an earlier import kept aside, into file storage
+///   (file_move_in.rs).
+/// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
+///   (github_move_in.rs).
+/// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
+pub const PERIODIC: &[&str] = &[
+    "files:sweep",
+    "releaseFeeds:sweep",
+    "clientErrors:digest",
+    "issueAging:digest",
+    "docContent:moveIn",
+    "databases:moveIn",
+    "files:moveIn",
+    "github:moveIn",
+    "whatsTrue:moveIn",
+];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

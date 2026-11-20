@@ -17,6 +17,7 @@ import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
+import { useGoBack } from '@/lib/back';
 import { rowAction } from '@/lib/labels';
 import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -352,14 +353,17 @@ function ConsentRequest({
 }
 
 export function McpConnectionsPage() {
+  // Reached from the account menu, outside the shell: back to the page the person was on, not to the Inbox.
+  const back = useGoBack();
   return (
     <AuthFrame className="max-w-lg">
-      <Link
-        to="/"
+      <button
+        type="button"
+        onClick={back}
         className="mb-5 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"
       >
         <ArrowLeft className="size-4" aria-hidden /> Back to KRNL OS
-      </Link>
+      </button>
       <McpConnections standalone />
     </AuthFrame>
   );

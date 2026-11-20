@@ -14,8 +14,8 @@
 //! Finished jobs are kept for a week, then purged. Jobs are this device's own (`Table::is_local`).
 //! The loop also runs, at start and every five minutes, the jobs today's `/api/jobs` runs on that
 //! cron (`functions::PERIODIC`). A periodic action takes no place under the twenty: the loop runs
-//! the periodic jobs one after another on its own thread and waits for each, so at most one runs
-//! beside the scheduled ones, and while it does no new scheduled job starts.
+//! file housekeeping first, waits for the tick's pass of due jobs, then runs the remaining periodic
+//! jobs one after another.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -160,6 +160,7 @@ async fn run(app: Arc<App>) {
         if tokio::time::Instant::now() >= periodic {
             blocking(&app, run_periodic).await;
             periodic = tokio::time::Instant::now() + PERIODIC_EVERY;
+            continue;
         }
         let next = match blocking(&app, |app| run_due(app, now_ms())).await {
             Some(Ok(pass)) => pass.next,
@@ -188,7 +189,6 @@ async fn run(app: Arc<App>) {
 pub(crate) struct Pass {
     pub next: Option<f64>,
     /// The actions it started, each on its own thread.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub actions: Vec<JoinHandle<()>>,
 }
 
@@ -422,13 +422,38 @@ pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
     })
 }
 
-/// What today's /api/jobs runs besides the due jobs: the purge, then each periodic job, one failing
-/// never holding back the next. TS: hub/server/handler.ts:415
-fn run_periodic(app: &Arc<App>) {
+/// What today's /api/jobs runs: file housekeeping, a due-job pass and purge, then
+/// each periodic job, one failing never holding back the next. TS: hub/server/handler.ts:415
+pub(crate) fn run_periodic(app: &Arc<App>) {
+    // Upload housekeeping never holds back the scheduled functions. TS: hub/server/handler.ts:419
+    if let Err(e) = app.store.write(crate::attachments::cleanup_expired_uploads) {
+        tracing::error!("[jobs] upload cleanup failed: {e:#}");
+    }
+    // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
+    let (before_due, after_due) = functions::PERIODIC.split_at(1);
+    run_periodic_jobs(app, before_due);
+    // TS: hub/server/handler.ts:422 and hub/server/engine/runtime.ts:1371-1378. The release sweep
+    // must see the results of this pass, including any waiting rows settled by a forward action.
+    let pass = match run_due(app, now_ms()) {
+        Ok(pass) => pass,
+        Err(e) => {
+            tracing::error!("[jobs] running due jobs failed: {e:#}");
+            return;
+        }
+    };
+    for action in pass.actions {
+        if action.join().is_err() {
+            tracing::error!("[jobs] a scheduled action thread panicked");
+        }
+    }
     if let Err(e) = purge(app, now_ms()) {
         tracing::error!("[jobs] purging finished jobs failed: {e:#}");
     }
-    for path in functions::PERIODIC {
+    run_periodic_jobs(app, after_due);
+}
+
+fn run_periodic_jobs(app: &Arc<App>, paths: &[&str]) {
+    for path in paths {
         let ran = match functions::job(path) {
             Some(Job::Mutation(f)) => app
                 .store

@@ -1,11 +1,12 @@
-//! hub/convex/lib/devmodePass.ts:18-62: configured signing keys, without pass minting.
+//! hub/convex/lib/devmodePass.ts: configured ES256 keys, pass minting and issuer. Callers read
+//! ATLAS_DEVMODE_KEYS and ATLAS_PUBLIC_URL and hand them in, as the TS reads `process.env` at each call.
 use crate::functions::js::{js_trim, truthy};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use p256::{elliptic_curve::sec1::ToEncodedPoint, SecretKey};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct DevmodeKeysError(pub String);
+pub(in crate::functions) struct DevmodeKeysError(pub String);
 impl std::fmt::Display for DevmodeKeysError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -13,12 +14,12 @@ impl std::fmt::Display for DevmodeKeysError {
 }
 impl std::error::Error for DevmodeKeysError {}
 #[derive(Clone)]
-pub(super) struct DevmodeKeys {
+pub(in crate::functions) struct DevmodeKeys {
     pub signing: (String, SecretKey),
     pub jwks: Value,
 }
-// TS: hub/convex/lib/devmodePass.ts:27 (devmodeKeys)
-pub(super) fn devmode_keys(raw: Option<&str>) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
+// TS: hub/convex/lib/devmodePass.ts:27 (devmodeKeys), given ATLAS_DEVMODE_KEYS as `raw`.
+pub(in crate::functions) fn devmode_keys(raw: Option<&str>) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
     let Some(raw) = raw.filter(|s| !js_trim(s).is_empty()) else { return Ok(None) };
     type Parsed = Result<Option<DevmodeKeys>, DevmodeKeysError>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Parsed)>>> = std::sync::OnceLock::new();
@@ -80,4 +81,47 @@ fn parse_keys(raw: &str) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
         signing: (list[0]["kid"].as_str().unwrap().into(), secret),
         jwks: json!({"keys":published}),
     }))
+}
+
+/// TS: lib/devmodePass.ts:13. The app's verifier refuses any longer lifetime.
+const PASS_SECONDS: i64 = 300;
+
+// TS: hub/convex/devmode.ts:110 signing: `!!keys?.jwks.keys.length`, an unusable set counting as none.
+pub(in crate::functions) fn signs(raw: Option<&str>) -> bool {
+    devmode_keys(raw).ok().flatten().is_some_and(|k| k.jwks["keys"].as_array().is_some_and(|keys| !keys.is_empty()))
+}
+
+// TS: hub/convex/lib/devmodePass.ts:90 (passIssuer), given ATLAS_PUBLIC_URL as `public_url`. A configured
+// URL wins, even if unusable.
+pub(in crate::functions) fn pass_issuer(
+    public_url: Option<&str>,
+    request_url: &str,
+) -> Result<String, url::ParseError> {
+    Ok(url::Url::parse(public_url.unwrap_or(request_url))?.origin().ascii_serialization())
+}
+
+// TS: hub/convex/lib/devmodePass.ts:74 (mintPass). JOSE ES256 signatures are fixed-width r || s, not DER.
+pub(in crate::functions) fn mint_pass(
+    keys: &DevmodeKeys,
+    issuer: &str,
+    audience: &str,
+    member: &str,
+    site: &str,
+    now: f64,
+) -> Value {
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let iat = (now / 1000.0).floor() as i64;
+    let exp = iat + PASS_SECONDS;
+    let jti = crate::storage::new_path();
+    let header = json!({"alg":"ES256","kid":keys.signing.0,"typ":"JWT"});
+    let claims =
+        json!({"scope":"devmode","site":site,"iss":issuer,"aud":audience,"sub":member,"iat":iat,"exp":exp,"jti":jti});
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(krnl_mcp::js_text(&header)),
+        URL_SAFE_NO_PAD.encode(krnl_mcp::js_text(&claims))
+    );
+    let signing = SigningKey::from(&keys.signing.1);
+    let signature: Signature = signing.sign(input.as_bytes());
+    json!({"token":format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes())),"expiresAt":exp * 1000})
 }

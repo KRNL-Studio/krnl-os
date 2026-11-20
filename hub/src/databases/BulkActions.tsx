@@ -194,7 +194,7 @@ function BulkValue({
   if (['select', 'status', 'multi_select', 'person'].includes(property.type)) {
     const multiple = ['multi_select', 'person'].includes(property.type);
     const options: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
-      property.type === 'person' ? members.filter((m) => !m.archived) : (property.settings?.options ?? []);
+      property.type === 'person' ? members.filter((m) => !m.archived && !m.form) : (property.settings?.options ?? []);
     return (
       <div className="grid">
         <div className="max-h-64 overflow-auto" role={multiple ? 'group' : 'listbox'} aria-label={property.name}>

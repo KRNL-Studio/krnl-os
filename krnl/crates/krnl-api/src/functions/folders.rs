@@ -1087,4 +1087,63 @@ mod tests {
         assert_eq!(within(None, &[None], None), id(&lobby));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The desktop walk (KOB-187) saw a page made in a folder missing from the sidebar until a later refresh.
+    /// What is filed in a folder is read by the folder's id (folders.ts:428), and a page made there or filed
+    /// there names the folder in its row, which a write announces on the folder's id too (runtime.ts:294): so
+    /// the client's rule (a topic it read, and a table it read there) re-runs the sidebar. Today's backend,
+    /// run on the same calls, reads and announces the same scopes and tables.
+    #[test]
+    fn a_page_or_database_made_or_filed_in_a_folder_wakes_what_the_folder_holds() {
+        use crate::functions::world::World;
+        use krnl_store::Scopes;
+        let w = World::new("folder-contents-wake");
+        let p = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Launch" }));
+        let f = w.ok(&w.owner, "folders:create", json!({ "projectId": p, "name": "Plans" }));
+        w.ok(&w.owner, "issues:create", json!({ "projectId": p, "folderId": f, "title": "Ship" }));
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let read = || {
+            let (v, reads) = w
+                .app
+                .store
+                .read_tracked(|r| Ok(contents(&ctx, r, json!({ "projectId": p })).map(Visible::into_inner)?))
+                .unwrap();
+            let kinds: Vec<String> = v.as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().into()).collect();
+            (kinds, reads)
+        };
+        let write = |path: &str, a: Value| {
+            let Some(Run::Mutation(m)) = crate::functions::find(path, "mutation") else { panic!("{path}") };
+            w.app.store.write_tracked(|wr| m(&ctx, wr, a).map_err(anyhow::Error::from)).unwrap()
+        };
+        // backend/client.ts invalidate: a write wakes a query that read one of its tables on one of its topics.
+        let wakes = |reads: &Scopes, writes: &Scopes| {
+            let (heard, wrote) = w
+                .app
+                .store
+                .read(|r| Ok((w.app.topics.deps(r, reads, None)?, w.app.topics.deps(r, writes, None)?)))
+                .unwrap();
+            wrote.iter().any(|x| {
+                heard.iter().any(|d| {
+                    d["topic"] == x["topic"]
+                        && d["tables"].as_array().unwrap().iter().any(|t| x["tables"].as_array().unwrap().contains(t))
+                })
+            })
+        };
+        let (kinds, reads) = read();
+        assert_eq!(kinds, ["issue"]);
+        let made = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f, "title": "Notes" });
+        let (_, writes) = write("docs:create", made);
+        assert!(wakes(&reads, &writes), "a page made in the folder wakes the sidebar");
+        let (kinds, reads) = read();
+        assert_eq!(kinds, ["issue", "doc"]);
+        let (loose, _) = write("docs:create", json!({ "workspaceId": w.ws, "projectId": p, "title": "Loose" }));
+        let (_, writes) = write("folders:file", json!({ "kind": "doc", "id": loose, "folderId": f }));
+        assert!(wakes(&reads, &writes), "a page filed in the folder wakes the sidebar");
+        let (kinds, reads) = read();
+        assert_eq!(kinds, ["issue", "doc", "doc"]);
+        let database = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f, "name": "Leads" });
+        let (_, writes) = write("databases:create", database);
+        assert!(wakes(&reads, &writes), "a database made in the folder wakes the sidebar");
+        assert_eq!(read().0, ["issue", "doc", "doc", "database"]);
+    }
 }

@@ -457,6 +457,36 @@ fn a_human_editor_and_human_write_api_share_a_session_and_empty_step_batches_do_
     assert_eq!(revision(&read(&w, &id)), revision(&before) + 4);
 }
 
+// The desktop walk (KOB-187): a new page renamed, typed in, typed in again once the first typing had
+// settled, then restored to revision 1 the way the Revisions tab does it. Today's backend, run on the
+// same calls, lists 1, then 2 and 1, then 3 and 1 (the second typing joins the first's session row,
+// prosemirror.ts:131-157, so revision 2 is no longer listed), then 4 and 3 and 1. The tab's count is
+// the length of the same first page (DocContextRail.tsx:71).
+#[test]
+fn a_page_renamed_typed_in_twice_and_restored_lists_its_revisions_as_today() {
+    let (w, id) = typing("revisions-walk");
+    let listed = || {
+        let opts = json!({ "numItems": 20, "cursor": null });
+        let page = w.ok(&w.owner, "knowledge:revisions", json!({ "docId": id, "paginationOpts": opts }));
+        let rows = page["page"].as_array().unwrap().iter();
+        rows.map(|r| (revision(r), r["kind"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
+    };
+    let kinds = |rows: &[(i64, &str)]| rows.iter().map(|(n, k)| (*n, (*k).to_owned())).collect::<Vec<_>>();
+    assert_eq!(listed(), kinds(&[(1, "created")]));
+    w.ok(&w.owner, "docs:update", json!({ "docId": id, "title": "Plan" }));
+    assert_eq!(listed(), kinds(&[(1, "created")]));
+    type_as(&w, &w.owner, &id, "Hello", &[]).unwrap();
+    finish(&w);
+    assert_eq!(listed(), kinds(&[(2, "edit"), (1, "created")]));
+    type_as(&w, &w.owner, &id, "Hello world", &[]).unwrap();
+    finish(&w);
+    assert_eq!(listed(), kinds(&[(3, "edit"), (1, "created")]));
+    let latest = w.ok(&w.owner, "knowledge:exportPage", json!({ "docId": id }));
+    let a = json!({ "docId": id, "revision": 1, "expectedRevision": latest["revision"], "baseVersion": latest["baseVersion"] });
+    assert_eq!(revision(&w.ok(&w.owner, "docs:restore", a)), 4);
+    assert_eq!(listed(), kinds(&[(4, "restore"), (3, "edit"), (1, "created")]));
+}
+
 fn set_docs_access(w: &World, member: &str, level: &str) {
     w.app
         .store

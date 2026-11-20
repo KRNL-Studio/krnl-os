@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
+import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
-import { Upload } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -187,6 +187,13 @@ export function ImportExport({
   const [localOpen, setLocalOpen] = useState(false);
   const open = linkedSheet || (mode === undefined ? localOpen : mode === 'import' || mode === 'sheet');
   const source: 'csv' | 'sheet' = linkedSheet || mode === 'sheet' ? 'sheet' : 'csv';
+  const csvReadId = useRef(0);
+  // Invalidate pending reads when the panel closes, without waiting for its animation.
+  useLayoutEffect(() => {
+    return () => {
+      csvReadId.current += 1;
+    };
+  }, [open, source]);
   const setOpen = (next: boolean) => {
     if (next) {
       if (mode === undefined) setLocalOpen(true);
@@ -203,6 +210,7 @@ export function ImportExport({
   const [sheetNote, setSheetNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [parsed, setParsed] = useState<Parsed>();
+  const [fileName, setFileName] = useState('');
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
   const [busy, setBusy] = useState(false);
@@ -211,7 +219,6 @@ export function ImportExport({
   const [sent, setSent] = useState(0);
   const [notice, setNotice] = useState('');
   const [exporting, setExporting] = useState<string>();
-  const [fileName, setFileName] = useState('');
   const prepare = (text: string) => {
     const csv = readCsv(text);
     const mapped = importMapping(csv, database.properties, () => `p_${crypto.randomUUID().replace(/-/g, '')}`);
@@ -222,17 +229,21 @@ export function ImportExport({
   const reset = () => {
     setNotice('');
     setParsed(undefined);
+    setFileName('');
     setJob(undefined);
     setSent(0);
   };
   const load = async (file: File) => {
+    if (!open) return;
+    const readId = ++csvReadId.current;
     reset();
     setFileName(file.name);
     try {
       if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
-      prepare(await file.text());
+      const text = await file.text();
+      if (readId === csvReadId.current) prepare(text);
     } catch (error) {
-      setNotice(errorText(error));
+      if (readId === csvReadId.current) setNotice(errorText(error));
     }
   };
   const fetchSheet = async (tabsOnly: boolean) => {
@@ -491,6 +502,13 @@ export function ImportExport({
             }
           }
         }}
+        // A closed import starts again from nothing, so the next file is not shown beside the last one's preview.
+        onOpenChangeComplete={(next) => {
+          if (next) return;
+          reset();
+          setMapping([]);
+          setKeyProperty('');
+        }}
       >
         <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
           <SheetHeader>
@@ -556,6 +574,7 @@ export function ImportExport({
                 )}
               </fieldset>
             ) : (
+              // The same drop area as the history import's, in place of the browser's own file control.
               <label
                 className="flex cursor-pointer flex-col items-center gap-3 rounded-xl border border-dashed border-input p-6 text-center text-sm text-muted-foreground has-[:focus-visible]:border-ring has-[:disabled]:cursor-default"
                 onDragOver={(e) => e.preventDefault()}
@@ -582,7 +601,10 @@ export function ImportExport({
                   aria-label="CSV file"
                   className="sr-only"
                   onChange={(e) => {
-                    if (e.target.files?.[0]) void load(e.target.files[0]);
+                    const file = e.currentTarget.files?.[0];
+                    // Cleared, so choosing the same file again reads it again.
+                    e.currentTarget.value = '';
+                    if (file) void load(file);
                   }}
                 />
               </label>

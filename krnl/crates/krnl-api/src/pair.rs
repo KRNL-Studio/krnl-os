@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
@@ -19,10 +19,10 @@ use crate::rpc::{Ctx, Identity};
 use crate::App;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    // Today's server answers any other method on the route as a path it does not have, and takes the
-    // path with a trailing slash as the same route. TS: hub/server/handler.ts:247
+    // TS: hub/server/handler.ts:247,459 and hub/convex/http.ts:168-171. Trailing slashes are
+    // stripped before routing, and any other method falls through.
     let not_found = || async { reply(404, &json!({ "error": "not_found" })) };
-    Router::new().route("/api/pair", post(pair).fallback(not_found)).route("/api/pair/", post(pair).fallback(not_found))
+    Router::new().route("/api/pair", post(pair).fallback(not_found))
 }
 
 fn reply(status: u16, body: &Value) -> Response {
@@ -37,7 +37,7 @@ fn error(status: u16, code: &str, message: &str) -> Response {
 /// The address a request's per-client limit is keyed by. The core is reached on this machine only,
 /// with nothing in front of it, so only the socket address counts and forwarded headers are
 /// whatever the caller typed. TS: hub/server/clientAddress.ts:24 (not on Vercel)
-fn client_address(peer: Option<SocketAddr>) -> Option<String> {
+pub(crate) fn client_address(peer: Option<SocketAddr>) -> Option<String> {
     let address = peer?.ip().to_string();
     // `/^[0-9a-fA-F:.]{2,64}$/`
     let usable =
@@ -87,7 +87,6 @@ async fn pair(
     State(app): State<Arc<App>>,
     // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // `(await req.json()) ?? {}`: the body's UTF-8, less a byte order mark, as JSON, and null as nothing.
@@ -130,10 +129,13 @@ async fn pair(
     if r["ok"] != Value::Bool(true) {
         return error(403, "forbidden", r["error"].as_str().unwrap_or_default());
     }
-    // Everything an agent needs to start, so a hosted bot can connect from this one reply. The origin
-    // is the address the caller reached, as the MCP routes take it.
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-    let origin = format!("http://{host}");
+    // Everything an agent needs to start, so a hosted bot can connect from this one reply.
+    // TS: hub/convex/http.ts:198 uses the request URL's origin. D7 uses the configured MCP address
+    // or this listener's loopback address for both URLs.
+    let origin = app.mcp.origin().unwrap_or_else(|_| {
+        let port = app.port.get().copied().unwrap_or(0);
+        format!("http://127.0.0.1:{port}")
+    });
     let (key, label) = (&r["key"], &r["label"]);
     let label_text = label.as_str().unwrap_or_default();
     reply(
@@ -158,4 +160,4 @@ async fn pair(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

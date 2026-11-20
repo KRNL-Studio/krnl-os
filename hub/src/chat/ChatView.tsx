@@ -559,8 +559,10 @@ function Message({
 
       {grouped && !editing && !picking && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
 
+      {/* Shown on hover or focus, and while its menu is open: the menu is placed against "More actions", so a
+          hidden bar would send it to the window's corner once the pointer moves onto the menu. */}
       {!editing && !picking && (
-        <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-float group-focus-within:flex group-hover:flex">
+        <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-float group-focus-within:flex group-hover:flex has-data-popup-open:flex">
           {!inThread && onThread && (
             <Button variant="ghost" size="icon-sm" aria-label={rowAction('Reply in thread', subject)} title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
               <MessageSquareReply />

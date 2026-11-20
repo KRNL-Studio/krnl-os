@@ -36,7 +36,7 @@ import { cn } from '@/lib/utils';
 import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, folderTree, useFileItem, useFolders, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
-import { useChecked, useEscapeClears } from '@/lib/selection';
+import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar } from '@/components/ItemsBar';
 
@@ -768,7 +768,7 @@ function DocList({
                         <Badge tone="neutral" variant="outline">
                           Database
                         </Badge>
-                        <span>{d.rowCount.toLocaleString('en-IN')} rows</span>
+                        <span>{plural(d.rowCount, 'row')}</span>
                       </span>
                       {!root && (
                         <PlaceLine

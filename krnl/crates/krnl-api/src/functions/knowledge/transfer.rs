@@ -1,6 +1,6 @@
 //! A page's export (knowledge.ts:1061 exportForCaller) and a source import (knowledge.ts:1212
-//! importForCaller), each as a person calls it from the library. An agent's or an OAuth client's
-//! call goes through knowledgeTransport.ts, which is not ported yet, so only a person's is here.
+//! importForCaller), shared by human library calls and device knowledgeTransport calls.
+//! OAuth principals remain explicitly unported.
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::knowledge::{review_date, tags, MAX_LINKS};
@@ -19,7 +19,7 @@ use super::super::prosemirror::{
 use super::super::{fields, now_ms, str_of};
 use super::details::{details_for, relations};
 use super::page::DocType;
-use super::{editable, human, safe_integer};
+use super::{editable, member_for, safe_integer, KnowledgeCaller};
 use crate::access::access;
 use crate::rpc::{ActionCtx, Ctx};
 
@@ -27,12 +27,23 @@ fn bad(message: &str) -> AppError {
     AppError::app("bad_request", message)
 }
 
+// A test can act between an export's live read and its metadata read, or between an import's caller
+// check and its write, as a concurrent caller can.
+#[cfg(test)]
+type ExportLiveHook = Box<dyn FnOnce(&ActionCtx) -> AppResult<()>>;
+#[cfg(test)]
+type ImportMemberHook = Box<dyn FnOnce(&Ctx, &Write, &Doc) -> AppResult<()>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_EXPORT_LIVE: std::cell::RefCell<Option<ExportLiveHook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_IMPORT_MEMBER: std::cell::RefCell<Option<ImportMemberHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The page's details as an export carries them: every outgoing link the page may hold, not the
 /// panel's first hundred. TS: knowledge.ts:1011 exportMetadata
-fn export_metadata(ctx: &Ctx, r: &Read, doc_id: &str) -> AppResult<Value> {
+fn export_metadata(ctx: &Ctx, r: &Read, doc_id: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
     let doc = r.get(Table::Docs, doc_id)?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
-    // TS: memberFor with no agent or OAuth caller is `human`.
-    let me = human(ctx, r, str_of(&doc, "workspaceId"))?;
+    let me = member_for(ctx, r, str_of(&doc, "workspaceId"), caller, None)?;
     let mut result =
         details_for(ctx, r, &me, doc_id)?.ok_or_else(|| AppError::app("not_found", "No such document"))?.into_inner();
     if result["attachmentsComplete"] != true {
@@ -58,12 +69,22 @@ struct DocIdArgs {
     doc_id: String,
 }
 
-/// TS: knowledge.ts:1061 exportForCaller, and :1099 exportPage, with no agent or OAuth caller.
-pub(crate) fn export_page(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
-    let a: DocIdArgs = args(a)?;
-    id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let live = read_document(ctx, json!({ "docId": a.doc_id }))?;
-    let metadata = ctx.query(|c, r| export_metadata(c, r, &a.doc_id))?;
+/// TS: knowledge.ts:1061 exportForCaller. Both reads re-resolve the current caller.
+fn export_for_caller(ctx: &ActionCtx, doc_id: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
+    let mut a = json!({ "docId": doc_id });
+    for (key, value) in
+        [("tokenHash", &caller.token_hash), ("agent", &caller.agent), ("mcpTokenHash", &caller.mcp_token_hash)]
+    {
+        if let Some(value) = value {
+            a[key] = json!(value);
+        }
+    }
+    let live = read_document(ctx, a)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_EXPORT_LIVE.with(|h| h.borrow_mut().take()) {
+        hook(ctx)?;
+    }
+    let metadata = ctx.query(|c, r| export_metadata(c, r, doc_id, caller))?;
     let mut doc = live["doc"].clone();
     doc["markdown"] = live["markdown"].clone();
     doc["blocks"] = live["blocks"].clone();
@@ -91,6 +112,22 @@ pub(crate) fn export_page(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         "relationships": relationships,
         "attachmentCoverage": { "binaryFilesIncluded": false, "referencesComplete": true },
     }))
+}
+
+/// TS: hub/convex/knowledge.ts:1089 exportPageFor.
+pub(crate) fn export_page_for(ctx: &ActionCtx, me: &Doc, doc_id: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
+    let result = export_for_caller(ctx, doc_id, caller)?;
+    if result["doc"].get("workspaceId") != me.get("workspaceId") {
+        return Err(AppError::app("not_found", "No such document"));
+    }
+    Ok(result)
+}
+
+/// TS: hub/convex/knowledge.ts:1099 exportPage, the existing human wrapper.
+pub(crate) fn export_page(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
+    let a: DocIdArgs = args(a)?;
+    id_arg(&a.doc_id, Table::Docs, "docId")?;
+    export_for_caller(ctx, &a.doc_id, &KnowledgeCaller::default())
 }
 
 /// TS: knowledge.ts:1105 importArgs
@@ -181,9 +218,13 @@ fn number(d: &Doc, field: &str) -> Option<f64> {
 }
 
 /// The import's final transaction. TS: knowledge.ts:1149 importCommit
-fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str) -> AppResult<Value> {
+fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
     import_valid(a)?;
-    let me = human(ctx, w, &a.workspace_id)?;
+    let me = member_for(ctx, w, &a.workspace_id, caller, Some(w))?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_IMPORT_MEMBER.with(|h| h.borrow_mut().take()) {
+        hook(ctx, w, &me)?;
+    }
     let ws = str_of(&me, "workspaceId").to_owned();
     let range = Index::get(Table::Docs, "by_workspaceId_and_sourceId")?
         .eq("workspaceId", ws.as_str())
@@ -290,9 +331,8 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str) -> AppResu
     Ok(json!({ "docId": doc["_id"], "changed": true, "revision": result.revision, "baseVersion": result.base_version }))
 }
 
-/// TS: knowledge.ts:1212 importForCaller, and :1229 importDocument, with no agent or OAuth caller.
-pub(crate) fn import_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
-    let a: ImportArgs = args(a)?;
+/// TS: knowledge.ts:1212 importForCaller. Preparation commits no caller effects.
+fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -> AppResult<Value> {
     id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
     for (id, table, field) in [
         (&a.project_id, Table::Projects, "projectId"),
@@ -313,5 +353,27 @@ pub(crate) fn import_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     }
     let prepared = prepare_document(input)?;
     let content = prepared["content"].as_str().unwrap_or_default().to_owned();
-    ctx.mutation(|c, w| import_commit(c, w, &a, &content))
+    #[cfg(test)]
+    if let Some(hook) = super::super::docs_node::AFTER_PREPARE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    ctx.mutation(|c, w| import_commit(c, w, &a, &content, caller))
+}
+
+/// TS: hub/convex/knowledge.ts:1220 importDocumentFor.
+pub(crate) fn import_document_for(
+    ctx: &ActionCtx,
+    me: &Doc,
+    a: ImportArgs,
+    caller: &KnowledgeCaller,
+) -> AppResult<Value> {
+    if str_of(me, "workspaceId") != a.workspace_id {
+        return Err(AppError::app("not_found", "No such workspace"));
+    }
+    import_for_caller(ctx, a, caller)
+}
+
+/// TS: hub/convex/knowledge.ts:1229 importDocument, the existing human wrapper.
+pub(crate) fn import_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
+    import_for_caller(ctx, args(a)?, &KnowledgeCaller::default())
 }

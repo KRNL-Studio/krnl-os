@@ -1,10 +1,13 @@
 /* TS: databaseForms.ts and the form actions of databaseAgent.ts: a database and forms belonging only to
    this script, saved, listed, changed, watched and removed, by the app and by an agent's key, with each
-   refusal the app's calls and the agent's actions reach without a public link.
+   refusal the app's calls and the agent's actions reach without a public link. Then the public page
+   (databaseFormHttp.ts) for links that are no form, and for the paths and methods no route takes, each
+   compared with the headers that come with it.
    Not called: a publish that succeeds, since it makes a fresh random token that the two sides cannot
-   share (the Rust tests in krnl-api's database_forms/tests.rs cover publishing, the public page's calls
-   and the rate limits), and anything timed. Only publish's refusal is called. */
-import { agent, m, mayFail, missing, q } from './lib.mjs';
+   share (the Rust tests in krnl-api's database_forms/tests.rs and database_form_http/tests.rs cover
+   publishing, a working link's page and answers, and the rate limits), and anything timed. Only
+   publish's refusal is called. */
+import { agent, http, m, mayFail, missing, q } from './lib.mjs';
 
 const BOT = 'Form Side Bot';
 const NO_FORM = missing(10131);
@@ -23,6 +26,18 @@ const form = (s, more = {}) => ({
   thankYou: 'We will be in touch.',
   ...more,
 });
+/** What a form page says about itself (databaseFormHttp.ts:16 response), and what a path no route takes
+ *  answers with (hub/server/handler.ts:78 json). The site-wide headers are not compared: today's dev server
+ *  adds them to every path vercel.json gives them to, and the core does not. */
+const PAGE = ['content-type', 'cache-control', 'content-security-policy', 'referrer-policy', 'x-content-type-options', 'permissions-policy', 'strict-transport-security'];
+const NO_ROUTE = ['content-type', 'cache-control', 'allow'];
+const page = (url, { method = 'GET', body, compare = PAGE } = {}) =>
+  http('databaseFormHttp:page', () => ({
+    url,
+    method,
+    ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body }),
+    compare,
+  }));
 const call = (action, args = () => ({}), keep, pick) =>
   agent(action, (s) => ({ key: s.formAgentKey, agent: BOT, args: { database: s.formDatabase, ...args(s) } }), keep, pick);
 
@@ -92,4 +107,17 @@ export default [
   call('db_form_delete', () => ({ form: 'Enquiries' })),
   call('db_forms'),
   q('databaseForms:list', (s) => ({ databaseId: s.formDatabase })),
+
+  // Links that are no form get the same page, the trailing slash dropped, and sending to one saves nothing.
+  page(`/api/forms/${'a'.repeat(64)}`),
+  page('/api/forms/nope'),
+  page('/api/forms/nope/'),
+  page('/api/forms/nested/nope'),
+  page('/api/forms/nope', { method: 'POST', body: JSON.stringify({ title: 'Nobody', email: 'nobody@example.com' }) }),
+  // No route: the bare prefix with or without slashes, a method the route does not take, and HEAD.
+  page('/api/forms', { compare: NO_ROUTE }),
+  page('/api/forms/', { compare: NO_ROUTE }),
+  page('/api/forms//', { compare: NO_ROUTE }),
+  page('/api/forms/nope', { method: 'PUT', compare: NO_ROUTE }),
+  page('/api/forms/nope', { method: 'HEAD', compare: NO_ROUTE }),
 ];

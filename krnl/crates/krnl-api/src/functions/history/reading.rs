@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, plain, session_by, take, take_count,
-    walk_own, Nested,
+    copy, index, items_of, name_of, number, opt_str, own, owner, plain, session_by, take, take_count, validate,
+    walk_own, V,
 };
 use crate::access::require_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
@@ -293,13 +293,36 @@ struct ListArgs {
     topic: Option<String>,
 }
 
+const STRING_OR_NULL: V = V::Union(&[V::String, V::Null]);
+
+/// `paginationOpts` (convex/server paginationOptsValidator), `automated` and `facetArgs`. TS: history.ts:656,670
+const LIST: V = V::Object(&[
+    (
+        "paginationOpts",
+        false,
+        V::Object(&[
+            ("numItems", false, V::Number),
+            ("cursor", false, STRING_OR_NULL),
+            ("endCursor", true, STRING_OR_NULL),
+            ("id", true, V::Number),
+            ("maximumRowsRead", true, V::Number),
+            ("maximumBytesRead", true, V::Number),
+        ]),
+    ),
+    ("automated", true, V::Boolean),
+    ("project", true, V::String),
+    ("kind", true, V::String),
+    ("outcome", true, V::String),
+    ("topic", true, V::String),
+]);
+
 /// My sessions, latest first, a page at a time, without helper threads unless asked for. The page is read
 /// as today's engine reads a page (hub/server/engine/runtime.ts:902 queryPage), with no cap on its size: in
 /// batches, each its own `limit`, of four rows for each row the page still needs and one more (the query
 /// has a filter), until the page is full or a batch comes back short. Up to an end cursor, batches of 500
 /// and no size at all. TS: history.ts:669 list
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    objects_where(&a, &[("paginationOpts", Nested::Object(&[]))])?;
+    validate(&LIST, &a, "")?;
     let ListArgs { pagination_opts: opts, automated, project, kind, outcome, topic } = args(a)?;
     let user = require_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));

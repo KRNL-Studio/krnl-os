@@ -1,5 +1,5 @@
 import { FormulaEditor } from './FormulaEditor';
-import { useEffect, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
@@ -16,7 +16,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
-import { nextOptionColour, OPTION_COLOURS, optionSwatch, TONE_TOKENS } from './presentation';
+import { defaultStatusOptions, nextOptionColour, OPTION_COLOURS, optionSwatch, TONE_TOKENS } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
@@ -29,6 +29,8 @@ function colorInputValue(color: string) {
   return optionSwatch(color).hex;
 }
 
+const newOptionId = () => `o_${crypto.randomUUID().replace(/-/g, '')}`;
+
 type View = { step: 'list' } | { step: 'type' } | { step: 'edit' };
 
 export function PropertyEditor({
@@ -38,8 +40,11 @@ export function PropertyEditor({
   open: controlledOpen,
   onOpenChange,
   returnFocus,
+  startNew = false,
 }: {
   open?: boolean;
+  /** Opens on choosing a new property's type rather than on the list (Add property in a view's Properties). */
+  startNew?: boolean;
   onOpenChange?: (open: boolean) => void;
   returnFocus?: () => HTMLElement | null;
   databaseId: Id<'databases'>;
@@ -148,19 +153,23 @@ export function PropertyEditor({
     setOptions(next);
   };
   const [dragging, setDragging] = useState<number | null>(null);
+  // The option Add option just made: its name field takes focus once it is on screen, ready to type over.
+  const added = useRef<string | null>(null);
   const dropAt = (event: DragEvent, to: number) => {
     event.preventDefault();
     if (dragging !== null) moveOption(dragging, to);
     setDragging(null);
   };
   const pick = (type: PropertyType) => {
-    if (draft && isNew) setDraft({ ...draft, type, settings: undefined });
+    const fresh = type === 'status' ? { options: defaultStatusOptions(newOptionId) } : undefined;
+    if (draft && isNew) setDraft({ ...draft, type, settings: fresh });
     else if (draft) setDraft({ ...draft, type });
     else
       setDraft({
         id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
         name: typeLabel(type),
         type,
+        settings: fresh,
       });
     setQuery('');
     setView({ step: 'edit' });
@@ -171,11 +180,18 @@ export function PropertyEditor({
     setQuery('');
     setView({ step: 'type' });
   };
+  // Each time the sheet opens for a new property, it starts at the type step.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open && startNew) beginNew();
+  }
   const beginEdit = (p: Property) => {
     setIsNew(false);
     setDraft(structuredClone(p));
     setView({ step: 'edit' });
   };
+  const backToEdit = view.step === 'type' && draft && !isNew && properties.some((p) => p.id === draft.id);
   const choosing = pickable.filter((type) => {
     const label = typeLabel(type).toLowerCase();
     return (
@@ -213,10 +229,9 @@ export function PropertyEditor({
                   size="icon"
                   variant="ghost"
                   className="max-md:size-11"
-                  aria-label={view.step === 'type' ? 'Back to property' : 'Back to properties'}
+                  aria-label={backToEdit ? 'Back to property' : 'Back to properties'}
                   onClick={() => {
-                    if (view.step === 'type' && draft && !isNew && properties.some((p) => p.id === draft.id))
-                      setView({ step: 'edit' });
+                    if (backToEdit) setView({ step: 'edit' });
                     else back();
                   }}
                 >
@@ -575,6 +590,12 @@ export function PropertyEditor({
                               onPick={(hex) => patch({ color: hex })}
                             />
                             <Input
+                              ref={(input) => {
+                                if (!input || added.current !== option.id) return;
+                                added.current = null;
+                                input.focus();
+                                input.select();
+                              }}
                               aria-label="Option name"
                               className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:basis-[calc(100%-6.5rem)]"
                               value={option.name}
@@ -630,17 +651,19 @@ export function PropertyEditor({
                       size="sm"
                       variant="outline"
                       className="max-md:min-h-11"
-                      onClick={() =>
+                      onClick={() => {
+                        const id = newOptionId();
+                        added.current = id;
                         setOptions([
                           ...options,
                           {
-                            id: `o_${crypto.randomUUID().replace(/-/g, '')}`,
+                            id,
                             name: 'New option',
                             color: nextOptionColour(options),
                             ...(draft.type === 'status' ? { group: 'todo' as const } : {}),
                           },
-                        ])
-                      }
+                        ]);
+                      }}
                     >
                       <Plus />
                       Add option

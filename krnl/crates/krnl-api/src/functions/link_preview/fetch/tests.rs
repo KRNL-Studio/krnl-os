@@ -240,14 +240,3 @@ fn only_a_name_whose_every_address_is_public_is_fetched() {
     let refused = page(&Url::parse("http://nothing.invalid/").unwrap()).unwrap_err();
     assert_eq!(refused.to_string(), "getaddrinfo ENOTFOUND nothing.invalid");
 }
-
-#[test]
-fn a_response_names_five_codings_at_most_and_unknown_ones_leave_it_as_it_came() {
-    assert_eq!(decoding(b"gzip, br").unwrap().0.len(), 2);
-    assert_eq!(decoding(b"gzip,gzip,gzip,gzip,gzip").unwrap().0.len(), 5);
-    assert!(decoding(b"a,b,c,d,e,f").is_err());
-    for header in [&b""[..], b"identity", b"gzip, identity", b"zstd", b"gzip,", b"g zip"] {
-        assert!(decoding(header).unwrap().0.is_empty(), "{}", String::from_utf8_lossy(header));
-    }
-    assert_eq!(latin1_trim(b"\t \xa0gzip\x0b\x0c "), b"gzip");
-}

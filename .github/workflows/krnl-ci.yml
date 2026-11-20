@@ -9,6 +9,16 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
+      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
+      - 'hub/convex/lib/purge.ts'
+      - 'hub/convex/schema.ts'
+      - 'hub/package-lock.json'
+      - 'hub/server/engine/ids.ts'
+      - 'hub/server/engine/registry.ts'
+      - 'hub/server/engine/validate.ts'
+      - 'hub/shared/databases.ts'
+      - 'hub/shared/issueView.ts'
   # Also on main, so a pull request's first run starts from main's build cache instead of
   # compiling SQLCipher and OpenSSL from scratch.
   push:
@@ -16,6 +26,16 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
+      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
+      - 'hub/convex/lib/purge.ts'
+      - 'hub/convex/schema.ts'
+      - 'hub/package-lock.json'
+      - 'hub/server/engine/ids.ts'
+      - 'hub/server/engine/registry.ts'
+      - 'hub/server/engine/validate.ts'
+      - 'hub/shared/databases.ts'
+      - 'hub/shared/issueView.ts'
   # Mac and Windows build main once a night (02:00 IST) and on demand: Actions, Core CI, Run
   # workflow. Running them on every push to every pull request used up the organisation's GitHub
   # minutes in two days (5-6 Nov 2026).
@@ -106,7 +126,11 @@ jobs:
       - name: Stand in for the built UI
         run: mkdir -p ../hub/dist-desktop
       - name: Clippy
-        run: cargo clippy -p krnl-desktop --locked -- -D warnings
+        run: cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
+      # What the app tells a person when it can't start depends on the words of other crates' errors,
+      # and these tests are what notices when those words change.
+      - name: Test
+        run: cargo test -p krnl-desktop --locked
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
       - name: The desktop app refuses the side-by-side build

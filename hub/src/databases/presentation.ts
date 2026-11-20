@@ -1,6 +1,7 @@
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
 import type { FunctionReturnType } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
+import { isFormIdentity } from '../lib/members';
 import {
   automatic,
   displayValue,
@@ -92,6 +93,15 @@ export function optionSwatch(color: string | undefined) {
 export function nextOptionColour(options: { color: string }[] = []) {
   const used = new Set(options.map((o) => optionSwatch(o.color).hex));
   return (OPTION_COLOURS.find((c) => !used.has(c.hex)) ?? OPTION_COLOURS[options.length % OPTION_COLOURS.length]).hex;
+}
+
+/** A new status property starts with one option in each group, so it is usable before anyone edits it. */
+export function defaultStatusOptions(newId: () => string) {
+  return [
+    { id: newId(), name: 'Not started', color: OPTION_COLOURS[0].hex, group: 'todo' as const },
+    { id: newId(), name: 'In progress', color: OPTION_COLOURS[1].hex, group: 'in_progress' as const },
+    { id: newId(), name: 'Done', color: OPTION_COLOURS[3].hex, group: 'done' as const },
+  ];
 }
 
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
@@ -195,10 +205,10 @@ export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
 }
 
 /**
- * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members name the
- * values they are already in, and are offered only there, to be taken out.
+ * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members, and a
+ * database form's identity (`form`), name the values they are already in, and are offered only there, to be taken out.
  */
-export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean };
+export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean; form?: boolean };
 
 export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
   (list ?? []).map((m) => ({
@@ -206,4 +216,5 @@ export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | 
     name: m.member.name,
     agent: m.member.kind === 'agent',
     url: m.avatarUrl,
+    ...(isFormIdentity(m.member) ? { form: true } : {}),
   }));

@@ -408,8 +408,9 @@ fn form_text(pairs: &[(String, String)]) -> String {
 /// mcp.ts `handleMcp`: None for a path it does not serve.
 pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Option<Response> {
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path().to_owned();
-    if !PATHS.contains(&path.as_str()) {
+    // TS: hub/server/mcp.ts:164 reads the pathname prepared by the outer router.
+    let path = parts.uri.path();
+    if !PATHS.contains(&path) {
         return None;
     }
     let headers = &parts.headers;

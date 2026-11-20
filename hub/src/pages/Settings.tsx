@@ -37,6 +37,7 @@ import { cn } from '@/lib/utils';
 import { rowAction } from '@/lib/labels';
 import { reveal } from '@/lib/reveal';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
+import { isAgent } from '@/lib/members';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 import { Card } from '@/components/ui/card';
 import { SettingsSection as Section } from '@/pages/SettingsSection';
@@ -242,7 +243,7 @@ function Members() {
   const [editing, setEditing] = useState<Row | null>(null);
   const admin = isAdmin(w);
   const humans = rows?.filter((r) => r.member.kind === 'human') ?? [];
-  const agents = rows?.filter((r) => r.member.kind === 'agent') ?? [];
+  const agents = rows?.filter((r) => isAgent(r.member)) ?? [];
   // An owner or admin ticks people and agents to change their role or remove them together (KOB-147); never
   // themselves, who leave from General.
   const { checked, toggle, clear } = useChecked();

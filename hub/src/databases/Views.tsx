@@ -51,6 +51,7 @@ import {
   type ViewType,
 } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
+import { plural } from '@/lib/selection';
 
 export type ViewProps = {
   offset?: number;
@@ -831,7 +832,7 @@ export function OtherViews(props: ViewProps) {
         <VirtualCards {...props} />
       )}
       <p className="text-xs text-muted-foreground mt-3">
-        {props.metadata.total.toLocaleString('en-IN')} rows
+        {plural(props.metadata.total, 'row')}
         {Object.entries(props.metadata.aggregates).map(
           ([id, value]) =>
             ` · ${props.allProperties.find((p) => p.id === id)?.name}: ${value?.toLocaleString('en-IN') ?? '—'}`,

@@ -359,6 +359,9 @@ export function TableGrid({
               : undefined
           }
           tabIndex={0}
+          onFocus={(event) => {
+            if (event.target === event.currentTarget) setEngaged(true);
+          }}
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget || composing(event)) return;
             // A modifier on its own (Shift for a range of checkboxes) does not activate a cell.
@@ -449,10 +452,11 @@ export function TableGrid({
                 else cell?.querySelector<HTMLElement>('a')?.focus();
               } else if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
                 open(current);
+              // A name's cell also holds the row's tick box (.db-row-check), which comes first: Enter edits the name.
               else
                 scroll.current
                   ?.querySelector<HTMLElement>(
-                    `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
+                    `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]:not(.db-row-check > input)`,
                   )
                   ?.click();
               return;

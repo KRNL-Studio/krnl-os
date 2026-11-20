@@ -41,12 +41,15 @@ tables! {
     BoardMedia = 10019 => "boardMedia",
     BoardOps = 10020 => "boardOps",
     Boards = 10003 => "boards",
+    ChangelogEntries = 10184 => "changelogEntries",
     Channels = 10004 => "channels",
     ClientErrors = 10200 => "clientErrors",
     DatabaseChanges = 10113 => "databaseChanges",
     DatabaseComments = 10114 => "databaseComments",
     DatabaseConfirmations = 10115 => "databaseConfirmations",
     DatabaseForms = 10131 => "databaseForms",
+    DatabaseImportChunks = 10251 => "databaseImportChunks",
+    DatabaseImports = 10250 => "databaseImports",
     DatabaseRelationEdges = 10120 => "databaseRelationEdges",
     DatabaseRows = 10111 => "databaseRows",
     DatabaseTemplates = 10130 => "databaseTemplates",
@@ -64,6 +67,12 @@ tables! {
     Docs = 10005 => "docs",
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
+    GithubDeliveries = 10183 => "githubDeliveries",
+    GithubInstallations = 10180 => "githubInstallations",
+    GithubLinks = 10182 => "githubLinks",
+    GithubProposals = 10320 => "githubProposals",
+    GithubRepos = 10181 => "githubRepos",
+    GithubStrays = 10310 => "githubStrays",
     Grants = 10006 => "grants",
     HistoryItems = 10030 => "historyItems",
     HistoryMessages = 10028 => "historyMessages",
@@ -79,6 +88,8 @@ tables! {
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
+    McpClients = 10105 => "mcpClients",
+    McpCodes = 10107 => "mcpCodes",
     McpGrants = 10106 => "mcpGrants",
     McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
@@ -87,6 +98,9 @@ tables! {
     Pairings = 10021 => "pairings",
     Pins = 10192 => "pins",
     Projects = 10012 => "projects",
+    ReleaseFeedQueue = 10261 => "releaseFeedQueue",
+    ReleaseFeeds = 10260 => "releaseFeeds",
+    ReleaseSends = 10262 => "releaseSends",
     RetiredKeys = 10290 => "retiredKeys",
     Reviews = 10350 => "reviews",
     RoomCodes = 10013 => "roomCodes",
@@ -95,7 +109,10 @@ tables! {
     Runs = 10014 => "runs",
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
+    StaleDigests = 10340 => "staleDigests",
     Users = 10016 => "users",
+    WhatsTrueEvents = 10370 => "whatsTrueEvents",
+    WhatsTrueLinks = 10360 => "whatsTrueLinks",
     WorkingRules = 10330 => "workingRules",
     Workspaces = 10017 => "workspaces",
 }
@@ -109,9 +126,11 @@ impl Table {
             Table::ScheduledFunctions
                 | Table::BoardMedia
                 | Table::BoardOps
+                | Table::DatabaseImportChunks
                 | Table::DatabaseRelationEdges
                 | Table::DeviceSignIns
                 | Table::ErrorDigests
+                | Table::GithubDeliveries
                 | Table::HistoryItems
                 | Table::HistoryMessages
                 | Table::HistoryNodes
@@ -119,8 +138,12 @@ impl Table {
                 | Table::IssueActivity
                 | Table::IssueBulkPieces
                 | Table::IssueDescriptions
+                | Table::McpClients
+                | Table::McpCodes
                 | Table::McpTokens
+                | Table::StaleDigests
                 | Table::Users
+                | Table::WhatsTrueEvents
                 | Table::Workspaces
         )
     }
@@ -130,7 +153,10 @@ impl Table {
     /// a copy on a second device would run each of them twice. Who this device signs in as is its
     /// own choice too: a row from another device must never change it.
     pub fn is_local(self) -> bool {
-        matches!(self, Table::ScheduledFunctions | Table::DeviceSignIns)
+        matches!(
+            self,
+            Table::ScheduledFunctions | Table::DatabaseImportChunks | Table::DatabaseImports | Table::DeviceSignIns
+        )
     }
 
     pub fn number(self) -> u32 {

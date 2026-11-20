@@ -8,6 +8,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { plural } from '@/lib/selection';
 import { Avatar } from '@/shell/Avatar';
 import { BoardsPage } from '@/boards/BoardsPage';
 import { StatusPill, type Status } from '@/issues/meta';
@@ -249,7 +250,7 @@ function DatabasesCard({ projectId, base }: { projectId: Id<'projects'>; base: s
               <Link to={`${base}/databases/${d._id}`} className={ROW}>
                 <Table2 className="size-4 shrink-0 text-room-docs" aria-hidden />
                 <span className="min-w-0 flex-1 truncate">{d.name}</span>
-                <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{d.rowCount} rows</span>
+                <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{plural(d.rowCount, 'row')}</span>
               </Link>
             </li>
           ))}
@@ -528,7 +529,7 @@ function PersonRow({ p }: { p: Person }) {
   );
 }
 
-const KIND_LABEL = { channel: ['channel', 'channels'], issue: ['issue', 'issues'], doc: ['doc', 'docs'], board: ['board', 'boards'] } as const;
+const KIND_LABEL = { channel: ['channel', 'channels'], issue: ['issue', 'issues'], doc: ['doc', 'docs'], database: ['database', 'databases'], board: ['board', 'boards'] } as const;
 
 /** The project's top folders, each with what is inside it (its own folders included). */
 function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: string }) {
@@ -541,7 +542,7 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
   const summary = (id: Id<'folders'>) => {
     const inside = tree.within(id);
     const rows = (contents ?? []).filter((i) => inside.has(i.folderId));
-    const parts = (['channel', 'issue', 'doc', 'board'] as const)
+    const parts = (['channel', 'issue', 'doc', 'database', 'board'] as const)
       .map((k) => [k, rows.filter((r) => r.kind === k).length] as const)
       .filter(([, n]) => n)
       .map(([k, n]) => `${n} ${KIND_LABEL[k][n === 1 ? 0 : 1]}`);
