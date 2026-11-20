@@ -1234,3 +1234,104 @@ fn numeric_parent_keys_resume_after_json_cursor_round_trip() {
     assert_eq!(ids(&all), expected);
     assert_eq!(all["rows"].as_array().unwrap().len(), 250);
 }
+
+// u02 F2: an explicit null in a free index field sorts after an absent one, live or kept, and a page that stops on
+// such a row resumes past it. TS exportWalk.ts:105 `same` reads null and absent alike, and :122-125 skips the rows
+// at or before the position by creation time and id.
+#[test]
+fn explicit_null_in_a_free_index_field_is_read_once_across_pages() {
+    let w = World::new("exports-null-field");
+    let board = w.put(Table::Boards, json!({"workspaceId":w.ws,"name":"Board"}));
+    let hops = export_map::hops_from("workspaces", "boardMedia").unwrap().unwrap();
+    assert_eq!(hops.last().map(|h| (h.index, h.extra)), Some(("by_boardId_and_name", Some("name"))));
+    let insert = |n: usize, name: Option<&str>| -> Vec<String> {
+        w.app
+            .store
+            .write(|t| {
+                (0..n)
+                    .map(|_| {
+                        let mut row =
+                            fields(json!({"boardId":board,"storageId":krnl_core::id::new_id(Table::Storage)}));
+                        if let Some(name) = name {
+                            row.insert("name".into(), serde_json::from_str(name)?);
+                        }
+                        t.insert(Table::BoardMedia, row)
+                    })
+                    .collect()
+            })
+            .unwrap()
+    };
+    let held = kept(
+        &w,
+        "boardMedia",
+        Table::BoardMedia.number(),
+        json!({"boardId":board,"name":null,"storageId":krnl_core::id::new_id(Table::Storage)}),
+    );
+    let mut expected = insert(3, None);
+    expected.push(held);
+    expected.extend(insert(200, Some("null")));
+    for name in [r#""a""#, r#""b""#, r#""c""#] {
+        expected.extend(insert(1, Some(name)));
+    }
+    let first = page(&w, &w.owner, "boardMedia", None);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 200);
+    let cursor: Value = serde_json::from_str(first["cursor"].as_str().unwrap()).unwrap();
+    assert_eq!(cursor["pos"][1][0], Value::Null);
+    assert_eq!(cursor["pos"][1][2], json!(expected[199]));
+    let second = page(&w, &w.owner, "boardMedia", first["cursor"].as_str());
+    assert_eq!(second["cursor"], Value::Null);
+    let got: Vec<_> = first["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["rows"].as_array().unwrap())
+        .map(|r| r["_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(got, expected);
+}
+
+// u02 F1: one scan per parent reads the live index and the kept rows a batch at a time and merges them. 150 live and
+// 300 kept rows of one table, interleaved by creation time, come out once each and in creation order, across
+// batches and pages.
+#[test]
+fn kept_and_live_rows_interleaved_by_creation_time_keep_their_order_across_batches_and_pages() {
+    let w = World::new("exports-kept-interleaved");
+    let doc = w.put(
+        Table::Docs,
+        json!({"workspaceId":w.ws,"title":"Page","markdown":"Text","updatedBy":w.me,"updatedAt":1791027720000i64}),
+    );
+    let hops = export_map::hops_from("workspaces", "docMedia").unwrap().unwrap();
+    assert_eq!(hops.iter().map(|h| (h.index, h.extra)).collect::<Vec<_>>(), [("by_workspaceId", None)]);
+    let expected: Vec<String> = w
+        .app
+        .store
+        .write(|t| {
+            let mut ids = Vec::new();
+            for i in 0..450u32 {
+                let id = krnl_core::id::new_id(Table::DocMedia);
+                let created = 1000.0 + f64::from(i);
+                let row = json!({"workspaceId":w.ws,"docId":doc,"storageId":krnl_core::id::new_id(Table::Storage),"name":format!("File {i}")});
+                if i % 3 == 0 {
+                    t.insert_moved(Table::DocMedia, &id, created, fields(row))?;
+                } else {
+                    t.conn().execute(
+                        "insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'docMedia',?2,?3,?4)",
+                        params![id, created, row.to_string(), w.ws],
+                    )?;
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        })
+        .unwrap();
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    for size in [200, 200, 50] {
+        let p = page(&w, &w.owner, "docMedia", cursor.as_deref());
+        assert_eq!(p["rows"].as_array().unwrap().len(), size);
+        got.extend(p["rows"].as_array().unwrap().iter().map(|r| r["_id"].as_str().unwrap().to_owned()));
+        cursor = p["cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(cursor, None);
+    assert_eq!(got, expected);
+}
