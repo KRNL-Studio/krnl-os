@@ -69,5 +69,11 @@ export default [
   endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=mcp%2Ftoken'),
   endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=.well-known/oauth-authorization-server'),
   endpoint('mcpOAuth:rewrite', '/api/mcp?__path=unknown'),
+  http('mcpOAuth:head', () => ({
+    url: '/.well-known/oauth-authorization-server', method: 'HEAD', compare: ['allow', 'cache-control'],
+  })),
+  http('api:missingAssetHead', () => ({
+    url: '/api/rewritten?__path=missing-asset', method: 'HEAD', compare: ['allow', 'cache-control', 'content-type'],
+  })),
   http('keys:pair', () => ({ url: '/api/pair////', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' })),
 ];
