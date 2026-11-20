@@ -1,36 +1,86 @@
-//! Projected moving-in validators from hub/server/engine/registry.ts and validate.ts.
-//! The development extractor records official descriptors; payloads stay encoded and unchanged.
+//! The shape of every row an export carries, checked as the hosted engine checks a row it stores: the
+//! SDK's decoding (convex/values jsonToConvex), then the engine's validator (hub/server/engine/validate.ts)
+//! against the table's `documentType` in hub/server/engine/registry.ts. Those validators come from
+//! row_schema.json, which krnl/tools/export/import-schema.mts makes from the hub. A row is checked as it
+//! came and never changed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::OnceLock;
 
-use anyhow::{bail, ensure, Context, Result};
-use krnl_core::{table_number_of, Table};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use krnl_core::table_number_of;
 use krnl_store::Write;
 use serde_json::{Map, Value};
 
-fn snapshot() -> &'static Value {
+pub(super) fn snapshot() -> &'static Value {
     static SNAPSHOT: OnceLock<Value> = OnceLock::new();
     SNAPSHOT.get_or_init(|| serde_json::from_str(include_str!("row_schema.json")).expect("checked schema snapshot"))
 }
 
-/// Only the selected carried app/editor tables have descriptors. The two system tables have only
-/// registry numbers. Other names retain the importer's opaque-kept compatibility policy.
-pub(super) fn validate(table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
-    let Some(info) = snapshot()["tables"].get(table) else { return Ok(()) };
+/// Each table the snapshot names: its number, and the validator of its rows less the fields an export
+/// never carries. The two system tables (`_storage`, `_scheduled_functions`) have only their number.
+fn tables() -> &'static HashMap<String, (u64, Option<Value>)> {
+    static TABLES: OnceLock<HashMap<String, (u64, Option<Value>)>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let tables = snapshot()["tables"].as_object().expect("checked schema snapshot");
+        let projected = tables.iter().map(|(table, info)| {
+            let number = info["number"].as_u64().expect("checked schema snapshot");
+            let mut descriptor = info["documentType"].clone();
+            // Fixed omissions are importer policy, never exemptions supplied by header.removed.
+            if let Some(fields) = descriptor.get_mut("value").and_then(Value::as_object_mut) {
+                fields.retain(|field, _| !super::never_carried(table, field));
+            }
+            (table.clone(), (number, (!descriptor.is_null()).then_some(descriptor)))
+        });
+        projected.collect()
+    })
+}
+
+/// Whether an export's digest of the rows it carries (its header's `schemaDigest`, written by
+/// export.mts) is the digest of this build's snapshot: then every row was made under these validators.
+pub(super) fn same_schema(digest: &Value) -> bool {
+    digest == &snapshot()["digest"]
+}
+
+const UNDECLARED: &str = "expected no undeclared field";
+
+/// A row of a table the snapshot names must have an id of that table and match its validator. Other
+/// tables keep the importer's policy of keeping a row aside as it came. `digested` says the export's
+/// header carried this build's digest. Without one (an older exporter), a field refused as undeclared
+/// may be one a newer hosted app added, and the refusal says so.
+pub(super) fn validate(table: &str, id: &str, doc: &Map<String, Value>, digested: bool) -> Result<()> {
+    let Some((number, descriptor)) = tables().get(table) else { return Ok(()) };
     ensure!(
-        table_number_of(id).map(u64::from) == info["number"].as_u64(),
+        table_number_of(id).map(u64::from) == Some(*number),
         "{table} {id}: envelope.id: expected an ID for {table}"
     );
-    if info["documentType"].is_null() {
-        return Ok(());
+    let Some(descriptor) = descriptor else { return Ok(()) };
+    let root = Path::Root("doc");
+    let Err(e) = encoded_object(doc, &root).and_then(|()| object(descriptor, doc, &root)) else { return Ok(()) };
+    let newer = !digested && e.root_cause().to_string().ends_with(UNDECLARED);
+    let e = e.context(format!("{table} {id}"));
+    if !newer {
+        return Err(e);
     }
-    // Fixed omissions are importer policy, never exemptions supplied by header.removed.
-    let mut descriptor = info["documentType"].clone();
-    if let Some(fields) = descriptor["value"].as_object_mut() {
-        fields.retain(|field, _| !super::never_carried(table, field));
+    Err(anyhow!("{e:#}. The export may be newer than this app: update the app, export again, and import again."))
+}
+
+/// Where a value is in a row, written out only when the value is refused.
+pub(super) enum Path<'a> {
+    Root(&'a str),
+    Field(&'a Path<'a>, &'a str),
+    Item(&'a Path<'a>, usize),
+}
+
+impl fmt::Display for Path<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Path::Root(name) => f.write_str(name),
+            Path::Field(parent, field) => write!(f, "{parent}.{field}"),
+            Path::Item(parent, i) => write!(f, "{parent}[{i}]"),
+        }
     }
-    check_value(&descriptor, &Value::Object(doc.clone()), "doc").with_context(|| format!("{table} {id}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,9 +96,9 @@ enum Kind {
     CommitTs,
 }
 
-/// TS: convex/src/values/base64.ts:56-106. The SDK decoder accepts URL-safe symbols and treats
-/// unrecognised symbols as zero. Retain that behaviour, including ignored suffixes after padding;
-/// the decoded view is used only to inspect types, never to rewrite the raw payload.
+/// TS: convex/src/values/base64.ts:25-40 getLens, :56-98 toByteArray. The SDK decoder accepts URL-safe
+/// symbols and reads unrecognised symbols as zero. Retain that behaviour, including ignored suffixes
+/// after padding; the decoded view is used only to inspect types, never to rewrite the raw payload.
 fn sdk_base64(text: &str) -> Result<Vec<u8>> {
     let chars: Vec<u16> = text.encode_utf16().collect();
     ensure!(chars.len().is_multiple_of(4), "invalid encoded base64 length");
@@ -91,75 +141,87 @@ fn sdk_base64(text: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// TS: convex/src/values/value.ts:233-306 (jsonToConvex).
-fn kind(value: &Value) -> Result<Kind> {
-    Ok(match value {
+/// The tag of an encoded value: an object of one field named `$bytes`, `$integer`, `$float` or
+/// `$commitTs` is that value, not an object. `$set`, `$map` and other `$` names are refused as field
+/// names instead, which refuses them as the SDK does.
+fn tag(object: &Map<String, Value>) -> Option<(&str, &Value)> {
+    let (tag, payload) = object.iter().next().filter(|_| object.len() == 1)?;
+    matches!(tag.as_str(), "$bytes" | "$integer" | "$float" | "$commitTs").then_some((tag.as_str(), payload))
+}
+
+// TS: convex/src/values/value.ts:253-299 (jsonToConvex's tags).
+fn decodes(tag: &str, payload: &Value) -> Result<()> {
+    if tag == "$commitTs" {
+        ensure!(payload.is_null(), "encoded commit timestamp must contain null");
+        return Ok(());
+    }
+    let bytes = sdk_base64(payload.as_str().context("encoded tag must contain a string")?)?;
+    if tag == "$bytes" {
+        return Ok(());
+    }
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| anyhow!("encoded tag must contain 8 bytes"))?;
+    let f = f64::from_le_bytes(bytes);
+    ensure!(
+        tag == "$integer" || !f.is_finite() || (f == 0.0 && f.is_sign_negative()),
+        "ordinary float must be a JSON number"
+    );
+    Ok(())
+}
+
+/// What a value `encoded` accepted decodes to.
+fn kind(value: &Value) -> Kind {
+    match value {
         Value::Null => Kind::Null,
         Value::Bool(_) => Kind::Boolean,
         Value::Number(_) => Kind::Number,
         Value::String(_) => Kind::String,
         Value::Array(_) => Kind::Array,
-        Value::Object(object) => {
-            if object.len() == 1 {
-                let (tag, value) = object.iter().next().context("encoded value")?;
-                match tag.as_str() {
-                    "$bytes" | "$integer" | "$float" => {
-                        let bytes = sdk_base64(value.as_str().context("encoded tag must contain a string")?)?;
-                        if tag == "$bytes" {
-                            return Ok(Kind::Bytes);
-                        }
-                        let bytes: [u8; 8] =
-                            bytes.try_into().map_err(|_| anyhow::anyhow!("encoded tag must contain 8 bytes"))?;
-                        if tag == "$integer" {
-                            return Ok(Kind::Bigint);
-                        }
-                        let f = f64::from_le_bytes(bytes);
-                        ensure!(
-                            !f.is_finite() || (f == 0.0 && f.is_sign_negative()),
-                            "ordinary float must be a JSON number"
-                        );
-                        return Ok(Kind::Number);
-                    }
-                    "$commitTs" => {
-                        ensure!(value.is_null(), "encoded commit timestamp must contain null");
-                        return Ok(Kind::CommitTs);
-                    }
-                    _ => {}
-                }
-            }
-            Kind::Object
-        }
-    })
+        Value::Object(object) => match tag(object).map(|(tag, _)| tag) {
+            Some("$bytes") => Kind::Bytes,
+            Some("$integer") => Kind::Bigint,
+            Some("$float") => Kind::Number,
+            Some(_) => Kind::CommitTs, // `$commitTs`, the one other tag
+            None => Kind::Object,
+        },
+    }
 }
 
-/// Inspect encoded values even under `any`, as jsonToConvex does before the engine validator.
-/// String values, including NUL, are unrestricted; only SDK object field-name rules apply.
-pub(super) fn encoded(value: &Value, path: &str) -> Result<()> {
-    let k = kind(value).with_context(|| format!("{path}: expected a valid encoded Convex value"))?;
-    if k == Kind::Object {
-        for (key, value) in value.as_object().context("object")? {
-            ensure!(
-                key.len() <= 1024 && !key.starts_with('$') && key.bytes().all(|b| (32..127).contains(&b)),
-                "{path}: invalid encoded object field name"
-            );
-            encoded(value, &format!("{path}.{key}"))?;
+/// Decode a value as jsonToConvex does before the engine's validator runs, even under `any`. String
+/// values, including NUL, are unrestricted; only the SDK's field name rules apply.
+/// TS: convex/src/values/value.ts:233-307 jsonToConvex.
+pub(super) fn encoded(value: &Value, path: &Path) -> Result<()> {
+    match value {
+        Value::Object(object) => match tag(object) {
+            Some((tag, payload)) => {
+                decodes(tag, payload).with_context(|| format!("{path}: expected a valid encoded Convex value"))
+            }
+            None => encoded_object(object, path),
+        },
+        Value::Array(values) => {
+            for (i, value) in values.iter().enumerate() {
+                encoded(value, &Path::Item(path, i))?;
+            }
+            Ok(())
         }
-    } else if let Value::Array(values) = value {
-        for (i, value) in values.iter().enumerate() {
-            encoded(value, &format!("{path}[{i}]"))?;
-        }
+        _ => Ok(()),
+    }
+}
+
+// TS: convex/src/values/value.ts:201-219 validateObjectField (MAX_IDENTIFIER_LEN 1024, no `$`, ASCII 32-126).
+fn encoded_object(object: &Map<String, Value>, path: &Path) -> Result<()> {
+    for (key, value) in object {
+        ensure!(
+            key.len() <= 1024 && !key.starts_with('$') && key.bytes().all(|b| (32..127).contains(&b)),
+            "{path}: invalid encoded object field name"
+        );
+        encoded(value, &Path::Field(path, key))?;
     }
     Ok(())
 }
 
-pub(super) fn check_value(descriptor: &Value, value: &Value, path: &str) -> Result<()> {
-    encoded(value, path)?;
-    check(descriptor, value, path)
-}
-
-// TS: hub/server/engine/validate.ts:37-107. Values remain in encoded JSON throughout this walk.
-fn check(d: &Value, value: &Value, path: &str) -> Result<()> {
-    let k = kind(value)?;
+// TS: hub/server/engine/validate.ts:25-111 validate. Values remain in encoded JSON throughout this walk.
+pub(super) fn check(d: &Value, value: &Value, path: &Path) -> Result<()> {
+    let k = kind(value);
     let typ = d["type"].as_str().context("descriptor has no type")?;
     let scalar = match typ {
         "null" => Some(Kind::Null),
@@ -187,35 +249,24 @@ fn check(d: &Value, value: &Value, path: &str) -> Result<()> {
             ensure!(valid, "{path}: expected an ID for {table}");
         }
         "array" => {
-            ensure!(k == Kind::Array, "{path}: expected array");
-            for (i, value) in value.as_array().context("array")?.iter().enumerate() {
-                check(&d["value"], value, &format!("{path}[{i}]"))?;
+            let Value::Array(values) = value else { bail!("{path}: expected array") };
+            for (i, value) in values.iter().enumerate() {
+                check(&d["value"], value, &Path::Item(path, i))?;
             }
         }
         "union" => {
             let branches = d["value"].as_array().context("union descriptor")?;
             ensure!(branches.iter().any(|branch| check(branch, value, path).is_ok()), "{path}: expected union");
         }
-        "object" => {
-            ensure!(k == Kind::Object, "{path}: expected object");
-            let object = value.as_object().context("object")?;
-            let fields = d["value"].as_object().context("object descriptor")?;
-            for (field, definition) in fields {
-                let here = format!("{path}.{field}");
-                if let Some(value) = object.get(field) {
-                    check(&definition["fieldType"], value, &here)?;
-                } else {
-                    ensure!(definition["optional"] == true, "{here}: expected required field");
-                }
-            }
-            for field in object.keys() {
-                ensure!(fields.contains_key(field), "{path}.{field}: expected no undeclared field");
-            }
-        }
+        "object" => match value {
+            Value::Object(fields) if k == Kind::Object => object(d, fields, path)?,
+            _ => bail!("{path}: expected object"),
+        },
         "record" => {
+            let Value::Object(entries) = value else { bail!("{path}: expected object") };
             ensure!(k == Kind::Object, "{path}: expected object");
-            for (key, value) in value.as_object().context("record")? {
-                let here = format!("{path}.{key}");
+            for (key, value) in entries {
+                let here = Path::Field(path, key);
                 check(&d["keys"], &Value::String(key.clone()), &here)?;
                 check(&d["values"]["fieldType"], value, &here)?;
             }
@@ -225,24 +276,39 @@ fn check(d: &Value, value: &Value, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Explicit unique selections and writer/idempotence invariants, not ordinary schema indexes.
+/// An object validator's fields: each required one present, each present one declared.
+fn object(d: &Value, object: &Map<String, Value>, path: &Path) -> Result<()> {
+    let fields = d["value"].as_object().context("object descriptor")?;
+    for (field, definition) in fields {
+        let here = Path::Field(path, field);
+        match object.get(field) {
+            Some(value) => check(&definition["fieldType"], value, &here)?,
+            None => ensure!(definition["optional"] == true, "{here}: expected required field"),
+        }
+    }
+    if let Some(field) = object.keys().find(|field| !fields.contains_key(*field)) {
+        bail!("{path}.{field}: {UNDECLARED}");
+    }
+    Ok(())
+}
+
+/// The keys the hosted app reads with `.unique()`, which throws on a second row, as krnl-api's
+/// `access::unique` does: two rows of one key in a file would break those reads. Keys it reads with
+/// `.first()` or `.take()` (a board op's hid, an issue's number, a relation edge) may repeat, as they
+/// may in the hosted app.
 fn fields(table: &str) -> Option<&'static [&'static str]> {
     Some(match table {
-        "members" => &["userId", "workspaceId"], // lib/access.ts:79-88, including removed rows
-        "grants" => &["memberId", "projectId"],  // lib/access.ts:348-359
-        "workingRules" => &["workspaceId", "projectId"], // workingRules.ts:34-39
-        "docs" => &["workspaceId", "sourceId"],  // knowledge.ts:1156-1159
-        "docRevisions" => &["docId", "revision"], // docs.ts:345-348
-        "docMedia" => &["storageId"],            // databases.ts:283-290
-        "boardMedia" => &["boardId", "name"],    // boards.ts:329-331
-        "githubInstallations" => &["installationId"], // github.ts:201-215
-        "releaseFeeds" => &["githubRepoId", "productId"], // releaseFeeds.ts:119-126
-        "boardOps" => &["boardId", "hid"],       // boards.ts:248-253, compare carried hid exactly
-        "githubRepos" => &["projectId", "repoId"], // github.ts:347-369
-        "whatsTrueLinks" => &["projectId"],      // schema.ts:994-995, whatsTrue.ts:170-174
-        "databaseRelationEdges" => &["sourceId", "propertyId", "targetId"], // lib/databaseRelations.ts:183-189
-        "changelogEntries" => &["projectId", "releaseId"], // github.ts:1152-1174
-        "issues" | "issueMoves" => &["projectId", "number"], // lib/issueKeys.ts:4-16, issueBulk.ts:504-523
+        // TS: lib/access.ts:87 memberOf, rooms.ts:184 (a removed member's row too). An agent has no userId.
+        "members" => &["userId", "workspaceId"],
+        "grants" => &["memberId", "projectId"], // TS: lib/access.ts:353,359 grantedPerms
+        "workingRules" => &["workspaceId", "projectId"], // TS: workingRules.ts:39 rulesOf
+        // TS: knowledge.ts:1159. A page made in the app has no sourceId and is never looked up by one.
+        "docs" => &["workspaceId", "sourceId"],
+        "docRevisions" => &["docId", "revision"], // TS: docs.ts:348, knowledge.ts:965
+        "docMedia" => &["storageId"],             // TS: databases.ts:289
+        "boardMedia" => &["boardId", "name"],     // TS: boards.ts:329, agentApi.ts:765,2738, importer.ts:216
+        "githubInstallations" => &["installationId"], // TS: github.ts:204, :344, :954, :1249
+        "releaseFeeds" => &["githubRepoId", "productId"], // TS: releaseFeeds.ts:81, :122, :504
         _ => return None,
     })
 }
@@ -250,8 +316,9 @@ fn fields(table: &str) -> Option<&'static [&'static str]> {
 type Tuple = Vec<Option<String>>;
 type Key = (String, Tuple);
 
-// TS: hub/server/engine/sql.ts:171-182 compares encoded JSONB. Canonicalise numeric decimal
-// spellings without passing integer keys through f64 (which aliases unequal large integers).
+// TS: hub/server/engine/sql.ts:172-183 compare: an index field equals a value as encoded JSONB.
+// Canonicalise numeric decimal spellings without passing integer keys through f64 (which aliases
+// unequal large integers). An absent field (SQL null) is not JSON null.
 fn component(value: &Value) -> String {
     let Value::Number(number) = value else { return format!("json:{value}") };
     let text = number.to_string();
@@ -280,29 +347,26 @@ fn tuple(table: &str, doc: &Map<String, Value>) -> Option<Tuple> {
 #[derive(Default)]
 pub(super) struct Identities {
     seen: BTreeMap<Key, String>,
-    loaded: HashSet<String>,
+    earlier_installations: bool,
 }
 
 impl Identities {
     pub(super) fn check(&mut self, w: &Write<'_>, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
         let Some(key) = tuple(table, doc) else { return Ok(()) };
-        if matches!(table, "docMedia" | "githubInstallations") && self.loaded.insert(table.to_owned()) {
-            // These two keys really are unscoped. Only inspect their identity fields in old rows;
-            // never validate, backfill, promote or change rows an earlier import kept aside.
-            let mut sqls = vec!["select id,doc from importedRows where tbl=?1".to_owned()];
-            if let Some(native) = Table::ALL.into_iter().find(|t| t.name() == table) {
-                sqls.push(format!("select id,doc from {} where ?1 is not null", native.name()));
-            }
-            for sql in sqls {
-                let mut query = w.conn().prepare(&sql)?;
-                let rows = query.query_map([table], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                for row in rows {
-                    let (old_id, raw) = row?;
-                    if let Ok(old) = serde_json::from_str::<Map<String, Value>>(&raw) {
-                        if let Some(key) = tuple(table, &old) {
-                            self.seen.entry((table.to_owned(), key)).or_insert(old_id);
-                        }
-                    }
+        if table == "githubInstallations" && !self.earlier_installations {
+            // An installation is connected to one workspace, whichever it is (github.ts:201-206), so the
+            // ones an earlier import kept aside count too. Only their installationId is read: those rows are
+            // never validated, changed or moved. Every other identity is of this workspace's rows alone,
+            // and a docMedia row's file must be new here (`ensure_points_inside`).
+            self.earlier_installations = true;
+            let mut query = w.conn().prepare("select id, doc from importedRows where tbl = 'githubInstallations'")?;
+            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (old_id, raw) = row?;
+                if let Some(key) =
+                    serde_json::from_str::<Map<String, Value>>(&raw).ok().and_then(|old| tuple(table, &old))
+                {
+                    self.seen.entry((table.to_owned(), key)).or_insert(old_id);
                 }
             }
         }

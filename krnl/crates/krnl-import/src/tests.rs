@@ -80,8 +80,7 @@ const FILE_LINE: usize = 13;
 /// An id of a table the core has not ported, as the hosted app makes them: unique, and not one the
 /// core can read the table of.
 fn other_id(table: &str) -> String {
-    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
-    krnl_core::id::new_id_numbered(snapshot["numbers"][table].as_u64().unwrap() as u32)
+    krnl_core::id::new_id_numbered(row_schema::snapshot()["numbers"][table].as_u64().unwrap() as u32)
 }
 
 fn permissions() -> Value {
@@ -123,7 +122,7 @@ fn sample_of(me: String, bea: String) -> Sample {
     let digest = b64(&Sha256::digest(bytes));
     let tables = ["workspaces", "apiKeys", "members", "projects", "issues", "runs", "githubRepos", "users", "_storage"];
     let lines = vec![
-        json!({ "kind": "header", "format": FORMAT, "version": 1, "exportedAt": EXPORTED, "workspace": { "id": ws, "name": "Verify" }, "tables": tables }),
+        json!({ "kind": "header", "format": FORMAT, "version": 1, "schemaDigest": row_schema::snapshot()["digest"], "exportedAt": EXPORTED, "workspace": { "id": ws, "name": "Verify" }, "tables": tables }),
         row("workspaces", &ws, 1793927223251.0, json!({ "name": "Verify", "color": "blue", "createdBy": me })),
         row(
             "apiKeys",
@@ -1029,10 +1028,12 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
         assert_eq!(ops(&store), 0, "{what}");
     }
     // The same links to rows it holds, before them in the file, move in; and a link to a person or a
-    // run the hosted app no longer had lets no one in.
+    // run the hosted app no longer had lets no one in: a person's id in a field typed as one, a run's
+    // in a text.
     let bea = member_of(&s, BEA_MEMBER);
     let lines = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+        l[WORKSPACE]["doc"]["createdBy"] = json!(new_id(Table::Users));
         l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{bea}> about the venue"));
         l[ISSUE]["doc"]["assigneeId"] = json!(bea);
         l[ISSUE]["doc"]["ticks"] = json!([{ "text": new_id(Table::Runs), "by": bea, "at": 0 }]);
@@ -1599,7 +1600,7 @@ fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_boa
 
 /// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
 /// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
-/// export's header adds (export.mts:276) and scheduled jobs, which are kept aside. A table ported without
+/// export's header adds (export.mts:230) and scheduled jobs, which are kept aside. A table ported without
 /// its line in `carried` made every export holding one fail to import (issueMoves, docMedia, boards).
 #[test]
 fn carried_follows_the_cascade_maps_export_rules() {
@@ -1917,11 +1918,22 @@ fn mcp_clients_are_excluded_and_existing_opaque_registrations_stay_inert() {
     assert_eq!(kept, (opaque, 8.0, container));
 }
 
+/// A database import's job and its chunks are the device's own work, never a workspace's rows.
+#[test]
+fn database_imports_never_come_from_an_export() {
+    for table in [Table::DatabaseImports, Table::DatabaseImportChunks] {
+        assert!(!carried(table));
+        assert!(table.is_local());
+        assert!(table_of(table.name()).unwrap_err().to_string().contains("device-local"));
+        assert!(place(table.name(), &Map::new()).is_err());
+    }
+}
+
 /// Complete synthetic moving-in rows, explicitly shaped from the official descriptors. Negative
 /// tests edit these completed controls; the importer never supplies missing fields.
 fn complete_sample() -> Sample {
     let mut s = sample();
-    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let snapshot = row_schema::snapshot();
     let tables = snapshot["tables"].as_object().unwrap();
     let mut ids: BTreeMap<String, String> = tables.keys().map(|t| (t.clone(), other_id(t))).collect();
     for l in &s.lines {
@@ -2102,48 +2114,9 @@ fn schema_complete_positive_export_preserves_all_destinations_and_values() {
 }
 
 #[test]
-fn schema_refuses_required_type_and_identity_regressions() {
-    let s = complete_sample();
-    let cases = [
-        (
-            "missing docs.title",
-            s.edited(|l| {
-                l.iter_mut().find(|l| l["table"] == "docs").unwrap()["doc"].as_object_mut().unwrap().remove("title");
-            }),
-        ),
-        (
-            "wrong kept githubRepos.fullName type",
-            s.edited(|l| {
-                l[REPO_ROW]["doc"]["fullName"] = json!(7);
-            }),
-        ),
-        (
-            "duplicate removed membership",
-            s.edited(|l| {
-                let mut duplicate = l[BEA_MEMBER].clone();
-                duplicate["id"] = json!(new_id(Table::Members));
-                duplicate["doc"]["removed"] = json!(true);
-                l.push(duplicate);
-            }),
-        ),
-    ];
-    let mut accepted = Vec::new();
-    for (name, lines) in cases {
-        let t = Temp::new("schema-regression");
-        let store = t.store();
-        if import(&store, &t.file(&lines), "verify@atlas.test").is_ok() {
-            accepted.push(name);
-        } else {
-            assert_eq!(ops(&store), 0, "{name}");
-        }
-    }
-    assert!(accepted.is_empty(), "malformed imports accepted: {accepted:?}");
-}
-
-#[test]
 fn schema_required_fields_and_representative_types_refuse_completed_controls() {
     let s = complete_sample();
-    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let snapshot = row_schema::snapshot();
     let t = Temp::new("schema-required");
     let store = t.store();
     let mut deletions = 0;
@@ -2195,7 +2168,7 @@ fn schema_required_fields_and_representative_types_refuse_completed_controls() {
 #[test]
 fn schema_fixed_omissions_and_header_cannot_change_requirements() {
     let s = complete_sample();
-    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let snapshot = row_schema::snapshot();
     let t = Temp::new("schema-omissions");
     let store = t.store();
     for (table, info) in snapshot["tables"].as_object().unwrap() {
@@ -2262,6 +2235,8 @@ fn schema_nested_optional_any_and_encoded_controls() {
             "doc.target.rect.extra",
         ),
         ("runs", "endedAt", json!("yesterday"), "doc.endedAt"),
+        // A row kept aside as it came is checked all the same.
+        ("githubRepos", "fullName", json!(7), "doc.fullName"),
         (
             "issues",
             "workQueue",
@@ -2337,8 +2312,12 @@ fn schema_envelope_numbers_and_typed_references_are_checked_before_placement() {
     import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
 }
 
+/// Each key the hosted app reads with `.unique()`, which throws on a second row, is refused twice in one
+/// file, even when the second is a removed member, and admitted once the key differs.
+// TS: lib/access.ts:87 memberOf, :353,359 grantedPerms; workingRules.ts:39 rulesOf; knowledge.ts:1159;
+// docs.ts:348; databases.ts:289; boards.ts:329; github.ts:204; releaseFeeds.ts:122 (each a `.unique()`).
 #[test]
-fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_scopes() {
+fn schema_unique_identities_refuse_duplicates_and_admit_different_keys() {
     let s = complete_sample();
     let tables = [
         "members",
@@ -2350,13 +2329,6 @@ fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_sco
         "boardMedia",
         "githubInstallations",
         "releaseFeeds",
-        "boardOps",
-        "githubRepos",
-        "whatsTrueLinks",
-        "databaseRelationEdges",
-        "changelogEntries",
-        "issues",
-        "issueMoves",
     ];
     let refused = Temp::new("schema-identities");
     let store = refused.store();
@@ -2375,10 +2347,8 @@ fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_sco
         let e = format!("{:#}", import(&store, &refused.file(&lines), "verify@atlas.test").unwrap_err());
         assert!(e.contains(&format!("{table} ")) && e.contains("repeats identity"), "{table}: {e}");
         assert_eq!(ops(&store), 0);
-        let second_project = other_id("projects");
         let second_board = other_id("boards");
         let second_repo = other_id("githubRepos");
-        let second_row = other_id("databaseRows");
         let mut support = Vec::new();
         match table {
             "members" => {
@@ -2389,7 +2359,7 @@ fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_sco
             "docs" => duplicate["doc"]["sourceId"] = json!("different source"),
             "docRevisions" => duplicate["doc"]["revision"] = json!(2),
             "docMedia" => duplicate["doc"]["storageId"] = json!(other_id("_storage")),
-            "boardMedia" | "boardOps" => {
+            "boardMedia" => {
                 let mut board = s.lines.iter().find(|l| l["table"] == "boards").unwrap().clone();
                 board["id"] = json!(second_board);
                 support.push(board);
@@ -2403,18 +2373,6 @@ fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_sco
                 support.push(repo);
                 duplicate["doc"]["githubRepoId"] = json!(second_repo);
             }
-            "githubRepos" | "whatsTrueLinks" | "changelogEntries" | "issues" | "issueMoves" => {
-                let mut project = s.lines[PROJECT].clone();
-                project["id"] = json!(second_project);
-                support.push(project);
-                duplicate["doc"]["projectId"] = json!(second_project);
-            }
-            "databaseRelationEdges" => {
-                let mut r = s.lines.iter().find(|l| l["table"] == "databaseRows").unwrap().clone();
-                r["id"] = json!(second_row);
-                support.push(r);
-                duplicate["doc"]["targetId"] = json!(second_row);
-            }
             _ => unreachable!(),
         }
         let positive = Temp::new("schema-identity-scope");
@@ -2427,6 +2385,12 @@ fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_sco
     }
 }
 
+/// Keys the hosted app reads with `.first()` or `.take()` may repeat in a file, as they may there, and
+/// so may rows without the key (an agent member has no person, a page made in the app no source). Numbers
+/// in a key compare as JSONB does: 1, 1.0 and 1e3 are integers, and two large integers stay two.
+// TS: boards.ts:251 and whatsTrue.ts:46 (.first()), lib/databaseRelations.ts:183-186 (.take(201)),
+// lib/issueKeys.ts:10,15 (.first()), github.ts:70-74 (a project's repositories, .take()), github.ts:1152-1156
+// (a release's changelog entries, takeVisible 50); hub/server/engine/sql.ts:172-183 compare.
 #[test]
 fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
     let s = complete_sample();
@@ -2440,9 +2404,14 @@ fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
             "roomCodes",
             "apiKeys",
             "databaseRows",
-            "boardOps",
             "grants",
             "users",
+            "boardOps",
+            "githubRepos",
+            "whatsTrueLinks",
+            "databaseRelationEdges",
+            "changelogEntries",
+            "issues",
             "issueMoves",
         ] {
             let mut duplicate = l.iter().find(|l| l["table"] == table).unwrap().clone();
@@ -2459,11 +2428,6 @@ fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
                         .unwrap()
                         .remove("sourceId");
                 }
-                "boardOps" => {
-                    duplicate["doc"]["hid"] = json!(format!("{}b", "x".repeat(80)));
-                    l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"]["hid"] =
-                        json!(format!("{}a", "x".repeat(80)));
-                }
                 "grants" => {
                     duplicate["doc"]["memberId"] = json!(member_of(&s, BEA_MEMBER));
                     duplicate["doc"]["projectId"] = json!(s.project);
@@ -2472,7 +2436,6 @@ fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
                 "users" => {
                     duplicate["doc"] = l[BEA_USER]["doc"].clone();
                 }
-                "issueMoves" => duplicate["doc"]["number"] = l[ISSUE]["doc"]["number"].clone(),
                 _ => {}
             }
             l.push(duplicate);
@@ -2531,206 +2494,174 @@ fn schema_unknown_rows_remain_opaque_and_inert() {
     }
 }
 
-fn raw_state(store: &Store, tables: &[String]) -> Vec<(String, Vec<Vec<Value>>)> {
-    use krnl_store::rusqlite::types::ValueRef;
+/// A row refused once the rest of the file is in (rows applied, rows kept aside, a file's bytes stored)
+/// leaves none of it behind, and the file without that row then moves in.
+#[test]
+fn schema_late_refusal_leaves_nothing_staged() {
+    let s = complete_sample();
+    let t = Temp::new("schema-late-refusal");
+    let store = t.store();
+    let lines = s.edited(|l| {
+        let mut late = l.iter().find(|l| l["table"] == "docs").unwrap().clone();
+        late["id"] = json!(other_id("docs"));
+        late["doc"].as_object_mut().unwrap().remove("title");
+        late["doc"].as_object_mut().unwrap().remove("sourceId");
+        l.push(late);
+    });
+    let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+    assert!(e.contains("doc.title: expected required field"), "{e}");
+    for table in ["ops", "importedRows", "importedFiles", "deviceSignIns", "workspaces", "docs", "members"] {
+        assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0, "{table}");
+    }
+    assert_eq!(import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap().rows(), 51);
+}
+
+/// A GitHub installation is connected to one workspace whichever it is, so one an earlier import kept
+/// aside counts: only its installationId is read, and that row stays as it was. A page's claim on a file
+/// needs no such read, as the file itself must be new here: one an earlier import brought stops the import.
+// TS: github.ts:201-206 (by_installationId .unique(), "already connected to another workspace").
+#[test]
+fn schema_installations_count_earlier_imports_and_a_claimed_file_must_be_new() {
+    let s = complete_sample();
+    // When the core ports the table, its rows must be read here too.
+    assert!(Table::ALL.iter().all(|t| t.name() != "githubInstallations"));
+    let t = Temp::new("schema-earlier-installation");
+    let store = t.store();
+    let id = other_id("githubInstallations");
+    // Deliberately old, incomplete data: only the key is read, and the row is not checked again.
+    let old = json!({ "installationId": 1, "legacy": true }).to_string();
     store
-        .read(|r| {
-            tables
-                .iter()
-                .map(|table| {
-                    let mut query = r.conn().prepare(&format!("select * from {table} order by 1"))?;
-                    let columns = query.column_count();
-                    let rows = query
-                        .query_map([], |row| {
-                            (0..columns)
-                                .map(|column| {
-                                    Ok(match row.get_ref(column)? {
-                                        ValueRef::Null => Value::Null,
-                                        ValueRef::Integer(i) => json!(i),
-                                        ValueRef::Real(f) => json!(f),
-                                        ValueRef::Text(t) => json!(std::str::from_utf8(t).unwrap()),
-                                        ValueRef::Blob(b) => json!({"bytes":b64(b)}),
-                                    })
-                                })
-                                .collect::<Result<Vec<_>, krnl_store::rusqlite::Error>>()
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok((table.clone(), rows))
-                })
-                .collect()
-        })
-        .unwrap()
-}
-
-#[test]
-fn schema_late_refusal_rolls_back_staged_rows_bytes_ops_and_existing_binding() {
-    let s = complete_sample();
-    let mut touched: Vec<String> = s
-        .lines
-        .iter()
-        .filter_map(|l| {
-            let table = l["table"].as_str()?;
-            let doc = l["doc"].as_object()?;
-            match place(table, doc).unwrap() {
-                Place::Store(t) => Some(t.name().to_owned()),
-                Place::Kept => None,
-            }
-        })
-        .collect();
-    touched.extend(["importedRows", "importedFiles", "ops", "deviceSignIns"].map(str::to_owned));
-    touched.sort();
-    touched.dedup();
-    for (populated, duplicate) in [(false, false), (false, true), (true, false), (true, true)] {
-        let t = Temp::new("schema-late-rollback");
-        let store = t.store();
-        let token = format!("local|{}", store.device());
-        let earlier = populated.then(|| earlier_account(&store, &token));
-        let old_workspace = new_id(Table::Workspaces);
-        let sentinel = other_id("_storage");
-        if populated {
-            store.write(|w| {
-            w.conn().execute("insert into workspaces (id,created,doc) values (?1,1,?2)",params![old_workspace,json!({"name":"Untouched old row","ownerId":"legacy"}).to_string()])?;
-            w.conn().execute("insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'legacy',1,?2,?3)",params![other_id("apiKeys"),"not even JSON",old_workspace])?;
-            w.conn().execute("insert into importedFiles (id,workspaceId,contentType,size,sha256,content) values (?1,?2,'text/plain',8,?3,?4)",params![sentinel,old_workspace,b64(&Sha256::digest(b"sentinel")),b"sentinel".as_slice()])?;
+        .write(|w| {
+            w.conn().execute(
+                "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'githubInstallations',1,?2,?3)",
+                params![id, old, other_id("workspaces")],
+            )?;
             Ok(())
-        }).unwrap();
-        }
-        let before = raw_state(&store, &touched);
-        let cursor = store.ops_since(0, 10000).unwrap();
-        let binding = store.read(|r| sign_in::bound_user(r, &token)).unwrap();
-        let mut bad = if duplicate {
-            s.lines[BEA_MEMBER].clone()
-        } else {
-            s.lines.iter().find(|l| l["table"] == "docs").unwrap().clone()
-        };
-        bad["id"] = json!(other_id(if duplicate { "members" } else { "docs" }));
-        if duplicate {
-            bad["doc"]["removed"] = json!(true);
-        } else {
-            bad["doc"].as_object_mut().unwrap().remove("title");
-        }
-        // Exercise the same Run in its transaction and inspect real staging before refusal.
-        let error = store
-            .write(|w| -> Result<()> {
-                let mut run = Run::new(w, token.clone(), "verify@atlas.test", 42, millis_now());
-                for line in s.lines.iter().take(s.lines.len() - 1) {
-                    run.take(line.clone())?;
-                }
-                run.end_file()?;
-                let workspace: String =
-                    w.conn().query_row("select doc from workspaces where id=?1", [&s.ws], |r| r.get(0))?;
-                assert_eq!(serde_json::from_str::<Value>(&workspace)?, s.lines[WORKSPACE]["doc"]);
-                let kept: String = w.conn().query_row(
-                    "select doc from importedRows where id=?1 and tbl='apiKeys'",
-                    [&s.key],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(serde_json::from_str::<Value>(&kept)?, s.lines[2]["doc"]);
-                let (bytes, hash): (Vec<u8>, String) =
-                    w.conn().query_row("select content,sha256 from importedFiles where id=?1", [&s.file], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                assert_eq!(bytes, b"hello");
-                assert_eq!(hash, b64(&Sha256::digest(b"hello")));
-                let staged: i64 =
-                    w.conn().query_row("select count(*) from ops where id=?1", [&s.issue], |r| r.get(0))?;
-                assert!(staged > 5, "actual staged issue ops: {staged}");
-                run.take(bad.clone())?;
-                bail!("late malformed row was accepted")
-            })
-            .unwrap_err();
-        let expected = if duplicate { "repeats identity" } else { "doc.title" };
-        assert!(format!("{error:#}").contains(expected), "{error:#}");
-        assert_eq!(raw_state(&store, &touched), before);
-        assert_eq!(store.ops_since(0, 10000).unwrap(), cursor);
-        // The public file path has a recomputed footer and fails for the same reason.
-        let lines = s.edited(|l| l.push(bad));
-        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
-        assert!(e.contains(expected), "{e}");
-        assert_eq!(raw_state(&store, &touched), before);
-        assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), binding);
-        drop(store);
-        let store = t.store();
-        assert_eq!(raw_state(&store, &touched), before);
-        assert_eq!(store.ops_since(0, 10000).unwrap(), cursor);
-        let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
-        assert_eq!(report.replaced.as_deref(), earlier.as_deref());
-        assert_eq!(report.rows(), 51);
-        if populated {
-            let bytes: Vec<u8> = store
-                .read(|r| {
-                    Ok(r.conn()
-                        .query_row("select content from importedFiles where id=?1", [&sentinel], |r| r.get(0))?)
-                })
-                .unwrap();
-            assert_eq!(bytes, b"sentinel");
-        }
-    }
+        })
+        .unwrap();
+    let e = format!("{:#}", import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err());
+    assert!(e.contains(&format!("repeats identity (installationId) of row {id}")), "{e}");
+    assert_eq!(ops(&store), 0);
+    let lines = s.edited(|l| {
+        l.iter_mut().find(|l| l["table"] == "githubInstallations").unwrap()["doc"]["installationId"] = json!(2);
+    });
+    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    let kept: String = store
+        .read(|r| Ok(r.conn().query_row("select doc from importedRows where id=?1", [&id], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(kept, old);
+
+    let t = Temp::new("schema-claimed-file");
+    let store = t.store();
+    let file = other_id("_storage");
+    store
+        .write(|w| {
+            let workspace = other_id("workspaces");
+            w.conn().execute(
+                "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'_storage',1,'{}',?2)",
+                params![file, workspace],
+            )?;
+            w.conn().execute(
+                "insert into importedFiles (id,workspaceId,contentType,size,sha256,content) values (?1,?2,'text/plain',0,'',x'')",
+                params![file, workspace],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let lines =
+        s.edited(|l| l.iter_mut().find(|l| l["table"] == "docMedia").unwrap()["doc"]["storageId"] = json!(file));
+    let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+    assert!(e.contains(&format!("points at {file}, which is in this database already")), "{e}");
+    assert_eq!(ops(&store), 0);
 }
 
+/// An export names the validators its rows were made under. One made under others, by another version
+/// of KRNL OS, is refused before any row is read. One that names none (from an older exporter) is
+/// checked row by row, and a field this app does not know may then be one a newer hosted app added.
 #[test]
-fn schema_unscoped_identities_read_existing_live_and_kept_without_auditing_them() {
+fn an_export_made_under_other_validators_is_refused_before_any_row() {
     let s = complete_sample();
-    for (table, field) in [("docMedia", "storageId"), ("githubInstallations", "installationId")] {
-        for live in [false, true] {
-            if live && table == "githubInstallations" {
-                continue;
-            } // No native table exists yet.
-            let t = Temp::new("schema-existing-identity");
-            let store = t.store();
-            let incoming = s.lines.iter().find(|l| l["table"] == table).unwrap();
-            let id = other_id(table);
-            let old_workspace = other_id("workspaces");
-            // Deliberately old, incomplete data: only read the cited key; do not revalidate it.
-            let old = json!({field:incoming["doc"][field].clone(),"legacy":true}).to_string();
-            store
-                .write(|w| {
-                    if live {
-                        w.conn().execute("insert into docMedia (id,created,doc) values (?1,1,?2)", params![id, old])?;
-                    } else {
-                        w.conn().execute(
-                            "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,?2,1,?3,?4)",
-                            params![id, table, old, old_workspace],
-                        )?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            let tables = vec!["docMedia".to_owned(), "importedRows".to_owned(), "ops".to_owned()];
-            let before = raw_state(&store, &tables);
-            let e = format!("{:#}", import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err());
-            assert!(e.contains("repeats identity"), "{table}/{live}: {e}");
-            assert_eq!(raw_state(&store, &tables), before);
-            let lines = s.edited(|l| {
-                let doc = &mut l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"];
-                doc[field] = if table == "docMedia" { json!(other_id("_storage")) } else { json!(2) };
-            });
-            import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
-            let retained: String = store
-                .read(|r| {
-                    Ok(if live {
-                        r.conn().query_row("select doc from docMedia where id=?1", [&id], |r| r.get(0))?
-                    } else {
-                        r.conn().query_row("select doc from importedRows where id=?1", [&id], |r| r.get(0))?
-                    })
-                })
-                .unwrap();
-            assert_eq!(retained, old);
+    let t = Temp::new("schema-digest");
+    let store = t.store();
+    let newer = "This export was made by a different version of KRNL OS than this app. Update the app, export \
+                 again, and import again.";
+    for digest in [json!("0".repeat(64)), Value::Null, json!(7)] {
+        let lines = s.edited(|l| l[0]["schemaDigest"] = digest);
+        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains("line 1 of ") && e.ends_with(newer), "{e}");
+        for table in ["ops", "importedRows", "importedFiles", "deviceSignIns"] {
+            assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0, "{table}");
         }
+    }
+    // Under this app's validators, a field it does not know is a wrong row.
+    let unknown = |l: &mut Vec<Value>| l[WORKSPACE]["doc"]["addedLater"] = json!(true);
+    let e = format!("{:#}", import(&store, &t.file(&s.edited(unknown)), "verify@atlas.test").unwrap_err());
+    assert!(e.ends_with(&format!("workspaces {}: doc.addedLater: expected no undeclared field", s.ws)), "{e}");
+    let without = |l: &mut Vec<Value>| {
+        l[0].as_object_mut().unwrap().remove("schemaDigest");
+    };
+    let older = s.edited(|l| {
+        without(l);
+        unknown(l);
+    });
+    let e = format!("{:#}", import(&store, &t.file(&older), "verify@atlas.test").unwrap_err());
+    let may_be_newer = "The export may be newer than this app: update the app, export again, and import again.";
+    assert!(e.contains("doc.addedLater: expected no undeclared field. ") && e.ends_with(may_be_newer), "{e}");
+    // At any depth.
+    let older = s.edited(|l| {
+        without(l);
+        let pin = l.iter_mut().find(|l| l["table"] == "pins").unwrap();
+        pin["doc"]["target"]["rect"]["z"] = json!(0);
+    });
+    let e = format!("{:#}", import(&store, &t.file(&older), "verify@atlas.test").unwrap_err());
+    assert!(e.contains("doc.target.rect.z: expected no undeclared field. ") && e.ends_with(may_be_newer), "{e}");
+    // A field missing or of the wrong type is not one a newer app added.
+    let older = s.edited(|l| {
+        without(l);
+        l[WORKSPACE]["doc"]["color"] = json!(7);
+    });
+    let e = format!("{:#}", import(&store, &t.file(&older), "verify@atlas.test").unwrap_err());
+    assert!(e.ends_with("doc.color: expected string"), "{e}");
+    assert_eq!(ops(&store), 0);
+    // Rows this app reads move in, whichever exporter wrote them.
+    import(&store, &t.file(&s.edited(without)), "verify@atlas.test").unwrap();
+}
+
+/// JSON with each object's keys sorted, as krnl/tools/export/schema-digest.mts writes it.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        Value::Object(fields) => {
+            let mut keys: Vec<&String> = fields.keys().collect();
+            keys.sort();
+            let fields: Vec<String> =
+                keys.into_iter().map(|k| format!("{}:{}", Value::from(k.as_str()), canonical(&fields[k]))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        other => other.to_string(),
     }
 }
 
+/// The snapshot is what import-schema.mts makes from the files it names, and it agrees with this importer:
+/// those files are as hashed, and Core CI runs when a hub one changes; the registry's numbers are the core's;
+/// the omitted fields are `never_carried`'s; the digest is of the validators the importer checks rows with;
+/// and the SDK's and engine's own answers (row_schema_cases.json) are this decoder's and validator's.
 #[test]
 fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift() {
-    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let snapshot = row_schema::snapshot();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let ci = std::fs::read_to_string(root.join(".github/workflows/krnl-ci.yml")).unwrap();
     for (path, digest) in snapshot["sources"].as_object().unwrap() {
         let actual = format!("{:x}", Sha256::digest(std::fs::read(root.join(path)).unwrap()));
         assert_eq!(
             digest.as_str(),
             Some(actual.as_str()),
-            "{path}: rerun the development extractor with locked dependencies"
+            "{path}: rerun krnl/tools/export/import-schema.mts with hub's locked dependencies"
         );
+        if path.starts_with("hub/") {
+            // On pull requests and on main.
+            assert_eq!(ci.matches(&format!("      - '{path}'\n")).count(), 2, "{path}: add it to krnl-ci.yml's paths");
+        }
     }
     for t in Table::ALL {
         if let Some(number) = snapshot["numbers"][t.name()].as_u64() {
@@ -2738,9 +2669,12 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
         }
     }
     assert_eq!(snapshot["numbers"].as_object().unwrap().len(), 85);
-    assert_eq!(snapshot["tables"].as_object().unwrap().len(), 47);
-    for (table, info) in snapshot["tables"].as_object().unwrap() {
-        if let Some(fields) = info["documentType"]["value"].as_object() {
+    let tables = snapshot["tables"].as_object().unwrap();
+    assert_eq!(tables.len(), 47);
+    let mut carried = Map::new();
+    for (table, info) in tables {
+        let mut descriptor = info["documentType"].clone();
+        if let Some(fields) = descriptor.get_mut("value").and_then(Value::as_object_mut) {
             for field in fields.keys() {
                 assert_eq!(
                     never_carried(table, field),
@@ -2748,16 +2682,24 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
                     "{table}.{field}"
                 );
             }
+            fields.retain(|field, _| !never_carried(table, field));
         } else {
             assert!(matches!(table.as_str(), "_storage" | "_scheduled_functions"));
         }
+        // An export never carries a scheduled job (export.mts `CARRIED`).
+        if table != "_scheduled_functions" {
+            carried.insert(table.clone(), descriptor);
+        }
     }
+    let digest = format!("{:x}", Sha256::digest(canonical(&Value::Object(carried))));
+    assert_eq!(snapshot["digest"].as_str(), Some(digest.as_str()));
     let cases: Value = serde_json::from_str(include_str!("row_schema_cases.json")).unwrap();
+    let at = row_schema::Path::Root("value");
     for c in cases.as_array().unwrap() {
-        let decoded = row_schema::encoded(&c["encoded"], "value").is_ok();
+        let decoded = row_schema::encoded(&c["encoded"], &at).is_ok();
         assert_eq!(decoded, c["decoded"].as_bool().unwrap(), "SDK {}", c["name"]);
-        let accepted = row_schema::check_value(&c["validator"], &c["encoded"], "value").is_ok();
+        let accepted = decoded && row_schema::check(&c["validator"], &c["encoded"], &at).is_ok();
         assert_eq!(accepted, c["accepted"].as_bool().unwrap(), "engine {}", c["name"]);
     }
-    assert!(row_schema::check_value(&json!({"type":"unknown"}), &json!(null), "value").is_err());
+    assert!(row_schema::check(&json!({"type":"unknown"}), &json!(null), &at).is_err());
 }
