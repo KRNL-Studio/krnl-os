@@ -322,6 +322,8 @@ fn the_setup_page_fails_on_a_bad_installation_or_code_and_reads_past_the_first_h
     for query in [
         "installation_id=0&code=abc",
         "installation_id=1.5&code=abc",
+        "installation_id=--1&code=abc",
+        "installation_id=%2B%2B1&code=abc",
         "installation_id=x&code=abc",
         "installation_id=9007199254740992&code=abc",
         "installation_id=77&code=",

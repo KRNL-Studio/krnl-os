@@ -219,7 +219,7 @@ pub fn string_to_number(s: &str) -> f64 {
     }
     // A decimal literal: digits, a point, digits, an exponent. Rust also reads "inf" and "nan", which
     // JavaScript does not.
-    let valid = !rest.is_empty()
+    let valid = !rest.starts_with(['+', '-'])
         && rest.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
         && rest.chars().any(|c| c.is_ascii_digit());
     if !valid {
