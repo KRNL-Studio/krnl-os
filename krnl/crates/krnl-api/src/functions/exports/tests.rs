@@ -118,7 +118,7 @@ fn fixture(name: &str) -> Fixture {
         ("members".into(), w.me.clone()),
         ("channels".into(), w.general.clone()),
     ]);
-    // Every exportable workspace table gets a row. Six unported tables use their existing kept storage.
+    // Every exportable workspace table gets a row. A table the core does not have yet uses its kept storage.
     for table in tables_for(false) {
         if seeded.contains_key(table) {
             continue;
@@ -181,9 +181,7 @@ fn fixture(name: &str) -> Fixture {
         let id = if let Some(t) = export_map::native(table) {
             w.put(t, Value::Object(row))
         } else {
-            let number =
-                if table == "githubInstallations" { 10180 } else { krnl_core::parents::number_of(table).unwrap() };
-            kept(&w, table, number, Value::Object(row))
+            kept(&w, table, krnl_core::parents::number_of(table).unwrap(), Value::Object(row))
         };
         seeded.insert(table.into(), id);
     }
@@ -1011,8 +1009,8 @@ fn export_map_covers_every_table_and_exact_scope_and_reachability() {
     assert!(attachment("docs", &Doc::new()).is_none());
 }
 
-// Direct gaps in the native walk: order of a free index field, cursor-key deletion, and raw rows
-// of the six exportable tables that are not Table variants. The general fixture asserts all six.
+// Direct gaps in the native walk: order of a free index field, cursor-key deletion, and the raw rows an earlier
+// import kept of a table the core now has, read with its live rows until github:moveIn moves them in.
 #[test]
 fn kept_rows_use_index_field_creation_time_and_id_order_across_pages() {
     let f = fixture("exports-kept-order");

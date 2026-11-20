@@ -78,7 +78,9 @@ mod folders;
 mod form_turnstile;
 mod github_issue_links;
 mod github_management;
+mod github_move_in;
 mod github_read;
+mod github_store;
 mod history;
 mod history_web;
 mod knowledge;
@@ -257,6 +259,7 @@ const MODULE_JOBS: &[Jobs] = &[
     deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
+    github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
     issue_bulk::JOBS,
@@ -275,7 +278,9 @@ const MODULE_JOBS: &[Jobs] = &[
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+/// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
+///   (github_move_in.rs).
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn", "github:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

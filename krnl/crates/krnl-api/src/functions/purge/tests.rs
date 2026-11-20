@@ -8,8 +8,8 @@
 //!   - the files of what went are gone, and the files of what stayed are not;
 //!   - one log row says what kind of thing, which, who asked and how much, and nothing else.
 //!
-//! Left out with their tables: boards, issue media, sites and pins, GitHub, releases, database forms
-//! (TS: purge.test.ts:540-760, the rows of tables the core does not have yet).
+//! Left out with their tables: boards, issue media, sites and pins, database forms (TS: purge.test.ts:540-760,
+//! the rows of tables the core does not have yet).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -270,6 +270,14 @@ fn atlas(name: &str) -> Atlas {
     // An error and a digest that name no workspace stay whatever goes.
     x.w.put(Table::ClientErrors, json!({ "fingerprint": "g", "message": "m", "lastSeen": now }));
     x.w.put(Table::ErrorDigests, json!({ "day": "2026-11-08", "told": [] }));
+    // TS: purge.test.ts:210. A delivery GitHub sent names no workspace either.
+    x.w.put(Table::GithubDeliveries, json!({ "deliveryId": "delivery-1", "at": now }));
+    // TS: purge.test.ts:192-196
+    x.insert(
+        Table::GithubInstallations,
+        json!({ "workspaceId": ws, "installationId": 77, "account": "krnl", "accountType": "Organization", "addedBy": me }),
+        &w_,
+    );
     // A log row from an earlier purge inside this workspace goes with it.
     x.insert(
         Table::Deletions,
@@ -526,6 +534,27 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
         about["kind"] = json!("system");
         about["issueId"] = json!(i);
         x.insert(Table::Messages, about, &with(&[family("channel")]));
+        // The repository, a pull request on the issue, and the release that finished it. TS: purge.test.ts:579-627
+        let repo_id = 500 + label.len();
+        x.insert(
+            Table::GithubRepos,
+            json!({ "workspaceId": ws, "projectId": p, "installationId": 77, "repoId": repo_id, "fullName": "krnl/app",
+                    "defaultBranch": "main", "private": false, "automation": false, "addedBy": me }),
+            &base,
+        );
+        x.insert(
+            Table::GithubLinks,
+            json!({ "workspaceId": ws, "projectId": p, "issueId": i, "repoId": repo_id, "repo": "krnl/app", "kind": "pull",
+                    "number": 1, "title": "Fix", "url": "https://github.com/krnl/app/pull/1", "at": now }),
+            &with(&[family("issue")]),
+        );
+        x.insert(
+            Table::ChangelogEntries,
+            json!({ "workspaceId": ws, "projectId": p, "repoId": repo_id, "repo": "krnl/app", "releaseId": 900 + label.len(),
+                    "tag": "v1", "name": "One", "notes": "notes", "url": "https://github.com/krnl/app/releases/1",
+                    "prerelease": false, "publishedAt": now, "issueIds": [i] }),
+            &base,
+        );
     }
 
     // The docs the API made get their revisions and edits, links, files and an inbox item. K is another
@@ -850,11 +879,12 @@ fn a_message_takes_its_inbox_items_and_the_runs_of_its_thread_once_its_last_repl
     assert!(after.contains_key(&s.channel) && after.contains_key(&s.other));
 }
 
-// TS: purge.test.ts:1162
+// TS: purge.test.ts:1162. The repository and the release that finished the issue stay.
 #[test]
-fn an_issue_takes_its_descriptions_activity_runs_and_inbox_items() {
+fn an_issue_takes_its_descriptions_activity_pull_request_link_runs_and_inbox_items() {
     let x = atlas("purge-issue");
-    purge_and_check(&x, root(RootKind::Issue, &x.sets["p1"].issue), "issue:p1", &["messages.issueId"], &x.w.me, &[]);
+    let pointers = ["messages.issueId", "changelogEntries.issueIds"];
+    purge_and_check(&x, root(RootKind::Issue, &x.sets["p1"].issue), "issue:p1", &pointers, &x.w.me, &[]);
 }
 
 // TS: purge.test.ts:1174
@@ -1135,6 +1165,25 @@ fn the_files_a_row_holds_are_in_the_media_tables() {
     media.sort_unstable();
     assert_eq!(holding, media);
     assert_eq!(entry(Table::DocMedia).unwrap().files, ["storageId"]);
+}
+
+// TS: tests/purge-map.test.ts:159-185, for the GitHub and release tables in its list (releaseFeedQueue and
+// releaseFeeds at :176-177): a project reaches each of them.
+#[test]
+fn a_project_reaches_every_github_and_release_table_that_carries_a_project_id() {
+    let reached = reachable_from(Table::Projects);
+    for t in [
+        Table::ChangelogEntries,
+        Table::GithubLinks,
+        Table::GithubProposals,
+        Table::GithubRepos,
+        Table::GithubStrays,
+        Table::ReleaseFeedQueue,
+        Table::ReleaseFeeds,
+        Table::ReleaseSends,
+    ] {
+        assert!(reached.contains(&t), "{}", t.name());
+    }
 }
 
 // TS: tests/purge-map.test.ts:191 and :196

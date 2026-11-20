@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
+
+Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
+
+The core now has `main`'s ten GitHub and release tables (`hub/convex/schema.ts:849-1043`). Before it
+had them, krnl-import kept the installations, repositories, release feeds, pull request links and
+changelog entries of an export aside in `importedRows`. An import now writes them straight into their
+tables. The rows an earlier import kept are moved in by `github:moveIn`, a job `main` has no copy of,
+which runs at start and every five minutes with the other periodic jobs
+(`krnl/crates/krnl-api/src/functions/github_move_in.rs`). Each row keeps its id and creation time and
+goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
+reads it with the live rows and deleting for good takes it with its project, issue or workspace.
+
+Which rows sync (D9): installations, repositories, release feeds and the pull requests no connected
+repository sent go with the workspace's structure; pull request links, changelog entries and proposals
+go with its issues. Handled webhook deliveries, the changes waiting for what changed? and the tries on
+their way there stay on the device that handled the delivery, so a project's "still sending" hold is
+seen only on that device.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.

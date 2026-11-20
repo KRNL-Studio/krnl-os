@@ -98,6 +98,22 @@ impl Scope {
             // Like deletion jobs, these carry local scheduled work; their issue changes travel.
             // TS: hub/convex/issueBulk.ts:234-255
             Table::IssueBulkJobs | Table::IssueBulkPieces => None,
+            // GitHub and releases (D9). What an export carries syncs with the workspace's structure or with its
+            // issues, as the reads that show it are gated. A pull request no connected repository sent and what
+            // connecting one found are shown to the project's members, who may be on other devices, so they go
+            // with the project and with the issue each proposal names.
+            Table::GithubInstallations => Some(Scope::Workspace),
+            Table::GithubRepos => Some(Scope::Workspace),
+            Table::ReleaseFeeds => Some(Scope::Workspace),
+            Table::GithubStrays => Some(Scope::Workspace),
+            Table::GithubLinks => Some(Scope::Issues),
+            Table::ChangelogEntries => Some(Scope::Issues),
+            Table::GithubProposals => Some(Scope::Issues),
+            // Webhook deliveries already handled, and the changes and tries on their way to what changed?, stay
+            // with the device that handled the delivery and sends them.
+            Table::GithubDeliveries => None,
+            Table::ReleaseFeedQueue => None,
+            Table::ReleaseSends => None,
         }
     }
 
