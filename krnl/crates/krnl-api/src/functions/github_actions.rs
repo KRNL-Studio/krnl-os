@@ -73,7 +73,7 @@ pub(crate) struct Caller {
 fn agent_member(ctx: &Ctx, r: &Read, c: Option<&Caller>) -> AppResult<Option<Doc>> {
     let Some(c) = c else { return Ok(None) };
     if let Some(grant) = &c.grant_token_hash {
-        if !agent_grant_live(r, grant, &c.token_hash)? {
+        if !agent_grant_live(ctx.app, r, grant, &c.token_hash)? {
             return Err(fail("forbidden", REVOKED_CONNECTION));
         }
     }
