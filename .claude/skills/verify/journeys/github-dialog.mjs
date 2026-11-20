@@ -68,6 +68,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await ask.waitFor();
   await ask.getByText('What it already linked stays.').waitFor();
   await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Cancel');
+  await page.waitForTimeout(300); // focus moves at once; the question is still fading in
   await shot('github-dialog-disconnect-ask');
   await page.keyboard.press('Escape');
   await ask.waitFor({ state: 'hidden' });
