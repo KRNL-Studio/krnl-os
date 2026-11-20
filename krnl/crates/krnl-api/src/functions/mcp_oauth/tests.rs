@@ -1472,7 +1472,7 @@ fn inspect_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Val
     let ctx = Ctx::new(&w.app, who);
     w.app
         .store
-        .read(|r| inspect_at(&ctx, r, args, now, &resource).map(Visible::into_inner).map_err(anyhow::Error::from))
+        .read(|r| inspect_at(&ctx, r, args, &|| now, &resource).map(Visible::into_inner).map_err(anyhow::Error::from))
         .map_err(crate::rpc::app_error)
 }
 
@@ -1480,7 +1480,7 @@ fn consent_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Val
     let ctx = Ctx::new(&w.app, who);
     w.app
         .store
-        .write(|wr| consent_at(&ctx, wr, args, now, &resource).map_err(anyhow::Error::from))
+        .write(|wr| consent_at(&ctx, wr, args, &|| now, &resource).map_err(anyhow::Error::from))
         .map_err(crate::rpc::app_error)
 }
 
@@ -1689,6 +1689,51 @@ fn the_connect_screen_is_told_the_host_the_person_returns_to_and_whether_krnl_os
     );
 }
 
+// TS: hub/convex/mcpOAuth.ts:71-73,101-104,219-252.
+#[test]
+fn inspect_and_consent_check_the_clock_at_validation_and_issuance() {
+    let f = flow_at("oauth-consent-clock", "read", FROZEN);
+    let stranger = f.register(None, json!({ "client_name": "Stranger", "redirect_uris": [REDIRECT] }), FROZEN);
+    let request = with(f.request.clone(), json!({ "clientId": stranger["client_id"] }));
+    let consent_args = |request: Value| with(request, json!({ "workspaceId": f.s.ws, "scope": "read" }));
+    let ctx = Ctx::new(&f.w.app, &f.w.app.identity);
+    let deadline = FROZEN + CLIENT_TTL;
+    let clock = std::cell::Cell::new(deadline - 1.0);
+    let validate_resource = || {
+        clock.set(deadline);
+        resource()
+    };
+    let shown =
+        f.w.app
+            .store
+            .read(|r| {
+                inspect_at(&ctx, r, request.clone(), &|| clock.get(), &validate_resource).map_err(anyhow::Error::from)
+            })
+            .unwrap();
+    assert_eq!(shown.into_inner(), Value::Null);
+
+    let consent = |args, now: &dyn Fn() -> f64, audience: &dyn Fn() -> AppResult<String>| {
+        f.w.app
+            .store
+            .write(|w| consent_at(&ctx, w, args, now, audience).map_err(anyhow::Error::from))
+            .map_err(crate::rpc::app_error)
+    };
+    clock.set(deadline - 1.0);
+    assert_eq!(
+        refusal(consent(consent_args(request), &|| clock.get(), &validate_resource)),
+        ("bad_request".into(), "Invalid OAuth request".into())
+    );
+
+    clock.set(FROZEN);
+    let now = || clock.replace(clock.get() + 1.0);
+    let issued = consent(consent_args(f.request.clone()), &now, &resource).unwrap();
+    let hash = sha256(issued["code"].as_str().unwrap());
+    let code = f.w.first(Table::McpCodes, &[("codeHash", json!(hash))]).unwrap();
+    let grant = f.w.app.store.read(|r| r.get(Table::McpGrants, code["grantId"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(grant["createdAt"].as_f64(), Some(FROZEN + 1.0));
+    assert_eq!(code["expiresAt"].as_f64(), Some(FROZEN + 2.0 + 2.0 * MINUTE));
+}
+
 // TS: mcpOAuth.test.ts:468-500
 #[test]
 fn a_registration_nobody_approves_lapses_after_a_day_and_one_that_was_approved_stays() {
@@ -1881,6 +1926,45 @@ async fn person_tool(w: &World, tokens: &Value, name: &str, args: Value) -> Valu
         return json!({ "denied": true });
     }
     serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+// TS: hub/server/mcpIntegration.test.ts:206-213 and hub/convex/knowledge.test.ts:360-367,433-441.
+#[tokio::test]
+async fn mcp_knowledge_tools_cite_the_configured_origin() {
+    use crate::functions::agent_dispatch::serve_mcp;
+    let w = World::new("oauth-citation-origin");
+    let s = w.studio("Atlas");
+    let project = w.project(&s, "Launch");
+    let doc = w.ui("docs:create", json!({ "workspaceId": s.ws, "projectId": project, "title": "Cobalt manual" }));
+    let doc = doc.as_str().unwrap();
+    let (_, hash) = w.key(&s, "Citer");
+    w.ok(&hash, "Citer", "checkin", json!({}));
+    let agent = json!({ "access_token": w.raw_key("Citer") });
+    let register = json!({ "client_name": "Citation client", "redirect_uris": [REDIRECT] }).to_string();
+
+    for origin in ["https://atlas.test", LOOPBACK] {
+        if origin == LOOPBACK {
+            w.app.set_mcp_origin(origin);
+        }
+        let res =
+            serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register.clone(), &[])).await;
+        assert_eq!(res.status(), 201);
+        let client = body_of(res).await;
+        let person = connected_at(&w, &s, client["client_id"].as_str().unwrap(), "read").await;
+        let id = format!("doc:{doc}");
+        let url = format!("{origin}/w/{}/p/{project}/docs/{doc}", s.ws);
+        // mcp_rpc sets a Host that differs from the configured origin.
+        for tokens in [&person, &agent] {
+            for tool in ["search", "knowledge_search"] {
+                let found = person_tool(&w, tokens, tool, json!({ "query": "cobalt" })).await;
+                assert_eq!(found["results"][0]["url"], url, "{tool}: {found}");
+            }
+            for tool in ["fetch", "knowledge_fetch"] {
+                let found = person_tool(&w, tokens, tool, json!({ "id": id })).await;
+                assert_eq!(found["url"], url, "{tool}: {found}");
+            }
+        }
+    }
 }
 
 // The lane's end state: on an app given its loopback address as the desktop gives it, a client registers,

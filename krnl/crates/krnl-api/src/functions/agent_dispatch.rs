@@ -13,7 +13,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
+use axum::routing::post;
 use axum::Router;
 use krnl_core::AppError;
 use krnl_mcp::{header_text, js_space, CallError, OAuthOperation, Principal};
@@ -886,24 +886,19 @@ impl krnl_mcp::Backend for Connections {
     }
 }
 
-/// The MCP paths, answered by krnl-mcp at the origin the app's configuration names, never the `Host` a
-/// request gives (D7). TS: handler.ts:307-309
-async fn mcp_route(State(app): State<Arc<App>>, req: Request) -> Response {
-    // TS: hub/server/handler.ts:307 only sends the oauth- prefix under /.well-known to MCP.
-    let path = req.uri().path();
-    if path.starts_with("/.well-known/") && !path.starts_with("/.well-known/oauth-") {
-        return crate::static_ui(State(app), req).await;
+impl App {
+    /// The MCP paths, answered at the configured origin (D7). TS: hub/server/handler.ts:307-309
+    pub(crate) async fn mcp_route(self: Arc<Self>, req: Request) -> Response {
+        // TS: hub/server/handler.ts:259-263 refuses HEAD before checking configuration.
+        if req.method() == Method::HEAD {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response();
+        }
+        serve_mcp(self, req).await
     }
-    // TS: hub/server/handler.ts:259-263 refuses HEAD before checking configuration.
-    // The core's outer router already does this for /api/ paths.
-    if req.method() == Method::HEAD {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response();
-    }
-    serve_mcp(app, req).await
 }
 
 /// `mcp_route`, for tests that hand it a request directly.
@@ -930,17 +925,11 @@ pub(super) async fn serve_mcp(app: Arc<App>, req: Request) -> Response {
     krnl_mcp::handle(req, &deps).await.unwrap_or_else(crate::no_route)
 }
 
-/// `/api/agent` and the MCP paths, for krnl-api's router.
+/// `/api/agent`, for krnl-api's router.
 pub fn router() -> Router<Arc<App>> {
     // Today's server answers any other method on the route as a path it does not have.
     let not_found = || async { json_reply(404, &json!({ "error": "not_found" }), None) };
-    let mut r = Router::new().route("/api/agent", post(agent_route).fallback(not_found));
-    // TS: hub/server/handler.ts:307-309 checks MCP configuration for both prefixes before the
-    // protocol handler looks for an exact endpoint.
-    for path in ["/api/mcp", "/api/mcp/", "/api/mcp/{*path}", "/.well-known/{*path}"] {
-        r = r.route(path, any(mcp_route));
-    }
-    r
+    Router::new().route("/api/agent", post(agent_route).fallback(not_found))
 }
 
 #[cfg(test)]
@@ -984,6 +973,47 @@ mod tests {
                 assert_eq!(with_slash.headers, canonical.headers, "{path}{suffix}");
                 assert_eq!(other_body, body, "{path}{suffix}");
             }
+        }
+    }
+
+    // TS: hub/server/handler.ts:244-250,307,482 and hub/server/mcp.ts:164-174,217-218.
+    #[tokio::test]
+    async fn mcp_router_uses_the_effective_path_before_checking_configuration() {
+        let w = World::new("mcp-routing-effective-path");
+        w.app.set_mcp_origin("http://127.0.0.1:5173");
+        for path in [
+            "/api/mcp/./token",
+            "/api/mcp/register/%2E%2e/token///",
+            "/api/other/../mcp/token",
+            "/api/rewritten?__path=mcp%2Ftoken%2F%2F",
+            "/api/rewritten?%5F%5Fpath=mcp%2F.%2Ftoken",
+            "/api/mcp/./token?__path=&__path=unknown",
+        ] {
+            let (res, body) = mcp_request(&w.app, "GET", path).await;
+            assert_eq!(res.status, 405, "{path}");
+            assert_eq!(res.headers[header::ALLOW], "POST", "{path}");
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({ "error": "method_not_allowed" }));
+        }
+        let (res, _) = mcp_request(&w.app, "GET", "/api/rewritten?__path=.well-known/oauth-authorization-server").await;
+        assert_eq!(res.status, 200);
+        let (res, _) = mcp_request(&w.app, "GET", "/api/mcp?__path=mcp/../unknown").await;
+        assert_eq!(res.status, 404);
+        let (res, _) = mcp_request(&w.app, "GET", "/api/mcp?__path=mcp/token/.").await;
+        assert_eq!(res.status, 404);
+
+        w.app.mcp.set(|_| None);
+        for path in ["/api/mcp/../unknown", "/api/mcp?__path=unknown", "/api/mcp?__path=other/../mcp/token"] {
+            let (res, body) = mcp_request(&w.app, "GET", path).await;
+            assert_eq!(res.status, 404, "{path}");
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({ "error": "not_found" }));
+        }
+        for path in ["/api/other/../mcp/token", "/api/mcp?__path=mcp/../unknown"] {
+            let (res, body) = mcp_request(&w.app, "GET", path).await;
+            assert_eq!(res.status, 503, "{path}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({ "error": "Remote MCP is not configured" })
+            );
         }
     }
 

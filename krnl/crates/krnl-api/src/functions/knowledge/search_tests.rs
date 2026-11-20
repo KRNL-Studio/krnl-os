@@ -573,6 +573,7 @@ impl Reader {
 #[test]
 fn local_agent_knowledge_wrappers_return_complete_cursor_aliases_and_validate_untyped_tool_input() {
     let a = reader("knowledge-wrappers");
+    a.w.app.mcp.set(|_| None);
     let doc = a.page("Agent manual", "A cobalt manual\n", json!({}));
     let search =
         a.read(agent::knowledge_search, json!({ "query": "cobalt", "type": "doc", "project": a.project, "limit": 1 }));

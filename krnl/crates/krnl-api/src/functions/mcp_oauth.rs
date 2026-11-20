@@ -691,7 +691,7 @@ struct AuthorizationRequest<'a> {
     requested_scope: Option<&'a str>,
 }
 
-/// TS: mcpOAuth.ts:72-74 stillOpen
+/// TS: hub/convex/mcpOAuth.ts:71-73 stillOpen
 fn still_open(r: &Read, client: &Doc, now: f64) -> AppResult<bool> {
     // `Date.now() - client.createdAt < CLIENT_TTL`
     let fresh = client.get("createdAt").and_then(Value::as_f64).is_some_and(|at| now - at < CLIENT_TTL);
@@ -736,10 +736,16 @@ struct InspectArgs {
 /// Validate before presenting consent. No caller-provided origin can change the audience.
 /// TS: mcpOAuth.ts:87-112 inspect
 fn inspect(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    inspect_at(ctx, r, a, now_ms(), &|| mcp_resource(ctx.app))
+    inspect_at(ctx, r, a, &now_ms, &|| mcp_resource(ctx.app))
 }
 
-fn inspect_at(ctx: &Ctx, r: &Read, a: Value, now: f64, mcp_resource: &dyn Fn() -> AppResult<String>) -> Reply {
+fn inspect_at(
+    ctx: &Ctx,
+    r: &Read,
+    a: Value,
+    now: &dyn Fn() -> f64,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> Reply {
     let a: InspectArgs = args(a)?;
     require_user(ctx, r)?;
     let request = AuthorizationRequest {
@@ -751,7 +757,7 @@ fn inspect_at(ctx: &Ctx, r: &Read, a: Value, now: f64, mcp_resource: &dyn Fn() -
         requested_scope: a.requested_scope.as_deref(),
     };
     let Some(client) = client_for(r, &a.client_id)? else { return Ok(Visible::empty()) };
-    if !request_valid(&request, client.get("redirectUris"), mcp_resource)? || !still_open(r, &client, now)? {
+    if !request_valid(&request, client.get("redirectUris"), mcp_resource)? || !still_open(r, &client, now())? {
         return Ok(Visible::empty());
     }
     // `new URL(args.redirectUri).hostname`: requestValid has parsed it already.
@@ -810,14 +816,14 @@ struct ConsentArgs {
 /// The person approves the request for one workspace, as themself or as an agent, and the client is given
 /// a code for it. TS: mcpOAuth.ts:203-257 consent
 fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    consent_at(ctx, w, a, now_ms(), &|| mcp_resource(ctx.app))
+    consent_at(ctx, w, a, &now_ms, &|| mcp_resource(ctx.app))
 }
 
 fn consent_at(
     ctx: &Ctx,
     w: &Write,
     a: Value,
-    now: f64,
+    now: &dyn Fn() -> f64,
     mcp_resource: &dyn Fn() -> AppResult<String>,
 ) -> AppResult<Value> {
     let a: ConsentArgs = args(a)?;
@@ -841,7 +847,7 @@ fn consent_at(
     let client = client_for(w, &a.client_id)?;
     let Some(client) = client else { return Err(AppError::app("bad_request", "Invalid OAuth request")) };
     if !request_valid(&request, client.get("redirectUris"), mcp_resource)?
-        || !still_open(w, &client, now)?
+        || !still_open(w, &client, now())?
         || (a.scope == GrantScope::Write && !asks_to_write(a.requested_scope.as_deref()))
     {
         return Err(AppError::app("bad_request", "Invalid OAuth request"));
@@ -865,7 +871,7 @@ fn consent_at(
         "workspaceId": a.workspace_id,
         "scope": if a.scope == GrantScope::Write { "write" } else { "read" },
         "resource": resource,
-        "createdAt": now,
+        "createdAt": now(),
     }));
     if let Some((key_id, name)) = agent {
         grant.insert("agentKeyId".into(), json!(key_id));
@@ -873,16 +879,18 @@ fn consent_at(
     }
     let grant_id = w.insert(Table::McpGrants, grant)?;
     let code = new_secret("atlas_code_");
+    // TS: hub/convex/mcpOAuth.ts:244-252 starts the two-minute lifetime after hashing the code.
+    let code_hash = sha256(&code);
     w.insert(
         Table::McpCodes,
         fields(json!({
-            "codeHash": sha256(&code),
+            "codeHash": code_hash,
             "grantId": grant_id,
             "clientId": client.get("clientId"),
             "redirectUri": a.redirect_uri,
             "resource": resource,
             "challenge": a.challenge,
-            "expiresAt": now + 2.0 * MINUTE,
+            "expiresAt": now() + 2.0 * MINUTE,
         })),
     )?;
     Ok(json!({ "code": code, "redirectUri": a.redirect_uri }))

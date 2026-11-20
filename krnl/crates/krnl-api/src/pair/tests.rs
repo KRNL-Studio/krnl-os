@@ -51,6 +51,24 @@ fn start(w: &World, s: &Studio, extra: Value) -> Value {
     w.ui("keys:startPairing", args)
 }
 
+// TS: hub/server/handler.ts:247,459 and hub/convex/http.ts:168-176.
+#[tokio::test]
+async fn the_pairing_route_strips_every_trailing_slash() {
+    let w = World::new("pair-route-slashes");
+    let routes = crate::router(w.app.clone());
+    for path in ["/api/pair", "/api/pair/", "/api/pair//", "/api/pair////?ignored=1"] {
+        let req = Request::post(path)
+            .header("host", "127.0.0.1:0")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let res = routes.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 400, "{path}");
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["message"], "Body must be JSON");
+    }
+}
+
 // TS: http.ts:172-178: the body must be JSON naming a code and a plain device name.
 #[tokio::test]
 async fn the_route_checks_its_request_as_today() {
