@@ -430,7 +430,12 @@ mod tests {
         drop(open(&db, 3).unwrap());
         let n = refused(&db, 4);
         assert_eq!(n.title, "The key on this computer doesn't open your database");
-        assert!(n.message.contains("Nothing in it has been changed"), "{}", n.message);
+        assert!(
+            n.message.contains("KRNL OS can't open this copy here, and nothing in it has been changed"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("To start again, move the database to another folder"), "{}", n.message);
     }
 
     #[test]
