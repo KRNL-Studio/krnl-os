@@ -349,8 +349,8 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let HistoryArgs { board_id, at } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
     let Some((b, _, _)) = readable(ctx, r, &board_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str());
-    let mut rows = crate::access::take(r.walk(&range, Order::Desc, None)?, 301, |o| number(o, "_creationTime") <= at);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str()).lte("_creationTime", at);
+    let mut rows = take_rows(r.walk(&range, Order::Desc, None)?, 301);
     if rows.len() > 300 {
         let cut = rows.pop().unwrap();
         if let Some(cut) = step_of(str_of(&cut, "hid")).filter(|s| !s.is_empty()) {
@@ -381,13 +381,8 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let A { board_id, after } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
     let Some((b, _, _)) = readable(ctx, r, &board_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str());
-    // TS bounds the index at `after`; this store cannot bound _creationTime, so it walks back from the
-    // newest and stops at `after`, reading only the ops a subscriber has not seen.
-    let newer = r.walk(&range, Order::Desc, None)?.take_while(|o| number(o, "_creationTime") > after);
-    let mut rows = crate::access::take(newer, usize::MAX, |_| true);
-    rows.reverse();
-    rows.truncate(1000);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str()).gt("_creationTime", after);
+    let rows = take_rows(r.walk(&range, Order::Asc, None)?, 1000);
     let out: Vec<_> = rows
         .into_iter()
         .map(|mut b| {
