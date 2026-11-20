@@ -81,16 +81,22 @@ mod tests {
                             .get::<_, i64>(0))?,
                         0
                     );
-                    let old: Vec<u8> = c.query_row("select bytes from fileChunks where id='old-path'", [], |r| r.get(0))?;
+                    let old: Vec<u8> =
+                        c.query_row("select bytes from fileChunks where id='old-path'", [], |r| r.get(0))?;
                     assert_eq!(old, b"old");
                     let nonce: f64 =
                         c.query_row("select created from fileUploadNonces where nonce='old-nonce'", [], |r| r.get(0))?;
                     assert_eq!(nonce, 13.5);
-                    assert_eq!(c.query_row("select created from _storage where id='old'", [], |r| r.get::<_, f64>(0))?, 12.5);
+                    assert_eq!(
+                        c.query_row("select created from _storage where id='old'", [], |r| r.get::<_, f64>(0))?,
+                        12.5
+                    );
                     assert_eq!(count("select count(*) from ops")?, 0);
                     if reopen == 1 {
                         let staged: Vec<u8> =
-                            c.query_row("select content from fileUploadChunks where upload_id='new'", [], |r| r.get(0))?;
+                            c.query_row("select content from fileUploadChunks where upload_id='new'", [], |r| {
+                                r.get(0)
+                            })?;
                         assert_eq!(staged, b"pending");
                     }
                     Ok(())

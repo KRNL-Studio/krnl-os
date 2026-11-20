@@ -520,10 +520,7 @@ async fn kept_imported_files_count_once_toward_the_quota_and_the_ceiling() {
     let d = doc(&w);
     keep(&w, "foreign", crate::storage::STORAGE_CEILING_BYTES - 71);
     let s = start(&w.app, &d, &[0; 71]).await;
-    assert_eq!(
-        start_request(&w.app, &start_body(&d, b"x")).await.error(),
-        (507, crate::storage::STORAGE_FULL.into())
-    );
+    assert_eq!(start_request(&w.app, &start_body(&d, b"x")).await.error(), (507, crate::storage::STORAGE_FULL.into()));
     assert_eq!(chunk(&w.app, &s, 0, &[0; 71]).await.status, 200);
     assert_eq!(finish(&w.app, &s).await.status, 200);
 }

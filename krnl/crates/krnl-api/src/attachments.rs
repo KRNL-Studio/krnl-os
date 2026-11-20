@@ -73,7 +73,8 @@ fn context<'a>(app: &'a App, who: &'a Identity, trusted: &StorageContext) -> Ctx
 // finish copied but never committed go too, as today's sweep removes an upload whose metadata never
 // committed (files.ts:265-274).
 pub(crate) fn cleanup_expired_uploads(w: &Write) -> Result<()> {
-    let (expired, now) = ("select id, storage_id from fileUploads where expires_at <= ?1 order by expires_at limit 100", now());
+    let expired = "select id, storage_id from fileUploads where expires_at <= ?1 order by expires_at limit 100";
+    let now = now();
     w.conn().execute(
         &format!("delete from fileChunks where id in (select id from ({expired}) where storage_id is null)"),
         [now],
@@ -193,7 +194,14 @@ struct Upload {
 
 // TS: hub/server/files.ts:319-323. The session, if this capability and caller own it, and the member
 // it was started for, still able to upload to its document.
-fn session(ctx: &Ctx, r: &Read, trusted: &StorageContext, owner_hash: &str, id: &str, key: &str) -> Result<(Upload, Doc)> {
+fn session(
+    ctx: &Ctx,
+    r: &Read,
+    trusted: &StorageContext,
+    owner_hash: &str,
+    id: &str,
+    key: &str,
+) -> Result<(Upload, Doc)> {
     let session = r
         .conn()
         .query_row(
@@ -324,35 +332,34 @@ fn finish(app: &App, ctx: &Ctx, trusted: &StorageContext, owner_hash: &str, id: 
         Ok(Some((hash, session.next)))
     })?;
     let chunks = checked.as_ref().map_or(0, |(_, chunks)| *chunks);
-    let committed = (0..chunks)
-        .try_for_each(|n| app.store.write(|w| storage::copy_staged_chunk(w, id, n)))
-        .and_then(|()| {
-            app.store.write_tracked(|w| {
-                let (session, me) = session(ctx, w, trusted, owner_hash, id, key)?;
-                if let Some(storage_id) = &session.storage_id {
-                    return Ok(attach_file(ctx, w, &me, &session.doc, storage_id, &session.name)?.into_inner());
-                }
-                // A session's storage_id is never cleared, so the read above found this one unfinished.
-                let (hash, _) = checked.as_ref().expect("an unfinished session was checked");
-                let storage_id = storage::store_pending(
-                    w,
-                    app,
-                    storage::NewFile {
-                        workspace_id: &session.workspace,
-                        owner: str_of(&me, "_id"),
-                        sha256: hash,
-                        content_type: &session.content_type,
-                        upload_id: id,
-                        grant: None,
-                    },
-                    session.size,
-                    Limits::default(),
-                )?;
-                let attachment = attach_file(ctx, w, &me, &session.doc, &storage_id, &session.name)?.into_inner();
-                w.conn().execute("update fileUploads set storage_id=?2 where id=?1", params![id, storage_id])?;
-                Ok(attachment)
-            })
-        });
+    let copied = (0..chunks).try_for_each(|n| app.store.write(|w| storage::copy_staged_chunk(w, id, n)));
+    let committed = copied.and_then(|()| {
+        app.store.write_tracked(|w| {
+            let (session, me) = session(ctx, w, trusted, owner_hash, id, key)?;
+            if let Some(storage_id) = &session.storage_id {
+                return Ok(attach_file(ctx, w, &me, &session.doc, storage_id, &session.name)?.into_inner());
+            }
+            // A session's storage_id is never cleared, so the read above found this one unfinished.
+            let (hash, _) = checked.as_ref().expect("an unfinished session was checked");
+            let storage_id = storage::store_pending(
+                w,
+                app,
+                storage::NewFile {
+                    workspace_id: &session.workspace,
+                    owner: str_of(&me, "_id"),
+                    sha256: hash,
+                    content_type: &session.content_type,
+                    upload_id: id,
+                    grant: None,
+                },
+                session.size,
+                Limits::default(),
+            )?;
+            let attachment = attach_file(ctx, w, &me, &session.doc, &storage_id, &session.name)?.into_inner();
+            w.conn().execute("update fileUploads set storage_id=?2 where id=?1", params![id, storage_id])?;
+            Ok(attachment)
+        })
+    });
     match committed {
         Ok((attachment, writes)) => {
             crate::scheduler::announce(app, &writes);
@@ -360,7 +367,10 @@ fn finish(app: &App, ctx: &Ctx, trusted: &StorageContext, owner_hash: &str, id: 
             // one per write as they were copied. Any a stop leaves go with the session when it expires.
             for n in 0..chunks {
                 let staged = app.store.write(|w| {
-                    w.conn().execute("delete from fileUploadChunks where upload_id=?1 and chunk_index=?2", params![id, n])?;
+                    w.conn().execute(
+                        "delete from fileUploadChunks where upload_id=?1 and chunk_index=?2",
+                        params![id, n],
+                    )?;
                     Ok(())
                 });
                 if let Err(e) = staged {
