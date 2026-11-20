@@ -512,7 +512,7 @@ export function CanvasRows(props: Props) {
           editable={props.editable}
           members={members}
           commit={(value) => props.edit(active, { [property.id]: value })}
-          open={() => props.open(active)}
+          open={property.type === 'title' ? undefined : () => props.open(active)}
           upload={props.upload ? (files) => props.upload!(active, property, files) : undefined}
         />
       </div>
@@ -619,7 +619,8 @@ export function CanvasRows(props: Props) {
           const rect = canvas.current!.getBoundingClientRect();
           const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
           if (properties[next.column].type === 'title' && event.clientX - rect.left - x < CHECK_GUTTER) return;
-          if (properties[next.column].type === 'title') props.open(rows[next.row]);
+          // A name is edited in place like any other cell; a table that cannot be edited opens the row instead.
+          if (properties[next.column].type === 'title' && !props.editable) props.open(rows[next.row]);
           else
             scroll.current
               ?.querySelector<HTMLElement>(

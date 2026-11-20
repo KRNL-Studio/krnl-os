@@ -399,11 +399,16 @@ function TextCell({
       : undefined;
   const label = `Edit ${property.name}`;
   let body: React.ReactNode;
+  // A title opens its row where a cell is given `open`. The table gives none: there the name is edited in
+  // place (double-click or Enter), and the cell's Open button opens the row.
+  const titleClass = `font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`;
   if (property.type === 'title')
-    body = (
-      <button onClick={open} className={`font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`}>
+    body = open ? (
+      <button onClick={open} className={titleClass}>
         {text || 'Untitled'}
       </button>
+    ) : (
+      <span className={titleClass}>{text || 'Untitled'}</span>
     );
   else if (property.type === 'text' && text)
     body = wrap ? (

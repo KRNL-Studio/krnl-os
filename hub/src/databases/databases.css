@@ -146,7 +146,7 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
-.db-title-cell [data-cell-text] > button {
+.db-title-cell [data-cell-text] > :is(button, span) {
   line-height: 17px;
 }
 .db-title-actions {
