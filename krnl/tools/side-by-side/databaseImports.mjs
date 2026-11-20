@@ -144,13 +144,14 @@ export default [
   own(m('databaseImports:run', (s) => ({ importId: s.mappingJob }))), jobs(),
   own(q('databaseImports:get', (s) => ({ importId: s.mappingJob }))),
   own(q('databases:view', (s) => ({ databaseId: s.mappingDb, request: {} }))),
-  // A mapped property converted to an automatic one after start.
+  // A mapped property converted to an automatic one after start: its column is skipped and the row
+  // gets its creation time (databases.ts automaticValues), so the property has the harness's clock name.
   own(m('databases:create', (s) => ({ workspaceId: s.importWs, name: 'Automatic mapping', properties: [
-    { id: 'title', name: 'Name', type: 'title' }, { id: 'note', name: 'Note', type: 'text' },
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'createdAt', name: 'Note', type: 'text' },
   ] }), 'automaticDb')),
-  own(m('databaseImports:start', (s) => ({ databaseId: s.automaticDb, batchId: 'automatic-map', total: 1, columns: ['title', 'note'], newProperties: [] }), 'automaticJob')),
+  own(m('databaseImports:start', (s) => ({ databaseId: s.automaticDb, batchId: 'automatic-map', total: 1, columns: ['title', 'createdAt'], newProperties: [] }), 'automaticJob')),
   own(m('databaseImports:addChunk', (s) => ({ importId: s.automaticJob, offset: 0, records: [['Made automatic', 'Left out']] }))),
-  own(m('databases:convertProperty', (s) => ({ databaseId: s.automaticDb, property: { id: 'note', name: 'Note', type: 'created_time' }, batchId: 'make-automatic' }))),
+  own(m('databases:convertProperty', (s) => ({ databaseId: s.automaticDb, property: { id: 'createdAt', name: 'Note', type: 'created_time' }, batchId: 'make-automatic' }))),
   own(m('databaseImports:run', (s) => ({ importId: s.automaticJob }))), jobs(),
   own(q('databaseImports:get', (s) => ({ importId: s.automaticJob }))),
   own(q('databases:view', (s) => ({ databaseId: s.automaticDb, request: {} }))),
