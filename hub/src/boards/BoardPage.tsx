@@ -541,11 +541,7 @@ function BoardPage() {
         <PageHeader title="Not found" />
         <Empty
           title="This board is gone, or you cannot see it"
-          action={
-            <Button variant="outline" render={<Link to={base} />}>
-              Back to boards
-            </Button>
-          }
+          action={{ label: 'Back to boards', render: <Link to={base} /> }}
         />
       </>
     );

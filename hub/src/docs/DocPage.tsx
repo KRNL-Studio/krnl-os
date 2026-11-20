@@ -240,11 +240,7 @@ function DocumentPage() {
         <PageHeader title="Not found" />
         <Empty
           title="Document unavailable"
-          action={
-            <Button variant="outline" render={<Link to={back} />}>
-              Back to docs
-            </Button>
-          }
+          action={{ label: 'Back to docs', render: <Link to={back} /> }}
         >
           It may have been removed, or you may not have access.
         </Empty>
@@ -253,41 +249,35 @@ function DocumentPage() {
 
   const { doc, canEdit } = data;
   if (doc.archived) {
+    const restore = async () => {
+      setBusy(true);
+      try {
+        await update({ docId: doc._id, archived: false });
+        toast.success('Document restored');
+      } catch (error) {
+        toast.error(errorText(error));
+      } finally {
+        setBusy(false);
+      }
+    };
     return (
       <>
         <PageHeader title={doc.title} />
         <Empty
           title="This doc is archived"
-          action={
-            <div className="flex flex-wrap justify-center gap-2">
-              {canEdit && (
-                <Button
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      await update({ docId: doc._id, archived: false });
-                      toast.success('Document restored');
-                    } catch (error) {
-                      toast.error(errorText(error));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Restore document
-                </Button>
-              )}
-              {canEdit && !doc.databaseRowId && !doc.databaseTemplateId && mayDeleteForever(w, doc.createdBy) && (
-                <Button variant="outline" className="text-destructive" onClick={() => setDeleteOpen(true)}>
-                  <Trash2 /> Delete forever
-                </Button>
-              )}
-              <Button variant="outline" render={<Link to={back} />}>
-                Back to docs
-              </Button>
-            </div>
-          }
+          action={[
+            canEdit && {
+              label: 'Restore document',
+              main: true,
+              disabled: busy,
+              onClick: () => void restore(),
+            },
+            canEdit &&
+              !doc.databaseRowId &&
+              !doc.databaseTemplateId &&
+              mayDeleteForever(w, doc.createdBy) && { label: <><Trash2 /> Delete forever</>, className: 'text-destructive', onClick: () => setDeleteOpen(true) },
+            { label: 'Back to docs', render: <Link to={back} /> },
+          ]}
         >
           It is out of the list, and nobody can edit it until it is restored.
         </Empty>

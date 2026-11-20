@@ -737,14 +737,7 @@ function DocList({
                     ? 'No archived documents'
                     : 'No documents yet'
             }
-            action={
-              canEdit && !archived && !filtering && page.isDone && !previous.length ? (
-                <Button variant="outline" disabled={creating} onClick={() => void onNewDoc()}>
-                  <Plus />
-                  New document
-                </Button>
-              ) : undefined
-            }
+            action={canEdit && !archived && !filtering && page.isDone && !previous.length && { label: <><Plus /> New document</>, disabled: creating, onClick: () => void onNewDoc() }}
           >
             {!page.isDone
               ? 'Continue to the next page to check more.'

@@ -95,14 +95,7 @@ export function BoardsPage() {
         ) : !data.boards.length ? (
           <Empty
             title="No boards yet"
-            action={
-              data.canEdit &&
-              !mobile && (
-                <Button variant="outline" onClick={make}>
-                  <Plus /> Make the first one
-                </Button>
-              )
-            }
+            action={data.canEdit && !mobile && { label: <><Plus /> Make the first one</>, onClick: make }}
           >
             {mobile
               ? 'Create a board on a computer. Once shared, you can explore it by touch and present each card here.'

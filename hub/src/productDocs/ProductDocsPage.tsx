@@ -147,18 +147,10 @@ function NotLinked({
     <Empty
       title="Keep your product docs true"
       action={
-        canManage && (
-          <div className="flex flex-wrap justify-center gap-2">
-            {provisioning && (
-              <Button aria-haspopup="dialog" onClick={openEnable}>
-                <FileCheck2 aria-hidden /> Enable docs
-              </Button>
-            )}
-            <Button variant={provisioning ? 'outline' : 'default'} aria-haspopup="dialog" onClick={openToken}>
-              <KeyRound aria-hidden /> Link with a token
-            </Button>
-          </div>
-        )
+        canManage && [
+          !!provisioning && { label: <><FileCheck2 aria-hidden /> Enable docs</>, main: true, 'aria-haspopup': 'dialog', onClick: openEnable },
+          { label: <><KeyRound aria-hidden /> Link with a token</>, main: !provisioning, 'aria-haspopup': 'dialog', onClick: openToken },
+        ]
       }
     >
       what's true? finds docs that may no longer be true after a merge and opens{' '}
@@ -296,11 +288,7 @@ function LinkedDocs({
       ) : error ? (
         <Empty
           title="what's true? did not answer"
-          action={
-            <Button variant="outline" disabled={reading} onClick={() => void reload()}>
-              <RotateCcw aria-hidden /> Try again
-            </Button>
-          }
+          action={{ label: <><RotateCcw aria-hidden /> Try again</>, disabled: reading, onClick: () => void reload() }}
         >
           {error}
         </Empty>

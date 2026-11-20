@@ -82,13 +82,7 @@ export function ChangelogPage() {
           ) : (
             <Empty
               title={repos.length ? 'No releases yet' : 'No repository connected'}
-              action={
-                canManage && !repos.length ? (
-                  <Button size="sm" onClick={() => setManage(true)}>
-                    <GitBranch /> Connect GitHub
-                  </Button>
-                ) : undefined
-              }
+              action={canManage && !repos.length && { label: <><GitBranch /> Connect GitHub</>, main: true, 'aria-haspopup': 'dialog', onClick: () => setManage(true) }}
             >
               {repos.length
                 ? 'Publish a release on GitHub and it shows up here, with the issues it finished.'

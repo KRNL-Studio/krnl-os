@@ -118,13 +118,13 @@ export function ReleasesPage() {
         ) : !status.linked ? (
           <Empty
             title="Tell people what changed"
-            action={status.canManage && <Button onClick={() => setManaging(true)}><Link2 /> {connect}</Button>}
+            action={status.canManage && { label: <><Link2 /> {connect}</>, main: true, onClick: () => setManaging(true) }}
           >
             Link a what changed? product to keep a shared log of finished work, draft releases from it and send them, all from this project.
             {!status.canManage && ' An owner or admin can link one.'}
           </Empty>
         ) : loadError && !snapshot ? (
-          <Empty title="The linked product didn’t answer" action={<Button variant="outline" onClick={() => void wc.reload()}><RotateCcw /> Try again</Button>}>{loadError}</Empty>
+          <Empty title="The linked product didn’t answer" action={{ label: <><RotateCcw /> Try again</>, onClick: () => void wc.reload() }}>{loadError}</Empty>
         ) : !snapshot ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Opening the log…</p>
         ) : tab === 'log' ? (
@@ -351,7 +351,7 @@ function BoardTab({ wc }: { wc: WhatChanged }) {
   const canEdit = wc.status?.role !== 'viewer';
   const navigate = useNavigate();
   if (!releases.length) {
-    return <Empty title="No releases yet" action={canEdit && <Button onClick={() => navigate(wc.href('/new'))}><Plus /> Write a release</Button>}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
+    return <Empty title="No releases yet" action={canEdit && { label: <><Plus /> Write a release</>, main: true, onClick: () => void navigate(wc.href('/new')) }}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
   }
   return (
     <div className="px-4 py-5 sm:px-6">

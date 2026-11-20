@@ -93,7 +93,7 @@ function Browse({ base }: { base: string }) {
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         <HistorySetup />
         {empty ? (
-          <Empty title="No history yet" action={<Button aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, and only you can see it. KRNL OS removes text that looks like a password or key before saving. It can miss some, so don't rely on it alone.</Empty>
+          <Empty title="No history yet" action={{ label: <><Upload /> Import from claude.ai / ChatGPT</>, main: true, 'aria-haspopup': 'dialog', onClick: () => setImporting(true) }}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, and only you can see it. KRNL OS removes text that looks like a password or key before saving. It can miss some, so don't rely on it alone.</Empty>
         ) : (
           <>
             <div className="relative">

@@ -41,11 +41,11 @@ export function ReleaseDetail() {
         {wc.status === undefined || (wc.status.linked && !wc.snapshot && !wc.loadError) ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
         ) : !wc.status.linked ? (
-          <Empty title="No product linked" action={<Button variant="outline" render={<Link to={wc.href()} />}>Back to releases</Button>} />
+          <Empty title="No product linked" action={{ label: 'Back to releases', render: <Link to={wc.href()} /> }} />
         ) : !wc.snapshot ? (
           <Empty title="The linked product didn’t answer">{wc.loadError}</Empty>
         ) : releaseId !== 'new' && !release ? (
-          <Empty title="That release isn’t here" action={<Button variant="outline" render={<Link to={board} />}>Back to releases</Button>}>It may have been removed, or it belongs to another product.</Empty>
+          <Empty title="That release isn’t here" action={{ label: 'Back to releases', render: <Link to={board} /> }}>It may have been removed, or it belongs to another product.</Empty>
         ) : (
           <Editor key={release?.id ?? 'new'} wc={wc} release={release ?? null} />
         )}

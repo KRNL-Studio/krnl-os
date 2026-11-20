@@ -80,11 +80,7 @@ function ProjectNotFound({ going = false }: { going?: boolean }) {
       <PageHeader trail={[{ label: w.workspace.name, to: inbox }, { label: going ? 'Being deleted' : 'Project not found' }]} />
       <Empty
         title={going ? 'This project is being deleted for good' : 'This project is not here'}
-        action={
-          <Button variant="outline" size="sm" render={<Link to={inbox} />}>
-            Go to inbox
-          </Button>
-        }
+        action={{ label: 'Go to inbox', render: <Link to={inbox} /> }}
       >
         {going
           ? 'Everything in it goes with it, so it no longer opens. Pick another project from the sidebar.'

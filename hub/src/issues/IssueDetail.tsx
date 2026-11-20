@@ -134,7 +134,7 @@ function IssueDetailView() {
     return (
       <>
         <PageHeader title="Not found" />
-        <Empty title="This issue is gone, or you cannot see it" action={<Button variant="outline" render={<Link to={back} />}>Back to issues</Button>} />
+        <Empty title="This issue is gone, or you cannot see it" action={{ label: 'Back to issues', render: <Link to={back} /> }} />
       </>
     );
 
