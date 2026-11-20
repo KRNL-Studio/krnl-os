@@ -124,6 +124,15 @@ an import brought has neither. On `main` every link has a credential (`hub/conve
 - `whatsTrue:overview` and the docs tools answer `not_configured` "what's true? encryption is not
   configured on this KRNL OS", where `main`'s `unseal(undefined, ...)` would throw.
 
+## 20 Nov 2026: outbound answers have a default size limit
+
+Recorded in the KOB-187 outbound client review (T0).
+
+On `main`, calls such as `gh` (`hub/convex/lib/github.ts:147-167`) read the full answer at any
+size with `res.text()` or `res.json()`. The Rust client's default cap is 32 MiB per response body
+to bound memory use. A request can set its own cap with `Request::limit`. The client returns
+`Failure::TooLarge` when the response body exceeds that request's cap.
+
 ## 20 Nov 2026: a Google Sheets answer is read to its end before its status is looked at
 
 Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.

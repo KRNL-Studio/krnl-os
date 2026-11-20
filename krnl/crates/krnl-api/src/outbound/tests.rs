@@ -20,6 +20,21 @@ const LEAF_KEY: &[u8] = include_bytes!("../functions/link_preview/fetch/test-lea
 const SECOND: Duration = Duration::from_secs(1);
 
 #[test]
+fn request_debug_reports_only_lengths_for_header_values_and_body() {
+    let request = Request::new("POST", "https://api.example/", SECOND)
+        .header("authorization", "Bearer test-token")
+        .header("x-note", "é")
+        .body(b"client_secret=test-value");
+    let debug = format!("{request:?}");
+
+    assert!(!debug.contains("test-token"));
+    assert!(!debug.contains("é"));
+    assert!(!debug.contains("body:"));
+    assert!(debug.contains(r#"header_value_lengths: [("authorization", 17), ("x-note", 2)]"#));
+    assert!(debug.contains("body_len: Some(24)"));
+}
+
+#[test]
 fn the_first_route_that_starts_the_key_answers_and_every_request_is_kept() {
     let outbound = Outbound::default();
     let routes = outbound.route(
