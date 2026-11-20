@@ -208,11 +208,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await main.getByRole('button', { name: 'Try again' }).click();
     await main.getByText('Health by tier').waitFor();
 
-    // 8. Unlink, with a confirm. The token is revoked in what's true? and the page is back to not linked.
+    // 8. Unlink, on an alert dialog with Cancel focused first. The token is revoked in what's true? and the page
+    // is back to not linked.
+    const alert = page.getByRole('alertdialog');
     await main.getByRole('button', { name: 'Unlink docs' }).click();
-    await dialog.getByText('Unlink Launch?').waitFor();
+    await alert.getByText('Unlink Launch?').waitFor();
+    check(await alert.getByRole('button', { name: 'Cancel' }).evaluate((b) => b === document.activeElement), 'Cancel is not focused first');
     await look('unlink-confirm');
-    await dialog.getByRole('button', { name: 'Unlink docs' }).click();
+    await alert.getByRole('button', { name: 'Unlink docs' }).click();
     await main.getByText('Keep your product docs true').waitFor();
     check(!(await status()).product, 'still linked after unlink');
     check(!standin.live().some((t) => t.productId === product.id), 'the token was not revoked');

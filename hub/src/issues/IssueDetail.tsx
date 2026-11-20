@@ -38,6 +38,7 @@ import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './Iss
 import { IssueTriage } from './IssueTriage';
 import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
@@ -112,6 +113,7 @@ function IssueDetailView() {
   const [closing, setClosing] = useState<Status | null>(null);
   const folders = useFolders(projectId);
   const fileItem = useFileItem();
+  const mobile = useIsMobile();
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
 
   useEffect(() => {
@@ -244,16 +246,22 @@ function IssueDetailView() {
           <PanelBoundary label="GitHub section"><IssueGitHub issueId={issue._id} /></PanelBoundary>
   </>);
 
+  const notices = (
+    <PanelBoundary label="GitHub banner">
+      <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
+    </PanelBoundary>
+  );
+
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
-        <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
+      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key, whole: true }]}>
+        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" title="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
         <Button variant="ghost" size="sm" aria-label="Copy branch name" title={`Copy branch name: ${branch}`} onClick={() => void copyBranch()}>
           <GitBranch /> <span data-mobile-hide>Copy branch name</span>
         </Button>
         {atLeast(entry.perms.agents, 'edit') && (
           <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
-            <Bot /> <span data-mobile-hide>Hand to an agent</span><span data-mobile-only className="hidden">Agent</span>
+            <Bot /> <span data-mobile-hide>Hand to an agent</span>
           </Button>
         )}
         {canDelete && (
@@ -288,11 +296,11 @@ function IssueDetailView() {
           <X />
         </Button>
       </PageHeader>
-      <PanelBoundary label="GitHub banner">
-        <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
-      </PanelBoundary>
+      {!mobile && notices}
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+        {/* On a phone the notices scroll away with the issue, so they never hold half the screen. */}
+        {mobile && notices}
         <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
           <div className="mx-auto max-w-3xl">
             <label htmlFor="issue-title-edit" className="sr-only">Title</label>

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
 import type { FunctionReturnType } from 'convex/server';
@@ -8,7 +8,10 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 
@@ -27,11 +30,14 @@ export function WorkQueue({
   issues,
   canEdit,
   base,
+  top,
 }: {
   projectId: Id<'projects'>;
   issues: IssueRow[];
   canEdit: boolean;
   base: string;
+  /** Shown first in the queue's own scroll, so it scrolls away with the rest. */
+  top?: ReactNode;
 }) {
   const w = useWorkspace();
   const data = useQuery(api.workQueue.list, { projectId });
@@ -57,10 +63,12 @@ export function WorkQueue({
   );
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-4 md:p-6">
-      <div className="mx-auto max-w-4xl space-y-5">
+    <div className="min-h-0 flex-1 overflow-auto text-base">
+      {top}
+      {/* Content-box keeps the padding outside the 4xl measure, where it was when the scroll box held it. */}
+      <div className="mx-auto box-content max-w-4xl space-y-5 p-4 md:p-6">
         <div>
-          <h2 className="text-lg font-semibold">Work queue</h2>
+          <h2 className="text-md font-semibold">Work queue</h2>
           <p className="text-base text-muted-foreground">
             Scope an existing issue, choose a worker and an independent human reviewer. Scope stays fixed after enrolment.
             Dependencies unlock after acceptance.
@@ -71,8 +79,10 @@ export function WorkQueue({
           </p>
         </div>
         {canEdit && w.me.kind === 'human' && available.length > 0 && (
-          <form
-            className="space-y-3 rounded-lg border p-4"
+          <Card
+            render={<form />}
+            variant="padded"
+            className="space-y-3"
             aria-label="Add issue to work queue"
             onSubmit={async (e) => {
               e.preventDefault();
@@ -99,10 +109,11 @@ export function WorkQueue({
               }
             }}
           >
-            <h3 className="font-medium">Add an issue</h3>
-            <label className="block space-y-1">
-              <span>Issue</span>
-              <NativeSelect
+            <h3 className="font-semibold">Add an issue</h3>
+            <div className="grid gap-1.5">
+              <Label htmlFor="queue-issue">Issue</Label>
+              <OptionSelect
+                id="queue-issue"
                 className="w-full"
                 aria-label="Queue issue"
                 value={selected?.issue._id ?? ''}
@@ -112,30 +123,32 @@ export function WorkQueue({
                 }}
                 options={available.map((r) => ({ value: r.issue._id, label: `${r.key}: ${r.issue.title}` }))}
               />
-            </label>
+            </div>
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block space-y-1">
-                <span>Worker</span>
-                <NativeSelect
+              <div className="grid gap-1.5">
+                <Label htmlFor="queue-worker">Worker</Label>
+                <OptionSelect
+                  id="queue-worker"
                   className="w-full"
                   aria-label="Queue worker"
                   value={workerId}
                   onChange={setWorkerId}
                   options={[{ value: '', label: 'Keep assignee, or leave open' }, ...people]}
                 />
-              </label>
-              <label className="block space-y-1">
-                <span>Human reviewer</span>
-                <NativeSelect
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="queue-reviewer">Human reviewer</Label>
+                <OptionSelect
+                  id="queue-reviewer"
                   className="w-full"
                   aria-label="Queue reviewer"
                   value={reviewerId}
                   onChange={setReviewerId}
                   options={reviewers}
                 />
-              </label>
-              <label className="block space-y-1">
-                <span>Minutes per attempt</span>
+              </div>
+              <label className="grid gap-1.5">
+                <span className="font-medium">Minutes per attempt</span>
                 <Input
                   aria-label="Minutes per attempt"
                   type="number"
@@ -146,8 +159,8 @@ export function WorkQueue({
                   onChange={(e) => setBudget(e.target.value)}
                 />
               </label>
-              <label className="block space-y-1">
-                <span>Attempt limit</span>
+              <label className="grid gap-1.5">
+                <span className="font-medium">Attempt limit</span>
                 <Input
                   aria-label="Attempt limit"
                   type="number"
@@ -161,17 +174,14 @@ export function WorkQueue({
             </div>
             {eligibleDependencies.length > 0 && (
               <fieldset className="space-y-1">
-                <legend className="mb-1">Wait for accepted results</legend>
+                <legend className="mb-1 font-medium">Wait for accepted results</legend>
                 {eligibleDependencies.map((r) => (
-                  <label className="flex items-start gap-2 text-sm" key={r.issue._id}>
-                    <input
-                      className="mt-1"
-                      type="checkbox"
+                  <label className="flex min-h-8 items-start gap-2 text-sm" key={r.issue._id}>
+                    <Checkbox
+                      className="mt-0.5 max-md:size-6"
                       checked={dependencies.includes(r.issue._id)}
-                      onChange={(e) =>
-                        setDependencies((d) =>
-                          e.target.checked ? [...d, r.issue._id] : d.filter((id) => id !== r.issue._id),
-                        )
+                      onCheckedChange={(on) =>
+                        setDependencies((d) => (on ? [...d, r.issue._id] : d.filter((id) => id !== r.issue._id)))
                       }
                     />
                     <span>
@@ -189,10 +199,10 @@ export function WorkQueue({
             <Button type="submit" disabled={busy}>
               {busy ? 'Adding…' : 'Add to queue'}
             </Button>
-          </form>
+          </Card>
         )}
         {data === undefined ? (
-          <p>Loading…</p>
+          <p className="text-muted-foreground">Loading…</p>
         ) : (
           <>
             {data.truncated && (
@@ -201,9 +211,9 @@ export function WorkQueue({
               </p>
             )}
             {!data.rows.length && (
-              <p className="rounded-lg border p-6 text-muted-foreground">
+              <Card render={<p />} variant="padded" className="text-muted-foreground">
                 No queued work yet. Create an issue, then add its scope and reviewer here.
-              </p>
+              </Card>
             )}
             {data.rows.map((row) => (
               <JobCard
@@ -267,7 +277,7 @@ function JobCard({
   const closed = job.state === 'accepted' || job.state === 'canceled';
   const exhausted = job.attempts >= job.maxAttempts;
   return (
-    <section aria-label={`${row.key}: ${row.issue.title}`} className="space-y-3 rounded-lg border p-4">
+    <Card render={<section />} variant="padded" aria-label={`${row.key}: ${row.issue.title}`} className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <Link
           className="min-w-0 break-words font-medium underline-offset-4 hover:underline"
@@ -434,6 +444,6 @@ function JobCard({
           {error}
         </p>
       )}
-    </section>
+    </Card>
   );
 }

@@ -9,7 +9,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
@@ -42,7 +44,7 @@ function Marked({ text, q }: { text: string; q: string }) {
   return (
     <>
       {text.split(new RegExp(`\\b((?:${terms.join('|')})\\w*)`, 'ig')).map((part, i) =>
-        i % 2 ? <mark key={i} className="rounded-sm bg-room-boards/30 px-0.5 text-foreground">{part}</mark> : part,
+        i % 2 ? <mark key={i} className="rounded-sm bg-warning-bg px-0.5 text-foreground">{part}</mark> : part,
       )}
     </>
   );
@@ -55,12 +57,12 @@ export function Labels({ s }: { s: { kind?: string; outcome?: string; topic?: st
       {s.topic && <Badge>{s.topic}</Badge>}
       {s.kind && <Badge variant="outline">{s.kind}</Badge>}
       {s.outcome && <Badge variant="outline">{s.outcome}</Badge>}
-      {s.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Some labels are low confidence" />}
+      {s.flagged && <CircleAlert className="size-3.5 text-warning-fg" aria-label="Some labels are low confidence" />}
     </>
   );
 }
 
-const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+const row = 'history-list-row block w-full px-3 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset';
 const all = { value: '', label: '' };
 
 function Browse({ base }: { base: string }) {
@@ -98,12 +100,13 @@ function Browse({ base }: { base: string }) {
               <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" aria-hidden />
               <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={mobile ? 'Search your history' : 'Search everything you have said to an agent'} aria-label="Search history" className="pl-8" />
             </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <NativeSelect aria-label="Project" value={f.project} onChange={set('project')} className="min-w-32 flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
-              {!!facets?.kinds.length && <NativeSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="min-w-28 flex-1" options={opts('Any kind', facets.kinds)} />}
-              {!!facets?.outcomes.length && <NativeSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="min-w-28 flex-1" options={opts('Any outcome', facets.outcomes)} />}
-              {!!facets?.topics.length && <NativeSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="min-w-28 flex-1" options={opts('Any topic', facets.topics)} />}
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Agent-spawned runs</label>
+            {/* Two to a row on a phone, where a tap target's minimum width would squeeze them in one row. */}
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+              <OptionSelect aria-label="Project" value={f.project} onChange={set('project')} className="w-full sm:w-auto sm:min-w-32 sm:flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
+              {!!facets?.kinds.length && <OptionSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any kind', facets.kinds)} />}
+              {!!facets?.outcomes.length && <OptionSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any outcome', facets.outcomes)} />}
+              {!!facets?.topics.length && <OptionSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any topic', facets.topics)} />}
+              <label className="col-span-2 flex items-center gap-1.5 text-xs text-muted-foreground"><Checkbox checked={auto} onCheckedChange={(yes) => setAuto(yes)} /> Agent-spawned runs</label>
             </div>
 
             {q.length >= 2 ? (
@@ -121,7 +124,7 @@ function Browse({ base }: { base: string }) {
                 {!!found?.items.length && <Section title="Decisions and open work">{found.items.map((i) => (
                   <li key={i.id}>
                     <button type="button" onClick={() => navigate(`${base}/${i.sessionId}?seq=${i.seq}`)} className={row}>
-                      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Badge tone={i.type === 'decision' ? 'accent' : 'neutral'} variant={i.type === 'decision' ? 'soft' : 'outline'}>{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge><span className="truncate">{i.title}</span>{i.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Low confidence" />}</span>
+                      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Badge tone={i.type === 'decision' ? 'accent' : 'neutral'} variant={i.type === 'decision' ? 'soft' : 'outline'}>{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge><span className="truncate">{i.title}</span>{i.flagged && <CircleAlert className="size-3.5 text-warning-fg" aria-label="Low confidence" />}</span>
                       <span className={cn('mt-1 block text-base', i.state && 'text-muted-foreground line-through')}><Marked text={i.text} q={q} /></span>
                     </button>
                   </li>
@@ -141,8 +144,8 @@ function Browse({ base }: { base: string }) {
                 ))}</Section>}
               </div>
             ) : (
-              <ul className="mt-4 divide-y divide-border/60" aria-label="Sessions">
-                {sessions.status === 'LoadingFirstPage' && [0, 1, 2, 3].map((i) => <Skeleton key={i} className="my-3 h-10" />)}
+              <Card variant="list" render={<ul />} className="mt-4" aria-label="Sessions">
+                {sessions.status === 'LoadingFirstPage' && [0, 1, 2, 3].map((i) => <li key={i} className="px-3"><Skeleton className="my-3 h-10" /></li>)}
                 {sessions.results.map((s) => (
                   <li key={s._id}>
                     <Link to={`${base}/${s._id}`} className={cn(row, 'flex items-center gap-3')}>
@@ -159,7 +162,7 @@ function Browse({ base }: { base: string }) {
                     <Button variant="outline" size="sm" onClick={() => sessions.loadMore(60)}>Show more</Button>
                   </li>
                 )}
-              </ul>
+              </Card>
             )}
           </>
         )}
@@ -171,8 +174,8 @@ function Browse({ base }: { base: string }) {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="mb-4">
-      <h2 className="px-2 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h2>
-      <ul className="divide-y divide-border/60">{children}</ul>
+      <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">{title}</h2>
+      <Card variant="list" render={<ul />}>{children}</Card>
     </section>
   );
 }
@@ -232,25 +235,25 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
             )}
             {data.session.summary && <p className="mb-4 text-base leading-relaxed">{data.session.summary}</p>}
             {!!data.items.length && (
-              <ul className="mb-5 space-y-1 rounded-lg border bg-muted/30 p-2.5" aria-label="Decisions and open work">
+              <Card render={<ul />} className="mb-5 space-y-1 p-2.5" aria-label="Decisions and open work">
                 {data.items.map((i, k) => (
                   <li key={k}>
                     <button type="button" onClick={() => jump(i.seq)} className="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-base hover:bg-muted/70">
                       <Badge tone={i.type === 'decision' ? 'accent' : 'neutral'} variant={i.type === 'decision' ? 'soft' : 'outline'} className="mt-0.5 shrink-0">{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge>
                       <span className={cn(i.state && 'text-muted-foreground line-through')}>{i.text}</span>
-                      {i.flagged && <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-room-boards" aria-label="Low confidence" />}
+                      {i.flagged && <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-warning-fg" aria-label="Low confidence" />}
                     </button>
                   </li>
                 ))}
-              </ul>
+              </Card>
             )}
             {from > 0 && <Button variant="outline" size="sm" className="mb-3 w-full" onClick={() => setFrom(data.prev)}><ChevronUp /> Earlier</Button>}
             <ol className="space-y-3">
               {rows.map((m) => (
-                <li key={m.seq} id={`m-${m.seq}`} className={cn('scroll-mt-20 rounded-lg border px-3 py-2.5', m.role === 'user' ? 'bg-muted/40' : 'bg-card', m.seq === target && 'border-room-boards ring-2 ring-room-boards/40')}>
-                  <p className="mb-1 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{m.role === 'user' ? 'You' : 'Assistant'} · {format(m.at, 'd MMM, HH:mm')}</p>
+                <Card key={m.seq} render={<li id={`m-${m.seq}`} />} className={cn('scroll-mt-20 px-3 py-2.5', m.role === 'user' && 'bg-muted/40', m.seq === target && 'shadow-none ring-2 ring-foreground/50')}>
+                  <p className="mb-1 text-xs font-medium text-muted-foreground">{m.role === 'user' ? 'You' : 'Assistant'} · {format(m.at, 'd MMM, HH:mm')}</p>
                   <p className="text-base leading-relaxed break-words whitespace-pre-wrap">{m.text}</p>
-                </li>
+                </Card>
               ))}
             </ol>
             {data.next < total && <Button variant="outline" size="sm" className="mt-3 w-full" onClick={() => setFrom(data.next)}><ChevronDown /> Later</Button>}

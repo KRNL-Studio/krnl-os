@@ -3,6 +3,7 @@
 import { useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { Copyable } from '@/components/Copyable';
+import { Card } from '@/components/ui/card';
 
 const WATCH_COMMAND = 'sh ~/.atlas/install.sh history';
 const KEY_COMMAND = 'node ~/.atlas/atlas-history.mjs set-typesafe-key';
@@ -14,7 +15,7 @@ export function HistorySetup() {
   if (watcher === undefined) return null;
   if (watcher === null)
     return (
-      <section aria-labelledby="history-setup" className="mb-5 space-y-3 rounded-lg border bg-muted/30 p-4">
+      <Card render={<section />} aria-labelledby="history-setup" className="mb-5 space-y-3 p-4">
         <h2 id="history-setup" className="text-base font-semibold">
           Bring in your Claude Code and Codex chats
         </h2>
@@ -28,7 +29,7 @@ export function HistorySetup() {
         </p>
         <Copyable text={WATCH_COMMAND} label="command that turns the history watcher on" />
         <Labelling />
-      </section>
+      </Card>
     );
   if (!watcher.claude)
     return (

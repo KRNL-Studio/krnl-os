@@ -4,6 +4,7 @@ import { formatDistanceToNowStrict } from 'date-fns';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Markdown } from '@/chat/Markdown';
 
@@ -35,7 +36,7 @@ export function DescriptionHistory({
         ) : !history.length ? (
           <p className="text-base text-muted-foreground">The description has not been changed yet.</p>
         ) : (
-          <ol className="divide-y rounded-lg border">
+          <Card render={<ol />} variant="list">
             {history.map((h) => (
               <li key={h.revision} className="space-y-2 px-3 py-2.5">
                 <div className="flex flex-wrap items-center gap-2">
@@ -63,7 +64,7 @@ export function DescriptionHistory({
                 {shown === h.revision && <Markdown body={h.description} className="text-base" />}
               </li>
             ))}
-          </ol>
+          </Card>
         )}
       </DialogContent>
     </Dialog>

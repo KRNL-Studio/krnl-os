@@ -6,7 +6,7 @@ import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useWorkspace } from '@/shell/workspace';
@@ -72,9 +72,9 @@ export function MapPage() {
             <Input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e) && found?.hit.size) handle.current?.show([...found.hit]); if (e.key === 'Escape') setQ(''); }} placeholder="Find on the map" aria-label="Find on the map" className="h-8 pl-7" />
             {q && <button type="button" aria-label="Clear search" onClick={() => setQ('')} className="absolute top-1.5 right-1.5 rounded p-1 text-muted-foreground hover:text-foreground"><X className="size-3.5" /></button>}
           </div>
-          <NativeSelect aria-label="Project" value={f.project} onChange={(v) => { setFocusId(null); setF({ ...f, project: v }); }} options={sel('All projects', uniq(sessions?.map((s) => s.project)))} />
-          <NativeSelect aria-label="Kind" value={f.kind} onChange={(v) => setF({ ...f, kind: v })} options={sel('Any kind', uniq(sessions?.map((s) => s.kind)))} />
-          <NativeSelect aria-label="Outcome" value={f.outcome} onChange={(v) => setF({ ...f, outcome: v })} options={sel('Any outcome', uniq(sessions?.map((s) => s.outcome)))} />
+          <OptionSelect aria-label="Project" value={f.project} onChange={(v) => { setFocusId(null); setF({ ...f, project: v }); }} options={sel('All projects', uniq(sessions?.map((s) => s.project)))} />
+          <OptionSelect aria-label="Kind" value={f.kind} onChange={(v) => setF({ ...f, kind: v })} options={sel('Any kind', uniq(sessions?.map((s) => s.kind)))} />
+          <OptionSelect aria-label="Outcome" value={f.outcome} onChange={(v) => setF({ ...f, outcome: v })} options={sel('Any outcome', uniq(sessions?.map((s) => s.outcome)))} />
           <span className="ml-auto text-xs text-muted-foreground" aria-live="polite">
             {found ? `${found.hit.size} match${found.hit.size === 1 ? '' : 'es'}` : tree ? `${tree.sessions} sessions` : ''}
           </span>
@@ -87,7 +87,7 @@ export function MapPage() {
           {tree && !!tree.sessions && (
             <>
               <MapCanvas ref={handle} tree={tree} fitKey={`${f.project}|${f.kind}|${f.outcome}`} focusId={focusId} selectedId={open} found={found} inset={inset} onFocus={setFocusId} onSelect={select} />
-              <nav aria-label="Where you are" className="absolute top-3 left-3 z-10 flex max-w-[70%] items-center gap-1 overflow-x-auto [scrollbar-width:none] rounded-full border bg-card/90 px-1.5 py-1 text-xs shadow-raised backdrop-blur">
+              <nav aria-label="Where you are" className="absolute top-3 left-3 z-10 flex max-w-[70%] items-center gap-1 overflow-x-auto [scrollbar-width:none] rounded-full bg-card/90 px-1.5 py-1 text-xs shadow-raised backdrop-blur">
                 <button type="button" onClick={() => { select(null); setFocusId(null); }} className="rounded-full px-2 py-0.5 font-medium hover:bg-muted">History</button>
                 {trail.map((n) => (
                   <span key={n.id} className="flex items-center gap-1">
@@ -98,7 +98,7 @@ export function MapPage() {
               </nav>
               {/* The canvas can't be tabbed through, so keyboard and screen reader users pick branches here.
                   It stays out of sight until it has focus. */}
-              <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-12 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-64 focus-within:overflow-y-auto focus-within:rounded-xl focus-within:border focus-within:bg-card focus-within:p-1 focus-within:shadow-raised">
+              <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-12 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-64 focus-within:overflow-y-auto focus-within:rounded-xl focus-within:bg-card focus-within:p-1 focus-within:shadow-raised">
                 <p className="px-2 py-1 text-xs text-muted-foreground">{here?.kind === 'root' ? 'Projects' : `In ${here?.label}`}</p>
                 <ul>
                   {branches.map((n) => (
@@ -111,15 +111,15 @@ export function MapPage() {
                   ))}
                 </ul>
               </nav>
-              <div className="absolute bottom-3 z-10 flex flex-col overflow-hidden rounded-xl border bg-card/90 shadow-raised backdrop-blur transition-[right] duration-300" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
+              <div className="absolute bottom-3 z-10 flex flex-col overflow-hidden rounded-xl bg-card/90 shadow-raised backdrop-blur transition-[right] duration-300" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
                 <Button variant="ghost" size="icon" aria-label="Zoom in" onClick={() => handle.current?.zoom(1.5)}><Plus /></Button>
                 <Button variant="ghost" size="icon" aria-label="Zoom out" onClick={() => handle.current?.zoom(1 / 1.5)}><Minus /></Button>
                 <Button variant="ghost" size="icon" className="phone-fit-map" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /><span data-mobile-only className="hidden">Fit</span></Button>
               </div>
-              <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full border bg-card/80 px-3 py-1 text-2xs text-muted-foreground backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
+              <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full bg-card/80 px-3 py-1 text-2xs text-muted-foreground shadow-raised backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full bg-foreground/70" /> project, topic, session</li>
                 <li className="flex items-center gap-1.5"><i className="size-2 rotate-45 bg-room-boards" /> decision</li>
-                <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-room-inbox" /> open work</li>
+                <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-info-fg" /> open work</li>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border border-dashed border-room-boards" /> low confidence</li>
               </ul>
               <Panel open={!!open} mobile={mobile} onClose={() => select(null)}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>

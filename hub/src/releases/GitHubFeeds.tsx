@@ -6,7 +6,8 @@ import { GitBranch } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import { ago, productLabel, type WhatChanged } from './model';
 
@@ -70,7 +71,7 @@ export function GitHubFeeds({
   }
 
   return (
-    <section className="rounded-xl border border-border bg-card p-3" aria-label="From GitHub">
+    <Card render={<section />} className="p-3" aria-label="From GitHub">
       <div className="flex flex-wrap items-center gap-2 px-1">
         <GitBranch className="size-4 text-muted-foreground" aria-hidden />
         <h2 className="text-sm font-semibold">From GitHub</h2>
@@ -98,7 +99,7 @@ export function GitHubFeeds({
               , then choose here what each repository sends.
             </p>
           ) : (
-            <ul className="divide-y divide-border/70 rounded-lg border border-border/70">
+            <ul className="divide-y divide-border border-y border-border">
               {feeds.repos.map((r) => {
                 const unlisted = r.mode !== 'off' && !listed(wc.product?.repository, r.fullName);
                 return (
@@ -145,7 +146,7 @@ export function GitHubFeeds({
                         </p>
                       )}
                     </div>
-                    <NativeSelect
+                    <OptionSelect
                       aria-label={`What ${r.fullName} sends`}
                       className="w-full sm:w-56"
                       value={r.mode}
@@ -167,6 +168,6 @@ export function GitHubFeeds({
           )}
         </div>
       )}
-    </section>
+    </Card>
   );
 }

@@ -20,8 +20,9 @@ type Props = {
   onSelect: (id: string | null) => void;
 };
 
-type Colors = { bg: string; fg: string; muted: string; border: string; hues: string[]; sun: string; peach: string };
-const HUES = ['--room-chat', '--room-docs', '--room-boards', '--room-inbox', '--room-issues', '--room-agents'];
+type Colors = { bg: string; fg: string; muted: string; border: string; hues: string[]; sun: string; open: string };
+// Not --room-inbox: it reads as orange, which is kept for what waits on you.
+const HUES = ['--room-chat', '--room-docs', '--room-boards', '--room-issues', '--room-agents'];
 const K_MIN = 0.06;
 const K_MAX = 6;
 const FONT = '"Geist Variable", ui-sans-serif, system-ui, sans-serif';
@@ -34,7 +35,7 @@ function readColors(el: Element): Colors {
   const cs = getComputedStyle(el);
   const v = (n: string, d: string) => cs.getPropertyValue(n).trim() || d;
   // Fallbacks are the light theme's values (src/index.css), used only if a token is missing.
-  return { bg: v('--background', '#ffffff'), fg: v('--foreground', '#1c1c1b'), muted: v('--muted-foreground', '#5e5e59'), border: v('--border', 'rgb(28 28 27 / 0.08)'), hues: HUES.map((h) => v(h, '#8f8f89')), sun: v('--room-boards', '#b0862a'), peach: v('--room-inbox', '#c4693a') };
+  return { bg: v('--background', '#ffffff'), fg: v('--foreground', '#1c1c1b'), muted: v('--muted-foreground', '#5e5e59'), border: v('--border', 'rgb(28 28 27 / 0.08)'), hues: HUES.map((h) => v(h, '#8f8f89')), sun: v('--room-boards', '#b0862a'), open: v('--info-fg', '#2a5fa8') };
 }
 
 const baseR = (n: MNode) => (n.kind === 'root' ? 15 : n.kind === 'project' ? Math.min(15, 8 + Math.sqrt(n.count) * 0.9) : n.kind === 'topic' ? Math.min(10, 4.5 + Math.sqrt(n.count) * 1.2) : n.kind === 'session' ? 3.6 : 3.2);
@@ -282,7 +283,7 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
         } else if (n.kind === 'open') {
           ctx.arc(n.sx, n.sy, r, 0, 6.2832);
           ctx.fillStyle = c.bg; ctx.fill();
-          ctx.strokeStyle = c.peach; ctx.lineWidth = 1.8; ctx.stroke();
+          ctx.strokeStyle = c.open; ctx.lineWidth = 1.8; ctx.stroke();
         } else {
           ctx.arc(n.sx, n.sy, r, 0, 6.2832);
           ctx.fillStyle = col;
@@ -523,11 +524,11 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
   return (
     <div ref={wrap} className="absolute inset-0 overflow-hidden bg-background">
       <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" />
-      <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-xl border bg-card/90 p-1 shadow-raised backdrop-blur max-sm:hidden">
+      <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-xl bg-card/90 p-1 shadow-raised backdrop-blur max-sm:hidden">
         <canvas ref={mini} aria-hidden className="pointer-events-auto block h-[104px] w-[140px] cursor-crosshair" />
       </div>
       {tip && n && (
-        <div className="pointer-events-none absolute z-20 max-w-xs rounded-lg border bg-popover px-2.5 py-1.5 text-xs shadow-raised" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>
+        <div className="pointer-events-none absolute z-20 max-w-xs rounded-lg bg-popover px-2.5 py-1.5 text-xs shadow-float" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>
           <p className="font-medium text-foreground">{n.label}</p>
           <p className="mt-0.5 text-muted-foreground">
             {n.kind === 'project' || n.kind === 'topic' ? `${n.count} session${n.count === 1 ? '' : 's'}` : n.kind === 'session' && n.meta ? `${n.meta.project} · ${n.meta.messages} messages · ${format(n.meta.endedAt, 'd MMM yyyy')}` : n.kind === 'decision' ? 'Decision' : n.kind === 'open' ? 'Open work' : ''}

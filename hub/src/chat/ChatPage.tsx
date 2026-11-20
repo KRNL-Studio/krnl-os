@@ -147,7 +147,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
                   aria-current={c._id === current ? 'page' : undefined}
                   className={cn('flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-md active:bg-muted', c._id === current && 'bg-muted font-medium')}
                 >
-                  <Hash className="size-[18px] shrink-0 text-room-chat" aria-hidden />
+                  <Hash className="size-[18px] shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex min-w-0 flex-1 flex-col leading-tight">
                     <span className="truncate">{c.name}</span>
                     {c.folderId ? <FolderChip tree={tree} folderId={c.folderId} /> : c.topic && <span className="truncate text-xs font-normal text-muted-foreground">{c.topic}</span>}
@@ -228,12 +228,12 @@ function ChannelTabs({
           </NavLink>
         ))}
       </nav>
+      {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
       {canAdd && (
         <Button variant="ghost" size="sm" aria-label="Channel" aria-haspopup="dialog" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
           <Plus /><span>Channel</span>
         </Button>
       )}
-      {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
       {projectId && here && here.name !== 'general' && (
         <FolderPicker projectId={projectId} value={here.folderId} disabled={!canFile} onChange={(to) => void fileItem('channel', here._id, to)} className="max-w-48 shrink-0 text-muted-foreground" />
       )}

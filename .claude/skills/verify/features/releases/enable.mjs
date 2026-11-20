@@ -88,7 +88,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.getByRole('button', { name: 'Enable releases' }).first().click();
     await dialog.getByLabel('Changelog address').waitFor();
     check((await dialog.getByLabel('Changelog address').inputValue()) === 'launch', 'the address was not made from the project name');
-    check((await dialog.getByLabel('what changed? workspace').inputValue()) === personal, 'the workspace did not default to their own');
+    // The system Select shows the chosen workspace by name.
+    check((await dialog.getByRole('combobox', { name: 'what changed? workspace' }).textContent()).includes('Verify workspace (yours)'), 'the workspace did not default to their own');
     await noOverflow('dialog');
     await look('2-enable-dialog');
 
@@ -151,7 +152,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check((await here.count()) === 1 && (await here.getByRole('radio').isDisabled()), 'the product linked here was offered again');
     await noOverflow('existing');
     await look('6-use-existing-product');
-    await dialog.getByLabel('what changed? workspace').selectOption('ws_studio');
+    await dialog.getByRole('combobox', { name: 'what changed? workspace' }).click();
+    await page.getByRole('option', { name: 'Studio', exact: true }).click();
     await dialog.locator('label', { hasText: 'Mobile app' }).click();
     await noOverflow('existing in Studio');
     await look('7-existing-in-another-workspace');
@@ -175,13 +177,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // 7. The switcher: it opens Mobile app, the address keeps it, and a capture asks which product.
     const switcher = page.getByRole('combobox', { name: 'Product' });
     await switcher.waitFor();
-    check((await switcher.inputValue()) === enabled.products[0].productId, 'the switcher did not start on the first product');
-    await switcher.selectOption(mobile);
+    check((await switcher.textContent()).includes(enabled.products[0].name), 'the switcher did not start on the first product');
+    await switcher.click();
+    await page.getByRole('option', { name: 'Mobile app', exact: true }).click();
     await page.waitForURL((u) => u.searchParams.get('product') === mobile);
     await settle();
     await page.getByText('Finished, not in Mobile app’s log yet').waitFor();
     const captureTo = page.getByRole('combobox', { name: 'Capture to' });
-    check((await captureTo.inputValue()) === mobile, 'the capture does not go to the product on screen');
+    check((await captureTo.textContent()).includes('Mobile app'), 'the capture does not go to the product on screen');
     await noOverflow('switcher');
     await look('9-two-products-switcher');
     const sent = standin.calls.length;
@@ -192,7 +195,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(captured?.authorization === `Bearer ${mobileToken.token}` && captured.args.productId === mobile, 'the capture did not go to Mobile app with its token');
     await page.reload();
     await settle();
-    check((await page.getByRole('combobox', { name: 'Product' }).inputValue()) === mobile, 'a reload lost the product');
+    check((await page.getByRole('combobox', { name: 'Product' }).textContent()).includes('Mobile app'), 'a reload lost the product');
     // A new release is written for Mobile app, says so, and its trail leads back to Mobile app's board.
     await page.getByRole('tab', { name: /Releases/ }).click();
     await page.getByRole('button', { name: 'Write a release' }).click();
@@ -204,7 +207,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await back.click();
     await page.waitForURL((u) => u.searchParams.get('tab') === 'releases');
     await settle();
-    check((await page.getByRole('combobox', { name: 'Product' }).inputValue()) === mobile, 'back on the board, the product changed');
+    check((await page.getByRole('combobox', { name: 'Product' }).textContent()).includes('Mobile app'), 'back on the board, the product changed');
 
     // 8. Unlink takes out the product on screen, revoking only its token.
     await page.getByRole('button', { name: 'Manage products' }).click();

@@ -27,6 +27,8 @@
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
   /* A list row's tick box has no label around it, so the box itself is the target. */
   input.select-check { width: 24px; height: 24px; }
+  /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
+  .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
 
@@ -167,7 +169,8 @@
   .issue-filters input { width: 100%; }
   /* The search, one Filter button (the filters live in its sheet) and the view switch share a row. */
   .issue-filters > .issue-filter-button { flex: 0 0 auto; }
-  .issue-filters > .phone-issue-view { flex: 0 0 86px; }
+  /* As wide as the view it names, so "Work queue" is never cut short. */
+  .issue-filters > .phone-issue-view { flex: 0 0 auto; }
   .issue-filters > span.text-muted-foreground { display: none; }
   [data-header-actions] > .folder-filter { max-width: 132px; }
   .issue-filter-sheet .folder-filter { width: 100%; }
@@ -203,9 +206,10 @@
   .inbox-meta { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .inbox-meta svg { display: inline; vertical-align: -2px; }
   .inbox-preview { display: none; }
-  /* A group's toggle and its other items line up with the titles above them. */
-  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 48px; }
-  .inbox-nested .inbox-row { padding-left: 48px; }
+  /* A group's toggle and its other items line up with the titles above them:
+     the row's 12px edge, the 24px tick box, the 28px avatar and two 8px gaps. */
+  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 80px; }
+  .inbox-nested .inbox-row { padding-left: 80px; }
   .doc-library-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
   .doc-library-excerpt { display: none; }
   .doc-library-row .mt-1 { margin-top: 2px; }

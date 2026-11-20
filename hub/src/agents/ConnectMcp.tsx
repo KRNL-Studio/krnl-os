@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth } from '@/auth';
 import { Link, useLocation } from 'react-router';
@@ -7,9 +7,12 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Logo } from '@/shell/Logo';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { OptionSelect } from '@/components/OptionSelect';
+import { AuthFrame } from '@/shell/AuthFrame';
 import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
@@ -19,31 +22,20 @@ import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
-function McpFrame({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <main className="min-h-dvh px-5 py-6 sm:px-8">
-      <Link to="/" className="inline-flex items-center gap-2 font-display text-lg font-bold">
-        <Logo className="size-6" />
-        KRNL OS
-      </Link>
-      <div className={cn('mx-auto w-full max-w-lg py-8 sm:py-12', className)}>{children}</div>
-    </main>
-  );
-}
-
 const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
 /** Whether `to` lets an agent do something `from` did not. */
-const widens = (from: Perms, to: Perms) => (Object.keys(from) as (keyof Perms)[]).some((k) => RANK[to[k]] > RANK[from[k]]);
+const widens = (from: Perms, to: Perms) =>
+  (Object.keys(from) as (keyof Perms)[]).some((k) => RANK[to[k]] > RANK[from[k]]);
 
 function InvalidRequest() {
   return (
-    <McpFrame>
-      <h1 className="font-display text-xl font-bold">This connection request is invalid</h1>
-      <p className="mt-3 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
+    <AuthFrame plain>
+      <h1 className="text-xl font-semibold">This connection request is invalid</h1>
+      <p className="mt-2 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
       <Button className="mt-5" variant="outline" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
-    </McpFrame>
+    </AuthFrame>
   );
 }
 
@@ -52,9 +44,9 @@ export function McpSignIn() {
   const { signIn } = useAuth();
   if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
   return (
-    <McpFrame>
-      <h1 className="font-display text-xl font-bold">Connect your MCP client</h1>
-      <p className="mt-3 text-base text-muted-foreground">Sign in to choose a workspace and review access.</p>
+    <AuthFrame plain>
+      <h1 className="text-xl font-semibold">Connect your MCP client</h1>
+      <p className="mt-2 text-base text-muted-foreground">Sign in to choose a workspace and review access.</p>
       <Button
         className="mt-6 w-full"
         onClick={() => {
@@ -69,7 +61,7 @@ export function McpSignIn() {
       >
         Sign in to review access
       </Button>
-    </McpFrame>
+    </AuthFrame>
   );
 }
 
@@ -106,8 +98,7 @@ function ConsentRequest({
     };
   }, []);
   const selected = workspaces?.find((workspace) => workspace._id === workspaceId) ?? workspaces?.[0];
-  const wantsAgent =
-    as === 'agent' && !!client?.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
+  const wantsAgent = as === 'agent' && !!client?.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
   // An agent of this name may be here already: connecting again reconnects it, with the access it has.
   const existing = useQuery(
     api.mcpOAuth.existingAgent,
@@ -118,11 +109,11 @@ function ConsentRequest({
   if (client === null) return <InvalidRequest />;
   if (!client || !workspaces)
     return (
-      <McpFrame>
+      <AuthFrame plain className="max-w-lg">
         <p className="flex items-center gap-2 text-base" role="status">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
         </p>
-      </McpFrame>
+      </AuthFrame>
     );
   const callback = new URL(client.redirectUri);
   // An owner or admin can let the client join as its own agent: it checks in, chats and takes issues.
@@ -132,20 +123,23 @@ function ConsentRequest({
   const choice = preset ?? (existing ? 'current' : PRESETS[0].key);
   const chosenPerms = choice === 'current' ? undefined : PRESETS.find((p) => p.key === choice)!.perms;
   return (
-    <McpFrame>
-      <h1 className="break-words font-display font-bold">
-        <span className="text-xl">Give</span>
-        <span className="block break-all py-1 text-3xl sm:text-4xl">{client.host}</span>
-        <span className="text-xl">access to {selected?.name ?? 'a workspace'}?</span>
+    <AuthFrame plain className="max-w-lg">
+      <h1 className="text-xl font-semibold break-words">
+        Give
+        <span className="block py-1 text-2xl tracking-[-0.02em] break-all">{client.host}</span>
+        access to {selected?.name ?? 'a workspace'}?
       </h1>
       {client.verifiedAs ? (
-        <p className="mt-4 flex items-start gap-2 rounded-md bg-success-bg px-3 py-2 text-base text-success-fg">
-          <BadgeCheck className="mt-0.5 size-5 shrink-0" aria-hidden />
+        <p className="mt-4 flex items-start gap-2 rounded-lg bg-success-bg px-3 py-2 text-base text-success-fg">
+          <BadgeCheck className="mt-0.5 size-4 shrink-0" aria-hidden />
           <span>Verified. KRNL OS recognises this as {client.verifiedAs}.</span>
         </p>
       ) : (
-        <p className="mt-4 flex items-start gap-2 rounded-md bg-warning-bg px-3 py-2 text-base text-warning-fg" role="note">
-          <TriangleAlert className="mt-0.5 size-5 shrink-0" aria-hidden />
+        <p
+          className="mt-4 flex items-start gap-2 rounded-lg bg-warning-bg px-3 py-2 text-base text-warning-fg"
+          role="note"
+        >
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
           <span>KRNL OS hasn&apos;t verified this app. Only continue if you just asked it to connect.</span>
         </p>
       )}
@@ -155,57 +149,47 @@ function ConsentRequest({
       </p>
       <div className="mt-5 space-y-2">
         <Label htmlFor="mcp-workspace">Workspace</Label>
-        <select
+        <OptionSelect
           id="mcp-workspace"
-          className="h-10 w-full rounded-md border bg-background px-3 text-base"
+          className="w-full"
           disabled={busy || !workspaces.length}
           value={selected?._id ?? ''}
-          onChange={(event) => setWorkspaceId(event.target.value)}
-        >
-          {workspaces.map((workspace) => (
-            <option key={workspace._id} value={workspace._id}>
-              {workspace.name}
-            </option>
-          ))}
-        </select>
+          onChange={setWorkspaceId}
+          options={workspaces.map((workspace) => ({ value: workspace._id, label: workspace.name }))}
+        />
         {!workspaces.length && (
           <p className="text-base text-muted-foreground">Join or create a workspace before connecting.</p>
         )}
       </div>
       {canAgent && (
-        <fieldset className="mt-5 space-y-3" disabled={busy}>
+        <fieldset className="mt-5" disabled={busy}>
           <legend className="mb-2 text-base font-medium">Connect as</legend>
-          <label className="flex items-start gap-2 text-base">
-            <input
-              type="radio"
-              name="mcp-as"
-              value="me"
-              checked={as === 'me'}
-              onChange={() => setAs('me')}
-              className="mt-1"
-            />
-            <span>
-              Me
-              <span className="block text-xs text-muted-foreground">It reads and edits as you, with your access.</span>
-            </span>
-          </label>
-          <label className="flex items-start gap-2 text-base">
-            <input
-              type="radio"
-              name="mcp-as"
-              value="agent"
-              checked={as === 'agent'}
-              onChange={() => setAs('agent')}
-              className="mt-1"
-            />
-            <span>
-              An agent
-              <span className="block text-xs text-muted-foreground">
-                It joins as its own member: checks in, posts in chat, takes and updates issues, and edits docs and
-                boards.
+          <RadioGroup
+            className="gap-3"
+            value={as}
+            disabled={busy}
+            onValueChange={(value) => setAs(value as 'me' | 'agent')}
+          >
+            <label className="flex items-start gap-2.5 text-base">
+              <RadioGroupItem value="me" className="mt-0.5" />
+              <span>
+                Me
+                <span className="block text-xs text-muted-foreground">
+                  It reads and edits as you, with your access.
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+            <label className="flex items-start gap-2.5 text-base">
+              <RadioGroupItem value="agent" className="mt-0.5" />
+              <span>
+                An agent
+                <span className="block text-xs text-muted-foreground">
+                  It joins as its own member: checks in, posts in chat, takes and updates issues, and edits docs and
+                  boards.
+                </span>
+              </span>
+            </label>
+          </RadioGroup>
         </fieldset>
       )}
       {asAgent ? (
@@ -222,24 +206,24 @@ function ConsentRequest({
           </div>
           <div className="space-y-2">
             <Label htmlFor="mcp-agent-access">Its access</Label>
-            <select
+            <OptionSelect
               id="mcp-agent-access"
-              className="h-10 w-full rounded-md border bg-background px-3 text-base"
+              className="w-full"
               disabled={busy}
               value={choice}
-              onChange={(event) => setPreset(event.target.value)}
-            >
-              {existing && (
-                <option value="current">
-                  Keep its current access ({PRESETS.find((p) => p.key === presetOf(existing.perms))?.label ?? 'custom'})
-                </option>
-              )}
-              {PRESETS.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
+              onChange={setPreset}
+              options={[
+                ...(existing
+                  ? [
+                      {
+                        value: 'current',
+                        label: `Keep its current access (${PRESETS.find((p) => p.key === presetOf(existing.perms))?.label ?? 'custom'})`,
+                      },
+                    ]
+                  : []),
+                ...PRESETS.map((p) => ({ value: p.key, label: p.label })),
+              ]}
+            />
           </div>
           {existing && chosenPerms && widens(existing.perms, chosenPerms) && (
             <p className="text-xs font-medium text-warning-fg sm:col-span-2" role="note">
@@ -254,42 +238,35 @@ function ConsentRequest({
           </p>
         </div>
       ) : (
-        <fieldset className="mt-5 space-y-3" disabled={busy}>
+        <fieldset className="mt-5" disabled={busy}>
           <legend className="mb-2 text-base font-medium">Access</legend>
-          <label className="flex items-start gap-2 text-base">
-            <input
-              type="radio"
-              name="mcp-scope"
-              value="read"
-              checked={scope === 'read'}
-              onChange={() => setScope('read')}
-              className="mt-1"
-            />
-            <span>
-              Read only
-              <span className="block text-xs text-muted-foreground">
-                Search and read documents, messages, files, projects, issues and boards you can view.
-              </span>
-            </span>
-          </label>
-          {client.canWrite && (
-            <label className="flex items-start gap-2 text-base">
-              <input
-                type="radio"
-                name="mcp-scope"
-                value="write"
-                checked={scope === 'write'}
-                onChange={() => setScope('write')}
-                className="mt-1"
-              />
+          <RadioGroup
+            className="gap-3"
+            value={scope}
+            disabled={busy}
+            onValueChange={(value) => setScope(value as 'read' | 'write')}
+          >
+            <label className="flex items-start gap-2.5 text-base">
+              <RadioGroupItem value="read" className="mt-0.5" />
               <span>
-                Read and edit documents
+                Read only
                 <span className="block text-xs text-muted-foreground">
-                  Also edit document details, move, import and restore documents where you have edit access.
+                  Search and read documents, messages, files, projects, issues and boards you can view.
                 </span>
               </span>
             </label>
-          )}
+            {client.canWrite && (
+              <label className="flex items-start gap-2.5 text-base">
+                <RadioGroupItem value="write" className="mt-0.5" />
+                <span>
+                  Read and edit documents
+                  <span className="block text-xs text-muted-foreground">
+                    Also edit document details, move, import and restore documents where you have edit access.
+                  </span>
+                </span>
+              </label>
+            )}
+          </RadioGroup>
         </fieldset>
       )}
       <details className="group mt-6 border-t pt-4 text-base">
@@ -367,18 +344,21 @@ function ConsentRequest({
                 : 'Allow read access'}
         </Button>
       </div>
-    </McpFrame>
+    </AuthFrame>
   );
 }
 
 export function McpConnectionsPage() {
   return (
-    <McpFrame>
-      <Link to="/" className="mb-6 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground">
+    <AuthFrame plain className="max-w-lg">
+      <Link
+        to="/"
+        className="mb-5 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"
+      >
         <ArrowLeft className="size-4" aria-hidden /> Back to KRNL OS
       </Link>
       <McpConnections standalone />
-    </McpFrame>
+    </AuthFrame>
   );
 }
 
@@ -406,10 +386,7 @@ export function McpConnections({
   return (
     <section aria-labelledby="mcp-connections-title" className="space-y-4">
       <div>
-        <Heading
-          id="mcp-connections-title"
-          className={standalone ? 'font-display text-xl font-bold' : 'text-md font-semibold'}
-        >
+        <Heading id="mcp-connections-title" className={standalone ? 'text-xl font-semibold' : 'text-md font-semibold'}>
           MCP connections
         </Heading>
         <p className="mt-1 text-base text-muted-foreground">
@@ -419,17 +396,15 @@ export function McpConnections({
           Server URL
         </label>
         <div className="mt-1 flex min-w-0 gap-2">
-          <input
+          <Input
             id="mcp-server-url"
             readOnly
             value={endpoint}
             onFocus={(event) => event.currentTarget.select()}
-            className="h-10 min-w-0 flex-1 rounded-md border bg-background px-3 text-base outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="min-w-0 flex-1 font-mono text-xs"
           />
           <Button
             variant="outline"
-            size="sm"
-            className="h-10"
             aria-label="Copy server URL"
             onClick={async () => {
               try {
@@ -456,16 +431,27 @@ export function McpConnections({
             : 'No connections on this page. Load older connections to continue.'}
         </p>
       ) : (
-        <ul className="divide-y border-y" data-selecting={checked.size > 0 || undefined}>
+        <Card render={<ul />} variant="list" data-selecting={checked.size > 0 || undefined}>
           {shown.map((connection) => (
-            <li key={connection.id} data-select-row className={cn('flex items-start justify-between gap-3 py-4', checked.has(connection.id) && 'bg-accent')}>
+            <li
+              key={connection.id}
+              data-select-row
+              className={cn(
+                'flex items-start justify-between gap-3 px-4 py-3',
+                checked.has(connection.id) && 'bg-accent',
+              )}
+            >
               {connection.revoked ? (
-                <span className="w-4 shrink-0" aria-hidden />
+                <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
               ) : (
                 <input
                   type="checkbox"
                   className="select-check mt-1"
-                  aria-label={rowAction('Select', `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`, 120)}
+                  aria-label={rowAction(
+                    'Select',
+                    `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`,
+                    120,
+                  )}
                   checked={checked.has(connection.id)}
                   onChange={() => undefined}
                   onClick={(e) => toggle(live, live.indexOf(connection.id), e.shiftKey)}
@@ -491,7 +477,11 @@ export function McpConnections({
                 <Button
                   size="sm"
                   variant="outline"
-                  aria-label={rowAction('Revoke', `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`, 120)}
+                  aria-label={rowAction(
+                    'Revoke',
+                    `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`,
+                    120,
+                  )}
                   disabled={connection.revoked || busy !== null}
                   onClick={async () => {
                     setBusy(connection.id);
@@ -510,7 +500,7 @@ export function McpConnections({
               )}
             </li>
           ))}
-        </ul>
+        </Card>
       )}
       {(status === 'CanLoadMore' || status === 'LoadingMore') && (
         <Button variant="outline" size="sm" disabled={status === 'LoadingMore'} onClick={() => loadMore(20)}>
@@ -519,7 +509,13 @@ export function McpConnections({
       )}
       {chosen.length > 0 && (
         <SelectionDock count={chosen.length} label="Selected connections" onClear={clear}>
-          <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setRevoking({ ids: chosen.map((c) => c.id), open: true })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-destructive"
+            aria-haspopup="dialog"
+            onClick={() => setRevoking({ ids: chosen.map((c) => c.id), open: true })}
+          >
             <Unplug />
             Revoke
           </Button>

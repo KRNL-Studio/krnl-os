@@ -123,6 +123,8 @@ const pairs: Pair[] = [
     [`${n}-fg`, `${n}-bg`, TEXT],
     [`${n}-fg`, 'background', TEXT],
   ]),
+  // History's search marks the matched words: page text on the warning tint.
+  ['foreground', 'warning-bg', TEXT],
   // The destructive button (Delete, Disconnect, Remove, Leave) on a dialog footer or a menu, hovered.
   ['danger-fg', 'raised', TEXT, [['danger-bg', 0.8]]],
   ['danger-fg', 'popover', TEXT, [['danger-bg', 0.8]]],

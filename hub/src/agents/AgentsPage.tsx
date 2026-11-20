@@ -654,7 +654,7 @@ function RunsBar({ chosen, onClear }: { chosen: Run[]; onClear: () => void }) {
       {chosen.length > 0 && (
         <SelectionDock count={chosen.length} label="Selected runs" onClear={onClear}>
           <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setStopping({ runs: chosen, open: true })}>
-            <Square />
+            <Square className="fill-current" />
             Stop
           </Button>
         </SelectionDock>
@@ -696,10 +696,12 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   // A run has no title of its own: the agent and what it was asked say which row a button is for.
   const runName = `${r.agent.name}, ${ask}`;
-  const tick =
-    canUse && live ? (
-      <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
-    ) : null;
+  // A finished run cannot be ticked, but keeps the tick column, so every row's avatar lines up.
+  const tick = !canUse ? null : live ? (
+    <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
+  ) : (
+    <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
+  );
   return (
     <Card
       render={<li />}
@@ -727,7 +729,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
               </DropdownMenuItem>
               {canUse && live && (
                 <DropdownMenuItem onClick={stop}>
-                  <Square /> Stop run
+                  <Square className="fill-current" /> Stop run
                 </DropdownMenuItem>
               )}
             </DropdownMenuContent>
@@ -779,7 +781,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
           </div>
           {canUse && live && (
             <Button variant="ghost" size="sm" onClick={stop} aria-label={rowAction('Stop', runName)}>
-              <Square /> Stop
+              <Square className="fill-current" /> Stop
             </Button>
           )}
         </div>

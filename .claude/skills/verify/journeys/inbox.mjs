@@ -193,7 +193,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   /* ---- Mark all as done says how many, moves exactly those, and can be undone */
   const now = (await rpc('query', 'inbox:list', { workspaceId })).filter((i) => !i.older);
   await main.getByRole('button', { name: 'Mark all as done' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Mark all as done?' });
+  const dialog = page.getByRole('alertdialog', { name: 'Mark all as done?' });
   await dialog.waitFor();
   await dialog.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
   await dialog.getByText(`This moves ${now.length} items to Done`).waitFor();

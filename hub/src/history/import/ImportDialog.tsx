@@ -129,7 +129,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
                 {step.p.conversations > step.p.sample.length && <li className="text-muted-foreground">and {n(step.p.conversations - step.p.sample.length)} more</li>}
               </ul>
             )}
-            <p className="flex items-start gap-2 text-xs text-muted-foreground"><ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-room-docs" aria-hidden /> {step.p.redacted ? `${n(step.p.redacted)} secrets (keys, tokens, passwords) were replaced with [redacted] before anything is sent.` : 'No keys, tokens or passwords were found. Anything that looks like one is replaced before it is sent.'}</p>
+            <p className="flex items-start gap-2 text-xs text-muted-foreground"><ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success-fg" aria-hidden /> {step.p.redacted ? `${n(step.p.redacted)} secrets (keys, tokens, passwords) were replaced with [redacted] before anything is sent.` : 'No keys, tokens or passwords were found. Anything that looks like one is replaced before it is sent.'}</p>
             {step.p.fresh === 0 && <p className="text-base font-medium">Everything in this file is already imported.</p>}
           </div>
         )}
@@ -144,7 +144,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
 
         {step.s === 'done' && (
           <div className="flex flex-col items-center gap-2 py-6 text-center" role="status">
-            <CheckCircle2 className="size-8 text-room-docs" aria-hidden />
+            <CheckCircle2 className="size-8 text-success-fg" aria-hidden />
             <p className="text-base font-medium">Imported {n(step.messages)} messages from {n(step.conversations)} conversations.</p>
             <p className="text-xs text-muted-foreground">Run the label command on your computer to sort them into topics on the map.</p>
             {step.diverged.length > 0 && (

@@ -7,6 +7,8 @@ export type Crumb = {
   label: ReactNode;
   /** Where the crumb goes. The last crumb is the current page and is not a link. */
   to?: string;
+  /** A short last crumb read whole, such as an issue key: it is never cut short, and the crumb before it gives way. */
+  whole?: boolean;
 };
 
 /**
@@ -18,6 +20,7 @@ export type Crumb = {
  */
 export function Breadcrumb({ items, className, headless }: { items: Crumb[]; className?: string; headless?: boolean }) {
   const last = items.length - 1;
+  const whole = !!items[last]?.whole;
   return (
     <nav aria-label="Breadcrumb" className={cn('min-w-0', className)}>
       <ol className="flex min-w-0 items-center gap-1 text-sm">
@@ -29,8 +32,8 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
               key={i}
               className={cn(
                 'flex min-w-0 items-center gap-1',
-                // The last crumb takes the room and truncates, headless or not.
-                i === last ? 'flex-1' : 'shrink-0',
+                // The last crumb takes the room and truncates, headless or not, unless it is read whole.
+                i === last ? (whole ? 'shrink-0' : 'flex-1') : !(whole && parent) && 'shrink-0',
                 i < last - 1 && 'max-sm:hidden',
               )}
             >
@@ -40,7 +43,10 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
               {current ? (
                 <h1
                   aria-current="page"
-                  className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground max-sm:text-md"
+                  className={cn(
+                    'min-w-0 text-sm font-semibold tracking-tight text-foreground max-sm:text-md',
+                    whole ? 'whitespace-nowrap' : 'truncate',
+                  )}
                 >
                   {c.label}
                 </h1>
@@ -59,7 +65,10 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
               ) : i === last && headless ? (
                 <span
                   aria-current="page"
-                  className="truncate text-sm font-semibold tracking-tight text-foreground max-sm:text-md"
+                  className={cn(
+                    'text-sm font-semibold tracking-tight text-foreground max-sm:text-md',
+                    whole ? 'whitespace-nowrap' : 'truncate',
+                  )}
                 >
                   {c.label}
                 </span>
