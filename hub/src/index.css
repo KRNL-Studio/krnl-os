@@ -395,6 +395,18 @@
 
 /* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
 .bn-button.bg-primary { color: var(--background); }
+/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar, and the menus, selects and popovers it
+   opens) come with Tailwind's stock shadows, a ring and sometimes a border too. What floats stands on the popover
+   ground with the one float shadow, whose hairline is its only edge; the controls inside have no shadow. Isolated, a
+   scrolled menu keeps its items inside its rounded edge: in Safari they showed through past the top. */
+.bn-shadcn .shadow-md, .bn-shadcn .shadow-lg,
+[data-slot$='content'].shadow-md, [data-slot$='content'].shadow-lg {
+  background-color: var(--popover);
+  border-color: transparent;
+  box-shadow: var(--elev-float);
+  isolation: isolate;
+}
+.bn-shadcn .shadow-xs, .bn-shadcn .shadow-sm, [data-slot$='content'] .shadow-xs { box-shadow: none; }
 
 @layer base {
   * {
