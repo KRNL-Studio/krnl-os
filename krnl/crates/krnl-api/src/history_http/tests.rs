@@ -597,12 +597,12 @@ async fn methods_paths_host_person_and_existing_native_body_bounds_are_preserved
         (404, json!({ "error": "not_found" }))
     );
     for path in ["/api/history/x", "/api/history/%2F", "/api/history//x/"] {
-        let missing = crate::router(h.w.app.clone())
-            .oneshot(request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
-            .await
-            .unwrap();
-        assert_eq!(missing.status().as_u16(), 404, "{path}");
-        assert_ne!(missing.headers()[header::CONTENT_TYPE], "application/json", "{path}");
+        assert_eq!(
+            send(&h.w.app, request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
+                .await,
+            (404, json!({ "error": "not_found" })),
+            "{path}"
+        );
     }
     let large = format!("{{\"sessions\":[],\"ignored\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let response = crate::router(h.w.app.clone())

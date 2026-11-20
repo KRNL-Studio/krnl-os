@@ -30,12 +30,9 @@ fn not_found() -> Response {
 }
 
 /// handler.ts:247 removes every trailing slash before it routes, so `/api/history//` is this route
-/// too. Any other path under it is no route, as the app's fallback answers.
+/// too. Any other path under it is no route (handler.ts:482).
 async fn slashes(State(app): State<Arc<App>>, req: Request) -> Response {
-    if req.uri().path().trim_end_matches('/') != "/api/history" {
-        return crate::static_ui(State(app), req).await;
-    }
-    if req.method() != Method::POST {
+    if req.uri().path().trim_end_matches('/') != "/api/history" || req.method() != Method::POST {
         return not_found();
     }
     let headers = req.headers().clone();
