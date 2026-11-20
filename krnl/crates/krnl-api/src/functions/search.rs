@@ -3,10 +3,9 @@
 //! shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
 //! today's backend ranks them.
 //!
-//! Not found yet (KOB-500): boards, since the store has no boards table until T7 (KOB-187; TS: search.ts:79, at most
-//! 2000 active boards read by name), and rows still held in importedRows (TS: knowledge.ts:500). A database template
-//! page has no databaseTemplates table to place it by, so it is filed as unresolved: owners and admins still find it,
-//! everyone else does not (TS: lib/access.ts:570 places it by its database).
+//! Board names are still missing from command-menu search (KOB-500, TS: search.ts:79), and kept database rows
+//! appear after move-in puts them in the searched table. Template pages are placed by their database through
+//! `Access::list_place` (TS: lib/access.ts:570-575).
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.

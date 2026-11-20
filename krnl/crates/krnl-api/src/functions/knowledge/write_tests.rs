@@ -7,10 +7,9 @@
 //! first), 760 hidden source collisions, 774 link limit rollback, 787 readable backlinks, 807 review
 //! transitions, 865 successor cycles, 887 hierarchy reads and moves, 1098 stale details saves and
 //! 1243 identical reimports.
-//! Not ported: 153 live board search (no boards table until T7, KOB-187); 300 attached file reads
-//! (agent file_read is not ported); 388 remote OAuth (the OAuth knowledge caller, KOB-325); 647
-//! final create access (knowledgeTransport.createWrite); 1112 database parents and removed
-//! templates (no databaseTemplates table until KOB-187).
+//! Other coverage: 300's attached file reads in `agent_api/files_tests.rs`, OAuth grant checks and
+//! 647's final create-access check in `knowledge_transport/tests.rs`, and 1112's listing case in
+//! `search_tests.rs`. Live board search (153) is still pending.
 
 use krnl_core::{AppError, Table};
 use serde_json::{json, Value};
