@@ -31,6 +31,7 @@ pub const FUNCTIONS: Functions = &[
     ("filesAccess:list", Run::Query(list)),
     ("filesAccess:detach", Run::Mutation(detach)),
     ("filesAccess:attach", Run::Mutation(attach)),
+    ("filesAccess:copy", Run::Mutation(copy)),
 ];
 
 /// What `ctx.storage.getMetadata` leaves out: a file with no type of its own is sent as this.
@@ -606,14 +607,14 @@ pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DetachArgs {
+struct DocFileArgs {
     doc_id: String,
     storage_id: String,
 }
 
 /// TS: hub/convex/filesAccess.ts:267 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let DetachArgs { doc_id, storage_id } = args(a)?;
+    let DocFileArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
     let (_, me) = upload_target(ctx, w, &doc_id, None)?;
@@ -635,6 +636,30 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     id_arg(&storage_id, Table::Storage, "storageId")?;
     let (_, me) = upload_target(ctx, w, &doc_id, None)?;
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
+}
+
+/// TS: hub/convex/filesAccess.ts:278 copy
+fn copy(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let DocFileArgs { doc_id, storage_id } = args(a)?;
+    id_arg(&doc_id, Table::Docs, "docId")?;
+    id_arg(&storage_id, Table::Storage, "storageId")?;
+    let (_, me) = upload_target(ctx, w, &doc_id, None)?;
+    let source = read_file_for(ctx, w, &me, &storage_id)?.into_inner();
+    let claims = claims_of(w, &storage_id)?;
+    if claims.doc_media.first().is_some_and(|claim| str_of(claim, "docId") == doc_id) {
+        return Ok(json!(storage_id));
+    }
+    let storage_id = storage::copy_stored_file(
+        w,
+        ctx.app,
+        &storage_id,
+        str_of(&me, "workspaceId"),
+        str_of(&me, "_id"),
+        storage::Limits::default(),
+    )
+    .map_err(crate::rpc::app_error)?;
+    attach_file(ctx, w, &me, &doc_id, &storage_id, source["name"].as_str().unwrap_or_default())?;
+    Ok(json!(storage_id))
 }
 
 #[cfg(test)]

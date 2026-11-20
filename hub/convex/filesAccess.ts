@@ -10,7 +10,7 @@ import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
-
+import { copyStoredFile } from '../server/engine/runtime';
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
 export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
@@ -272,4 +272,18 @@ export const detach = mutation({
 export const attach = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
   handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },
+});
+
+/** Pasting a file into another page gives the new page its own attachment. */
+export const copy = mutation({
+  args: { docId: v.id('docs'), storageId: v.id('_storage') }, returns: v.id('_storage'),
+  handler: async (ctx, a) => {
+    const { me } = await uploadTarget(ctx, a.docId);
+    const source = await readFileFor(ctx, me, a);
+    const claims = await claimsOf(ctx, a.storageId);
+    if (claims.docMedia[0]?.docId === a.docId) return a.storageId;
+    const storageId = (await copyStoredFile(a.storageId, { workspaceId: me.workspaceId, owner: me._id })) as Id<'_storage'>;
+    await attachFile(ctx, me, { docId: a.docId, storageId, name: source.name });
+    return storageId;
+  },
 });

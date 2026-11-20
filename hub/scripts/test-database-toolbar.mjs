@@ -65,6 +65,7 @@ async function openToolbar(t, width, layout = '') {
             value = { batchId: 'add', ids: ['row-121'] };
           }
           if (name === 'databases:row' && added) value = row(121);
+          if (name === 'filesAccess:copy') value = 'destination';
           return { status: 'success', value };
         });
       return route.fulfill({ json: { results } });
@@ -157,4 +158,23 @@ test('both device run limit checkboxes extend their tap targets past the visible
     await page.touchscreen.tap(target.x, target.y);
     await expect(checkbox).toHaveAttribute('aria-checked', 'true');
   }
+});
+
+test('the document editor pastes an image with the destination attachment ID', async (t) => {
+  const page = await openToolbar(t, 1100, 'paste');
+  const editor = page.locator('[aria-label="Document content"]');
+  await editor.getByText('Database notes').click();
+  await editor.evaluate((element) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/html', '<img src="atlas://file/source" alt="Copied image">');
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await expect.poll(() => page.evaluate(() => {
+    let url;
+    window.documentEditor.forEachBlock((block) => {
+      if (block.type === 'image') url = block.props.url;
+      return !url;
+    });
+    return url;
+  })).toBe('atlas://file/destination');
 });

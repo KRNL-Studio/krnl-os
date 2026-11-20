@@ -472,3 +472,25 @@ test('archived attachment bytes stay readable and exportable under their current
   expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
   await expect(runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId })).rejects.toThrow(/cannot read/);
 });
+
+test('copying a pasted attachment checks both pages and gives the destination its own bytes and claim', async () => {
+  const bytes = Buffer.from('pasted image bytes');
+  const { file } = await uploaded(bytes);
+  const copy = (as: Identity, to: Id<'docs'>) =>
+    runMutation(newRoot(as), { component: '', udfPath: 'filesAccess:copy' }, { docId: to, storageId: file.storageId });
+  expect(await copy(owner, docId)).toBe(file.storageId);
+  await expect(copy(outsider, otherDocId)).rejects.toThrow('No access to that workspace');
+  await expect(copy(outsider, foreignDocId)).rejects.toThrow('No access to that file');
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  await expect(copy(viewer, otherDocId)).rejects.toThrow('No access to that file');
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: undefined }); return null; });
+  const copied = await copy(viewer, otherDocId);
+  expect(copied).not.toBe(file.storageId);
+  expect(await query(owner, 'filesAccess:list', { docId })).toMatchObject([{ storageId: file.storageId }]);
+  const attachments = await query(viewer, 'filesAccess:list', { docId: otherDocId });
+  expect(attachments).toMatchObject([{ storageId: copied, name: file.name, size: file.size }]);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  const response = await download(attachments[0].url);
+  expect(response.status).toBe(200);
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+});

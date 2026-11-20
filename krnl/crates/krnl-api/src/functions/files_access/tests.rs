@@ -994,3 +994,29 @@ fn every_media_table_the_core_has_is_claimed_through_its_storage_index() {
     let ctx = Ctx::new(f.app(), &f.w.owner);
     assert_eq!(f.app().store.read(|r| Ok(authorize(&ctx, r, &id, None)?)).unwrap(), None);
 }
+
+// TS: hub/server/files.test.ts:476
+#[tokio::test]
+async fn copying_a_pasted_attachment_checks_both_pages_and_gives_the_destination_its_own_claim() {
+    let f = files("copy-paste");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let copy = |who: &Identity, to: &str| f.w.call(who, "filesAccess:copy", json!({ "docId": to, "storageId": id }));
+    assert_eq!(copy(&f.w.owner, &f.doc).unwrap(), id);
+    assert_eq!(copy(&f.outsider, &f.other_doc).unwrap_err().to_string(), "No access to that workspace");
+    assert_eq!(copy(&f.outsider, &f.foreign_doc).unwrap_err().to_string(), "No access to that file");
+    f.restrict(Some(vec![]));
+    assert_eq!(copy(&f.viewer, &f.other_doc).unwrap_err().to_string(), "No access to that file");
+    f.restrict(None);
+    let copied = copy(&f.viewer, &f.other_doc).unwrap();
+    assert_ne!(copied, id);
+    assert_eq!(f.list(&f.w.owner, &f.doc)[0]["storageId"], id);
+    let attachments = f.list(&f.viewer, &f.other_doc);
+    assert_eq!(attachments[0]["storageId"], copied);
+    assert_eq!(attachments[0]["name"], file["name"]);
+    assert_eq!(attachments[0]["size"], file["size"]);
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    let response = download(&f, url_of(&attachments[0])).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, b"private binary attachment");
+}

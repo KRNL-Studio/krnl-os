@@ -1,18 +1,23 @@
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
-import { BlockNoteEditor } from '@blocknote/core';
+import { BlockNoteEditor, createExtension } from '@blocknote/core';
 import { ConvexProvider, ConvexReactClient } from '../../src/backend/react';
 import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePage';
 import { BlockNoteRender } from '../../src/docs/BlockNoteRender';
 import { atlasDocumentSchema, DatabaseBlockContext } from '../../src/docs/databaseBlock';
 import { ThemeProvider } from '../../src/lib/theme';
 import { DeviceRunLimits } from '../../src/agents/DeviceRunLimits';
+import { filePaste } from '../../src/docs/filePaste';
+import { fileId } from '../../src/knowledge/attachments';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
 import type { ComponentProps } from 'react';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
 const table = new URLSearchParams(location.search).has('table');
-const doc = new URLSearchParams(location.search).has('doc');
+const paste = new URLSearchParams(location.search).has('paste');
+const doc = paste || new URLSearchParams(location.search).has('doc');
 const list = new URLSearchParams(location.search).has('properties');
 const agents = new URLSearchParams(location.search).has('agents');
 const database = {
@@ -36,7 +41,16 @@ const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
 const editor = doc ? BlockNoteEditor.create({
   schema: atlasDocumentSchema,
   initialContent: [{ type: 'paragraph', content: 'Database notes' }, { type: 'databaseView' }],
+  extensions: paste ? [createExtension({
+    key: 'documentFilePaste',
+    prosemirrorPlugins: [filePaste(
+      fileId,
+      (storageId) => client.mutation(api.filesAccess.copy, { docId: 'doc' as Id<'docs'>, storageId: storageId as Id<'_storage'> }),
+      (error) => { throw error; },
+    )],
+  })] : [],
 }) : undefined;
+if (paste) Object.assign(window, { documentEditor: editor });
 const device = {
   keyId: 'device',
   label: 'Studio',
