@@ -21,6 +21,8 @@ export const IMPORT_MAX_ROWS = 50_000;
 export const IMPORT_CHUNK_ROWS = 500;
 /** What one chunk may carry, in characters, so a chunk fits in a request and in a document. */
 const CHUNK_CHARS = 2_000_000;
+/** Bound the chunk bodies read by one cleanup mutation. Short uploads may use up to one chunk per row. */
+const CLEANUP_CHUNKS = 16;
 /** Errors kept on the record. The count says how many there were in all. */
 const ERRORS_KEPT = 100;
 /** An import that has not finished after this long no longer blocks the next one. Rows still arriving go stale sooner. */
@@ -105,9 +107,20 @@ async function dropChunks(ctx: MutationCtx, importId: Id<'databaseImports'>) {
   const chunks = await ctx.db
     .query('databaseImportChunks')
     .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId))
-    .take(IMPORT_MAX_ROWS / IMPORT_CHUNK_ROWS + 1);
+    .take(CLEANUP_CHUNKS);
   for (const chunk of chunks) await ctx.db.delete('databaseImportChunks', chunk._id);
+  if (chunks.length === CLEANUP_CHUNKS)
+    await ctx.scheduler.runAfter(0, internal.databaseImports.cleanChunks, { importId });
 }
+
+export const cleanChunks = internalMutation({
+  args: { importId: v.id('databaseImports') },
+  returns: v.null(),
+  handler: async (ctx, { importId }) => {
+    await dropChunks(ctx, importId);
+    return null;
+  },
+});
 
 /** Ends an import that cannot go on. Rows already added stay in their batch, and the message says so. */
 async function stopJob(ctx: MutationCtx, job: Job, message: string) {

@@ -232,6 +232,28 @@ fn one_job_owner_order_replay_cancel() {
     assert_eq!(t.count(Table::DatabaseImportChunks), 0);
     t.start(1);
 }
+
+// TS: hub/convex/databaseImports.test.ts:159
+#[test]
+fn cancellation_clears_more_than_101_chunks() {
+    let t = ImportWorld::new();
+    let id = t.start(103);
+    for offset in 0..103 {
+        t.upload(&id, offset, json!([["Lead"]]));
+    }
+    t.call("cancel", json!({"importId":id}));
+    for _ in 0..103 {
+        if t.count(Table::DatabaseImportChunks) == 0 {
+            break;
+        }
+        for action in scheduler::run_due(&t.w.app, now_ms() + 60_000.0).unwrap().actions {
+            action.join().unwrap();
+        }
+    }
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+}
+
 #[test]
 fn validators_and_start_refusals_are_literal() {
     let t = ImportWorld::new();
@@ -674,7 +696,7 @@ fn import_copies_a_default_template_with_a_configured_linked_database() {
     assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
 }
 
-// TS: hub/convex/databaseImports.ts:118. A failed import keeps the rows it added in its batch, and
+// TS: hub/convex/databaseImports.ts:131. A failed import keeps the rows it added in its batch, and
 // databases:undo with that batch takes them back where nothing changed them since.
 #[test]
 fn a_failed_import_is_undone_by_its_batch_and_later_edits_stay() {
@@ -730,7 +752,7 @@ fn a_key_sent_with_nul_updates_the_row_without_it() {
     assert_eq!((rows[0]["values"]["title"].clone(), rows[0]["values"]["key"].clone()), (json!("Updated"), json!("ab")));
 }
 
-// TS: hub/convex/databaseImports.ts:192-201 count the records as sent; hub/server/engine/runtime.ts:100
+// TS: hub/convex/databaseImports.ts:205-214 count the records as sent; hub/server/engine/runtime.ts:100
 // (storedJson) then keeps them without U+0000, so people and text are matched and written without it.
 #[test]
 fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
@@ -769,7 +791,7 @@ fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "By name" && r["values"]["notes"] == "ab"));
 }
 
-// TS: hub/convex/databaseImports.ts:156 propertiesFor prunes template presets; a stored template without
+// TS: hub/convex/databaseImports.ts:169 propertiesFor prunes template presets; a stored template without
 // values must not panic, and a later refusal in start rolls the new property and the prune back.
 #[test]
 fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
@@ -807,7 +829,7 @@ fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
     assert_eq!(t.count(Table::DatabaseChanges), 0);
 }
 
-// TS: hub/convex/databaseImports.ts:57 (mappingOf) and :160. Null and empty columns are skipped, and a
+// TS: hub/convex/databaseImports.ts:59 (mappingOf) and :173. Null and empty columns are skipped, and a
 // property added after start changes nothing.
 #[test]
 fn skipped_columns_and_an_unrelated_new_property_import() {
@@ -825,7 +847,7 @@ fn skipped_columns_and_an_unrelated_new_property_import() {
     assert_eq!(t.rows()[0]["values"]["title"], "Keep");
 }
 
-// TS: hub/convex/databaseImports.ts:287 maps the columns against the properties as they stand when a
+// TS: hub/convex/databaseImports.ts:300 maps the columns against the properties as they stand when a
 // chunk is processed, and csvValues (hub/shared/databaseCsv.ts:64) skips a column with no property: a
 // property removed after start leaves its column out, and the import still ends as done.
 #[test]
@@ -850,7 +872,7 @@ fn a_property_removed_after_start_leaves_its_column_out() {
     assert!(rows[0]["values"].get("deal").is_none_or(Value::is_null));
 }
 
-// TS: hub/convex/databaseImports.ts:287 and hub/shared/databaseCsv.ts:64. A mapped property converted to
+// TS: hub/convex/databaseImports.ts:300 and hub/shared/databaseCsv.ts:64. A mapped property converted to
 // an automatic one after start is skipped as any automatic property is, and the import ends as done.
 #[test]
 fn a_property_made_automatic_after_start_is_skipped() {
@@ -878,7 +900,7 @@ fn a_property_made_automatic_after_start_is_skipped() {
     assert!(rows[0]["values"]["notes"].is_number());
 }
 
-// TS: hub/convex/databaseImports.ts:278-285. process refuses a departed member before it looks for the
+// TS: hub/convex/databaseImports.ts:291-298. process refuses a departed member before it looks for the
 // chunk, and a lost chunk after that.
 #[test]
 fn process_refuses_a_departed_member_before_a_lost_chunk() {
@@ -901,7 +923,7 @@ fn process_refuses_a_departed_member_before_a_lost_chunk() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:137-140, :233-235 and :51. start needs a member with edit access;
+// TS: hub/convex/databaseImports.ts:150-153, :246-248 and :53. start needs a member with edit access;
 // latest, and get through mineFor, need a member.
 #[test]
 fn start_and_latest_refuse_outsiders_and_viewers() {

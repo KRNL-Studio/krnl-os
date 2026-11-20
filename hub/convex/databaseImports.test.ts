@@ -155,3 +155,21 @@ test('one import runs at a time, and only its owner can see it or feed it rows',
   // Cancelled, so the next one may start.
   await start(w.owner);
 });
+
+test('cancelling clears every chunk, even when the upload used more than 101 chunks', async () => {
+  const { t, owner, databaseId } = await world();
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'many-chunks',
+    total: 103,
+    columns: ['title'],
+    newProperties: [],
+  });
+  for (let offset = 0; offset < 103; offset++)
+    await owner.mutation(api.databaseImports.addChunk, { importId, offset, records: [['Lead']] });
+  await owner.mutation(api.databaseImports.cancel, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.query('databaseImportChunks')
+    .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first())).toBeNull();
+});
