@@ -41,7 +41,7 @@ export function optionTone(color: string | undefined): BadgeTone {
   return best;
 }
 
-/** The option's own colour for canvas painting; a non-hex colour falls back to the neutral ink. */
-export function optionHex(color: string | undefined): string {
-  return hexRgb(color) ? (color as string).trim() : '#8a8496';
+/** The option's own colour for canvas painting; a non-hex colour falls back to `neutral`, a token's value. */
+export function optionHex(color: string | undefined, neutral: string): string {
+  return hexRgb(color) ? (color as string).trim() : neutral;
 }

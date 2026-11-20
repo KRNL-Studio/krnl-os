@@ -632,7 +632,6 @@
 .db-view-tile[aria-pressed='true'] {
   border-color: var(--foreground);
   background: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--foreground);
 }
 
 /* Timeline: rows without a date sit in an Undated lane with their name and status. Short bars keep
@@ -689,6 +688,62 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* The month grid: one hairline between days, never two, inside one rounded edge. */
+.db-calendar-grid {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--card);
+}
+.db-calendar-weekday {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  border-bottom: 1px solid var(--border);
+}
+.db-calendar-day {
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.db-calendar-day:nth-child(7n) {
+  border-right: 0;
+}
+.db-calendar-day:nth-last-child(-n + 7) {
+  border-bottom: 0;
+}
+/* A day's New button shows on hover or focus, so a month is not forty copies of it. Touch keeps it. */
+@media (hover: hover) {
+  .db-calendar-new {
+    opacity: 0;
+  }
+  .db-calendar-day:hover .db-calendar-new,
+  .db-calendar-new:focus-visible {
+    opacity: 1;
+  }
+}
+
+/* Card properties (board, gallery, list): the edit pencil is small and the value sits on the name's line. */
+.db-fields .db-cell-edit {
+  display: inline-grid;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  place-items: center;
+  border-radius: 5px;
+}
+.db-fields .db-cell-edit svg {
+  width: 12px;
+  height: 12px;
+}
+.db-fields .db-cell-edit:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.db-fields .db-property-value,
+.db-fields .db-option {
+  min-height: 0;
 }
 
 /* Board on a phone: stage tabs with counts, scrolled sideways. */

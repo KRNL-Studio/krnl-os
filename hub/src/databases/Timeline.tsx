@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ArrowUpRight, ChevronLeft, ChevronRight } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type KeyboardEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { ViewProps } from './Views';
@@ -513,7 +513,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Open ${name(row)}`}
                       className="db-timeline-open"
                     >
-                      ↗
+                      <ArrowUpRight aria-hidden />
                     </button>
                     <button
                       {...control(row, 'end')}
@@ -539,13 +539,16 @@ export function Timeline(props: ViewProps) {
           {tray.rows.slice(shownTrayPage * 100, (shownTrayPage + 1) * 100).map((row) => (
             <div
               key={row._id}
+              className="db-timeline-tray-item"
               draggable={props.editable}
               onDragStart={(event) => event.dataTransfer.setData('atlas-timeline-row', row._id)}
             >
-              <button onClick={() => props.open(row)}>{name(row)}</button>
+              <button onClick={() => props.open(row)} title={name(row)}>
+                {name(row)}
+              </button>
               {props.editable && (
                 <Button
-                  size="sm"
+                  size="xs"
                   variant="ghost"
                   onClick={() =>
                     props.edit(row, {
@@ -562,6 +565,7 @@ export function Timeline(props: ViewProps) {
           {(shownTrayPage > 0 || tray.offset > 0) && (
             <Button
               size="sm"
+              variant="ghost"
               onClick={() => {
                 if (shownTrayPage > 0) setTrayPage(shownTrayPage - 1);
                 else tray.loadPrevious();
@@ -573,6 +577,7 @@ export function Timeline(props: ViewProps) {
           {(tray.hasMore || (shownTrayPage + 1) * 100 < tray.rows.length) && (
             <Button
               size="sm"
+              variant="ghost"
               disabled={tray.loading}
               onClick={() => {
                 if ((shownTrayPage + 1) * 100 >= tray.rows.length) tray.loadMore();

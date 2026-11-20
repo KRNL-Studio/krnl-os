@@ -316,7 +316,7 @@ export function CanvasRows(props: Props) {
               p.settings?.options?.find((o) => o.id === row.values[p.id]);
             const values = row.values[p.id];
             if (option) {
-              drawPill(context, x + 8, cy - PILL_HEIGHT / 2, option.name, optionHex(option.color), foreground, {
+              drawPill(context, x + 8, cy - PILL_HEIGHT / 2, option.name, optionHex(option.color, strong), foreground, {
                 dot: p.type === 'status',
                 alpha,
                 max: width - 16,
@@ -329,7 +329,7 @@ export function CanvasRows(props: Props) {
                 const chip = context.measureText(label).width + 14;
                 if (at + chip > x + width - 6) break;
                 at +=
-                  drawPill(context, at, cy - PILL_HEIGHT / 2, label, optionHex(option?.color), foreground, {
+                  drawPill(context, at, cy - PILL_HEIGHT / 2, label, optionHex(option?.color, strong), foreground, {
                     outline: true,
                     alpha,
                     max: x + width - 6 - at,

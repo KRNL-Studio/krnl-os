@@ -585,7 +585,7 @@ export function TableGrid({
               {visibleColumns.map((i) => (
                 <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
                   {config.totals?.[properties[i].id]
-                    ? `${totalLabel(config.totals[properties[i].id]!)}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
+                    ? `${totalLabel(config.totals[properties[i].id])}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
                     : ''}
                 </div>
               ))}
@@ -599,7 +599,8 @@ export function TableGrid({
   );
 }
 
-function GroupChips({
+/** One chip per group: its value and count. A click folds the group away or brings it back. */
+export function GroupChips({
   metadata,
   group,
   collapsed,
@@ -720,7 +721,12 @@ function CardList({
         {rows.map((row, index) => {
           const statusValue = status ? row.values[status.id] : undefined;
           return (
-            <li key={row._id} className="db-card-row" data-select-row style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+            <li
+              key={row._id}
+              className="db-card-row"
+              data-select-row
+              style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}
+            >
               {ticks && !row.contextOnly && (
                 <SelectCheck
                   name={(title && displayValue(row.values[title.id])) || 'Untitled'}

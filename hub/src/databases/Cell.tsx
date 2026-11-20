@@ -455,7 +455,7 @@ function TextCell({
   else body = <span className={valueClass(wrap, !text)}>{text || 'Empty'}</span>;
   return (
     <div
-      className="flex min-w-0 items-start gap-1"
+      className={cn('flex min-w-0 gap-1', wrap ? 'items-start' : 'items-center')}
       onDoubleClick={begin}
       // On a row page a click on the value starts editing, as in a form; links and buttons keep their own click.
       onClick={
