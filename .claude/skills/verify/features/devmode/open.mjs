@@ -10,8 +10,8 @@
 //   a file that does not arrive, and one that does not match its hash, and asking again; a loader that sent
 //   nothing before it was asked.
 //
-// DEVMODE_LOADER=hosted runs the same cases against the old hosted /devmode.js, which is how the failures this
-// fixes were reproduced: it lists the cases that do not open.
+// DEVMODE_LOADER=hosted runs the same cases against the hosted /devmode.js, which is how the failures were
+// reproduced: it lists the cases that fail. It has no hash to check, so the changed-file case fails there.
 import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -32,7 +32,7 @@ async function loaderScript() {
 }
 
 const KEEP_LOADING = '/keep-loading.png';
-/** The overlay's address: the pinned file, or the hosted one the old loader adds. */
+/** The overlay's address: the pinned file, or the unpinned /devmode-overlay.js the hosted loader adds. */
 const OVERLAY = /\/devmode(-overlay\.js|\/v\/[^/]+\/overlay\.js)$/;
 
 export default async ({ page: first, state, rpc, shot, url, settle }) => {
@@ -124,7 +124,7 @@ ${tag(false)}
   const tab = async (name, run) => {
     const t = await ctx.newPage();
     const asked = [];
-    // The old hosted loader is itself a file from KRNL OS; the package's is the app's own.
+    // The hosted loader is itself a file from KRNL OS; the package's is the app's own.
     t.on('request', (r) => r.url().startsWith(base) && !(HOSTED && r.url() === `${base}/devmode.js`) && asked.push(r.url()));
     t.on('pageerror', (e) => fails.push(`${name}: page error ${e}`));
     try {
@@ -333,6 +333,6 @@ ${tag(false)}
     server.close();
   }
   if (fails.length) {
-    throw new Error(`${HOSTED ? '(old hosted loader) ' : ''}${fails.length} failed:\n  ${fails.join('\n  ')}`);
+    throw new Error(`${HOSTED ? '(hosted loader) ' : ''}${fails.length} failed:\n  ${fails.join('\n  ')}`);
   }
 };
