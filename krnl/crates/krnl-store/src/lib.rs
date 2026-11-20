@@ -139,6 +139,14 @@ impl<'c> Write<'c> {
     }
 }
 
+/// What `DbLock::take`'s refusal says after the database's path when another process holds the lock.
+/// The desktop app tells the person by these words, so they change only together with it.
+pub const ALREADY_OPEN: &str = "is already open in another KRNL OS window or process";
+
+/// How a refusal to open a database that a newer build has written begins (`migrate`). The desktop
+/// app tells the person by these words, so they change only together with it.
+pub const WRITTEN_BY_NEWER: &str = "this database was written by a newer KRNL OS";
+
 /// One process's hold on a database file, through `<db>.krnl-lock` (not `<db>.lock`, which
 /// SQLite's own dot-file locking can use). A second process that asks for the same file is
 /// refused, so two launches never make two keys for one database, and never hand out the same
@@ -161,7 +169,7 @@ impl DbLock {
         match file.try_lock() {
             Ok(()) => Ok(DbLock { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
-                bail!("{} is already open in another KRNL OS window or process", db.display())
+                bail!("{} {ALREADY_OPEN}", db.display())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", db.display())),
         }
@@ -350,13 +358,13 @@ fn migrate(conn: &Connection) -> Result<()> {
             }
             conn.execute_batch(&format!("pragma user_version = {NAMED}; commit"))?;
         }
-        _ => bail!("this database was written by a newer KRNL OS (schema {version})"),
+        _ => bail!("{WRITTEN_BY_NEWER} (schema {version})"),
     }
     let ran: HashSet<String> =
         conn.prepare("select name from migrations")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let known: HashSet<&str> = schema::migrations().map(|m| m.name).collect();
     if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
-        bail!("this database was written by a newer KRNL OS (it has run {name}, which this build does not know)");
+        bail!("{WRITTEN_BY_NEWER} (it has run {name}, which this build does not know)");
     }
     for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
         conn.execute_batch("begin immediate")?;

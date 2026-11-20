@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use krnl_store::rusqlite::ErrorCode;
+use krnl_store::{ALREADY_OPEN, WRITTEN_BY_NEWER};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing_subscriber::fmt::format::Writer;
@@ -56,11 +57,6 @@ impl<T> At<T> for anyhow::Result<T> {
     }
 }
 
-/// krnl-store's refusals carry no type of their own, so these are their words (krnl-store's `migrate`
-/// and `DbLock::take`).
-const NEWER: &str = "this database was written by a newer KRNL OS";
-const ALREADY_OPEN: &str = "is already open in another KRNL OS window or process";
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
@@ -72,7 +68,7 @@ pub fn notice(failure: &Failure, log: Option<&Path>) -> Notice {
     let error = &failure.error;
     let says = |words: &str| error.chain().any(|e| e.to_string().contains(words));
     let (title, message) = match &failure.step {
-        Step::Open(db) if says(NEWER) => (
+        Step::Open(db) if says(WRITTEN_BY_NEWER) => (
             "This database needs a newer KRNL OS",
             format!(
                 "Your database was last opened by a newer version of KRNL OS, so this version can't open it \
@@ -249,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_newer_database_word_only_counts_when_opening() {
-        let failure = Failure { step: Step::Other, error: anyhow!("{NEWER} (schema 4)") };
+        let failure = Failure { step: Step::Other, error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") };
         assert_eq!(notice(&failure, None).title, "KRNL OS couldn't start");
     }
 
@@ -258,7 +254,7 @@ mod tests {
         let db = PathBuf::from("/data/krnl.db");
         let io = |kind| anyhow::Error::from(std::io::Error::from(kind));
         let failures = [
-            Failure { step: Step::Open(db.clone()), error: anyhow!("{NEWER} (schema 4)") },
+            Failure { step: Step::Open(db.clone()), error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)") },
             Failure { step: Step::Lock(db.clone()), error: anyhow!("/data/krnl.db {ALREADY_OPEN}") },
             Failure { step: Step::Lock(db.clone()), error: io(std::io::ErrorKind::PermissionDenied) },
             Failure { step: Step::Key, error: anyhow!("locked") },
@@ -284,7 +280,7 @@ mod tests {
         let dir = folder("log").join("logs");
         let failure = Failure {
             step: Step::Open(PathBuf::from("/data/krnl.db")),
-            error: anyhow!("{NEWER} (schema 4)").context("opening /data/krnl.db"),
+            error: anyhow!("{WRITTEN_BY_NEWER} (schema 4)").context("opening /data/krnl.db"),
         };
         let entry = log_entry(&failure, "1.2.3");
         assert!(entry.contains("KRNL OS 1.2.3 could not start"), "{entry}");
