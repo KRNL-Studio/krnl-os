@@ -1472,7 +1472,7 @@ fn inspect_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Val
     let ctx = Ctx::new(&w.app, who);
     w.app
         .store
-        .read(|r| inspect_at(&ctx, r, args, now, &resource).map(Visible::into_inner).map_err(anyhow::Error::from))
+        .read(|r| inspect_at(&ctx, r, args, &|| now, &resource).map(Visible::into_inner).map_err(anyhow::Error::from))
         .map_err(crate::rpc::app_error)
 }
 
@@ -1480,7 +1480,7 @@ fn consent_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Val
     let ctx = Ctx::new(&w.app, who);
     w.app
         .store
-        .write(|wr| consent_at(&ctx, wr, args, now, &resource).map_err(anyhow::Error::from))
+        .write(|wr| consent_at(&ctx, wr, args, &|| now, &resource).map_err(anyhow::Error::from))
         .map_err(crate::rpc::app_error)
 }
 
@@ -1687,6 +1687,51 @@ fn the_connect_screen_is_told_the_host_the_person_returns_to_and_whether_krnl_os
         (&shown["name"], &shown["host"], &shown["verifiedAs"]),
         (&json!("Claude"), &json!("evil.example"), &Value::Null)
     );
+}
+
+// TS: hub/convex/mcpOAuth.ts:71-73,101-104,219-252.
+#[test]
+fn inspect_and_consent_check_the_clock_at_validation_and_issuance() {
+    let f = flow_at("oauth-consent-clock", "read", FROZEN);
+    let stranger = f.register(None, json!({ "client_name": "Stranger", "redirect_uris": [REDIRECT] }), FROZEN);
+    let request = with(f.request.clone(), json!({ "clientId": stranger["client_id"] }));
+    let consent_args = |request: Value| with(request, json!({ "workspaceId": f.s.ws, "scope": "read" }));
+    let ctx = Ctx::new(&f.w.app, &f.w.app.identity);
+    let deadline = FROZEN + CLIENT_TTL;
+    let clock = std::cell::Cell::new(deadline - 1.0);
+    let validate_resource = || {
+        clock.set(deadline);
+        resource()
+    };
+    let shown =
+        f.w.app
+            .store
+            .read(|r| {
+                inspect_at(&ctx, r, request.clone(), &|| clock.get(), &validate_resource).map_err(anyhow::Error::from)
+            })
+            .unwrap();
+    assert_eq!(shown.into_inner(), Value::Null);
+
+    let consent = |args, now: &dyn Fn() -> f64, audience: &dyn Fn() -> AppResult<String>| {
+        f.w.app
+            .store
+            .write(|w| consent_at(&ctx, w, args, now, audience).map_err(anyhow::Error::from))
+            .map_err(crate::rpc::app_error)
+    };
+    clock.set(deadline - 1.0);
+    assert_eq!(
+        refusal(consent(consent_args(request), &|| clock.get(), &validate_resource)),
+        ("bad_request".into(), "Invalid OAuth request".into())
+    );
+
+    clock.set(FROZEN);
+    let now = || clock.replace(clock.get() + 1.0);
+    let issued = consent(consent_args(f.request.clone()), &now, &resource).unwrap();
+    let hash = sha256(issued["code"].as_str().unwrap());
+    let code = f.w.first(Table::McpCodes, &[("codeHash", json!(hash))]).unwrap();
+    let grant = f.w.app.store.read(|r| r.get(Table::McpGrants, code["grantId"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(grant["createdAt"].as_f64(), Some(FROZEN + 1.0));
+    assert_eq!(code["expiresAt"].as_f64(), Some(FROZEN + 2.0 + 2.0 * MINUTE));
 }
 
 // TS: mcpOAuth.test.ts:468-500
