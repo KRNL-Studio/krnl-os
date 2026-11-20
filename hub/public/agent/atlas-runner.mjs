@@ -345,6 +345,9 @@ const TEMPLATE = JSON.stringify(
 );
 
 function loadConfig() {
+  if (path.basename(CONFIG_PATH).toLowerCase() === 'claims.json') {
+    die('the config file cannot be named claims.json because the runner uses that name for claims. Rename the config file and try again.');
+  }
   let raw;
   try {
     raw = fs.readFileSync(CONFIG_PATH, 'utf8');

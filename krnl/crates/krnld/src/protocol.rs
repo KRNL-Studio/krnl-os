@@ -301,6 +301,8 @@ pub enum State {
 pub struct Exit {
     pub code: Option<u32>,
     pub signal: Option<String>,
+    #[serde(default, rename = "signalNumber", skip_serializing_if = "Option::is_none")]
+    pub signal_number: Option<i32>,
 }
 
 /// The run a session is doing, when a run started it.
