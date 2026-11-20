@@ -17,7 +17,6 @@ use regex::{Captures, Regex};
 use serde_json::{json, Value};
 use url::Url;
 
-use super::agent_api::args::string_to_number;
 use super::js::{js_len, js_slice, js_trim};
 use crate::outbound::{Failure, Outbound, Request, Response};
 
@@ -232,7 +231,8 @@ impl Google<'_> {
         if left.is_zero() {
             return Err(timeout());
         }
-        let request = Request::new("GET", url.as_str(), left).limit(SHEET_LIMIT);
+        // TS: hub/server/googleSheets.ts:55 boundedText, after the status checks in request.
+        let request = Request::new("GET", url.as_str(), left).bounded_success_body(SHEET_LIMIT);
         self.outbound.send(&request).map_err(|failure| match failure {
             Failure::Timeout => timeout(),
             // TS: googleSheets.ts:71, the streamed size passing the limit.
@@ -277,7 +277,7 @@ impl Google<'_> {
             if !response.ok() {
                 return Err(bad("Google could not export this sheet. Try again or download a CSV."));
             }
-            let text = bounded_text(&response)?;
+            let text = response.text();
             let kind = response.header("content-type").unwrap_or_default();
             if (find_ci(&kind, "text/html") || starts_like_html(&text, true)) && sign_in_page(&text) {
                 return Err(unshared());
@@ -286,17 +286,6 @@ impl Google<'_> {
         }
         Err(bad("Google returned too many redirects."))
     }
-}
-
-// TS: googleSheets.ts:55 boundedText. The body was read within the request's limit; a declared length
-// past it is refused as well.
-fn bounded_text(response: &Response) -> AppResult<String> {
-    // Number(null) is 0.
-    let length = response.header("content-length").map_or(0.0, |v| string_to_number(&v));
-    if length.is_finite() && length > SHEET_LIMIT as f64 {
-        return Err(too_big());
-    }
-    Ok(response.text())
 }
 
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| {

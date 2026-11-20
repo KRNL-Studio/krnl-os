@@ -80,6 +80,11 @@ use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
 use url::{Host, Position, Url};
 
+use crate::functions::agent_api::args::string_to_number;
+
+pub(crate) mod decoding;
+use decoding::Decoding;
+
 /// The most body a response may have unless the request says otherwise. Today's `res.json()` and
 /// `res.text()` read any size; this keeps one answer from taking the device's memory.
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -147,6 +152,7 @@ pub struct Request {
     pub timeout: Duration,
     /// The most body the answer may have; past it the request fails with `Failure::TooLarge`.
     pub limit: usize,
+    bounded_success_body: bool,
 }
 
 impl fmt::Debug for Request {
@@ -165,7 +171,15 @@ impl fmt::Debug for Request {
 
 impl Request {
     pub fn new(method: &str, url: &str, timeout: Duration) -> Request {
-        Request { method: method.into(), url: url.into(), headers: Vec::new(), body: None, timeout, limit: MAX_BODY }
+        Request {
+            method: method.into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            timeout,
+            limit: MAX_BODY,
+            bounded_success_body: false,
+        }
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Request {
@@ -182,6 +196,12 @@ impl Request {
     pub fn limit(mut self, bytes: usize) -> Request {
         self.limit = bytes;
         self
+    }
+
+    /// Skip unsuccessful bodies. Cap successful bodies by declared length and decoded byte count.
+    pub(crate) fn bounded_success_body(mut self, bytes: usize) -> Request {
+        self.bounded_success_body = true;
+        self.limit(bytes)
     }
 
     /// The first value of a header the caller set, by any case of its name.
@@ -240,6 +260,15 @@ impl Response {
         let values: Vec<&str> =
             self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect();
         (!values.is_empty()).then(|| values.join(", "))
+    }
+
+    // TS: hub/server/googleSheets.ts:55 boundedText checks the declaration before reading.
+    fn check_declared_length(&self, limit: usize) -> Result<(), Failure> {
+        let length = self.header("content-length").map_or(0.0, |v| string_to_number(&v));
+        if length.is_finite() && length > limit as f64 {
+            return Err(Failure::TooLarge);
+        }
+        Ok(())
     }
 
     /// `res.text()`: UTF-8 with a leading byte order mark dropped and each bad sequence read as
@@ -322,7 +351,21 @@ impl Routes {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(request.clone());
         let key = request.key();
         match self.table.iter().find(|(prefix, _)| key.starts_with(prefix.as_str())) {
-            Some((_, answer)) => answer(request),
+            Some((_, answer)) => {
+                let mut response = answer(request)?;
+                if request.bounded_success_body {
+                    if !response.ok() || matches!(response.status, 204 | 205) {
+                        response.body.clear();
+                    }
+                    if response.ok() {
+                        response.check_declared_length(request.limit)?;
+                        if response.body.len() > request.limit {
+                            return Err(Failure::TooLarge);
+                        }
+                    }
+                }
+                Ok(response)
+            }
             // TS: tests/helpers/provisioning.ts:59
             None => Err(Failure::Network(format!("The test closed the network: {key}"))),
         }
@@ -346,8 +389,8 @@ fn tls(roots: rustls::RootCertStore) -> TlsConnector {
 }
 
 /// The headers undici's `fetch` adds when the caller set none of that name (undici
-/// lib/web/fetch/index.js, httpNetworkOrCacheFetch), apart from `accept-encoding`: none is asked
-/// for, so the body comes as the service sent it and needs no decoding.
+/// lib/web/fetch/index.js, httpNetworkOrCacheFetch). Bounded successful bodies also request
+/// the content encodings fetch asks for on HTTPS.
 const FETCH_DEFAULTS: [(&str, &str); 4] =
     [("accept", "*/*"), ("accept-language", "*"), ("sec-fetch-mode", "cors"), ("user-agent", "node")];
 
@@ -407,16 +450,39 @@ async fn exchange(tcp: TcpStream, url: &Url, request: &Request, tls: &TlsConnect
         .iter()
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|&b| b as char).collect()))
         .collect();
+    let mut result = Response { status, headers, body: Vec::new() };
+    let mut encoding = Vec::new();
+    if request.bounded_success_body {
+        if !result.ok() {
+            return Ok(result);
+        }
+        result.check_declared_length(request.limit)?;
+        if matches!(status, 204 | 205) {
+            return Ok(result);
+        }
+        let values: Vec<&[u8]> =
+            response.headers().get_all(hyper::header::CONTENT_ENCODING).iter().map(|value| value.as_bytes()).collect();
+        encoding = values.join(&b", "[..]);
+    }
+    let mut decoding = Decoding::from_header(&encoding).map_err(failed)?;
     let mut body = response.into_body();
-    let mut kept = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(failed)?.into_data() else { continue };
-        if kept.len() + data.len() > request.limit {
+        // TS: hub/server/googleSheets.ts:68-75. Count the bytes fetch would expose to its reader.
+        let within = decoding
+            .write(&data, |piece| {
+                if piece.len() > request.limit - result.body.len() {
+                    return Ok(false);
+                }
+                result.body.extend_from_slice(piece);
+                Ok(true)
+            })
+            .map_err(failed)?;
+        if !within {
             return Err(Failure::TooLarge);
         }
-        kept.extend_from_slice(&data);
     }
-    Ok(Response { status, headers, body: kept })
+    Ok(result)
 }
 
 /// The request as it goes on the wire: Host, the caller's headers, fetch's defaults for those the
@@ -439,6 +505,9 @@ fn wire(url: &Url, request: &Request) -> Result<hyper::Request<Full<Bytes>>, Fai
         if request.header_value(name).is_none() {
             builder = builder.header(name, value);
         }
+    }
+    if request.bounded_success_body && request.header_value("accept-encoding").is_none() {
+        builder = builder.header("accept-encoding", "br, gzip, deflate");
     }
     let body = request.body.clone().unwrap_or_default();
     if request.body.is_some() || matches!(request.method.as_str(), "POST" | "PUT") {

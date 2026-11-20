@@ -244,6 +244,52 @@ fn a_body_past_the_limit_is_a_failure_and_one_at_it_is_not() {
 }
 
 #[test]
+// TS: hub/server/googleSheets.test.ts:106,120. An oversized declaration wins before any body arrives.
+fn bounded_success_rejects_the_declaration_before_reading_and_skips_error_bodies() {
+    for status in [200, 302, 403] {
+        // The server sends a declaration and closes before delivering any of the promised body.
+        let answer = format!("HTTP/1.1 {status} Status\r\ncontent-length: 1000\r\n\r\n");
+        let (port, server) = serve(answer.into_bytes(), Duration::ZERO);
+        let request = Request::new("GET", &format!("https://preview.example:{port}/"), SECOND).bounded_success_body(10);
+        let answer = sent(&request, port, trusting_the_test_ca());
+        if status == 200 {
+            assert_eq!(answer.unwrap_err(), Failure::TooLarge);
+        } else {
+            let answer = answer.unwrap();
+            assert_eq!(answer.status, status);
+            assert!(answer.body.is_empty());
+        }
+        server.join().unwrap();
+    }
+}
+
+// TS: hub/server/googleSheets.test.ts:106. Count the bytes the fetch reader receives after decoding.
+#[test]
+fn bounded_success_caps_decoded_bytes() {
+    let plain = vec![b'x'; 4096];
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = encoder.finish().unwrap();
+    let mut answer =
+        format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n", encoded.len()).into_bytes();
+    answer.extend_from_slice(&encoded);
+    for limit in [plain.len() - 1, plain.len()] {
+        let (port, server) = serve(answer.clone(), Duration::ZERO);
+        let request =
+            Request::new("GET", &format!("https://preview.example:{port}/"), SECOND).bounded_success_body(limit);
+        let answer = sent(&request, port, trusting_the_test_ca());
+        assert!(encoded.len() < limit);
+        if limit < plain.len() {
+            assert_eq!(answer.unwrap_err(), Failure::TooLarge);
+        } else {
+            assert_eq!(answer.unwrap().body, plain);
+        }
+        let headers = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(headers.contains("\r\naccept-encoding: br, gzip, deflate\r\n"));
+    }
+}
+
+#[test]
 fn an_answer_too_slow_to_come_is_a_timeout() {
     let (port, server) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec(), Duration::from_millis(1500));
     let request = Request::new("GET", &format!("https://preview.example:{port}/"), Duration::from_millis(300));
