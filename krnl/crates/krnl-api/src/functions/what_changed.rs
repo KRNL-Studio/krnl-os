@@ -1,4 +1,5 @@
-//! Releases' loading read. TS: hub/convex/whatChanged.ts:43-117.
+//! Releases' loading read (TS: hub/convex/whatChanged.ts:43-117), and a project's links to what
+//! changed? products (`links`), with what changed?'s library (`lib`).
 //!
 //! Native has no remote provisioning service, so `provisioning` is null. This says nothing about
 //! stored links: project.whatChanged is projected in its saved order, without opening a token.
@@ -15,7 +16,15 @@ use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub const FUNCTIONS: Functions = &[("whatChanged:status", Run::Query(status))];
+pub const FUNCTIONS: Functions = &[
+    ("whatChanged:status", Run::Query(status)),
+    ("whatChanged:link", Run::Action(links::link)),
+    ("whatChanged:products", Run::Action(links::products)),
+    ("whatChanged:enable", Run::Action(links::enable)),
+    ("whatChanged:unlink", Run::Action(links::unlink)),
+    ("whatChanged:command", Run::Action(links::command)),
+    ("whatChanged:captureIssue", Run::Action(links::capture_issue)),
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -127,11 +136,12 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(rights.member.map(|_| out))
 }
 
-// The links (R2) are the first to call it.
-#[allow(dead_code)]
 mod lib;
+mod links;
 
 #[cfg(test)]
 mod lib_tests;
+#[cfg(test)]
+mod links_tests;
 #[cfg(test)]
 mod tests;

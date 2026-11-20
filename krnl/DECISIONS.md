@@ -23,6 +23,41 @@ go with its issues. Handled webhook deliveries, the changes waiting for what cha
 their way there stay on the device that handled the delivery, so a project's "still sending" hold is
 seen only on that device.
 
+## 20 Nov 2026: Enable releases is off in the core
+
+Decided in the KOB-187 port plan (D4).
+
+On `main`, Enable releases makes a what changed? product and its token for a project, and unlinking
+revokes that token, through `hub/convex/lib/provision.ts`, when the deployment has
+`WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET`, `WORKOS_API_KEY` and `ATLAS_PUBLIC_URL`. The desktop
+cannot hold that shared secret or ask WorkOS, so the core answers as `main` does without them.
+`whatChanged:status` has `provisioning: null`. `whatChanged:products` checks the person's rights, then
+answers `not_configured` "Enable releases is not set up on this KRNL OS. Use Self-hosted what changed?
+instead." `whatChanged:enable` checks the rights and its arguments, then the sealing key, which the core
+does not have yet (next section), so it answers that key's `not_configured`; given a key, it takes the
+project's lease, answers as products does and gives the lease back. Unlinking drops the link without
+revoking its token and says so: `{ revoked: false, notice }` with `PROVISION_MESSAGES.notRevoked`. The
+agent tools `release_products`, `release_enable` and `release_unlink` answer the same. A product is
+linked by hand with a scoped token (Self-hosted what changed?, `whatChanged:link`).
+
+The configured paths (`openSession` onwards, `spend`, the opened/settled records) are not in the core;
+porting them is unit R5 of the plan, which waits for this decision to change.
+
+## 20 Nov 2026: the core has no key to seal what changed? tokens yet
+
+Decided in the KOB-187 port plan (D5).
+
+On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
+bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
+`iv.tag.body` in base64, but takes the key from one seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
+open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
+configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
+token, enable stops there before it takes the project's lease, and a command or capture through a link
+saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
+scope key, so that every member's device can open a link, and the seam is where that goes. The core's
+tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.
