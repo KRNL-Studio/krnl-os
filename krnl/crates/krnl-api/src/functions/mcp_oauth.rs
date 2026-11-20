@@ -476,19 +476,20 @@ fn register_at(w: &Write, client_ip: Option<&str>, args: &Value, now: f64) -> Ap
 /// refresh token. A code or refresh token used twice revokes its whole grant. `resource` is
 /// mcpResource(), from the configuration the request was served with. TS: mcpOAuth.ts:411 exchange
 pub(crate) fn exchange(w: &Write, client_ip: Option<&str>, args: &Value, resource: &str) -> AppResult<Value> {
-    exchange_at(w, client_ip, args, now_ms(), &|| Ok(resource.to_owned()))
+    exchange_at(w, client_ip, args, &now_ms, &|| Ok(resource.to_owned()))
 }
 
-/// `exchange` at the time `now`, with mcpResource given.
+/// `exchange` with a clock and mcpResource given.
 fn exchange_at(
     w: &Write,
     client_ip: Option<&str>,
     args: &Value,
-    now: f64,
+    now: &dyn Fn() -> f64,
     mcp_resource: &dyn Fn() -> AppResult<String>,
 ) -> AppResult<Value> {
     let key = caller_key(client_ip);
-    if limit(w, &MCP_EXCHANGE, &key, 1.0, now)?.is_err() || limit(w, &MCP_EXCHANGE_ALL, "", 1.0, now)?.is_err() {
+    // TS: hub/convex/mcpOAuth.ts:415-417 checks each limiter at the time of the call.
+    if limit(w, &MCP_EXCHANGE, &key, 1.0, now())?.is_err() || limit(w, &MCP_EXCHANGE_ALL, "", 1.0, now())?.is_err() {
         return refused("temporarily_unavailable");
     }
     let Some(args) = args.as_object() else { return refused("invalid_request") };
@@ -514,8 +515,9 @@ fn exchange_at(
             let authorization =
                 unique_in(w, &Index::get(Table::McpCodes, "by_codeHash")?.eq("codeHash", hash.as_str()))?;
             let challenge = json!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
+            // TS: hub/convex/mcpOAuth.ts:430-448 checks expiry after lookup and PKCE.
             let Some(authorization) = authorization.filter(|a| {
-                !expired(a, now)
+                !expired(a, now())
                     && a.get("clientId") == Some(&client)
                     && a.get("redirectUri") == args.get("redirect_uri")
                     && a.get("resource") == Some(&resource)
@@ -529,17 +531,17 @@ fn exchange_at(
                 return refused("invalid_grant");
             }
             if authorization.contains_key("usedAt") {
-                w.patch(Table::McpGrants, str_of(&authorization, "grantId"), fields(json!({ "revokedAt": now })))?;
+                w.patch(Table::McpGrants, str_of(&authorization, "grantId"), fields(json!({ "revokedAt": now() })))?;
                 return refused("invalid_grant");
             }
             if !same_scope(args, str_of(&grant, "scope")) {
                 return refused("invalid_scope");
             }
             // Checked before the code is spent, so a rate-limited exchange can be retried with the same code.
-            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now)?.is_err() {
+            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now())?.is_err() {
                 return refused("temporarily_unavailable");
             }
-            w.patch(Table::McpCodes, str_of(&authorization, "_id"), fields(json!({ "usedAt": now })))?;
+            w.patch(Table::McpCodes, str_of(&authorization, "_id"), fields(json!({ "usedAt": now() })))?;
             grant_id = str_of(&authorization, "grantId").to_owned();
         }
         Some(t) if t == "refresh_token" => {
@@ -549,8 +551,9 @@ fn exchange_at(
             }
             let hash = sha256(refresh);
             let token = unique_in(w, &Index::get(Table::McpTokens, "by_tokenHash")?.eq("tokenHash", hash.as_str()))?;
+            // TS: hub/convex/mcpOAuth.ts:464-470 checks expiry after lookup.
             let Some(token) =
-                token.filter(|t| str_of(t, "kind") == "refresh" && !expired(t, now) && !t.contains_key("revokedAt"))
+                token.filter(|t| str_of(t, "kind") == "refresh" && !expired(t, now()) && !t.contains_key("revokedAt"))
             else {
                 return refused("invalid_grant");
             };
@@ -564,16 +567,16 @@ fn exchange_at(
             };
             // A replay invalidates the whole authorization, including its newer access/refresh tokens.
             if token.contains_key("usedAt") {
-                w.patch(Table::McpGrants, str_of(&grant, "_id"), fields(json!({ "revokedAt": now })))?;
+                w.patch(Table::McpGrants, str_of(&grant, "_id"), fields(json!({ "revokedAt": now() })))?;
                 return refused("invalid_grant");
             }
             if !same_scope(args, str_of(&grant, "scope")) {
                 return refused("invalid_scope");
             }
-            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now)?.is_err() {
+            if limit(w, &MCP_GRANT_EXCHANGE, str_of(&grant, "_id"), 1.0, now())?.is_err() {
                 return refused("temporarily_unavailable");
             }
-            w.patch(Table::McpTokens, str_of(&token, "_id"), fields(json!({ "usedAt": now })))?;
+            w.patch(Table::McpTokens, str_of(&token, "_id"), fields(json!({ "usedAt": now() })))?;
             grant_id = str_of(&token, "grantId").to_owned();
             family = token.get("family").cloned().unwrap_or(Value::Null);
         }
@@ -590,11 +593,12 @@ fn exchange_at(
     }
     let access = new_secret("atlas_mcp_");
     let refresh = new_secret("atlas_refresh_");
-    for (secret, kind, expires_at) in
-        [(&access, "access", now + 15.0 * MINUTE), (&refresh, "refresh", now + 30.0 * 86_400_000.0)]
-    {
+    // TS: hub/convex/mcpOAuth.ts:494-508 computes expiry separately after hashing each token.
+    for (secret, kind, lifetime) in [(&access, "access", 15.0 * MINUTE), (&refresh, "refresh", 30.0 * 86_400_000.0)] {
+        let token_hash = sha256(secret);
+        let expires_at = now() + lifetime;
         let mut token =
-            fields(json!({ "tokenHash": sha256(secret), "grantId": grant_id, "kind": kind, "expiresAt": expires_at }));
+            fields(json!({ "tokenHash": token_hash, "grantId": grant_id, "kind": kind, "expiresAt": expires_at }));
         // `{ …, family }` leaves out a family that is undefined.
         if !family.is_null() {
             token.insert("family".into(), family.clone());

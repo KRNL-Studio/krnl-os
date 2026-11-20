@@ -910,7 +910,7 @@ impl Flow {
     }
 
     fn exchange_from(&self, ip: Option<&str>, args: Value, now: f64) -> Value {
-        self.w.app.store.write(|w| exchange_at(w, ip, &args, now, &resource).map_err(anyhow::Error::from)).unwrap()
+        self.w.app.store.write(|w| exchange_at(w, ip, &args, &|| now, &resource).map_err(anyhow::Error::from)).unwrap()
     }
 
     /// The code exchange with mcpOAuth.test.ts:47's arguments, `overrides` merged in.
@@ -1018,6 +1018,40 @@ fn an_authorization_code_expires_and_a_reused_code_revokes_its_authorization() {
     let code = expired.w.id_of(Table::McpCodes, &[("codeHash", json!(sha256(&expired.code)))]);
     expired.w.patch(Table::McpCodes, &code, json!({ "expiresAt": now_ms() - 1.0 }));
     assert_eq!(expired.exchange(json!({})), invalid("invalid_grant"));
+}
+
+// TS: hub/convex/mcpOAuth.ts:442,469,500,507 samples the clock at validation and at each insert.
+#[test]
+fn exchange_checks_expiry_during_validation_and_times_each_token_at_issuance() {
+    let f = flow_at("oauth-exchange-clock", "read", FROZEN);
+    let exchange = |args: &Value, start: f64| {
+        let clock = std::cell::Cell::new(start);
+        let now = || clock.replace(clock.get() + 1.0);
+        f.w.app.store.write(|w| exchange_at(w, None, args, &now, &resource).map_err(anyhow::Error::from)).unwrap()
+    };
+    let code_key = [("codeHash", json!(sha256(&f.code)))];
+    let code_id = f.w.id_of(Table::McpCodes, &code_key);
+    let args = json!({ "grant_type": "authorization_code", "client_id": f.client_id, "code": f.code,
+        "redirect_uri": REDIRECT, "resource": RESOURCE, "code_verifier": VERIFIER });
+
+    // The two exchange limiters run before the expiry check, which lands exactly at the deadline.
+    f.w.patch(Table::McpCodes, &code_id, json!({ "expiresAt": FROZEN + 2.0 }));
+    assert_eq!(exchange(&args, FROZEN)["error"], "invalid_grant");
+
+    f.w.patch(Table::McpCodes, &code_id, json!({ "expiresAt": FROZEN + MINUTE }));
+    let issued = exchange(&args, FROZEN + 3.0);
+    let used_at = f.w.first(Table::McpCodes, &code_key).unwrap()["usedAt"].as_f64().unwrap();
+    let token = |t: &Value| f.w.first(Table::McpTokens, &[("tokenHash", json!(sha256(t.as_str().unwrap())))]).unwrap();
+    let access = token(&issued["access_token"]);
+    let refresh = token(&issued["refresh_token"]);
+    assert_eq!(access["expiresAt"].as_f64(), Some(used_at + 1.0 + 15.0 * MINUTE));
+    assert_eq!(refresh["expiresAt"].as_f64(), Some(used_at + 2.0 + 30.0 * 86_400_000.0));
+
+    let start = FROZEN + MINUTE;
+    f.w.patch(Table::McpTokens, str_of(&refresh, "_id"), json!({ "expiresAt": start + 2.0 }));
+    let args = json!({ "grant_type": "refresh_token", "client_id": f.client_id, "resource": RESOURCE,
+        "refresh_token": issued["refresh_token"] });
+    assert_eq!(exchange(&args, start)["error"], "invalid_grant");
 }
 
 // TS: mcpOAuth.test.ts:139-164
