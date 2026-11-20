@@ -136,9 +136,15 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(rights.member.map(|_| out))
 }
 
+mod agent;
 mod lib;
 mod links;
 
+pub(crate) use agent::agent_call;
+pub(crate) use links::Caller;
+
+#[cfg(test)]
+mod agent_tests;
 #[cfg(test)]
 mod lib_tests;
 #[cfg(test)]

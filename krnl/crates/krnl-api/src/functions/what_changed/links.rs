@@ -50,7 +50,6 @@ const NOT_REVOKED: &str = "The link is removed, but its token could not be revok
 
 /// Who an agent's call speaks for, read again in every step of an action, so a run's token is sealed
 /// in each (lib/agentCaller.ts `caller`). None is a person in the app.
-#[allow(dead_code)] // Made by the agent's Releases tools (R3).
 pub(crate) struct Caller {
     pub token_hash: String,
     pub agent: String,
