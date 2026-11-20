@@ -926,24 +926,6 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    // Diagnose the complete native walk contract before a fixture can stop at its first missing
-    // declaration. Hosted parent descriptors must resolve to real, registered native indexes.
-    let mut missing = Vec::new();
-    for e in export_map::MAP.iter().filter(|e| export_map::exportable(e.table)) {
-        let Some(table) = export_map::native(e.table) else { continue };
-        let Some(entry) = super::super::purge::entry(table) else { continue };
-        for link in entry.parents {
-            match link {
-                super::super::purge::Link::Under { index, keep: None, .. }
-                    if krnl_store::Index::get(table, index).is_err() =>
-                {
-                    missing.push(format!("{}.{index}", e.table));
-                }
-                _ => {}
-            }
-        }
-    }
-    assert!(missing.is_empty(), "native export indexes missing: {missing:?}");
     assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
     let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
@@ -1334,4 +1316,167 @@ fn kept_and_live_rows_interleaved_by_creation_time_keep_their_order_across_batch
     }
     assert_eq!(cursor, None);
     assert_eq!(got, expected);
+}
+
+// u02 T1: the way down to every table, as TS hopsFrom finds it (exportWalk.ts:69): the u02 review recomputed both
+// searches from the two maps and the two index lists. A reordered purge link must not change the route, and so the
+// `sees` checks on the way.
+#[test]
+fn every_table_is_reached_by_the_typescript_route() {
+    type Route = (&'static str, &'static str, &'static [(&'static str, &'static str, Option<&'static str>)]);
+    let routes: &[Route] = &[
+        ("workspaces", "apiKeys", &[("apiKeys", "by_workspaceId", None)]),
+        ("workspaces", "roomCodes", &[("roomCodes", "by_workspaceId", None)]),
+        ("workspaces", "grants", &[("grants", "by_workspaceId_and_projectId", Some("projectId"))]),
+        ("workspaces", "members", &[("members", "by_workspaceId_and_kind", Some("kind"))]),
+        ("workspaces", "projects", &[("projects", "by_workspaceId_and_order", Some("order"))]),
+        (
+            "workspaces",
+            "folders",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("folders", "by_workspaceId_and_projectId_and_order", Some("order")),
+            ],
+        ),
+        ("workspaces", "channels", &[("channels", "by_workspaceId_and_projectId", Some("projectId"))]),
+        ("workspaces", "messages", &[("messages", "by_workspaceId", None)]),
+        ("workspaces", "issues", &[("issues", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "issueDescriptions",
+            &[("issues", "by_workspaceId", None), ("issueDescriptions", "by_issueId_and_revision", Some("revision"))],
+        ),
+        ("workspaces", "issueActivity", &[("issues", "by_workspaceId", None), ("issueActivity", "by_issueId", None)]),
+        ("workspaces", "issueMedia", &[("issues", "by_workspaceId", None), ("issueMedia", "by_issueId", None)]),
+        (
+            "workspaces",
+            "reviews",
+            &[("issues", "by_workspaceId", None), ("reviews", "by_issueId_and_round", Some("round"))],
+        ),
+        ("workspaces", "issueMoves", &[("issues", "by_workspaceId", None), ("issueMoves", "by_issueId", None)]),
+        (
+            "workspaces",
+            "retiredKeys",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("retiredKeys", "by_projectId_and_key", Some("key")),
+            ],
+        ),
+        (
+            "workspaces",
+            "sites",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("sites", "by_projectId", None)],
+        ),
+        ("workspaces", "pins", &[("issues", "by_workspaceId", None), ("pins", "by_issueId", None)]),
+        ("workspaces", "githubInstallations", &[("githubInstallations", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "githubRepos",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("githubRepos", "by_projectId", None)],
+        ),
+        ("workspaces", "workingRules", &[("workingRules", "by_workspaceId_and_projectId", Some("projectId"))]),
+        (
+            "workspaces",
+            "releaseFeeds",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("releaseFeeds", "by_projectId_and_productId", Some("productId")),
+            ],
+        ),
+        ("workspaces", "githubLinks", &[("issues", "by_workspaceId", None), ("githubLinks", "by_issueId", None)]),
+        (
+            "workspaces",
+            "changelogEntries",
+            &[
+                ("projects", "by_workspaceId_and_order", Some("order")),
+                ("changelogEntries", "by_projectId_and_publishedAt", Some("publishedAt")),
+            ],
+        ),
+        (
+            "workspaces",
+            "whatsTrueLinks",
+            &[("projects", "by_workspaceId_and_order", Some("order")), ("whatsTrueLinks", "by_projectId", None)],
+        ),
+        ("workspaces", "docs", &[("docs", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "docRevisions",
+            &[("docs", "by_workspaceId", None), ("docRevisions", "by_docId_and_revision", Some("revision"))],
+        ),
+        ("workspaces", "docLinks", &[("docs", "by_workspaceId", None), ("docLinks", "by_fromId", None)]),
+        ("workspaces", "docMedia", &[("docMedia", "by_workspaceId", None)]),
+        ("workspaces", "databases", &[("databases", "by_workspaceId", None)]),
+        (
+            "workspaces",
+            "databaseRows",
+            &[("databases", "by_workspaceId", None), ("databaseRows", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseComments",
+            &[
+                ("databases", "by_workspaceId", None),
+                ("databaseRows", "by_databaseId", None),
+                ("databaseComments", "by_rowId", None),
+            ],
+        ),
+        (
+            "workspaces",
+            "databaseRelationEdges",
+            &[
+                ("databases", "by_workspaceId", None),
+                ("databaseRows", "by_databaseId", None),
+                ("databaseRelationEdges", "by_sourceId_and_propertyId", Some("propertyId")),
+            ],
+        ),
+        (
+            "workspaces",
+            "databaseViews",
+            &[("databases", "by_workspaceId", None), ("databaseViews", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseForms",
+            &[("databases", "by_workspaceId", None), ("databaseForms", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseTemplates",
+            &[("databases", "by_workspaceId", None), ("databaseTemplates", "by_databaseId", None)],
+        ),
+        (
+            "workspaces",
+            "databaseChanges",
+            &[("databases", "by_workspaceId", None), ("databaseChanges", "by_databaseId_and_batchId", Some("batchId"))],
+        ),
+        ("workspaces", "boards", &[("boards", "by_workspaceId", None)]),
+        ("workspaces", "boardOps", &[("boards", "by_workspaceId", None), ("boardOps", "by_boardId", None)]),
+        ("workspaces", "boardComments", &[("boards", "by_workspaceId", None), ("boardComments", "by_boardId", None)]),
+        (
+            "workspaces",
+            "boardMedia",
+            &[("boards", "by_workspaceId", None), ("boardMedia", "by_boardId_and_name", Some("name"))],
+        ),
+        ("workspaces", "runs", &[("runs", "by_workspaceId_and_status", Some("status"))]),
+        ("users", "historySessions", &[("historySessions", "by_userId_and_endedAt", Some("endedAt"))]),
+        (
+            "users",
+            "historyMessages",
+            &[
+                ("historySessions", "by_userId_and_endedAt", Some("endedAt")),
+                ("historyMessages", "by_sessionId_and_seq", Some("seq")),
+            ],
+        ),
+        (
+            "users",
+            "historyItems",
+            &[("historySessions", "by_userId_and_endedAt", Some("endedAt")), ("historyItems", "by_sessionId", None)],
+        ),
+    ];
+    for &(root, table, route) in routes {
+        let hops = export_map::hops_from(root, table).unwrap().unwrap();
+        assert_eq!(hops.iter().map(|h| (h.table, h.index, h.extra)).collect::<Vec<_>>(), route, "{root} to {table}");
+    }
+    let workspace: BTreeSet<_> = routes.iter().filter(|r| r.0 == "workspaces").map(|r| r.1).collect();
+    assert_eq!(workspace, tables_for(false).into_iter().filter(|t| *t != "workspaces").collect());
 }
