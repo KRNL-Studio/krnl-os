@@ -506,9 +506,11 @@ fn fetch(out: &Outbound, mut request: Request) -> Result<Response, Failure> {
         let res = out.send(&request)?;
         let Some(location) = res.is_redirect().then(|| res.header("location")).flatten() else { return Ok(res) };
         let from = Url::parse(&request.url).map_err(|e| Failure::Network(e.to_string()))?;
-        let to = from.join(&location).map_err(|e| Failure::Network(format!("a redirect to {location}: {e}")))?;
+        let to = from
+            .join(&location)
+            .map_err(|e| Failure::Network(format!("invalid {0} redirect location: {e}", res.status)))?;
         if !matches!(to.scheme(), "http" | "https") {
-            return Err(Failure::Network(format!("a redirect to {location}")));
+            return Err(Failure::Network(format!("unsupported scheme in {} redirect location", res.status)));
         }
         if redirects == REDIRECTS_MAX {
             return Err(Failure::Network("redirect count exceeded".into()));
@@ -541,15 +543,13 @@ pub fn gh(out: &Outbound, path: &str, auth: &str, init: Init) -> Result<Value, G
     if let Some(body) = init.body.filter(|b| truthy(Some(b))) {
         request = request.header("content-type", "application/json").body(body.to_string());
     }
-    let res = fetch(out, request).map_err(|e| GhError::Thrown(e.to_string()))?;
-    let path = path.split('?').next().unwrap_or_default();
+    let route = Url::parse(&url).ok();
+    let path = route.as_ref().map_or("<invalid route>", Url::path);
+    let res = fetch(out, request).map_err(|e| GhError::Thrown(format!("GitHub request to {path}: {e}")))?;
     if !res.ok() {
-        let detail = res.text();
-        let detail = if detail.is_empty() { String::new() } else { format!(": {}", js_slice(&detail, 200)) };
-        return Err(GhError::GitHub {
-            status: res.status,
-            message: format!("GitHub said {} to {path}{detail}", res.status),
-        });
+        // TS adds the body to its internal exception. The caller sees the same Server Error,
+        // but the core logs this exception, so keep only the status and route.
+        return Err(GhError::GitHub { status: res.status, message: format!("GitHub said {} to {path}", res.status) });
     }
     // `res.json()` throws a SyntaxError on what is not JSON.
     res.json().ok_or_else(|| GhError::Thrown(format!("GitHub's answer to {path} is not JSON")))

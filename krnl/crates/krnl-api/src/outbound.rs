@@ -152,9 +152,10 @@ pub struct Request {
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let header_value_lengths: Vec<_> = self.headers.iter().map(|(name, value)| (name, value.len())).collect();
+        let url = Url::parse(&self.url).ok();
         f.debug_struct("Request")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("path", &url.as_ref().map(Url::path))
             .field("header_value_lengths", &header_value_lengths)
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .field("timeout", &self.timeout)
@@ -201,12 +202,18 @@ impl Request {
 }
 
 /// One answer, read whole.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     /// Every header, names in lower case, in the order they came.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response").field("status", &self.status).field("body_len", &self.body.len()).finish()
+    }
 }
 
 impl Response {
@@ -324,7 +331,7 @@ impl Routes {
         match self.table.iter().find(|(prefix, _)| key.starts_with(prefix.as_str())) {
             Some((_, answer)) => answer(request),
             // TS: tests/helpers/provisioning.ts:59
-            None => Err(Failure::Network(format!("The test closed the network: {key}"))),
+            None => Err(Failure::Network(format!("The test closed the network: {request:?}"))),
         }
     }
 }
@@ -370,9 +377,9 @@ fn run(timeout: Duration, work: impl Future<Output = Result<Response, Failure>>)
 
 /// The URL to send to: only an https one.
 fn target(request: &Request) -> Result<Url, Failure> {
-    let url = Url::parse(&request.url).map_err(|e| Failure::Network(format!("{e}: {}", request.url)))?;
+    let url = Url::parse(&request.url).map_err(failed)?;
     if url.scheme() != "https" {
-        return Err(Failure::Network(format!("only https is sent: {}", request.url)));
+        return Err(Failure::Network("only https is sent".into()));
     }
     Ok(url)
 }
@@ -384,7 +391,7 @@ async fn connect(url: &Url) -> Result<TcpStream, Failure> {
         Some(Host::Domain(name)) => name.to_owned(),
         Some(Host::Ipv4(address)) => address.to_string(),
         Some(Host::Ipv6(address)) => address.to_string(),
-        None => return Err(Failure::Network(format!("no host in {url}"))),
+        None => return Err(Failure::Network("no host in URL".into())),
     };
     TcpStream::connect((host.as_str(), port)).await.map_err(failed)
 }
