@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { STATUS } from '@/issues/meta';
 import { GitHubDialog } from './GitHubDialog';
@@ -179,15 +180,12 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
           </Button>
         )}
       </div>
-      <ul
-        aria-label="Merged before connecting"
-        className="divide-y divide-border/70 rounded-lg border border-border/70 bg-background"
-      >
+      <Card render={<ul />} variant="list" aria-label="Merged before connecting">
         {rows.map((r) => (
           <li key={r._id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2">
             <div className="min-w-0 flex-[1_1_14rem]">
               <p className="truncate">
-                <span className="font-medium">{r.key}</span> {r.issueTitle}
+                <span className="font-mono text-xs text-muted-foreground">{r.key}</span> {r.issueTitle}
               </p>
               <p className="truncate text-sm text-muted-foreground">
                 <a href={r.url} target="_blank" rel="noreferrer" className="hover:underline">
@@ -220,7 +218,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
             )}
           </li>
         ))}
-      </ul>
+      </Card>
     </div>
   );
 }
