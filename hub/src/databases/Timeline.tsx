@@ -418,6 +418,7 @@ export function Timeline(props: ViewProps) {
                 'minHeight': 240,
                 'position': 'relative',
                 '--timeline-pane': `${paneWidth}px`,
+                '--timeline-inset': `${tableWidth}px`,
               } as CSSProperties
             }
           >
@@ -531,7 +532,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Move ${label}`}
                       onDoubleClick={() => props.open(row)}
                     >
-                      {outside ? '' : label}
+                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
                     </button>
                     {outside && (
                       <span className="db-timeline-outside-label" aria-hidden>
@@ -556,7 +557,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Open ${name(row)}`}
                       onClick={() => props.open(row)}
                     >
-                      {outside ? '' : label}
+                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
                     </button>
                   </div>
                 </div>

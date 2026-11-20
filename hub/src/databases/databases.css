@@ -421,6 +421,13 @@
 .db-timeline-header:has(> .db-timeline-table)::after {
   background: var(--muted);
 }
+/* In a row, the pane and its gap cover the row's hairline too and draw their own, so the today line, which runs
+   under them, never shows through the line between two rows. */
+.db-timeline-row > .db-timeline-table,
+.db-timeline-row:has(> .db-timeline-table)::after {
+  height: calc(100% + 1px);
+  border-bottom: 1px solid var(--border);
+}
 .db-timeline-property {
   display: flex;
   align-items: center;
@@ -481,20 +488,31 @@
   border-radius: 7px;
   min-width: 20px;
   font-size: var(--text-xs);
-  overflow: hidden;
+  overflow: clip;
 }
 .db-timeline-bar:hover {
   background: var(--ink-300);
 }
 .db-timeline-move {
   flex: 1;
+  min-width: 0;
   text-align: left;
   padding: 0 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: clip;
   white-space: nowrap;
   cursor: grab;
   touch-action: none;
+}
+/* A bar's name stays in view while the bar runs under the names pane: it sticks at the pane's edge. The bar and its
+   buttons clip rather than hide what overflows, which would make each of them the scroller the name sticks to. */
+.db-timeline-label {
+  position: sticky;
+  left: calc(var(--timeline-inset, 0px) + 6px);
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
 .db-timeline-edge {
   width: 9px;
@@ -779,8 +797,7 @@
     padding: 0 8px;
     text-align: left;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow: clip;
   }
 }
 .db-linked-view {
