@@ -223,17 +223,23 @@ fn a_request_goes_out_as_fetch_sends_it_and_its_answer_comes_back_whole() {
 }
 
 #[test]
-fn a_redirect_comes_back_as_it_is() {
-    let (port, server) = serve(
-        b"HTTP/1.1 302 Found\r\nlocation: https://accounts.google.com/ServiceLogin\r\ncontent-length: 0\r\n\r\n"
-            .to_vec(),
-        Duration::ZERO,
-    );
-    let request = Request::new("GET", &format!("https://preview.example:{port}/spreadsheets/d/x/htmlview"), SECOND);
-    let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
-    assert!(answer.is_redirect());
-    assert_eq!(answer.header("location").as_deref(), Some("https://accounts.google.com/ServiceLogin"));
-    server.join().unwrap();
+fn redirects_return_from_the_headers_even_when_the_body_is_oversized_or_missing() {
+    let location = "https://accounts.google.com/ServiceLogin";
+    for (status, body) in [(301, "bad"), (302, ""), (303, "bad"), (307, ""), (308, "bad")] {
+        let (port, server) = serve(
+            format!("HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 3\r\n\r\n{body}")
+                .into_bytes(),
+            Duration::ZERO,
+        );
+        let request =
+            Request::new("GET", &format!("https://preview.example:{port}/spreadsheets/d/x/htmlview"), SECOND).limit(1);
+        let answer = sent(&request, port, trusting_the_test_ca()).unwrap();
+        assert_eq!(answer.status, status);
+        assert!(answer.is_redirect());
+        assert_eq!(answer.header("location").as_deref(), Some(location));
+        assert!(answer.body.is_empty());
+        server.join().unwrap();
+    }
 }
 
 #[test]

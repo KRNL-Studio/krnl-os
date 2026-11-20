@@ -24,12 +24,11 @@
 //! }
 //! ```
 //!
-//! One request is one exchange: nothing follows a redirect. A 301, 302, 303, 307 or 308 comes back
-//! as it is (`Response::is_redirect`, with its `location` header), which is what `redirect: 'manual'`
-//! gives. A port of `redirect: 'error'` treats such an answer as a failed request; a port of a fetch
-//! that follows redirects (fetch's default) follows them itself. The timeout runs from the first
-//! connection attempt to the body's last byte, as an `AbortSignal` passed to `fetch` covers reading
-//! the body too. Only `https:` URLs are sent. `send` blocks: call it from an action's thread
+//! One request is one exchange: a 301, 302, 303, 307 or 308 comes back as soon as its headers arrive
+//! (`Response::is_redirect`, with its `location` header). A port of `redirect: 'error'` treats such
+//! an answer as a failed request. A caller that follows redirects makes a new request for each hop.
+//! The timeout covers connection, headers, and any body the client reads. Only `https:` URLs are
+//! sent. `send` blocks: call it from an action's thread
 //! (actions and jobs run outside any async runtime's tasks), never from async code.
 //!
 //! # Reading configuration
@@ -201,7 +200,7 @@ impl Request {
     }
 }
 
-/// One answer, read whole.
+/// One answer. Redirects carry their status and headers, with an empty body.
 #[derive(Clone)]
 pub struct Response {
     pub status: u16,
@@ -396,7 +395,7 @@ async fn connect(url: &Url) -> Result<TcpStream, Failure> {
     TcpStream::connect((host.as_str(), port)).await.map_err(failed)
 }
 
-/// TLS over `tcp`, the request, and its answer read whole.
+/// TLS over `tcp`, the request, and its answer.
 async fn exchange(tcp: TcpStream, url: &Url, request: &Request, tls: &TlsConnector) -> Result<Response, Failure> {
     let host = url.host_str().unwrap_or_default();
     // Node matches the certificate's name without a final dot (tls.js `checkServerIdentity`).
@@ -414,16 +413,19 @@ async fn exchange(tcp: TcpStream, url: &Url, request: &Request, tls: &TlsConnect
         .iter()
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|&b| b as char).collect()))
         .collect();
+    let mut answer = Response { status, headers, body: Vec::new() };
+    if answer.is_redirect() {
+        return Ok(answer);
+    }
     let mut body = response.into_body();
-    let mut kept = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(failed)?.into_data() else { continue };
-        if kept.len() + data.len() > request.limit {
+        if answer.body.len() + data.len() > request.limit {
             return Err(Failure::TooLarge);
         }
-        kept.extend_from_slice(&data);
+        answer.body.extend_from_slice(&data);
     }
-    Ok(Response { status, headers, body: kept })
+    Ok(answer)
 }
 
 /// The request as it goes on the wire: Host, the caller's headers, fetch's defaults for those the
