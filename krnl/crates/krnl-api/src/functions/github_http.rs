@@ -10,6 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use krnl_core::{AppError, AppResult};
 use krnl_store::Write;
 use serde_json::{json, Value};
@@ -43,6 +44,8 @@ pub(crate) const WEBHOOK_PATH: &str = "/api/github/webhook";
 const INSTALLATION_PAGES: u32 = 5;
 /// TS: http.ts:235 `per_page=100`
 const PER_PAGE: usize = 100;
+/// Vercel Functions reject request bodies above 4.5 MB before the TypeScript handler runs.
+const WEBHOOK_MAX_BYTES: usize = 4_500_000;
 
 /// Where to send someone to install the App on a GitHub account, carrying who they are.
 // TS: github.ts:167-183 (connectUrl)
@@ -210,7 +213,7 @@ fn connect(app: &App, c: &GitHubConfig, state: &Sent, installation_id: f64, code
     Ok("connected")
 }
 
-/// GitHub webhooks for the App. Nothing is read before the signature checks out.
+/// GitHub webhooks for the App. The bounded request text is read to verify the signature before parsing JSON.
 // TS: http.ts:258-281
 async fn webhook(app: Arc<App>, req: Request) -> Response {
     let Some(secret) = app.outbound.env("GITHUB_WEBHOOK_SECRET").filter(|s| !s.is_empty()) else {
@@ -219,8 +222,11 @@ async fn webhook(app: Arc<App>, req: Request) -> Response {
     let headers = req.headers().clone();
     // `await req.text()`, which today's server reads once to hand the route a body and the route reads again:
     // UTF-8, less a byte order mark each time.
-    let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
-        Ok(bytes) => bytes,
+    let bytes = match Limited::new(req.into_body(), WEBHOOK_MAX_BYTES).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "FUNCTION_PAYLOAD_TOO_LARGE").into_response();
+        }
         Err(e) => return server_error(e),
     };
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes[..]);
