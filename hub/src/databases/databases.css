@@ -645,14 +645,6 @@
   }
 }
 
-.db-embed-controls {
-  opacity: 0;
-  transition: opacity 120ms;
-}
-.db-linked-view:hover .db-embed-controls,
-.db-linked-view:focus-within .db-embed-controls {
-  opacity: 1;
-}
 .db-row-title {
   font-size: 28px;
   padding: 12px 0;
@@ -716,9 +708,6 @@
   }
   .db-grid .db-subitem-toggle > span {
     width: 44px;
-  }
-  .db-embed-controls {
-    opacity: 1;
   }
   /* Card fields keep 32 pixel targets: still easy to tap, and a board card stays shorter than the screen. */
   .db-fields button,
@@ -797,18 +786,27 @@
 .db-linked-view {
   position: relative;
 }
+/* A linked view's tools (Filter, Sort, Group, Search) are a line of their own under its header. Laid over the header,
+   they covered the database's name and New, and a touch screen never showed them. */
 .db-linked-view .db-embed-controls {
-  position: absolute;
-  right: 12px;
-  top: 8px;
+  margin: 12px 0 8px;
 }
-@media (max-width: 639px) {
-  .db-linked-view .db-embed-controls {
-    position: relative;
-    right: auto;
-    top: auto;
-    margin-bottom: 8px;
-  }
+/* A linked view lives inside the editor, which puts every icon back to its drawn 24 px (BlockNote's
+   `.bn-shadcn svg:not([class*=size-]) { width: revert }`). Its icons keep the sizes they have on the database page: a
+   Button's from its size (in the utilities layer, so revert-layer finds it), and the others from their own rules,
+   repeated here at the editor's weight. */
+.bn-shadcn .db-linked-view .group\/button svg:not([class*='size-']) {
+  width: revert-layer;
+  height: revert-layer;
+}
+.bn-shadcn .db-linked-view .db-linked-title svg {
+  width: 13px;
+  height: 13px;
+}
+.bn-shadcn .db-linked-view .db-search-field > svg,
+.bn-shadcn .db-linked-view svg.db-header-icon {
+  width: 14px;
+  height: 14px;
 }
 @media (max-width: 639px) {
   .db-row-body .db-row-title {
