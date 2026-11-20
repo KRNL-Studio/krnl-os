@@ -130,7 +130,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await shot(`settings-archive${tag}`);
   await main.getByRole('button', { name: 'Delete Spare forever' }).click();
   await dialog.getByText('Keep its docs, databases and boards').waitFor();
-  await dialog.getByLabel('Move them to').selectOption({ label: 'Plans' });
+  await dialog.getByLabel('Move them to').click();
+  await page.getByRole('option', { name: 'Plans' }).click();
   await shot(`delete-project-move${tag}`);
   await dialog.getByRole('button', { name: 'Move them' }).click();
   for (let i = 0; i < 50; i++) {

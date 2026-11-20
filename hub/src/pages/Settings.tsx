@@ -15,7 +15,8 @@ import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { NativeSelect } from '@/components/NativeSelect';
+import { ChoiceSelect } from '@/components/ChoiceSelect';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { SelectionDock } from '@/components/SelectionBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { PageHeader } from '@/shell/PageHeader';
@@ -37,6 +38,7 @@ import { reveal } from '@/lib/reveal';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 import { Card } from '@/components/ui/card';
+import { SettingsSection as Section } from '@/pages/SettingsSection';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -98,16 +100,6 @@ export function Settings() {
   );
 }
 
-function Section({ title, children, desc }: { title: string; desc?: string; children: React.ReactNode }) {
-  return (
-    <div className="mb-10">
-      <h2 className="text-md font-semibold">{title}</h2>
-      {desc && <p className="mt-1 text-base text-muted-foreground">{desc}</p>}
-      <div className="mt-4">{children}</div>
-    </div>
-  );
-}
-
 function General() {
   const w = useWorkspace();
   const update = useMutation(api.workspaces.update);
@@ -125,20 +117,24 @@ function General() {
   return (
     <>
       <Section title="Your name" desc="How people and agents see you in every workspace.">
-        <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => rename({ name: myName })); }}>
-          <Label htmlFor="my-name" className="sr-only">Your name</Label>
-          <Input id="my-name" value={myName} onChange={(e) => setMyName(e.target.value)} />
-          <Button type="submit" variant="outline" disabled={!myName.trim() || myName === w.me.name}>Save</Button>
-        </form>
+        <Card variant="padded">
+          <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => rename({ name: myName })); }}>
+            <Label htmlFor="my-name" className="sr-only">Your name</Label>
+            <Input id="my-name" value={myName} onChange={(e) => setMyName(e.target.value)} />
+            <Button type="submit" variant="outline" disabled={!myName.trim() || myName === w.me.name}>Save</Button>
+          </form>
+        </Card>
       </Section>
       <Appearance />
       {isAdmin(w) && (
         <Section title="Workspace name">
-          <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => update({ workspaceId: w.workspace._id, name })); }}>
-            <Label htmlFor="ws-name" className="sr-only">Workspace name</Label>
-            <Input id="ws-name" value={name} onChange={(e) => setName(e.target.value)} />
-            <Button type="submit" variant="outline" disabled={!name.trim() || name === w.workspace.name}>Save</Button>
-          </form>
+          <Card variant="padded">
+            <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => update({ workspaceId: w.workspace._id, name })); }}>
+              <Label htmlFor="ws-name" className="sr-only">Workspace name</Label>
+              <Input id="ws-name" value={name} onChange={(e) => setName(e.target.value)} />
+              <Button type="submit" variant="outline" disabled={!name.trim() || name === w.workspace.name}>Save</Button>
+            </form>
+          </Card>
         </Section>
       )}
       {isAdmin(w) && <AgentTriage />}
@@ -157,14 +153,14 @@ function AgentTriage() {
       title="Triage"
       desc="When this is on, an issue an agent files with no assignee waits in Triage until a person accepts, closes or declines it, and other agents can't move it. When it's off (the default), agents' issues go straight to the board and any agent can move an issue out of Triage."
     >
-      <div className="flex items-center gap-3">
+      <Card variant="padded" className="flex items-center gap-3">
         <Switch
           id="agent-triage"
           checked={w.workspace.agentTriage === true}
           onCheckedChange={(on) => void set({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))}
         />
         <Label htmlFor="agent-triage">Require a person to accept agents' issues</Label>
-      </div>
+      </Card>
     </Section>
   );
 }
@@ -217,15 +213,17 @@ function Appearance() {
   const { theme, setTheme } = useTheme();
   return (
     <Section title="Appearance" desc="Kept on this device, so each of your devices can differ.">
-      <RadioGroup value={theme ?? 'system'} onValueChange={(next) => setTheme(String(next))} aria-label="Appearance" className="grid max-w-md gap-1">
-        {THEMES.map(({ key, label, icon: Icon }) => (
-          <label key={key} className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted/60">
-            <RadioGroupItem value={key} aria-label={label} />
-            <Icon className="size-4 text-muted-foreground" aria-hidden />
-            <span>{label}</span>
-          </label>
-        ))}
-      </RadioGroup>
+      <Card className="p-1.5">
+        <RadioGroup value={theme ?? 'system'} onValueChange={(next) => setTheme(String(next))} aria-label="Appearance" className="grid gap-0.5">
+          {THEMES.map(({ key, label, icon: Icon }) => (
+            <label key={key} className="flex min-h-9 cursor-pointer items-center gap-3 rounded-lg px-2.5 text-base hover:bg-muted">
+              <RadioGroupItem value={key} aria-label={label} />
+              <Icon className="size-4 text-muted-foreground" aria-hidden />
+              <span>{label}</span>
+            </label>
+          ))}
+        </RadioGroup>
+      </Card>
     </Section>
   );
 }
@@ -259,7 +257,7 @@ function Members() {
         <MemberList rows={humans} onEdit={admin ? setEditing : undefined} ticks={ticks(humans)} />
       </Section>
       <Section title="Agents" desc="Agents are members too: they can be mentioned, assigned issues and given access like anyone else.">
-        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} ticks={ticks(agents)} /> : <p className="text-base text-muted-foreground">No agents yet.</p>}
+        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} ticks={ticks(agents)} /> : <Card variant="padded" className="text-base text-muted-foreground">No agents yet.</Card>}
       </Section>
       {admin && <MembersBar chosen={(rows ?? []).filter((r) => checked.has(r.member._id))} onClear={clear} />}
       {editing && <AccessDialog row={editing} onClose={() => setEditing(null)} />}
@@ -451,12 +449,13 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           <div className={isAgent ? 'hidden' : 'flex items-center justify-between gap-3'}>
             <Label htmlFor="member-role">Role</Label>
             <div className="flex items-center gap-2">
-              <NativeSelect
+              <ChoiceSelect
                 id="member-role"
+                label="Role"
                 className="w-40"
                 value={role}
                 onChange={(v) => setRoleState(v as typeof role)}
-                options={[
+                choices={[
                   ...(w.me.role === 'owner' ? [{ value: 'owner', label: 'Owner' }] : []),
                   { value: 'admin', label: 'Admin' },
                   { value: 'member', label: 'Member' },
@@ -483,15 +482,16 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           {row.workspaceKey ? null : elevated ? (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
-            <Card variant="padded" className="space-y-4">
+            <div className="space-y-4 border-t pt-5">
               <div className="flex items-center justify-between gap-3">
                 <Label htmlFor="member-room">Room</Label>
-                <NativeSelect
+                <ChoiceSelect
                   id="member-room"
+                  label="Room"
                   className="w-56"
                   value={room}
                   onChange={pickRoom}
-                  options={[
+                  choices={[
                     { value: 'workspace', label: 'Whole workspace' },
                     ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name })),
                   ]}
@@ -515,7 +515,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
                   <Button size="sm" variant="outline" onClick={() => setPerms(PRESETS[1].perms)}>Give access</Button>
                 </div>
               )}
-            </Card>
+            </div>
           )}
         </div>
         <DialogFooter className="sm:justify-between">
@@ -568,32 +568,67 @@ function Codes() {
   const [invite, setInvite] = useState(false);
   const now = Date.now();
   return (
-    <Section title="Room codes" desc="Anyone who enters a live code joins that room with its access. Revoke a code to close it; people already in stay in.">
-      <Button size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
-        <Plus /> New code
-      </Button>
-      <Card render={<ul />} variant="list" className="animate-rise mt-4">
-        {codes?.map((c) => {
-          const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
-          return (
-            <li key={c._id} className={cn('flex flex-wrap items-center gap-3 px-3 py-2.5', dead && 'opacity-60')}>
-              <code className="font-mono text-base font-semibold tracking-widest">{c.display}</code>
-              <span className="min-w-0 flex-1 text-base">
-                {c.projectName ?? 'Whole workspace'}
-                <span className="text-muted-foreground"> · {describePerms(c.perms)} · used {c.uses}{c.maxUses ? `/${c.maxUses}` : ''}</span>
-                <span className="block text-xs text-muted-foreground">
-                  {c.revoked ? 'Revoked' : c.expiresAt ? (c.expiresAt < now ? 'Expired' : `Expires ${formatDistanceToNowStrict(c.expiresAt, { addSuffix: true })}`) : 'Never expires'}
-                </span>
-              </span>
-              {!dead && (
-                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', `code ${c.display}`)} onClick={() => void revoke({ codeId: c._id }).then(() => toast.success('Code revoked'), (e) => toast.error(errorText(e)))}>
-                  Revoke
-                </Button>
-              )}
-            </li>
-          );
-        })}
-        {codes && !codes.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No codes yet.</li>}
+    <Section
+      title="Room codes"
+      desc="Anyone who enters a live code joins that room with its access. Revoke a code to close it; people already in stay in."
+      action={
+        <Button size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
+          <Plus /> New code
+        </Button>
+      }
+    >
+      <Card className="animate-rise @container overflow-hidden">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Code</TableHead>
+              <TableHead className="@max-xl:hidden">Room</TableHead>
+              <TableHead className="@max-xl:hidden">Access</TableHead>
+              <TableHead className="text-right @max-xl:hidden">Used</TableHead>
+              <TableHead className="@max-xl:hidden">Expires</TableHead>
+              <TableHead>
+                <span className="sr-only">Revoke</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {codes?.map((c) => {
+              const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
+              const room = c.projectName ?? 'Whole workspace';
+              const used = `${c.uses}${c.maxUses ? `/${c.maxUses}` : ''}`;
+              const ends = c.revoked ? 'Revoked' : c.expiresAt ? (c.expiresAt < now ? 'Expired' : `Expires ${formatDistanceToNowStrict(c.expiresAt, { addSuffix: true })}`) : 'Never expires';
+              return (
+                <TableRow key={c._id} className={cn(dead && 'text-muted-foreground')}>
+                  <TableCell className="py-2">
+                    <code className="font-mono text-sm font-semibold tracking-widest">{c.display}</code>
+                    {/* A narrow page has no room for the columns, so the row says them in one line. */}
+                    <span className="block text-xs text-muted-foreground @xl:hidden">
+                      {room} · {describePerms(c.perms)} · used {used} · {ends}
+                    </span>
+                  </TableCell>
+                  <TableCell className="@max-xl:hidden">{room}</TableCell>
+                  <TableCell className="text-muted-foreground @max-xl:hidden">{describePerms(c.perms)}</TableCell>
+                  <TableCell className="text-right @max-xl:hidden">{used}</TableCell>
+                  <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{ends}</TableCell>
+                  <TableCell className="w-0 text-right">
+                    {!dead && (
+                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', `code ${c.display}`)} onClick={() => void revoke({ codeId: c._id }).then(() => toast.success('Code revoked'), (e) => toast.error(errorText(e)))}>
+                        Revoke
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            {codes && !codes.length && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={6} className="py-6 text-center text-muted-foreground">
+                  No codes yet.
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
       </Card>
       <InviteDialog open={invite} onOpenChange={setInvite} />
     </Section>
@@ -610,7 +645,9 @@ function Exports() {
           title="Export workspace"
           desc="A ZIP of this workspace: a JSON file for every table, Markdown for pages, issues and channels, and the attached files. It holds what you can open in the app and no keys or other secrets. Your browser builds the file; nothing is kept on our servers."
         >
-          <ExportCard target={{ scope: 'workspace', workspaceId: w.workspace._id }} action="Export workspace" />
+          <Card variant="padded">
+            <ExportCard target={{ scope: 'workspace', workspaceId: w.workspace._id }} action="Export workspace" />
+          </Card>
         </Section>
       )}
       {userId && (
@@ -618,7 +655,9 @@ function Exports() {
           title="Export my data"
           desc="A ZIP of your profile, your places in workspaces, your History, and the messages and comments you wrote where you can still read them."
         >
-          <ExportCard target={{ scope: 'personal', userId }} action="Export my data" />
+          <Card variant="padded">
+            <ExportCard target={{ scope: 'personal', userId }} action="Export my data" />
+          </Card>
         </Section>
       )}
     </>
@@ -695,33 +734,75 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
   );
 }
 
+/** The tick box column of a keys table: empty for a revoked key, which has nothing left to do. */
+function TickCell({ ticks, id, name, live }: { ticks: Ticks; id: string; name: string; live: boolean }) {
+  return <TableCell className="w-0 pr-0">{live ? <Tick ticks={ticks} id={id} name={name} /> : <span className="block w-4" aria-hidden />}</TableCell>;
+}
+
+/** A key's name and the last characters of its secret, the way a person tells two keys apart. */
+function KeyName({ name, hint }: { name: string; hint: string }) {
+  return (
+    <span className="block font-medium">
+      {name} <span className="font-mono text-xs font-normal text-muted-foreground">…{hint}</span>
+    </span>
+  );
+}
+
 function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.list> | undefined; ticks: Ticks }) {
   const revoke = useMutation(api.keys.revoke);
   return (
-    <>
-      <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
-        <Card render={<ul />} variant="list" className="animate-rise" data-selecting={ticks.checked.size > 0 || undefined}>
-          {keys?.map((k) => (
-            <li key={k._id} data-select-row className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60', ticks.checked.has(k._id) && 'bg-accent')}>
-              {k.revoked ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={k._id} name={k.label} />}
-              <span className="min-w-0 flex-1">
-                <span className="block text-base font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
-                <span className="block text-xs text-muted-foreground">
-                  {k.revoked ? 'Revoked' : k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used'}
-                  {k.agents.length ? ` · ${k.agents.join(', ')}` : ''}
-                </span>
-              </span>
-              {!k.revoked && (
-                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.label)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
-                  Revoke
-                </Button>
-              )}
-            </li>
-          ))}
-          {keys && !keys.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No device keys. Agents → Connect a device makes one.</li>}
-        </Card>
-      </Section>
-    </>
+    <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
+      <Card className="animate-rise @container overflow-hidden" data-selecting={ticks.checked.size > 0 || undefined}>
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-0 pr-0">
+                <span className="sr-only">Select</span>
+              </TableHead>
+              <TableHead>Device</TableHead>
+              <TableHead className="@max-xl:hidden">Last used</TableHead>
+              <TableHead className="@max-xl:hidden">Agents</TableHead>
+              <TableHead>
+                <span className="sr-only">Revoke</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {keys?.map((k) => {
+              const used = k.revoked ? 'Revoked' : k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used';
+              return (
+                <TableRow key={k._id} data-select-row data-state={ticks.checked.has(k._id) ? 'selected' : undefined} className={cn(k.revoked && 'text-muted-foreground')}>
+                  <TickCell ticks={ticks} id={k._id} name={k.label} live={!k.revoked} />
+                  <TableCell className="py-2">
+                    <KeyName name={k.label} hint={k.hint} />
+                    <span className="block text-xs text-muted-foreground @xl:hidden">
+                      {used}
+                      {k.agents.length ? ` · ${k.agents.join(', ')}` : ''}
+                    </span>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{used}</TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground @max-xl:hidden">{k.agents.join(', ')}</TableCell>
+                  <TableCell className="w-0 text-right">
+                    {!k.revoked && (
+                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.label)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
+                        Revoke
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            {keys && !keys.length && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={5} className="py-6 text-center text-muted-foreground">
+                  No device keys. Agents → Connect a device makes one.
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </Card>
+    </Section>
   );
 }
 
@@ -734,36 +815,66 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
     <Section
       title="Workspace API keys"
       desc="A key for one agent that runs off any device, such as a bot or a script. It reaches only the projects you choose, read only or read and write, and stops on the day it expires, a year at most. It makes no owner's decisions and starts no runs."
+      action={
+        <Button size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
+          <Plus /> New key
+        </Button>
+      }
     >
-      <Button size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
-        <Plus /> New key
-      </Button>
-      <Card render={<ul />} variant="list" className="animate-rise mt-4" data-selecting={ticks.checked.size > 0 || undefined}>
-        {keys?.map((k) => {
-          const expired = k.expiresAt <= now;
-          return (
-            <li key={k._id} data-select-row className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', (k.revoked || expired) && 'opacity-60', ticks.checked.has(k._id) && 'bg-accent')}>
-              {k.revoked ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={k._id} name={k.name} />}
-              <span className="min-w-0 flex-1">
-                <span className="block text-base font-medium">{k.name} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
-                <span className="block text-xs text-muted-foreground">
-                  {k.level === 'read' ? 'Read only' : 'Read and write'} in {k.projects.map((p) => p.name).join(', ') || 'no project left'}
-                </span>
-                <span className="block text-xs text-muted-foreground">
-                  {k.revoked ? 'Revoked' : `${expired ? 'Expired' : 'Expires'} on ${keyDay(k.expiresAt)}`}
-                  {' · '}
-                  {k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used'}
-                </span>
-              </span>
-              {!k.revoked && (
-                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.name)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
-                  Revoke
-                </Button>
-              )}
-            </li>
-          );
-        })}
-        {keys && !keys.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No workspace API keys.</li>}
+      <Card className="animate-rise @container overflow-hidden" data-selecting={ticks.checked.size > 0 || undefined}>
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-0 pr-0">
+                <span className="sr-only">Select</span>
+              </TableHead>
+              <TableHead>Agent</TableHead>
+              <TableHead className="@max-xl:hidden">Access</TableHead>
+              <TableHead className="@max-xl:hidden">Expires</TableHead>
+              <TableHead className="@max-xl:hidden">Last used</TableHead>
+              <TableHead>
+                <span className="sr-only">Revoke</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {keys?.map((k) => {
+              const expired = k.expiresAt <= now;
+              const reach = `${k.level === 'read' ? 'Read only' : 'Read and write'} in ${k.projects.map((p) => p.name).join(', ') || 'no project left'}`;
+              const ends = k.revoked ? 'Revoked' : `${expired ? 'Expired' : 'Expires'} on ${keyDay(k.expiresAt)}`;
+              const used = k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used';
+              return (
+                <TableRow key={k._id} data-select-row data-state={ticks.checked.has(k._id) ? 'selected' : undefined} className={cn((k.revoked || expired) && 'text-muted-foreground')}>
+                  <TickCell ticks={ticks} id={k._id} name={k.name} live={!k.revoked} />
+                  <TableCell className="py-2">
+                    <KeyName name={k.name} hint={k.hint} />
+                    <span className="block text-xs text-muted-foreground @xl:hidden">{reach}</span>
+                    <span className="block text-xs text-muted-foreground @xl:hidden">
+                      {ends} · {used}
+                    </span>
+                  </TableCell>
+                  <TableCell className="@max-xl:hidden">{reach}</TableCell>
+                  <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{ends}</TableCell>
+                  <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{used}</TableCell>
+                  <TableCell className="w-0 text-right">
+                    {!k.revoked && (
+                      <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.name)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
+                        Revoke
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            {keys && !keys.length && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={6} className="py-6 text-center text-muted-foreground">
+                  No workspace API keys.
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
       </Card>
       {making && <NewWorkspaceKey onClose={() => setMaking(false)} />}
     </Section>
@@ -859,12 +970,13 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
             </fieldset>
             <div className="flex items-center justify-between gap-3">
               <Label htmlFor="key-days">Expires after</Label>
-              <NativeSelect
+              <ChoiceSelect
                 id="key-days"
+                label="Expires after"
                 className="w-40"
                 value={days}
                 onChange={setDays}
-                options={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
+                choices={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
               />
             </div>
           </div>

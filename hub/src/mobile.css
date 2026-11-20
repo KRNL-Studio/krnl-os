@@ -227,9 +227,6 @@
   .member-list-role { display: none; }
   .member-role-inline { display: inline; }
   .history-list-row { min-height: 64px; display: flex; align-items: center; padding-block: 8px; }
-  .device-list-row { min-height: 64px; flex-wrap: nowrap; gap: 8px; padding-block: 8px; }
-  .device-list-row > span > span:first-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 18px; overflow-wrap: anywhere; }
-  .device-list-row > span > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
 
   .bn-container, .bn-block-group, .bn-block-outer, .bn-block, .bn-block-content { min-width: 0; max-width: 100%; }
   .bn-container .bn-editor { padding-inline: 12px; }

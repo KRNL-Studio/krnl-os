@@ -7,10 +7,12 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { PageHeader } from '@/shell/PageHeader';
+import { SettingsSection } from '@/pages/SettingsSection';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -60,7 +62,9 @@ export function RulesEditor({
     return (
       <div className="space-y-2">
         {rules.text ? (
-          <p className="rounded-lg border bg-muted/30 px-3 py-2.5 text-base whitespace-pre-wrap">{rules.text}</p>
+          <Card render={<p />} variant="padded" className="text-base whitespace-pre-wrap">
+            {rules.text}
+          </Card>
         ) : (
           <p className="text-base text-muted-foreground">No working rules yet.</p>
         )}
@@ -240,7 +244,8 @@ function ReviewRulesEditor({ workspaceId, projectId }: { workspaceId: Id<'worksp
               Discard
             </Button>
           )}
-          <Button type="submit" size="sm" disabled={!dirty || busy || !roundsOk || kinds.length > BLOCKING_MAX}>
+          {/* The rules' Save is the page's one main button, so this one is outline. */}
+          <Button type="submit" variant="outline" size="sm" disabled={!dirty || busy || !roundsOk || kinds.length > BLOCKING_MAX}>
             {busy ? 'Saving…' : 'Save'}
           </Button>
         </div>
@@ -259,28 +264,18 @@ export function WorkspaceRules() {
   const base = `/w/${w.workspace._id}`;
   return (
     <>
-      <div className="mb-10">
-        <h2 className="text-md font-semibold">Workspace rules</h2>
-        <p className="mt-1 text-base text-muted-foreground">
-          How agents should work anywhere in {w.workspace.name}. {ABOUT}
-        </p>
-        <div className="mt-4">
-          <RulesEditor workspaceId={w.workspace._id} label="Workspace rules" />
-        </div>
-      </div>
+      <SettingsSection title="Workspace rules" desc={`How agents should work anywhere in ${w.workspace.name}. ${ABOUT}`}>
+        <RulesEditor workspaceId={w.workspace._id} label="Workspace rules" />
+      </SettingsSection>
       {projects.length > 0 && (
-        <div className="mb-10">
-          <h2 className="text-md font-semibold">Project rules</h2>
-          <p className="mt-1 text-base text-muted-foreground">
-            Each project adds its own, for the agents working on its issues.
-          </p>
-          <ul className="mt-4 divide-y rounded-lg border">
+        <SettingsSection title="Project rules" desc="Each project adds its own, for the agents working on its issues.">
+          <Card render={<ul />} variant="list">
             {projects.map(({ project }) => (
               <li key={project._id}>
                 <Link
                   to={`${base}/p/${project._id}/rules`}
                   aria-label={`Working rules for ${project.name}`}
-                  className="flex items-center gap-2 px-3 py-2.5 text-base hover:bg-muted/60"
+                  className="flex items-center gap-2 px-3 py-2.5 text-base hover:bg-muted"
                 >
                   <span className="min-w-0 flex-1 truncate">{project.name}</span>
                   <span className="font-mono text-xs text-muted-foreground">{project.key}</span>
@@ -288,8 +283,8 @@ export function WorkspaceRules() {
                 </Link>
               </li>
             ))}
-          </ul>
-        </div>
+          </Card>
+        </SettingsSection>
       )}
     </>
   );

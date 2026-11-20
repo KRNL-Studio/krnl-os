@@ -16,7 +16,8 @@ export default async ({ page, url, state, settle, shot }) => {
   await form.getByLabel('Agent name').fill(name);
   await form.getByRole('checkbox', { name: 'Launch' }).click();
   await form.getByRole('radio', { name: 'Read only' }).click();
-  await form.getByLabel('Expires after').selectOption('7');
+  await form.getByLabel('Expires after').click();
+  await page.getByRole('option', { name: '7 days' }).click();
   await shot('workspace-key-form');
   await form.getByRole('button', { name: 'Make key' }).click();
 
@@ -26,9 +27,10 @@ export default async ({ page, url, state, settle, shot }) => {
   if (!/^atlas_[A-Za-z0-9_-]{40,}$/.test(key)) throw new Error('No key was shown');
   await shot('workspace-key-shown');
   await page.getByRole('button', { name: 'Done' }).click();
-  const row = page.getByRole('listitem').filter({ hasText: name });
-  await row.getByText('Read only in Launch').waitFor();
-  await row.getByText(/Expires on \d{1,2} \w+ \d{4} · Never used/).waitFor();
+  const row = page.getByRole('row').filter({ hasText: name });
+  await row.getByRole('cell', { name: 'Read only in Launch' }).waitFor();
+  await row.getByRole('cell', { name: /^Expires on \d{1,2} \w+ \d{4}$/ }).waitFor();
+  await row.getByRole('cell', { name: 'Never used' }).waitFor();
   if ((await page.content()).includes(key)) throw new Error('The key is still on the page after Done');
   await shot('workspace-key-listed');
 
@@ -58,7 +60,7 @@ export default async ({ page, url, state, settle, shot }) => {
   await page.goto(settings('agents'));
   await settle();
   await page.getByRole('button', { name: `Revoke: ${name}` }).click();
-  await page.getByRole('listitem').filter({ hasText: name }).getByText(/^Revoked/).waitFor();
+  await page.getByRole('row').filter({ hasText: name }).getByRole('cell', { name: 'Revoked' }).waitFor();
   const after = await agent('issues', { project: 'Launch' });
   if (after.status !== 401) throw new Error(`After revoking: ${JSON.stringify(after)}`);
   await shot('workspace-key-revoked');
