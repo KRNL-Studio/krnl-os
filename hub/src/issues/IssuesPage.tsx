@@ -217,13 +217,13 @@ export function IssuesPage() {
       ) : view === 'queue' ? (
         <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} top={noticesInside && notices} />
       ) : !rows.length && filtering ? (
-        <Empty title="No issues match" action={<Button variant="outline" onClick={bar.clearFilters}>Clear filters</Button>}>
+        <Empty title="No issues match" action={{ label: 'Clear filters', onClick: bar.clearFilters }}>
           Nothing in this project fits the filters you have chosen.
         </Empty>
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"
-          action={data.canEdit && <Button aria-haspopup="dialog" onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
+          action={data.canEdit && { label: <><Plus /> Create the first one</>, 'aria-haspopup': 'dialog', onClick: () => setCreating('todo') }}
         >
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
@@ -323,13 +323,13 @@ function ListView({
         return (
           <section key={s} aria-label={STATUS[s].label}>
             {mobile ? (
-              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
+              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted px-3">
                 <StatusIcon status={s} />
                 <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span></h2>
                 {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => onToggle(s)}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
               </div>
             ) : (
-              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
+              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted px-4">
                 <button
                   type="button"
                   className="flex items-center gap-2 text-sm font-medium"

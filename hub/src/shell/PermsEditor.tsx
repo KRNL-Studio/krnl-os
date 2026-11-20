@@ -15,7 +15,7 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
         <OptionSelect
           id={`${idPrefix}-preset`}
           aria-label="Access"
-          className="w-48"
+          className="w-56"
           value={preset}
           onChange={(k) => {
             const p = PRESETS.find((x) => x.key === k);
