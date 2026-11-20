@@ -14,6 +14,7 @@ import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
 import { DatabaseView, type DatabaseData } from '@/databases/DatabasePage';
 import { Button } from '@/components/ui/button';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import '@/databases/record.css';
 
@@ -179,21 +180,18 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
-            <select
-              className="db-cell-input max-md:min-h-11"
+            <OptionSelect
+              className="w-full max-md:min-h-11"
               aria-label="Choose database"
               value={databaseId}
-              onChange={(event) => setDatabaseId(event.target.value)}
-            >
-              <option value="">Choose database</option>
-              {picker
-                ?.filter((item) => item.database.name.toLowerCase().includes(search.toLowerCase()))
-                .map((item) => (
-                  <option key={item.database._id} value={item.database._id}>
-                    {item.database.name}
-                  </option>
-                ))}
-            </select>
+              onChange={setDatabaseId}
+              options={[
+                { value: '', label: 'Choose database' },
+                ...(picker ?? [])
+                  .filter((item) => item.database.name.toLowerCase().includes(search.toLowerCase()))
+                  .map((item) => ({ value: item.database._id, label: item.database.name })),
+              ]}
+            />
             {chosen && (
               <div className="flex flex-wrap gap-2">
                 {chosen.views.map((view) => (
