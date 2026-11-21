@@ -5,6 +5,7 @@
 use krnl_core::AppError;
 use krnl_docs::document::{blocks_node, document_blocks};
 use krnl_docs::guards::{expect_current, joins_session, next_revision, CHANGED};
+use krnl_docs::pm::model::Node;
 use krnl_docs::revisions::{RevisionKind, RevisionMetadata};
 use krnl_docs::yjs::YDoc;
 use serde_json::{json, Value};
@@ -137,4 +138,24 @@ fn a_merge_from_another_device_advances_the_guards_on_this_one() {
     // Receiving the same update again changes nothing, so nothing is recorded twice.
     a.receive(&from_b, "person on B", 7.0);
     assert_eq!((a.revision, a.version), (Some(3), 3));
+}
+
+#[test]
+fn yjs_keeps_a_table_colwidth_change_with_a_trailing_null() {
+    let table = blocks_node(&json!([{
+        "id": "table", "type": "table", "content": {
+            "type": "tableContent", "columnWidths": [120], "rows": [{"cells": ["Cell"]}]
+        }
+    }]))
+    .unwrap();
+    let mut resized = table.to_json();
+    let cell = &mut resized["content"][0]["content"][0]["content"][0]["content"][0]["content"][0];
+    assert_eq!(cell["attrs"]["colwidth"], json!([120]));
+    cell["attrs"]["colwidth"] = json!([120, null]);
+    let resized = Node::from_json(&resized).unwrap();
+
+    let y = YDoc::new(1);
+    y.write(&table, &mut y.read().mapping);
+    y.write(&resized, &mut y.read().mapping);
+    assert_eq!(y.read().doc.to_json(), resized.to_json());
 }

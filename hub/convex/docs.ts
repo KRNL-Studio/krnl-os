@@ -319,6 +319,9 @@ export async function updateDoc(
   }
   // Presentation only: no revision, and review status stands.
   if (font !== undefined) patch.font = font === 'default' ? undefined : font;
+  if ((patch.title !== undefined && patch.title !== doc.title) || (icon !== undefined && patch.icon !== doc.icon)) {
+    patch.metadataVersion = (doc.metadataVersion ?? 0) + 1;
+  }
   await ctx.db.patch('docs', docId, patch);
 }
 
@@ -393,3 +396,12 @@ export const restore = action({
     });
   },
 });
+
+/** Keep the restore guard in step when a database or template renames its page. */
+export async function patchDocTitle(
+  ctx: MutationCtx, id: Id<'docs'>, patch: Partial<Pick<Doc<'docs'>, 'title' | 'archived'>>,
+) {
+  const doc = patch.title === undefined ? null : await ctx.db.get('docs', id);
+  const metadataVersion = doc && doc.title !== patch.title ? (doc.metadataVersion ?? 0) + 1 : undefined;
+  await ctx.db.patch('docs', id, { ...patch, ...(metadataVersion === undefined ? {} : { metadataVersion }) });
+}

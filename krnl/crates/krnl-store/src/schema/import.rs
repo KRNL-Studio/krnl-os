@@ -104,6 +104,16 @@ create table importedFiles (id text primary key, workspaceId text not null, cont
                   on importedRows (workspaceId, (case when json_valid(doc) then json_extract(doc, '$.folderId') end))
                   where (case when json_valid(doc) then json_extract(doc, '$.folderId') end) is not null;",
         },
+        Migration {
+            name: "import/003-kept-work-queue-order",
+            sql: "create index importedRows_work_queue_order on importedRows (tbl, id) where tbl = 'issues.workQueue';",
+        },
+        Migration {
+            name: "import/004-kept-issue-activity-order",
+            sql: "create index importedRows_issue_activity_order on importedRows (
+                    workspaceId, (case when json_valid(doc) then json_extract(doc, '$.issueId') end), created, id
+                  ) where tbl = 'issueActivity';",
+        },
     ],
     indexes: &[],
 };
@@ -146,6 +156,29 @@ mod tests {
             assert!(sql.contains(&format!("({columns}, ({expression}))")), "{sql}");
             assert!(sql.contains(&format!("where ({expression}) is not null")), "{sql}");
         }
+    }
+
+    #[test]
+    fn kept_activity_resumes_in_index_order_without_a_sort() {
+        let store = store("activity-order");
+        store
+            .read(|r| {
+                let sql = format!(
+                    "explain query plan select id, created, doc from importedRows where tbl = 'issueActivity'
+                 and workspaceId = ?1 and {} = ?2 and (created, id) > (?3, ?4)
+                 order by created, id limit 64",
+                    kept_field("issueId")
+                );
+                let mut stmt = r.conn().prepare(&sql)?;
+                let plan = stmt
+                    .query_map(rusqlite::params!["w", "i", 2, "last"], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .join("\n");
+                assert!(plan.contains("USING INDEX importedRows_issue_activity_order"), "{plan}");
+                assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+                Ok(())
+            })
+            .unwrap();
     }
 
     // A lookup of kept rows by a parent, and the check whether a kept file is still claimed, each read one

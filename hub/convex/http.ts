@@ -172,7 +172,9 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     let b: { code?: unknown; device?: unknown; found?: unknown };
     try {
-      b = (await req.json()) ?? {};
+      const text = await readPairBody(req);
+      if (text === null) return json({ error: { code: 'bad_request', message: 'Request body is too large' } }, 413);
+      b = pairJson(text) ?? {};
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
@@ -415,5 +417,48 @@ http.route({
     return json(result.body, result.status, { 'cache-control': 'no-store' });
   }),
 });
+
+const PAIR_BODY_LIMIT = 2 * 1024 * 1024;
+
+async function readPairBody(req: Request): Promise<string | null> {
+  const reader = req.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > PAIR_BODY_LIMIT) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join('');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Apply the native JSON reader's string, nesting and finite number rules to the entire body. */
+function pairJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  let depth = 0;
+  for (const [token] of text.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token.startsWith('"')) {
+      // Each token is a complete JSON string, so overwritten keys and unused values are checked too.
+      if (/[\uD800-\uDFFF]/u.test(JSON.parse(token) as string)) throw new Error('Unpaired JSON surrogate');
+    } else if (token === '{' || token === '[') {
+      if (++depth >= 128) throw new Error('JSON depth limit');
+    } else if (token === '}' || token === ']') {
+      depth--;
+    } else if (!Number.isFinite(Number(token))) throw new Error('JSON number out of range');
+  }
+  return value;
+}
 
 export default http;

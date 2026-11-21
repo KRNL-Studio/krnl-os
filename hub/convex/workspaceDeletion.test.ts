@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import { recordUpload, runDueJobs } from '../server/engine/runtime';
 import { setup, signIn } from '../tests/setup';
 
@@ -182,4 +182,55 @@ test('on the day, every row and file of the workspace goes, and nothing of anyon
   expect((await rowsOf(other)).length).toBeGreaterThan(0);
   expect(await w.priya.query(api.workspaces.get, { workspaceId: other })).not.toBeNull();
   expect(await w.rohit.query(api.users.me, {})).not.toBeNull();
+});
+
+test('workspace and account cancellation expire at the deletion deadline', async () => {
+  const w = await world();
+  await w.signedIn();
+  const { at } = await w.rohit.mutation(api.workspaceDeletion.schedule, { workspaceId: w.ws, confirm: 'Audit Co' });
+  const userId = (await w.priya.query(api.users.me, {}))!._id;
+  await w.t.run(async (ctx) => {
+    const job = await ctx.scheduler.runAt(at, internal.accountDeletion.due, { userId });
+    await ctx.db.patch('users', userId, { deletion: { at, requestedAt: Date.now(), job } });
+  });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(at);
+  const results = await Promise.allSettled([
+    w.rohit.mutation(api.workspaceDeletion.cancel, { workspaceId: w.ws }),
+    w.priya.mutation(api.accountDeletion.cancel, {}),
+  ]);
+  for (const result of results) {
+    expect(result).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('The cancellation period has ended') }) });
+  }
+  expect(await w.t.run(async (ctx) => [
+    (await ctx.db.get('workspaces', w.ws))?.deletion?.at,
+    (await ctx.db.get('users', userId))?.deletion?.at,
+  ])).toEqual([at, at]);
+});
+
+test.each([true, false])('a rolled-back deletion due job retries with backoff (lock clears: %s)', async (clears) => {
+  const w = await world();
+  await w.signedIn();
+  const { at } = await w.rohit.mutation(api.workspaceDeletion.schedule, { workspaceId: w.ws, confirm: 'Audit Co' });
+  const job = (await w.rohit.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.deletion!.job;
+  const readJob = async () => (await sql.unsafe(`select doc from ${w.t.schema}.documents where id = $1`, [job]))[0].doc;
+  await sql.unsafe(`create function ${w.t.schema}.block_delete() returns trigger language plpgsql as $$
+    begin raise exception 'Workspace is busy' using errcode = '55P03'; end $$;
+    create trigger block_delete before delete on ${w.t.schema}.documents
+    for each row when (old.tbl = 'workspaces') execute function ${w.t.schema}.block_delete()`);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(at);
+  for (const [retry, delay] of [60_000, 120_000, 240_000].entries()) {
+    const next = Date.now() + delay;
+    await runDueJobs();
+    expect(await readJob()).toMatchObject({ scheduledTime: next, deletionRetries: retry + 1, state: { kind: 'pending' } });
+    expect(await w.rohit.query(api.workspaces.get, { workspaceId: w.ws })).not.toBeNull();
+    vi.setSystemTime(next - 1);
+    expect(await runDueJobs()).toBe(0);
+    vi.setSystemTime(next);
+  }
+  if (clears) await sql.unsafe(`drop trigger block_delete on ${w.t.schema}.documents`);
+  await runDueJobs();
+  expect(await readJob()).toMatchObject({ state: { kind: clears ? 'success' : 'failed' }, completedTime: Date.now() });
+  expect((await w.rohit.query(api.workspaces.get, { workspaceId: w.ws })) === null).toBe(clears);
 });

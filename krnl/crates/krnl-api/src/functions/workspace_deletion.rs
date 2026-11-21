@@ -139,7 +139,7 @@ struct WorkspaceArgs {
     workspace_id: String,
 }
 
-// TS: hub/convex/workspaceDeletion.ts:89-107. Any current human owner, with no freshness requirement.
+// TS: hub/convex/workspaceDeletion.ts:89-108. Any current human owner, with no freshness requirement.
 fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let WorkspaceArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -147,10 +147,13 @@ fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ws = w
         .get(Table::Workspaces, &workspace_id)?
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("The member's workspace is missing")))?;
-    if !truthy(ws.get("deletion")) {
+    let Some(deletion) = ws.get("deletion").filter(|d| truthy(Some(d))) else {
         return Ok(Value::Null);
+    };
+    if deletion.get("at").and_then(Value::as_f64).is_some_and(|at| at <= now_ms()) {
+        return Err(AppError::app("conflict", "The cancellation period has ended"));
     }
-    scheduler::cancel(w, ws.get("deletion").and_then(|d| d.get("job")).and_then(Value::as_str).unwrap_or_default())?;
+    scheduler::cancel(w, deletion.get("job").and_then(Value::as_str).unwrap_or_default())?;
     w.patch(Table::Workspaces, &workspace_id, fields(json!({ "deletion": null })))?;
     tell_owners(
         w,
@@ -162,7 +165,7 @@ fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-// TS: hub/convex/workspaceDeletion.ts:110-121. Internal jobs recheck cancelled/missing/early state.
+// TS: hub/convex/workspaceDeletion.ts:111-122. Internal jobs recheck cancelled/missing/early state.
 fn due(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let WorkspaceArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -185,7 +188,7 @@ fn due(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Queued and running work has nothing left to report to after its workspace is deleted.
-// TS: hub/convex/workspaceDeletion.ts:123-136
+// TS: hub/convex/workspaceDeletion.ts:124-137
 pub(crate) fn end_runs(w: &Write, workspace_id: &str) -> AppResult<()> {
     let now = js_number(now_ms());
     for status in ["queued", "running"] {

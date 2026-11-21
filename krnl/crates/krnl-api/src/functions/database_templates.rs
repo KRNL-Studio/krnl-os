@@ -15,14 +15,14 @@ use super::database_forms::{forms_of, live_field};
 use super::database_shared::{automatic, field};
 use super::database_values::validate_values;
 use super::databases::{database_for, ensure_page_for, references};
+use super::files_access::rewrite_file_references;
 use super::js::{js_len, js_number, js_slice, js_trim, to_iso_string, truthy};
-use super::knowledge_restore::file_id;
 use super::prosemirror::{commit_prepared_document, initialize_document, live_document, settle_edits};
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{in_workspace, require_member, viewer_for, Level};
 use crate::rpc::{Ctx, Reply};
-use crate::storage::{copy_stored_file, Limits};
+use crate::storage::{copy_stored_file, file_origin, Limits};
 
 pub const FUNCTIONS: Functions = &[
     ("databaseTemplates:list", Run::Query(list)),
@@ -199,7 +199,7 @@ fn copy_body(
     source: &str,
     target: &str,
 ) -> AppResult<(String, HashMap<String, String>)> {
-    let document = live_document(w, source)?.doc;
+    let mut content = live_document(w, source)?.doc.to_json();
     let mut copied = HashMap::new();
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", source);
     let (files, truncated) = take_visible(
@@ -229,38 +229,13 @@ fn copy_body(
         w.insert(Table::DocMedia, media)?;
         copied.insert(old.to_owned(), storage_id);
     }
-    let mut content = document.to_json();
-    remap_file_links(&mut content, &copied);
-    let mut content = content.to_string();
-    // TS: databaseTemplates.ts:131-132
-    for (old, copy) in &copied {
-        for prefix in ["atlas://file/", "storageId="] {
-            content = content.replace(&format!("{prefix}{old}"), &format!("{prefix}{copy}"));
-        }
-    }
-    Ok((content, copied))
+    // Signed download URLs are replaced by durable references to the copy.
+    let origin = file_origin(ctx.app);
+    rewrite_file_references(&mut content, &origin, &|id| copied.get(id).map(|copy| format!("atlas://file/{copy}")));
+    Ok((content.to_string(), copied))
 }
 
-// TS: databaseTemplates.ts:124-129 (JSON.stringify replacer)
-fn remap_file_links(value: &mut Value, copied: &HashMap<String, String>) {
-    match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                if matches!(key.as_str(), "url" | "href") {
-                    if let Some(copy) = value.as_str().and_then(file_id).and_then(|id| copied.get(&id)) {
-                        *value = json!(format!("atlas://file/{copy}"));
-                        continue;
-                    }
-                }
-                remap_file_links(value, copied);
-            }
-        }
-        Value::Array(values) => values.iter_mut().for_each(|value| remap_file_links(value, copied)),
-        _ => {}
-    }
-}
-
-/// TS: databaseTemplates.ts:135 copyFileValues
+/// TS: databaseTemplates.ts:129 copyFileValues
 pub(crate) fn copy_file_values(properties: &[Value], values: &Value, copied: &HashMap<String, String>) -> Value {
     let mut out = values.clone();
     for p in properties {
@@ -278,7 +253,7 @@ pub(crate) fn copy_file_values(properties: &[Value], values: &Value, copied: &Ha
     out
 }
 
-/// TS: databaseTemplates.ts:142 copyTemplatePage
+/// TS: databaseTemplates.ts:136 copyTemplatePage
 pub(crate) fn copy_template_page(
     ctx: &Ctx,
     w: &Write,
@@ -302,7 +277,7 @@ pub(crate) fn copy_template_page(
     Ok(copied)
 }
 
-/// TS: databaseTemplates.ts:164 signed
+/// TS: databaseTemplates.ts:158 signed
 fn signed(ctx: &Ctx, r: &Read, database_id: &str, edit: bool) -> AppResult<(Doc, Value)> {
     let database =
         r.get(Table::Databases, database_id)?.ok_or_else(|| AppError::app("not_found", "No such database"))?;
@@ -317,7 +292,7 @@ struct DatabaseArgs {
     database_id: String,
 }
 
-/// TS: databaseTemplates.ts:170 list
+/// TS: databaseTemplates.ts:164 list
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -350,7 +325,7 @@ struct SaveCall {
     template: SaveArgs,
 }
 
-/// TS: databaseTemplates.ts:175 save
+/// TS: databaseTemplates.ts:169 save
 fn save(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let SaveCall { database_id, template: a } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
@@ -361,7 +336,7 @@ fn save(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(save_template_for(ctx, w, &me, &database, a)?))
 }
 
-/// TS: databaseTemplates.ts:190 saveTemplateFor
+/// TS: databaseTemplates.ts:184 saveTemplateFor
 pub(crate) fn save_template_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: SaveArgs) -> AppResult<String> {
     let database_id = database["_id"].as_str().unwrap_or_default();
     database_for(ctx, w, me, database_id, Level::Edit)?;
@@ -400,7 +375,7 @@ pub(crate) fn save_template_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value
         let id = str_of(template, "_id");
         w.patch(Table::DatabaseTemplates, id, fields(json!({ "name": name, "values": a.values })))?;
         if let Some(page) = template.get("pageId").and_then(Value::as_str) {
-            w.patch(Table::Docs, page, fields(json!({ "title": name })))?;
+            super::docs::patch_doc_title(w, page, fields(json!({ "title": name })))?;
         }
         return Ok(id.into());
     }
@@ -454,7 +429,7 @@ struct ConfigureCall {
     template: ConfigureArgs,
 }
 
-/// TS: databaseTemplates.ts:239 configure
+/// TS: databaseTemplates.ts:233 configure
 fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ConfigureCall { database_id, template: a } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
@@ -471,7 +446,7 @@ fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// TS: databaseTemplates.ts:253 configureTemplatesFor
+/// TS: databaseTemplates.ts:247 configureTemplatesFor
 pub(crate) fn configure_templates_for(
     ctx: &Ctx,
     w: &Write,
@@ -514,7 +489,7 @@ struct TemplateArgs {
     template_id: String,
 }
 
-/// TS: databaseTemplates.ts:275 duplicate
+/// TS: databaseTemplates.ts:269 duplicate
 fn duplicate(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: TemplateArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -523,7 +498,7 @@ fn duplicate(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(duplicate_template_for(ctx, w, &me, &database, &a.template_id)?))
 }
 
-/// TS: databaseTemplates.ts:284 duplicateTemplateFor
+/// TS: databaseTemplates.ts:278 duplicateTemplateFor
 pub(crate) fn duplicate_template_for(
     ctx: &Ctx,
     w: &Write,
@@ -579,7 +554,7 @@ pub(crate) fn duplicate_template_for(
     Ok(id)
 }
 
-/// TS: databaseTemplates.ts:326 remove
+/// TS: databaseTemplates.ts:320 remove
 fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: TemplateArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -589,7 +564,7 @@ fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// TS: databaseTemplates.ts:336 removeTemplateFor
+/// TS: databaseTemplates.ts:330 removeTemplateFor
 pub(crate) fn remove_template_for(
     ctx: &Ctx,
     w: &Write,

@@ -29,15 +29,26 @@ export type Run = {
   attachments: { storageId: string; name: string }[];
   /** Chunks written so far; the next one is numbered with it. */
   seq: number;
+  stagedMessages?: boolean;
 };
 
-/** A piece of the export: rows of a table, text of a Markdown file, or a whole attachment. */
-export type Chunk = { path: string; seq: number } & ({ kind: 'text'; text: string } | { kind: 'file'; blob: Blob });
+export type ThreadRef = { key: string; parent?: string; author?: string; channelDir?: string };
+export type StagedMessage = {
+  row: { _id: string; _creationTime: number; createdAt?: number; body: string; kind: string };
+  thread: ThreadRef;
+};
+
+/** A piece of the export. A message is kept with enough information to render it at the end. */
+export type Chunk = { path: string; seq: number } & (
+  { kind: 'text'; text: string } | { kind: 'file'; blob: Blob } | { kind: 'messages'; messages: StagedMessage[] }
+);
 
 export interface Staging {
   load(key: string): Promise<Run | null>;
   /** Saves the run and its new chunks together, so a reload never finds the cursor ahead of the data. */
   save(run: Run, chunks?: Chunk[]): Promise<void>;
+  /** Saves a rewound run and discards chunks from its restarted table together. */
+  rewind(run: Run, first: number): Promise<void>;
   /** The chunks of one path, in the order they were written. */
   read(run: Run, path: string): AsyncIterable<Chunk>;
   /** Whether anything is staged under a path. */
@@ -64,6 +75,15 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
         const k = at(run.key, c.path);
         chunks.set(k, [...(chunks.get(k) ?? []), c]);
       }
+    },
+    async rewind(run, first) {
+      for (const [key, parts] of chunks) {
+        if (!key.startsWith(`${run.key}\n`)) continue;
+        const kept = parts.filter((c) => c.seq < first);
+        if (kept.length) chunks.set(key, kept);
+        else chunks.delete(key);
+      }
+      runs.set(run.key, structuredClone(run));
     },
     async *read(run, path) {
       for (const c of chunks.get(at(run.key, path)) ?? []) yield c;
@@ -141,6 +161,18 @@ export function indexedDbStaging(): Staging {
       for (const c of add) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
       tx.objectStore(RUNS).put(run);
       await finished(tx);
+    },
+    async rewind(run, first) {
+      const db = await open();
+      const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
+      const complete = finished(tx);
+      const chunks = tx.objectStore(CHUNKS);
+      const range = IDBKeyRange.bound([run.key, '', 0], [run.key, '￿', Number.MAX_SAFE_INTEGER]);
+      for (const key of await done(chunks.getAllKeys(range))) {
+        if (Array.isArray(key) && Number(key[2]) >= first) chunks.delete(key);
+      }
+      tx.objectStore(RUNS).put(run);
+      await complete;
     },
     async *read(run, path) {
       const db = await open();

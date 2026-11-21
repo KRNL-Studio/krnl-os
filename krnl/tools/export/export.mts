@@ -315,6 +315,10 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
         await emit(table, found.get(table)!, (doc) => {
           const out = { ...doc };
           for (const f of never) delete out[f];
+          // The purge can leave replies behind for a later batch. The completed export must
+          // only refer to thread roots that it carries.
+          if (table === 'messages' && typeof out.parentId === 'string' && !found.get(table)!.has(out.parentId))
+            delete out.parentId;
           return out;
         });
       }

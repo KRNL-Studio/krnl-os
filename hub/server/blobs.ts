@@ -17,7 +17,6 @@ export const WORKSPACE_QUOTA_BYTES = 5 * 1024 ** 3;
 /** 50 GiB across every workspace together: what open sign-up may cost in storage. ATLAS_STORAGE_CEILING_BYTES overrides it. */
 export const STORAGE_CEILING_BYTES = 50 * 1024 ** 3;
 /** How old the total of stored bytes may be before it is read again. An upload never scans the files. */
-export const STORED_TOTAL_TTL_MS = 30_000;
 
 /** The ceiling in bytes from the environment: a whole number of bytes, or the default if it is missing or unreadable. */
 export function ceilingFromEnv(value: string | undefined): number {
@@ -47,8 +46,8 @@ export type Blobs = {
   /** Bytes every workspace together may store. */
   readonly ceilingBytes: number;
   driver(store: StoreName): BlobDriver;
-  /** Refuse `bytes` more when every workspace together would then be over the ceiling. */
-  reserveCeiling(db: Tx, schema: string, bytes: number): Promise<() => void>;
+  /** Refuse `bytes` more when the ceiling would be exceeded. Use the same transaction as the upload. */
+  reserveCeiling(db: Tx, schema: string, bytes: number): Promise<void>;
 };
 
 /** What the engine keeps about one stored file. Missing `store`/`key` mean the legacy Postgres layout. */
@@ -201,16 +200,11 @@ export function r2ConfigFromEnv(env: R2Env): S3Config | null {
   return { endpoint, bucket: values.R2_BUCKET, accessKeyId: values.R2_ACCESS_KEY_ID, secretAccessKey: values.R2_SECRET_ACCESS_KEY };
 }
 
-export function createBlobs(sql: Db, schema: string, r2: S3Config | null, options: { quotaBytes?: number; ceilingBytes?: number; totalTtlMs?: number; fetch?: typeof fetch } = {}): Blobs {
+export function createBlobs(sql: Db, schema: string, r2: S3Config | null, options: { quotaBytes?: number; ceilingBytes?: number; fetch?: typeof fetch } = {}): Blobs {
   const pg = postgresDriver(sql, schema);
   const client = r2 ? new S3Client(r2, options.fetch) : null;
   const r2Store = client ? r2Driver(client) : null;
   const ceilingBytes = options.ceilingBytes ?? ceilingFromEnv(process.env.ATLAS_STORAGE_CEILING_BYTES);
-  const ttl = options.totalTtlMs ?? STORED_TOTAL_TTL_MS;
-  // The total of every stored file, read at most once per `ttl` by this process, which adds what it
-  // accepts in between. Other instances' uploads and deletions show up at the next read, so the
-  // ceiling can be passed by a few uploads' worth, never by a workspace's worth.
-  let total: { bytes: number; readAt: number } | null = null;
   return {
     write: r2Store ? 'r2' : 'postgres',
     quotaBytes: options.quotaBytes ?? WORKSPACE_QUOTA_BYTES,
@@ -221,16 +215,13 @@ export function createBlobs(sql: Db, schema: string, r2: S3Config | null, option
       return r2Store;
     },
     async reserveCeiling(db, schemaName, bytes) {
-      if (!total || Date.now() - total.readAt >= ttl) {
-        const previous = total;
-        const [row] = (await db.unsafe(`select coalesce(sum((doc->>'size')::bigint), 0)::bigint as stored from ${schemaName}.documents where tbl = '_storage'`)) as unknown as { stored: string }[];
-        if (total === previous) total = { bytes: Number(row.stored), readAt: Date.now() };
-      }
-      if (!total) throw new Error('Storage ceiling could not be read');
-      if (total.bytes + bytes > ceilingBytes) throw new ConvexError({ code: 'storage_full', message: STORAGE_FULL });
-      const reservation = total;
-      reservation.bytes += bytes;
-      return () => { reservation.bytes -= bytes; };
+      // Serialize reservations across workspaces and processes until their writes commit.
+      // Updating the lock row also forces a serializable caller with an older snapshot to retry.
+      await db.unsafe(`update ${schemaName}.storage_ceiling_generation set generation = generation + 1`);
+      const [row] = (await db.unsafe(`select
+        coalesce((select sum((doc->>'size')::bigint) from ${schemaName}.documents where tbl = '_storage'), 0) +
+        coalesce((select sum(size) from ${schemaName}.file_uploads where storage_id is null and expires_at > now()), 0) as stored`)) as unknown as { stored: string }[];
+      if (Number(row.stored) + bytes > ceilingBytes) throw new ConvexError({ code: 'storage_full', message: STORAGE_FULL });
     },
   };
 }

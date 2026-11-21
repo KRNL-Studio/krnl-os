@@ -13,7 +13,7 @@ pub(crate) const PAGE_ROWS: usize = 200;
 pub(crate) const PAGE_BYTES: usize = 800_000;
 /// Rows a scan reads at a time from the index and from the kept rows: the store's own batch.
 const BATCH: usize = 64;
-pub(crate) type Pos = (Value, f64, String);
+pub(crate) type Pos = (Value, f64, String, bool, bool);
 pub(crate) type Positions = Vec<Pos>;
 
 pub(crate) fn chars(v: &impl serde::Serialize) -> AppResult<usize> {
@@ -22,9 +22,24 @@ pub(crate) fn chars(v: &impl serde::Serialize) -> AppResult<usize> {
 fn invalid() -> AppError {
     AppError::app("bad_request", "That export cursor is not valid here")
 }
+fn expired() -> AppError {
+    AppError::app("export_cursor_expired", "The export must restart this table")
+}
 // TS: hub/convex/lib/exportWalk.ts:168 encodeCursor, 172 decodeCursor.
 pub(crate) fn encode(scope: &str, pos: &Positions) -> String {
-    format!("{{\"v\":1,\"scope\":{},\"pos\":{}}}", json!(scope), stringify(&json!(pos), false))
+    let positions: Vec<_> = pos
+        .iter()
+        .map(
+            |(key, created, id, explicit_null, _)| {
+                if *explicit_null {
+                    json!([key, created, id, true])
+                } else {
+                    json!([key, created, id])
+                }
+            },
+        )
+        .collect();
+    format!("{{\"v\":2,\"scope\":{},\"pos\":{}}}", json!(scope), stringify(&json!(positions), false))
 }
 
 pub(crate) fn decode(cursor: Option<&str>, scope: &str) -> AppResult<Option<Positions>> {
@@ -36,22 +51,24 @@ pub(crate) fn decode(cursor: Option<&str>, scope: &str) -> AppResult<Option<Posi
     if parsed.is_null() {
         return Err(AppError::Internal(anyhow::anyhow!("Cannot read properties of null (reading v)")));
     }
-    if parsed.get("v").and_then(Value::as_f64) != Some(1.0)
-        || parsed.get("scope").and_then(Value::as_str) != Some(scope)
-    {
+    let version = parsed.get("v").and_then(Value::as_f64);
+    if (version != Some(1.0) && version != Some(2.0)) || parsed.get("scope").and_then(Value::as_str) != Some(scope) {
         return Err(invalid());
     }
     let a =
         parsed.get("pos").and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= 8).ok_or_else(invalid)?;
     a.iter()
         .map(|p| {
-            let p = p.as_array().filter(|p| p.len() == 3).ok_or_else(invalid)?;
+            let p = p
+                .as_array()
+                .filter(|p| matches!(p.as_slice(), [_, _, _] | [Value::Null, _, _, Value::Bool(true)]))
+                .ok_or_else(invalid)?;
             if !(p[0].is_null() || p[0].is_string() || p[0].is_number() || p[0].is_boolean()) {
                 return Err(invalid());
             }
             let t = p[1].as_f64().filter(|t| t.is_finite()).ok_or_else(invalid)?;
             let id = p[2].as_str().filter(|s| s.encode_utf16().count() < 100).ok_or_else(invalid)?;
-            Ok((p[0].clone(), t, id.to_owned()))
+            Ok((p[0].clone(), t, id.to_owned(), p.len() == 4, version == Some(1.0) && p[0].is_null() && p.len() == 3))
         })
         .collect::<AppResult<_>>()
         .map(Some)
@@ -62,32 +79,31 @@ fn created(row: &Doc) -> f64 {
 // TS: hub/convex/lib/exportWalk.ts:107 posOf.
 fn pos_of(hop: &Hop, row: &Doc) -> Pos {
     let t = created(row);
-    (
-        hop.extra.map(|f| row.get(f).cloned().unwrap_or(Value::Null)).unwrap_or_else(|| js_number(t)),
-        t,
-        str_of(row, "_id").to_owned(),
-    )
+    let key = if let Some(field) = hop.extra { row.get(field).cloned() } else { Some(js_number(t)) };
+    let explicit_null = key.as_ref() == Some(&Value::Null);
+    (key.unwrap_or(Value::Null), t, str_of(row, "_id").to_owned(), explicit_null, false)
 }
-/// TS `same`: `(a ?? null) === (b ?? null)`. A position's value is null, a string, a number or a boolean.
-fn same(a: Option<&Value>, b: &Value) -> bool {
-    match (a.unwrap_or(&Value::Null), b) {
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-        (a, b) => a == b,
+/// TS: exportWalk.ts scan, comparing the key with strict equality.
+fn same(a: Option<&Value>, b: &Value, explicit_null: bool) -> bool {
+    match (a, b) {
+        (Some(Value::Number(a)), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (a, Value::Null) => a == explicit_null.then_some(&Value::Null),
+        (a, b) => a == Some(b),
     }
 }
 /// The rows a scan from `from` leaves out (TS exportWalk.ts:122-125): among the rows whose field holds the
 /// position's value, those at or before it, or only before it when `inclusive`.
-fn skipped(hop: &Hop, row: &Doc, (f, t, id): &Pos, inclusive: bool) -> bool {
-    if !same(row.get(hop.extra.unwrap_or("_creationTime")), f) {
+fn skipped(hop: &Hop, row: &Doc, (f, t, id, explicit_null, _): &Pos, inclusive: bool) -> bool {
+    if !same(row.get(hop.extra.unwrap_or("_creationTime")), f, *explicit_null) {
         return false;
     }
     let (created, row_id) = (created(row), str_of(row, "_id"));
     created < *t || (created == *t && if inclusive { row_id < id.as_str() } else { row_id <= id.as_str() })
 }
-/// A value's place in the store's order, kind then value, as krnl-store keys a bound: null is an absent field.
-fn key_of(v: &Value) -> [Sql; 2] {
+/// A value's place in the store's order, kind then value, as krnl-store keys a bound.
+fn key_of(v: &Value, explicit_null: bool) -> [Sql; 2] {
     match v {
-        Value::Null => [Sql::Integer(0), Sql::Integer(0)],
+        Value::Null => [Sql::Integer(i64::from(explicit_null)), Sql::Integer(0)],
         Value::Number(n) => [Sql::Integer(2), Sql::Real(n.as_f64().unwrap_or_default())],
         Value::Bool(b) => [Sql::Integer(3), Sql::Integer(i64::from(*b))],
         Value::String(s) => [Sql::Integer(4), Sql::Text(s.clone())],
@@ -132,19 +148,25 @@ fn kept_batch(
     let mut columns: Vec<String> = hop.extra.map(sort_expr).into_iter().flatten().collect();
     columns.extend(["created".to_owned(), "id".to_owned()]);
     let (keys, sort) = (columns.len(), columns.join(", "));
-    let mut sql = format!("select id, created, doc, {sort} from importedRows where tbl = ? and workspaceId = ?");
-    let mut values = vec![Sql::Text(hop.table.to_owned()), Sql::Text(workspace.to_owned())];
+    // The literal table lets SQLite use the partial index for the activity's creation order.
+    let (table, mut values) = if hop.table == "issueActivity" {
+        ("'issueActivity'", Vec::new())
+    } else {
+        ("?", vec![Sql::Text(hop.table.to_owned())])
+    };
+    let mut sql = format!("select id, created, doc, {sort} from importedRows where tbl = {table} and workspaceId = ?");
+    values.push(Sql::Text(workspace.to_owned()));
     for &(field, source) in &hop.eq {
         sql.push_str(&format!(" and {} = ?", kept_field(field)));
         values.push(sql_value(parent.get(source).unwrap_or(&Value::Null)));
     }
     // TS `range.gte(hop.extra ?? '_creationTime', from[0] ?? undefined)`; a creation time is a number.
-    if let Some((f, ..)) = from {
+    if let Some((f, _, _, explicit_null, _)) = from {
         match hop.extra {
             Some(extra) => sql.push_str(&format!(" and ({}) >= (?, ?)", sort_expr(extra).join(", "))),
             None => sql.push_str(" and (2, created) >= (?, ?)"),
         }
-        values.extend(key_of(f));
+        values.extend(key_of(f, *explicit_null));
     }
     if let Some(keys) = after {
         sql.push_str(&format!(" and ({sort}) > ({})", vec!["?"; keys.len()].join(", ")));
@@ -152,6 +174,7 @@ fn kept_batch(
     }
     if export_map::native(hop.table).is_some() {
         sql.push_str(&format!(" and not exists(select 1 from {} live where live.id = importedRows.id)", hop.table));
+        sql.push_str(" and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')");
     }
     sql.push_str(&format!(" order by {sort} limit {BATCH}"));
     let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
@@ -187,29 +210,16 @@ struct Scan {
 impl Scan {
     fn new(hop: &Hop, from: Option<&Pos>) -> AppResult<Scan> {
         let index = export_map::native(hop.table).map(|table| Index::get(table, hop.index)).transpose()?;
-        let mut scan = Scan {
+        let invalid_creation_time = hop.extra.is_none() && from.is_some_and(|(f, ..)| !f.is_null() && !f.is_number());
+        Ok(Scan {
             index,
             live: VecDeque::new(),
             live_after: None,
-            live_done: index.is_none(),
+            live_done: index.is_none() || invalid_creation_time,
             kept: VecDeque::new(),
             kept_after: None,
             kept_done: false,
-        };
-        // An index ends in the creation time, which a range here cannot name: a scan with no free field starts
-        // from just before the first row created at `from[0]`, from the first row when it is null, and finds
-        // nothing when no creation time reaches it.
-        if let (Some(index), None, Some((f, ..))) = (index, hop.extra, from) {
-            match f {
-                Value::Null => {}
-                Value::Number(_) => {
-                    let at = Doc::from_iter([("_creationTime".to_owned(), f.clone()), ("_id".to_owned(), json!(""))]);
-                    scan.live_after = Some(index.cursor(&at));
-                }
-                _ => scan.live_done = true,
-            }
-        }
-        Ok(scan)
+        })
     }
     fn next(
         &mut self,
@@ -225,8 +235,33 @@ impl Scan {
                 for &(field, source) in &hop.eq {
                     range = range.eq(field, parent.get(source).cloned().unwrap_or(Value::Null));
                 }
-                if let (Some(extra), Some((f, ..))) = (hop.extra, from) {
-                    range = range.gte(extra, f.clone());
+                if let Some((f, t, _, explicit_null, _)) = from {
+                    let bound = match (hop.extra, *explicit_null) {
+                        (Some(field), false) => {
+                            range = range.gte(field, f.clone());
+                            None
+                        }
+                        // The range API cannot name creation time or an explicit-null bucket.
+                        (None, _) => f.as_f64().map(|time| (time, None)),
+                        (extra, true) => Some((*t, extra)),
+                    };
+                    if let (None, Some((time, extra))) = (&self.live_after, bound) {
+                        // The index cursor also needs the fixed prefix to place this lower bound
+                        // inside the parent range. The usual tie-break then skips rows at it.
+                        let mut at: Doc = hop
+                            .eq
+                            .iter()
+                            .filter_map(|&(field, source)| {
+                                parent.get(source).filter(|v| !v.is_null()).map(|v| (field.to_owned(), v.clone()))
+                            })
+                            .collect();
+                        if let Some(field) = extra {
+                            at.insert(field.to_owned(), Value::Null);
+                        }
+                        at.insert("_creationTime".into(), js_number(time));
+                        at.insert("_id".into(), json!(""));
+                        self.live_after = Some(index.cursor(&at));
+                    }
                 }
                 let rows = crate::access::take(r.walk(&range, Order::Asc, self.live_after.as_ref())?, BATCH, |_| true);
                 self.live_done = rows.len() < BATCH;
@@ -256,6 +291,19 @@ impl Scan {
         }
     }
 }
+
+/// Read the first rows under one parent in the same order and with the same live-copy precedence
+/// as the paged export.
+pub(crate) fn take_children(r: &Read, hop: &Hop, parent: &Doc, limit: usize) -> AppResult<Vec<Doc>> {
+    let mut scan = Scan::new(hop, None)?;
+    let mut rows = Vec::new();
+    while rows.len() < limit {
+        let Some(row) = scan.next(r, hop, parent, None, false)? else { break };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 #[derive(Clone)]
 pub(crate) struct Step {
     pub depth: usize,
@@ -276,8 +324,50 @@ struct Walk {
     stack: Vec<Frame>,
     pending: Option<(Step, bool)>,
 }
+fn resume_anchor(r: &Read, hop: &Hop, parent: &Doc, from: &Pos) -> AppResult<Doc> {
+    use krnl_store::rusqlite::OptionalExtension;
+    let (_, time, id, _, _) = from;
+    let table =
+        export_map::native(hop.table).filter(|table| krnl_core::id::is_id_of(id, *table)).ok_or_else(expired)?;
+    let row = r.get(table, id)?;
+    let row = if let Some(row) = row {
+        Some(row)
+    } else {
+        let stamp = if hop.eq.contains(&("workspaceId", "_id")) {
+            str_of(parent, "_id")
+        } else {
+            str_of(parent, "workspaceId")
+        };
+        let kept: Option<(f64, String)> = r
+            .conn()
+            .query_row(
+                "select created, doc from importedRows where id = ?1 and tbl = ?2 and workspaceId = ?3
+             and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')",
+                krnl_store::rusqlite::params![id, hop.table, stamp],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        kept.and_then(|(created, body)| {
+            let mut row: Doc = serde_json::from_str(&body).ok()?;
+            row.insert("_id".into(), json!(id));
+            row.insert("_creationTime".into(), js_number(created));
+            Some(row)
+        })
+    };
+    row.filter(|row| {
+        created(row) == *time && hop.eq.iter().all(|&(field, source)| row.get(field) == parent.get(source))
+    })
+    .ok_or_else(expired)
+}
+
 impl Walk {
-    fn next(&mut self, r: &Read, enter: &mut impl FnMut(usize, &Doc) -> AppResult<bool>) -> AppResult<Option<Step>> {
+    fn next(
+        &mut self,
+        r: &Read,
+        enter: &mut impl FnMut(usize, &Doc) -> AppResult<bool>,
+        take: &mut impl FnMut(&Step) -> AppResult<Option<(Doc, usize)>>,
+    ) -> AppResult<Option<Step>> {
         if let Some((step, resumed)) = self.pending.take() {
             if !step.leaf {
                 let hop = &self.hops[step.depth];
@@ -299,6 +389,23 @@ impl Walk {
         while let Some(frame) = self.stack.last_mut() {
             let depth = frame.path.len();
             let leaf = depth + 1 == self.hops.len();
+            if let Some(from) = frame.from.as_ref().filter(|pos| pos.4) {
+                let hop = &self.hops[depth];
+                let row = resume_anchor(r, hop, &frame.parent, from)?;
+                let pos = pos_of(hop, &row);
+                let allowed = if leaf {
+                    let mut path = frame.path.clone();
+                    path.push(pos.clone());
+                    take(&Step { depth, row, pos: path, leaf })?.is_some()
+                } else {
+                    enter(depth, &row)?
+                };
+                if !allowed || !pos.0.is_null() {
+                    return Err(expired());
+                }
+                frame.scan = Scan::new(hop, Some(&pos))?;
+                frame.from = Some(pos);
+            }
             // Parents are read from their position on, leaves after it.
             let row = frame.scan.next(r, &self.hops[depth], &frame.parent, frame.from.as_ref(), !leaf)?;
             let Some(row) = row else {
@@ -341,7 +448,7 @@ pub(crate) fn page_of(
     let mut chars = 0;
     let mut last = None;
     let mut read = 0;
-    while let Some(step) = walk.next(r, &mut enter)? {
+    while let Some(step) = walk.next(r, &mut enter, &mut take)? {
         let before = last;
         last = Some(step.pos.clone());
         read += 1;
@@ -369,4 +476,62 @@ pub(crate) fn page_of(
         rows.push((step, value));
     }
     Ok(Page { rows, cursor: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::{fields, world::World};
+
+    // TS: hub/convex/exports.test.ts:28
+    #[test]
+    fn an_explicit_null_cursor_does_not_revisit_absent_keys() {
+        let w = World::new("export-null-key");
+        let ids: Vec<_> = (0..3).map(|_| krnl_core::new_id(Table::Projects)).collect();
+        w.app
+            .store
+            .write(|tx| {
+                tx.insert_moved(Table::Projects, &ids[0], 3.0, fields(json!({ "workspaceId": w.ws })))?;
+                tx.insert_moved(Table::Projects, &ids[1], 1.0, fields(json!({ "workspaceId": w.ws, "order": null })))?;
+                tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'projects', 2.0, ?2, ?3)",
+                krnl_store::rusqlite::params![ids[2], json!({ "workspaceId": w.ws, "order": null }).to_string(), w.ws],
+            )?;
+                Ok(())
+            })
+            .unwrap();
+        w.app
+            .store
+            .read(|r| {
+                let hop = Hop {
+                    table: "projects",
+                    index: "by_workspaceId_and_order",
+                    eq: vec![("workspaceId", "_id")],
+                    extra: Some("order"),
+                    membership: false,
+                };
+                let root = r.get(Table::Workspaces, &w.ws)?.unwrap();
+                let null_row = r.get(Table::Projects, &ids[1])?.unwrap();
+                let encoded = encode("test", &vec![pos_of(&hop, &null_row)]);
+                let positions = decode(Some(&encoded), "test")?.unwrap();
+                let from = positions.first();
+                let mut scan = Scan::new(&hop, from)?;
+                assert_eq!(str_of(&scan.next(r, &hop, &root, from, false)?.unwrap(), "_id"), ids[2]);
+                assert!(scan.next(r, &hop, &root, from, false)?.is_none());
+                assert_eq!(serde_json::from_str::<Value>(&encoded)?["v"], 2);
+                let legacy = json!({ "v": 1, "scope": "test", "pos": [[null, 1, ids[1]]] }).to_string();
+                let page = page_of(
+                    r,
+                    vec![hop],
+                    root,
+                    decode(Some(&legacy), "test")?,
+                    |_, _| Ok(true),
+                    |step| Ok(Some((step.row.clone(), 1))),
+                )?;
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(str_of(&page.rows[0].1, "_id"), ids[2]);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

@@ -4,6 +4,77 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: imported open work queue snapshots stay inert
+
+A workspace export can be followed by hosted claims, recoveries and completions.
+Without a source cutover, native import keeps queued, working and in-review job
+fields under `issues.workQueue`. Native cannot claim or recover these snapshots.
+A locally configured job uses the usual queue rules.
+
+## 21 Nov 2026: native file references use both loopback hostnames
+
+KOB-443 applies the native server's host check to file links in pages and revisions.
+Both `localhost` and `127.0.0.1` are valid over HTTP on the app's bound port. The
+hosted backend recognises only its configured origin. Both accept durable
+`atlas://file/…` references.
+
+## 21 Nov 2026: issue export Markdown includes kept activity
+
+Native issue Markdown uses the same merged activity scan as the native table export.
+Kept activity shares the live ordering and count limit, and a live copy takes precedence.
+The hosted exporter reads the same activity from its live index.
+
+## 21 Nov 2026: exports check kept document and database parents
+
+A legacy native export can read a kept parent after checking its workspace stamp and the
+same project and folder access used for a live parent. A live copy takes precedence.
+An unresolved kept page stays out of the export. The hosted backend reads live parents.
+
+## 21 Nov 2026: a table port includes move-in for its kept rows
+
+Every workspace table carried by the hosted export must have a native table at release
+(`krnl/crates/krnl-import/src/tests.rs`, `carried_follows_the_cascade_maps_export_rules`).
+A later release that adds a carried table also moves compatible rows kept by existing
+installs through the native change log, with their original ids and creation times.
+
+## 21 Nov 2026: imported keys and incomplete work stay inert
+
+`krnl-import` keeps API key rows aside because an export leaves out the token hash and hint.
+A key made on the hosted app cannot authenticate against the core from this data.
+
+An unfinished run stays kept because its claim, resume and execution state cannot be
+recreated. Ended runs import as history. A scheduled function supplied by a legacy file stays
+kept because workspace exports exclude scheduler state and the function may already have run.
+Keeping these records neither restores an authority nor schedules new work.
+
+## 21 Nov 2026: hierarchy edits include kept database descendants
+
+Before changing a row's parent, order or archive state, the core moves in its verified
+descendants from the same database and workspace. They then use the existing depth, archive
+and relation rules. A legacy row whose ownership cannot be verified stays kept. The hosted
+backend already has these rows in its database tables.
+
+## 21 Nov 2026: deletion follows kept row ownership and file claims
+
+The hosted backend walks live rows. The core also checks kept sub-items and their incoming edges
+during a purge, within the original workspace and database. Move-in checks the same ownership
+before it promotes a row or claim. A file still claimed in a surviving workspace keeps its bytes
+and moves its storage accounting to that workspace, following the live-file deletion rule.
+
+## 21 Nov 2026: Purging a page preserves existing file access
+
+Decided in KOB-431 and KOB-501 for both backends. A surviving page in the same workspace can
+keep a file it already shows in its body, pending edits or revisions. The sole claim moves as a
+detached claim and keeps the original page's project and folder access. A reference in another
+workspace needs its own existing claim to keep the file. Workspace purge moves the storage
+accounting to that claim's workspace so later batches can finish.
+
+## 21 Nov 2026: Yjs compares table widths by array position
+
+Decided in KOB-454. The upstream `y-prosemirror` writer compares arrays as objects and skips null
+values. The core's writer (`krnl/crates/krnl-docs/src/yjs.rs`) compares array lengths and positions so
+a change from `[120]` to `[120, null]` reaches Yjs. It still skips null fields in attribute objects.
+
 ## 21 Nov 2026: kept databases move in while the core serves (KOB-500)
 
 Hosted reads its database tables directly. The desktop starts serving health and the UI while
@@ -206,6 +277,8 @@ growing the stack. A checkpoint of a legacy snapshot may keep or reduce its dept
 The existing board and replay size limits still apply.
 
 ## 21 Nov 2026: an open work queue job comes back as it was
+
+The decision “imported open work queue snapshots stay inert” above superseded this earlier policy.
 
 Decided by the orchestrator.
 

@@ -91,7 +91,7 @@ mod database_forms;
 mod database_imports;
 mod database_relations;
 mod databases;
-mod deletions;
+pub(crate) mod deletions;
 mod device_sign_ins;
 mod devmode;
 mod docs;

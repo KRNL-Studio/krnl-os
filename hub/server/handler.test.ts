@@ -372,6 +372,23 @@ const pair = (address: string | null, headers: Record<string, string> = {}) =>
   );
 const message = async (res: Response) => ((await res.json()) as { error: { message: string } }).error.message;
 
+test('pairing rejects oversized JSON and unmatched surrogate escapes on either backend', async () => {
+  const pairBody = (body: string) => handle(new Request('https://atlas.test/api/pair', { method: 'POST', body }));
+  const tooLarge = await pairBody(JSON.stringify({ code: 'ABCD', device: 'rog', pad: 'x'.repeat(2 * 1024 * 1024) }));
+  expect(tooLarge.status).toBe(413);
+  expect(await tooLarge.json()).toEqual({ error: { code: 'bad_request', message: 'Request body is too large' } });
+  for (const body of [
+    String.raw`{"code":"ABCD","device":"rog","extra":"\uD800"}`,
+    String.raw`{"code":"ABCD","device":"rog","\uDC00":0}`,
+  ]) {
+    const invalid = await pairBody(body);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: { code: 'bad_request', message: 'Body must be JSON' } });
+  }
+  const valid = await pairBody(String.raw`{"code":"ABCD","device":"rog","literal":"\\uD800","paired":"\uD83D\uDE00"}`);
+  expect(valid.status).toBe(403);
+});
+
 test('pairing attempts are limited per address, so a flood from one address leaves others alone', async () => {
   for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
   expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');

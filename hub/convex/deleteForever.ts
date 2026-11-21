@@ -7,6 +7,7 @@ import {
   access,
   activeDeletion,
   assertCanAt,
+  docPlace,
   fail,
   isAdmin,
   partiesOf,
@@ -410,16 +411,27 @@ async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, it
 async function deleteRow(ctx: MutationCtx, me: Doc<'members'>, row: Doc<'databaseRows'>, budget?: { left: number }) {
   const database = (await ctx.db.get('databases', row.databaseId))!;
   const batchId = crypto.randomUUID();
-  if (!row.archived) await updateFor(ctx, me, database, row._id, {}, batchId, undefined, true, true);
   const below = (await databaseDescendants(database._id, row._id)).sort(
     (a, b) => (b.ancestors?.length ?? 0) - (a.ancestors?.length ?? 0),
   );
-  for (const r of below)
-    if (!(await ctx.db.get('databaseRows', r._id as Id<'databaseRows'>))?.archived)
-      await updateFor(ctx, me, database, r._id as Id<'databaseRows'>, {}, batchId, undefined, true, true);
+  const ids = [...below.map(r => r._id as Id<'databaseRows'>), row._id];
+  const places = new Map<Id<'databaseRows'>, Place & { docId: Id<'docs'> }>();
+  for (const id of ids) {
+    const before = await ctx.db.get('databaseRows', id);
+    const page = !before?.archived && before?.pageId && await ctx.db.get('docs', before.pageId);
+    if (page && !page.parentId && !page.databaseTemplateId && page.databaseRowId === id && page.workspaceId === database.workspaceId
+      && page.projectId === database.projectId && !database.archived) {
+      const { projectId, folderId } = await docPlace(ctx, page);
+      places.set(id, { docId: page._id, projectId, folderId });
+    }
+  }
+  if (!row.archived) await updateFor(ctx, me, database, row._id, {}, batchId, undefined, true, true);
+  for (const id of ids.slice(0, -1))
+    if (!(await ctx.db.get('databaseRows', id))?.archived)
+      await updateFor(ctx, me, database, id, {}, batchId, undefined, true, true);
   let done = true;
-  for (const r of [...below.map((r) => r._id as Id<'databaseRows'>), row._id])
-    done = (await purge(ctx, { kind: 'row', id: r }, { by: me._id, budget })).done && done;
+  for (const id of ids)
+    done = (await purge(ctx, { kind: 'row', id }, { by: me._id, budget, rowPlace: places.get(id) })).done && done;
   return { done };
 }
 

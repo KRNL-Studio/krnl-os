@@ -1,7 +1,7 @@
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { QueryCtx } from '../_generated/server';
 import { access, atLeast, folderPath, visibleProjectIds } from './access';
-import { docFile, issueFile, messageBlock, slug, shortId, type ExportFile } from '../../shared/exportFormat';
+import { docFile, issueFile, messageBlock, messageThreadKey, slug, shortId, type ExportFile } from '../../shared/exportFormat';
 
 /*
  * What an exporter may read, table by table. The export walk (lib/exportWalk.ts) finds rows; this says
@@ -104,10 +104,18 @@ export const readers: { [T in TableNames]?: Reader<T> } = {
   messages: {
     sees: (m, x) => x.channelOk(m.channelId),
     mine: async (m, x) => m.authorId === x.me._id && !m.deletedAt && (await x.channelOk(m.channelId)),
+    shape: async (m, x) => {
+      if (!m.parentId) return m;
+      const root = await x.get('messages', m.parentId);
+      if (root && root.channelId === m.channelId && root.workspaceId === m.workspaceId) return m;
+      const standalone = { ...m };
+      delete standalone.parentId;
+      return standalone;
+    },
     text: async (m, x) => {
-      const channel = await x.get('channels', m.channelId);
-      const dir = `${await x.scopeKey(channel?.projectId)}/${channel ? slug(channel.name) : `channel-${shortId(m.channelId)}`}`;
-      const root = m.parentId ? await x.get('messages', m.parentId) : null;
+      const dir = await messageDir(m, x);
+      const parent = m.parentId ? await x.get('messages', m.parentId) : null;
+      const root = parent?.channelId === m.channelId && parent.workspaceId === m.workspaceId ? parent : null;
       return [
         messageBlock(m, {
           author: await x.name(m.authorId),
@@ -202,4 +210,19 @@ export function without<R extends Record<string, unknown>>(row: R, never: readon
   const out: Record<string, unknown> = { ...row };
   for (const field of never) delete out[field];
   return out as R;
+}
+
+async function messageDir(m: Doc<'messages'>, x: X) {
+  const channel = await x.get('channels', m.channelId);
+  return `${await x.scopeKey(channel?.projectId)}/${channel ? slug(channel.name) : `channel-${shortId(m.channelId)}`}`;
+}
+
+/** A reference that can link only to a message staged in the same channel and workspace. */
+export async function stageMessage(m: Doc<'messages'>, x: X, markdown: boolean) {
+  const key = await messageThreadKey(m.workspaceId, m.channelId, m._id);
+  const parent = m.parentId ? await messageThreadKey(m.workspaceId, m.channelId, m.parentId) : undefined;
+  return {
+    key, ...(parent ? { parent } : {}),
+    ...(markdown ? { author: await x.name(m.authorId), channelDir: await messageDir(m, x) } : {}),
+  };
 }

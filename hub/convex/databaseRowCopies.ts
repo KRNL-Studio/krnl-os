@@ -33,7 +33,7 @@ export async function duplicateRowsFor(
       if (automatic(p.type) || row.values[p.id] === undefined) continue;
       (p.type === 'files' ? files : values)[p.id] = row.values[p.id];
     }
-    const [copy] = (await addFor(ctx, me, databaseId, [values], undefined, batchId)).ids;
+    const [copy] = (await addFor(ctx, me, databaseId, [values], undefined, batchId, '')).ids;
     if (row.parentId) await setParentFor(ctx, me, databaseId, copy, row.parentId, batchId);
     if (row.pageId) {
       const copied = await copyTemplatePage(ctx, me, databaseId, copy, row.pageId);

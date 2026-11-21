@@ -567,20 +567,20 @@ fn request_id_of(headers: &HeaderMap) -> String {
     good("x-request-id").or_else(|| good("x-vercel-id")).unwrap_or_else(storage::new_path)
 }
 
-// TS: hub/server/handler.ts:201-222. API and well-known answers name their requests, as do misses
-// under the versioned assets and overlays served through the hosted missing-asset route.
-async fn request_id(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    let api = path.starts_with("/api/") || path.starts_with("/.well-known/");
-    if !api && !is_versioned_asset(path) {
-        return next.run(req).await;
-    }
-    let id = request_id_of(req.headers());
+fn api_path(path: &str) -> bool {
+    path.starts_with("/api/") || path.starts_with("/.well-known/")
+}
+
+// TS: hub/server/handler.ts:200-210. Include refusals before the request reaches its effective route.
+async fn request_id(mut req: Request, next: Next) -> Response {
+    let path = EffectivePath::of(req.uri());
+    let api = [req.uri().path(), path.route.as_str(), path.url.path()].into_iter().any(api_path);
+    let versioned = is_versioned_asset(req.uri().path());
+    let id = (api || versioned).then(|| request_id_of(req.headers()));
+    req.extensions_mut().insert(path);
     let mut res = next.run(req).await;
-    if !api && res.status() != StatusCode::NOT_FOUND {
-        return res;
-    }
-    if let Ok(id) = HeaderValue::from_str(&id) {
+    let names_request = api || res.status() == StatusCode::NOT_FOUND;
+    if let Some(id) = id.filter(|_| names_request).and_then(|id| HeaderValue::from_str(&id).ok()) {
         res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
     }
     res
@@ -590,26 +590,43 @@ fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
 }
 
-fn is_pair_path(path: &str) -> bool {
-    path.trim_end_matches('/') == "/api/pair"
+fn needs_normalized_path(path: &str) -> bool {
+    is_mcp_path(path) || matches!(path.trim_end_matches('/'), "/api/pair" | "/api/health")
+}
+
+// TS: hub/server/handler.ts:244-250,307. The rewrite selects the route; URL.pathname is
+// normalized separately for handlers that inspect the request URI.
+#[derive(Clone)]
+struct EffectivePath {
+    url: url::Url,
+    route: String,
+}
+
+impl EffectivePath {
+    fn of(uri: &Uri) -> Self {
+        let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
+        url.set_path(uri.path());
+        let rewritten = uri.query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "__path")
+                .filter(|(_, path)| !path.is_empty())
+                .map(|(_, path)| {
+                    let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
+                    format!("{prefix}{path}")
+                })
+        });
+        let route = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/').to_owned();
+        Self { url, route }
+    }
 }
 
 // TS: hub/server/handler.ts:245-251,308. The parsed pathname or the rewrite selects the route.
 // Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
 async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let EffectivePath { mut url, route } =
+        req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
     let raw = req.uri().path();
-    let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
-    url.set_path(raw);
-    let rewritten = req.uri().query().and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "__path")
-            .filter(|(_, path)| !path.is_empty())
-            .map(|(_, path)| {
-                let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
-                format!("{prefix}{path}")
-            })
-    });
-    let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    let path = route.as_str();
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
     if path == "/api/missing-asset" {
@@ -627,11 +644,7 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
             .into_response();
     }
     let mcp = is_mcp_path(path);
-    if !mcp
-        && !is_pair_path(path)
-        && path != "/api/health"
-        && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p))
-    {
+    if ![path, raw, url.path()].into_iter().any(needs_normalized_path) {
         return next.run(req).await;
     }
 
@@ -937,6 +950,62 @@ mod tests {
         assert_eq!(ask("/", "").await.0, StatusCode::OK);
         assert_eq!(ask("?deep=1", "").await, (StatusCode::FORBIDDEN, json!({"error":"forbidden"})));
         assert_eq!(ask("?deep=1", "Bearer test-cron").await.1["config"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn rewritten_routes_and_early_responses_name_the_request() {
+        use tower::ServiceExt;
+        let app = Arc::new(app("rewritten-request-id"));
+        let routes = router(app);
+        for (method, target, host, status) in [
+            (Method::POST, "/rewritten?__path=mcp%2Ftoken", "localhost:0", None),
+            (Method::HEAD, "/rewritten?__path=mcp%2Ftoken", "localhost:0", Some(405)),
+            (Method::HEAD, "/rewritten?__path=missing-asset", "localhost:0", Some(404)),
+            (Method::GET, "/rewritten?__path=pair", "foreign.test", Some(403)),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(target)
+                .header(header::HOST, host)
+                .header("x-request-id", "effective-route-test")
+                .body(Body::empty())
+                .unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            if let Some(status) = status {
+                assert_eq!(res.status(), status, "{target}");
+            }
+            assert_eq!(res.headers()["x-request-id"], "effective-route-test");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_deep_health_is_forbidden() {
+        use tower::ServiceExt;
+        let routes = router(Arc::new(app("deep-health")));
+        for path in ["/api/health?deep=1", "/rewritten?__path=health&deep=1"] {
+            let req = Request::builder().uri(path).header(header::HOST, "localhost:0").body(Body::empty()).unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({ "error": "forbidden" }));
+        }
+    }
+
+    // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
+    #[tokio::test]
+    async fn a_missing_overlay_version_does_not_serve_the_app_shell() {
+        let ui = std::env::temp_dir().join(format!("krnl-overlay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        let mut app = app("missing-overlay");
+        app.ui = Some(ui.clone());
+        let req = Request::builder().uri("/devmode/v/missing/overlay.js").body(Body::empty()).unwrap();
+        let response = static_ui(State(Arc::new(app)), req).await;
+        std::fs::remove_dir_all(ui).unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"Not found");
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.

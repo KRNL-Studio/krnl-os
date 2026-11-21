@@ -4,6 +4,7 @@ import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, activeDeletion, assertCanAt, atLeast, fail, liveProject, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
+import { patchDocTitle } from './docs';
 import { takeVisible } from './lib/scan';
 import { databaseProperty } from './schema';
 import {
@@ -397,7 +398,7 @@ export async function updateFor(
   await refreshComputed(ctx, [rowId]);
   if (row.pageId) {
     const title = database.properties.find((p) => p.type === 'title')!;
-    await ctx.db.patch('docs', row.pageId, {
+    await patchDocTitle(ctx, row.pageId, {
       ...(input[title.id] !== undefined ? { title: displayValue(next[title.id]) } : {}),
       ...(archived !== undefined ? { archived } : {}),
     });
@@ -551,7 +552,7 @@ export async function addFor(
     staged.set(row._id, row);
     if (keyProperty) byKey.set(k, row);
     if (row.pageId && input[title.id] !== undefined)
-      await ctx.db.patch('docs', row.pageId, { title: displayValue(full[title.id]) });
+      await patchDocTitle(ctx, row.pageId, { title: displayValue(full[title.id]) });
     ids.push(row._id);
   }
   mark('stage');
@@ -1295,7 +1296,7 @@ export const undo = mutation({
       await ctx.db.patch('databaseRows', row._id, { values: restoredValues, editedBy: me._id, editedAt: restoredAt });
       if (row.pageId) {
         const title = changedDatabase.properties.find((p) => p.type === 'title')!;
-        await ctx.db.patch('docs', row.pageId, {
+        await patchDocTitle(ctx, row.pageId, {
           title: displayValue(restoredValues[title.id]),
           archived: restoredRow.archived,
         });

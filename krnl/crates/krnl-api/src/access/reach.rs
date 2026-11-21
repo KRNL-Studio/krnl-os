@@ -145,20 +145,37 @@ impl Access<'_> {
 
     /// Where a doc is: a child page is filed wherever its top page is. A page whose top page cannot
     /// be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list.
-    /// TS: lib/access.ts:572
+    /// TS: lib/access.ts:561
     pub fn doc_place(&self, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
+        Self::resolve_doc_place(self.r, doc, known)
+    }
+
+    /// TS: lib/access.ts:656 docPlace
+    pub(crate) fn resolve_doc_place(r: &Read, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
+        Self::resolve_doc_place_with(
+            doc,
+            |table, id| {
+                if table == Table::Docs {
+                    if let Some(row) = known.and_then(|rows| rows.get(id)) {
+                        return Ok(Some(row.clone()));
+                    }
+                }
+                Ok(r.get(table, id)?)
+            },
+            |id| Ok(active_deletion(r, id)?.is_some()),
+        )
+    }
+
+    pub(crate) fn resolve_doc_place_with(
+        doc: &Doc,
+        mut get: impl FnMut(Table, &str) -> AppResult<Option<Doc>>,
+        mut is_pending_deletion: impl FnMut(&str) -> AppResult<bool>,
+    ) -> AppResult<Place> {
         let mut top = doc.clone();
         let mut row_id = text(doc, "_id").map(str::to_owned);
         let mut depth = 0;
         while let Some(parent_id) = text(&top, "parentId").map(str::to_owned) {
-            let parent = if depth < MAX_DEPTH {
-                match known.and_then(|k| k.get(&parent_id)) {
-                    Some(p) => Some(p.clone()),
-                    None => self.r.get(Table::Docs, &parent_id)?,
-                }
-            } else {
-                None
-            };
+            let parent = if depth < MAX_DEPTH { get(Table::Docs, &parent_id)? } else { None };
             let Some(parent) = parent else {
                 return Ok(Place {
                     project_id: text(doc, "projectId").map(str::to_owned),
@@ -166,18 +183,17 @@ impl Access<'_> {
                     row_id,
                 });
             };
-            if active_deletion(self.r, &parent_id)?.is_some() {
+            if is_pending_deletion(&parent_id)? {
                 row_id = Some(parent_id);
             }
             top = parent;
             depth += 1;
         }
         if truthy(&top, "databaseTemplateId") {
-            // TS: lib/access.ts:581-586: a template page is filed where its database is.
-            let template =
-                self.r.get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
+            // TS: lib/access.ts:664-669: a template page is filed where its database is.
+            let template = get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
             let database = match &template {
-                Some(template) => self.r.get(Table::Databases, text(template, "databaseId").unwrap_or_default())?,
+                Some(template) => get(Table::Databases, text(template, "databaseId").unwrap_or_default())?,
                 None => None,
             };
             let placed = match (&template, &database) {
@@ -196,11 +212,11 @@ impl Access<'_> {
             return Ok(Place::of(&database));
         }
         if truthy(&top, "databaseRowId") {
-            // A row's page is filed where its database is. TS: lib/access.ts:588
+            // A row's page is filed where its database is. TS: lib/access.ts:670
             let ws = text(doc, "workspaceId");
-            let row = self.r.get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
+            let row = get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
             let database = match &row {
-                Some(row) => self.r.get(Table::Databases, text(row, "databaseId").unwrap_or_default())?,
+                Some(row) => get(Table::Databases, text(row, "databaseId").unwrap_or_default())?,
                 None => None,
             };
             let placed = match (&row, &database) {
@@ -230,7 +246,7 @@ impl Access<'_> {
     }
 
     /// `doc_place` for a list: a page that cannot be placed is restricted, so the list skips it,
-    /// while a direct read still fails. TS: lib/access.ts:606
+    /// while a direct read still fails. TS: lib/access.ts:562
     pub fn list_place(&self, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
         match self.doc_place(doc, known) {
             Err(AppError::App { .. }) => Ok(Place {
@@ -258,7 +274,7 @@ impl Access<'_> {
     }
 
     /// Whether a run's source is still there and in a folder this member can open. A run whose issue
-    /// or channel has been deleted fails closed for anyone a folder could shut out. TS: lib/access.ts:616
+    /// or channel has been deleted fails closed for anyone a folder could shut out. TS: lib/access.ts:572
     pub fn run_folders_open(&self, run: &Doc) -> AppResult<bool> {
         if self.closed()?.all {
             return Ok(true);
@@ -321,7 +337,7 @@ impl Access<'_> {
     }
 
     /// Whether an inbox item still points at something this member can see now: each thing it names,
-    /// in its own feature and folder. A thing that cannot be found fails closed. TS: lib/access.ts:641
+    /// in its own feature and folder. A thing that cannot be found fails closed. TS: lib/access.ts:595
     pub fn sees_notice(&self, n: &Doc) -> AppResult<bool> {
         let listed = n.get("issueIds").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str());
         for i in text(n, "issueId").into_iter().chain(listed) {
@@ -373,13 +389,13 @@ impl Access<'_> {
     }
 }
 
-/// The member's perms for one thing where it is filed. TS: lib/access.ts:678
+/// The member's perms for one thing where it is filed. TS: lib/access.ts:634
 pub fn perms_at(ctx: &Ctx, r: &Read, m: &Doc, place: &Place) -> AppResult<Perms> {
     access(ctx, r, m).at(place)
 }
 
 /// `assert_can` for one thing where it is filed. Inside a folder that shuts them out, it is not
-/// there at all. TS: lib/access.ts:683
+/// there at all. TS: lib/access.ts:639
 pub fn assert_can_at(
     ctx: &Ctx,
     r: &Read,

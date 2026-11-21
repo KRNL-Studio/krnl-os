@@ -36,6 +36,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { rebaseRetainedFiles } from './filesAccess';
 import { assertFoldersSettled } from './lib/moves';
 import { deciderFor } from './deleteForever';
 import { shownStatus } from '../shared/knowledgeStatus';
@@ -261,6 +262,7 @@ export const removeRest = internalMutation({
 
 async function removeBatch(ctx: MutationCtx, f: Doc<'folders'>, all: Map<Id<'folders'>, Doc<'folders'>>): Promise<{ moved: number }> {
   const up = f.parentId;
+  await rebaseRetainedFiles(ctx, f, all);
   let moved = 0;
   let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
   for (const c of siblings(all, f.projectId, f._id)) {

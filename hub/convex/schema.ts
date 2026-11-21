@@ -1237,10 +1237,14 @@ export default defineSchema({
     size: v.number(),
     // Taken off the page, but an older revision still shows it, so it stays readable (detachFile).
     removedAt: v.optional(v.number()),
+    // A transferred claim still reads through the purged page's access scope.
+    retainedPlace: v.optional(v.object({ projectId: v.optional(v.id('projects')), folderId: v.optional(v.union(v.id('folders'), v.literal('unresolved'))), restrictedTo: v.optional(v.array(v.id('members'))) })),
   })
     .index('by_docId', ['docId'])
     .index('by_storageId', ['storageId'])
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_retained_project', ['workspaceId', 'retainedPlace.projectId'])
+    .index('by_retained_folder', ['workspaceId', 'retainedPlace.folderId']),
 
   /* A board is a snapshot plus the operations since. Every edit is an op (the
      canvas engine's own: createCard, patchComponent, …), appended here and
@@ -1706,9 +1710,12 @@ export default defineSchema({
     rows: v.number(),
     files: v.number(),
     bytes: v.number(),
+    // An active row's verified page scope, captured before its archive step.
+    rowPlace: v.optional(v.object({ docId: v.id('docs'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), restrictedTo: v.optional(v.array(v.id('members'))) })),
     // The job removing the next batch, while one is due.
     next: v.optional(v.id('_scheduled_functions')),
     retryAt: v.optional(v.number()), supersededBy: v.optional(v.id('deletions')),
   }).index('by_workspaceId', ['workspaceId']).index('by_rootId_and_finishedAt', ['rootId', 'finishedAt'])
-    .index('by_finishedAt_and_retryAt', ['finishedAt', 'retryAt']),
+    .index('by_finishedAt_and_retryAt', ['finishedAt', 'retryAt'])
+    .index('by_kind_and_rootId', ['kind', 'rootId']),
 });

@@ -629,9 +629,64 @@ pub fn sync_relations(
     Ok(())
 }
 
+/// Legacy imports may still hold incoming edges for an otherwise live relation cell.
+fn move_kept_incoming(w: &Write, row_id: &str) -> AppResult<()> {
+    let Some(target) = w.get(Table::DatabaseRows, row_id)? else { return Ok(()) };
+    let workspace = super::str_of(&target, "workspaceId");
+    if workspace.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "select rowid, id, created, doc from importedRows where tbl = 'databaseRelationEdges'
+         and workspaceId = ?1 and {} = ?2 and rowid > ?3 order by rowid limit 100",
+        krnl_store::kept_field("targetId"),
+    );
+    let mut stmt = w.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
+    let mut after = i64::MIN;
+    loop {
+        let rows = stmt
+            .query_map(krnl_store::rusqlite::params![workspace, row_id, after], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, String>(3)?))
+            })
+            .map_err(anyhow::Error::from)?
+            .collect::<krnl_store::rusqlite::Result<Vec<_>>>()
+            .map_err(anyhow::Error::from)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (rowid, id, created, body) in rows {
+            after = rowid;
+            let Ok(edge) = serde_json::from_str::<Doc>(&body) else { continue };
+            let Some(source) = w.get(Table::DatabaseRows, super::str_of(&edge, "sourceId"))? else { continue };
+            let database_id = super::str_of(&source, "databaseId");
+            if super::str_of(&source, "workspaceId") != workspace || super::str_of(&edge, "databaseId") != database_id {
+                continue;
+            }
+            let Some(database) = get_by(w, Table::Databases, &json!(database_id))? else { continue };
+            let property = super::str_of(&edge, "propertyId");
+            if field(&database, "workspaceId") != workspace
+                || !super::database_computed::properties(&database).iter().any(|p| {
+                    field(p, "id") == property
+                        && field(p, "type") == "relation"
+                        && relation_setting(p, "databaseId") == target.get("databaseId")
+                })
+            {
+                continue;
+            }
+            if super::database_move_in::move_one(w, Table::DatabaseRelationEdges, &id, created, &body)? {
+                w.conn()
+                    .execute("delete from importedRows where id = ?1 and tbl = 'databaseRelationEdges'", [&id])
+                    .map_err(anyhow::Error::from)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Before a row goes: takes it out of every relation cell that links to it, recorded in the same batch.
 /// TS: databaseRelations.ts:239 clearIncoming
 pub fn clear_incoming(w: &Write, me: &Doc, row_id: &str, batch_id: &str, undo_database_id: &Value) -> AppResult<()> {
+    move_kept_incoming(w, row_id)?;
     let range = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", json!(row_id));
     loop {
         let page = walk_after(w, &range, None, 100)?;

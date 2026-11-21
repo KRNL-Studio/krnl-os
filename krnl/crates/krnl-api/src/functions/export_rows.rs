@@ -1,12 +1,14 @@
 //! Export access checks and row shaping. TS: hub/convex/lib/exportRows.ts.
-use super::{export_format as format, js::truthy, str_of};
+use super::{export_format as format, export_map::Hop, export_walk::take_children, js::truthy, str_of};
 use crate::{
-    access::{access, folder_path, take, visible_project_ids, Access, Feature, Level, Place, Projects},
+    access::{access, folder_path, visible_project_ids, Access, Feature, Level, Place, Projects, UNRESOLVED},
     rpc::Ctx,
 };
-use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read};
+use krnl_core::{id::is_id_of, AppError, AppResult, Table};
+use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::{Doc, Read};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::HashMap};
 
 pub(crate) struct Exporter<'a> {
@@ -28,8 +30,51 @@ impl<'a> Exporter<'a> {
             return Ok(v.clone());
         }
         let row = self.r.get(table, id)?;
+        let row = match row {
+            Some(row) => Some(row),
+            None if matches!(
+                table,
+                Table::Docs | Table::Databases | Table::DatabaseRows | Table::DatabaseTemplates | Table::Messages
+            ) =>
+            {
+                self.kept_parent(table, id)?
+            }
+            None => None,
+        };
         self.cache.borrow_mut().insert(key, row.clone());
         Ok(row)
+    }
+    /// Only the export can read these legacy parents while they are kept. A live row always wins.
+    fn kept_parent(&self, table: Table, id: &str) -> AppResult<Option<Doc>> {
+        if !is_id_of(id, table) {
+            return Ok(None);
+        }
+        let stored: Option<(f64, String)> = self
+            .r
+            .conn()
+            .query_row(
+                "select created, doc from importedRows where tbl = ?1 and id = ?2 and workspaceId = ?3
+                   and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')",
+                params![table.name(), id, str_of(&self.me, "workspaceId")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        let Some((created, body)) = stored else { return Ok(None) };
+        let Ok(mut row) = serde_json::from_str::<Doc>(&body) else { return Ok(None) };
+        if !self.same_workspace(&row) {
+            return Ok(None);
+        }
+        row.insert("_id".into(), json!(id));
+        row.insert("_creationTime".into(), json!(created));
+        Ok(Some(row))
+    }
+    // TS: hub/convex/lib/exportRows.ts messages.shape and messages.text.
+    fn reply_root(&self, message: &Doc) -> AppResult<Option<Doc>> {
+        let Some(id) = text(message, "parentId").filter(|id| !id.is_empty()) else { return Ok(None) };
+        Ok(self.get(Table::Messages, id)?.filter(|root| {
+            root.get("channelId") == message.get("channelId") && root.get("workspaceId") == message.get("workspaceId")
+        }))
     }
     fn project_ok(&self, id: Option<&str>) -> bool {
         id.is_none_or(|id| self.projects.has(id))
@@ -69,9 +114,35 @@ impl<'a> Exporter<'a> {
     }
     fn doc_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::Docs, id)? else { return Ok(false) };
-        Ok(self.same_workspace(&d)
-            && self.project_ok(text(&d, "projectId"))
-            && self.ac.at(&self.ac.list_place(&d, None)?)?.docs >= Level::View)
+        if !self.same_workspace(&d) || !self.project_ok(text(&d, "projectId")) {
+            return Ok(false);
+        }
+        match self.doc_place(&d) {
+            Ok(place) => {
+                if place.folder_id.as_deref() == Some(UNRESOLVED) && self.r.get(Table::Docs, id)?.is_none() {
+                    return Ok(false);
+                }
+                self.ac.can(&place, Feature::Docs, Level::View)
+            }
+            Err(AppError::App { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    fn doc_place(&self, doc: &Doc) -> AppResult<Place> {
+        let place = Access::resolve_doc_place_with(
+            doc,
+            |table, id| {
+                Ok(self.get(table, id)?.filter(|parent| {
+                    self.same_workspace(parent)
+                        && (table != Table::Docs || parent.get("projectId") == doc.get("projectId"))
+                }))
+            },
+            |id| Ok(crate::access::active_deletion(self.r, id)?.is_some()),
+        );
+        if matches!(place, Err(AppError::App { .. })) && self.r.get(Table::Docs, str_of(doc, "_id"))?.is_some() {
+            return self.ac.list_place(doc, None);
+        }
+        place
     }
     fn database_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::Databases, id)? else { return Ok(false) };
@@ -82,7 +153,7 @@ impl<'a> Exporter<'a> {
     }
     fn row_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::DatabaseRows, id)? else { return Ok(false) };
-        Ok(!truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
+        Ok(self.same_workspace(&d) && !truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
     }
     // TS: hub/convex/lib/exportRows.ts:95 readers, each `sees` in its original short-circuit order.
     pub fn sees(&self, table: &str, d: &Doc) -> AppResult<bool> {
@@ -126,6 +197,9 @@ impl<'a> Exporter<'a> {
     }
     pub fn shape(&self, table: &str, d: &Doc) -> AppResult<Doc> {
         let mut out = d.clone();
+        if table == "messages" && truthy(d.get("parentId")) && self.reply_root(d)?.is_none() {
+            out.remove("parentId");
+        }
         if table == "members" && truthy(d.get("removed")) {
             out.retain(|k, _| {
                 ["_id", "_creationTime", "workspaceId", "kind", "name", "role", "removed"].contains(&k.as_str())
@@ -146,23 +220,41 @@ impl<'a> Exporter<'a> {
         }
         Ok(out)
     }
+    fn message_dir(&self, d: &Doc) -> AppResult<String> {
+        let c = self.get(Table::Channels, str_of(d, "channelId"))?;
+        Ok(format!(
+            "{}/{}",
+            self.scope_key(c.as_ref().and_then(|c| text(c, "projectId")))?,
+            c.as_ref()
+                .map(|c| format::required_text(c, "name").map(format::slug))
+                .transpose()?
+                .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
+        ))
+    }
+
+    // TS: hub/convex/lib/exportRows.ts stageMessage.
+    pub fn stage_message(&self, message: &Doc, markdown: bool) -> AppResult<Value> {
+        let thread_key = |id: &str| {
+            let joined = format!("{}\n{}\n{id}", str_of(message, "workspaceId"), str_of(message, "channelId"));
+            format!("{:x}", Sha256::digest(joined.as_bytes()))
+        };
+        let mut data = json!({ "key": thread_key(str_of(message, "_id")) });
+        if let Some(parent) = text(message, "parentId").filter(|id| !id.is_empty()) {
+            data["parent"] = json!(thread_key(parent));
+        }
+        if markdown {
+            data["author"] = json!(self.name(text(message, "authorId"))?);
+            data["channelDir"] = json!(self.message_dir(message)?);
+        }
+        Ok(data)
+    }
+
     // TS: hub/convex/lib/exportRows.ts:107 messages.text, 122 issues.text, 164 docs.text.
     pub fn files(&self, table: &str, d: &Doc) -> AppResult<Vec<Value>> {
         Ok(match table {
             "messages" => {
-                let c = self.get(Table::Channels, str_of(d, "channelId"))?;
-                let dir = format!(
-                    "{}/{}",
-                    self.scope_key(c.as_ref().and_then(|c| text(c, "projectId")))?,
-                    c.as_ref()
-                        .map(|c| format::required_text(c, "name").map(format::slug))
-                        .transpose()?
-                        .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
-                );
-                let root = match text(d, "parentId").filter(|s| !s.is_empty()) {
-                    Some(id) => self.get(Table::Messages, id)?,
-                    None => None,
-                };
+                let dir = self.message_dir(d)?;
+                let root = self.reply_root(d)?;
                 let reply = root
                     .map(|root| {
                         Ok::<_, AppError>((
@@ -178,8 +270,14 @@ impl<'a> Exporter<'a> {
             }
             "issues" => {
                 let p = self.get(Table::Projects, str_of(d, "projectId"))?;
-                let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", str_of(d, "_id"));
-                let rows = take(self.r.walk(&range, Order::Asc, None)?, 501, |_| true);
+                let hop = Hop {
+                    table: Table::IssueActivity.name(),
+                    index: "by_issueId",
+                    eq: vec![("issueId", "_id")],
+                    extra: None,
+                    membership: false,
+                };
+                let rows = take_children(self.r, &hop, d, 501)?;
                 let mut comments = Vec::new();
                 for a in rows.iter().take(500) {
                     let author = if truthy(a.get("authorId")) {
@@ -221,7 +319,7 @@ impl<'a> Exporter<'a> {
             }
             "docs" => {
                 let folders = self.ac.folders()?;
-                let place = self.ac.list_place(d, None)?;
+                let place = self.doc_place(d)?;
                 vec![format::doc_file(
                     d,
                     if truthy(d.get("projectId")) { Some(self.scope_key(text(d, "projectId"))?) } else { None },

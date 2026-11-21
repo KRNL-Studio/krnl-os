@@ -299,6 +299,32 @@ async fn actual_import_to_registered_job_and_public_app_bytes() {
     assert_eq!(got, (StatusCode::OK, fx.bytes[1].clone()));
 }
 
+#[test]
+fn a_kept_board_claim_uses_the_import_workspace_stamp() {
+    let fx = fixture();
+    let foreign = fx.w.put(
+        Table::Boards,
+        json!({
+            "workspaceId": new_id(Table::Workspaces), "name": "Foreign board",
+        }),
+    );
+    let claim = fx.media[0].as_deref().unwrap();
+    fx.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update importedRows set doc = json_set(doc, '$.boardId', ?2) where id = ?1",
+                params![claim, foreign],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    promote(&fx);
+    assert!(stored(&fx, &fx.files[0]).is_none());
+    assert!(kept_rows(&fx).iter().any(|(id, ..)| id == claim));
+    assert!(stored(&fx, &fx.files[1]).is_some());
+}
+
 #[tokio::test]
 async fn every_file_moves_in_with_its_ids_times_and_claims_and_a_second_run_changes_nothing() {
     let fx = fixture();

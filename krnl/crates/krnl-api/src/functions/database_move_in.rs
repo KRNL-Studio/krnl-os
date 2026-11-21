@@ -19,7 +19,7 @@
 //! them (`kept_forms`).
 
 use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
-use krnl_store::rusqlite::{params, ToSql};
+use krnl_store::rusqlite::{params, OptionalExtension, ToSql};
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
@@ -322,7 +322,7 @@ fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64
 /// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
 /// already. An edge moves in only while its row's cell still names the row it points at, as an edge is
 /// kept only for a cell that does; one that does not is stale, and goes.
-fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
+pub(super) fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
     if table_number_of(id) != Some(table.number()) {
         tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
         return Ok(false);
@@ -341,9 +341,15 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         tracing::warn!(id, "Kept row names a page that is not its own");
         return Ok(false);
     }
-    if table == Table::DatabaseRelationEdges && !mirrors_its_cell(w, &fields)? {
-        tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
-        return Ok(true);
+    if table == Table::DatabaseRows && !own_parent(w, id, &fields)? {
+        return Ok(false);
+    }
+    if table == Table::DatabaseRelationEdges {
+        match mirrors_its_cell(w, &fields)? {
+            Some(true) => {}
+            Some(false) => return Ok(true),
+            None => return Ok(false),
+        }
     }
     insert_kept(w, table, id, created, fields)
 }
@@ -371,12 +377,50 @@ fn holds_its_page(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
         && page.get("workspaceId") == row.get("workspaceId"))
 }
 
-/// Whether an edge's row is here and its cell for the edge's property names the edge's target.
-fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<bool> {
+/// A parent may move in later in this batch, but it must be a row of the same database and workspace.
+fn own_parent(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
+    let Some(parent) = row.get("parentId").filter(|v| !v.is_null()) else { return Ok(true) };
+    let Some(parent) = parent.as_str().filter(|p| *p != id && is_id_of(p, Table::DatabaseRows)) else {
+        return Ok(false);
+    };
+    Ok(row_live_or_kept(w, parent, row)?.is_some_and(|p| p.get("databaseId") == row.get("databaseId")))
+}
+
+fn row_live_or_kept(w: &Write, id: &str, owner: &Doc) -> AppResult<Option<Doc>> {
+    if let Some(row) = w.get(Table::DatabaseRows, id)? {
+        return Ok(same_workspace(row.get("workspaceId"), owner.get("workspaceId")).then_some(row));
+    }
+    let Some(workspace) = owner.get("workspaceId").and_then(Value::as_str) else { return Ok(None) };
+    if w.moved_in_already(id)? {
+        return Ok(None);
+    }
+    let stored: Option<String> = w
+        .conn()
+        .query_row(
+            "select doc from importedRows where id = ?1 and tbl = 'databaseRows' and workspaceId = ?2",
+            params![id, workspace],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    Ok(stored
+        .and_then(|doc| serde_json::from_str::<Doc>(&doc).ok())
+        .filter(|row| same_workspace(row.get("workspaceId"), owner.get("workspaceId"))))
+}
+
+/// A live cell that dropped its target makes the edge stale. An unverified endpoint stays kept.
+fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<Option<bool>> {
     let text = |k: &str| edge.get(k).and_then(Value::as_str).unwrap_or_default();
-    let Some(source) = w.get(Table::DatabaseRows, text("sourceId"))? else { return Ok(false) };
+    let Some(source) = w.get(Table::DatabaseRows, text("sourceId"))? else { return Ok(None) };
+    if source.get("databaseId") != edge.get("databaseId") {
+        return Ok(None);
+    }
     let cell = source.get("values").and_then(|v| v.get(text("propertyId")));
-    Ok(cell.and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|t| t.as_str() == Some(text("targetId")))))
+    let target = text("targetId");
+    if !cell.and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|t| t.as_str() == Some(target))) {
+        return Ok(Some(false));
+    }
+    Ok(row_live_or_kept(w, target, &source)?.map(|_| true))
 }
 
 #[cfg(test)]

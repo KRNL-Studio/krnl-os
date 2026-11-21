@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Cursor, Doc, Order, Read};
+use krnl_store::{Cursor, Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -268,12 +268,15 @@ pub fn search(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// Where a cursor points: None, "" and "_end_cursor" point nowhere, as in the engine.
-fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
+fn place(cursor: Option<&str>, end: Option<&Index>) -> AppResult<Option<Cursor>> {
     match cursor {
         None | Some("" | "_end_cursor") => Ok(None),
-        Some(c) => {
-            Cursor::decode(c).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))
+        Some(c) => match end {
+            Some(ix) => ix.decode_end(c),
+            None => Cursor::decode(c),
         }
+        .map(Some)
+        .ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
     }
 }
 
@@ -352,9 +355,12 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if opts.cursor.as_deref() == Some("_end_cursor") {
         return Ok(Visible::empty().map(|_: Value| paginated(Vec::new(), true, "_end_cursor".into())));
     }
-    let mut last = place(opts.cursor.as_deref())?;
-    let end = place(opts.end_cursor.as_deref())?;
     let ix = range.index();
+    let mut last = place(opts.cursor.as_deref(), None)?;
+    let end = place(opts.end_cursor.as_deref(), Some(ix))?;
+    if let Some(end) = &end {
+        end.refuse_nul(ix)?;
+    }
     let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let (mut page, mut cursor, mut done) = (Vec::new(), String::from("_end_cursor"), false);
     loop {

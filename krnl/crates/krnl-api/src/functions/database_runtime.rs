@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{table_number_of, AppError, AppResult, Table};
-use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
+use krnl_store::{kept_field, Doc, Index, IndexRange, Order, Read, Write};
 use serde_json::{json, Map, Value};
 
 use super::database_query::{database_rows, jsonb_cmp};
@@ -138,6 +138,44 @@ pub(crate) fn database_descendants(r: &krnl_store::Read, database_id: &str, row_
     });
     rows.truncate(50_001);
     Ok(rows)
+}
+
+/// Materialise verified descendants left by a legacy import before writing the hierarchy. They
+/// then use the live depth rules, relation cleanup, row counts and held page updates.
+pub(super) fn move_kept_descendants(w: &Write, database: &Value, root: &Value) -> AppResult<()> {
+    let Some(workspace) = database.get("workspaceId").and_then(Value::as_str) else { return Ok(()) };
+    let database_id = string(field(database, "_id"));
+    let root_id = string(field(root, "_id"));
+    if root.get("workspaceId").and_then(Value::as_str) != Some(workspace) {
+        return Ok(());
+    }
+    let sql = format!(
+        "select id, created, doc from importedRows
+         where tbl = 'databaseRows' and workspaceId = ?1 and {} = ?1 and {} = ?2 and id <> ?3
+         and exists (select 1 from json_each(case when json_valid(doc) then
+             case when json_type(doc, '$.ancestors') = 'array' then {} end end) where type = 'text' and value = ?3)
+         and not exists (select 1 from databaseRows live where live.id = importedRows.id)
+         order by id limit 50001",
+        kept_field("workspaceId"),
+        kept_field("databaseId"),
+        kept_field("ancestors"),
+    );
+    let mut stmt = w.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
+    let rows = stmt
+        .query_map(krnl_store::rusqlite::params![workspace, database_id, root_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?))
+        })
+        .map_err(anyhow::Error::from)?
+        .collect::<krnl_store::rusqlite::Result<Vec<_>>>()
+        .map_err(anyhow::Error::from)?;
+    for (id, created, doc) in rows {
+        if !w.moved_in_already(&id)? && super::database_move_in::move_one(w, Table::DatabaseRows, &id, created, &doc)? {
+            w.conn()
+                .execute("delete from importedRows where id = ?1 and tbl = 'databaseRows'", [id])
+                .map_err(anyhow::Error::from)?;
+        }
+    }
+    Ok(())
 }
 
 /// Which rows `databaseRowsFor` looks up.

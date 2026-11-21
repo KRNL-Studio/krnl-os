@@ -1001,7 +1001,7 @@ async function purgeAndCheck(
   tagName: string,
   expectedLeft: string[],
   by?: Member | Id<'users'>,
-  /** Rows outside the root the purge is meant to change: a reply's thread root, whose count drops. */
+  /** Rows outside the root that change, such as a reply’s thread root or an ambiguous file. */
   changes: string[] = [],
 ) {
   const before = await snapshot(w.schema);
@@ -1093,18 +1093,20 @@ describe('purging each kind of root', () => {
   test('a doc takes its child pages, revisions, edits, links, files and inbox items, and its editor text', async () => {
     const w = await world();
     const s = w.sets.p1;
-    const { before, log } = await purgeAndCheck(
+    const { before, after, log } = await purgeAndCheck(
       w,
       { kind: 'doc', id: s.D },
       'doc:p1',
       ['docs.supersededBy'],
       w.members.rohit,
+      [s.shared],
     );
     expect(log.workspaceId).toBe(w.W);
     // The editor text was really there to go: two pages' worth.
     const editor = [...w.owned.get('doc:p1')!].filter((id) => before.get(id)?.tbl.startsWith('prosemirrorSync/'));
     expect(editor.length).toBeGreaterThanOrEqual(2);
-    // The file two pages claimed stays while one still does.
+    // The remaining claim keeps the bytes but gains no access.
+    expect(after.get(s.shared)?.doc).toEqual({ ...before.get(s.shared)?.doc, ambiguousClaims: true });
     const stays = await sql.unsafe(`select 1 from ${w.schema}.documents where id = $1`, [s.shared]);
     expect(stays).toHaveLength(1);
   });

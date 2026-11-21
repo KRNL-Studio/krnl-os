@@ -7,6 +7,7 @@ import { resolveTemplateValues } from './databaseTemplates';
 import { liveDocument, commitPreparedDocument } from './prosemirror';
 import { blocksNode, documentMarkdown } from './lib/document';
 import { recordUpload } from '../server/engine/runtime';
+import { publicOrigin } from '../server/files';
 
 async function fixture() {
   const t = setup();
@@ -146,7 +147,9 @@ test('template attachments are privately copied and survive template removal', a
           blocksNode([
             { type: 'image', props: { url: `atlas://file/${storageId}` } },
             // A download link names the file too, and is copied to the copy's file (KOB-406).
-            { type: 'image', props: { url: `https://atlas.test/api/storage/template-image?storageId=${storageId}&token=old-token` } },
+            { type: 'image', props: { url: `${publicOrigin()}/api/storage/template-image?storageId=${storageId}&token=old-token` } },
+            { type: 'image', props: { url: `/api/storage/template-image?storageId=%${storageId.charCodeAt(0).toString(16)}${storageId.slice(1)}` } },
+            { type: 'image', props: { url: `https://example.com/api/storage/template-image?storageId=${storageId}&mode=1#image` } },
             { type: 'image', props: { url: `https://example.com/image?storageId=${storageId}` } },
             { type: 'paragraph', content: `Literal storageId=${storageId}` },
           ]).toJSON(),
@@ -208,16 +211,27 @@ test('template attachments are privately copied and survive template removal', a
       ).page,
     ).toMatchObject([{ propertyId: '__created', kind: 'created' }]);
     const copiedPage = await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, pageId)).doc));
-    expect(copiedPage.split(`atlas://file/${attachment!.storageId}`)).toHaveLength(3);
-    expect(copiedPage).not.toContain('/api/storage/template-image');
+    expect(copiedPage.split(`atlas://file/${attachment!.storageId}`)).toHaveLength(4);
+    const external = `https://example.com/api/storage/template-image?storageId=${sourceMedia!.storageId}&mode=1#image`;
+    expect(copiedPage).toContain(external);
     expect(copiedPage).not.toContain('old-token');
-    // Other text that names the source's file names the copy: the page shows only files it holds (KOB-406).
-    expect(copiedPage).toContain(`https://example.com/image?storageId=${attachment!.storageId}`);
-    expect(copiedPage).toContain(`Literal storageId=${attachment!.storageId}`);
-    expect(copiedPage).not.toContain(sourceMedia!.storageId);
+    expect(copiedPage).toContain('https://example.com/image?storageId=' + sourceMedia!.storageId);
+    expect(copiedPage).toContain('Literal storageId=' + sourceMedia!.storageId);
+    await owner.mutation(api.databaseTemplates.save, { databaseId, templateId: id, name: 'With image', values: { text: 'Default note' } });
+    await owner.mutation(api.databaseTemplates.configure, { databaseId, defaultId: id });
+    const result = await owner.mutation(api.databaseRowCopies.duplicate, { databaseId, rowIds: ids });
+    const rowCopy = (await owner.query(api.databases.row, { databaseId, rowId: result.ids[0] }))!;
+    const copyFiles = await owner.query(api.filesAccess.list, { docId: rowCopy.pageId! as Id<'docs'> });
+    expect(copyFiles).toHaveLength(1);
+    expect(copyFiles[0].storageId).not.toBe(attachment!.storageId);
+    expect(rowCopy.values.files).toEqual([copyFiles[0].storageId]);
+    expect(rowCopy.values.text).toBeUndefined();
+    const duplicatedPage = await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, rowCopy.pageId!)).doc));
+    expect(duplicatedPage.split(`atlas://file/${copyFiles[0].storageId}`)).toHaveLength(4);
+    expect(duplicatedPage).toContain(external);
     await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: id });
     expect(await owner.query(api.docs.get, { docId: pageId })).toBeTruthy();
-    expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(3);
+    expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(4);
   } finally {
     await sql.end();
   }

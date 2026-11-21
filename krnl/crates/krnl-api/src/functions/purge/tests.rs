@@ -22,6 +22,33 @@ use crate::functions::{find, job, now_ms, Job};
 
 type Rows = BTreeMap<String, (Table, Value)>;
 
+// TS: hub/convex/lib/purge.ts children. Project issues follow status and rank before creation.
+#[test]
+fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
+    let w = World::new("purge-index-order");
+    let project = w.put(Table::Projects, json!({ "workspaceId": w.ws, "name": "Project" }));
+    let issue = |rank: i64| {
+        w.put(
+            Table::Issues,
+            json!({
+                "workspaceId": w.ws, "projectId": project, "status": "todo", "rank": rank, "title": "Issue",
+            }),
+        )
+    };
+    let earlier = issue(2);
+    let later = issue(1);
+    w.app
+        .store
+        .write(|tx| {
+            let mut counts = Counts::default();
+            assert!(!pass(tx, &root(RootKind::Project, &project), &mut counts, 1, None, None)?);
+            assert!(tx.get(Table::Issues, &earlier)?.is_some());
+            assert!(tx.get(Table::Issues, &later)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app
@@ -695,7 +722,7 @@ fn named<'a>(before: &Rows, ids: impl Iterator<Item = &'a String>) -> Vec<String
 }
 
 /// Purge a root to the end, and check the tags against what went. `changes` are rows outside the root
-/// the purge is meant to change: a reply's thread root, whose count drops. TS: purge.test.ts:1010
+/// the purge is meant to change, such as a reply's thread root or an ambiguous file. TS: purge.test.ts:1000
 fn purge_and_check(
     x: &Atlas,
     root: Root,
@@ -811,15 +838,17 @@ fn root(kind: RootKind, id: &str) -> Root {
 fn a_doc_takes_its_child_pages_revisions_edits_links_files_and_inbox_items_and_its_editor_text() {
     let x = atlas("purge-doc");
     let s = &x.sets["p1"];
-    let (before, _, log) =
-        purge_and_check(&x, root(RootKind::Doc, &s.d), "doc:p1", &["docs.supersededBy"], &x.w.me, &[]);
+    let (before, after, log) =
+        purge_and_check(&x, root(RootKind::Doc, &s.d), "doc:p1", &["docs.supersededBy"], &x.w.me, &[&s.shared]);
     assert_eq!(log["workspaceId"], json!(x.w.ws));
     // The editor text was really there to go: two pages' worth.
     let editor =
         x.owned["doc:p1"].iter().filter(|id| before.get(*id).is_some_and(|r| r.0 == Table::DocUpdates)).count();
     assert!(editor >= 2, "{editor}");
     // The file two pages claimed stays while one still does.
-    assert!(snapshot(&x.w).contains_key(&s.shared));
+    let mut expected = before[&s.shared].1.clone();
+    expected["ambiguousClaims"] = json!(true);
+    assert_eq!(after[&s.shared].1, expected);
 }
 
 // TS: purge.test.ts:1112
@@ -1524,7 +1553,6 @@ fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
     let want = [
         "issues.parentId",
         "messages.parentId",
-        "databaseRows.parentId",
         "databaseRows.pageId",
         "databaseTemplates.pageId",
         "databaseForms.actorId",

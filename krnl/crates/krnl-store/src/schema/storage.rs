@@ -48,6 +48,21 @@ pub(super) static SCHEMA: Schema = Schema {
             "end;\n",
             "create index _storage_by_local_arrival on _storage(local_arrival, id);",
         ),
+    }, Migration {
+        // TS: hub/server/engine/sql.ts storage_ceiling_generation. Native kept files count too.
+        name: "storage/004-ceiling-generation",
+        sql: "
+            create table storageCeilingGeneration (generation integer not null);
+            insert into storageCeilingGeneration values (0);
+            create trigger storageCeilingFileDeleted after delete on _storage begin
+                update storageCeilingGeneration set generation = generation + 1;
+            end;
+            create trigger storageCeilingKeptFileDeleted after delete on importedFiles begin
+                update storageCeilingGeneration set generation = generation + 1;
+            end;
+            create trigger storageCeilingUploadDeleted after delete on fileUploads when old.storage_id is null begin
+                update storageCeilingGeneration set generation = generation + 1;
+            end;",
     }],
     indexes: &[Index::new(Table::Storage, "by_workspaceId", &["workspaceId"])],
 };
@@ -62,12 +77,13 @@ mod tests {
         let path = temp_db("document-upload-upgrade");
         let key = [57; 32];
         let added = "storage/002-document-uploads";
+        let dependent = "storage/004-ceiling-generation";
         let before;
         {
             let c = connect(&path, &key).unwrap();
             c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
             c.pragma_update(None, "user_version", crate::NAMED).unwrap();
-            for m in schema::migrations().filter(|m| m.name != added) {
+            for m in schema::migrations().filter(|m| ![added, dependent].contains(&m.name)) {
                 c.execute_batch(m.sql).unwrap();
                 c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
             }
@@ -86,10 +102,13 @@ mod tests {
                 .read(|r| {
                     let c = r.conn();
                     let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
-                    assert_eq!(count("select count(*) from migrations")?, before + 1);
+                    assert_eq!(count("select count(*) from migrations")?, before + 2);
                     assert_eq!(
-                        c.query_row("select count(*) from migrations where name<>?1 and at<>42.25", [added], |r| r
-                            .get::<_, i64>(0))?,
+                        c.query_row(
+                            "select count(*) from migrations where name<>?1 and name<>?2 and at<>42.25",
+                            [added, dependent],
+                            |r| r.get::<_, i64>(0)
+                        )?,
                         0
                     );
                     let old: Vec<u8> =

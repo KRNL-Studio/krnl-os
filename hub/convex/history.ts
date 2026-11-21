@@ -788,7 +788,7 @@ export async function exportHistoryPage(ctx: QueryCtx, user: Doc<'users'>, table
   if (!hops || 'skip' in rule) fail('bad_request', 'That table is not exported');
   const scope = `personal:${user._id}:${table}`;
   const never = rule.never;
-  const page = await pageOf(walk(ctx.db as unknown as Db, hops, user, decodeCursor(cursor, scope), async () => true), async (step) => {
+  const page = await pageOf(walk(ctx.db as unknown as Db, hops, user, decodeCursor(cursor, scope), async () => true, async (row) => row.userId === user._id), async (step) => {
     if (step.row.userId !== user._id) return null;
     const row = without(step.row, never);
     return { value: row, chars: JSON.stringify(row).length };

@@ -55,7 +55,7 @@ pub(crate) fn duplicate_rows_for(
             me,
             database_id,
             &json!([values]),
-            AddRows { key_property: None, batch_id: Some(batch_id.clone()), template: None, actor_id: None },
+            AddRows { key_property: None, batch_id: Some(batch_id.clone()), template: Some(""), actor_id: None },
         )?;
         let copy = added["ids"][0].as_str().expect("one added row");
         if let Some(parent) = row.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()) {

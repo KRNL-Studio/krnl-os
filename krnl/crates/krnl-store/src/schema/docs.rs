@@ -66,6 +66,15 @@ pub(super) static SCHEMA: Schema = Schema {
             search_ranking!("docs", "search_title", "title", "workspaceId"),
         ),
     },
+    // Keep both migration names for stores that ran them. New upgrades never build the retired
+    // substring index. Detach and purge already parse revision links directly.
+    Migration { name: "docs/003-revision-files", sql: "" },
+    Migration {
+        name: "docs/004-retire-revision-file-text-index",
+        sql: "drop trigger if exists docRevisionFiles_insert;
+              drop trigger if exists docRevisionFiles_update;
+              drop table if exists docRevisionFiles;",
+    },
         Migration {
             name: "docs/004-scoped-postings",
             sql: concat!(

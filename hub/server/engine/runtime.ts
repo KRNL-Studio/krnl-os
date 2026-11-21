@@ -118,7 +118,7 @@ export type Root = {
   /** Each scope's topic home (homesOf), looked up once per request. */
   topicHomes: Map<string, TopicHome | null>;
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
-   *  Errors, dropping Postgres's code, so the retry loop looks here. */
+   *  Errors, dropping Postgres's code, so write retries look here. */
   conflict: unknown;
   /** Opt-in diagnostics for local fixtures; never included in client notices. */
   profile?: (phase: string, ms: number) => void;
@@ -939,8 +939,8 @@ async function nextMatch(e: Exec, s: Stream): Promise<Record<string, any> | null
 function encodeCursor(keys: (Value | undefined)[]) {
   return JSON.stringify(keys.map((k) => (k === undefined ? null : JSON.stringify(convexToJson(k)))));
 }
-function decodeCursor(c: string): (Value | undefined)[] {
-  return (JSON.parse(c) as (string | null)[]).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
+function decodeCursor(c: string, limit?: number): (Value | undefined)[] {
+  return (JSON.parse(c) as (string | null)[]).slice(0, limit).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
 }
 
 /* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
@@ -971,7 +971,7 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   let continueCursor = '_end_cursor';
   let isDone = false;
   if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
-  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor), bound) : null);
+  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor, bound === 'end' ? s.fields.length : undefined), bound) : null);
   const [first, end] = await Promise.all([resume(a.cursor, 'start'), resume(a.endCursor, 'end')]);
   let lastKeys: (Value | undefined)[] | null = first;
   const scanned: Record<string, any>[] = [];
@@ -1105,6 +1105,7 @@ const isConflict = (err: unknown) => {
   const code = (err as { code?: string } | null)?.code;
   return !!code && SERIALIZATION.has(code);
 };
+const isWriteContention = (err: unknown) => isConflict(err) || (err as { code?: string } | null)?.code === '55P03';
 
 /* Every write the engine makes begins its transaction `read write`, never with the connection's
    default. A pooled connection can carry a session-level `default_transaction_read_only = on` that
@@ -1159,6 +1160,7 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
 /** A browser write's id: whose it is and the id the client gave it (write_receipts in sql.ts). */
 export type WriteReceipt = { owner: string; opId: string };
 type Receipt = WriteReceipt & { path: string };
+type JobClaim = { id: string; token: string };
 const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
 /** How long a write's result is kept for a resend: far longer than any client retries. */
 export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
@@ -1190,7 +1192,7 @@ export async function runInlineMutation(root: Root, handler: (ctx: any) => any):
   return await mutate(root, '', (ctx) => handler(ctx), {});
 }
 
-async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt): Promise<any> {
+async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt, claim?: JobClaim & { check: (value: unknown) => void }): Promise<any> {
   const invoke = async (e: Exec) => {
     const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
@@ -1227,6 +1229,14 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     const gate: Gate = { open: true, parent: null };
     try {
       const value = await transact(SERIALIZABLE_WRITE, async (tx) => {
+        if (claim) {
+          // Hold the claim while this mutation runs. Recovery and cancellation cannot settle it midway through.
+          const owned = await tx.unsafe(
+            `select 1 from ${D()} where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and doc->'state'->>'claim' = $2 for update`, [claim.id, claim.token],
+          );
+          if (!owned.length) return null;
+        }
         if (receipt) {
           const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
             path: string;
@@ -1244,6 +1254,10 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
+        if (claim) {
+          claim.check(v);
+          await setJob(tx, claim, { kind: 'success' });
+        }
         notices = await topicsOf(e.writes, tx, root.topicHomes);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
@@ -1282,6 +1296,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
         }
         console.warn(`[engine] mutation in ${component || 'app'} still conflicting after ${attempt} attempts`);
         // As Convex does on a hot document: give up with an error that says so.
+        if (isConflict(err)) root.conflict = err;
         throw new ConvexError({ code: 'conflict', message: 'Busy: too many simultaneous changes to the same data. Try again.' });
       }
       throw err;
@@ -1300,14 +1315,6 @@ export async function runAction(root: Root, path: FunctionPath, args: Record<str
   const value = jsonToConvex(JSON.parse(raw));
   checkReturn(r.returns, value, path);
   return value;
-}
-
-/** Run any function by path, as the scheduler does. */
-async function runAny(root: Root, path: FunctionPath, args: Record<string, any>) {
-  const { func } = await resolve(path, 'any');
-  if (func.isQuery) return runQuery(root, path, args);
-  if (func.isMutation) return runMutation(root, path, args);
-  return runAction(root, path, args);
 }
 
 /** Run an HTTP action (a route's handler from convex/http.ts) for a request. */
@@ -1347,50 +1354,72 @@ const MAX_INTERRUPTIONS = 3;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
 
-async function setJob(id: string, state: Record<string, unknown>) {
-  const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
-  await transact(WRITE, (tx) =>
-    tx.unsafe(
-      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
-      done ? [id, storedJson(state), Date.now()] : [id, storedJson(state)],
-    ),
+async function setJob(tx: Tx, claim: JobClaim | string, state: Record<string, unknown>) {
+  const id = typeof claim === 'string' ? claim : claim.id;
+  const token = typeof claim === 'string' ? null : claim.token;
+  await tx.unsafe(
+    `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb) || jsonb_build_object('completedTime', $4::float8)
+     where id = $1 and ($2::text is null or (doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2))`,
+    [id, token, storedJson(state), Date.now()],
   );
 }
 
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
 export async function runJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
-  const job = rows[0]?.doc;
-  if (!job || job.state?.kind !== 'pending') return;
-  const wait = job.scheduledTime - Date.now();
+  const pending = rows[0]?.doc;
+  if (!pending || pending.state?.kind !== 'pending') return;
+  const wait = pending.scheduledTime - Date.now();
   if (wait > 0) {
     if (wait > 25_000) return; // left for the sweeper
     await new Promise((res) => setTimeout(res, wait));
   }
-  // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
-  // the lease run out and settles the job (recoverJobs).
-  const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
+  // Mutations lock their claim in the write transaction. Other jobs renew their lease while running.
+  // The sweep settles expired claims after an instance stops.
+  const claim = { id, token: randomUUID() };
+  const lease = () => JSON.stringify({ kind: 'inProgress', claim: claim.token, leaseUntil: Date.now() + JOB_LEASE_MS });
   const claimed = (await transact(WRITE, (tx) =>
-    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`, [id, lease()]),
-  )) as unknown as unknown[];
-  if (!claimed.length) return;
-  const heartbeat = setInterval(() => {
-    transact(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
-      .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
-  }, HEARTBEAT_MS);
-  heartbeat.unref?.();
+    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $3 returning doc`, [id, lease(), Date.now()]),
+  )) as unknown as { doc: any }[];
+  const job = claimed[0]?.doc;
+  if (!job) return;
   const root = newRoot(null);
   root.scheduledFunctionId = id;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
-    await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
-    await setJob(id, { kind: 'success' });
-  } catch (err) {
-    console.error(`Scheduled function ${job.name} failed`, err);
-    await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+    try {
+      const path = { component: job.component ?? '', udfPath: job.name };
+      const args = jsonToConvex(job.args[0]) as Record<string, any>;
+      const r = await resolve(path, 'any');
+      if (r.func.isMutation) {
+        checkArgs(r.args, args, path);
+        await mutate(root, path.component, r.handler, args, undefined, undefined, {
+          ...claim, check: (value) => checkReturn(r.returns, value, path),
+        });
+        return;
+      }
+      heartbeat = setInterval(() => {
+        transact(WRITE, (tx) => tx.unsafe(
+          `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb)
+           where id = $1 and doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2`,
+          [id, claim.token, lease()],
+        )).catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
+      }, HEARTBEAT_MS);
+      heartbeat.unref?.();
+      if (r.func.isQuery) await runQuery(root, path, args);
+      else await runAction(root, path, args);
+    } catch (err) {
+      console.error(`Scheduled function ${job.name} failed`, err);
+      if (!(await retryDeletionJob(claim, job, root, err))) {
+        await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) }));
+      }
+      return;
+    }
+    await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'success' }));
   } finally {
     clearInterval(heartbeat);
+    await Promise.allSettled(root.background);
   }
-  await Promise.allSettled(root.background);
 }
 
 /** Settle jobs whose instance died mid-run (their lease ran out). A query or mutation rolled back
@@ -1404,6 +1433,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
        and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $2) < $1 limit ${limit}`,
     [now, JOB_LEASE_MS],
   )) as unknown as { id: string; doc: any }[];
+  let settled = 0;
   for (const { id, doc } of rows) {
     const interrupted = (Number(doc.interrupted) || 0) + 1;
     let retry = interrupted < MAX_INTERRUPTIONS;
@@ -1415,29 +1445,34 @@ export async function recoverJobs(limit = 50): Promise<number> {
       }
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
-    console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
     const settle = (tx: Tx) =>
       tx.unsafe(
-        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'
-             and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $5) < $4`,
-        [id, JSON.stringify(state), interrupted, now, JOB_LEASE_MS],
+        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $5::float8`})
+           where id = (select id from ${D()} where id = $1 and doc->'state' = $4::text::jsonb for update skip locked)`,
+        retry ? [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state)]
+          : [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state), now],
       );
     const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
+    let changed = false;
     if (typeof importId === 'string') {
       const root = newRoot(null);
       root.scheduledFunctionId = id;
       await runInlineMutation(root, async () => {
         const e = current();
-        if ((await settle(dbOf(e))).count)
-          await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
+        const result = await settle(dbOf(e));
+        changed = result.count > 0;
+        if (changed) await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
             importId, message: 'The import stopped before it finished.',
           }, e);
       });
       await Promise.allSettled(root.background);
-    } else await transact(WRITE, settle);
+    } else changed = (await transact(WRITE, settle)).count > 0;
+    if (changed) {
+      settled++;
+      console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
+    }
   }
-  return rows.length;
+  return settled;
 }
 
 /** Delete finished jobs older than the retention, a batch at a time. */
@@ -1581,7 +1616,8 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       return out(await schedule(e, a));
     case '1.0/cancel_job':
     case '1.0/actions/cancel_job':
-      await setJob(a.id, { kind: 'canceled' });
+      if (e.tx && e.kind === 'mutation') await setJob(dbOf(e), a.id, { kind: 'canceled' });
+      else await transact(WRITE, (tx) => setJob(tx, a.id, { kind: 'canceled' }));
       return out({});
     case '1.0/createFunctionHandle': {
       const p = pathFromAddress(e, a);
@@ -1593,7 +1629,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/storageGetUrl': {
       const row = await readRow(e, a.storageId);
       const s = cfg().storage;
-      if (!row || row.tbl !== '_storage' || !s) return out(null);
+      if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true || !s) return out(null);
       return out(s.publicUrl(String((row.doc as any).path), a.storageId, {
         identity: e.root.identity,
         credential: e.root.credential,
@@ -1635,7 +1671,7 @@ async function asyncSyscallNoting(op: string, json: string): Promise<string> {
   try {
     return await asyncSyscall(op, json);
   } catch (err) {
-    if (isConflict(err)) {
+    if (isWriteContention(err)) {
       const e = als.getStore();
       if (e) e.root.conflict = err;
     }
@@ -1704,6 +1740,17 @@ export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx)
 
 export { makeFunctionReference };
 
+/** Remember that the file was inaccessible before one of its claims was removed. */
+export async function blockAmbiguousFile(storageId: string): Promise<void> {
+  await dbOf(current()).unsafe(`update ${D()} set doc = doc || '{"ambiguousClaims":true}'::jsonb where id = $1 and tbl = '_storage' and not doc @> '{"ambiguousClaims":true}'::jsonb`, [storageId]);
+}
+
+/** Move storage accounting for an already claimed file and discard the old upload authority. */
+export async function moveStoredFileWorkspace(storageId: string, workspaceId: string): Promise<void> {
+  const e = current();
+  await dbOf(e).unsafe(`update ${D()} set doc = jsonb_set(doc - 'owner' - 'grant', '{workspaceId}', to_jsonb($2::text)) where id = $1 and tbl = '_storage'`, [storageId, workspaceId]);
+}
+
 /** Bounded reverse-dependency lookup for computed refreshes after an authorized write. */
 export async function databaseDependents(rowIds: string[]) {
   const e = current();
@@ -1764,7 +1811,7 @@ export async function copyStoredFiles(storageIds: string[], target: { workspaceI
   const sources: StoredFile[] = [];
   for (const id of storageIds) {
     const row = await readRow(e, id);
-    if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+    if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true) throw new Error('No such template attachment');
     sources.push(storedFileOf({ ...(row.doc as Record<string, any>) }));
   }
   const s = cfg().storage;
@@ -1815,4 +1862,21 @@ export async function spendPairingAttempt(caller: string, now: number) {
       [newId(tableFor('rateLimiter', 'rateLimits').number), creationTime(), doc]);
   }
   return admitted;
+}
+
+// Retry these mutations after a confirmed rollback. A later sweep runs the same job id.
+const DELETION_RETRY_DELAYS = [60_000, 120_000, 240_000];
+
+async function retryDeletionJob(claim: JobClaim, job: { component?: string; name: string; deletionRetries?: number }, root: Root, error: unknown) {
+  if (job.component || (job.name !== 'workspaceDeletion:due' && job.name !== 'accountDeletion:due')) return false;
+  const retries = job.deletionRetries ?? 0;
+  const delay = DELETION_RETRY_DELAYS[retries];
+  if (!delay || !(isWriteContention(error) || isWriteContention(root.conflict))) return false;
+  await transact(WRITE, (tx) => tx.unsafe(
+    `update ${D()} set doc = doc || jsonb_build_object('state', jsonb_build_object('kind', 'pending'), 'deletionRetries', $2::int, 'scheduledTime', $3::float8)
+       where id = $1 and doc->'state'->>'kind' = 'inProgress' and coalesce((doc->>'deletionRetries')::int, 0) = $4
+       and doc->'state'->>'claim' = $5`,
+    [claim.id, retries + 1, Date.now() + delay, retries, claim.token],
+  ));
+  return true;
 }

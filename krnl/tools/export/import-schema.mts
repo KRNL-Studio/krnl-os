@@ -4,7 +4,7 @@
  * krnl-import's drift test hashes the files the snapshot is made from (`sources`) and fails when one changes;
  * Core CI runs on a change to each of their hub paths (.github/workflows/krnl-ci.yml).
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,7 +14,7 @@ import { carriedType, schemaDigest } from './schema-digest.mts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const depArg = process.argv.indexOf('--deps');
-const deps = path.resolve(depArg < 0 ? path.join(root, 'hub/node_modules') : process.argv[depArg + 1]);
+const deps = await realpath(depArg < 0 ? path.join(root, 'hub/node_modules') : process.argv[depArg + 1]);
 const require = createRequire(pathToFileURL(path.join(deps, '_import-schema.cjs')));
 const { build } = require('esbuild');
 const lock = JSON.parse(await readFile(path.join(root, 'hub/package-lock.json'), 'utf8'));
@@ -30,7 +30,7 @@ const bundle = await build({
     export { validate } from './hub/server/engine/validate.ts';
     export { stableId } from './hub/server/engine/ids.ts';
     export { convexToJson, jsonToConvex, v } from 'convex/values';`, resolveDir: root, loader: 'ts' },
-  bundle: true, platform: 'node', format: 'esm', write: false, metafile: true,
+  absWorkingDir: root, bundle: true, platform: 'node', format: 'esm', write: false, metafile: true,
   nodePaths: [deps], plugins: [{ name: 'read-locked-components', setup(b) {
     b.onResolve({ filter: /node_modules\// }, a => {
       const tail = a.path.split('node_modules/')[1];
@@ -83,7 +83,7 @@ const inputs = new Set(['hub/convex/schema.ts', 'hub/shared/databases.ts', 'hub/
   'krnl/tools/export/schema-digest.mts']);
 for (const input of Object.keys(bundle.metafile.inputs)) {
   if (input === '<stdin>') continue;
-  const absolute = path.resolve(root, input);
+  const absolute = await realpath(path.resolve(root, input));
   if (!absolute.startsWith(deps + path.sep)) inputs.add(path.relative(root, absolute));
 }
 const sources = {};
