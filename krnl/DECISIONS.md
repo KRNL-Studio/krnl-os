@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native onboarding binds sign-in after the baseline and user row arrive
+
+Decided for KOB-446 and KOB-510. Native join, pairing and recovery share a version-2
+welcome carrying workspace genesis and row, signed person and row, the baseline commitment,
+and explicit null or the full import digest and plan. The welcome is checked against the
+combined retained and incoming signed graph. A local import must prove the same digest and
+plan. A retained removal, conflicting signed policy or explicit local sign-in conflict blocks
+activation.
+
+The SQLCipher sync setting `onboarding/2` pins these fields before retaining the log. A
+second phase records that the onboarding log is complete. The complete baseline and
+eligible live workspace and user rows are prerequisites for activating capture and binding
+the local sign-in in a single app-store transaction. A restart can retry either stage. The
+host holds the profile lock for journal and log changes and gates shared writes on active
+onboarding.
+
 ## 21 Nov 2026: native authority commands commit fences and receipts together
 
 Decided for KOB-385, KOB-386, KOB-448 and the shared integration races. The opt-in
