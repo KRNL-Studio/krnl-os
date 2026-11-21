@@ -60,6 +60,13 @@ absent() { local rc=$?; [ "$rc" -eq 4 ] || exit 1; }
 asset_id() { jq -r --arg n "$2" '.assets[] | select(.name == $n) | .id' <<< "$1"; }
 # Downloads asset $1 to file $2.
 download() { gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$1" > "$2"; }
+# If GitHub applied a rename but the reply was lost, the asset's ID is still the same.
+rename_update_asset() {
+  local id=$1 name=$2 state
+  if gh api -X PATCH "$repo/releases/assets/$id" -f name="$name" > /dev/null; then return 0; fi
+  state=$(get "$repo/releases/tags/updates") || return 1
+  [ "$(asset_id "$state" "$name")" = "$id" ]
+}
 
 # The manifest offered at the end: DIR's, or on a re-run the one already published with TAG.
 cp "$dir/$manifest" "$work/manifest"
@@ -68,14 +75,21 @@ cp "$dir/$manifest" "$work/manifest"
 # what `updates` offers unless a run failed between publishing and switching it.
 newer() { [ "$1" != "$version" ] && [ "$(printf '%s\n%s\n' "$1" "$version" | sort -V | tail -n1)" = "$1" ]; }
 prefix=${tag%%-v*}-v
-newest=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft | not) | .tag_name" | sed -n "s/^$prefix\([0-9]*\.[0-9]*\.[0-9]*\)\$/\1/p" | sort -V | tail -n1)
-if [ -n "$newest" ] && newer "$newest"; then
-  fail "$prefix$newest is already published, newer than $version: nothing is changed"
-fi
+previous="$manifest.prev"
 updates=$(get "$repo/releases/tags/updates") || { absent; updates=; }
 offered_id=
 if [ -n "$updates" ]; then
   offered_id=$(asset_id "$updates" "$manifest")
+  if [ -z "$offered_id" ]; then
+    offered_id=$(asset_id "$updates" "$previous")
+    if [ -n "$offered_id" ]; then
+      rename_update_asset "$offered_id" "$manifest" || fail "could not restore $previous on updates"
+    fi
+  fi
+fi
+newest=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft | not) | .tag_name" | sed -n "s/^$prefix\([0-9]*\.[0-9]*\.[0-9]*\)\$/\1/p" | sort -V | tail -n1)
+if [ -n "$newest" ] && newer "$newest"; then
+  fail "$prefix$newest is already published, newer than $version: nothing is changed"
 fi
 if [ -n "$offered_id" ]; then
   download "$offered_id" "$work/offered"
@@ -154,9 +168,8 @@ if [ -z "$updates" ]; then
     echo "updates was made meanwhile"
 fi
 updates=$(get "$repo/releases/tags/updates")
-# The new manifest goes up beside the old one first, so a failed upload changes nothing. Then the old
-# one is deleted and the new one renamed: for that moment there is none, and an app looking then
-# finds no update and looks again later.
+# Stage the new manifest beside the old one. Keep the old asset under the aside name until the
+# replacement is public, so a publisher stopped between renames can restore it on its next run.
 next="$manifest.next"
 stale=$(asset_id "$updates" "$next")
 [ -z "$stale" ] || gh api -X DELETE "$repo/releases/assets/$stale"
@@ -167,15 +180,16 @@ updates=$(get "$repo/releases/tags/updates")
 next_id=$(asset_id "$updates" "$next")
 old_id=$(asset_id "$updates" "$manifest")
 [[ "$next_id" =~ ^[0-9]+$ ]] || fail "the upload of $next is not on updates"
-[ -z "$old_id" ] || gh api -X DELETE "$repo/releases/assets/$old_id"
-if ! gh api -X PATCH "$repo/releases/assets/$next_id" -f name="$manifest" > /dev/null; then
-  # Put the old manifest back, so installed apps are offered what they were.
-  if [ -f "$work/offered" ]; then
-    mkdir "$work/back" && cp "$work/offered" "$work/back/$manifest"
-    gh release upload updates "$work/back/$manifest" --repo "$RELEASES_REPO" || true
-  fi
+if [ -n "$old_id" ]; then
+  stale=$(asset_id "$updates" "$previous")
+  [ -z "$stale" ] || gh api -X DELETE "$repo/releases/assets/$stale"
+  rename_update_asset "$old_id" "$previous" || fail "could not rename $manifest to $previous on updates"
+fi
+if ! rename_update_asset "$next_id" "$manifest"; then
+  [ -z "$old_id" ] || rename_update_asset "$old_id" "$manifest" || true
   fail "could not rename $next to $manifest on updates"
 fi
 echo "updates now offers $tag ($manifest)"
 public "updates/$manifest" "$work/manifest"
+[ -z "$old_id" ] || gh api -X DELETE "$repo/releases/assets/$old_id"
 echo "$base/updates/$manifest is this release's"
