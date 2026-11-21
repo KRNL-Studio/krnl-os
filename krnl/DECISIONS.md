@@ -4,6 +4,15 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: ordinary detach and sweep retain shared attachment bytes
+
+Decided for m-sweep-sync-claim. A document detach keeps shared storage metadata and bytes
+when it removes the current attachment claim. Existing reference checks still keep claims
+needed by other pages or revision history. An enrolled device excludes the pinned
+workspace's storage from orphan sweep, including in the final delete transaction. Rows
+whose workspace is ambiguous are retained on an enrolled device. The upload nonce cleanup,
+standalone arrival grace and existing explicitly authorised purge use their existing rules.
+
 ## 21 Nov 2026: shared document intents carry causal checkpoint heads
 
 Decided for KOB-465 and KOB-466. Native metadata and placement intents use a `v1` JSON

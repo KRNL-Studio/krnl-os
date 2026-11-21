@@ -994,3 +994,125 @@ fn every_media_table_the_core_has_is_claimed_through_its_storage_index() {
     let ctx = Ctx::new(f.app(), &f.w.owner);
     assert_eq!(f.app().store.read(|r| Ok(authorize(&ctx, r, &id, None)?)).unwrap(), None);
 }
+
+#[tokio::test]
+async fn offline_attachment_survives_peer_detach_sweep_and_restart() {
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use krnl_core::sync_types::{BatchProvenance, Feature, Place as SyncPlace, Scope, TypedRowId};
+
+    let mut b = files("shared-file-detach");
+    let bytes = b"one shared attachment";
+    let id = b.stored(bytes, "application/pdf");
+    let key = b.path_of(&id);
+    let a = World::new("shared-file-attachment");
+    let docs = [&b.doc, &b.other_doc].map(|id| TypedRowId::new(Table::Docs, id.clone()).unwrap());
+    b.app()
+        .store
+        .write(|w| {
+            activate_shared_baseline(
+                w,
+                &b.w.ws,
+                None,
+                docs.clone().into_iter().chain([TypedRowId::new(Table::Storage, id.clone())?]),
+                [2; 32],
+            )
+        })
+        .unwrap();
+
+    let me = b.app().store.read(|r| Ok(r.get(Table::Members, &b.w.me)?.unwrap())).unwrap();
+    // The devices start with the same workspace, page and upload. Their claims are offline.
+    let copied = b
+        .app()
+        .store
+        .read(|r| {
+            [(Table::Workspaces, &b.w.ws), (Table::Docs, &b.doc), (Table::Docs, &b.other_doc), (Table::Storage, &id)]
+                .into_iter()
+                .map(|(table, id)| Ok((table, r.get(table, id)?.unwrap())))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .unwrap();
+    a.app
+        .store
+        .write(|w| {
+            for (table, mut row) in copied {
+                let row_id = row.remove("_id").unwrap();
+                let created = row.remove("_creationTime").unwrap();
+                w.insert_moved(table, row_id.as_str().unwrap(), created.as_f64().unwrap(), row)?;
+            }
+            storage::put_bytes(w, &key, bytes)?;
+            activate_shared_baseline(
+                w,
+                &b.w.ws,
+                None,
+                docs.clone().into_iter().chain([TypedRowId::new(Table::Storage, id.clone())?]),
+                [1; 32],
+            )?;
+            attach_file(&Ctx::new(&a.app, &a.owner), w, &me, &b.other_doc, &id, "offline.pdf")?;
+            Ok(())
+        })
+        .unwrap();
+    let offline_claim = a
+        .app
+        .store
+        .read(|r| {
+            Ok(r.sync_outbox_v2(0, 10)?
+                .into_values()
+                .flatten()
+                .find(|row| row.mutation.row.table() == Table::DocMedia)
+                .unwrap()
+                .mutation)
+        })
+        .unwrap();
+
+    b.w.ok(&b.w.owner, "filesAccess:attach", json!({"docId": b.doc, "storageId": id, "name": "online.pdf"}));
+    b.w.ok(&b.w.owner, "filesAccess:detach", json!({"docId": b.doc, "storageId": id}));
+    assert_eq!(b.list(&b.w.owner, &b.doc), json!([]));
+    b.app()
+        .store
+        .write(|w| {
+            let aged = now_ms() - storage::ORPHAN_AFTER_MS as f64 - 1_000.0;
+            w.conn().execute("update _storage set local_arrival = ?1 where id = ?2", (aged, &id))?;
+            Ok(())
+        })
+        .unwrap();
+    crate::scheduler::run_periodic(b.app());
+    assert_eq!(b.path_of(&id), key);
+    let path = b.app().store.path().to_owned();
+    drop(b.w.app);
+    b.w.app = Arc::new(App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), b.w.owner.clone(), None));
+    crate::scheduler::run_periodic(b.app());
+    b.app()
+        .store
+        .write(|w| {
+            let batch = BatchProvenance {
+                scope: Scope {
+                    workspace: TypedRowId::new(Table::Workspaces, b.w.ws.clone())?,
+                    place: SyncPlace::Workspace,
+                    feature: Feature::Docs,
+                    epoch: 1,
+                },
+                author: [1; 32],
+                sequence: 1,
+                batch_hash: [2; 32],
+            };
+            w.apply_batch_v2(&batch, &[offline_claim])
+        })
+        .unwrap();
+    let file = b.read(&b.w.owner, &id);
+    assert_eq!(file["name"], "offline.pdf");
+    let got = download(&b, url_of(&file)).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, bytes);
+
+    let remove = |confirm| {
+        b.w.call(
+            &b.w.owner,
+            "deleteForever:remove",
+            json!({ "target": { "kind": "doc", "id": b.other_doc }, "confirm": confirm }),
+        )
+    };
+    assert!(remove("Wrong name").is_err());
+    assert_eq!(b.path_of(&id), key);
+    assert_eq!(remove("Other doc").unwrap()["done"], true);
+    assert!(b.app().store.read(|r| r.get(Table::Storage, &id)).unwrap().is_none());
+}

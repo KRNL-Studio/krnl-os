@@ -5,7 +5,7 @@
 //! the same write as their metadata, so it keeps no such notes (krnl/DECISIONS.md, 20 Nov 2026).
 
 use krnl_core::AppResult;
-use krnl_store::{kept_field, rusqlite::params};
+use krnl_store::{kept_field, rusqlite::params, Read};
 use serde_json::{json, Value};
 
 use super::files_access::MEDIA_TABLES;
@@ -28,6 +28,9 @@ fn eligible() -> String {
     let [a, b, c] = MEDIA_TABLES;
     format!(
         "d.local_arrival < ?1 and {unclaimed}
+         and (?3 is null or (
+             json_type(d.doc, '$.workspaceId') = 'text' and d.doc ->> '$.workspaceId' != ?3
+         ))
          and not exists (
              select 1 from importedRows m where m.tbl in ('{a}', '{b}', '{c}')
              and {} = d.id and json_type(case when json_valid(m.doc) then m.doc end, '$.storageId') = 'text'
@@ -40,6 +43,10 @@ fn eligible() -> String {
     )
 }
 
+fn shared_workspace(r: &Read) -> AppResult<Option<String>> {
+    Ok(super::doc_content::active_sync_manifest(r)?.map(|manifest| manifest.workspace.id().to_owned()))
+}
+
 // TS: hub/server/files.ts:234 sweepFiles
 fn sweep(ctx: &ActionCtx, _: Value) -> AppResult<Value> {
     let cutoff = now_ms() - ORPHAN_AFTER_MS as f64;
@@ -48,17 +55,19 @@ fn sweep(ctx: &ActionCtx, _: Value) -> AppResult<Value> {
 
     // 1. Unclaimed files with local bytes and a full day of grace since their metadata arrived.
     let stale: Vec<String> = ctx.app.store.read(|r| {
+        let shared = shared_workspace(r)?;
         let sql = format!("select d.id from _storage d where {eligible} order by d.local_arrival, d.id limit ?2");
         let mut stmt = r.conn().prepare(&sql)?;
-        let ids = stmt.query_map(params![cutoff, BATCH], |row| row.get(0))?;
+        let ids = stmt.query_map(params![cutoff, BATCH, shared], |row| row.get(0))?;
         Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
     })?;
     for id in &stale {
         let done = ctx.write(|w| {
             // Checked again inside the transaction: an attachment may have claimed it since the scan.
+            let shared = shared_workspace(w)?;
             let sql = format!("select exists(select 1 from _storage d where d.id = ?2 and {eligible})");
             let still: bool =
-                w.conn().query_row(&sql, params![cutoff, id], |row| row.get(0)).map_err(anyhow::Error::from)?;
+                w.conn().query_row(&sql, params![cutoff, id, shared], |row| row.get(0)).map_err(anyhow::Error::from)?;
             if !still {
                 return Ok(false);
             }

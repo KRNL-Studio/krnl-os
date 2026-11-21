@@ -597,8 +597,18 @@ pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_
     }
     w.delete(Table::DocMedia, str_of(claim, "_id"))?;
     // The claim was the only way to read the file, so its bytes go too.
-    if claims.len() == 1 && w.get(Table::Storage, storage_id)?.is_some() {
-        storage::delete(w, storage_id)?;
+    if claims.len() == 1 {
+        if let Some(meta) = w.get(Table::Storage, storage_id)? {
+            let shared = super::doc_content::active_sync_manifest(w)?;
+            let retain = shared.is_some_and(|manifest| {
+                let workspace = manifest.workspace.id();
+                str_of(&doc, "workspaceId") == workspace
+                    || meta.get("workspaceId").and_then(Value::as_str).is_none_or(|owner| owner == workspace)
+            });
+            if !retain {
+                storage::delete(w, storage_id)?;
+            }
+        }
     }
     w.patch(Table::Docs, str_of(&doc, "_id"), touched())?;
     Ok(Value::Null)

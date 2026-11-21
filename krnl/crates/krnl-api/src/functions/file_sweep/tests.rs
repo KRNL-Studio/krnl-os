@@ -215,3 +215,25 @@ fn the_five_minute_runs_sweep_first() {
     crate::scheduler::run_periodic(&s.w.app);
     assert!(!s.here(&stray));
 }
+
+#[test]
+fn shared_orphans_do_not_consume_the_standalone_sweep_batch() {
+    let shared = fixture("sweep-shared-orphans");
+    shared
+        .w
+        .app
+        .store
+        .write(|w| crate::functions::doc_content::tests::activate_shared_baseline(w, &shared.ws, None, [], [4; 32]))
+        .unwrap();
+
+    let (shared_id, shared_bytes) = shared.stored(b"unseen shared claim");
+    shared.age(&shared_id);
+    let local = Sweep { ws: new_id(Table::Workspaces), w: shared.w };
+    let (local_id, local_bytes) = local.stored(b"standalone orphan");
+    local.age(&local_id);
+    assert_eq!(local.sweep()["released"], 1);
+    assert!(local.here(&shared_id));
+    assert_eq!(local.chunks(&shared_bytes), 1);
+    assert!(!local.here(&local_id));
+    assert_eq!(local.chunks(&local_bytes), 0);
+}
