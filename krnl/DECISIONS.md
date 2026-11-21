@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 routes rows by admitted placement
+
+Decided for KOB-445, m-sync-relations and the form and product credential items. The native
+v2 matrix routes descendants through typed parents and uses the closest signed restricted
+folder, otherwise the project or workspace. It resolves both images against the pinned workspace,
+authorized scope policy and admitted history. Unknown required parents wait. A cross-audience
+move uses a fresh creation and a separate deletion. An optional target can use a placeholder
+when its audience is independently established.
+
+V2 streams encode `krnl/sync/2:` followed by compact JSON of the typed scope. Membership,
+grants and folder audiences come from signed controls. The data stream filters local
+projections, ephemeral state, sign-in, form tokens and product credentials. Storage metadata
+uses the separately authorized attachment manifest path. Legacy sync keeps its v1 table map.
+
 ## 21 Nov 2026: v2 bootstrap and controls extend the signed membership graph
 
 Decided for KOB-445, KOB-446, KOB-450 and KOB-510. Existing membership entries keep their
