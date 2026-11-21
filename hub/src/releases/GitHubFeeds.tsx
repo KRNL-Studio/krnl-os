@@ -36,6 +36,9 @@ export function GitHubFeeds({
   const [saving, setSaving] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   if (!target || !feeds || (!feeds.repos.length && !feeds.canManage)) return null;
+  const authorityDevice =
+    'authorityDevice' in feeds && typeof feeds.authorityDevice === 'string' ? feeds.authorityDevice : undefined;
+  const retryHere = !('canRetryHere' in feeds) || feeds.canRetryHere !== false;
   const sending = feeds.repos.filter((r) => r.mode !== 'off');
   const log = wc.linkedProducts.length > 1 ? `${productLabel(target)}’s log` : 'the log';
 
@@ -120,7 +123,10 @@ export function GitHubFeeds({
                           {r.waiting === 1 ? 'One change' : `${r.waiting} changes`} on the way.
                         </p>
                       )}
-                      {r.stopped > 0 && (
+                      {!retryHere && authorityDevice && r.mode !== 'off' && (
+                        <p className="text-xs text-muted-foreground">Retry on {authorityDevice}.</p>
+                      )}
+                      {r.stopped > 0 && retryHere && (
                         <p className="flex flex-wrap items-center gap-x-2 text-xs">
                           <span className="text-status-blocked-fg">
                             {r.stopped === 1 ? 'One change wasn’t sent.' : `${r.stopped} changes weren’t sent.`}
@@ -133,7 +139,7 @@ export function GitHubFeeds({
                               disabled={saving !== null}
                               onClick={() => void sendAgain(r.githubRepoId, r.fullName)}
                             >
-                              Send again
+                              {authorityDevice ? `Send again on ${authorityDevice}` : 'Send again'}
                             </Button>
                           )}
                         </p>

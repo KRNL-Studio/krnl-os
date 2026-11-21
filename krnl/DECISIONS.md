@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared release sends require a committed start receipt
+
+Decided for m-releases-device-races, m-sync-feed-queue-local and m-sync-one-row-tables.
+The workspace authority creates or updates the feed by repository row and product ID.
+The local queue commits the project fence and send receipt before outbound I/O.
+A definitive response settles that fence once. A timed-out, interrupted or otherwise
+indeterminate send keeps its reservation and needs reconciliation. The old lease
+deadline does not authorise a second outbound call.
+
+The authority's local queue retains D9's capacity and retry behavior for settled
+failures. The signed-policy host records the authority's display name under
+`releaseFeeds:authority:<workspace ID>`. Replicas display that name and leave the
+queue untouched when asked to retry. H2 supplies the authenticated delivery adapter
+and must reconcile queued work before an authority handoff.
+
 ## 21 Nov 2026: shared release link changes and purges use the project reservation
 
 Decided for m-releases-device-races. The enrolled profile uses the verified baseline
