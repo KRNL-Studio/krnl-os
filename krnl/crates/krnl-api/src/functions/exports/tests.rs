@@ -1259,6 +1259,42 @@ fn kept_only_docs_and_databases_are_visible_with_their_owned_children() {
 }
 
 #[test]
+fn a_tombstone_suppresses_a_kept_database_and_its_exported_children() {
+    let w = World::new("exports-kept-tombstone");
+    let body = json!({ "workspaceId": w.ws, "name": "Old database", "archived": false });
+    let database = w.put(Table::Databases, body.clone());
+    let row = kept(
+        &w,
+        "databaseRows",
+        Table::DatabaseRows.number(),
+        json!({ "workspaceId": w.ws, "databaseId": database, "archived": false }),
+    );
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'databases', 2, ?2, ?3)",
+                params![database, body.to_string(), w.ws],
+            )?;
+            tx.delete(Table::Databases, &database)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!ids(&page(&w, &w.owner, "databases", None)).contains(&database));
+    assert!(!ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
+    w.app
+        .store
+        .read(|r| {
+            let ctx = Ctx::new(&w.app, &w.owner);
+            let me = crate::access::require_member(&ctx, r, &w.ws)?;
+            let exporter = super::super::export_rows::Exporter::new(&ctx, r, me)?;
+            assert!(!exporter.sees("databases", &fields(json!({ "_id": database })))?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn issue_markdown_includes_kept_activity_once_and_in_creation_order() {
     let f = fixture("export-kept-activity");
     let issue = &f.seeded["issues"];

@@ -168,6 +168,7 @@ fn kept_batch(
     }
     if export_map::native(hop.table).is_some() {
         sql.push_str(&format!(" and not exists(select 1 from {} live where live.id = importedRows.id)", hop.table));
+        sql.push_str(" and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')");
     }
     sql.push_str(&format!(" order by {sort} limit {BATCH}"));
     let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
