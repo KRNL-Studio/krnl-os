@@ -4,6 +4,17 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 decoders check record versions and JSON keys
+
+Decided for KOB-445, KOB-449 and KOB-510 after review. Each native scope, import or row
+origin, placement, operation, row mutation, batch provenance and apply receipt encodes as
+`[2, data]`. Every decoder checks the tag, including for embedded records. The operation ID
+tuple retains its numeric format tag and includes the versioned row origin. The vectors pin
+the corrected format before v2 networking is enabled.
+
+A wire set value must have unique object keys at every depth. Placement requires both
+`before` and `after` keys, with JSON null representing a side without a scope.
+
 ## 21 Nov 2026: native v2 repair replays eligible creation and field history
 
 Decided for KOB-398, KOB-435, KOB-449 and KOB-509 after review. This supersedes the first
