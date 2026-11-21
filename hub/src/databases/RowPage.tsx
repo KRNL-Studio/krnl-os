@@ -24,6 +24,7 @@ import { RowMenu } from './Subitems';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PropertyIcon } from './PropertyIcon';
 import { formatStamp, isPinned, leadProperty, presentValue, recordBlock, undoLabel, withPin } from './presentation';
+import { useLastDatabaseChange } from './lastChange';
 import { requestForView } from '../../shared/databaseViewRequest';
 import {
   displayValue,
@@ -100,6 +101,7 @@ export function RowContent({
   rowId,
   side = false,
   onOpenRow,
+  focusTitle = false,
 }: {
   data: RowData;
   rowId: Id<'databaseRows'>;
@@ -107,6 +109,7 @@ export function RowContent({
   side?: boolean;
   /** The peek passes this to step to another row without leaving the table. Without it, steps open the full page. */
   onOpenRow?: (rowId: Id<'databaseRows'>) => void;
+  focusTitle?: boolean;
 }) {
   const { database } = data;
   const databaseId = database._id;
@@ -165,6 +168,7 @@ export function RowContent({
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
   const names = useMemo(() => cellMembers(members), [members]);
   const w = useWorkspace();
+  const { remember } = useLastDatabaseChange(databaseId, w.me._id);
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;
   // Edits to this row run one at a time, so an older change can't land after a newer one (DB-4).
@@ -179,7 +183,8 @@ export function RowContent({
     const send = async () => {
       const values = build();
       if (!values) return;
-      await update({ databaseId, edits: [{ rowId, values }] });
+      const { batchId } = await update({ databaseId, edits: [{ rowId, values }] });
+      remember(batchId);
     };
     const job = pending.current === 0 ? send() : queue.current.then(send);
     pending.current += 1;
@@ -212,12 +217,13 @@ export function RowContent({
     if (!pageId) return;
     void (async () => {
       const uploaded = await Promise.all(files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)));
-      await appendFiles({
+      const { batchId } = await appendFiles({
         databaseId,
         rowId,
         propertyId: property.id,
         storageIds: uploaded.map((a) => a.storageId),
       });
+      remember(batchId);
     })().catch((e) => toast.error(errorText(e)));
   };
   const cell = (p: Property) => (
@@ -299,6 +305,7 @@ export function RowContent({
       key={rowId}
       value={titleText}
       readOnly={!editable}
+      autoFocus={editable && focusTitle}
       onSave={(text) => {
         if (text !== titleText) void run(() => ({ [titleProperty.id]: text }));
       }}
@@ -419,10 +426,12 @@ export function RowContent({
 function RecordTitle({
   value,
   readOnly,
+  autoFocus,
   onSave,
 }: {
   value: string;
   readOnly: boolean;
+  autoFocus: boolean;
   onSave: (text: string) => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
@@ -433,6 +442,7 @@ function RecordTitle({
   return (
     <textarea
       ref={field}
+      autoFocus={autoFocus}
       aria-label="Row name"
       rows={1}
       defaultValue={value}
@@ -587,6 +597,8 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
   const [confirming, setConfirming] = useState<Change | null>(null);
   const records = useQuery(api.databases.history, { databaseId: data.database._id, rowId, cursor });
   const undo = useMutation(api.databases.undo);
+  const { me } = useWorkspace();
+  const { forget } = useLastDatabaseChange(data.database._id, me._id);
   const revert = async (c: Change) => {
     const undoId = crypto.randomUUID();
     let next: string | undefined;
@@ -596,6 +608,7 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
       next = r.cursor ?? undefined;
       conflicts += r.conflicts;
     } while (next);
+    forget(c.batchId);
     toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Undone');
   };
   return (

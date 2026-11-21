@@ -271,6 +271,7 @@ function VirtualCards(props: ViewProps) {
                       .filter((p) => p.type !== 'title')
                       .map((p) => (
                         <div className="min-w-24 max-w-48 text-xs" key={p.id}>
+                          <span className="hidden truncate text-muted-foreground max-sm:block">{p.name}</span>
                           <Cell
                             property={p}
                             value={row.values[p.id]}

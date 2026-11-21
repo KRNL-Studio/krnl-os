@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react';
+import { syncDesktopTheme } from './desktopTheme';
 
 type Theme = 'system' | 'light' | 'dark';
 const KEY = 'atlas.theme';
@@ -30,6 +31,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.classList.toggle('dark', resolvedTheme === 'dark');
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
+  useEffect(() => {
+    void syncDesktopTheme(theme)?.catch((error) => console.warn('Could not set the window theme', error));
+  }, [theme]);
   const setTheme = (t: string) => {
     const next = t === 'light' || t === 'dark' ? t : 'system';
     set(next);

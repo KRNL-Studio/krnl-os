@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
-import { rememberDesktopPlace, restoreDesktopPlace, useSidebarBranch } from '../src/lib/desktopNavigation';
+import { listenForDesktopMenu, rememberDesktopPlace, restoreDesktopPlace, useSidebarBranch } from '../src/lib/desktopNavigation';
 
 const enterDesktop = () => Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
 const address = () => window.location.pathname + window.location.search + window.location.hash;
@@ -41,6 +41,27 @@ test('only workspace paths on the same origin are restored', () => {
     restoreDesktopPlace();
     expect(address()).toBe('/');
   }
+});
+
+test('native menu events act in the desktop and stop after the workspace unmounts', () => {
+  const settings = vi.fn();
+  const commands = vi.fn();
+  const open = (event: string) => window.dispatchEvent(new Event(event));
+  expect(listenForDesktopMenu(settings, commands)).toBeUndefined();
+  open('krnl:open-settings');
+  expect(settings).not.toHaveBeenCalled();
+  enterDesktop();
+  const unsubscribe = listenForDesktopMenu(settings, commands)!;
+  try {
+    open('krnl:open-settings');
+    open('krnl:open-command-menu');
+    expect(settings).toHaveBeenCalledOnce();
+    expect(commands).toHaveBeenCalledOnce();
+  } finally {
+    unsubscribe();
+  }
+  open('krnl:open-settings');
+  expect(settings).toHaveBeenCalledOnce();
 });
 
 test.each(['project', 'folder'] as const)(

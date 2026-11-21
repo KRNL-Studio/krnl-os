@@ -64,6 +64,8 @@ type Props = {
   loading: boolean;
   hasMore: boolean;
   loadMore: () => void;
+  newRow?: DatabaseRow | null;
+  onLeaveNewRow?: () => void;
   edit: (row: DatabaseRow, values: Values) => void;
   paste: (rows: DatabaseRow[], start: number, values: Values[], hidden: HiddenRows) => void;
   open: (row: DatabaseRow) => void;
@@ -98,6 +100,8 @@ export function TableGrid({
   loading,
   hasMore,
   loadMore,
+  newRow,
+  onLeaveNewRow,
   edit,
   paste,
   open,
@@ -137,15 +141,14 @@ export function TableGrid({
     };
   }, []);
   const previousOffset = useRef(offset);
-  const rows = useMemo(
-    () =>
-      config.groupBy
-        ? nestedRows(inputRows, collapsedItems).filter(
-            (r) => r.contextOnly || !collapsed.has(groupId(r.values[config.groupBy!])),
-          )
-        : nestedRows(inputRows, collapsedItems),
-    [inputRows, config.groupBy, collapsed, collapsedItems],
-  );
+  const rows = useMemo(() => {
+    const nested = nestedRows(inputRows, collapsedItems);
+    const visible = config.groupBy
+      ? nested.filter((r) => r.contextOnly || !collapsed.has(groupId(r.values[config.groupBy!])))
+      : nested;
+    // Keep the new row available while naming it, even outside the loaded pages or current filter.
+    return newRow && !visible.some((row) => row._id === newRow._id) ? [...visible, newRow] : visible;
+  }, [inputRows, config.groupBy, collapsed, collapsedItems, newRow]);
   const titleIndex = properties.findIndex((p) => p.type === 'title');
   const anchor = useMemo(() => resolveCoordinate(anchorState, rows), [anchorState, rows]);
   const end = useMemo(() => resolveCoordinate(endState, rows), [endState, rows]);
@@ -217,14 +220,38 @@ export function TableGrid({
   const range = useMemo(() => bounds(anchor, end), [anchor, end]);
   const rowItems = virtualRows.getVirtualItems();
   const last = rowItems[rowItems.length - 1]?.index ?? 0;
+  const newRowId = newRow?._id;
+  const newIndex = newRowId ? rows.findIndex((row) => row._id === newRowId) : -1;
+  const editingNew = useRef<string>(undefined);
+  useLayoutEffect(() => {
+    if (!newRowId || newIndex < 0 || titleIndex < 0 || editingNew.current === newRowId) return;
+    const frame = requestAnimationFrame(() => {
+      const cell = { row: newIndex, column: titleIndex, id: newRowId };
+      setEngaged(true);
+      setAnchor(cell);
+      setEnd(cell);
+      virtualRows.scrollToIndex(newIndex, { align: 'end' });
+      virtualColumns.scrollToIndex(titleIndex);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [newRowId, newIndex, titleIndex, virtualRows, virtualColumns]);
+  const newCellMounted = engaged && end.id === newRowId && end.column === titleIndex &&
+    rowItems.some((item) => item.index === newIndex);
+  useLayoutEffect(() => {
+    if (!newRowId || !newCellMounted || editingNew.current === newRowId) return;
+    const button = scroll.current?.querySelector<HTMLButtonElement>(`[data-cell="${newIndex}:${titleIndex}"] .db-cell-edit`);
+    if (!button) return;
+    editingNew.current = newRowId;
+    button.click();
+  }, [newRowId, newIndex, newCellMounted, titleIndex]);
   // Load the next page only when the visible rows overflow the viewport and the user is near the end.
   // A collapsed group that hides every loaded row must not keep pulling pages.
   useEffect(() => {
     const element = scroll.current;
-    if (!hasMore || loading || !element) return;
+    if (!hasMore || loading || !element || newRowId) return;
     const overflows = layout.total > element.clientHeight;
     if (overflows && last >= rows.length - 40) loadMore();
-  }, [hasMore, loading, last, rows.length, layout.total, loadMore]);
+  }, [hasMore, loading, last, rows.length, layout.total, loadMore, newRowId]);
   const frozen = config.frozen ?? 1;
   const visibleColumns = [
     ...new Set([
@@ -359,6 +386,10 @@ export function TableGrid({
           tabIndex={0}
           onFocus={(event) => {
             if (event.target === event.currentTarget) setEngaged(true);
+          }}
+          onBlur={(event) => {
+            if (newRowId && editingNew.current === newRowId && !event.currentTarget.contains(event.relatedTarget))
+              onLeaveNewRow?.();
           }}
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget || composing(event)) return;

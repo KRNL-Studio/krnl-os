@@ -1,31 +1,80 @@
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
+import { BlockNoteEditor, createExtension } from '@blocknote/core';
 import { ConvexProvider, ConvexReactClient } from '../../src/backend/react';
 import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePage';
+import { BlockNoteRender } from '../../src/docs/BlockNoteRender';
+import { atlasDocumentSchema, DatabaseBlockContext } from '../../src/docs/databaseBlock';
+import { ThemeProvider } from '../../src/lib/theme';
+import { DeviceRunLimits } from '../../src/agents/DeviceRunLimits';
+import { filePaste } from '../../src/docs/filePaste';
+import { fileId } from '../../src/knowledge/attachments';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import type { ComponentProps } from 'react';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
+const table = new URLSearchParams(location.search).has('table');
+const paste = new URLSearchParams(location.search).has('paste');
+const doc = paste || new URLSearchParams(location.search).has('doc');
+const list = new URLSearchParams(location.search).has('properties');
+const agents = new URLSearchParams(location.search).has('agents');
 const database = {
   _id: 'database',
   workspaceId: 'workspace',
   name: 'Example',
-  rowCount: 1,
-  properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  rowCount: table ? 120 : 1,
+  properties: [
+    { id: 'title', name: 'Name', type: 'title' },
+    ...(list ? ['City', 'Contact', 'Venue', 'Notes'].map((name) => ({ id: name.toLowerCase(), name, type: 'text' })) : []),
+  ],
 } as DatabaseData['database'];
 const view = {
   _id: 'view',
   name: 'List',
-  type: 'list',
-  config: { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
+  type: table ? 'table' : 'list',
+  config: table || list ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
-const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
+const workspace = { workspace: { _id: 'workspace' }, me: { _id: 'me', role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
+const editor = doc ? BlockNoteEditor.create({
+  schema: atlasDocumentSchema,
+  initialContent: [{ type: 'paragraph', content: 'Database notes' }, { type: 'databaseView' }],
+  extensions: paste ? [createExtension({
+    key: 'documentFilePaste',
+    prosemirrorPlugins: [filePaste(
+      fileId,
+      (storageId) => client.mutation(api.filesAccess.copy, { docId: 'doc' as Id<'docs'>, storageId: storageId as Id<'_storage'> }),
+      (error) => { throw error; },
+    )],
+  })] : [],
+}) : undefined;
+if (paste) Object.assign(window, { documentEditor: editor });
+const device = {
+  keyId: 'device',
+  label: 'Studio',
+  access: { used: 0, limit: null },
+  usage: [],
+  settings: { allowed: [], push: [], dailyLimit: 10, overrides: [] },
+} as ComponentProps<typeof DeviceRunLimits>['device'];
+const members = [{ member: { _id: 'second', kind: 'human', name: 'Priya' } }] as ComponentProps<typeof DeviceRunLimits>['members'];
 
 createRoot(document.getElementById('root')!).render(
   <ConvexProvider client={client}>
     <MemoryRouter>
       <WorkspaceContext value={workspace}>
-        <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+        {agents ? (
+          <DeviceRunLimits device={device} members={members} />
+        ) : editor ? (
+          <ThemeProvider>
+            <DatabaseBlockContext.Provider value={{ docId: 'doc' as never, workspaceId: database.workspaceId, editable: true }}>
+              <BlockNoteRender editor={editor} editable projectId={null} onInsertLink={() => {}} linkPickerOpen={false} />
+            </DatabaseBlockContext.Provider>
+          </ThemeProvider>
+        ) : (
+          <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+        )}
       </WorkspaceContext>
     </MemoryRouter>
   </ConvexProvider>,

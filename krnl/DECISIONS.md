@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the native title bar follows the app's appearance setting
+
+Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
+page colours. System clears the native override so the operating system can drive both.
+Only the desktop windows on the launched loopback origin may call the appearance command.
+
+## 21 Nov 2026: the macOS application menu opens workspace settings
+
+Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
+the current workspace's Settings in the focused window. The Help menu opens the existing
+command menu. The native menu sends these actions to the same React shell that the hosted app uses.
+
 ## 21 Nov 2026: legacy sync changes with U+0000 keys
 
 Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade

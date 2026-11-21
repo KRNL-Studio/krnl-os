@@ -1,10 +1,13 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { sendableSteps } from 'prosemirror-collab';
+import { createExtension } from '@blocknote/core';
+import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
-import { useDocumentAttachments } from '@/knowledge/attachments';
+import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
+import { filePaste } from './filePaste';
 import { Button } from '@/components/ui/button';
 import {
   clearBackup,
@@ -57,8 +60,17 @@ export function DocEditor({
   const [open, setOpen] = useState(false);
   const failed = useRef(false);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
+  const copy = useMutation(api.filesAccess.copy);
+  const paste = useMemo(() => createExtension({
+    key: 'documentFilePaste',
+    prosemirrorPlugins: [filePaste(
+      fileId,
+      (storageId) => copy({ docId, storageId: storageId as Id<'_storage'> }),
+      (error) => toast.error(errorText(error)),
+    )],
+  }), [copy, docId]);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
-    editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema },
+    editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema, extensions: [paste] },
     onSyncError: (error) => {
       // Lost sends are retried below; the typing is also kept on this device until it saves.
       if (error.message.includes(DATA_LOSS))

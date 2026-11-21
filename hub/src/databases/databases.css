@@ -606,7 +606,7 @@ select.db-cell-input[multiple] {
   .db-list-properties {
     width: 100%;
     max-width: none;
-    overflow: hidden;
+    overflow-x: auto;
     gap: 12px;
   }
   .db-list-properties > div {

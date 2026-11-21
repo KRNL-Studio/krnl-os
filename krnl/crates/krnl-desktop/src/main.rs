@@ -7,10 +7,9 @@
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
-//! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
-//! page in the window can do nothing a page in a browser holding the token could not. The updater
-//! and dialog plugins add commands, but no capability grants them to a window (there is no
-//! `capabilities/` folder), so only the Rust side calls them (src/update.rs).
+//! The UI talks to the core the way it talks to today's backend. Its only native command sets the
+//! app appearance, scoped to the core's loopback origin. Rust calls the updater and dialog plugins
+//! directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -33,9 +32,11 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod menu;
 mod native_auth;
 mod startup;
 mod update;
+mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
@@ -277,6 +278,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let core = Core::start()?;
     let (listener, port) = core.block_on(listen(&db))?;
     let origin = format!("http://127.0.0.1:{port}");
+    if let Err(error) = window_theme::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable the native window theme");
+    }
     let mut app = App::new(store, identity, Some(ui));
     app.started = started;
     // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
@@ -313,7 +317,9 @@ fn main() -> Result<()> {
         .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
-    let app = tauri::Builder::default()
+    let shell = tauri::Builder::default();
+    let shell = if cfg!(target_os = "macos") { shell.menu(menu::build).on_menu_event(menu::handle) } else { shell };
+    let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {

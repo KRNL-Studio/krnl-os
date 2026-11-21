@@ -13,7 +13,7 @@ export type DocumentAttachment = {
 };
 type TokenReader = () => Promise<string | null>;
 
-function fileId(url: string): Id<'_storage'> | undefined {
+export function fileId(url: string): Id<'_storage'> | undefined {
   const canonical = /^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/.exec(url);
   if (canonical) return canonical[1] as Id<'_storage'>;
   try {

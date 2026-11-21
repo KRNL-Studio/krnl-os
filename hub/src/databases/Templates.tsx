@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -23,9 +23,12 @@ import {
 } from '@/components/ui/dropdown-menu';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
-export function TemplateMenu({ database, added }: { database: Doc<'databases'>; added: (batch: string) => void }) {
+export function TemplateMenu({ database, create, creating }: {
+  database: Doc<'databases'>;
+  create: (template?: string) => void;
+  creating: boolean;
+}) {
   const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
-  const add = useMutation(api.databases.rowsAdd);
   const save = useMutation(api.databaseTemplates.save);
   const configure = useMutation(api.databaseTemplates.configure);
   const duplicate = useMutation(api.databaseTemplates.duplicate);
@@ -39,21 +42,6 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
     } catch (e) {
       toast.error(errorText(e));
     }
-  };
-  // One row per press: a second press while the first is pending is ignored, and nothing retries it.
-  const [creating, setCreating] = useState(false);
-  const inFlight = useRef(false);
-  const create = (template?: string) => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setCreating(true);
-    void run(async () => {
-      const r = await add({ databaseId: database._id, rows: [{}], template });
-      added(r.batchId);
-    }).finally(() => {
-      inFlight.current = false;
-      setCreating(false);
-    });
   };
   const [doomed, setDoomed] = useState<Doc<'databaseTemplates'> | null>(null);
   return (

@@ -41,25 +41,39 @@ after(async () => {
   if (assets) await rm(assets, { recursive: true, force: true });
 });
 
-async function openToolbar(t, width) {
-  const page = await browser.newPage({ viewport: { width, height: 850 } });
+async function openToolbar(t, width, layout = '') {
+  const table = layout === 'table';
+  const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: layout === 'agents' });
   t.after(() => page.close());
+  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
+  let added = false;
+  const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+    : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
+    : [];
   await page.route('**/*', async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/rpc') {
       const results = route
         .request()
         .postDataJSON()
-        .calls.map(({ path: name }) => ({
-          status: 'success',
-          value: name === 'databases:view' ? { rows: [], total: 1, cursor: null, groups: [], aggregates: {} } : null,
-        }));
+        .calls.map(({ path: name }) => {
+          let value = null;
+          if (name === 'databases:view')
+            value = { rows, total: table ? 120 + Number(added) : 1, cursor: table ? 'more' : null, groups: [], aggregates: {} };
+          if (name === 'databases:rowsAdd') {
+            added = true;
+            value = { batchId: 'add', ids: ['row-121'] };
+          }
+          if (name === 'databases:row' && added) value = row(121);
+          if (name === 'filesAccess:copy') value = 'destination';
+          return { status: 'success', value };
+        });
       return route.fulfill({ json: { results } });
     }
     const file = path.join(assets, pathname.startsWith('/assets/') ? pathname : entry);
     return route.fulfill({ path: file });
   });
-  await page.goto('https://krnl.test/toolbar');
+  await page.goto(`https://krnl.test/toolbar${layout ? `?${layout}` : ''}`);
   return page;
 }
 
@@ -89,4 +103,78 @@ test('the filter summary reads correctly when one row out of one matches', async
   const page = await openToolbar(t, 1100);
   await page.getByRole('button', { name: 'Filter', exact: true }).click();
   await expect(page.locator('.db-panel-foot')).toHaveText(/1 matching row out of 1/);
+});
+
+test('New scrolls to and edits a title past the currently loaded rows', async (t) => {
+  const page = await openToolbar(t, 1100, 'table');
+  const grid = page.getByRole('treegrid');
+  await expect(grid).toBeVisible();
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  const title = grid.getByRole('textbox', { name: 'Name' });
+  await expect(title).toBeFocused();
+  await expect(title).toBeInViewport();
+  await page.keyboard.type('New record');
+  await expect(title).toHaveValue('New record');
+});
+
+test('one click opens the picker in an unfocused database block', async (t) => {
+  const page = await openToolbar(t, 1100, 'doc');
+  await page.getByRole('button', { name: /Link existing database/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Find a database' })).toBeFocused();
+});
+
+test('at phone width list properties show names and can scroll sideways', async (t) => {
+  const page = await openToolbar(t, 390, 'properties');
+  const properties = page.locator('.db-list-properties');
+  await expect(properties.getByText('City', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Venue', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Two halls', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Notes', { exact: true })).not.toBeInViewport({ ratio: 1 });
+  await properties.hover();
+  await page.mouse.wheel(400, 0);
+  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test('both device run limit checkboxes extend their tap targets past the visible squares', async (t) => {
+  const page = await openToolbar(t, 390, 'agents');
+  await page.locator('details > summary').click();
+  await expect(page.locator('details')).toHaveAttribute('open', '');
+  for (const name of ['Priya on Studio', 'Priya can message your running sessions on Studio']) {
+    const checkbox = page.locator(`[data-slot="checkbox"][aria-label="${name}"]`);
+    await checkbox.scrollIntoViewIfNeeded();
+    const target = await checkbox.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const area = getComputedStyle(element, '::after');
+      return {
+        width: rect.width - parseFloat(area.left) - parseFloat(area.right),
+        height: rect.height - parseFloat(area.top) - parseFloat(area.bottom),
+        x: rect.x + rect.width / 2,
+        y: rect.y - 5,
+      };
+    });
+    expect(target.width).toBeGreaterThanOrEqual(24);
+    expect(target.height).toBeGreaterThanOrEqual(24);
+    await page.touchscreen.tap(target.x, target.y);
+    await expect(checkbox).toHaveAttribute('aria-checked', 'true');
+  }
+});
+
+test('the document editor pastes an image with the destination attachment ID', async (t) => {
+  const page = await openToolbar(t, 1100, 'paste');
+  const editor = page.locator('[aria-label="Document content"]');
+  await editor.getByText('Database notes').click();
+  await editor.evaluate((element) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/html', '<img src="atlas://file/source" alt="Copied image">');
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await expect.poll(() => page.evaluate(() => {
+    let url;
+    window.documentEditor.forEachBlock((block) => {
+      if (block.type === 'image') url = block.props.url;
+      return !url;
+    });
+    return url;
+  })).toBe('atlas://file/destination');
 });

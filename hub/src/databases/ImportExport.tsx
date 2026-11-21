@@ -481,12 +481,12 @@ export function ImportExport({
           setKeyProperty('');
         }}
       >
-        <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
-          <SheetHeader>
+        <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl!">
+          <SheetHeader className="shrink-0">
             <SheetTitle>{source === 'sheet' ? 'Import from Google Sheets' : 'Import CSV'}</SheetTitle>
             <SheetDescription>Match columns and choose a key to update existing rows.</SheetDescription>
           </SheetHeader>
-          <div className="p-5 space-y-4 db-controls">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-5 db-controls">
             {source === 'sheet' ? (
               <fieldset disabled={busy || fetching} className="space-y-3">
                 <label className="block text-base">
