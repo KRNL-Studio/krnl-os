@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native capture keeps row writes and dependency changes atomic
+
+Decided for KOB-398 and KOB-447. A captured row write has a savepoint for the SQL row,
+legacy log, invalidation and v2 outbox. An error caught by its caller rolls back that
+mutation. Direct admitted seeds and local contributions carry retention provenance so
+later receive and repair replay can see them. Changing an absent row from a wait to a
+tombstone or conflict queues it and its known dependants in the batch receipt.
+
+Projected fields preserve their underlying shared values in the local
+`sync/004-projection-fields-v2` migration. Ordinary replacements compare shared images
+for both logs. An inbound shared change drops stale projection values and queues repair.
+
 ## 21 Nov 2026: the shared native editor saves pending steps and draft locally
 
 Decided for KOB-390 and KOB-452. The desktop uses the exact-base RPCs once the native

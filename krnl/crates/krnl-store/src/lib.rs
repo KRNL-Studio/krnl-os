@@ -27,7 +27,7 @@ pub mod sync_seed;
 pub mod track;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -201,7 +201,7 @@ impl<'c> Write<'c> {
     }
 
     /// Let a helper fail inside a larger writer without leaving app rows, logs or invalidations.
-    fn sync_atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub fn sync_atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn().execute_batch("savepoint sync_atomic")?;
         let writes = self.writes();
         let undo_count = self.undo.borrow().len();
@@ -241,7 +241,7 @@ impl<'c> Write<'c> {
                 .conn()
                 .prepare_cached("select not exists(select 1 from sync_excluded_batches_v2 where batch_hash = ?1)")?
                 .query_row([batch.batch_hash], |r| r.get(0))?;
-            let mut touched = BTreeSet::new();
+            let mut touched = BTreeMap::new();
             let mut previously_eligible = self.conn().prepare_cached(
                 "select exists (select 1 from sync_retained_ops_v2 where op_id = ?1)
                    or exists (select 1 from sync_batch_ops_v2 b where b.op_id = ?1
@@ -260,17 +260,20 @@ impl<'c> Write<'c> {
                 for op in &mutation.operations {
                     let key = op.id(&mutation.origin, &mutation.row);
                     if eligible_batch
-                        && !touched.contains(&mutation.row)
+                        && !touched.contains_key(&mutation.row)
                         && !previously_eligible.query_row([key.as_bytes()], |r| r.get::<_, bool>(0))?
                     {
-                        touched.insert(&mutation.row);
+                        touched.insert(&mutation.row, self.sync_row_state_v2(&mutation.row)?);
                     }
                     contributions.execute((batch.batch_hash, key.as_bytes()))?;
                 }
             }
             let mut dirty_rows = BTreeSet::new();
-            for row in touched {
-                self.reconcile_sync_row_v2(row, &mut dirty_rows)?;
+            for (row, before) in touched {
+                if !self.reconcile_sync_row_v2(row, &mut dirty_rows)? && self.sync_row_state_v2(row)? != before {
+                    dirty_rows.insert(row.clone());
+                    dirty_rows.extend(self.sync_linked_rows_v2(row)?);
+                }
             }
             self.mark_sync_dirty(&dirty_rows)?;
             let receipt = ApplyReceipt { batch: batch.clone(), dirty_rows: dirty_rows.into_iter().collect() };
@@ -630,8 +633,16 @@ const SYNC_CAPTURE_MIGRATION: schema::Migration = schema::Migration {
           );",
 };
 
+const SYNC_PROJECTION_MIGRATION: schema::Migration = schema::Migration {
+    name: "sync/004-projection-fields-v2",
+    sql: "create table sync_projection_fields_v2 (
+              tbl integer not null, id text not null, field text not null, shared_value text,
+              primary key (tbl, id, field)
+          ) without rowid;",
+};
+
 const SYNC_MIGRATIONS: &[&schema::Migration] =
-    &[&SYNC_CAPTURE_MIGRATION, &sync_seed::MIGRATION, &sync_rebuild::MIGRATION];
+    &[&SYNC_CAPTURE_MIGRATION, &sync_seed::MIGRATION, &sync_rebuild::MIGRATION, &SYNC_PROJECTION_MIGRATION];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {

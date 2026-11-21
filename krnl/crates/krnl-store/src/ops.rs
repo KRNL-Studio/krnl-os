@@ -354,13 +354,12 @@ pub(crate) fn v2_creation(history: &[AcceptedV2Operation]) -> V2Creation<'_> {
 }
 
 pub(crate) enum V2Record {
-    Recorded { count: usize, waiting: bool },
+    Recorded { waiting: bool },
     NeedsBaseline,
 }
 
 pub(crate) struct V2Materialized {
     pub changed: bool,
-    pub conflicted: bool,
 }
 
 impl Write<'_> {
@@ -383,33 +382,40 @@ impl Write<'_> {
     }
 
     fn apply_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Apply> {
-        self.conn().execute_batch("savepoint apply_sync_v2")?;
-        let writes = self.writes();
-        let result = (|| {
-            let recorded = match self.record_v2_mutation(mutation, seed)? {
-                V2Record::NeedsBaseline => return Ok(V2Apply::NeedsBaseline),
-                V2Record::Recorded { waiting: true, .. } => return Ok(V2Apply::DeferredCreation),
-                V2Record::Recorded { count, .. } => count,
-            };
+        self.sync_atomic(|| {
+            self.install_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?;
+            let row = &mutation.row;
+            let before = self.eligible_operations_v2(row)?;
+            let state = self.sync_row_state_v2(row)?;
+            if matches!(self.record_v2_mutation(mutation, seed)?, V2Record::NeedsBaseline) {
+                return Ok(V2Apply::NeedsBaseline);
+            }
+            self.retain_sync_contribution_v2(mutation, if seed { "baseline" } else { "local" })?;
+            let history = self.eligible_operations_v2(row)?;
+            let recorded = history.len() - before.len();
             if recorded == 0 {
                 return Ok(V2Apply::Applied { recorded, changed: false });
             }
-            let row = &mutation.row;
-            let V2Materialized { changed, conflicted } =
-                self.materialize_v2(row, &self.accepted_operations_v2(row)?)?;
-            Ok(if conflicted {
-                V2Apply::Quarantined { recorded, changed }
-            } else {
-                V2Apply::Applied { recorded, changed }
+            let mut dirty = BTreeSet::new();
+            let changed = self.reconcile_sync_row_v2(row, &mut dirty)?;
+            let after = self.sync_row_state_v2(row)?;
+            if !changed && after != state {
+                dirty.insert(row.clone());
+                dirty.extend(self.sync_linked_rows_v2(row)?);
+            }
+            self.mark_sync_dirty(&dirty)?;
+            Ok(match &after {
+                crate::sync_rebuild::SyncRowStateV2::Quarantined => V2Apply::Quarantined { recorded, changed },
+                _ if !history.iter().any(|entry| {
+                    entry.origin == mutation.origin
+                        && (creation_time(&entry.operation).is_some() || is_baseline_tombstone(&entry.operation))
+                }) =>
+                {
+                    V2Apply::DeferredCreation
+                }
+                _ => V2Apply::Applied { recorded, changed },
             })
-        })();
-        if result.is_err() {
-            self.conn().execute_batch("rollback to apply_sync_v2; release apply_sync_v2")?;
-            self.writes.replace(writes);
-        } else {
-            self.conn().execute_batch("release apply_sync_v2")?;
-        }
-        result
+        })
     }
 
     pub(crate) fn record_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Record> {
@@ -451,12 +457,10 @@ impl Write<'_> {
             "insert into sync_journal_v2 (op_id, tbl, id, transaction_id) values (?1, ?2, ?3, ?4)
              on conflict (op_id) do nothing",
         )?;
-        let mut count = 0;
         let mut newest = None;
         for op in &mutation.operations {
             let key = op.id(&mutation.origin, row);
             if record.execute((key.as_bytes(), number, id, mutation.transaction.0))? > 0 {
-                count += 1;
                 newest = newest.max(Some(op.hlc));
             }
         }
@@ -469,19 +473,14 @@ impl Write<'_> {
                 .execute([clock.encode()])?;
             self.store.clock.lock().unwrap().observe(clock);
         }
-        Ok(V2Record::Recorded { count, waiting: !known && !creating })
+        Ok(V2Record::Recorded { waiting: !known && !creating })
     }
 
     pub(crate) fn materialize_v2(&self, row: &TypedRowId, history: &[AcceptedV2Operation]) -> Result<V2Materialized> {
         let table = row.table();
         let id = row.id();
         let (origin, created) = match v2_creation(history) {
-            V2Creation::Missing => {
-                return Ok(V2Materialized { changed: self.remove_row(table, id)?.is_some(), conflicted: false });
-            }
-            V2Creation::Conflicting => {
-                return Ok(V2Materialized { changed: self.remove_row(table, id)?.is_some(), conflicted: true });
-            }
+            V2Creation::Missing | V2Creation::Conflicting => return self.remove_v2_row(table, id),
             V2Creation::Established { origin, created } => (origin, created),
         };
         let mut winners: BTreeMap<&Field, &AcceptedV2Operation> = BTreeMap::new();
@@ -490,7 +489,7 @@ impl Write<'_> {
                 Change::Set { field: Field::Column(key), .. } if key == "_creationTime" => continue,
                 Change::Set { field, .. } | Change::Clear { field } => field,
                 Change::Delete => {
-                    return Ok(V2Materialized { changed: self.remove_row(table, id)?.is_some(), conflicted: false });
+                    return self.remove_v2_row(table, id);
                 }
             };
             if winners.get(field).is_none_or(|old| v2_rank(old) < v2_rank(accepted)) {
@@ -522,12 +521,16 @@ impl Write<'_> {
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let before = if let Some((old_created, old_body)) = before {
-            let mut canonical: Value = serde_json::from_str(&old_body)?;
+            let old = row_to_doc(id.to_owned(), old_created, &old_body)?;
+            let mut shared = self.shared_before_v2(table, id, &old)?;
+            shared.remove("_id");
+            shared.remove("_creationTime");
+            let mut canonical = Value::Object(shared);
             canonical.sort_all_objects();
             if old_created == created && serde_json::to_string(&canonical)? == body {
-                return Ok(V2Materialized { changed: false, conflicted: false });
+                return Ok(V2Materialized { changed: false });
             }
-            Some(row_to_doc(id.to_owned(), old_created, &old_body)?)
+            Some(old)
         } else {
             None
         };
@@ -538,9 +541,14 @@ impl Write<'_> {
                 table.name()
             ))?
             .execute((id, created, &body))?;
+        self.clear_projection_fields_v2(table, id)?;
         let after = row_to_doc(id.to_owned(), created, &body)?;
         track::note_write(self, table, before.as_ref(), Some(&after))?;
-        Ok(V2Materialized { changed: true, conflicted: false })
+        Ok(V2Materialized { changed: true })
+    }
+    fn remove_v2_row(&self, table: Table, id: &str) -> Result<V2Materialized> {
+        self.clear_projection_fields_v2(table, id)?;
+        Ok(V2Materialized { changed: self.remove_row(table, id)?.is_some() })
     }
 }
 

@@ -617,6 +617,14 @@ impl<'c> Write<'c> {
         }
     }
 
+    fn sync_row_write<T>(&self, table: Table, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
+            self.sync_atomic(f)
+        } else {
+            f()
+        }
+    }
+
     fn note_row_change(
         &self,
         table: Table,
@@ -626,37 +634,71 @@ impl<'c> Write<'c> {
         import: Option<ImportOrigin>,
     ) -> Result<()> {
         track::note_write(self, table, before, after)?;
-        self.require_sync_capture(table, id, before, after, import)
+        self.capture_sync_change(table, id, before, after, import)
     }
 
-    fn require_sync_capture(
-        &self,
-        table: Table,
-        id: &str,
-        before: Option<&Doc>,
-        after: Option<&Doc>,
-        import: Option<ImportOrigin>,
-    ) -> Result<()> {
-        self.capture_sync_change(table, id, before, after, import).inspect_err(|error| {
-            self.walk_failed(anyhow::anyhow!("could not capture a sync mutation: {error:#}"));
-        })
+    /// Restore shared field values hidden by device-local projections.
+    pub(crate) fn shared_before_v2(&self, table: Table, id: &str, doc: &Doc) -> Result<Doc> {
+        let mut shared = doc.clone();
+        if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+            let mut query = self.conn.prepare_cached(
+                "select field, shared_value from sync_projection_fields_v2 where tbl = ?1 and id = ?2",
+            )?;
+            let mut rows = query.query((table.number(), id))?;
+            while let Some(row) = rows.next()? {
+                let field: String = row.get(0)?;
+                if let Some(value) = row.get::<_, Option<String>>(1)? {
+                    shared.insert(field, serde_json::from_str(&value)?);
+                } else {
+                    shared.remove(&field);
+                }
+            }
+        }
+        Ok(shared)
+    }
+
+    pub(crate) fn clear_projection_fields_v2(&self, table: Table, id: &str) -> Result<()> {
+        if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+            self.conn
+                .prepare_cached("delete from sync_projection_fields_v2 where tbl = ?1 and id = ?2")?
+                .execute((table.number(), id))?;
+        }
+        Ok(())
+    }
+
+    fn remember_projection_fields_v2(&self, table: Table, id: &str, before: &Doc, after: &Doc) -> Result<()> {
+        if table.is_local() || !self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+            return Ok(());
+        }
+        self.install_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?;
+        let mut remember =
+            self.conn.prepare_cached("insert or ignore into sync_projection_fields_v2 values (?1, ?2, ?3, ?4)")?;
+        for key in before.keys().chain(after.keys().filter(|key| !before.contains_key(*key))) {
+            let old = before.get(key).map(serde_json::to_string).transpose()?;
+            if old != after.get(key).map(serde_json::to_string).transpose()? {
+                remember.execute((table.number(), id, key, old))?;
+            }
+        }
+        Ok(())
     }
 
     /// A new row in `table` with these fields. Returns its id.
     pub fn insert(&self, table: Table, fields: Doc) -> Result<String> {
-        fields.keys().try_for_each(|k| own_field(table, k))?;
-        let id = new_id(table);
-        let created = self.created();
-        let mut body = body_of(&fields);
-        clean_fields(&mut body)?;
-        let text = Value::Object(body.clone()).to_string();
-        self.conn
-            .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, text])?;
-        self.log_new_row(table, &id, created, &body)?;
-        let doc = row_to_doc(id.clone(), created, &text)?;
-        self.note_row_change(table, &id, None, Some(&doc), None)?;
-        Ok(id)
+        self.sync_row_write(table, || {
+            fields.keys().try_for_each(|k| own_field(table, k))?;
+            let id = new_id(table);
+            let created = self.created();
+            let mut body = body_of(&fields);
+            clean_fields(&mut body)?;
+            let text = Value::Object(body.clone()).to_string();
+            self.conn
+                .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
+                .execute(rusqlite::params![id, created, text])?;
+            self.log_new_row(table, &id, created, &body)?;
+            let doc = row_to_doc(id.clone(), created, &text)?;
+            self.note_row_change(table, &id, None, Some(&doc), None)?;
+            Ok(id)
+        })
     }
 
     /// A row that moves into its table from elsewhere on this device, with the id and creation time it
@@ -694,23 +736,25 @@ impl<'c> Write<'c> {
         fields: Doc,
         origin: Option<ImportOrigin>,
     ) -> Result<()> {
-        if table_number_of(id) != Some(table.number()) {
-            bail!("{id} is not an id of {}", table.name());
-        }
-        fields.keys().try_for_each(|k| own_field(table, k))?;
-        if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
-            bail!("{} {id} is here already", table.name());
-        }
-        let mut body = body_of(&fields);
-        clean_fields(&mut body)?;
-        let text = Value::Object(body.clone()).to_string();
-        self.conn
-            .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, text])?;
-        self.log_new_row(table, id, created, &body)?;
-        let doc = row_to_doc(id.to_owned(), created, &text)?;
-        self.note_row_change(table, id, None, Some(&doc), origin)?;
-        Ok(())
+        self.sync_row_write(table, || {
+            if table_number_of(id) != Some(table.number()) {
+                bail!("{id} is not an id of {}", table.name());
+            }
+            fields.keys().try_for_each(|k| own_field(table, k))?;
+            if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
+                bail!("{} {id} is here already", table.name());
+            }
+            let mut body = body_of(&fields);
+            clean_fields(&mut body)?;
+            let text = Value::Object(body.clone()).to_string();
+            self.conn
+                .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
+                .execute(rusqlite::params![id, created, text])?;
+            self.log_new_row(table, id, created, &body)?;
+            let doc = row_to_doc(id.to_owned(), created, &text)?;
+            self.note_row_change(table, id, None, Some(&doc), origin)?;
+            Ok(())
+        })
     }
 
     fn log_new_row(&self, table: Table, id: &str, created: f64, body: &Doc) -> Result<()> {
@@ -753,50 +797,81 @@ impl<'c> Write<'c> {
     }
 
     fn write_fields(&self, table: Table, id: &str, fields: Doc, replace: bool) -> Result<Doc> {
-        let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
-        let mut after = before.clone();
-        if replace {
-            after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
-        }
-        for (k, v) in &fields {
-            if k.starts_with('_') {
-                bail!("{k} cannot be changed");
-            }
-            own_field(table, k)?;
-            check_key(k)?;
-            if v.is_null() && !replace {
-                after.remove(k);
+        self.sync_row_write(table, || {
+            let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
+            let shared_before = if !table.is_local()
+                && !self.local_projection.get()
+                && self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?
+            {
+                self.shared_before_v2(table, id, &before)?
             } else {
-                refuse_nul(v, false)?;
-                let mut v = v.clone();
-                strip_nul(&mut v);
-                after.insert(k.clone(), v);
-            }
-        }
-        if after == before {
-            let capturing =
-                !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some();
-            if !capturing || serde_json::to_string(&after)? == serde_json::to_string(&before)? {
-                return Ok(after);
-            }
-        }
-        self.conn
-            .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
-            .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        if !self.local_projection.get() {
-            for k in fields.keys() {
-                if before.get(k) != after.get(k) {
-                    self.log_change(table, id, k, before.get(k), after.get(k))?;
-                }
-            }
+                before.clone()
+            };
+            let mut after = before.clone();
             if replace {
-                for (key, value) in before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k)) {
-                    self.log_change(table, id, key, Some(value), None)?;
+                after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
+            }
+            for (k, v) in &fields {
+                if k.starts_with('_') {
+                    bail!("{k} cannot be changed");
+                }
+                own_field(table, k)?;
+                check_key(k)?;
+                if v.is_null() && !replace {
+                    after.remove(k);
+                } else {
+                    refuse_nul(v, false)?;
+                    let mut v = v.clone();
+                    strip_nul(&mut v);
+                    after.insert(k.clone(), v);
                 }
             }
-        }
-        self.note_row_change(table, id, Some(&before), Some(&after), None)?;
-        Ok(after)
+            let mut shared_after = if replace { after.clone() } else { shared_before.clone() };
+            for key in fields.keys() {
+                if let Some(value) = after.get(key) {
+                    shared_after.insert(key.clone(), value.clone());
+                } else {
+                    shared_after.remove(key);
+                }
+            }
+            if after == before && shared_after == shared_before {
+                let capturing =
+                    !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some();
+                if !capturing || serde_json::to_string(&after)? == serde_json::to_string(&before)? {
+                    return Ok(after);
+                }
+            }
+            self.conn
+                .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
+                .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
+            if self.local_projection.get() {
+                self.remember_projection_fields_v2(table, id, &before, &after)?;
+            } else {
+                for k in fields.keys() {
+                    if shared_before.get(k) != shared_after.get(k) {
+                        self.log_change(table, id, k, shared_before.get(k), shared_after.get(k))?;
+                    }
+                }
+                if replace {
+                    for (key, value) in
+                        shared_before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k))
+                    {
+                        self.log_change(table, id, key, Some(value), None)?;
+                    }
+                    self.clear_projection_fields_v2(table, id)?;
+                } else if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+                    let mut clear = self.conn.prepare_cached(
+                        "delete from sync_projection_fields_v2 where tbl = ?1 and id = ?2 and field = ?3",
+                    )?;
+                    for key in fields.keys() {
+                        clear.execute((table.number(), id, key))?;
+                    }
+                }
+            }
+            track::note_write(self, table, Some(&before), Some(&after))?;
+            self.capture_sync_change(table, id, Some(&shared_before), Some(&shared_after), None)?;
+            Ok(after)
+        })
     }
 
     /// Log `field` changing from `before` to `after` (None: not there). A field merged per key
@@ -841,13 +916,17 @@ impl<'c> Write<'c> {
     /// Remove a row. Returns it as it was, or None when there was no such row. The change log keeps a
     /// tombstone, which wins over every change to the row from any device, earlier or later.
     pub fn delete(&self, table: Table, id: &str) -> Result<Option<Doc>> {
-        let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
-        if !self.local_projection.get() {
-            self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
-        }
-        // remove_row already tracks the before image.
-        self.require_sync_capture(table, id, Some(&before), None, None)?;
-        Ok(Some(before))
+        self.sync_row_write(table, || {
+            let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
+            if !self.local_projection.get() {
+                self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+            }
+            // remove_row already tracks the before image.
+            let shared_before = self.shared_before_v2(table, id, &before)?;
+            self.clear_projection_fields_v2(table, id)?;
+            self.capture_sync_change(table, id, Some(&shared_before), None, None)?;
+            Ok(Some(before))
+        })
     }
 
     /// Takes a row out of its table and notes the write as a patch of it would be.
@@ -891,12 +970,12 @@ mod tests {
         let legacy_history = store.ops_since(0, 100).unwrap();
         assert!(store.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
         store.write(|w| w.enable_sync_capture_v2([3; 32])).unwrap();
-        assert!(store
+        store
             .write(|w| {
                 assert!(w.patch(Table::Issues, &legacy, obj(json!({"title":"unseeded"}))).is_err());
                 Ok(())
             })
-            .is_err());
+            .unwrap();
         let err: Result<()> = store.write(|w| {
             let id = w.insert(Table::Issues, obj(json!({"title":"aborted"})))?;
             w.patch(Table::Issues, &id, obj(json!({"title":"also aborted"})))?;
@@ -1124,6 +1203,141 @@ mod tests {
         let receipt = store.write(|w| w.apply_batch_v2(&create_batch, &[create])).unwrap();
         assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&row));
         assert_eq!(store.read(|r| r.get(Table::Issues, row.id())).unwrap().unwrap()["title"], "arrived first");
+    }
+
+    #[test]
+    fn sync_capture_caught_tracking_error_rolls_back_the_mutation() {
+        let store = Store::open(&temp_db("sync-capture-tracking"), &[2; 32]).unwrap();
+        let issue = store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": 42})))).unwrap();
+        let legacy = store.ops_since(0, 100).unwrap();
+        let (_, writes) = store
+            .write_tracked(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                assert!(w.insert(Table::IssueActivity, obj(json!({"issueId": issue}))).is_err());
+                assert_eq!(w.count(Table::IssueActivity, &[])?, 0);
+                assert!(w.sync_outbox_v2(0, 10)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(writes.is_empty());
+        assert_eq!(store.ops_since(0, 100).unwrap(), legacy);
+    }
+
+    #[test]
+    fn sync_capture_raw_seed_survives_batch_edit_and_absent_parent_transitions_are_dirty() {
+        use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
+        use krnl_core::Hlc;
+
+        let store = Store::open(&temp_db("sync-capture-seed-edit"), &[2; 32]).unwrap();
+        let row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        let mut batch = BatchProvenance {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Issues,
+                epoch: 1,
+            },
+            author: [5; 32],
+            sequence: 1,
+            batch_hash: [1; 32],
+        };
+        let transaction = TransactionId([5; 16]);
+        let mutation = |row: TypedRowId, origin: RowOrigin, operation: Operation| RowMutation {
+            transaction,
+            row,
+            origin,
+            placement: Placement { before: None, after: None },
+            operations: vec![operation],
+        };
+        let set = |key: &str, value| Change::Set { field: Field::Column(key.into()), value };
+        let origin = RowOrigin::LegacyBaseline { manifest: [4; 32] };
+        let seed = mutation(
+            row.clone(),
+            origin.clone(),
+            Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: set("_creationTime", json!(1)),
+            },
+        );
+        let user =
+            |millis, change| Operation { hlc: Hlc { millis, counter: 0, device: 5 }, kind: WriteKind::User, change };
+        let edit = mutation(row.clone(), origin, user(2, set("title", json!("edited"))));
+        store
+            .write(|w| {
+                w.seed_v2(&seed)?;
+                w.apply_batch_v2(&batch, &[edit])?;
+                assert_eq!(w.get(row.table(), row.id())?.unwrap()["title"], "edited");
+                Ok(())
+            })
+            .unwrap();
+
+        let parent = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        let origin = RowOrigin::Created { device: batch.author, transaction };
+        let delete = mutation(parent.clone(), origin.clone(), user(4, Change::Delete));
+        let create = mutation(parent.clone(), origin, user(3, set("_creationTime", json!(3))));
+        batch.sequence = 2;
+        batch.batch_hash = [2; 32];
+        store
+            .write(|w| {
+                assert!(w.apply_batch_v2(&batch, &[delete])?.dirty_rows.is_empty());
+                assert!(w.get(parent.table(), parent.id())?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        batch.sequence = 3;
+        batch.batch_hash = [3; 32];
+        store
+            .write(|w| {
+                assert_eq!(w.apply_batch_v2(&batch, &[create])?.dirty_rows, vec![parent.clone()]);
+                assert!(w.get(parent.table(), parent.id())?.is_none());
+                assert!(w.pending_sync_dirty_v2(10)?.iter().any(|(_, row)| row == &parent));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_capture_replace_does_not_log_projected_fields() {
+        let store = Store::open(&temp_db("sync-capture-projection-replace"), &[2; 32]).unwrap();
+        let id = store
+            .write(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                w.insert(Table::Issues, obj(json!({"title":"shared", "description":"original"})))
+            })
+            .unwrap();
+        let before = store.ops_since(0, 100).unwrap();
+        store
+            .write(|w| {
+                w.project_locally(|p| {
+                    p.patch(
+                        Table::Issues,
+                        &id,
+                        obj(json!({
+                            "projection": 5, "description": "local"
+                        })),
+                    )
+                })
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.replace(
+                    Table::Issues,
+                    &id,
+                    obj(json!({
+                        "title": "edited", "description": "original"
+                    })),
+                )
+            })
+            .unwrap();
+        let after = store.ops_since(0, 100).unwrap();
+        assert_eq!(after.0[before.0.len()..].iter().map(|op| op.field.as_str()).collect::<Vec<_>>(), ["title"]);
+        let outbox = store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+        let edit = &outbox.last_key_value().unwrap().1[0];
+        assert_eq!(edit.before.as_ref().unwrap()["description"], "original");
+        assert!(!edit.before.as_ref().unwrap().contains_key("projection"));
+        assert_eq!(edit.mutation.operations.len(), 1);
     }
 
     #[test]
