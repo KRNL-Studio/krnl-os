@@ -28,6 +28,7 @@ import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { currentRequestId } from '../requestLog';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
+import type { Doc, Id, TableNames } from '../../convex/_generated/dataModel';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -284,14 +285,50 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
-    if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
-    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
+    if (t.key === 'databases') {
+      addTo(e.writes, `id:${d._id}`, t.key);
+      if (docs.length === 1 || ['properties', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key])))
+        addTo(e.writes, `ws:${d.workspaceId}`, 'databaseAccess');
+    }
+    // A workspace topic can outlive the listener's access to a database. Refresh through the ACL-checked query.
+    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, 'databaseRows'); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     const scopes = await scopesOf(e, t, d);
     for (const s of scopes) addTo(e.writes, s, t.key);
     if (!scopes.length) addTo(e.writes, 'global', t.key);
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
+}
+
+/** Active board metadata for command-menu search. The caller checks workspace and folder access. */
+export async function* boardSearchRows(workspaceId: Id<'workspaces'>) {
+  const e = current();
+  if (e.component) throw new Error('Board search belongs to the app');
+  await noteRangeRead(e, tableFor('', 'boards'), new Map([['workspaceId', workspaceId]]), []);
+  type Row = Pick<Doc<'boards'>, '_id' | '_creationTime' | 'name' | 'projectId' | 'folderId'>;
+  let last: Row | undefined;
+  for (;;) {
+    const p = new Params();
+    const workspace = compare(p, 'workspaceId', '=', workspaceId);
+    const after = last ? `and (creation_time, id) > (${p.add(last._creationTime)}::float8, ${p.add(last._id)}::text)` : '';
+    const rows = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc->>'name' as name, doc->>'projectId' as "projectId", doc->>'folderId' as "folderId" from ${D()} where tbl = 'boards' and ${workspace} and doc->'archived' = 'false'::jsonb ${after} order by creation_time, id limit 64`, p.values as never[]) as unknown as Row[];
+    for (const row of rows) yield { ...row, projectId: row.projectId ?? undefined, folderId: row.folderId ?? undefined };
+    if (rows.length < 64) return;
+    last = rows[rows.length - 1];
+  }
+}
+
+// A relation must recheck access after a move or schema change without subscribing to a hidden target.
+export async function readDatabaseForAccess(workspaceId: Id<'workspaces'>, id: Id<'databases'>) {
+  const e = current();
+  addTo(e.root.reads, `ws:${workspaceId}`, 'databaseAccess');
+  const row = await readRow(e, id);
+  return row?.tbl === 'databases' ? toDoc(row) as Doc<'databases'> : null;
+}
+
+export async function readDatabaseRowForAccess(id: Id<'databaseRows'>) {
+  const row = await readRow(current(), id);
+  return row?.tbl === 'databaseRows' ? toDoc(row) as Doc<'databaseRows'> : null;
 }
 
 /** Called only after the database's Docs ACL has been checked by the app function. */
@@ -384,7 +421,8 @@ async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?:
   const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
   for (const [scope, tables] of scoped) {
     const home = homes.get(scope);
-    if (home) out.push({ topic: topicFor(scope, home), tables: [...tables], home });
+    // Old write receipts may still carry the row-specific event key.
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...new Set([...tables].map((table) => table.startsWith('databaseRow:') ? 'databaseRows' : table))], home });
   }
   return out;
 }
@@ -827,7 +865,7 @@ async function fillStream(e: Exec, s: Stream) {
     const tq = `to_tsquery('simple', ${p.add(q)})`;
     const lim = Math.min(s.filters.length ? 1024 : (s.limit ?? 1024), 1024);
     const rows = (await db.unsafe(
-      `select id, tbl, creation_time, doc from ${D()} where ${where} and ${tsvExpr(s.search.field)} @@ ${tq} order by ts_rank(${tsvExpr(s.search.field)}, ${tq}) desc, creation_time desc limit ${lim}`,
+      rankedSql('doc', where, s.search.field, tq, lim),
       p.values as never[],
     )) as unknown as Row[];
     s.buffer.push(...rows.map(toDoc));
@@ -843,6 +881,32 @@ async function fillStream(e: Exec, s: Stream) {
   const docs = rows.map(toDoc);
   if (docs.length) s.last = s.fields.map((f) => fieldValue(docs[docs.length - 1], f));
   s.buffer.push(...docs);
+}
+
+function rankedSql(doc: string, where: string, field: string, tq: string, limit: number) {
+  const vector = tsvExpr(field);
+  return `select id, tbl, creation_time, ${doc} as doc from ${D()} where ${where} and ${vector} @@ ${tq} order by ts_rank(${vector}, ${tq}) desc, creation_time desc, id collate "C" desc limit ${limit}`;
+}
+
+/** The command menu checks access on ranked metadata before loading a body. */
+export async function* projectedSearchRows<T extends TableNames, F extends keyof Doc<T> & string>(
+  table: T, index: string, text: string, workspaceId: Id<'workspaces'>, fields: readonly F[],
+) {
+  const e = current();
+  if (e.component) throw new Error('Workspace search belongs to the app');
+  const t = tableFor('', table);
+  const search = t.searchIndexes.find((s) => s.name === index && s.filterFields.includes('workspaceId'));
+  if (!search) throw new Error(`No workspace search index ${table}.${index}`);
+  await noteRangeRead(e, t, new Map([['workspaceId', workspaceId]]), []);
+  const query = tsQuery(text);
+  if (!query) return;
+  const p = new Params();
+  const where = `tbl = ${p.add(t.key)} and ${compare(p, 'workspaceId', '=', workspaceId)}`;
+  const tq = `to_tsquery('simple', ${p.add(query)})`;
+  const projected = fields.map((field) => { const key = `${p.add(field)}::text`; return `${key}, doc -> ${key}`; });
+  const cols = `jsonb_strip_nulls(jsonb_build_object(${projected.join(', ')}))`;
+  const rows = await dbOf(e).unsafe(rankedSql(cols, where, search.searchField, tq, 1024), p.values as never[]) as unknown as Row[];
+  for (const row of rows) yield toDoc(row) as Pick<Doc<T>, F | '_id' | '_creationTime'>;
 }
 
 async function streamNext(e: Exec, s: Stream): Promise<Record<string, any> | null> {
@@ -881,7 +945,7 @@ function decodeCursor(c: string): (Value | undefined)[] {
 
 /* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
    page skip the rows between it and the row; cut downwards, it makes the page repeat rows. The cursor's last key
-   is the row's id, so take the time from the row. If the row has been deleted since, only the cut time is left:
+   is the row's id, so take the time from a row in the same range. If no anchor is in range, only the cut time is left:
    move it one step of the 15th digit so that the page takes in more rows, not fewer. That can repeat a few
    rows and never skips one. `bound` says which end of the page the cursor is. */
 async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound: 'start' | 'end'): Promise<(Value | undefined)[]> {
@@ -889,7 +953,8 @@ async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound
   const id = keys[s.fields.indexOf('_id')];
   const saved = keys[place];
   if (place < 0 || typeof id !== 'string' || typeof saved !== 'number') return keys;
-  const [row] = (await db.unsafe(`select creation_time from ${D()} where id = $1 and tbl = $2`, [id, s.t.key])) as unknown as { creation_time: number }[];
+  const p = new Params(); const where = s.where(p);
+  const [row] = (await db.unsafe(`select creation_time from ${D()} where ${where} and id = ${p.add(id)}`, p.values as never[])) as unknown as { creation_time: number }[];
   const step = 10 ** (Math.floor(Math.log10(Math.abs(saved))) - 14);
   // Earlier times take in more of an ascending page's start and of a descending page's end.
   const earlier = (s.order === 'asc') === (bound === 'start');

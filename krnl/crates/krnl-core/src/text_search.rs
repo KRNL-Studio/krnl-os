@@ -50,12 +50,12 @@ fn limitpos(pos: u32) -> u16 {
 
 /// A document as `to_tsvector('simple', text)` makes it: lexemes in byte order, each with
 /// its positions (1-based, ascending, capped at 16383, at most 255 kept).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct TsVector {
     entries: Vec<Entry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 struct Entry {
     lexeme: String,
     positions: Vec<u16>,

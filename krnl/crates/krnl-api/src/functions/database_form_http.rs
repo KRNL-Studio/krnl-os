@@ -18,7 +18,9 @@ use krnl_core::{AppError, AppResult};
 use krnl_store::Write;
 use serde_json::{Map, Value};
 
-use super::database_form_html::{form_html, Feedback, FORM_BODY_LIMIT, TURNSTILE_ORIGIN};
+use super::database_form_html::{
+    form_html, Feedback, FORM_ANSWER_PREFIX, FORM_BODY_LIMIT, FORM_ENCODED_LIMIT, TURNSTILE_ORIGIN,
+};
 use super::database_form_limits::{limit, FORM_PAGE};
 use super::form_turnstile::{challenge, verdict, Setup, Verdict, TURNSTILE_FIELD};
 use super::keys::caller_key;
@@ -51,7 +53,7 @@ where
         .route("/api/forms/{*path}", any(page))
 }
 
-// TS: hub/convex/databaseFormHttp.ts:14 policy, :16 response.
+// TS: hub/convex/databaseFormHttp.ts:9 policy, :11 response.
 fn response(body: String, status: StatusCode, check: bool) -> Response {
     let allowed = if check {
         format!("script-src {TURNSTILE_ORIGIN}; frame-src {TURNSTILE_ORIGIN}; connect-src {TURNSTILE_ORIGIN}; ")
@@ -105,9 +107,17 @@ enum ReadError {
     Malformed,
 }
 
-// TS: hub/convex/databaseFormHttp.ts:32 readValues. Ignore Content-Length: count actual streamed bytes,
+// TS: hub/convex/databaseFormHttp.ts:26 (encoded).
+fn encoded(request: &Request) -> bool {
+    url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "answers")
+        .is_some_and(|(_, value)| value == "1")
+}
+
+// TS: hub/convex/databaseFormHttp.ts:27 readValues. Ignore Content-Length: count actual streamed bytes,
 // dropping the reader at the first excess chunk, before asking for another.
 async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> {
+    let limit = if encoded(&request) { FORM_ENCODED_LIMIT } else { FORM_BODY_LIMIT };
     // `Headers` holds each value without the HTTP whitespace around it (Fetch, "normalize").
     let kind = krnl_mcp::header_text(request.headers(), "content-type").unwrap_or_default();
     let kind = kind.trim_matches(['\t', '\n', '\r', ' ']);
@@ -115,7 +125,7 @@ async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> 
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| ReadError::Malformed)?;
-        if chunk.len() > FORM_BODY_LIMIT - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(ReadError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
@@ -195,7 +205,7 @@ impl Controller {
         .map_err(|e| AppError::Internal(e.into()))?
     }
 
-    // TS: hub/convex/databaseFormHttp.ts:76 rerender. Read current questions and publisher access again.
+    // TS: hub/convex/databaseFormHttp.ts:71 rerender. Read current questions and publisher access again.
     async fn rerender(&self, status: StatusCode, feedback: Feedback, site_key: Option<&str>) -> AppResult<Response> {
         let Some(form) = self.form().await? else {
             return Ok(unavailable());
@@ -203,7 +213,7 @@ impl Controller {
         Ok(response(form_html(Some(&form), &self.token, false, Some(&feedback), site_key), status, site_key.is_some()))
     }
 
-    // TS: hub/convex/databaseFormHttp.ts:105 page.
+    // TS: hub/convex/databaseFormHttp.ts:100 page.
     async fn page<V, F>(&self, request: Request, env: &Env, check: V) -> AppResult<Response>
     where
         V: Fn(String, String) -> F,
@@ -249,6 +259,7 @@ impl Controller {
                 setup.is_some(),
             ));
         }
+        let encoded = encoded(&request);
         let mut values = match read_values(request).await {
             Ok(v) => v,
             Err(e) => {
@@ -269,6 +280,19 @@ impl Controller {
         }
         values.remove("_atlas_contact");
         let proof = values.remove(TURNSTILE_FIELD);
+        // TS: hub/convex/databaseFormHttp.ts:156. Only pages with the encoded action rewrite names.
+        if encoded {
+            let answer_count = values.len();
+            values = values
+                .into_iter()
+                .map(|(key, value)| (key.strip_prefix(FORM_ANSWER_PREFIX).map(str::to_owned).unwrap_or(key), value))
+                .collect();
+            if values.len() != answer_count {
+                return self
+                    .rerender(StatusCode::BAD_REQUEST, notice(Map::new(), UNREADABLE, Map::new()), site_key)
+                    .await;
+            }
+        }
         if setup.is_some() && proof.as_ref().and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
             return self
                 .rerender(
@@ -388,7 +412,7 @@ where
     if !path.starts_with("/api/forms/") || !matches!(*request.method(), Method::GET | Method::POST) {
         return crate::no_route();
     }
-    // TS: databaseFormHttp.ts:106. The raw path's last component, never Axum's decoded wildcard.
+    // TS: databaseFormHttp.ts:101. The raw path's last component, never Axum's decoded wildcard.
     let token = path.rsplit('/').next().unwrap_or_default().to_owned();
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| *a);
     let control = Controller { app, token, ip: crate::pair::client_address(peer) };

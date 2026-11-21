@@ -98,6 +98,7 @@ pub struct State {
     pub m: String,
     pub p: String,
     pub exp: f64,
+    pub nonce: Option<String>,
 }
 
 // TS: lib/github.ts:44
@@ -109,7 +110,9 @@ fn state_key(secret: &str) -> String {
 // TS: lib/github.ts:46-50
 pub fn sign_state(secret: &str, s: &State) -> String {
     // JSON.stringify(s), keys in the order the TS object has them.
-    let text = format!(r#"{{"w":{},"m":{},"p":{},"exp":{}}}"#, json!(s.w), json!(s.m), json!(s.p), js_number(s.exp));
+    let nonce = s.nonce.as_ref().map_or_else(String::new, |n| format!(r#","nonce":{}"#, json!(n)));
+    let text =
+        format!(r#"{{"w":{},"m":{},"p":{},"exp":{}{nonce}}}"#, json!(s.w), json!(s.m), json!(s.p), js_number(s.exp));
     let body = URL_SAFE_NO_PAD.encode(text);
     let mac = hmac(state_key(secret).as_bytes(), body.as_bytes()).finalize().into_bytes();
     format!("{body}.{}", URL_SAFE_NO_PAD.encode(mac))
@@ -137,7 +140,22 @@ pub fn read_state(secret: &str, raw: Option<&str>, now: f64) -> Option<State> {
     // TS hands back any truthy w, m and p. A body with the right MAC is one sign_state wrote, so they
     // are strings; anything else needs the webhook secret.
     let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
-    Some(State { w: text("w")?, m: text("m")?, p: text("p")?, exp })
+    Some(State { w: text("w")?, m: text("m")?, p: text("p")?, exp, nonce: text("nonce") })
+}
+
+// TS: hub/convex/lib/github.ts:67-80 (browserProof, verifySetupCookie)
+fn browser_proof(secret: &str, state: &str, session: &str) -> Hmac<Sha256> {
+    hmac(secret.as_bytes(), format!("krnl-github-browser:{session}:{state}").as_bytes())
+}
+
+pub(super) fn setup_cookie_value(secret: &str, state: &str, session: &str) -> String {
+    hex::encode(browser_proof(secret, state, session).finalize().into_bytes())
+}
+
+pub(super) fn verify_setup_cookie(secret: &str, state: &str, session: &str, cookie: &str) -> bool {
+    cookie.len() == 64
+        && cookie.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && browser_proof(secret, state, session).verify_slice(&hex::decode(cookie).expect("checked hex")).is_ok()
 }
 
 /// `Buffer.from(text, 'base64url')`, as Node decodes it (its fallback decoder, `base64_decode` in

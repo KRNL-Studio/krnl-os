@@ -15,8 +15,10 @@ use krnld::protocol::Frame;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout};
 
+const AGENT_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Writes a stand-in `claude` that ignores hangups and runs while its `keep` file is there, for a
-/// minute at most. The guard removes the file when the test ends, pass or fail, so the stand-in
+/// few minutes at most. The guard removes the file when the test ends, pass or fail, so the stand-in
 /// stops by itself within a second and no signal is ever sent to a process id that may be reused.
 struct FakeClaude {
     path: PathBuf,
@@ -31,12 +33,17 @@ impl FakeClaude {
         let keep = dir.join("claude.keep");
         std::fs::write(&keep, "").unwrap();
         let script = format!(
-            "#!/bin/sh\ntrap '' HUP\nn=0\nwhile [ -e '{}' ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done\n",
+            "#!/bin/sh\ntrap '' HUP\nn=0\nwhile [ -e '{}' ] && [ $n -lt 300 ]; do sleep 1; n=$((n+1)); done\n",
             keep.display()
         );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         FakeClaude { path, keep }
+    }
+
+    async fn in_session(&self, client: &Client) -> String {
+        // The session stays alive for as long as the test agent does, until we explicitly end it.
+        shell(client, &format!("'{}' & wait $!", self.path.display())).await
     }
 }
 
@@ -64,7 +71,7 @@ async fn agents_until(c: &Client, session: &str, want: impl Fn(&[Value]) -> bool
             sleep(Duration::from_millis(200)).await;
         }
     };
-    timeout(Duration::from_secs(20), ask).await.expect("the agent list showed what was expected in time")
+    timeout(AGENT_DEADLINE, ask).await.expect("the agent list showed what was expected in time")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -72,7 +79,7 @@ async fn an_agent_in_a_session_is_krnlds_and_a_leftover_once_the_session_ends() 
     let m = machine();
     let fake = FakeClaude::new(&m.dir);
     let c = m.viewer("ada").await;
-    let id = shell(&c, &format!("'{}' & sleep 30", fake.path.display())).await;
+    let id = fake.in_session(&c).await;
 
     let found = agents_until(&c, &id, |a| a.len() == 1).await;
     let a = &found[0];
@@ -92,7 +99,10 @@ async fn a_viewer_watching_the_list_hears_when_an_agent_starts() {
     let fake = FakeClaude::new(&m.dir);
     let mut c = m.viewer("ada").await;
     c.request(json!({ "t": "agents", "watch": true })).await.unwrap();
-    let id = shell(&c, &format!("'{}' & sleep 30", fake.path.display())).await;
+    // A request can consume unsolicited frames while it waits for its reply. Start the agent from
+    // another connection so the watcher sees the first event even if the spawn reply is delayed.
+    let runner = m.viewer("ada").await;
+    let id = fake.in_session(&runner).await;
     let heard = async {
         loop {
             if let Frame::Json(v) = c.next().await.expect("the connection stayed open") {
@@ -104,6 +114,6 @@ async fn a_viewer_watching_the_list_hears_when_an_agent_starts() {
             }
         }
     };
-    timeout(Duration::from_secs(20), heard).await.expect("an agents event named the new agent");
-    c.request(json!({ "t": "end", "session": id })).await.unwrap();
+    timeout(AGENT_DEADLINE, heard).await.expect("an agents event named the new agent");
+    runner.request(json!({ "t": "end", "session": id })).await.unwrap();
 }

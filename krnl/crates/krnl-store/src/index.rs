@@ -1,6 +1,6 @@
 //! Walks along the Convex indexes in hub/convex/schema.ts, in Convex's order: rows whose leading
 //! fields equal the range's, ordered by the index's other fields, then creation time, then id. A
-//! walk resumes by key (`Cursor`), so a page never repeats or skips a row while rows change.
+//! walk resumes by key (`Cursor`). An old cursor whose anchor was deleted may repeat rows.
 //!
 //! Values order as Convex orders them: absent, null, numbers, booleans, strings, then arrays and
 //! objects (by their JSON text, an approximation; no index here holds one). Strings compare by their
@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use krnl_core::access::Walk;
 use krnl_core::Table;
 use rusqlite::types::Value as Sql;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::docs::{row_to_doc, Rows, Tracked, BATCH};
@@ -67,7 +68,7 @@ impl Index {
         let mut keys: Vec<Option<Value>> = self.fields.iter().map(|f| doc.get(*f).cloned()).collect();
         keys.push(doc.get("_creationTime").cloned());
         keys.push(doc.get("_id").cloned());
-        Cursor { keys }
+        Cursor { keys, from_wire: false }
     }
 
     /// Whether a walk in `order` comes to `doc` only after `end`: the stop for `Walk::visible_until`
@@ -177,9 +178,16 @@ impl IndexRange {
 
 /// Where a walk of an index stopped: the row's index fields (None where it has none), then its
 /// creation time and id. Encoded as today's backend encodes its cursors (runtime.ts, encodeCursor).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Cursor {
     keys: Vec<Option<Value>>,
+    from_wire: bool,
+}
+
+impl PartialEq for Cursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
 }
 
 impl Cursor {
@@ -198,7 +206,26 @@ impl Cursor {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Cursor { keys })
+        Some(Cursor { keys, from_wire: true })
+    }
+
+    /// TS: hub/server/engine/runtime.ts:946-963. Old cursors rounded this key to 15 digits.
+    fn correct_time(&mut self, scan: &IndexScan, index: &Index, earlier: bool) -> Result<()> {
+        if !self.from_wire || self.keys.len() != index.fields.len() + 2 {
+            return Ok(());
+        }
+        let place = index.fields.len();
+        let saved = self.keys[place].as_ref().and_then(Value::as_f64);
+        let id = self.keys[place + 1].as_ref().and_then(Value::as_str);
+        let (Some(saved), Some(id)) = (saved, id) else { return Ok(()) };
+        let created = scan.anchor_time(id)?;
+        let time = created.unwrap_or_else(|| {
+            let step = 10f64.powf(saved.abs().log10().floor() - 14.0);
+            saved + if earlier { -step } else { step }
+        });
+        self.keys[place] = Some(Value::from(time));
+        self.from_wire = false;
+        Ok(())
     }
 
     /// The key columns' values to resume after, leaving out the first `eq` fields the range fixes.
@@ -298,15 +325,34 @@ pub(crate) struct IndexScan<'r, 'c> {
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
     bounds: Vec<(String, Vec<Sql>)>,
+    // A creation-time bound used in the starting key also constrains the cursor anchor.
+    start_bound: Option<(String, Vec<Sql>)>,
     /// The key columns after the equal fields, then created and id: what the walk orders by.
     sort: Vec<String>,
     order: Order,
+    body: String,
     after: Option<Vec<Sql>>,
     batch: std::vec::IntoIter<Doc>,
     done: bool,
 }
 
 impl IndexScan<'_, '_> {
+    /// A cursor cannot use creation times from rows the range itself cannot reach.
+    fn anchor_time(&self, id: &str) -> Result<Option<f64>> {
+        let mut sql = format!("select created from {} where id = ?", self.table.name());
+        let mut params = vec![Sql::Text(id.to_owned())];
+        for (clause, values) in self.eq.iter().chain(&self.bounds).chain(&self.start_bound) {
+            sql += &format!(" and {clause}");
+            params.extend(values.iter().cloned());
+        }
+        Ok(self
+            .read
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params_from_iter(params), |row| row.get(0))
+            .optional()?)
+    }
+
     /// The query for the next batch. The cursor comes before the bounds, so SQLite seeks to it
     /// rather than to a bound it is already past.
     fn query(&self) -> (String, Vec<Sql>) {
@@ -319,7 +365,8 @@ impl IndexScan<'_, '_> {
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
         // Named, as SQLite may take a shorter index on the same fields once every field is equal.
         let mut sql = format!(
-            "select id, created, doc, {} from {t} indexed by {t}_{} where 1",
+            "select id, created, {}, {} from {t} indexed by {t}_{} where 1",
+            self.body,
             self.sort.join(", "),
             self.index,
             t = self.table.name()
@@ -372,6 +419,22 @@ impl Iterator for IndexScan<'_, '_> {
 }
 
 impl<'c> Read<'c> {
+    /// Correct an end cursor once, before using it with `Index::is_past`.
+    pub fn resolve_index_end(
+        &self,
+        range: &IndexRange,
+        order: Order,
+        mut end: Option<Cursor>,
+    ) -> Result<Option<Cursor>> {
+        if let Some(cursor) = &mut end {
+            let index = range.index();
+            let eq = index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect::<Vec<_>>();
+            let scan = self.index_scan(range, &eq, order, None)?;
+            cursor.correct_time(&scan, index, order == Order::Desc)?;
+        }
+        Ok(end)
+    }
+
     /// Rows in `range`, in the index's order (or its reverse), from just after `after`. Like
     /// `scan`, it is a `Walk` and notes a range read pinned on its equal fields.
     pub fn walk<'r>(
@@ -379,6 +442,26 @@ impl<'c> Read<'c> {
         range: &IndexRange,
         order: Order,
         after: Option<&Cursor>,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, "doc".into())
+    }
+
+    /// Walk a scoped range without transferring fields the caller does not read.
+    pub fn walk_projected<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, None, crate::docs::projection(fields))
+    }
+
+    fn walk_body<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+        body: String,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
@@ -391,7 +474,8 @@ impl<'c> Read<'c> {
         let eq: Vec<(String, Value)> =
             index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, index.table, &eq)?;
-        let scan = self.index_scan(range, &eq, order, after)?;
+        let mut scan = self.index_scan(range, &eq, order, after)?;
+        scan.body = body;
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
 
@@ -417,21 +501,23 @@ impl<'c> Read<'c> {
             .collect();
         let mut bounds = Vec::new();
         let mut start = None;
+        let mut start_bound = None;
         for (bound, lower, inclusive_op, op) in [(&range.lower, true, ">=", ">"), (&range.upper, false, "<=", "<")] {
             let Some((value, inclusive)) = bound else { continue };
             let op = if *inclusive { inclusive_op } else { op };
             let Some(f) = rest.first() else {
                 // A bound on _creationTime, checked to be a number in `bound`.
-                let at = Sql::Real(value.as_f64().unwrap_or(0.0));
+                let at = value.as_f64().unwrap_or(0.0);
                 if lower == (order == Order::Asc) {
                     // Where the walk starts, as a key to walk past like a cursor's: SQLite seeks to
                     // only one of the two, so the walk starts past the one further on. An id sorts
                     // above '' and below any blob: past (at, '') takes rows at `at` in, past (at, x'')
                     // leaves them out.
                     let id = if *inclusive == lower { Sql::Text(String::new()) } else { Sql::Blob(Vec::new()) };
-                    start = Some(vec![at, id]);
+                    start = Some(vec![Sql::Real(at), id]);
+                    start_bound = Some((format!("created {op} ?"), vec![Sql::Real(at)]));
                 } else {
-                    bounds.push((format!("created {op} ?"), vec![at]));
+                    bounds.push((format!("created {op} ?"), vec![Sql::Real(at)]));
                 }
                 continue;
             };
@@ -439,25 +525,38 @@ impl<'c> Read<'c> {
             let (kind, v) = arg_key(value);
             bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
         }
-        let mut after = after.map(|c| c.resume(index, eq.len())).transpose()?;
-        if let Some(start) = start {
-            after = Some(match after {
-                Some(cursor) if further(&cursor, &start, order) => cursor,
-                _ => start,
-            });
-        }
-        Ok(IndexScan {
+        let mut scan = IndexScan {
             read: self,
             table: index.table,
             index: index.name,
             eq: eq_terms,
             bounds,
+            start_bound,
             sort,
             order,
-            after,
+            body: "doc".into(),
+            after: None,
             batch: Vec::new().into_iter(),
             done: false,
-        })
+        };
+        scan.after = after
+            .map(|cursor| {
+                if cursor.from_wire {
+                    let mut cursor = cursor.clone();
+                    cursor.correct_time(&scan, index, order == Order::Asc)?;
+                    cursor.resume(index, eq.len())
+                } else {
+                    cursor.resume(index, eq.len())
+                }
+            })
+            .transpose()?;
+        if let Some(start) = start {
+            scan.after = Some(match scan.after {
+                Some(cursor) if further(&cursor, &start, order) => cursor,
+                _ => start,
+            });
+        }
+        Ok(scan)
     }
 }
 
@@ -939,6 +1038,100 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revisions, vec![json!(5), json!(4)]);
+    }
+
+    // TS: hub/server/engine/floatDigits.test.ts:173-226.
+    #[test]
+    fn legacy_cursor_bounds_use_the_anchor_or_widen_when_it_is_gone() {
+        let store = Store::open(&temp_db("index-legacy-cursor"), &[16u8; 32]).unwrap();
+        let base = 1_793_892_337_704.0;
+        let entries = [(-0.1, "old"), (0.001, "a"), (0.003, "b"), (0.007, "c"), (0.009, "d"), (0.1, "new")];
+        let ids: Vec<String> = store
+            .write(|w| {
+                entries
+                    .into_iter()
+                    .map(|(offset, name)| {
+                        let id = krnl_core::new_id(Table::Channels);
+                        let doc = obj(json!({"workspaceId": "w", "projectId": "p", "name": name}));
+                        w.insert_moved(Table::Channels, &id, base + offset, doc)?;
+                        Ok(id)
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let index = Index::get(Table::Channels, "by_workspaceId_and_projectId").unwrap();
+        let range = index.eq("workspaceId", "w").eq("projectId", "p");
+        let legacy = |i: usize, saved: f64| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", saved.to_string(), json!(ids[i]).to_string()]).to_string())
+                .unwrap()
+        };
+        let early = legacy(2, base);
+        let late = legacy(3, base + 0.01);
+        let page = |order, after: Option<&Cursor>, end: Option<Cursor>| {
+            store
+                .read(|r| {
+                    let end = r.resolve_index_end(&range, order, end)?;
+                    let rows = r
+                        .walk(&range, order, after)?
+                        .take_while(|row| end.as_ref().is_none_or(|end| !index.is_past(row, end, order)))
+                        .visible_take(&anyone(), &all, usize::MAX);
+                    Ok(rows.into_iter().map(|row| row.get()["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(page(Order::Asc, Some(&late), None), ["d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early.clone())), ["old", "a", "b"]);
+        assert_eq!(page(Order::Desc, None, Some(late.clone())), ["new", "d", "c"]);
+
+        let outside = krnl_core::new_id(Table::Channels);
+        store
+            .write(|w| {
+                w.insert_moved(
+                    Table::Channels,
+                    &outside,
+                    base + 100.0,
+                    obj(json!({"workspaceId":"w","projectId":"another-project","name":"outside"})),
+                )
+            })
+            .unwrap();
+        let anchor = |id: &str| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", base.to_string(), json!(id).to_string()]).to_string()).unwrap()
+        };
+        let foreign = anchor(&outside);
+        let missing = anchor(&krnl_core::new_id(Table::Channels));
+        for order in [Order::Asc, Order::Desc] {
+            assert_eq!(page(order, Some(&foreign), None), page(order, Some(&missing), None));
+            assert_eq!(page(order, None, Some(foreign.clone())), page(order, None, Some(missing.clone())));
+        }
+
+        // With a creation-time seek, the starting bound still fences the cursor's anchor.
+        for (order, range, outside_id) in [
+            (Order::Asc, range.clone().gt(CREATED, base), &ids[0]),
+            (Order::Desc, range.clone().lt(CREATED, base + 0.1), &ids[5]),
+        ] {
+            store
+                .read(|r| {
+                    let eq = [("workspaceId".to_owned(), json!("w")), ("projectId".to_owned(), json!("p"))];
+                    let scan = r.index_scan(&range, &eq, order, None)?;
+                    assert_eq!(scan.anchor_time(outside_id)?, None);
+                    assert_eq!(scan.anchor_time(&ids[2])?, Some(base + 0.003));
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        store
+            .write(|w| {
+                w.delete(Table::Channels, &ids[2])?;
+                w.delete(Table::Channels, &ids[3])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(page(Order::Asc, Some(&late), None), ["a", "d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["d", "a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early)), ["old", "a", "d"]);
+        assert_eq!(page(Order::Desc, None, Some(late)), ["new", "d", "a"]);
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.

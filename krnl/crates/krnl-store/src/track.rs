@@ -16,9 +16,8 @@ use serde_json::Value;
 
 use crate::{Doc, Read, Write};
 
-/// Tables, by scope. A table is a table's name, or one of the finer keys today's backend notes for databases:
-/// `databaseRow:<id>` (one row changed, so a window patches that row in place) and `databaseSchema` (a database's
-/// properties, name or place changed, so a window drops the view pages it holds).
+/// Tables, by scope. Database metadata also has `databaseSchema` and the workspace-wide `databaseAccess`.
+/// The latter wakes a reader when a relation target may have become visible.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scopes(pub BTreeMap<String, BTreeSet<String>>);
 
@@ -143,11 +142,18 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
         let id = || doc.get("_id").and_then(Value::as_str).unwrap_or_default();
         if table == Table::Databases {
             writes.add(format!("id:{}", id()), table.name());
+            if before.zip(after).is_none_or(|(b, a)| {
+                ["properties", "archived", "projectId", "folderId"].iter().any(|key| b.get(*key) != a.get(*key))
+            }) {
+                if let Some(ws) = doc.get("workspaceId").and_then(Value::as_str) {
+                    writes.add(format!("ws:{ws}"), "databaseAccess");
+                }
+            }
         }
         if table == Table::DatabaseRows {
             // `${d.databaseId}`: a row that names no database is noted under "undefined", as JavaScript writes it.
             let database = doc.get("databaseId").and_then(Value::as_str).unwrap_or("undefined");
-            writes.add(format!("id:{database}"), format!("databaseRow:{}", id()));
+            writes.add(format!("id:{database}"), "databaseRows");
             writes.add(format!("id:{}", id()), table.name());
         }
         if scopes.is_empty() {
@@ -262,7 +268,7 @@ mod tests {
 
         let (_, wrote) =
             store.write_tracked(|w| w.patch(Table::DatabaseRows, &row, obj(json!({"values": {"a": 1}})))).unwrap();
-        assert!(wrote.0[&format!("id:{db}")].contains(&format!("databaseRow:{row}")));
+        assert!(wrote.0[&format!("id:{db}")].contains("databaseRows"));
         assert!(wrote.0[&format!("id:{row}")].contains("databaseRows"));
         assert!(!wrote.0[&format!("id:{db}")].contains("databaseSchema"));
 
@@ -279,13 +285,13 @@ mod tests {
     #[test]
     fn a_row_without_a_database_is_announced_under_undefined() {
         let store = Store::open(&temp_db("track-row-undefined"), &[4u8; 32]).unwrap();
-        let (row, wrote) = store
+        let (_, wrote) = store
             .write_tracked(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
                 w.insert(Table::DatabaseRows, obj(json!({"workspaceId": ws, "values": {}})))
             })
             .unwrap();
-        assert!(wrote.0["id:undefined"].contains(&format!("databaseRow:{row}")));
+        assert!(wrote.0["id:undefined"].contains("databaseRows"));
     }
 
     /// Announcing a row, as a computed value that changed does, wakes its database by the row's id and the row's
@@ -304,7 +310,7 @@ mod tests {
             .unwrap();
         let before = store.read(|r| r.get(Table::DatabaseRows, &row)).unwrap().unwrap();
         let ((), announced) = store.write_tracked(|w| w.announce(Table::DatabaseRows, &before)).unwrap();
-        assert!(announced.0[&format!("id:{db}")].contains(&format!("databaseRow:{row}")));
+        assert!(announced.0[&format!("id:{db}")].contains("databaseRows"));
         assert!(announced.0[&format!("id:{row}")].contains("databaseRows"));
         assert_eq!(store.read(|r| r.get(Table::DatabaseRows, &row)).unwrap(), Some(before));
     }

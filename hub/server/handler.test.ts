@@ -596,3 +596,69 @@ test('sign-in codes are counted per address before WorkOS is asked: the fourth i
     vi.restoreAllMocks();
   }
 });
+
+test('GitHub setup uses the cookie from RPC and refuses it after sign-out or account switch', async () => {
+  const settings = {
+    ATLAS_DEV_AS: 'test|githubowner', WORKOS_API_KEY: 'test-key', GITHUB_APP_ID: '123',
+    GITHUB_APP_SLUG: 'krnl', GITHUB_APP_PRIVATE_KEY: 'unused-key', GITHUB_APP_CLIENT_ID: 'github-client',
+    GITHUB_APP_CLIENT_SECRET: 'test-secret', GITHUB_WEBHOOK_SECRET: 'test-webhook',
+  };
+  for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+  let revoked = false;
+  let githubCalls = 0;
+  const fakeAccessToken = 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify({ sid: 'dev' })).toString('base64url') + '.';
+  vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/user_management/authenticate') {
+      if (typeof init?.body !== 'string') throw new Error('Missing sign-in request body');
+      const { email } = JSON.parse(init.body);
+      return Response.json({ user: { id: email.split('@')[0], email }, access_token: fakeAccessToken, refresh_token: 'refresh-test' });
+    }
+    if (url.pathname === '/user_management/sessions/revoke') {
+      revoked = true;
+      return Response.json({});
+    }
+    if (url.pathname === '/user_management/users/githubowner/sessions')
+      return Response.json({ data: revoked ? [] : [{ id: 'dev', status: 'active' }] });
+    if (url.hostname === 'github.com' || url.hostname === 'api.github.com') {
+      githubCalls++;
+      return Response.json(url.hostname === 'github.com' ? { access_token: 'user-token' } : { installations: [{ id: 77 }] });
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  const auth = (route: string, body: unknown, cookie = '', authorization = '') =>
+    handle(new Request(`https://atlas.test/api/auth/${route}`, {
+      method: 'POST', headers: { origin: 'https://atlas.test', 'content-type': 'application/json', cookie, authorization },
+      body: JSON.stringify(body),
+    }));
+  const cookie = (res: Response, name: string) =>
+    res.headers.getSetCookie().find((value) => value.startsWith(`${name}=`))?.split(';')[0] ?? '';
+  try {
+    await signedRpc('mutation', 'users:ensure', {});
+    const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'GitHub setup' });
+    const projectId = await signedRpc<string>('mutation', 'projects:create', { workspaceId, name: 'Repo' });
+    const login = await auth('verify', { email: 'githubowner@example.test', code: '123456' });
+    expect(login.status).toBe(200);
+    const session = cookie(login, 'krnl_github_session');
+    const start = await rpc([{ kind: 'mutation', path: 'github:connectUrl', args: { projectId } }], { authorization: 'Bearer dev' });
+    const proof = cookie(start, 'krnl_github_setup');
+    expect(proof).toMatch(/^krnl_github_setup=.+/);
+    const { results } = await start.json();
+    const state = new URL(results[0].value).searchParams.get('state')!;
+    const callback = (active: string) => handle(new Request(
+      `https://atlas.test/api/github/setup?installation_id=77&code=abc&state=${encodeURIComponent(state)}`,
+      { headers: { cookie: [proof, active].filter(Boolean).join('; ') } },
+    ));
+    expect((await callback(session)).headers.get('location')).toMatch(/github=connected$/);
+    const other = await auth('verify', { email: 'other@example.test', code: '123456' });
+    expect.soft((await callback(cookie(other, 'krnl_github_session'))).headers.get('location')).toBe('/');
+    const out = await auth('signout', {}, session, `Bearer ${fakeAccessToken}`);
+    expect(out.status).toBe(200);
+    expect.soft((await callback(cookie(out, 'krnl_github_session'))).headers.get('location')).toBe('/');
+    expect.soft((await callback(session)).headers.get('location')).toBe('/');
+    expect(githubCalls).toBe(2);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});

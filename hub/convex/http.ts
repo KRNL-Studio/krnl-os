@@ -5,7 +5,8 @@ import { internal } from './_generated/api';
 import { sha256 } from './keys';
 import type { SessionRef } from './liveSessions';
 import { page as formPage } from './databaseFormHttp';
-import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
+import { digest, gh, githubConfig, userToken, readState, verifySignature, GITHUB_SESSION_COOKIE, GITHUB_SETUP_COOKIE, readGithubSession, verifySetupCookie } from './lib/github';
+import { githubSessionActive, readCookie } from '../server/session';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
 import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
@@ -223,9 +224,11 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const url = new URL(req.url);
     const c = githubConfig();
-    const state = c ? readState(c.webhookSecret, url.searchParams.get('state')) : null;
+    const raw = url.searchParams.get('state'), state = c ? readState(c.webhookSecret, raw) : null;
     // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
-    if (!c || !state) return new Response(null, { status: 302, headers: { location: '/' } });
+    const session = c && readGithubSession(c.webhookSecret, readCookie(req, GITHUB_SESSION_COOKIE));
+    const home = () => new Response(null, { status: 302, headers: { location: '/' } });
+    if (!c || !state?.nonce || !raw || !session || !verifySetupCookie(c.webhookSecret, raw, session, readCookie(req, GITHUB_SETUP_COOKIE)) || !(await githubSessionActive(session))) return home();
     const back = (outcome: string) =>
       new Response(null, { status: 302, headers: { location: `/w/${state.w}/p/${state.p}/changelog?github=${outcome}` } });
     const installationId = Number(url.searchParams.get('installation_id'));
@@ -241,6 +244,7 @@ http.route({
         if (r.installations.length < 100) break;
       }
       if (!found) return back('not-yours');
+      if (!(await githubSessionActive(session))) return home();
       await ctx.runMutation(internal.github.saveInstallation, {
         workspaceId: state.w,
         memberId: state.m,

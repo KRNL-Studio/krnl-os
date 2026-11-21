@@ -98,11 +98,14 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &a.database_id, false)?;
+    let hidden =
+        super::database_relations::restricted_relations(ctx, r, &me, super::database_computed::properties(&database))?;
     // Today's answers each row whole. The token's hash is the link's lookup key, so it stays in the core.
     let rows: Vec<Doc> = list_forms_for(ctx, r, &me, &a.database_id)?
         .into_iter()
         .map(|mut f| {
             f.remove("tokenHash");
+            super::database_relations::redact_relation_values(&mut f, "defaults", &hidden);
             f
         })
         .collect();
@@ -171,7 +174,7 @@ fn web_link(redirect: &str) -> bool {
 }
 
 /// Makes or changes a form. It starts unpublished: publishing it is a person's to do. Needs edit access, which
-/// the caller has checked. TS: databaseForms.ts:76 saveFormFor
+/// the caller has checked. TS: databaseForms.ts:80 saveFormFor
 pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: FormInput) -> AppResult<String> {
     let mut ids = std::collections::HashSet::new();
     if js_trim(&a.name).is_empty()
@@ -197,10 +200,15 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     if a.fields.iter().any(|f| has_own(&a.defaults, &f.property_id)) {
         return Err(fail("bad_request", "Defaults belong to hidden properties"));
     }
-    validate_values(&database["properties"], &a.defaults)?;
+    let hidden = super::database_relations::restricted_relations(ctx, w, me, properties)?;
+    let mut defaults = a.defaults;
+    if let Some(defaults) = defaults.as_object_mut() {
+        defaults.retain(|id, _| !hidden.contains(id));
+    }
+    validate_values(&database["properties"], &defaults)?;
     if properties.iter().any(|p| {
         field(p, "type") == "files"
-            && a.defaults
+            && defaults
                 .get(field(p, "id").as_str().unwrap_or_default())
                 .and_then(Value::as_array)
                 .is_some_and(|v| !v.is_empty())
@@ -227,13 +235,21 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     let forms = list_forms_for(ctx, w, me, database_id)?;
     if let Some(form_id) = &a.form_id {
         let form = forms.iter().find(|f| str_of(f, "_id") == form_id).ok_or_else(no_form)?;
+        // Restricted defaults are omitted by the editor. Keep them as they were saved.
+        if let (Some(defaults), Some(previous)) =
+            (defaults.as_object_mut(), form.get("defaults").and_then(Value::as_object))
+        {
+            defaults.extend(
+                previous.iter().filter(|(id, _)| hidden.contains(*id)).map(|(id, value)| (id.clone(), value.clone())),
+            );
+        }
         // Leaving the limit out keeps the one the form has; null takes a field away.
         let daily_limit = a.daily_limit.map(js_number).or_else(|| form.get("dailyLimit").cloned());
         w.patch(
             Table::DatabaseForms,
             form_id,
             fields(json!({
-                "name": name, "fields": fields_value, "defaults": a.defaults, "thankYou": thank_you,
+                "name": name, "fields": fields_value, "defaults": defaults, "thankYou": thank_you,
                 "redirect": redirect, "dailyLimit": daily_limit
             })),
         )?;
@@ -251,7 +267,7 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     )?;
     let mut form = fields(json!({
         "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "fields": fields_value,
-        "defaults": a.defaults, "thankYou": thank_you, "enabled": false, "actorId": actor_id
+        "defaults": defaults, "thankYou": thank_you, "enabled": false, "actorId": actor_id
     }));
     if let Some(r) = redirect {
         form.insert("redirect".into(), json!(r));

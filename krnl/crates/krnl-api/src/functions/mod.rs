@@ -49,7 +49,7 @@ mod database_formula;
 mod database_formulas;
 mod database_imports;
 mod database_linked;
-mod database_move_in;
+pub(crate) mod database_move_in;
 mod database_pages;
 mod database_query;
 mod database_relations;

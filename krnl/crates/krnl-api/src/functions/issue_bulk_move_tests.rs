@@ -1,13 +1,14 @@
 //! Moving issues to another project (KOB-52): hub/convex/issueBulk.test.ts's move cases, the agent API's issue_move
 //! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
-//! (projectKeys.test.ts). GitHub's links are put in the store as its webhook writes them; the parts that hand
-//! `github_ingest::ingest` a merge or a release after a move are not ported yet.
+//! (projectKeys.test.ts), and what merges and releases do after an issue changes project.
 
-use krnl_core::Table;
-use krnl_store::Doc;
+use krnl_core::{access::Visible, Table};
+use krnl_store::{Doc, Index, Order};
 use serde_json::{json, Value};
 
 use super::agent_api::tests::{message, Studio, World};
+use super::github_ingest::ingest;
+use super::github_lib::{Digest, Pull, Release, RepoRef};
 use super::keys::sha256;
 use super::now_ms;
 use super::world::person;
@@ -285,8 +286,7 @@ fn a_held_issue_with_many_links_is_skipped_and_the_rest_still_move() {
     assert_eq!(moved["moved"].as_array().unwrap().len(), 1);
 }
 
-// TS: hub/convex/issueBulk.test.ts:417-452 and :519-529. The pull requests' links are put in the store as the webhook
-// makes them on opening; what their merges and releases do after the move (:463-517) is not ported yet.
+// TS: hub/convex/issueBulk.test.ts:417-452 and :519-529. The pull requests' links are put in the store as the webhook makes them on opening.
 #[test]
 fn a_pull_requests_link_goes_with_its_issue_where_the_new_project_is_connected_to_its_repository() {
     let m = Moves::new("move-links");
@@ -320,6 +320,134 @@ fn a_pull_requests_link_goes_with_its_issue_where_the_new_project_is_connected_t
     let there =
         m.w.app.store.read(|r| r.count(Table::GithubLinks, &[("issueId", json!(full)), ("projectId", json!(m.ops))]));
     assert_eq!(there.unwrap(), 1000);
+}
+
+// TS: hub/convex/issueBulk.test.ts:463-517
+#[test]
+fn merges_releases_and_refs_follow_issues_after_a_project_move() {
+    let m = Moves::new("move-merge-release");
+    let both = m.file("Tracked in both");
+    let left = m.file("Tracked here only");
+    let part = m.file("Only part done");
+    for project in [&m.vale, &m.ops] {
+        m.repo(project, 501, "acme/app");
+    }
+    m.repo(&m.vale, 502, "acme/site");
+    let repo = |id, name: &str| RepoRef {
+        id,
+        full_name: name.into(),
+        default_branch: Some("main".into()),
+        private: Some(true),
+    };
+    let app = repo(501.0, "acme/app");
+    let site = repo(502.0, "acme/site");
+    let at = now_ms();
+    let send = |delivery: &str, event: Digest| {
+        m.w.app.store.write(|w| ingest(w, delivery, &event).map_err(anyhow::Error::from)).unwrap()
+    };
+    let open = |repo: &RepoRef, number, title: &str, body: &str, branch: &str| Pull {
+        installation_id: 77.0,
+        repo: repo.clone(),
+        action: "opened".into(),
+        number,
+        title: title.into(),
+        body: body.into(),
+        branch: branch.into(),
+        url: "https://github.com/acme/app/pull/1".into(),
+        author: Some("test".into()),
+        head_sha: "abc".into(),
+        state: "open",
+        merged_at: None,
+        merge_sha: None,
+        at,
+    };
+    let merge = |p: Pull| Pull { action: "closed".into(), state: "merged", merged_at: Some(at), ..p };
+    let both_pr = open(&app, 9.0, "VAL-1: tracked", "", "b-9");
+    let left_pr = open(&site, 4.0, "VAL-2: tracked", "", "b-4");
+    let partly = open(&app, 11.0, "Some of it", "Refs VAL-3", "b-11");
+    for (delivery, pr) in [("app-open", &both_pr), ("site-open", &left_pr), ("part-open", &partly)] {
+        send(delivery, Digest::Pull(pr.clone()));
+    }
+    m.move_(json!({"issueIds":[both,left,part],"projectId":m.ops}));
+    send("app-merge", Digest::Pull(merge(both_pr)));
+    send("site-merge", Digest::Pull(merge(left_pr)));
+    send("part-merge", Digest::Pull(merge(Pull { branch: "ops-3-work".into(), ..partly })));
+    let state = |id: &str| m.w.ui("github:issueLinks", json!({"issueId":id}))[0]["state"].clone();
+    assert_eq!(m.issue(&both)["status"], "done");
+    assert_eq!(state(&both), "merged");
+    assert_ne!(m.issue(&part)["status"], "done");
+    assert_eq!(state(&left), "merged");
+    assert_ne!(m.issue(&left)["status"], "done");
+    send(
+        "release",
+        Digest::Release(Release {
+            installation_id: 77.0,
+            repo: app.clone(),
+            action: "published",
+            id: 1.0,
+            tag: "v1".into(),
+            name: "v1".into(),
+            notes: "".into(),
+            url: "https://github.com/acme/app/releases/v1".into(),
+            author: None,
+            prerelease: false,
+            published_at: at + 1000.0,
+        }),
+    );
+    // TS: hub/convex/issueBulk.test.ts:477-478. Compare the full bounded list in published order.
+    let releases =
+        m.w.app
+            .store
+            .read(|r| {
+                let range = Index::get(Table::ChangelogEntries, "by_projectId_and_repoId_and_publishedAt")?
+                    .eq("projectId", json!(m.ops))
+                    .eq("repoId", json!(501));
+                Ok(r.walk(&range, Order::Asc, None)?
+                    .visible_take(&super::runs::anyone(), &|_: &krnl_core::Viewer, _: &Doc| true, 5)
+                    .into_iter()
+                    .map(Visible::into_inner)
+                    .map(|mut e| e.remove("issueIds").unwrap_or(Value::Null))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+    assert_eq!(releases, vec![json!([both])]);
+
+    let moved = |title| {
+        let id = m.file(title);
+        let old = m.key(&id);
+        m.move_(json!({"issueIds":[id],"projectId":m.ops}));
+        let current = m.key(&id).to_lowercase();
+        (id, old, current)
+    };
+    let (later, old, now) = moved("Moved, then Vale let go");
+    let old_repo = m.w.first(Table::GithubRepos, &[("projectId", json!(m.vale)), ("repoId", json!(501))]).unwrap();
+    m.w.app.store.write(|w| w.delete(Table::GithubRepos, old_repo["_id"].as_str().unwrap())).unwrap();
+    let refs = |number, old: &str, now: &str| {
+        let pr = open(&app, number, "More of it", &format!("Refs {old}"), &format!("{now}-work"));
+        send(&format!("refs-{number}-open"), Digest::Pull(pr.clone()));
+        send(&format!("refs-{number}-merge"), Digest::Pull(merge(pr)));
+    };
+    refs(12.0, &old, &now);
+    assert_ne!(m.issue(&later)["status"], "done");
+    let (renamed, was, there) = moved("Moved, then Vale renamed");
+    m.w.ui("projects:update", json!({"projectId":m.vale,"key":"NEW"}));
+    refs(13.0, &was, &there);
+    assert_ne!(m.issue(&renamed)["status"], "done");
+    let elsewhere = m.w.studio("Elsewhere");
+    let vane = m.w.project(&elsewhere, "Vane");
+    m.w.ui("projects:update", json!({"projectId":vane,"key":"VAL"}));
+    m.w.put(
+        Table::GithubRepos,
+        json!({"workspaceId":elsewhere.ws,"projectId":vane,"installationId":77,"repoId":501,
+        "fullName":"acme/app","defaultBranch":"main","private":true,"automation":true,"addedBy":elsewhere.owner}),
+    );
+    refs(15.0, &was, &there);
+    assert_ne!(m.issue(&renamed)["status"], "done");
+    let valley = m.w.project(&m.s, "Valley");
+    let refused = m.w.ui_as(&m.rohit(), "projects:update", json!({"projectId":valley,"key":"VAL"})).unwrap_err();
+    assert!(message(refused).contains("VAL was the key of Vale"));
+    refs(14.0, &was, &there);
+    assert_ne!(m.issue(&renamed)["status"], "done");
 }
 
 // TS: hub/convex/issueBulk.test.ts:857

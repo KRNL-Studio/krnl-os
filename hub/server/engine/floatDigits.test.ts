@@ -30,6 +30,9 @@ const viewRow = (i: number) => `view_row_${String(i).padStart(3, '0')}`;
 
 // Functions the app does not have: a page of a table, every row of it, and a page of a database view.
 const probe = {
+  tiedSearch: queryGeneric({
+    handler: async (ctx) => (await ctx.db.query('messages').withSearchIndex('search_body', (q) => q.search('body', 'tied')).take(2)).map((row) => row._id),
+  }),
   page: queryGeneric({
     handler: async (
       ctx: any,
@@ -103,6 +106,7 @@ beforeAll(async () => {
     `insert into ${schema}.documents (id, tbl, creation_time, doc) select x.id, 'databaseRows', x.time, x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, time double precision, doc jsonb)`,
     [JSON.stringify(rows)],
   );
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ('tie_a', 'messages', 1, '{"body":"tied"}'), ('tie_z', 'messages', 1, '{"body":"tied"}')`);
 });
 afterAll(async () => {
   await sql.unsafe(`drop schema if exists ${schema} cascade`);
@@ -129,6 +133,10 @@ const asBefore = (at: number) => (cursor: string) => {
   keys[at] = JSON.stringify(cut(JSON.parse(keys[at])));
   return JSON.stringify(keys);
 };
+
+test('equal rank and creation time sort by descending document ID', async () => {
+  expect(await query('tiedSearch')).toEqual(['tie_z', 'tie_a']);
+});
 
 test('the database prints doubles with 15 digits, as production does, and the test rows need more', async () => {
   expect((await sql.unsafe('show extra_float_digits'))[0].extra_float_digits).toBe('0');
@@ -221,6 +229,22 @@ test('a cursor from before the fix whose row has been deleted since repeats rows
           [id, TIMES[index], JSON.stringify({ deliveryId: `d${index}`, at: 1 })],
         );
       }
+    }
+  }
+});
+
+test('an anchor outside the index range uses the same fallback as a missing anchor', async () => {
+  const foreign = 'cursor_outside_range';
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, 'githubDeliveries', $2, '{"at":2}')`, [foreign, TIMES.at(-1)! + 1000]);
+  const cursor = (id: string) => JSON.stringify(['1', String(cut(TIMES[50])), JSON.stringify(id)]);
+  for (const order of ['asc', 'desc'] as const) {
+    for (const bound of ['cursor', 'endCursor'] as const) {
+      const args = { byAt: true, order, numItems: ROWS, cursor: null };
+      const missing = await query('page', { ...args, [bound]: cursor('cursor_missing_range') });
+      const outside = await query('page', { ...args, [bound]: cursor(foreign) });
+      expect(missing.ids.length).toBeGreaterThan(0);
+      expect(missing.ids.length).toBeLessThan(ROWS);
+      expect(outside.ids).toEqual(missing.ids);
     }
   }
 });

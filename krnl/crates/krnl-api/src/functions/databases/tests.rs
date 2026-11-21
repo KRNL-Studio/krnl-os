@@ -474,6 +474,23 @@ fn calendar_paging_includes_overlapping_date_ranges_and_rejects_unsafe_property_
     d.refused("databases:view", json!({ "request": { "dateRange": unsafe_range } }));
 }
 
+// TS: hub/convex/databases.test.ts:382
+#[test]
+fn pasted_fractional_dates_use_postgres_rounded_milliseconds_in_a_view() {
+    let d = fixture("fractional-date");
+    d.properties(leads_with(json!([{ "id": "date", "name": "Date", "type": "date" }])));
+    d.add(json!([
+        { "title": "Pasted", "date": { "start": "2026-11-21T10:00:00.0009999Z" } },
+        { "title": "Below carry", "date": { "start": "2026-11-21T10:00:00.0009994Z" } },
+    ]));
+    for (ms, title) in [("000", "Below carry"), ("001", "Pasted")] {
+        let page = d.view(json!({"filters":{"op":"and","filters":[
+            {"propertyId":"date","op":"equals","value":{"start":format!("2026-11-21T10:00:00.{ms}Z")}}
+        ]}}));
+        assert_eq!(titles(&page), [json!(title)]);
+    }
+}
+
 #[test]
 fn batched_imports_roll_back_invalid_rows_merge_repeated_keys_and_keep_undo_history() {
     let d = fixture("batched-imports");
@@ -842,6 +859,43 @@ fn automatic_properties_added_after_rows_exist_fill_those_rows_and_a_prefix_chan
     assert_eq!(uids, [json!("JOB-1"), json!("JOB-2")]);
 }
 
+// TS: hub/convex/databases.ts:490-515
+#[test]
+fn bulk_add_keeps_the_staged_creation_times_at_the_original_input_positions() {
+    let w = World::new("bulk-created-time");
+    let db = create(
+        &w,
+        "Leads",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"made","name":"Created","type":"created_time"},
+        ]),
+    );
+    let d = Db { w, db };
+    let (_, before) = d.w.app.store.ops_since(0, 1000).unwrap();
+    let added = d.call(
+        "databases:rowsAdd",
+        json!({
+            "keyProperty":"title","rows":[{"title":"First"},{"title":"First"},{"title":"Third"}],
+        }),
+    );
+    let ids = ids(&added);
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[0], ids[2]);
+    let page = d.view(json!({}));
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let staged = rows[0]["editedAt"].as_f64().unwrap();
+    let log = d.w.app.store.ops_since(before, 1000).unwrap().0;
+    for (row, position) in rows.iter().zip([0.0, 2.0]) {
+        let expected = staged + position / 1000.0;
+        assert_eq!(row["_creationTime"].as_f64(), Some(expected));
+        assert_eq!(row["values"]["made"].as_f64(), Some(expected));
+        let creation = log.iter().find(|op| op.field == "_creationTime" && row["_id"] == op.id).unwrap();
+        assert_eq!(creation.value.as_ref().and_then(Value::as_f64), Some(expected));
+    }
+}
+
 #[test]
 fn file_uploads_to_one_row_both_survive_and_a_file_from_another_row_page_is_refused() {
     let w = World::new("append-files");
@@ -1091,8 +1145,36 @@ fn revoked_target_access_shows_a_count_picker_fails_closed_and_foreign_ids_roll_
     w.patch(Table::Databases, &l.b, json!({ "projectId": project, "folderId": folder }));
     let row = w.ok(&guest, "databases:row", json!({ "databaseId": l.d.db, "rowId": source }));
     assert_eq!(row["relations"]["company"], json!({ "rows": [], "hidden": 2, "available": false }));
+    assert!(row["values"].get("company").is_none());
+    let view = w.ok(
+        &guest,
+        "databases:view",
+        json!({"databaseId": l.d.db, "request":{"sorts":[{"propertyId":"company","direction":"asc"}]}}),
+    );
+    assert_eq!(view["rows"][0]["relations"]["company"], row["relations"]["company"]);
+    let history = w.ok(&guest, "databases:history", json!({"databaseId":l.d.db,"rowId":source}));
+    let archive = w.ok(&guest, "databaseExport:archivePage", json!({"databaseId":l.d.db}));
+    for id in &l.targets {
+        let id = id.as_str().unwrap();
+        assert!(!view.to_string().contains(id));
+        assert!(!history.to_string().contains(id));
+        assert!(!archive.to_string().contains(id));
+    }
+    let db = w.ok(&guest, "databases:get", json!({"databaseId":l.d.db}));
+    let company = db["database"]["properties"].as_array().unwrap().iter().find(|p| p["id"] == "company").unwrap();
+    assert_eq!(company["name"], "Restricted relation");
+    assert_eq!(l.d.row(&source)["values"]["company"], json!(l.targets));
     w.refused(&guest, "databaseRelations:pick", json!({ "databaseId": l.b }));
     l.d.refused("databases:rowsAdd", json!({ "rows": [{ "title": "Invalid", "company": [source] }] }));
+    let paired = l.paired();
+    w.patch(Table::Databases, &l.b, json!({ "projectId": null, "folderId": null }));
+    w.patch(Table::Databases, &l.d.db, json!({ "projectId": project, "folderId": folder }));
+    let reciprocal = w.ok(&guest, "databases:get", json!({"databaseId":l.b}));
+    let property = reciprocal["database"]["properties"].as_array().unwrap().iter().find(|p| p["id"] == paired).unwrap();
+    assert_eq!(property["name"], "Restricted relation");
+    let paired_row = w.ok(&guest, "databases:row", json!({"databaseId":l.b,"rowId":l.targets[0]}));
+    assert_eq!(paired_row["relations"][paired], json!({"rows":[],"hidden":1,"available":false}));
+    assert!(!paired_row.to_string().contains(source.as_str().unwrap()));
 }
 
 #[test]
@@ -1962,4 +2044,214 @@ fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_w
         assert_eq!(after.get(id), Some(row), "{} {id} of the other workspace changed", row.0.name());
     }
     assert!(side_rows.values().any(|(t, _)| *t == Table::DatabaseRows), "the other workspace has rows to keep");
+}
+
+fn relation_folder(l: &Linked) -> Value {
+    let w = &l.d.w;
+    let project = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Private"}));
+    let folder = w.ok(&w.owner, "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    w.patch(Table::Databases, &l.b, json!({"projectId":project,"folderId":folder}));
+    folder
+}
+
+fn restrict_folder(w: &World, folder: &Value) {
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
+}
+
+// TS: hub/convex/databaseRelations.test.ts:210 open, linked open and the picker project saved relation filters
+#[test]
+fn restricted_relation_open_projects_the_schema_filters_and_request() {
+    let l = linked("relation-open", false);
+    let w = &l.d.w;
+    let (guest, _) = w.join("guest");
+    let folder = relation_folder(&l);
+    let row = ids(&l.d.add(json!([{"title":"Lead","company":[l.targets[0]]}])))[0].clone();
+    let view = l.d.call("databases:get", json!({}))["views"][0]["_id"].clone();
+    let doc = w.ok(&w.owner, "docs:create", json!({"workspaceId":w.ws,"title":"Linked"}));
+    let config = json!({"filters":{"propertyId":"company","op":"contains","value":l.targets[0]}});
+    l.d.call("databases:saveView", json!({"viewId":view,"name":"Table","type":"table","config":config}));
+    restrict_folder(w, &folder);
+    let opened = w.ok(&guest, "databases:open", json!({"databaseId":l.d.db}));
+    let linked =
+        w.ok(&guest, "databaseLinked:open", json!({"docId":doc,"databaseId":l.d.db,"viewId":view,"config":config}));
+    let picker = w.ok(&guest, "databaseLinked:picker", json!({"workspaceId":w.ws}));
+    let picked = picker.as_array().unwrap().iter().find(|p| p["database"]["_id"] == l.d.db).unwrap();
+    for answer in [&opened, &linked, picked] {
+        let json = answer.to_string();
+        for secret in [l.b.as_str(), l.targets[0].as_str().unwrap(), "Company"] {
+            assert!(!json.contains(secret), "{json}");
+        }
+        assert_eq!(answer["database"]["properties"][1]["name"], "Restricted relation");
+    }
+    assert_eq!(opened["initial"]["rows"][0]["_id"], row);
+    assert_eq!(linked["initial"]["rows"][0]["_id"], row);
+    assert_eq!(l.d.call("databases:open", json!({}))["views"][0]["config"]["filters"], config["filters"]);
+}
+
+// TS: hub/convex/databaseRelations.test.ts:230 computed dependencies cannot disclose a private relation
+#[test]
+fn restricted_relation_is_redacted_from_computed_rows_and_schemas() {
+    let l = linked("relation-computed", false);
+    let w = &l.d.w;
+    let (guest, _) = w.join("guest");
+    let folder = relation_folder(&l);
+    let row = ids(&l.d.add(json!([{"title":"Lead","company":[l.targets[0]]}])))[0].clone();
+    let mut props = l.d.call("databases:get", json!({}))["database"]["properties"].clone();
+    props.as_array_mut().unwrap().push(json!({"id":"formatted","name":"Formatted","type":"formula",
+        "settings":{"formula":{"expression":"format(prop(\"Company\"))","resultType":"text"}}}));
+    l.d.properties(props);
+    let target = l.targets[0].as_str().unwrap();
+    assert!(l.d.row(&row)["values"]["formatted"].as_str().unwrap().contains(target));
+    restrict_folder(w, &folder);
+    let single = w.ok(&guest, "databases:row", json!({"databaseId":l.d.db,"rowId":row}));
+    let view = w.ok(&guest, "databases:view", json!({"databaseId":l.d.db,"request":{}}));
+    let changed = w.ok(&guest, "databases:changedRows", json!({"databaseId":l.d.db,"rowIds":[row],"request":{}}));
+    for result in [&single, &view["rows"][0], &changed["rows"][0]] {
+        assert!(result["values"].get("company").is_none());
+        assert_eq!(result["values"].get("formatted"), Some(&Value::Null));
+        assert!(!result.to_string().contains(target));
+    }
+    for path in ["databases:get", "databaseExport:archivePage"] {
+        assert!(!w.ok(&guest, path, json!({"databaseId":l.d.db})).to_string().contains("Company"));
+    }
+    let doc = w.ok(&w.owner, "docs:create", json!({"workspaceId":w.ws,"title":"Linked"}));
+    let view = l.d.call("databases:get", json!({}))["views"][0]["_id"].clone();
+    assert_eq!(
+        w.refused(
+            &guest,
+            "databaseLinked:open",
+            json!({"docId":doc,"databaseId":l.d.db,"viewId":view,
+        "config":{"sorts":[{"propertyId":"formatted","direction":"asc"}]}})
+        ),
+        "Computed filter uses a restricted database"
+    );
+}
+
+// TS: hub/convex/databaseRelations.test.ts:260 realtime recovers on access changes
+#[test]
+fn restricted_relation_realtime_dependencies_and_notices_hide_row_ids() {
+    let l = linked("relation-notices", false);
+    let w = &l.d.w;
+    let (guest, _) = w.join("guest");
+    let folder = relation_folder(&l);
+    let row = ids(&l.d.add(json!([{"title":"Lead","company":[l.targets[0]]}])))[0].clone();
+    let read = || {
+        let ctx = Ctx::new(&w.app, &guest);
+        w.app
+            .store
+            .read_tracked(|r| {
+                super::row(&ctx, r, json!({"databaseId":l.d.db,"rowId":row}))?;
+                Ok(())
+            })
+            .unwrap()
+            .1
+    };
+    let scope = format!("id:{}", l.b);
+    assert!(read().0.contains_key(&scope));
+    restrict_folder(w, &folder);
+    assert!(!read().0.contains_key(&scope));
+    assert!(read().0[&format!("ws:{}", w.ws)].contains("databaseAccess"));
+    let (_, writes) = w
+        .app
+        .store
+        .write_tracked(|tx| {
+            rows_update(
+                &Ctx::new(&w.app, &w.owner),
+                tx,
+                json!({"databaseId":l.b,
+            "edits":[{"rowId":l.targets[0],"values":{"title":"Changed"}}]}),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert!(writes.0[&scope].contains("databaseRows"));
+    let notices = w.app.store.read(|r| w.app.topics.deps(r, &writes, None)).unwrap();
+    assert!(!json!(notices).to_string().contains(l.targets[0].as_str().unwrap()));
+    let mut receipt = krnl_store::Scopes::default();
+    receipt.add(scope.clone(), format!("databaseRow:{}", l.targets[0].as_str().unwrap()));
+    let notices = w.app.store.read(|r| w.app.topics.deps(r, &receipt, None)).unwrap();
+    assert_eq!(notices[0]["tables"], json!(["databaseRows"]));
+}
+
+// TS: hub/convex/databaseRelations.test.ts:283 history checks removed relations using their original target
+#[test]
+fn restricted_relation_history_checks_original_and_legacy_targets_after_removal() {
+    let l = linked("relation-history", false);
+    let w = &l.d.w;
+    let (guest, _) = w.join("guest");
+    let folder = relation_folder(&l);
+    let row = ids(&l.d.add(json!([{"title":"Lead","company":[l.targets[0]]}])))[0].clone();
+    let edit = l.d.update(json!([{"rowId":row,"values":{"company":l.targets}}]));
+    l.d.properties(json!([{"id":"title","name":"Name","type":"title"}]));
+    restrict_folder(w, &folder);
+    let history = |who: &Identity| {
+        let h = w.ok(who, "databases:history", json!({"databaseId":l.d.db,"rowId":row}));
+        h["page"].as_array().unwrap().iter().find(|c| c["batchId"] == edit["batchId"]).unwrap().clone()
+    };
+    let owner_history = history(&w.owner);
+    assert_eq!(owner_history["after"], json!(l.targets));
+    assert!(history(&guest)["after"].is_null());
+    w.patch(Table::DatabaseChanges, owner_history["_id"].as_str().unwrap(), json!({"relationDatabaseId":null}));
+    assert_eq!(history(&w.owner)["after"], json!(l.targets));
+    assert!(history(&guest)["after"].is_null());
+    w.app.store.write(|tx| tx.delete(Table::DatabaseRows, l.targets[1].as_str().unwrap()).map(|_| ())).unwrap();
+    assert!(history(&w.owner)["after"].is_null());
+}
+
+// TS: hub/convex/databaseRelations.test.ts:301 browser edits keep a restricted public form default
+#[test]
+fn restricted_relation_form_edit_keeps_the_default_and_agent_reply_hides_it() {
+    let l = linked("relation-form", false);
+    let w = &l.d.w;
+    let (guest, guest_id) = w.join("guest");
+    let folder = relation_folder(&l);
+    let fields = json!([{"propertyId":"title","label":"Name","help":"","required":true}]);
+    let form = l.d.call(
+        "databaseForms:save",
+        json!({"name":"Form","fields":fields,"defaults":{"company":[l.targets[0]]},"thankYou":"Thanks"}),
+    );
+    l.d.call("databaseForms:publish", json!({"formId":form,"enabled":true}));
+    let token = l.d.call("databaseForms:list", json!({}))[0]["token"].as_str().unwrap().to_owned();
+    restrict_folder(w, &folder);
+    let visible = w.ok(&guest, "databaseForms:list", json!({"databaseId":l.d.db}));
+    assert_eq!(visible[0]["defaults"], json!({}));
+    let ctx = Ctx::new(&w.app, &guest);
+    let result = w
+        .app
+        .store
+        .write(|tx| {
+            let member = tx.get(Table::Members, &guest_id)?.unwrap();
+            super::super::database_agent::database_action(
+                &ctx,
+                tx,
+                Some(tx),
+                &member,
+                "db_form_save",
+                json!({"database":l.d.db,"form":form,"name":"Renamed"}).as_object().unwrap(),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert_eq!(result["defaults"], json!({}));
+    w.ok(
+        &guest,
+        "databaseForms:save",
+        json!({"databaseId":l.d.db,"formId":form,"name":"Renamed",
+        "fields":fields,"defaults":visible[0]["defaults"],"thankYou":"Updated"}),
+    );
+    assert_eq!(l.d.call("databaseForms:list", json!({}))[0]["defaults"], json!({"company":[l.targets[0]]}));
+    w.app
+        .store
+        .write(|tx| {
+            super::super::database_forms::submit(
+                &Ctx::new(&w.app, &w.owner),
+                tx,
+                &token,
+                &json!({"title":"Submission"}),
+                now_ms(),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert_eq!(l.d.view(json!({}))["rows"][0]["values"]["company"], json!([l.targets[0]]));
 }

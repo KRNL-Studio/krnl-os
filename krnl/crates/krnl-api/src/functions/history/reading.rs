@@ -355,6 +355,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let mut last = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
     let ix = range.index();
+    let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let (mut page, mut cursor, mut done) = (Vec::new(), String::from("_end_cursor"), false);
     loop {
         let batch = match end {

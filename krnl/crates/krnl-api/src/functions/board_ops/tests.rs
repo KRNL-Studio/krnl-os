@@ -4,8 +4,8 @@ type Case = (String, String, String, Option<String>, Option<String>);
 fn operations_and_inverses_match_the_typescript_including_key_order() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("cases.json")).unwrap();
     for (start, op, want, inverse, error) in cases {
-        let mut board = Node::parse(&start).unwrap();
-        let op = Node::parse(&op).unwrap();
+        let mut board = parse_board_json(&start, "Invalid board snapshot").unwrap();
+        let op = parse_board_json(&op, "Invalid board change").unwrap();
         let got = apply_board_op(&mut board, &op);
         match error {
             Some(e) => assert_eq!(got.unwrap_err().to_string(), e, "{}", op.json()),
@@ -37,9 +37,7 @@ fn replay_checks_limits_content_ids_and_changes() {
     )
     .unwrap();
     assert_eq!(b.json(), r#"{"id":"b_1","cards":[{"id":"c_1","x":2,"y":3}]}"#);
-    let mut deep = Node::object();
-    assert_eq!(safe_ids(&mut deep, 201).unwrap_err().to_string(), "Board nesting is too deep");
-    let mut deep = Node::parse("{\"cards\":[]}").unwrap();
+    let mut deep: Node = parse_board_json("{\"cards\":[]}", "Invalid board snapshot").unwrap();
     for _ in 0..102 {
         deep = obj(&[("cards", Node::Array(vec![obj(&[("children", deep.get("cards").clone())])]))]);
     }
@@ -47,32 +45,47 @@ fn replay_checks_limits_content_ids_and_changes() {
 }
 
 #[test]
-fn replay_reaches_the_typescript_nesting_guard_past_jsons_default_limit() {
+fn legacy_replay_reads_past_the_typescript_write_nesting_guard() {
     let snapshot = format!("{}0{}", "{\"next\":".repeat(202), "}".repeat(202));
-    assert_eq!(replay_board(&snapshot, &[]).unwrap_err().to_string(), "Board nesting is too deep");
+    assert_eq!(
+        parse_board_json::<Node>(&snapshot, "Invalid board snapshot").unwrap_err().to_string(),
+        "Board nesting is too deep"
+    );
+    assert!(replay_board(&snapshot, &[]).unwrap().get("cards").array());
 }
 
-// Not in TS (krnl/DECISIONS.md, "board JSON past 512 levels is refused unread").
+#[test]
+fn replay_refuses_deep_new_operations_before_deserializing() {
+    for (depth, error) in [(300, "Board nesting is too deep"), (20_000, "Invalid board change")] {
+        let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let change = format!(r#"{{"type":"noop","metadata":{nested}}}"#);
+        assert_eq!(replay_board("{}", &[change]).unwrap_err().to_string(), error);
+    }
+}
+
+// The native guard for new JSON and the stack-safe reader for legacy snapshots have different limits.
 #[test]
 fn json_nested_past_the_limit_is_refused_unread() {
     let arrays = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     let objects = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
-    // The deepest text that is read, on a stack the size of a tokio worker's.
-    let (deepest_arrays, deepest_objects) = (arrays(MAX_JSON_DEPTH), objects(MAX_JSON_DEPTH));
+    let native_limit = krnl_docs::document::MAX_STORED_JSON_DEPTH;
+    let (deepest_arrays, deepest_objects) = (arrays(native_limit), objects(native_limit));
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            assert!(Node::parse(&deepest_arrays).is_ok());
-            assert!(Node::parse(&deepest_objects).is_ok());
+            assert!(parse_board_snapshot(&deepest_arrays, "Invalid board snapshot").is_ok());
+            assert!(parse_board_snapshot(&deepest_objects, "Invalid board snapshot").is_ok());
         })
         .unwrap()
         .join()
         .unwrap();
-    for deep in [arrays(MAX_JSON_DEPTH + 1), arrays(200_000), objects(100_000)] {
-        assert!(Node::parse(&deep).is_err());
-        assert_eq!(replay_board(&deep, &[]).unwrap_err().to_string(), "Invalid board snapshot");
+    for deep in [arrays(native_limit + 1), arrays(200_000), objects(100_000)] {
         assert_eq!(replay_board("{}", &[deep]).unwrap_err().to_string(), "Invalid board change");
     }
+    for depth in [native_limit + 1, 200_000] {
+        assert_eq!(replay_board(&arrays(depth), &[]).unwrap_err().to_string(), "Invalid board content");
+    }
+    assert!(replay_board(&objects(100_000), &[]).is_ok());
     // Brackets inside a string are text, not nesting.
-    assert!(Node::parse(&format!("\"{}\"", "[".repeat(10_000))).is_ok());
+    assert!(parse_board_json::<Node>(&format!("\"{}\"", "[".repeat(10_000)), "Invalid JSON").is_ok());
 }

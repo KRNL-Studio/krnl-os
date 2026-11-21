@@ -3,6 +3,7 @@
 //! hub's (hub/server/engine/registry.ts:72-77), so a row keeps its id when it moves from the hub to the core.
 
 use super::{Migration, Schema};
+use crate::search::{scoped_search, search_ranking};
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -64,7 +65,15 @@ pub(super) static SCHEMA: Schema = Schema {
             key!("databaseTemplates", "databaseId"),
             "create index databaseTemplates_by_databaseId on databaseTemplates (ix_databaseId_t, ix_databaseId_v, created, id);\n",
         ),
-    }],
+    }, Migration {
+        name: "databases/003-rank-vectors",
+        sql: search_ranking!("databaseRows", "search_text", "searchText", "workspaceId", "databaseId"),
+    },
+        Migration {
+            name: "databases/004-scoped-postings",
+            sql: scoped_search!("databaseRows", "search_text", "searchText", "workspaceId"),
+        },
+    ],
     indexes: &[
         Index::new(Table::Databases, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
         Index::new(Table::Databases, "by_folderId", &["folderId"]),

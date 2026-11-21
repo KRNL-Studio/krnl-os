@@ -54,7 +54,7 @@ enum Source {
     Channel,
 }
 
-/// TS: lib/access.ts:519 `access(ctx, m)`.
+/// TS: lib/access.ts:520 `access(ctx, m)`.
 pub fn access<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, m: &Doc) -> Access<'a> {
     Access { ctx, r, me: m.clone(), perms: RefCell::default(), closed: RefCell::default(), sources: RefCell::default() }
 }
@@ -80,7 +80,7 @@ impl Access<'_> {
         folders_of(self.ctx, self.r, workspace(&self.me))
     }
 
-    /// TS: lib/access.ts:544
+    /// TS: lib/access.ts:545
     pub fn closed(&self) -> AppResult<Arc<Closed>> {
         if let Some(c) = self.closed.borrow().as_ref() {
             return Ok(c.clone());
@@ -145,7 +145,7 @@ impl Access<'_> {
 
     /// Where a doc is: a child page is filed wherever its top page is. A page whose top page cannot
     /// be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list.
-    /// TS: lib/access.ts:571
+    /// TS: lib/access.ts:572
     pub fn doc_place(&self, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
         let mut top = doc.clone();
         let mut row_id = text(doc, "_id").map(str::to_owned);
@@ -173,7 +173,7 @@ impl Access<'_> {
             depth += 1;
         }
         if truthy(&top, "databaseTemplateId") {
-            // TS: lib/access.ts:580-585: a template page is filed where its database is.
+            // TS: lib/access.ts:581-586: a template page is filed where its database is.
             let template =
                 self.r.get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
             let database = match &template {
@@ -196,7 +196,7 @@ impl Access<'_> {
             return Ok(Place::of(&database));
         }
         if truthy(&top, "databaseRowId") {
-            // A row's page is filed where its database is. TS: lib/access.ts:586
+            // A row's page is filed where its database is. TS: lib/access.ts:588
             let ws = text(doc, "workspaceId");
             let row = self.r.get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
             let database = match &row {
@@ -230,7 +230,7 @@ impl Access<'_> {
     }
 
     /// `doc_place` for a list: a page that cannot be placed is restricted, so the list skips it,
-    /// while a direct read still fails. TS: lib/access.ts:605
+    /// while a direct read still fails. TS: lib/access.ts:606
     pub fn list_place(&self, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
         match self.doc_place(doc, known) {
             Err(AppError::App { .. }) => Ok(Place {
@@ -258,7 +258,7 @@ impl Access<'_> {
     }
 
     /// Whether a run's source is still there and in a folder this member can open. A run whose issue
-    /// or channel has been deleted fails closed for anyone a folder could shut out. TS: lib/access.ts:615
+    /// or channel has been deleted fails closed for anyone a folder could shut out. TS: lib/access.ts:616
     pub fn run_folders_open(&self, run: &Doc) -> AppResult<bool> {
         if self.closed()?.all {
             return Ok(true);
@@ -278,7 +278,7 @@ impl Access<'_> {
     }
 
     /// Whether this member may see a run: agents access to its project and to the projects its issue
-    /// and channel are in, its sources open to them, and both theirs to see. TS: lib/access.ts:626
+    /// and channel are in, its sources open to them, and both theirs to see. TS: lib/access.ts:627
     pub fn run_visible(&self, run: &Doc) -> AppResult<bool> {
         // Its own project first, which settles most refusals without reading where the run came from.
         if let Some(p) = text(run, "projectId") {
@@ -289,7 +289,7 @@ impl Access<'_> {
         let issue = self.source(run, Source::Issue)?.flatten();
         let channel = self.source(run, Source::Channel)?.flatten();
         // Its prompt quotes the issue it is about (kob-513) and the message that asked for it (kob-490).
-        // TS: lib/access.ts:631-632
+        // TS: lib/access.ts:632-633
         for (from, feature) in [(&issue, Feature::Issues), (&channel, Feature::Chat)] {
             if let Some(from) = from {
                 if !self.can(&Place::of(from), feature, Level::View)? {
@@ -321,7 +321,7 @@ impl Access<'_> {
     }
 
     /// Whether an inbox item still points at something this member can see now: each thing it names,
-    /// in its own feature and folder. A thing that cannot be found fails closed. TS: lib/access.ts:640
+    /// in its own feature and folder. A thing that cannot be found fails closed. TS: lib/access.ts:641
     pub fn sees_notice(&self, n: &Doc) -> AppResult<bool> {
         let listed = n.get("issueIds").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str());
         for i in text(n, "issueId").into_iter().chain(listed) {
@@ -373,13 +373,13 @@ impl Access<'_> {
     }
 }
 
-/// The member's perms for one thing where it is filed. TS: lib/access.ts:677
+/// The member's perms for one thing where it is filed. TS: lib/access.ts:678
 pub fn perms_at(ctx: &Ctx, r: &Read, m: &Doc, place: &Place) -> AppResult<Perms> {
     access(ctx, r, m).at(place)
 }
 
 /// `assert_can` for one thing where it is filed. Inside a folder that shuts them out, it is not
-/// there at all. TS: lib/access.ts:682
+/// there at all. TS: lib/access.ts:683
 pub fn assert_can_at(
     ctx: &Ctx,
     r: &Read,
