@@ -21,7 +21,7 @@ use super::database_computed::prepare_local_computed;
 use super::database_shared::js_string;
 use super::database_values::validate_config;
 use super::databases::visible_view;
-use super::doc_content::{self, Live};
+use super::doc_content::{self, Live, NativeHistory, StepGroup};
 use super::files_access;
 use super::js::{js_number, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
@@ -35,6 +35,8 @@ pub const FUNCTIONS: Functions = &[
     ("prosemirror:getSteps", Run::Query(get_steps)),
     ("prosemirror:submitSnapshot", Run::Mutation(submit_snapshot)),
     ("prosemirror:submitSteps", Run::Mutation(submit_steps)),
+    ("prosemirror:nativeRead", Run::Query(native_read)),
+    ("prosemirror:nativeSubmit", Run::Mutation(native_submit)),
 ];
 pub const JOBS: Jobs = &[("prosemirror:settle", Job::Mutation(settle))];
 
@@ -732,19 +734,11 @@ pub const SETTLE_MS: f64 = 2_000.0;
 // TS: hub/convex/prosemirror.ts:288 acceptTyping. A person's keystroke batch: checked and stored as
 // steps now, recorded in the page row and its history once the typing settles (SETTLE_MS). One
 // person's typing is recorded as theirs: another person's batch first records what is pending.
-fn accept_typing(
-    ctx: &Ctx,
-    w: &Write,
-    row: &Doc,
-    me: &Doc,
-    live: Live,
-    steps: &[String],
-    client_id: &Value,
-) -> AppResult<()> {
-    if steps.is_empty() {
+fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: StepGroup<'_>) -> AppResult<()> {
+    if group.steps.is_empty() {
         return Ok(());
     }
-    let accepted = transform_steps(&live.doc, steps)?;
+    let accepted = transform_steps(&live.doc, group.steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
     check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
@@ -770,7 +764,7 @@ fn accept_typing(
     let from = live.version;
     // The component's submitSteps is always 'synced' here: the live read and this write share one
     // transaction.
-    doc_content::write_steps(w, doc_id, str_of(row, "workspaceId"), live, &accepted, steps, client_id)?;
+    doc_content::write_group(w, doc_id, str_of(row, "workspaceId"), live, &accepted, group)?;
     if pending.is_some() {
         return Ok(());
     }
@@ -787,9 +781,12 @@ fn accept_typing(
 /// TS: hub/convex/prosemirror.ts:456 checkRead, which the component's sync queries run before they
 /// answer: documentAccess for the signed-in member.
 fn check_read(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<()>> {
+    check_page(ctx, r, id).map(|seen| seen.map(|_| ()))
+}
+
+fn check_page(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<Doc>> {
     let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
     check(&viewer_for(&allowed.me), allowed.doc, &in_workspace)
-        .map(|seen| seen.map(|_| ()))
         .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))
 }
 
@@ -874,10 +871,11 @@ struct StepsArgs {
 // (src/client/index.ts:271), then its lib.ts:219 getSteps.
 fn get_steps(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: StepsArgs = args(a)?;
-    let seen = check_read(ctx, r, &a.id)?;
+    let seen = check_page(ctx, r, &a.id)?;
+    require_standalone(r, seen.get())?;
     let (steps, client_ids) = steps_after(r, &a.id, a.version)?;
     let version = js_number(a.version + steps.len() as f64);
-    Ok(seen.map(|()| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
+    Ok(seen.map(|_| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
 }
 
 #[derive(Deserialize)]
@@ -892,7 +890,8 @@ struct SubmitSnapshotArgs {
 // client's snapshot would only write the whole page again. It is checked and not stored.
 fn submit_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitSnapshotArgs = args(a)?;
-    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    require_standalone(w, &allowed.doc)?;
     let live = live_document(w, &a.id)?;
     if a.version != live.version as f64 || parse_document(&a.content)?.to_json_string() != live.doc.to_json_string() {
         return Err(AppError::app("conflict", "Snapshot does not match the live document"));
@@ -923,6 +922,7 @@ struct SubmitStepsArgs {
 fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitStepsArgs = args(a)?;
     let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    require_standalone(w, &allowed.doc)?;
     valid_version(Some(a.version))?;
     let live = live_document(w, &a.id)?;
     if a.version < 1.0 || a.version > live.version as f64 {
@@ -932,8 +932,86 @@ fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         let (steps, client_ids) = steps_after(w, &a.id, a.version)?;
         return Ok(json!({ "status": "needs-rebase", "steps": steps, "clientIds": client_ids }));
     }
-    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, &a.steps, &a.client_id)?;
+    let group = StepGroup { steps: &a.steps, client_id: &a.client_id, request_id: None };
+    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
     Ok(json!({ "status": "synced" }))
+}
+
+fn require_standalone(r: &Read, doc: &Doc) -> AppResult<()> {
+    if doc_content::shared_workspace(r, str_of(doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document requires a native editor base token"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeReadArgs {
+    id: String,
+    #[serde(default, deserialize_with = "optional")]
+    base_token: Option<String>,
+}
+
+fn native_read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: NativeReadArgs = args(a)?;
+    let page = check_page(ctx, r, &a.id)?;
+    let answer = if doc_content::shared_workspace(r, str_of(page.get(), "workspaceId"))? {
+        native_changes(&NativeHistory::read(r, &a.id)?, a.base_token.as_deref())?
+    } else {
+        json!({ "kind": "standalone" })
+    };
+    Ok(page.map(|_| answer))
+}
+
+fn native_changes(history: &NativeHistory, base: Option<&str>) -> AppResult<Value> {
+    let live = history.live()?;
+    if let (Some(live), Some(base)) = (&live, base) {
+        if let Some((steps, client_ids)) = history.continuation(base) {
+            return Ok(json!({
+                "kind": "steps", "baseToken": history.token, "version": live.version,
+                "steps": steps, "clientIds": client_ids,
+            }));
+        }
+    }
+    let (content, version) = live.map_or((None, 0), |live| (Some(live.doc.to_json_string()), live.version));
+    Ok(json!({ "kind": "snapshot", "baseToken": history.token, "version": version, "content": content }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeSubmitArgs {
+    id: String,
+    base_token: String,
+    request_id: String,
+    #[serde(deserialize_with = "client_id")]
+    client_id: Value,
+    steps: Vec<String>,
+}
+
+fn native_submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: NativeSubmitArgs = args(a)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    if !doc_content::shared_workspace(w, str_of(&allowed.doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document uses the standalone editor"));
+    }
+    if a.request_id.len() != 32
+        || !a.request_id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        || a.steps.is_empty()
+    {
+        return Err(AppError::app("bad_request", "A native step request needs an ID and at least one step"));
+    }
+    let history = NativeHistory::read(w, &a.id)?;
+    if let Some(token) = history.receipt(&a.request_id, &a.base_token, &a.steps, &a.client_id)? {
+        return Ok(json!({ "kind": "accepted", "baseToken": token }));
+    }
+    if a.base_token != history.token {
+        return native_changes(&history, Some(&a.base_token));
+    }
+    let live = history.live()?.ok_or_else(|| AppError::app("conflict", "Document is being initialized; try again"))?;
+    let group = StepGroup { steps: &a.steps, client_id: &a.client_id, request_id: Some(&a.request_id) };
+    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
+    let current = NativeHistory::read(w, &a.id)?;
+    Ok(json!({ "kind": "accepted", "baseToken": current.token }))
 }
 
 #[cfg(test)]

@@ -151,6 +151,159 @@ fn snapshot(w: &World, id: &str) -> Value {
     w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": id }))
 }
 
+fn shared(name: &str) -> (World, String) {
+    let w = World::new(name);
+    w.app.store.write(|wr| doc_content::tests::activate_shared_baseline(wr, &w.ws, None, [], [1; 32])).unwrap();
+    let id = create(&w, "Shared page");
+    (w, id)
+}
+
+fn native_read_at(w: &World, id: &str, base: Option<&Value>) -> Value {
+    let mut args = json!({ "id": id });
+    if let Some(base) = base {
+        args["baseToken"] = base.clone();
+    }
+    w.ok(&w.owner, "prosemirror:nativeRead", args)
+}
+
+fn native_request(id: &str, base: &Value, nonce: u8, step: &str) -> Value {
+    json!({
+        "id": id, "baseToken": base["baseToken"], "requestId": format!("{nonce:032x}"),
+        "steps": [step], "clientId": "native",
+    })
+}
+
+#[test]
+fn native_linear_continuation_and_lost_reply_are_exact() {
+    let (w, id) = shared("native-linear");
+    let start = native_read_at(&w, &id, None);
+    assert_eq!(start["kind"], "snapshot");
+    let step = replace_text(start["content"].as_str().unwrap(), "First");
+    let request = native_request(&id, &start, 1, &step);
+    let first = w.ok(&w.owner, "prosemirror:nativeSubmit", request.clone());
+    let next = native_read_at(&w, &id, Some(&start["baseToken"]));
+    assert_eq!(
+        next,
+        json!({
+            "kind": "steps", "version": 2, "baseToken": first["baseToken"], "steps": [step], "clientIds": ["native"],
+        })
+    );
+    assert_eq!(native_read_at(&w, &id, Some(&first["baseToken"]))["steps"], json!([]));
+
+    let current = native_read_at(&w, &id, None);
+    let step2 = replace_text(current["content"].as_str().unwrap(), "Second");
+    let request2 = native_request(&id, &current, 2, &step2);
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeSubmit", request2)["kind"], "accepted");
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeSubmit", request.clone()), first);
+    assert_eq!(native_read_at(&w, &id, Some(&start["baseToken"]))["steps"], json!([step, step2]));
+    assert_eq!(native_read_at(&w, &id, None)["version"], 3);
+    let mut reused = request;
+    reused["steps"] = json!([step2]);
+    assert_error(
+        w.call(&w.owner, "prosemirror:nativeSubmit", reused),
+        "conflict",
+        "Document step request was already used",
+    );
+
+    assert_error(
+        w.call(&w.owner, "prosemirror:submitSteps", json!({"id": id, "version": 3, "clientId": "old", "steps": []})),
+        "conflict",
+        "This document requires a native editor base token",
+    );
+}
+
+#[test]
+fn native_same_count_forks_and_late_branch_require_a_snapshot() {
+    let (w, id) = shared("native-forks");
+    let initial = native_read_at(&w, &id, None);
+    let step = replace_text(initial["content"].as_str().unwrap(), "Left");
+    let left_req = native_request(&id, &initial, 1, &step);
+    let mut offline = None;
+    let aborted: anyhow::Result<()> = w.app.store.write(|wr| {
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let left = native_submit(&ctx, wr, left_req)?;
+        let remote = wr
+            .sync_outbox_v2(0, 100)?
+            .into_values()
+            .flatten()
+            .find(|entry| {
+                entry.mutation.row.table() == Table::DocUpdates
+                    && entry.after.as_ref().is_some_and(|row| row.contains_key("syncStep"))
+            })
+            .unwrap()
+            .mutation;
+        offline = Some((left, remote));
+        anyhow::bail!("roll back the simulated offline peer's step");
+    });
+    assert_eq!(aborted.unwrap_err().to_string(), "roll back the simulated offline peer's step");
+    let (left, remote) = offline.unwrap();
+    let step = replace_text(initial["content"].as_str().unwrap(), "Right");
+    let right = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &initial, 2, &step));
+    assert_ne!(left["baseToken"], right["baseToken"]);
+    let wrong = native_read_at(&w, &id, Some(&left["baseToken"]));
+    assert_eq!(wrong["kind"], "snapshot");
+    assert_eq!(wrong["version"], 2);
+    let pending = replace_text(wrong["content"].as_str().unwrap(), "Pending");
+    let stale = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &left, 3, &pending));
+    assert_eq!(stale, wrong);
+
+    w.app.store.write(|wr| wr.apply_v2(&remote)).unwrap();
+    let stale = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &right, 4, &pending));
+    assert_eq!(stale["kind"], "snapshot");
+    assert_eq!(stale["version"], 3);
+    assert!(!stale["content"].as_str().unwrap().contains("Pending"));
+    assert_eq!(native_read_at(&w, &id, Some(&initial["baseToken"])), stale);
+}
+
+#[test]
+fn native_history_respects_retention_and_never_fills_a_legacy_gap() {
+    let (w, id) = shared("native-retention");
+    let first = native_read_at(&w, &id, None);
+    let step = replace_text(first["content"].as_str().unwrap(), "One");
+    w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &first, 1, &step));
+    let second = native_read_at(&w, &id, None);
+    let step = replace_text(second["content"].as_str().unwrap(), "Two");
+    w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &second, 2, &step));
+    let last = native_read_at(&w, &id, None);
+    let oldest = w
+        .app
+        .store
+        .read(|r| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.as_str());
+            Ok(take_rows(r.walk(&range, Order::Asc, None)?, 10)
+                .into_iter()
+                .find(|r| r.get("syncStep").is_some())
+                .unwrap())
+        })
+        .unwrap();
+    w.backdate(Table::DocUpdates, str_of(&oldest, "_id"), doc_content::STEP_RETENTION_MS + DAY);
+    assert_eq!(native_read_at(&w, &id, Some(&first["baseToken"])), last);
+    assert_eq!(native_read_at(&w, &id, Some(&second["baseToken"]))["kind"], "steps");
+    w.patch(Table::DocUpdates, str_of(&oldest, "_id"), json!({ "syncStep": null }));
+    assert_eq!(native_read_at(&w, &id, Some(&second["baseToken"]))["kind"], "snapshot");
+}
+
+#[test]
+fn native_first_snapshot_cannot_be_replaced_with_numbered_steps() {
+    let (w, _) = shared("native-first-snapshot");
+    let page = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": "Initialising" }));
+    let id = page.as_str().unwrap();
+    let empty = native_read_at(&w, id, None);
+    assert!(empty["content"].is_null());
+    assert_eq!(empty["version"], 0);
+    due(&w, now_ms() + 1.0);
+    let first = native_read_at(&w, id, None);
+    assert_eq!(first["version"], 1);
+    assert_eq!(native_read_at(&w, id, Some(&empty["baseToken"])), first);
+}
+
+#[test]
+fn native_probe_preserves_standalone_replies() {
+    let (w, id) = typing("native-standalone");
+    assert_eq!(native_read_at(&w, &id, None), json!({"kind": "standalone"}));
+    assert_eq!(type_as(&w, &w.owner, &id, "Still standalone", &[]).unwrap(), synced());
+}
+
 // TS: documentTyping.test.ts:49. t.notices has no counterpart, so "nothing that lists or opens
 // pages is woken" is checked as the page row staying exactly as it was.
 #[test]

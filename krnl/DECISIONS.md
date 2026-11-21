@@ -4,6 +4,23 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the shared native editor uses exact update-set bases
+
+Decided for KOB-390 and KOB-452. The native editor reads and submits through
+`prosemirror:nativeRead` and `prosemirror:nativeSubmit` in the activated baseline's workspace.
+A base token is `v1:` and the hex SHA-256 of the domain, length-prefixed page ID and sorted
+32-byte update fingerprints. A fingerprint hashes the JSON tuple of the row's identity,
+update, step count, optional step payload and client ID. Existing rows use their storage ID.
+New shared step groups carry a random 128-bit update identity and a format-1 `syncStep`
+with the predecessor, result and optional native request ID. The fingerprint includes the
+predecessor and request ID.
+
+Continuations walk backwards from the live update set and verify each predecessor by
+removing exactly one group. Forks, unknown predecessors and paths outside retained history
+return the merged snapshot. Native submissions compare the token in the write transaction.
+A retry with the original 128-bit request ID and payload returns its accepted base token
+while its update remains admitted. Standalone editor calls keep their numeric contract.
+
 ## 21 Nov 2026: native v2 repair records effective batch eligibility
 
 Decided for KOB-398 and KOB-447. The sync host submits the verdict for each exact batch

@@ -27,11 +27,169 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::document::{check_document, CheckError};
 use krnl_docs::pm::model::Node;
 use krnl_docs::yjs::{Mapping, YDoc};
+use krnl_store::sync_seed::BaselineManifestV2;
 use krnl_store::{Doc, Index, Order, Read, Write};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::fields;
 use super::js::js_number_text;
+use super::str_of;
+
+/// H2 can replace this baseline lookup with its signed workspace policy adapter.
+pub(crate) fn shared_workspace(r: &Read, workspace: &str) -> AppResult<bool> {
+    Ok(active_sync_manifest(r)?.is_some_and(|manifest| manifest.workspace.id() == workspace))
+}
+
+pub(crate) fn active_sync_manifest(r: &Read) -> AppResult<Option<BaselineManifestV2>> {
+    if r.sync_capture_device_v2()?.is_none() {
+        return Ok(None);
+    }
+    let manifest: String = r
+        .conn()
+        .prepare_cached("select manifest from sync_baseline_v2 where singleton = 1")
+        .and_then(|mut query| query.query_row([], |row| row.get(0)))
+        .map_err(anyhow::Error::from)?;
+    let manifest: BaselineManifestV2 = serde_json::from_str(&manifest)?;
+    if manifest.workspace.table() != Table::Workspaces {
+        return Err(AppError::Internal(anyhow::anyhow!("Sync baseline does not name a workspace")));
+    }
+    Ok(Some(manifest))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepLink {
+    format: u8,
+    update_id: String,
+    predecessor: String,
+    result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+}
+
+impl StepLink {
+    fn read(row: &Doc) -> Option<Self> {
+        serde_json::from_value::<Self>(row.get("syncStep")?.clone()).ok().filter(|link| link.format == 1)
+    }
+}
+
+type Fingerprint = [u8; 32];
+
+fn fingerprint(row: &Doc) -> Fingerprint {
+    let link = StepLink::read(row);
+    let identity = match &link {
+        Some(link) => (1, link.update_id.as_str(), link.request_id.as_deref(), Some(link.predecessor.as_str())),
+        None => (0, str_of(row, "_id"), None, None),
+    };
+    let payload = (row.get("update"), row.get("steps"), row.get("stepJson"), row.get("clientId"));
+    Sha256::digest(serde_json::to_vec(&(identity, payload)).expect("JSON values serialize")).into()
+}
+
+fn token(doc_id: &str, keys: &[Fingerprint]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"krnl-doc-base-v1\0");
+    digest.update((doc_id.len() as u64).to_be_bytes());
+    digest.update(doc_id.as_bytes());
+    for key in keys {
+        digest.update(key);
+    }
+    format!("v1:{}", hex::encode(digest.finalize()))
+}
+
+pub(crate) struct NativeHistory<'a> {
+    doc_id: &'a str,
+    rows: Vec<Doc>,
+    keys: Vec<Fingerprint>,
+    pub token: String,
+}
+
+impl<'a> NativeHistory<'a> {
+    pub fn read(r: &Read, doc_id: &'a str) -> AppResult<Self> {
+        let rows = rows(r, doc_id)?;
+        let mut keys: Vec<_> = rows.iter().map(fingerprint).collect();
+        keys.sort_unstable();
+        let token = token(doc_id, &keys);
+        Ok(Self { doc_id, rows, keys, token })
+    }
+
+    pub fn live(&self) -> AppResult<Option<Live>> {
+        if self.rows.is_empty() {
+            Ok(None)
+        } else {
+            load(self.doc_id, &self.rows).map(Some)
+        }
+    }
+
+    fn add_link(&self, row: &mut Doc, request_id: Option<&str>) {
+        let mut link = StepLink {
+            format: 1,
+            update_id: hex::encode(rand::random::<[u8; 16]>()),
+            predecessor: self.token.clone(),
+            result: String::new(),
+            request_id: request_id.map(str::to_owned),
+        };
+        row.insert("syncStep".into(), json!(link));
+        let mut keys = self.keys.clone();
+        let key = fingerprint(row);
+        keys.insert(keys.partition_point(|item| item < &key), key);
+        link.result = token(self.doc_id, &keys);
+        row.insert("syncStep".into(), json!(link));
+    }
+
+    pub fn receipt(&self, request: &str, base: &str, steps: &[String], client: &Value) -> AppResult<Option<String>> {
+        let mut matching = self.rows.iter().filter_map(|row| {
+            let link = StepLink::read(row)?;
+            (link.request_id.as_deref() == Some(request)).then_some((row, link))
+        });
+        let Some((row, link)) = matching.next() else { return Ok(None) };
+        if matching.next().is_some()
+            || link.predecessor != base
+            || row.get("clientId") != Some(client)
+            || row.get("stepJson") != Some(&json!(steps))
+        {
+            return Err(AppError::app("conflict", "Document step request was already used"));
+        }
+        Ok(Some(link.result))
+    }
+
+    /// Walk backward from the exact current set. Deleting one group must reproduce its
+    /// predecessor. No clock order, step count or unverified link can bridge a gap.
+    pub fn continuation(&self, base: &str) -> Option<(Vec<String>, Vec<Value>)> {
+        let mut current = self.token.clone();
+        let mut keys = self.keys.clone();
+        let mut groups = Vec::new();
+        let mut links = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for row in &self.rows {
+            if let Some(link) = StepLink::read(row) {
+                links.entry(link.result.clone()).or_default().push((row, link));
+            }
+        }
+        let newest = self.rows.last().and_then(|row| row["_creationTime"].as_f64()).unwrap_or(0.0);
+        while current != base {
+            if groups.len() == MAX_DELTA_FETCH {
+                return None;
+            }
+            let [(row, link)] = links.get(&current)?.as_slice() else { return None };
+            if row["_creationTime"].as_f64()? < newest - STEP_RETENTION_MS {
+                return None;
+            }
+            keys.remove(keys.binary_search(&fingerprint(row)).ok()?);
+            current = token(self.doc_id, &keys);
+            if current != link.predecessor || keys.is_empty() {
+                return None;
+            }
+            groups.push(delta_payload(self.doc_id, row).ok()?);
+        }
+        let (mut steps, mut clients) = (Vec::new(), Vec::new());
+        for (group, client) in groups.into_iter().rev() {
+            clients.extend(std::iter::repeat_n(client, group.len()));
+            steps.extend(group);
+        }
+        Some((steps, clients))
+    }
+}
 
 /// The live page: its document, its version, and the Yjs state it was read from, which a write in
 /// the same transaction changes.
@@ -153,6 +311,22 @@ struct Delta {
     client_id: Value,
 }
 
+fn delta_payload(doc_id: &str, row: &Doc) -> AppResult<(Vec<String>, Value)> {
+    let count = steps_of(doc_id, row)?;
+    let steps = row
+        .get("stepJson")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().map(|s| s.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+        .filter(|steps| steps.len() as i64 == count)
+        .ok_or_else(|| broken(doc_id, "a row whose stepJson is not its steps"))?;
+    let client_id = row
+        .get("clientId")
+        .filter(|c| c.is_string() || c.is_number())
+        .cloned()
+        .ok_or_else(|| broken(doc_id, "a row with steps but no clientId"))?;
+    Ok((steps, client_id))
+}
+
 /// The rows that are today's `deltas`: those that hold their steps (`stepJson` and `clientId`). A
 /// row without them is a snapshot (the page's first content, or a page moved in from an export),
 /// which today's component keeps as a snapshot and no delta.
@@ -175,18 +349,10 @@ fn deltas(doc_id: &str, rows: &[Doc], snapshot: f64) -> AppResult<Vec<Delta>> {
     let cutoff = newest.map_or(f64::NEG_INFINITY, |at| at - STEP_RETENTION_MS);
     let mut out = Vec::new();
     for (row, end) in rows.iter().zip(ends) {
-        let Some(json) = row.get("stepJson") else { continue };
-        let count = steps_of(doc_id, row)?;
-        let steps = json
-            .as_array()
-            .and_then(|items| items.iter().map(|s| s.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
-            .filter(|steps| steps.len() as i64 == count)
-            .ok_or_else(|| broken(doc_id, "a row whose stepJson is not its steps"))?;
-        let client_id = row
-            .get("clientId")
-            .filter(|c| c.is_string() || c.is_number())
-            .cloned()
-            .ok_or_else(|| broken(doc_id, "a row with steps but no clientId"))?;
+        if !row.contains_key("stepJson") {
+            continue;
+        }
+        let (steps, client_id) = delta_payload(doc_id, row)?;
         if created(row) < cutoff {
             continue;
         }
@@ -257,7 +423,24 @@ pub(crate) fn write_steps(
     steps: &[String],
     client_id: &Value,
 ) -> AppResult<i64> {
-    insert(w, doc_id, workspace_id, Some(live), doc, steps.len() as i64, Some((steps, client_id)))
+    write_group(w, doc_id, workspace_id, live, doc, StepGroup { steps, client_id, request_id: None })
+}
+
+pub(crate) struct StepGroup<'a> {
+    pub steps: &'a [String],
+    pub client_id: &'a Value,
+    pub request_id: Option<&'a str>,
+}
+
+pub(crate) fn write_group(
+    w: &Write,
+    doc_id: &str,
+    workspace_id: &str,
+    live: Live,
+    doc: &Node,
+    group: StepGroup<'_>,
+) -> AppResult<i64> {
+    insert(w, doc_id, workspace_id, Some(live), doc, group.steps.len() as i64, Some(group))
 }
 
 fn insert(
@@ -267,7 +450,7 @@ fn insert(
     live: Option<Live>,
     doc: &Node,
     steps: i64,
-    sent: Option<(&[String], &Value)>,
+    sent: Option<StepGroup<'_>>,
 ) -> AppResult<i64> {
     let (ydoc, mut mapping, version) = match live {
         Some(live) => (live.ydoc, live.mapping, live.version),
@@ -281,9 +464,12 @@ fn insert(
     }
     let update = base64::engine::general_purpose::STANDARD.encode(update);
     let mut row = fields(json!({ "docId": doc_id, "workspaceId": workspace_id, "update": update, "steps": steps }));
-    if let Some((sent, client_id)) = sent {
-        row.insert("stepJson".into(), json!(sent));
-        row.insert("clientId".into(), client_id.clone());
+    if let Some(group) = sent {
+        row.insert("stepJson".into(), json!(group.steps));
+        row.insert("clientId".into(), group.client_id.clone());
+        if shared_workspace(w, workspace_id)? {
+            NativeHistory::read(w, doc_id)?.add_link(&mut row, group.request_id);
+        }
     }
     w.insert(Table::DocUpdates, row)?;
     Ok(version + steps)
@@ -307,11 +493,40 @@ fn reads_back(ydoc: &YDoc, doc: &Node) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use krnl_core::sync_types::{ImportOrigin, TypedRowId};
     use krnl_docs::document::parse_document;
+    use krnl_store::sync_seed::{BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
 
     use super::*;
     use crate::functions::world::World;
+
+    pub(crate) fn activate_shared_baseline(
+        w: &Write,
+        workspace: &str,
+        import: Option<ImportOrigin>,
+        rows: impl IntoIterator<Item = TypedRowId>,
+        device: [u8; 32],
+    ) -> anyhow::Result<()> {
+        let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
+        let mut baseline = rows
+            .into_iter()
+            .chain([workspace.clone()])
+            .map(|row| {
+                let origin = if import.is_some() { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
+                Ok(w.baseline_row_v2(row, origin, |_| true)?.expect("baseline fixture row"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        baseline.sort_by(|a, b| a.row.cmp(&b.row));
+        let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
+        let page = BaselinePageV2::new(0, baseline);
+        let manifest = BaselineManifestV2::new(workspace, import, vec![page.digest(hash)?]);
+        let pin = manifest.digest(hash)?;
+        let legacy_head = w.baseline_legacy_head_v2()?;
+        w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Source { legacy_head }, hash)?;
+        w.install_baseline_page_v2(pin, &page, hash)?;
+        w.activate_baseline_v2(pin, device)
+    }
 
     #[test]
     fn a_write_that_would_lose_a_root_mark_is_refused() {
