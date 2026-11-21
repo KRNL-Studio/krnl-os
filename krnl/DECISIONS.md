@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: Yjs compares table widths by array position
+
+Decided in KOB-454. The upstream `y-prosemirror` writer compares arrays as objects and skips null
+values. The core's writer (`krnl/crates/krnl-docs/src/yjs.rs`) compares array lengths and positions so
+a change from `[120]` to `[120, null]` reaches Yjs. It still skips null fields in attribute objects.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.

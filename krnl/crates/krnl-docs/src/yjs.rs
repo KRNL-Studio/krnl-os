@@ -228,12 +228,8 @@ fn attr_any(v: &Option<Value>) -> Any {
 /// An attribute object as JavaScript holds it: keys in order, `None` for an `undefined` value.
 type JsObject = Vec<(String, Option<Value>)>;
 
-fn object_of_value(v: Option<&Value>) -> Option<JsObject> {
-    match v? {
-        Value::Object(o) => Some(o.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect()),
-        Value::Array(a) => Some(a.iter().enumerate().map(|(i, v)| (i.to_string(), Some(v.clone()))).collect()),
-        _ => None,
-    }
+fn object_of_value(o: &Map<String, Value>) -> JsObject {
+    o.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect()
 }
 
 fn object_of_any(a: &Any) -> JsObject {
@@ -271,8 +267,14 @@ fn strict_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
     }
 }
 
-fn is_object(v: Option<&Value>) -> bool {
-    matches!(v, Some(Value::Object(_)) | Some(Value::Array(_)))
+fn equal_attr(l: Option<&Value>, r: Option<&Value>) -> bool {
+    match (l, r) {
+        (Some(Value::Array(l)), Some(Value::Array(r))) => {
+            l.len() == r.len() && l.iter().zip(r).all(|(l, r)| equal_attr(Some(l), Some(r)))
+        }
+        (Some(Value::Object(l)), Some(Value::Object(r))) => equal_attrs(&object_of_value(l), Some(&object_of_value(r))),
+        _ => strict_eq(l, r),
+    }
 }
 
 /// TS: y-prosemirror sync-plugin.js equalAttrs.
@@ -285,12 +287,7 @@ fn equal_attrs(pattrs: &JsObject, yattrs: Option<&JsObject>) -> bool {
             break;
         }
         let r = yattrs.and_then(|y| get(y, key)).and_then(|v| v.as_ref());
-        let l = l.as_ref();
-        eq = key == "ychange"
-            || strict_eq(l, r)
-            || (is_object(l)
-                && is_object(r)
-                && equal_attrs(&object_of_value(l).unwrap_or_default(), object_of_value(r).as_ref()));
+        eq = key == "ychange" || equal_attr(l.as_ref(), r);
     }
     eq
 }
