@@ -32,12 +32,14 @@ on:
       - '.github/workflows/krnl-release.yml'
       - 'krnl/crates/krnl-desktop/tauri.conf.json'
       - 'krnl/crates/krnl-desktop/icons/**'
+      - 'krnl/crates/krnl-desktop/policy/**'
       - 'krnl/crates/krnl-desktop/Cargo.toml'
       - 'krnl/crates/krnl-desktop/src/update.rs'
       - 'krnl/tools/smoke.mjs'
       - 'krnl/tools/update-test.sh'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/verify-linux-deletion-packages.sh'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -170,6 +172,8 @@ jobs:
             sleep $((try * 30))
           done
           exit 1
+      - name: Check the Linux deletion policy payloads
+        run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - uses: actions/upload-artifact@v4
         id: packages
         with:

@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: Linux desktop deletion asks polkit for administrator authentication
+
+The Linux shell extends native deletion reauthentication to an active local desktop session.
+It uses the root-managed `studio.krnl.os.delete-local-data` polkit action and requires a fresh
+administrator challenge. Without the policy or a session agent, both schedules stay blocked.
+The same profile-bound proof and deletion schedules apply on macOS and Linux. See
+[Linux deletion authentication](../docs/linux-deletion-auth.md) for package setup and checks.
+
 ## 21 Nov 2026: batch run links can arrive before their runs
 
 KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
@@ -519,9 +527,8 @@ dialog and keeps an in-memory proof bound to the open profile for 10 minutes. Wi
 refusal is the same as `main`'s: `reauth` "Sign in again to confirm. Deleting needs a sign-in from the
 last 10 minutes."
 
-Only macOS has a prompt today (LocalAuthentication). On Linux, Windows and a headless core the route
-answers `unavailable` and both schedules keep refusing with `reauth`, so neither a local profile nor a
-workspace can be deleted there until the platform has a prompt.
+macOS uses LocalAuthentication. Linux support is recorded above. On Windows and a headless core
+the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.

@@ -1,5 +1,5 @@
 // Exercises the desktop auth module itself. The dialogs that use it are in settings-deletion.test.ts; the OS prompt
-// itself needs a Mac.
+// itself needs a native OS session.
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 const TOKEN = 'synthetic-launch-token';
@@ -103,6 +103,16 @@ test.each([
   await expect((await desktop()).reauthenticate()).rejects.toThrow(message);
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(storage.setItem).not.toHaveBeenCalled();
+  expect(browser.location.assign).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['linux_policy_missing', 'The KRNL OS polkit policy is missing.'],
+  ['linux_auth_session_unavailable', 'System authentication is unavailable in this Linux session.'],
+])('preserves the actionable Linux refusal %s for Settings', async (code, message) => {
+  fetcher.mockResolvedValueOnce(Response.json({ error: { code, message } }, { status: 503 }));
+  await expect((await desktop()).reauthenticate()).rejects.toMatchObject({ data: { code, message } });
+  expect(fetcher).toHaveBeenCalledTimes(1);
   expect(browser.location.assign).not.toHaveBeenCalled();
 });
 
