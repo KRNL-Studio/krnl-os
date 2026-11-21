@@ -274,7 +274,12 @@ fn run_job(app: &Arc<App>, id: &str) -> Ran {
         }
     };
     let name = str_of(&job, "name").to_owned();
-    let args = job.get("args").and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
+    let mut args = job.get("args").and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
+    if name == "databaseImports:work" {
+        if let Some(args) = args.as_object_mut() {
+            args.insert("scheduledId".into(), json!(id));
+        }
+    }
     match functions::job(&name) {
         Some(Job::Mutation(f)) => {
             run_mutation(app, id, &name, f, args);
@@ -403,11 +408,23 @@ fn recover(app: &App) -> anyhow::Result<usize> {
                 let Some(Job::Mutation(stop)) = functions::job("databaseImports:stop") else {
                     return Err(anyhow!("databaseImports:stop is not registered"));
                 };
-                stop(app, w, json!({"importId": import_id, "message": "The import stopped before it finished."}))?;
+                stop(app, w, json!({"importId": import_id, "scheduledId": id, "message": "The import stopped before it finished."}))?;
             }
         }
         Ok(running.len())
     })
+}
+
+// TS: hub/server/engine/runtime.ts (hasLaterImportWorker)
+pub(crate) fn has_later_import_worker(w: &Write, import_id: &str, predecessor: &str) -> anyhow::Result<bool> {
+    Ok(w.conn()
+        .prepare_cached(
+            "select exists(select 1 from _scheduled_functions next join _scheduled_functions old on old.id = ?2
+           where next.doc->>'$.name' = 'databaseImports:work' and next.doc->>'$.args[0].importId' = ?1
+             and next.doc->>'$.state.kind' in ('pending','inProgress')
+             and (next.created, next.id) > (old.created, old.id))",
+        )?
+        .query_row([import_id, predecessor], |r| r.get(0))?)
 }
 
 /// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1370 purgeJobs

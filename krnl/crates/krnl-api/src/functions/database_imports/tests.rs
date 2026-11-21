@@ -54,11 +54,21 @@ impl ImportWorld {
             })
             .unwrap();
     }
+    fn worker_args(&self, id: &str) -> Value {
+        let worker = self
+            .w
+            .app
+            .store
+            .read(|r| Ok(r.get(Table::DatabaseImports, id)?.and_then(|job| job.get("workerId").cloned())))
+            .unwrap();
+        json!({"importId":id,"scheduledId":worker})
+    }
     fn step(&self, id: &str) -> AppResult<Value> {
-        ActionCtx::new(&self.w.app, None).write(|w| process(&self.w.app, w, json!({"importId":id})))
+        let args = self.worker_args(id);
+        ActionCtx::new(&self.w.app, None).write(|w| process(&self.w.app, w, args))
     }
     fn work(&self, id: &str) {
-        work(&ActionCtx::new(&self.w.app, None), json!({"importId":id})).unwrap();
+        work(&ActionCtx::new(&self.w.app, None), self.worker_args(id)).unwrap();
     }
     fn rows(&self) -> Vec<Value> {
         self.w.ok(&self.w.owner, "databases:view", json!({"databaseId":self.db,"request":{"limit":500}}))["rows"]

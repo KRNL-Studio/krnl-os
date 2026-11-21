@@ -112,6 +112,7 @@ export type Root = {
   credential?: StorageContext['credential'];
   /** The caller's network address, as the transport determined it. */
   client?: { ip: string | null };
+  scheduledFunctionId?: string;
   reads: Map<string, Set<string>>;
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
@@ -1309,6 +1310,7 @@ export async function runJob(id: string): Promise<void> {
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
   const root = newRoot(null);
+  root.scheduledFunctionId = id;
   try {
     await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
     await setJob(id, { kind: 'success' });
@@ -1354,6 +1356,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
     const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
     if (typeof importId === 'string') {
       const root = newRoot(null);
+      root.scheduledFunctionId = id;
       await runInlineMutation(root, async () => {
         const e = current();
         if ((await settle(dbOf(e))).count)
@@ -1548,7 +1551,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/getFunctionMetadata':
       return out({ name: 'unknown', componentPath: e.component });
     case '1.0/getRequestMetadata':
-      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: null, authToken: null });
+      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: e.root.scheduledFunctionId ?? null, authToken: null });
     case '1.0/getDeploymentMetadata':
       return out({ name: 'atlas', region: 'ap-south-1', class: 's16' });
     case '1.0/auditLog':
@@ -1680,4 +1683,14 @@ export async function clearDatabaseComputed(databaseId: string, propertyIds: str
   const tx = needTx(e);
   if (!propertyIds.length || propertyIds.length > 100) return;
   await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}
+
+/** A predecessor from before imports recorded their current worker may have already handed off. */
+export async function hasLaterImportWorker(importId: string, predecessor: string): Promise<boolean> {
+  const [row] = await needTx(current()).unsafe(`select exists (
+    select 1 from ${D()} next join ${D()} old on old.id = $2
+    where next.tbl = '_scheduled_functions' and next.doc->>'name' = 'databaseImports:work'
+      and next.doc#>>'{args,0,importId}' = $1 and next.doc->'state'->>'kind' in ('pending', 'inProgress')
+      and (next.creation_time, next.id) > (old.creation_time, old.id)) as found`, [importId, predecessor]);
+  return row.found;
 }

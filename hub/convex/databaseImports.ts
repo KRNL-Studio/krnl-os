@@ -10,6 +10,7 @@ import { validateCell, validateValues } from './lib/databaseValues';
 import { resolveRelations } from './lib/databaseRelations';
 import { automatic, stableSerialize, type Property, type Values } from '../shared/databases';
 import { csvValues } from '../shared/databaseCsv';
+import { hasLaterImportWorker } from '../server/engine/runtime';
 import { IMPORT_HEADER_LIMIT, importHeaderLabel, importHeaderLabels } from '../shared/databaseImport';
 /**
  * A CSV or Sheets import runs here, on the server, so it cannot hang in the browser: the dialog sends the
@@ -144,7 +145,7 @@ async function stopJob(ctx: MutationCtx, job: Job, message: string) {
   if (!active(job)) return;
   const kept = job.status === 'writing' && job.added + job.updated > 0;
   await ctx.db.patch('databaseImports', job._id, {
-    status: 'failed', sourceNeeded: undefined,
+    status: 'failed', sourceNeeded: undefined, workerId: undefined,
     message: kept ? `${message} ${(job.added + job.updated).toLocaleString('en-IN')} rows were already added; Undo removes them.` : message,
     finishedAt: Date.now(),
   });
@@ -215,6 +216,15 @@ export const start = mutation({
   },
 });
 
+async function scheduleWork(ctx: MutationCtx, importId: Id<'databaseImports'>, patch: Partial<Job> = {}) {
+  const workerId = await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId });
+  await ctx.db.patch('databaseImports', importId, { ...patch, workerId });
+}
+
+function publicJob({ workerId: _workerId, ...job }: Job) {
+  return job;
+}
+
 export const addChunk = mutation({
   args: { importId: v.id('databaseImports'), offset: v.number(), records: v.array(v.array(v.string())) },
   returns: v.object({ received: v.number() }),
@@ -253,8 +263,7 @@ export const addChunk = mutation({
         a.records.length !== job.sourceNeeded || JSON.stringify(records) !== JSON.stringify(staged.records))
         fail('conflict', 'These rows do not match the staged import. Choose the original source.');
       await ctx.db.patch('databaseImportChunks', staged._id, { originalRecords });
-      await ctx.db.patch('databaseImports', job._id, { sourceNeeded: undefined });
-      await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: job._id });
+      await scheduleWork(ctx, job._id, { sourceNeeded: undefined });
       return { received: job.received };
     }
     await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records, originalRecords });
@@ -271,8 +280,7 @@ export const run = mutation({
     const { job } = await mineFor(ctx, a.importId);
     if (job.status !== 'uploading') return null;
     if (job.received !== job.total) fail('bad_request', 'Not every row arrived. Start the import again.');
-    await ctx.db.patch('databaseImports', job._id, { status: 'checking', done: 0 });
-    await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: job._id });
+    await scheduleWork(ctx, job._id, { status: 'checking', done: 0 });
     return null;
   },
 });
@@ -280,7 +288,7 @@ export const run = mutation({
 export const get = query({
   args: { importId: v.id('databaseImports') },
   returns: v.any(),
-  handler: async (ctx, a) => (await mineFor(ctx, a.importId)).job,
+  handler: async (ctx, a) => publicJob((await mineFor(ctx, a.importId)).job),
 });
 
 /** The member's latest import into a database, so the dialog can show how it ended after a reload. */
@@ -297,7 +305,7 @@ export const latest = query({
       (job) => job.createdBy === me._id,
       50,
     );
-    return found.rows[0] ?? null;
+    return found.rows[0] ? publicJob(found.rows[0]) : null;
   },
 });
 
@@ -312,12 +320,9 @@ export const work = internalAction({
     const began = Date.now();
     try {
       for (;;) {
-        const step = await ctx.runMutation(internal.databaseImports.process, { importId: a.importId });
+        const handoff = Date.now() - began > WORKER_MS;
+        const step = await ctx.runMutation(internal.databaseImports.process, { importId: a.importId, handoff });
         if (step.finished) return null;
-        if (Date.now() - began > WORKER_MS) {
-          await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: a.importId });
-          return null;
-        }
       }
     } catch (error) {
       await ctx.runMutation(internal.databaseImports.stop, { importId: a.importId, message: messageOf(error) });
@@ -328,11 +333,21 @@ export const work = internalAction({
 
 /** One chunk: checked in the first pass, added in the second. */
 export const process = internalMutation({
-  args: { importId: v.id('databaseImports') },
+  args: { importId: v.id('databaseImports'), handoff: v.optional(v.boolean()) },
   returns: v.object({ finished: v.boolean() }),
   handler: async (ctx, a) => {
     const job = await ctx.db.get('databaseImports', a.importId);
     if (!job || job.sourceNeeded !== undefined || (job.status !== 'checking' && job.status !== 'writing')) return { finished: true };
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    if (job.workerId && job.workerId !== scheduledFunctionId) return { finished: true };
+    if (!job.workerId && scheduledFunctionId && await hasLaterImportWorker(job._id, scheduledFunctionId))
+      return { finished: true };
+    if (a.handoff) {
+      await scheduleWork(ctx, job._id);
+      return { finished: true };
+    }
+    if (!job.workerId && scheduledFunctionId)
+      await ctx.db.patch('databaseImports', job._id, { workerId: scheduledFunctionId as Id<'_scheduled_functions'> });
     const me = await ctx.db.get('members', job.createdBy);
     if (!me || me.removed) fail('forbidden', 'The member who started this import has left the workspace');
     const database = await databaseFor(ctx, me, job.databaseId, 'edit');
@@ -377,7 +392,7 @@ export const process = internalMutation({
       }
       if (errorCount) {
         await ctx.db.patch('databaseImports', job._id, {
-          status: 'failed',
+          status: 'failed', workerId: undefined,
           done,
           errors,
           errorCount,
@@ -403,7 +418,7 @@ export const process = internalMutation({
       done,
       added: job.added + added.added,
       updated: job.updated + added.updated,
-      ...(finished ? { status: 'done' as const, finishedAt: Date.now() } : {}),
+      ...(finished ? { status: 'done' as const, workerId: undefined, finishedAt: Date.now() } : {}),
     });
     return { finished };
   },
@@ -415,7 +430,11 @@ export const stop = internalMutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const job = await ctx.db.get('databaseImports', a.importId);
-    if (job) await stopJob(ctx, job, a.message);
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    if (job && job.sourceNeeded === undefined &&
+        (job.workerId ? job.workerId === scheduledFunctionId :
+          !scheduledFunctionId || !(await hasLaterImportWorker(job._id, scheduledFunctionId))))
+      await stopJob(ctx, job, a.message);
     return null;
   },
 });
