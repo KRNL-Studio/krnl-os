@@ -247,6 +247,14 @@ pub(crate) fn live_content(r: &Read, doc_id: &str) -> AppResult<Option<Live>> {
     load(doc_id, &rows).map(Some)
 }
 
+/// The original snapshot by itself, for verifying a standalone import in a signed baseline.
+pub(crate) fn initial_content(r: &Read, doc_id: &str) -> AppResult<Option<(Doc, Live)>> {
+    let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", doc_id);
+    let rows = super::prosemirror::take_rows(r.walk(&range, Order::Asc, None)?, 1);
+    let live = rows.first().map(|_| load(doc_id, &rows)).transpose()?;
+    Ok(rows.into_iter().next().zip(live))
+}
+
 /// The page as the rows up to and including the last one whose version is at most `version` made
 /// it: what a snapshot taken at that version holds. None when even the first row ends past it.
 pub(crate) fn content_through(r: &Read, doc_id: &str, version: f64) -> AppResult<Option<Live>> {

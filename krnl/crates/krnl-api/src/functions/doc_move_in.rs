@@ -85,91 +85,117 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)?
     };
     for page_id in &pages {
-        let Some(page) = w.get(Table::Docs, page_id)? else {
-            tracing::warn!(page_id, "Imported document has no docs row");
-            continue;
-        };
-        let workspace_id = str_of(&page, "workspaceId");
-        let shared = doc_content::active_sync_manifest(w)?.filter(|manifest| manifest.workspace.id() == workspace_id);
-        let seed = match shared {
-            None => None,
-            Some(manifest) => {
-                let Some(origin) = manifest.import else {
-                    tracing::warn!(page_id, "Shared kept editor rows need a verified import origin");
-                    continue;
-                };
-                if !has_import_origin(w, Table::Docs, page_id, &origin)? {
-                    tracing::warn!(page_id, "Shared page does not match the kept editor rows' import origin");
-                    continue;
-                }
-                Some(Seed::new(origin, page_id)?)
-            }
-        };
-        // The raw existence check counts damaged rows too. Only a received seed from the same
-        // origin is allowed to coexist with kept editor rows.
-        let existing = has_doc_updates(w, page_id)?;
-        let received = match (&seed, existing) {
-            (Some(seed), true) => w.get(Table::DocUpdates, &seed.id)?,
-            _ => None,
-        };
-        if existing && received.is_none() {
-            tracing::warn!(page_id, "Imported document already has unrelated docUpdates rows");
-            continue;
+        if let Err(error) = w.sync_atomic(|| Ok(move_in_page(w, page_id)?)) {
+            tracing::warn!(page_id, %error, "Could not move in imported document");
         }
-        if let Err(error) = check_rows(w, page_id, workspace_id) {
-            tracing::warn!(page_id, %error, "Imported document rows are invalid");
-            continue;
-        }
-        let (doc, latest) = match live_document(w, page_id, workspace_id) {
-            Ok(live) => live,
-            Err(error) => {
-                tracing::warn!(page_id, %error, "Could not rebuild imported document");
-                continue;
-            }
-        };
-        if !doc_content::round_trips(&doc) {
-            tracing::warn!(page_id, "Imported document would not read back the same from Yjs");
-            continue;
-        }
-        let projected = match (seed, received) {
-            (Some(seed), Some(received)) => {
-                if received.get("importSeed") != Some(&seed.marker(&doc, latest))
-                    || !has_import_origin(w, Table::DocUpdates, &seed.id, &seed.origin)?
-                {
-                    tracing::warn!(page_id, "Received editor seed does not match its kept content");
-                    continue;
-                }
-                doc_content::live_content(w, page_id)?
-                    .ok_or_else(|| AppError::app("conflict", "Imported editor seed is unavailable"))?
-                    .doc
-            }
-            (Some(seed), None) => {
-                // The baseline source publishes the one canonical update. Yjs internally
-                // iterates hash maps when assigning item clocks and encoding rich content.
-                if !baseline_source(w)? || w.moved_in_already(&seed.id)? {
-                    continue;
-                }
-                seed.insert(w, &page, &doc, latest)?;
-                doc
-            }
-            (None, _) => {
-                doc_content::write_content(w, page_id, workspace_id, None, &doc, latest)?;
-                doc
-            }
-        };
-        doc_projection::project(w, page_id, &projected)?;
-        w.conn()
-            .execute(
-                "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3
-                 and workspaceId = ?4",
-                params![SNAPSHOTS, DELTAS, page_id, workspace_id],
-            )
-            .map_err(anyhow::Error::from)?;
     }
     if let (BATCH, Some(last)) = (pages.len(), pages.last()) {
         crate::scheduler::run_after(w, 0.0, "docContent:moveIn", json!({ "after": last }))?;
     }
     Ok(Value::Null)
+}
+
+fn move_in_page(w: &Write, page_id: &str) -> AppResult<()> {
+    let Some(page) = w.get(Table::Docs, page_id)? else {
+        tracing::warn!(page_id, "Imported document has no docs row");
+        return Ok(());
+    };
+    let workspace_id = str_of(&page, "workspaceId");
+    let shared = doc_content::active_sync_manifest(w)?.filter(|manifest| manifest.workspace.id() == workspace_id);
+    let seed = match shared {
+        None => None,
+        Some(manifest) => {
+            let Some(origin) = manifest.import else {
+                tracing::warn!(page_id, "Shared kept editor rows need a verified import origin");
+                return Ok(());
+            };
+            if !has_import_origin(w, Table::Docs, page_id, &origin)? {
+                tracing::warn!(page_id, "Shared page does not match the kept editor rows' import origin");
+                return Ok(());
+            }
+            Some(Seed::new(origin, page_id)?)
+        }
+    };
+    // The raw existence check counts damaged rows too. Only a received seed from the same
+    // origin is allowed to coexist with kept editor rows.
+    let existing = has_doc_updates(w, page_id)?;
+    if existing && seed.is_none() {
+        tracing::warn!(page_id, "Imported document already has unrelated docUpdates rows");
+        return Ok(());
+    }
+    if let Err(error) = check_rows(w, page_id, workspace_id) {
+        tracing::warn!(page_id, %error, "Imported document rows are invalid");
+        return Ok(());
+    }
+    let (doc, latest) = match live_document(w, page_id, workspace_id) {
+        Ok(live) => live,
+        Err(error) => {
+            tracing::warn!(page_id, %error, "Could not rebuild imported document");
+            return Ok(());
+        }
+    };
+    if !doc_content::round_trips(&doc) {
+        tracing::warn!(page_id, "Imported document would not read back the same from Yjs");
+        return Ok(());
+    }
+    let received = if existing {
+        let seed = seed.as_ref().expect("shared import");
+        let received = matching_seed(w, page_id, seed, &doc, latest)?;
+        if received.is_none() {
+            tracing::warn!(page_id, "Received editor seed does not match its kept content");
+            return Ok(());
+        }
+        received
+    } else {
+        None
+    };
+    let projected = match (seed, received) {
+        (Some(_), Some(())) => {
+            doc_content::live_content(w, page_id)?
+                .ok_or_else(|| AppError::app("conflict", "Imported editor seed is unavailable"))?
+                .doc
+        }
+        (Some(seed), None) => {
+            // The baseline source publishes the one canonical update. Yjs internally
+            // iterates hash maps when assigning item clocks and encoding rich content.
+            if !baseline_source(w)? || w.moved_in_already(&seed.id)? {
+                return Ok(());
+            }
+            seed.insert(w, &page, &doc, latest)?;
+            doc
+        }
+        (None, _) => {
+            doc_content::write_content(w, page_id, workspace_id, None, &doc, latest)?;
+            doc
+        }
+    };
+    doc_projection::project(w, page_id, &projected)?;
+    w.conn()
+        .execute(
+            "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3
+             and workspaceId = ?4",
+            params![SNAPSHOTS, DELTAS, page_id, workspace_id],
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+fn matching_seed(r: &Read, page: &str, seed: &Seed, doc: &Node, version: i64) -> AppResult<Option<()>> {
+    if let Some(row) = r.get(Table::DocUpdates, &seed.id)? {
+        return Ok((row.get("docId").and_then(Value::as_str) == Some(page)
+            && row.get("importSeed") == Some(&seed.marker(doc, version))
+            && has_import_origin(r, Table::DocUpdates, &seed.id, &seed.origin)?)
+        .then_some(()));
+    }
+    // A standalone move-in used a random ID. The authenticated baseline must identify
+    // its snapshot as from this import, and the update itself must prove the kept content.
+    let Some((row, initial)) = doc_content::initial_content(r, page)? else { return Ok(None) };
+    let matched = row.get("stepJson").is_none()
+        && row.get("syncStep").is_none()
+        && has_import_origin(r, Table::DocUpdates, str_of(&row, "_id"), &seed.origin)?
+        && initial.version == version
+        && initial.doc.to_json_string() == doc.to_json_string();
+    Ok(matched.then_some(()))
 }
 
 /// H2 can replace the source lookup with the verified baseline publisher from signed policy.

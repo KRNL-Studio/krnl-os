@@ -756,24 +756,79 @@ fn a_failed_projection_leaves_the_seed_and_kept_rows_available_for_retry() {
     let id = page(&w);
     snapshot(&w, &id, 1, &content("Atomic projection"));
     let kept = held(&w, &id);
+    let next = page(&w);
+    snapshot(&w, &next, 1, &content("Other page succeeds"));
     w.app
         .store
         .write(|tx| {
-            tx.conn().execute_batch(
+            tx.conn().execute_batch(&format!(
                 "create trigger fail_projection before update on docs
-            begin select raise(abort, 'projection fixture'); end;",
-            )?;
+                    when new.id = '{id}' begin select raise(abort, 'projection fixture'); end;"
+            ))?;
             Ok(())
         })
         .unwrap();
-    let result = w.app.store.write(|tx| Ok(move_in(&w.app, tx, json!({}))?));
-    assert!(format!("{:#}", result.unwrap_err()).contains("projection fixture"));
+    run(&w);
+    assert_eq!(updates(&w, &next).len(), 1);
+    assert!(held(&w, &next).is_empty());
     assert!(updates(&w, &id).is_empty());
     assert_eq!(held(&w, &id), kept);
     w.app.store.write(|tx| Ok(tx.conn().execute_batch("drop trigger fail_projection")?)).unwrap();
     run(&w);
     assert_eq!(updates(&w, &id).len(), 1);
     assert!(held(&w, &id).is_empty());
+}
+
+#[test]
+fn a_standalone_promotion_is_verified_from_the_baseline_before_consuming_replica_kept_rows() {
+    use krnl_core::sync_types::{ImportOrigin, TypedRowId};
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+    use sha2::{Digest, Sha256};
+
+    let source = World::new("standalone-seeded-source");
+    let mut replica = World::new("standalone-seeded-replica");
+    replica.ws = source.ws.clone();
+    let id = page(&source);
+    let saved = content("Imported before enrollment");
+    snapshot(&source, &id, 1, &saved);
+    snapshot(&replica, &id, 1, &saved);
+    run(&source);
+    let origin = ImportOrigin { archive_sha256: [8; 32], importer_plan: 5 };
+    let workspace = TypedRowId::new(Table::Workspaces, source.ws.clone()).unwrap();
+    let update = updates(&source, &id)[0].0.clone();
+    assert_ne!(update, super::Seed::new(origin.clone(), &id).unwrap().id);
+    let baseline = source
+        .app
+        .store
+        .read(|r| {
+            let mut rows = [
+                workspace.clone(),
+                TypedRowId::new(Table::Docs, id.clone())?,
+                TypedRowId::new(Table::DocUpdates, update.clone())?,
+            ]
+            .into_iter()
+            .map(|row| r.baseline_row_v2(row, BaselineOriginV2::Imported, |_| true).map(Option::unwrap))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+            rows.sort_by(|a, b| a.row.cmp(&b.row));
+            Ok(BaselinePageV2::new(0, rows))
+        })
+        .unwrap();
+    let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
+    let manifest = BaselineManifestV2::new(workspace, Some(origin), vec![baseline.digest(hash).unwrap()]);
+    let pin = manifest.digest(hash).unwrap();
+    replica
+        .app
+        .store
+        .write(|w| {
+            w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, hash)?;
+            w.install_baseline_page_v2(pin, &baseline, hash)?;
+            w.activate_baseline_v2(pin, [4; 32])
+        })
+        .unwrap();
+    run(&replica);
+    assert!(held(&replica, &id).is_empty());
+    assert_eq!(updates(&source, &id), updates(&replica, &id));
+    assert_eq!(live(&replica, &id).0.to_json_string(), parse_document(&saved).unwrap().to_json_string());
 }
 
 #[test]

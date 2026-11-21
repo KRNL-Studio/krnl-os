@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native content move-in commits independently per page
+
+Decided for KOB-442. A page's seed, projections and kept-row consumption share a savepoint.
+A failed page retains its kept rows for repair and the batch progresses to the next page.
+A source that promoted content before enrollment can carry its original snapshot in the
+signed baseline. A replica accepts the existing ID only when its eligible import origin
+matches the page and decoding that initial Yjs update reproduces the kept body and version.
+
 ## 21 Nov 2026: workspace owners can purge retained native file orphans
 
 Decided for m-sweep-sync-claim. `filesAccess:listRetainedOrphans` lists unclaimed metadata
