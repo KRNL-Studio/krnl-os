@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 batches authenticate the frontier before decryption
+
+Decided for KOB-435, KOB-445, KOB-449 and KOB-450. V2 batches use canonical JSON headers and
+row-mutation payloads. The signature and batch hash cover a v2 domain prefix and postcard
+length-delimited header and ciphertext. The exact header is AES-GCM associated data. A fresh
+random salt in it changes the derived per-batch key on every seal.
+
+Verification checks the signed author's edit grant and device clock at the named frontier
+and the active cut proofs and rotation gate from current replay. The key ID binds the full
+scope. Decryption accepts only typed v2 fields, origin-compatible baselines and portable
+data. The authority can supply a newly bound user's initial row for onboarding. Row admission
+checks the signed user binding and independently resolves placement before app apply.
+
 ## 21 Nov 2026: revocation cuts prove the retained branch backward
 
 Decided for KOB-447 and KOB-462. A signed cut names the exact retained head. Proof progress
