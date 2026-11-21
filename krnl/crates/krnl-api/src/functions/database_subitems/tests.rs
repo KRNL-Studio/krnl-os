@@ -110,6 +110,77 @@ fn moving_and_archiving_a_row_includes_its_kept_sub_item() {
     assert_eq!(f.count(), 1.0);
 }
 
+#[test]
+fn archiving_a_kept_child_clears_its_incoming_kept_relation() {
+    let f = Fixture::simple("Archive kept relation");
+    let root = f.add(json!([{"title": "Parent"}]))["ids"][0].clone();
+    let child = krnl_core::new_id(Table::DatabaseRows);
+    let edge = krnl_core::new_id(Table::DatabaseRelationEdges);
+    let source_db = f.w.ok(
+        &f.w.owner,
+        "databases:create",
+        json!({
+            "workspaceId": f.w.ws, "name": "Links", "properties": [
+                {"id":"title","name":"Name","type":"title"},
+                {"id":"links","name":"Links","type":"relation","settings":{"relation":{"databaseId":f.db}}}
+            ],
+        }),
+    );
+    let source =
+        f.w.ok(&f.w.owner, "databases:rowsAdd", json!({"databaseId":source_db, "rows":[{"title":"Survives"}]}))["ids"]
+            [0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.w.app
+        .store
+        .write(|w| {
+            w.patch(
+                Table::DatabaseRows,
+                &source,
+                fields(json!({ "values": {"title": "Survives", "links": [child]} })),
+            )?;
+            w.patch(Table::Databases, &f.db, fields(json!({ "rowCount": 2 })))?;
+            for (id, table, body) in [
+                (
+                    &child,
+                    Table::DatabaseRows,
+                    json!({
+                        "workspaceId": f.w.ws, "databaseId": f.db, "parentId": root, "ancestors": [root],
+                        "order": 2, "values": { "title": "Kept" }, "archived": false,
+                    }),
+                ),
+                (
+                    &edge,
+                    Table::DatabaseRelationEdges,
+                    json!({
+                        "databaseId": source_db, "sourceId": source, "propertyId": "links", "targetId": child,
+                    }),
+                ),
+            ] {
+                w.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1, ?3, ?4)",
+                    krnl_store::rusqlite::params![id, table.name(), body.to_string(), f.w.ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    f.edit(json!([{ "rowId": root, "values": {}, "archived": true, "archiveChildren": true }]));
+    f.w.app
+        .store
+        .read(|r| {
+            assert_eq!(r.get(Table::DatabaseRows, &source)?.unwrap()["values"]["links"], json!([]));
+            assert!(r.get(Table::DatabaseRelationEdges, &edge)?.is_none());
+            let kept: bool =
+                r.conn().query_row("select exists(select 1 from importedRows where id = ?1)", [&edge], |r| r.get(0))?;
+            assert!(!kept);
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn row_ids(page: &Value) -> Vec<Value> {
     page["rows"].as_array().unwrap().iter().map(|r| r["_id"].clone()).collect()
 }
