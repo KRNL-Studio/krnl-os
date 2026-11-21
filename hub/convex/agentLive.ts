@@ -2,14 +2,14 @@
 // instead of every session polling: a query re-runs only when something it read changes,
 // so an idle workspace costs nothing, and news arrives in about a second.
 //
-// These are public queries that take the device key itself; it is hashed here and checked
-// exactly as the HTTP API checks it. Nothing in them writes.
+// These public, read-only queries check the device key as the HTTP API checks it.
 import { v } from 'convex/values';
 import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
-import { existingAgent, feedMessages } from './agentApi';
+import { existingAgent, feedMessages, stillVisible } from './agentApi';
 import { sha256 } from './keys';
-import { access, fail, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
+import { access, fail, foldersOf, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
+import { movedRunRefusal } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
 import { mayPush } from './lib/sessionRoute';
 
@@ -52,15 +52,15 @@ export const runnerWatch = query({
 export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
     // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
     const { rows: agents } = await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt);
-    // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
+    // Like runner_poll, skip expired runs and runs that fail its visibility or moved-device checks.
+    // Runs skipped by these checks do not use up the 20.
     const now = Date.now();
     const queued = [];
     for (const agent of agents) {
-      const rows = await ctx.db
-        .query('runs')
-        .withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued'))
-        .filter((q) => q.gt(q.field('expiresAt'), now))
-        .take(20);
+      const { rows } = await takeVisible(
+        ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)),
+        20, async (r) => (await stillVisible(ctx, r, agent, await foldersOf(ctx, me.workspaceId))) && !(await movedRunRefusal(ctx, key, r)), 100,
+      );
       for (const r of rows) queued.push({ id: r._id, expiresAt: r.expiresAt });
     }
     // This key's cancelled runs that have not ended, filtered before the limit (see runner_poll).

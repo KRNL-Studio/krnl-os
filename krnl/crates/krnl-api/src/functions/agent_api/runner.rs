@@ -76,7 +76,7 @@ fn all_see(r: &Read, folders: &Folders, people: &[Option<Doc>], spots: &[Spot]) 
 }
 
 // TS: hub/convex/agentApi.ts:1040
-fn still_visible(ctx: &Ctx, r: &Read, run: &Doc, agent: &Doc, folders: &Folders) -> AppResult<bool> {
+pub(crate) fn still_visible(ctx: &Ctx, r: &Read, run: &Doc, agent: &Doc, folders: &Folders) -> AppResult<bool> {
     let spots = spots_of(r, run)?;
     let device = device_for(ctx, r, agent)?;
     let (Some(spots), Some(device)) = (spots, device) else { return Ok(false) };

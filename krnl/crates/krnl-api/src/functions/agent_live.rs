@@ -15,14 +15,15 @@ use krnl_store::{Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::agent_api::{existing_agent, feed_messages, Feed};
+use super::agent_api::{existing_agent, feed_messages, still_visible, Feed, Take};
 use super::agent_dispatch::sha256_hex;
 use super::args::{args, optional};
 use super::js::{js_slice, truthy};
+use super::run_policy::moved_run_refusal;
 use super::session_route::may_push;
 use super::{now_ms, str_of};
 use super::{Functions, Run};
-use crate::access::{access, in_workspace, key_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
+use crate::access::{access, folders_of, in_workspace, key_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -55,32 +56,37 @@ struct RunnerWatchArgs {
 /// Work waiting for this device: queued runs for its agents, its runs someone cancelled, and when
 /// someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the runner then
 /// calls runner_poll to fetch and claim them. TS: agentLive.ts:37 runnerWatch
-fn runner_watch(_: &Ctx, r: &Read, a: Value) -> Reply {
+fn runner_watch(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let RunnerWatchArgs { token, agent, .. } = args(a)?;
     // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
     let (key, me) = live_agent(r, &token, &agent, true)?;
-    runner_work(r, &key, &me)
+    runner_work(ctx, r, &key, &me)
 }
 
 /// What runnerWatch returns. TS: agentLive.ts:51 runnerWork
-pub(crate) fn runner_work(r: &Read, key: &Doc, me: &Doc) -> Reply {
+fn runner_work(ctx: &Ctx, r: &Read, key: &Doc, me: &Doc) -> Reply {
     let viewer = viewer_for(me);
     // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
     let agents = key_agents(r, str_of(key, "_id"), str_of(me, "workspaceId"))?
         .filter(|m| !truthy(m.get("archivedAt")))
         .visible_take(&viewer, &in_workspace, 200);
-    // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
+    // Like runner_poll, skip expired runs and runs that fail its visibility or moved-device checks.
+    // Runs skipped by these checks do not use up the 20. TS: hub/convex/agentLive.ts:55-64
     let now = now_ms();
     let mut queued = Vec::new();
     for agent in agents {
         let range = Index::get(Table::Runs, "by_agentId_and_status")?
             .eq("agentId", agent.get()["_id"].clone())
             .eq("status", "queued");
-        let rows = r
+        let walk = r
             .walk(&range, Order::Asc, None)?
-            .filter(|run| run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at > now))
-            .visible_take(&viewer, &in_workspace, 20);
-        for run in rows {
+            .filter(|run| run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at > now));
+        let mut take = Take::new(&viewer, 20, 100);
+        take.feed(walk, &|run| {
+            let folders = folders_of(ctx, r, str_of(me, "workspaceId"))?;
+            Ok(still_visible(ctx, r, run, agent.get(), &folders)? && moved_run_refusal(r, key, run)?.is_none())
+        })?;
+        for run in take.finish().0 {
             queued.push(run.map(|run| json!({ "id": run["_id"], "expiresAt": run["expiresAt"] })));
         }
     }

@@ -357,6 +357,7 @@ impl Watch {
     /// A run as runs.ts `start` and the runner's claim leave it, with `extra` on top.
     fn run(&self, agent: &str, extra: Value) -> String {
         let mut run = json!({ "workspaceId": self.s.ws, "agentId": agent, "prompt": "Task", "status": "queued",
+                              "requestedBy": self.s.owner, "starterId": self.s.owner, "deviceKeyId": self.key_id,
                               "expiresAt": now_ms() + 3_600_000.0 });
         run.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         self.w.put(Table::Runs, run)
@@ -393,6 +394,32 @@ fn runner_watch_lists_the_devices_queued_runs_but_not_expired_ones_or_another_de
     assert_eq!(queued_ids(&watch), vec![first.as_str(), second.as_str()]);
     let expires = d.w.app.store.read(|r| r.get(Table::Runs, &first)).unwrap().unwrap()["expiresAt"].clone();
     assert_eq!(watch["queued"][0], json!({ "id": first, "expiresAt": expires }));
+}
+
+// TS: hub/convex/agents.test.ts:384
+#[test]
+fn runner_watch_names_no_run_its_poll_would_refuse_as_moved_here_or_out_of_its_agents_sight() {
+    let d = Watch::new("watch-refused");
+    let plain = d.run(&d.host, json!({}));
+    let (other, _) = d.w.key(&d.s, "MacBook");
+    let priya =
+        d.w.put(Table::Members, json!({ "workspaceId": d.s.ws, "kind": "human", "name": "Priya", "role": "member" }));
+    let moved = d.run(&d.host, json!({ "deviceKeyId": other, "requestedBy": priya, "starterId": priya }));
+    let project = d.w.project(&d.s, "Vale");
+    let folder =
+        d.w.ui("folders:create", json!({ "projectId": project, "name": "Restricted" })).as_str().unwrap().to_owned();
+    d.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    let issue = d.w.put(
+        Table::Issues,
+        json!({ "workspaceId": d.s.ws, "projectId": project, "folderId": folder, "title": "Salary review",
+                "number": 1, "status": "todo" }),
+    );
+    let hidden = d.run(&d.host, json!({ "issueId": issue, "projectId": project }));
+    assert_eq!(queued_ids(&d.watch()), vec![plain.as_str()]);
+    for refused in [&moved, &hidden] {
+        let run = d.w.app.store.read(|r| r.get(Table::Runs, refused)).unwrap().unwrap();
+        assert_eq!(run["status"], "queued");
+    }
 }
 
 // TS: agentLive.ts:57: archived agents are offered nothing, and do not use up the 200.

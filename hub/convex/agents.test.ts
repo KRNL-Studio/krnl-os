@@ -237,7 +237,7 @@ async function movable() {
   const keyOf = (label: string) => keys.find((k) => k.label === label)!._id;
   const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: id('claude-code@macbook') });
   await owner.mutation(api.runLimits.update, { keyId: keyOf('MacBook'), settings: { allowed: [id('Priya')], dailyLimit: 20, overrides: [] } });
-  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya') };
+  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya'), desktopKey: r.key };
 }
 
 test('a queued run moved to another device starts only under that device policy (AG-3)', async () => {
@@ -377,4 +377,24 @@ test('a cancelled claim the runner never started is ended after 30 minutes, not 
   spy.mockReturnValue(t0 + 31 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
+});
+
+// kob-471: the runner's watch names no queued run its poll would refuse: one moved to a device that may not start it,
+// or one about what its agent may no longer see.
+test("the runner's watch names no run its poll would refuse, as moved there or out of its agent's sight", async () => {
+  const { t, owner, workspaceId, priya, scout, desktopHost, desktopKey } = await movable();
+  const watch = async () => (await t.query(api.agentLive.runnerWatch, { token: desktopKey, agent: 'claude-code@desktop', device: 'desktop' })).queued.map((q) => q.id);
+  const moved = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  const issue = await owner.mutation(api.issues.create, { projectId, folderId, title: 'Salary review' });
+  const hidden = await owner.action(api.runs.start, { agentId: desktopHost, prompt: 'Work out the bands', issueId: issue.id });
+  const plain = await owner.action(api.runs.start, { agentId: desktopHost, prompt: 'Tidy the notes' });
+  // The desktop never allowed Priya, so the run moved there with Scout is not named (its poll would fail it).
+  expect((await watch()).sort()).toEqual([hidden, plain].sort());
+  expect(await watch()).not.toContain(moved);
+  // Nor, once the desktop's agent comes off the folder's list, the run about the issue in it.
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  expect(await watch()).toEqual([plain]);
 });

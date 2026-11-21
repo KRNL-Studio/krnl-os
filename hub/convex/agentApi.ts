@@ -1017,7 +1017,7 @@ type Spot = { place: Place; feature?: Feature };
 
 /** What a run is about: its issue, its channel, and its project when neither is in it. Null when its
  *  issue or channel is gone. */
-async function spotsOf(ctx: Ctx, run: Doc<'runs'>): Promise<Spot[] | null> {
+async function spotsOf(ctx: QueryCtx, run: Doc<'runs'>): Promise<Spot[] | null> {
   const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
   const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
   if ((run.issueId && !issue) || (run.channelId && !channel)) return null;
@@ -1029,7 +1029,7 @@ async function spotsOf(ctx: Ctx, run: Doc<'runs'>): Promise<Spot[] | null> {
 }
 
 /** Everyone can see every spot, on their own access (null: someone who cannot be resolved). */
-async function allSee(ctx: Ctx, folders: Folders, people: (Doc<'members'> | null)[], spots: Spot[]) {
+async function allSee(ctx: QueryCtx, folders: Folders, people: (Doc<'members'> | null)[], spots: Spot[]) {
   for (const m of people) for (const { place, feature } of spots) if (!m || !(await seesOwn(ctx, folders, m, place, feature))) return false;
   return true;
 }
@@ -1037,7 +1037,7 @@ async function allSee(ctx: Ctx, folders: Folders, people: (Doc<'members'> | null
 /** A queued run is handed over only while what it is about is still visible to the agent, its device
  *  owner and whoever started it: by folder lists and by project access. Otherwise it fails, saying
  *  nothing of what it was. */
-async function stillVisible(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>, folders: Folders) {
+export async function stillVisible(ctx: QueryCtx, run: Doc<'runs'>, agent: Doc<'members'>, folders: Folders) {
   const spots = await spotsOf(ctx, run);
   const owner = (await deviceFor(ctx, agent))?.owner;
   if (!spots || !owner) return false;
