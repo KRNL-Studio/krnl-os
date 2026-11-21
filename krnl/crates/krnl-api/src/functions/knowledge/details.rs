@@ -254,6 +254,7 @@ pub(crate) fn revisions_for(ctx: &Ctx, r: &Read, me: &Doc, a: &RevisionsArgs) ->
     let end = place(opts.end_cursor.as_deref())?;
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", a.doc_id.as_str());
     let ix = range.index();
+    let end = r.resolve_index_end(ix, Order::Desc, end)?;
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     let (rows, done, cursor) = match &end {
         Some(end) => {

@@ -1,6 +1,6 @@
 //! Walks along the Convex indexes in hub/convex/schema.ts, in Convex's order: rows whose leading
 //! fields equal the range's, ordered by the index's other fields, then creation time, then id. A
-//! walk resumes by key (`Cursor`), so a page never repeats or skips a row while rows change.
+//! walk resumes by key (`Cursor`). An old cursor whose anchor was deleted may repeat rows.
 //!
 //! Values order as Convex orders them: absent, null, numbers, booleans, strings, then arrays and
 //! objects (by their JSON text, an approximation; no index here holds one). Strings compare by their
@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use krnl_core::access::Walk;
 use krnl_core::Table;
 use rusqlite::types::Value as Sql;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::docs::{row_to_doc, Rows, Tracked, BATCH};
@@ -67,7 +68,7 @@ impl Index {
         let mut keys: Vec<Option<Value>> = self.fields.iter().map(|f| doc.get(*f).cloned()).collect();
         keys.push(doc.get("_creationTime").cloned());
         keys.push(doc.get("_id").cloned());
-        Cursor { keys }
+        Cursor { keys, from_wire: false }
     }
 
     /// Whether a walk in `order` comes to `doc` only after `end`: the stop for `Walk::visible_until`
@@ -167,9 +168,16 @@ impl IndexRange {
 
 /// Where a walk of an index stopped: the row's index fields (None where it has none), then its
 /// creation time and id. Encoded as today's backend encodes its cursors (runtime.ts, encodeCursor).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Cursor {
     keys: Vec<Option<Value>>,
+    from_wire: bool,
+}
+
+impl PartialEq for Cursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
 }
 
 impl Cursor {
@@ -188,7 +196,30 @@ impl Cursor {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Cursor { keys })
+        Some(Cursor { keys, from_wire: true })
+    }
+
+    /// TS: hub/server/engine/runtime.ts:884-900. Old cursors rounded this key to 15 digits.
+    fn correct_time(&mut self, read: &Read, index: &Index, earlier: bool) -> Result<()> {
+        if !self.from_wire || self.keys.len() != index.fields.len() + 2 {
+            return Ok(());
+        }
+        let place = index.fields.len();
+        let saved = self.keys[place].as_ref().and_then(Value::as_f64);
+        let id = self.keys[place + 1].as_ref().and_then(Value::as_str);
+        let (Some(saved), Some(id)) = (saved, id) else { return Ok(()) };
+        let created: Option<f64> = read
+            .conn()
+            .prepare_cached(&format!("select created from {} where id = ?1", index.table.name()))?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        let time = created.unwrap_or_else(|| {
+            let step = 10f64.powf(saved.abs().log10().floor() - 14.0);
+            saved + if earlier { -step } else { step }
+        });
+        self.keys[place] = Some(Value::from(time));
+        self.from_wire = false;
+        Ok(())
     }
 
     /// The key columns' values to resume after, leaving out the first `eq` fields the range fixes.
@@ -334,6 +365,14 @@ impl Iterator for IndexScan<'_, '_> {
 }
 
 impl<'c> Read<'c> {
+    /// Correct an end cursor once, before using it with `Index::is_past`.
+    pub fn resolve_index_end(&self, index: &Index, order: Order, mut end: Option<Cursor>) -> Result<Option<Cursor>> {
+        if let Some(cursor) = &mut end {
+            cursor.correct_time(self, index, order == Order::Desc)?;
+        }
+        Ok(end)
+    }
+
     /// Rows in `range`, in the index's order (or its reverse), from just after `after`. Like
     /// `scan`, it is a `Walk` and notes a range read pinned on its equal fields.
     pub fn walk<'r>(
@@ -383,7 +422,17 @@ impl<'c> Read<'c> {
                 bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
             }
         }
-        let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        let after = after
+            .map(|cursor| {
+                if cursor.from_wire {
+                    let mut cursor = cursor.clone();
+                    cursor.correct_time(self, index, order == Order::Asc)?;
+                    cursor.resume(index, eq.len())
+                } else {
+                    cursor.resume(index, eq.len())
+                }
+            })
+            .transpose()?;
         Ok(IndexScan {
             read: self,
             table: index.table,
@@ -738,6 +787,63 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revisions, vec![json!(5), json!(4)]);
+    }
+
+    // TS: hub/server/engine/floatDigits.test.ts:173-226.
+    #[test]
+    fn legacy_cursor_bounds_use_the_anchor_or_widen_when_it_is_gone() {
+        let store = Store::open(&temp_db("index-legacy-cursor"), &[16u8; 32]).unwrap();
+        let base = 1_793_892_337_704.0;
+        let entries = [(-0.1, "old"), (0.001, "a"), (0.003, "b"), (0.007, "c"), (0.009, "d"), (0.1, "new")];
+        let ids: Vec<String> = store
+            .write(|w| {
+                entries
+                    .into_iter()
+                    .map(|(offset, name)| {
+                        let id = krnl_core::new_id(Table::Channels);
+                        let doc = obj(json!({"workspaceId": "w", "projectId": "p", "name": name}));
+                        w.insert_moved(Table::Channels, &id, base + offset, doc)?;
+                        Ok(id)
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let index = Index::get(Table::Channels, "by_workspaceId_and_projectId").unwrap();
+        let range = index.eq("workspaceId", "w").eq("projectId", "p");
+        let legacy = |i: usize, saved: f64| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", saved.to_string(), json!(ids[i]).to_string()]).to_string())
+                .unwrap()
+        };
+        let early = legacy(2, base);
+        let late = legacy(3, base + 0.01);
+        let page = |order, after: Option<&Cursor>, end: Option<Cursor>| {
+            store
+                .read(|r| {
+                    let end = r.resolve_index_end(index, order, end)?;
+                    let rows = r
+                        .walk(&range, order, after)?
+                        .take_while(|row| end.as_ref().is_none_or(|end| !index.is_past(row, end, order)))
+                        .visible_take(&anyone(), &all, usize::MAX);
+                    Ok(rows.into_iter().map(|row| row.get()["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(page(Order::Asc, Some(&late), None), ["d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early.clone())), ["old", "a", "b"]);
+        assert_eq!(page(Order::Desc, None, Some(late.clone())), ["new", "d", "c"]);
+
+        store
+            .write(|w| {
+                w.delete(Table::Channels, &ids[2])?;
+                w.delete(Table::Channels, &ids[3])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(page(Order::Asc, Some(&late), None), ["a", "d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["d", "a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early)), ["old", "a", "d"]);
+        assert_eq!(page(Order::Desc, None, Some(late)), ["new", "d", "a"]);
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.
