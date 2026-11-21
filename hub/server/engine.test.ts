@@ -62,8 +62,9 @@ test('overlapping fixtures keep reading their own schemas', async () => {
 test('draining one fixture does not wait for another fixture’s jobs', async () => {
   const first = setup();
   const second = setup();
-  const job = Promise.withResolvers<void>();
-  await first.withIdentity(OWNER).withEngine((root) => { root.background.push(job.promise); });
+  let finishJob!: () => void;
+  const job = new Promise<void>((resolve) => { finishJob = resolve; });
+  await first.withIdentity(OWNER).withEngine((root) => { root.background.push(job); });
   let firstDrained = false;
   let secondDrained = false;
   const drainingFirst = first.finishInProgressScheduledFunctions().then(() => { firstDrained = true; });
@@ -72,7 +73,7 @@ test('draining one fixture does not wait for another fixture’s jobs', async ()
     await expect.poll(() => secondDrained).toBe(true);
     expect(firstDrained).toBe(false);
   } finally {
-    job.resolve();
+    finishJob();
     await Promise.all([drainingFirst, drainingSecond]);
   }
 });
