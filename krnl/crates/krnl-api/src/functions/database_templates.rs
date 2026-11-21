@@ -370,7 +370,7 @@ pub(crate) fn save_template_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value
         let id = str_of(template, "_id");
         w.patch(Table::DatabaseTemplates, id, fields(json!({ "name": name, "values": a.values })))?;
         if let Some(page) = template.get("pageId").and_then(Value::as_str) {
-            w.patch(Table::Docs, page, fields(json!({ "title": name })))?;
+            super::docs::patch_doc_title(w, page, fields(json!({ "title": name })))?;
         }
         return Ok(id.into());
     }

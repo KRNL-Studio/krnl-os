@@ -4,6 +4,7 @@ import { takeVisible } from './lib/scan';
 import type { Doc, Id } from './_generated/dataModel';
 import { databaseFor, ensurePageFor, references } from './databases';
 import { fail, requireMember } from './lib/access';
+import { patchDocTitle } from './docs';
 import { validateValues } from './lib/databaseValues';
 import { liveDocument, initializeDocument } from './prosemirror';
 import { blocksNode } from './lib/document';
@@ -203,7 +204,7 @@ export async function saveTemplateFor(
   if (a.templateId) {
     const template = existing!;
     await ctx.db.patch('databaseTemplates', template._id, { name, values: a.values });
-    if (template.pageId) await ctx.db.patch('docs', template.pageId, { title: name });
+    if (template.pageId) await patchDocTitle(ctx, template.pageId, { title: name });
     return template._id;
   }
   if (rows.length >= 100) fail('bad_request', 'Use at most 100 templates');

@@ -814,7 +814,7 @@ pub(crate) fn update_for(
         if let Some(archived) = archived {
             doc["archived"] = json!(archived);
         }
-        patch(w, Table::Docs, &page_id, doc)?;
+        super::docs::patch_doc_title(w, &page_id, fields(doc))?;
     }
     Ok(row_id.to_owned())
 }
@@ -1031,7 +1031,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         }
         if let Some(page_id) = row.get("pageId").and_then(Value::as_str).filter(|_| input.contains_key(&title_id)) {
             let shown = display_value(values_of(&row).get(&title_id), None);
-            patch(w, Table::Docs, page_id, json!({ "title": shown }))?;
+            super::docs::patch_doc_title(w, page_id, fields(json!({ "title": shown })))?;
         }
         rows_by_id.insert(id.clone(), row);
         ids.push(id);
@@ -2152,12 +2152,11 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         if let Some(page_id) = row.get("pageId").and_then(Value::as_str) {
             let title = title_property(&changed_database);
             let title_id = js_string(Some(field(&title, "id")));
-            patch(
+            super::docs::patch_doc_title(
                 w,
-                Table::Docs,
                 page_id,
-                json!({ "title": display_value(restored_values.get(&title_id), None),
-                        "archived": restored_row.get("archived").cloned().unwrap_or(Value::Null) }),
+                fields(json!({ "title": display_value(restored_values.get(&title_id), None),
+                        "archived": restored_row.get("archived").cloned().unwrap_or(Value::Null) })),
             )?;
         }
         let after = c.get("after").cloned();
