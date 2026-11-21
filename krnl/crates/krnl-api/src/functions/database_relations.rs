@@ -357,17 +357,23 @@ fn edge(
     database_id: &Value,
     add: bool,
 ) -> AppResult<()> {
-    let range = Index::get(Table::DatabaseRelationEdges, "by_sourceId_and_propertyId")?
-        .eq("sourceId", json!(source_id))
-        .eq("propertyId", property_id.clone());
-    let existing = walk_after(w, &range, None, usize::MAX)?
-        .into_iter()
-        .find(|e| e.get("targetId").and_then(Value::as_str) == Some(target_id));
+    use krnl_store::rusqlite::OptionalExtension;
+    let existing: Option<String> = w
+        .conn()
+        .query_row(
+            "select id from databaseRelationEdges indexed by databaseRelationEdges_local_key
+         where ix_sourceId_t = 4 and ix_sourceId_v = ?1 and ix_propertyId_t = 4 and ix_propertyId_v = ?2
+           and ix_targetId_t = 4 and ix_targetId_v = ?3",
+            (source_id, property_id.as_str(), target_id),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
     if add && existing.is_none() {
         let fields = json!({ "sourceId": source_id, "propertyId": property_id, "targetId": target_id, "databaseId": database_id });
         w.project_locally(|w| w.insert(Table::DatabaseRelationEdges, fields.as_object().unwrap().clone()))?;
     } else if let (false, Some(existing)) = (add, existing) {
-        remove_edge(w, existing["_id"].as_str().unwrap_or_default())?;
+        remove_edge(w, &existing)?;
     }
     Ok(())
 }
@@ -387,6 +393,15 @@ pub(crate) fn rebuild_relation_edges(w: &Write, ids: &[String]) -> AppResult<Vec
     let mut rebuild: BTreeSet<String> = neighbours.clone();
     for id in ids {
         rebuild.extend(reconcile_paired_relations(w, id)?);
+        if w.get(Table::DatabaseRows, id)?.is_none() && deleted_relation_target(w, id)? {
+            let incoming = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", id);
+            for edge in walk_after(w, &incoming, None, usize::MAX)? {
+                let source = edge["sourceId"].as_str().unwrap_or_default();
+                let property = edge["propertyId"].as_str().unwrap_or_default();
+                set_pair_presence(w, source, property, id, false)?;
+                rebuild.insert(source.to_owned());
+            }
+        }
     }
     for id in &rebuild {
         neighbours.insert(id.to_owned());
@@ -410,10 +425,14 @@ pub(crate) fn rebuild_relation_edges(w: &Write, ids: &[String]) -> AppResult<Vec
                 let Some(name) = property_id.as_str() else { continue };
                 for target in list(cell(row, property_id)) {
                     if let Some(target) = normalize(Table::DatabaseRows, target) {
-                        if w.get(Table::DatabaseRows, target)?.is_some_and(|dest| {
-                            dest.get("workspaceId").is_some_and(|ws| Some(ws) != row.get("workspaceId"))
+                        if let Some(dest) = w.get(Table::DatabaseRows, target)? {
+                            if dest.get("workspaceId").is_some_and(|ws| Some(ws) != row.get("workspaceId"))
                                 || dest.get("databaseId") != relation_setting(property, "databaseId")
-                        }) {
+                            {
+                                continue;
+                            }
+                        } else if deleted_relation_target(w, target)? {
+                            set_pair_presence(w, id, name, target, false)?;
                             continue;
                         }
                         neighbours.insert(target.to_owned());
@@ -438,6 +457,11 @@ pub(crate) fn rebuild_relation_edges(w: &Write, ids: &[String]) -> AppResult<Vec
     }
     neighbours.remove("");
     Ok(neighbours.into_iter().collect())
+}
+
+fn deleted_relation_target(w: &Write, target: &str) -> AppResult<bool> {
+    let row = krnl_core::sync_types::TypedRowId::new(Table::DatabaseRows, target.to_owned())?;
+    Ok(matches!(w.sync_row_state_v2(&row)?, krnl_store::sync_rebuild::SyncRowStateV2::Tombstoned(_)))
 }
 
 /// A two-way edge follows the newest accepted cell involved. Both reciprocal
@@ -499,6 +523,13 @@ fn reconcile_paired_relations(w: &Write, source: &str) -> AppResult<Vec<String>>
                 std::cmp::Ordering::Less => right_has,
                 std::cmp::Ordering::Equal => left_has || right_has,
             };
+            // A full accepted cell is the endpoint's deterministic capacity
+            // boundary. A reciprocal write cannot displace one of its slots.
+            let present = present
+                && (left_has || list(left.1.as_ref()).len() < 200)
+                && (right_has || list(right.1.as_ref()).len() < 200)
+                && pair_has_room(w, source, name, &target)?
+                && pair_has_room(w, &target, right_name, source)?;
             if set_pair_presence(w, source, name, &target, present)? {
                 changed.insert(source.to_owned());
             }
@@ -530,6 +561,13 @@ fn paired_cell(w: &Write, id: &str, property: &str) -> AppResult<(Option<Relatio
         _ => None,
     };
     Ok((Some((operation.operation.kind, operation.operation.hlc, operation.identity)), value))
+}
+
+fn pair_has_room(w: &Write, row: &str, property: &str, target: &str) -> AppResult<bool> {
+    Ok(w.get(Table::DatabaseRows, row)?.is_some_and(|row| {
+        let current = list(row.get("values").and_then(|v| v.get(property)));
+        current.len() < 200 || current.iter().any(|entry| entry.as_str() == Some(target))
+    }))
 }
 
 fn set_pair_presence(w: &Write, id: &str, property: &str, target: &str, present: bool) -> AppResult<bool> {
@@ -1404,4 +1442,79 @@ fn paired_relation_projection_applies_the_latest_accepted_cell_to_both_direction
     rebuild(&target);
     assert_eq!(get(&source, "forward"), json!([]));
     assert_eq!(store.read(|r| r.count(Table::DatabaseRelationEdges, &[])).unwrap(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn tombstoned_target_is_removed_from_the_surviving_cell_and_reverse_index() {
+    use crate::functions::{fields, world::World};
+    let world = World::new("relation-target-tombstone");
+    world
+        .app
+        .store
+        .write(|w| {
+            w.enable_sync_capture_v2([11; 32])?;
+            let db = w.insert(Table::Databases, fields(json!({"workspaceId":world.ws})))?;
+            w.patch(
+                Table::Databases,
+                &db,
+                fields(json!({"properties":[
+                    {"id":"rel","type":"relation","settings":{"relation":{"databaseId":db}}}
+                ]})),
+            )?;
+            let mk_row = |values| {
+                w.insert(Table::DatabaseRows, fields(json!({"workspaceId":world.ws,"databaseId":db,"values":values})))
+            };
+            let target = mk_row(json!({}))?;
+            let source = mk_row(json!({"rel":[target]}))?;
+            rebuild_relation_edges(w, std::slice::from_ref(&source))?;
+            assert_eq!(w.count(Table::DatabaseRelationEdges, &[("targetId", json!(target))])?, 1);
+            w.delete(Table::DatabaseRows, &target)?;
+            rebuild_relation_edges(w, std::slice::from_ref(&target))?;
+            assert_eq!(w.get(Table::DatabaseRows, &source)?.unwrap()["values"]["rel"], json!([]));
+            assert_eq!(w.count(Table::DatabaseRelationEdges, &[("targetId", json!(target))])?, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn reciprocal_replay_respects_a_full_accepted_cell_in_either_order() {
+    use crate::functions::{fields, world::World};
+    for backwards in [false, true] {
+        let world = World::new("relation-capacity");
+        world
+            .app
+            .store
+            .write(|w| {
+                w.enable_sync_capture_v2([13; 32])?;
+                let db = w.insert(Table::Databases, fields(json!({"workspaceId":world.ws})))?;
+                w.patch(Table::Databases, &db, fields(json!({"properties":[
+                {"id":"forward","type":"relation","settings":{"relation":{"databaseId":db,"pairedPropertyId":"back"}}},
+                {"id":"back","type":"relation","settings":{"relation":{"databaseId":db,"pairedPropertyId":"forward"}}}
+            ]})))?;
+                let row = |values| {
+                    w.insert(
+                        Table::DatabaseRows,
+                        fields(json!({
+                            "workspaceId":world.ws,"databaseId":db,"values":values
+                        })),
+                    )
+                };
+                let kept = (0..200).map(|_| row(json!({}))).collect::<anyhow::Result<Vec<_>>>()?;
+                let source = row(json!({"forward":kept}))?;
+                let losing = row(json!({"back":[source]}))?;
+                let order = if backwards { [&losing, &source] } else { [&source, &losing] };
+                for id in order {
+                    rebuild_relation_edges(w, std::slice::from_ref(id))?;
+                }
+                let forward = &w.get(Table::DatabaseRows, &source)?.unwrap()["values"]["forward"];
+                assert_eq!(forward.as_array().unwrap().len(), 200);
+                assert!(!forward.as_array().unwrap().contains(&json!(losing)));
+                assert_eq!(w.get(Table::DatabaseRows, &losing)?.unwrap()["values"]["back"], json!([]));
+                Ok(())
+            })
+            .unwrap();
+    }
 }

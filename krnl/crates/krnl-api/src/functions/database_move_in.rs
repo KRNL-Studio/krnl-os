@@ -121,7 +121,6 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
                 }
             }
         }
-        rebuild_kept_edges(w, &id)?;
         if looked >= BATCH {
             crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
             return Ok(Value::Null);
@@ -129,12 +128,20 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     }
     kept_forms(w)?;
     // Every database has moved in that can, so a formula that reads another's clock finds it.
-    let noted = kept(w, "select id, created, doc from importedRows where tbl = ?1 order by id", params![TIME_REFRESH])?;
-    for (id, _, _) in noted {
+    let noted = kept(
+        w,
+        "select id, created, doc from importedRows where tbl = ?1 order by id limit ?2",
+        params![TIME_REFRESH, BATCH + 1],
+    )?;
+    let more = noted.len() > BATCH;
+    for (id, _, progress) in noted.into_iter().take(BATCH) {
         // A round that cannot start (a formula that does not read) holds up no other.
         match w.get(Table::Databases, &id)? {
             Some(database) => {
-                rebuild_kept_edges(w, &id)?;
+                if rebuild_kept_edges(w, &id, &database, &progress)? {
+                    crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
+                    return Ok(Value::Null);
+                }
                 if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
                     tracing::warn!(id, ?error, "Could not start a moved database's clock round");
                 }
@@ -144,6 +151,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         w.conn()
             .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, TIME_REFRESH])
             .map_err(anyhow::Error::from)?;
+    }
+    if more {
+        crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
     }
     Ok(Value::Null)
 }
@@ -286,36 +296,47 @@ fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64
     Ok(rows.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
 }
 
-fn rebuild_kept_edges(w: &Write, database_id: &str) -> AppResult<()> {
-    if kept_origin(w, Table::Databases, database_id)?.is_none() {
-        return Ok(());
+/// The time-refresh note also checkpoints relation-index backfill after promotion.
+fn rebuild_kept_edges(w: &Write, database_id: &str, database: &Doc, progress: &str) -> AppResult<bool> {
+    if kept_origin(w, Table::Databases, database_id)?.is_none()
+        || !database
+            .get("properties")
+            .and_then(Value::as_array)
+            .is_some_and(|properties| properties.iter().any(|property| property["type"] == "relation"))
+    {
+        return Ok(false);
     }
-    let rows = {
-        let mut stmt = w
-            .conn()
-            .prepare_cached("select id from databaseRows where ix_databaseId_t = 4 and ix_databaseId_v = ?1")
-            .map_err(anyhow::Error::from)?;
-        let ids = stmt.query_map([database_id], |r| r.get(0)).map_err(anyhow::Error::from)?;
-        ids.collect::<Result<Vec<String>, _>>().map_err(anyhow::Error::from)?
-    };
-    super::database_relations::rebuild_relation_edges(w, &rows)?;
-    // The standalone importer keeps its legacy edge row IDs, but the native
-    // relation index now owns their materialized state.
-    w.conn()
-        .execute(
-            "delete from ops where tbl = ?1 and id in (
-            select id from databaseRelationEdges where doc ->> '$.databaseId' = ?2
-            union select id from ops where tbl = ?1 and field = 'databaseId' and value = json_quote(?2)
-         )",
-            params![Table::DatabaseRelationEdges.number(), database_id],
+    let progress: Value = serde_json::from_str(progress).map_err(anyhow::Error::from)?;
+    let after = progress["edgeAfter"].as_str().unwrap_or_default();
+    // IDs are stable during the rebuild. The note commits before the next job can run.
+    let mut scan = w
+        .conn()
+        .prepare_cached(
+            "select id from databaseRows where ix_databaseId_t = 4 and ix_databaseId_v = ?1
+         and (created, id) > (?2, ?3) order by created, id limit ?4",
         )
         .map_err(anyhow::Error::from)?;
-    w.conn().execute(
-        "delete from importedRows where tbl = 'databaseRelationEdges' and json_valid(doc)
-         and doc ->> '$.databaseId' = ?1 and id in (select id from sync_import_rows_v2 where tbl = 'databaseRelationEdges')",
-        [database_id],
-    ).map_err(anyhow::Error::from)?;
-    Ok(())
+    let created = progress["edgeCreated"].as_f64().unwrap_or(f64::MIN);
+    let rows = scan
+        .query_map((database_id, created, after, BATCH + 1), |r| r.get::<_, String>(0))
+        .map_err(anyhow::Error::from)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(anyhow::Error::from)?;
+    let page = &rows[..rows.len().min(BATCH)];
+    super::database_relations::rebuild_relation_edges(w, page)?;
+    if rows.len() <= BATCH {
+        return Ok(false);
+    }
+    let last = page.last().expect("full relation page");
+    let doc = w.get(Table::DatabaseRows, last)?.expect("backfill row still present");
+    let progress = json!({"edgeAfter":last,"edgeCreated":doc["_creationTime"]});
+    w.conn()
+        .execute(
+            "update importedRows set doc = ?2 where id = ?1 and tbl = ?3",
+            params![database_id, progress.to_string(), TIME_REFRESH],
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(true)
 }
 
 /// Read the immutable provenance committed with the archive. Older kept rows have
@@ -495,4 +516,65 @@ fn a_verified_kept_row_uses_the_same_baseline_when_a_remote_clear_arrives_first(
     };
     assert_eq!(read(&a), json!({"keep":1,"user":2}));
     assert_eq!(read(&b), read(&a));
+}
+
+#[cfg(test)]
+#[test]
+fn verified_relation_backfill_persists_a_bounded_cursor() {
+    use crate::functions::{fields, world::World};
+
+    let world = World::new("verified-edges-page");
+    let (database, target) = world
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute_batch(
+                "create table sync_import_archives_v2 (workspace text, digest blob, plan integer);
+             create table sync_import_rows_v2 (tbl text, id text, workspace text);",
+            )?;
+            w.conn()
+                .execute("insert into sync_import_archives_v2 values ('archive', ?1, 2)", [[8u8; 32].as_slice()])?;
+            let db = w.insert(Table::Databases, fields(json!({"workspaceId":world.ws})))?;
+            w.patch(
+                Table::Databases,
+                &db,
+                fields(json!({"properties":[
+                    {"id":"rel","type":"relation","settings":{"relation":{"databaseId":db}}}
+                ]})),
+            )?;
+            w.conn().execute("insert into sync_import_rows_v2 values ('databases', ?1, 'archive')", [&db])?;
+            w.conn().execute(
+                "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,?2,0,'{}',?3)",
+                (&db, TIME_REFRESH, &world.ws),
+            )?;
+            let target = krnl_core::new_id(Table::DatabaseRows);
+            for _ in 0..(BATCH + 1) {
+                w.insert(
+                    Table::DatabaseRows,
+                    fields(json!({
+                        "workspaceId":world.ws,"databaseId":db,"values":{"rel":[target]}
+                    })),
+                )?;
+            }
+            let database = w.get(Table::Databases, &db)?.unwrap();
+            assert!(rebuild_kept_edges(w, &db, &database, "{}")?);
+            assert_eq!(w.count(Table::DatabaseRelationEdges, &[])?, BATCH as u64);
+            Ok((db, target))
+        })
+        .unwrap();
+    world
+        .app
+        .store
+        .write(|w| {
+            let progress: String = w.conn().query_row(
+                "select doc from importedRows where id = ?1 and tbl = ?2",
+                (&database, TIME_REFRESH),
+                |row| row.get(0),
+            )?;
+            let db = w.get(Table::Databases, &database)?.unwrap();
+            assert!(!rebuild_kept_edges(w, &database, &db, &progress)?);
+            assert_eq!(w.count(Table::DatabaseRelationEdges, &[("targetId", json!(target))])?, (BATCH + 1) as u64);
+            Ok(())
+        })
+        .unwrap();
 }

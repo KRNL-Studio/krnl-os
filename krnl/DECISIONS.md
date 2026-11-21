@@ -4,6 +4,17 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: kept database relation indexes rebuild in pages
+
+Decided for KOB-423 and KOB-509. The encrypted `databases.timeRefresh` note carries
+the last relation-backfill row's creation time and ID. A verified database with
+relation properties advances that cursor in batches of 200 rows. Its clock work
+is scheduled after the last relation page.
+
+A confirmed target tombstone removes the stale source cell entry and reverse edge.
+A full accepted relation cell establishes the available slots for reciprocal replay.
+An unresolved typed target keeps its reverse index entry so arrival can wake the source.
+
 ## 21 Nov 2026: verified import plan 2 recognizes the archive's link namespace
 
 Decided for KOB-398, KOB-399 and KOB-510. Native treats supersession and archive-group
