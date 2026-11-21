@@ -299,33 +299,38 @@ fn a_summon_records_the_root_and_later_mentions_wait_for_it() {
 // TS: hub/convex/agentRuns.test.ts:137 (a mention finds a legacy summon).
 #[test]
 fn a_legacy_thread_in_a_prompt_is_found_past_unrelated_queued_runs() {
-    let x = Runs::new("hooks-legacy-thread");
-    let scout = x.w.member(&x.s, SCOUT);
-    let root = x.send(json!({ "channelId": x.general, "body": "Launch notes" }));
-    let legacy =
-        x.w.app
-            .store
-            .write(|w| {
-                let insert =
-                    |prompt: String| {
-                        w.insert(Table::Runs, crate::functions::fields(json!({
-            "workspaceId": x.s.ws, "agentId": scout, "requestedBy": x.s.owner, "channelId": x.general,
-            "status": "queued", "expiresAt": crate::functions::now_ms() + 60_000.0, "prompt": prompt,
-        })))
+    for with_channel in [true, false] {
+        let x = Runs::new("hooks-legacy-thread");
+        let scout = x.w.member(&x.s, SCOUT);
+        let root = x.send(json!({ "channelId": x.general, "body": "Launch notes" }));
+        let legacy =
+            x.w.app
+                .store
+                .write(|w| {
+                    let insert = |prompt: String| {
+                        let mut run = crate::functions::fields(json!({
+                            "workspaceId": x.s.ws, "agentId": scout, "requestedBy": x.s.owner,
+                            "status": "queued", "expiresAt": crate::functions::now_ms() + 60_000.0, "prompt": prompt,
+                        }));
+                        if with_channel {
+                            run.insert("channelId".into(), json!(x.general));
+                        }
+                        w.insert(Table::Runs, run)
                     };
-                for n in 0..51 {
-                    insert(format!("Unrelated request {n}"))?;
-                }
-                let id = insert(format!("Reply in thread {root}"))?;
-                for n in 0..51 {
-                    insert(format!("Other request {n}"))?;
-                }
-                Ok(id)
-            })
-            .unwrap();
-    x.send(json!({ "channelId": x.general, "parentId": root, "body": format!("<@{scout}> send a summary too") }));
-    let follow_up = x.runs_of(&scout).into_iter().find(|r| r.get("threadId") == Some(&json!(root))).unwrap();
-    assert_eq!(follow_up["afterRunId"], legacy);
+                    for n in 0..51 {
+                        insert(format!("Unrelated request {n}"))?;
+                    }
+                    let id = insert(format!("Reply in thread {root}"))?;
+                    for n in 0..51 {
+                        insert(format!("Other request {n}"))?;
+                    }
+                    Ok(id)
+                })
+                .unwrap();
+        x.send(json!({ "channelId": x.general, "parentId": root, "body": format!("<@{scout}> send a summary too") }));
+        let follow_up = x.runs_of(&scout).into_iter().find(|r| r.get("threadId") == Some(&json!(root))).unwrap();
+        assert_eq!(follow_up["afterRunId"], legacy);
+    }
 }
 
 // TS: hub/convex/runLimits.test.ts:42 (the mention)

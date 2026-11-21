@@ -37,7 +37,7 @@ export const deviceFull = (label: string, limit: number) =>
   `Agents on ${label} have started ${limit} ${limit === 1 ? 'run' : 'runs'} in the last 24 hours, the most its owner allows them. ${CONTINUE}`;
 
 type Chain =
-  | { depth: number; threadId?: Id<'messages'>; parentRunId?: Id<'runs'>; chainRootId?: Id<'runs'>; requesterKeyId?: Id<'apiKeys'> }
+  | { depth: number; threadId?: Id<'messages'>; threadQuotaId?: Id<'messages'>; parentRunId?: Id<'runs'>; chainRootId?: Id<'runs'>; requesterKeyId?: Id<'apiKeys'> }
   | { error: { code: string; message: string } };
 
 /** Where a run starts in a chain of agents, or why it may not. */
@@ -45,26 +45,42 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
   if (by.kind !== 'agent') return { depth: 0, threadId: a.threadId };
   const parent = sealedRun(ctx, by);
   const depth = (parent?.depth ?? 0) + 1;
-  // A hand-off made with summon from a run stays in its parent's thread, so the backstop still counts it.
   const threadId = a.threadId ?? parent?.threadId;
+  // A hand-off can report in another conversation, while the parent's thread keeps the charge.
+  const quota = parent?.threadQuotaId ?? parent?.threadId ?? threadId;
+  const threadQuotaId = quota === threadId ? undefined : quota;
   if (depth > MAX_HANDOFFS) return { error: { code: 'forbidden', message: HANDED_OFF } };
   const chainRootId = parent ? (parent.chainRootId ?? parent._id) : undefined;
   const inChain = chainRootId ? ctx.db.query('runs').withIndex('by_chainRootId', (q) => q.eq('chainRootId', chainRootId)) : null;
   if (inChain && (await inChain.filter((q) => q.gt(q.field('depth'), 0)).take(CHAIN_RUNS_MAX)).length >= CHAIN_RUNS_MAX) return { error: { code: 'rate_limited', message: CHAIN_FULL } };
   const since = Date.now() - DAY;
-  const started = threadId
-    ? ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', threadId).gt('_creationTime', since))
-    : a.issueId
-      ? ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', a.issueId).gt('_creationTime', since))
-      : null;
-  if (started && (await started.filter((q) => q.gt(q.field('depth'), 0)).take(THREAD_RUNS_MAX)).length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  if (quota) {
+    const { rows: forwarded } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_threadQuotaId', (q) => q.eq('threadQuotaId', quota).gt('_creationTime', since)),
+      THREAD_RUNS_MAX, (run) => (run.depth ?? 0) > 0,
+    );
+    const remaining = THREAD_RUNS_MAX - forwarded.length;
+    if (remaining === 0) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+    const { rows: here } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', quota).gt('_creationTime', since)),
+      remaining, (run) => run.threadQuotaId === undefined && (run.depth ?? 0) > 0,
+    );
+    if (here.length >= remaining) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  } else if (a.issueId) {
+    const issueId = a.issueId;
+    const { rows } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', issueId).gt('_creationTime', since)),
+      THREAD_RUNS_MAX, (run) => (run.depth ?? 0) > 0,
+    );
+    if (rows.length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  }
   // An agent with no device is refused below (starterFor), so there is always a key to count against.
   const device = await deviceFor(ctx, by);
   if (device) {
     const cap = await agentRunsOn(ctx, device.key);
     if (cap.used >= cap.limit) return { error: { code: 'rate_limited', message: deviceFull(device.key.label, cap.limit) } };
   }
-  return { depth, threadId, parentRunId: parent?._id, chainRootId, requesterKeyId: device?.key._id };
+  return { depth, threadId, threadQuotaId, parentRunId: parent?._id, chainRootId, requesterKeyId: device?.key._id };
 }
 
 /** The fixed words in front of every summoned request: who asked, about what, and how to report back.
@@ -206,7 +222,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     const r = join.run;
     if (r.requestedBy === by._id && r.starterId === starter._id && r.deviceKeyId === device.key._id &&
         r.projectId === projectId && r.issueId === a.issueId && r.channelId === channelId &&
-        r.threadId === chain.threadId && r.parentRunId === chain.parentRunId && r.requesterKeyId === chain.requesterKeyId &&
+        r.threadId === chain.threadId && r.threadQuotaId === chain.threadQuotaId && r.parentRunId === chain.parentRunId && r.requesterKeyId === chain.requesterKeyId &&
         r.conversation === session?.conversation && r.audience === session?.audience) {
       if (join.prompt !== r.prompt) await ctx.db.patch('runs', r._id, { prompt: join.prompt });
       return r._id;
@@ -240,6 +256,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
+    threadQuotaId: chain.threadQuotaId,
     chainRootId: chain.chainRootId,
     requesterKeyId: chain.requesterKeyId,
     ...(session ? { conversation: session.conversation, audience: session.audience } : {}),
@@ -491,7 +508,7 @@ export const list = query({
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.
       // So do who a run's session is for, and where on the device it lives.
-      const { tokenHash: _t, releaseHash: _r, heldOn: _h, audience: _a, resume, ...shown } = run;
+      const { tokenHash: _t, releaseHash: _r, heldOn: _h, audience: _a, threadQuotaId: _q, resume, ...shown } = run;
       out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone', resumed: !!resume });
     }
     return out.sort((a, b) => b.run._creationTime - a.run._creationTime);

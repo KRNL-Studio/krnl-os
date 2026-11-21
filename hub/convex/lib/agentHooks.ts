@@ -104,7 +104,7 @@ export async function onAgentAddressed(
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
   const issueIds = a.batch ? a.batch.map((i) => i._id) : a.issueId ? [a.issueId] : [];
   const ac = access(ctx, a.by);
-  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id }, (r) => ac.runVisible(r));
+  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channel: a.channel }, (r) => ac.runVisible(r));
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
   const newest = (status: Doc<'runs'>['status']) =>
     live.filter((r) => r.status === status).sort((x, y) => (comesBefore(x, y) ? 1 : -1))[0] as Doc<'runs'> | undefined;
@@ -151,7 +151,7 @@ const JOINED_MAX = 40_000;
 async function conversationRuns(
   ctx: MutationCtx,
   agentId: Id<'members'>,
-  c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channelId?: Id<'channels'> },
+  c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channel?: Doc<'channels'> },
   visible: (r: Doc<'runs'>) => Promise<boolean>,
 ) {
   const found = new Map<Id<'runs'>, Doc<'runs'>>();
@@ -174,13 +174,24 @@ async function conversationRuns(
     for (const status of ['queued', 'running'] as const) {
       const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId_and_agentId_and_status', (q) => q.eq('threadId', rootId).eq('agentId', agentId).eq('status', status)).order('desc'), 50, visible, 500);
       for (const r of rows) found.set(r._id, r);
-      // Older summon runs carry only the channel and mention the thread in their prompt.
-      const named = await takeVisible(
-        ctx.db.query('runs').withIndex('by_channelId_and_agentId_and_status_and_threadId', (q) => q.eq('channelId', c.channelId).eq('agentId', agentId).eq('status', status).eq('threadId', undefined)).order('desc'),
-        50,
-        async (r) => r.prompt.includes(rootId) && await visible(r),
-      );
-      for (const r of named.rows) found.set(r._id, r);
+      // A legacy summon can name a thread in its prompt without recording the channel or thread.
+      const channel = c.channel;
+      for (const channelId of channel ? [channel._id, undefined] : [undefined]) {
+        const named = await takeVisible(
+          ctx.db.query('runs').withIndex('by_channelId_and_agentId_and_status_and_threadId', (q) => q.eq('channelId', channelId).eq('agentId', agentId).eq('status', status).eq('threadId', undefined)).order('desc'),
+          50,
+          async (r) => {
+            if (!r.prompt.includes(rootId) || !(await visible(r))) return false;
+            if (channelId || !channel) return true;
+            // A prompt alone cannot associate a run with another workspace or an inaccessible channel.
+            if (r.workspaceId !== channel.workspaceId || (r.projectId && r.projectId !== channel.projectId)) return false;
+            const requester = await ctx.db.get('members', r.requestedBy);
+            return !!requester && !requester.removed && requester.workspaceId === channel.workspaceId
+              && await access(ctx, requester).can(channel, 'chat', 'view');
+          },
+        );
+        for (const r of named.rows) found.set(r._id, r);
+      }
     }
   }
   return [...found.values()];

@@ -134,11 +134,11 @@ test('summon records its reply thread and mentions find it past older queued run
   expect((await w.runsOf(w.ids.scout)).find((r) => r.afterRunId === started.result.run)).toMatchObject({ threadId: root });
 });
 
-test('a mention finds a legacy summon whose prompt names the thread', async () => {
+test.each([true, false])('a mention finds a legacy summon with recorded channel %s', async (hasChannel) => {
   const w = await world();
   const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Launch notes' });
   const legacy = await w.t.run(async (ctx) => {
-    const r = { workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, channelId: w.general, status: 'queued' as const, expiresAt: Date.now() + 60_000 };
+    const r = { workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, channelId: hasChannel ? w.general : undefined, status: 'queued' as const, expiresAt: Date.now() + 60_000 };
     for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Unrelated request ${n}` });
     const id = await ctx.db.insert('runs', { ...r, prompt: `Reply in thread ${root}` });
     for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Other request ${n}` });
@@ -256,4 +256,24 @@ test('queue maintenance checks a legacy requeue whose original job already ran',
   await w.t.mutation(internal.runs.repairLegacyQueue, {});
   expect(await w.runOf(runId)).toMatchObject({ status: 'failed', tail: expect.stringContaining('has not been heard from') });
   expect((await w.inbox()).map((entry) => entry.n.title)).toContain('claude-code@mac did not start');
+});
+
+test('a sealed hand-off uses its parent thread quota when given another thread', async () => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.ids.lead}> work here` });
+  const other = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Other conversation' });
+  const parent = (await w.lastRun(w.ids.lead))!;
+  const token = await w.claim(parent._id);
+  await w.t.run(async (ctx) => {
+    for (let i = 0; i < 9; i++) await ctx.db.insert('runs', {
+      workspaceId: w.ws, agentId: w.ids.codex, requestedBy: w.ids.lead, threadId: root,
+      depth: 1, prompt: 'Earlier hand-off', status: 'done', expiresAt: Date.now() + 60_000,
+    });
+  });
+  expect(await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'Please help', thread: other })).toMatchObject({ status: 200 });
+  expect(await w.lastRun(w.ids.scout)).toMatchObject({ threadId: other, threadQuotaId: root });
+  expect(await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'One more', thread: other })).toMatchObject({
+    status: 429, error: { code: 'rate_limited', message: expect.stringContaining('10 runs here') },
+  });
+  expect(await w.runsOf(w.ids.scout)).toHaveLength(1);
 });

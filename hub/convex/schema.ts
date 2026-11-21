@@ -1349,6 +1349,7 @@ export default defineSchema({
     parentRunId: v.optional(v.id('runs')),
     depth: v.optional(v.number()),
     threadId: v.optional(v.id('messages')),
+    threadQuotaId: v.optional(v.id('messages')), // the inherited quota when a hand-off reports elsewhere
     // The run a person (or a long-lived agent session) started the chain with: this run's own id
     // when it started one. Absent on runs from before chains were counted.
     chainRootId: v.optional(v.id('runs')),
@@ -1408,6 +1409,7 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
+    .index('by_threadQuotaId', ['threadQuotaId'])
     .index('by_threadId_and_agentId_and_status', ['threadId', 'agentId', 'status'])
     .index('by_channelId_and_agentId_and_status_and_threadId', ['channelId', 'agentId', 'status', 'threadId'])
     .index('by_chainRootId', ['chainRootId'])

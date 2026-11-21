@@ -190,7 +190,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     };
     let channel_id = a.channel.map(id);
     let ac = access(ctx, w, by);
-    let live = conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id, |r| ac.run_visible(r))?;
+    let live = conversation_runs(ctx, w, id(agent), &issue_ids, a.root_id, a.channel, |r| ac.run_visible(r))?;
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
     // order.
     let newest = |status: &str| {
@@ -366,11 +366,12 @@ fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
 /// batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed.
 // TS: hub/convex/lib/agentHooks.ts:156
 fn conversation_runs(
+    ctx: &Ctx,
     w: &Write,
     agent_id: &str,
     issue_ids: &[&str],
     root_id: Option<&str>,
-    channel_id: Option<&str>,
+    channel: Option<&Doc>,
     visible: impl Fn(&Doc) -> AppResult<bool>,
 ) -> AppResult<Vec<Doc>> {
     let viewer = anyone();
@@ -425,16 +426,42 @@ fn conversation_runs(
             let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
             let (rows, _) = take_visible(walk, &viewer, 50, &keep, Some(500));
             rows.into_iter().for_each(|r| add(r.into_inner()));
-            // Older summon runs carry only the channel and mention the thread in their prompt.
-            let range = Index::get(Table::Runs, "by_channelId_and_agentId_and_status_and_threadId")?
-                .eq("channelId", json!(channel_id))
-                .eq("agentId", agent_id)
-                .eq("status", status)
-                .eq("threadId", Value::Null);
-            let named = |v: &Viewer, r: &Doc| str_of(r, "prompt").contains(root_id) && keep(v, r);
-            let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
-            let (rows, _) = take_visible(walk, &viewer, 50, &named, None);
-            rows.into_iter().for_each(|r| add(r.into_inner()));
+            // A legacy summon can name a thread in its prompt without recording the channel or thread.
+            for channel_id in channel.map(id).map(Some).into_iter().chain([None]) {
+                let range = Index::get(Table::Runs, "by_channelId_and_agentId_and_status_and_threadId")?
+                    .eq("channelId", json!(channel_id))
+                    .eq("agentId", agent_id)
+                    .eq("status", status)
+                    .eq("threadId", Value::Null);
+                let named = |v: &Viewer, r: &Doc| {
+                    if !str_of(r, "prompt").contains(root_id) || !keep(v, r) {
+                        return false;
+                    }
+                    let Some(channel) = channel.filter(|_| channel_id.is_none()) else { return true };
+                    let visible = || -> AppResult<bool> {
+                        let workspace = str_of(channel, "workspaceId");
+                        if str_of(r, "workspaceId") != workspace
+                            || text(r, "projectId").is_some_and(|p| text(channel, "projectId") != Some(p))
+                        {
+                            return Ok(false);
+                        }
+                        let requester = w.get(Table::Members, str_of(r, "requestedBy"))?;
+                        match requester {
+                            Some(by) if !truthy(by.get("removed")) && str_of(&by, "workspaceId") == workspace => {
+                                access(ctx, w, &by).can(&Place::of(channel), Feature::Chat, Level::View)
+                            }
+                            _ => Ok(false),
+                        }
+                    };
+                    visible().unwrap_or_else(|e| {
+                        failed.borrow_mut().get_or_insert(e);
+                        false
+                    })
+                };
+                let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+                let (rows, _) = take_visible(walk, &viewer, 50, &named, None);
+                rows.into_iter().for_each(|r| add(r.into_inner()));
+            }
         }
     }
     failed.into_inner().map_or(Ok(found), Err)

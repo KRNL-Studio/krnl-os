@@ -52,6 +52,13 @@ pub(super) static SCHEMA: Schema = Schema {
                 "ix_threadId_t, ix_threadId_v, created, id);",
             ),
         },
+        Migration {
+            name: "runs/004-thread-quota-index",
+            sql: concat!(
+                key!("runs", "threadQuotaId"),
+                "create index runs_by_threadQuotaId on runs (ix_threadQuotaId_t, ix_threadQuotaId_v, created, id);",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
@@ -59,6 +66,7 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Runs, "by_deviceKeyId_and_status", &["deviceKeyId", "status"]),
         Index::new(Table::Runs, "by_issueId", &["issueId"]),
         Index::new(Table::Runs, "by_threadId", &["threadId"]),
+        Index::new(Table::Runs, "by_threadQuotaId", &["threadQuotaId"]),
         Index::new(Table::Runs, "by_threadId_and_agentId_and_status", &["threadId", "agentId", "status"]),
         Index::new(
             Table::Runs,

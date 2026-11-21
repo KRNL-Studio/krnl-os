@@ -149,6 +149,7 @@ fn issue_key(project: &Doc, issue: &Doc) -> String {
 struct Chain {
     depth: f64,
     thread_id: Option<String>,
+    thread_quota_id: Option<String>,
     parent_run_id: Option<String>,
     chain_root_id: Option<String>,
     requester_key_id: Option<String>,
@@ -183,6 +184,7 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
         let chain = Chain {
             depth: 0.0,
             thread_id: a.thread_id.clone(),
+            thread_quota_id: None,
             parent_run_id: None,
             chain_root_id: None,
             requester_key_id: None,
@@ -191,9 +193,11 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
     }
     let parent = sealed_run(ctx, by);
     let depth = parent.as_ref().and_then(|p| given(p, "depth")).and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
-    // A hand-off made with summon from a run stays in its parent's thread, so the backstop still counts it.
-    let thread_id =
-        a.thread_id.clone().or_else(|| parent.as_ref().and_then(|p| given(p, "threadId")).and_then(as_string));
+    let parent_thread = parent.as_ref().and_then(|p| text(p, "threadId"));
+    let thread_id = a.thread_id.clone().or_else(|| parent_thread.map(str::to_owned));
+    // A hand-off can report in another conversation, while the parent's thread keeps the charge.
+    let quota = parent.as_ref().and_then(|p| text(p, "threadQuotaId")).or(parent_thread).or(thread_id.as_deref());
+    let thread_quota_id = quota.filter(|thread| Some(*thread) != thread_id.as_deref()).map(str::to_owned);
     if depth > MAX_HANDOFFS {
         return Ok(Err(Refused::new("forbidden", HANDED_OFF)));
     }
@@ -206,16 +210,23 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
         }
     }
     let since = now_ms() - DAY;
-    let started = match (thread_id.as_deref().filter(|t| !t.is_empty()), a.issue_id.as_deref()) {
-        (Some(thread), _) => Some(index(Table::Runs, "by_threadId")?.eq("threadId", thread)),
-        (None, Some(issue)) => Some(index(Table::Runs, "by_issueId")?.eq("issueId", issue)),
-        (None, None) => None,
+    let recent_count = |range: IndexRange, limit, keep: &dyn Fn(&Doc) -> bool| -> AppResult<usize> {
+        let recent = r
+            .walk(&range, Order::Desc, None)?
+            .take_while(|run| created(run) > since)
+            .filter(|run| handed_on(run) && keep(run));
+        Ok(rows_of(recent, limit).len())
     };
-    if let Some(range) = started {
-        // `.gt('_creationTime', since)`: walked newest first, to the first run older than that. Only the
-        // count is used, which is the same either way.
-        let recent = r.walk(&range, Order::Desc, None)?.take_while(|run| created(run) > since).filter(handed_on);
-        if rows_of(recent, THREAD_RUNS_MAX).len() >= THREAD_RUNS_MAX {
+    if let Some(quota) = quota {
+        let forwarded = index(Table::Runs, "by_threadQuotaId")?.eq("threadQuotaId", quota);
+        let remaining = THREAD_RUNS_MAX - recent_count(forwarded, THREAD_RUNS_MAX, &|_| true)?;
+        let here = index(Table::Runs, "by_threadId")?.eq("threadId", quota);
+        if remaining == 0 || recent_count(here, remaining, &|run| !run.contains_key("threadQuotaId"))? >= remaining {
+            return Ok(Err(Refused::new("rate_limited", THREAD_FULL)));
+        }
+    } else if let Some(issue) = a.issue_id.as_deref() {
+        let about = index(Table::Runs, "by_issueId")?.eq("issueId", issue);
+        if recent_count(about, THREAD_RUNS_MAX, &|_| true)? >= THREAD_RUNS_MAX {
             return Ok(Err(Refused::new("rate_limited", THREAD_FULL)));
         }
     }
@@ -230,6 +241,7 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
     Ok(Ok(Chain {
         depth,
         thread_id,
+        thread_quota_id,
         parent_run_id: parent.as_ref().map(|p| id(p).to_owned()),
         chain_root_id,
         requester_key_id: device.map(|d| id(&d.key).to_owned()),
@@ -561,6 +573,7 @@ pub(crate) fn summon(
             && text(r, "issueId") == a.issue_id.as_deref()
             && text(r, "channelId") == channel_id.as_deref()
             && text(r, "threadId") == chain.thread_id.as_deref()
+            && text(r, "threadQuotaId") == chain.thread_quota_id.as_deref()
             && text(r, "parentRunId") == chain.parent_run_id.as_deref()
             && text(r, "requesterKeyId") == chain.requester_key_id.as_deref()
             && text(r, "conversation") == session.as_ref().map(|s| s.conversation.as_str())
@@ -614,6 +627,7 @@ pub(crate) fn summon(
         ("parentRunId", text_of(&chain.parent_run_id)),
         ("depth", (chain.depth != 0.0 && !chain.depth.is_nan()).then(|| js_number(chain.depth))),
         ("threadId", text_of(&chain.thread_id)),
+        ("threadQuotaId", text_of(&chain.thread_quota_id)),
         ("chainRootId", text_of(&chain.chain_root_id)),
         ("requesterKeyId", text_of(&chain.requester_key_id)),
         ("conversation", session.as_ref().map(|s| json!(s.conversation))),
@@ -1031,7 +1045,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             let resumed = truthy(run.get("resume"));
             // The hashes of a run's secrets stay on the server.
             // So do who a run's session is for, and where on the device it lives.
-            for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "resume"] {
+            for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume"] {
                 run.remove(hidden);
             }
             let agent_id = run.get("agentId").cloned();
@@ -1771,6 +1785,25 @@ mod tests {
         assert_eq!(refused(r), ("rate_limited", CHAIN_FULL.to_owned()));
     }
 
+    // TS: hub/convex/agentRuns.test.ts:261 (a sealed hand-off uses its parent thread quota).
+    #[test]
+    fn a_sealed_handoff_uses_the_parent_threads_quota() {
+        let x = World::new("handoff-thread-quota");
+        let root = new_id(Table::Messages);
+        let parent = x.run(json!({ "threadId": root }));
+        for _ in 0..9 {
+            x.run(json!({ "depth": 1, "threadId": root }));
+        }
+        let mut a = x.ask(&x.other, "Please help");
+        let reply = new_id(Table::Messages);
+        a.thread_id = Some(reply.clone());
+        let child = x.summon(&x.agent, a.clone(), Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["threadId"], reply);
+        assert_eq!(row["threadQuotaId"], root);
+        assert_eq!(refused(x.summon(&x.agent, a, Some(&parent))), ("rate_limited", THREAD_FULL.to_owned()));
+    }
+
     #[test]
     fn agents_start_ten_runs_in_a_thread_or_about_an_issue_in_a_day() {
         let x = World::new("thread-full");
@@ -2095,7 +2128,7 @@ mod tests {
         let rows = x.list(&x.rohit);
         assert_eq!(rows.iter().map(|r| r["run"]["_id"].clone()).collect::<Vec<_>>(), vec![json!(newer), json!(older)]);
         assert_eq!(rows[0]["requestedBy"], json!("someone"));
-        for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "resume"] {
+        for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume"] {
             assert!(rows[1]["run"].get(hidden).is_none(), "{hidden}");
         }
         assert_eq!((&rows[1]["resumed"], &rows[0]["resumed"]), (&json!(true), &json!(false)));
