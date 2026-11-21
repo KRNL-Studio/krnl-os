@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native attachment manifests bind the admitted claim and digest
+
+Decided for KOB-349, KOB-437 and m-sweep-sync-claim. Format 2 signs canonical JSON
+with the attachment manifest purpose prefix. It binds the workspace, scoped epoch,
+typed storage and claim IDs, authorizing frontier, byte count and SHA-256. The sender
+and recipient need a current signed read grant. The host resolves the claim separately
+and checks the same scope before serving or staging a part.
+
+Parts are 240 KiB except for the final part. The encrypted app database stages
+contiguous parts before atomically publishing the verified bytes and storage row.
+A staged transfer resumes at its committed byte offset. Provisional attachments reserve
+at most 256 MiB and 1,024 records in the app database. S7's transport budgets apply
+independently. The iroh handler is wired by S7. Existing local storage can supply a
+manifest by streaming and hashing its stored bytes.
+
 ## 21 Nov 2026: native document edits append scoped intents
 
 Decided for KOB-465 and KOB-466. A shared page carries immutable `syncMetadataV1:`
