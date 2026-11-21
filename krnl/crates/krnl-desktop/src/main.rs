@@ -288,6 +288,19 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
     Ok((listener, port))
 }
 
+/// Native GitHub opens only fixed github.com destinations selected by krnl-api.
+fn open_github_browser(url: &'static str) -> bool {
+    #[cfg(target_os = "macos")]
+    let command = std::process::Command::new("/usr/bin/open").arg(url).status();
+    #[cfg(target_os = "linux")]
+    let command = std::process::Command::new("xdg-open").arg(url).status();
+    #[cfg(target_os = "windows")]
+    let command = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let command: std::io::Result<std::process::ExitStatus> = Err(std::io::ErrorKind::Unsupported.into());
+    command.is_ok_and(|status| status.success())
+}
+
 /// Everything from the shell being ready to the windows being open.
 fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result<(), Failure> {
     tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
@@ -298,7 +311,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
-    let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
+    let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
@@ -327,6 +340,11 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
+    app.install_github_device(
+        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+        krnl_keys::GitHubEntry::new(&profile, &db),
+        open_github_browser,
+    );
     let (opener_handle, opener_origin) = (handle.clone(), origin.clone());
     app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
     let app = Arc::new(app);

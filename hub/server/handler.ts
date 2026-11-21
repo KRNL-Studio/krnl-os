@@ -16,6 +16,7 @@ import { handleSso, ssoBackend } from './sso';
 import { realtimePass } from './realtime';
 import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
+import { backupFromEnv, handleBackup } from './backup';
 import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
 import { clientAddress } from './clientAddress';
@@ -257,6 +258,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     const body = req.method === 'HEAD' ? null : 'Not found';
     return new Response(body, { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }
+  if (path === '/api/backup' || path.startsWith('/api/backup/')) {
+    return handleBackup(req, path, () => backupFromEnv(boot(), SCHEMA, process.env));
+  }
   // HEAD is answered only above (curl -I on a missing file, KOB-39). Anything else could act on a GET, such
   // as a sign-in link that is used up when it opens, so a link scanner's HEAD never reaches it.
   if (req.method === 'HEAD') {
@@ -446,6 +450,8 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await runMutation(newRoot(null), { component: '', udfPath: 'issueAging:digest' }, {}).catch((error) =>
         console.error('stale digest failed', error),
       );
+      await Promise.resolve().then(() => backupFromEnv(db, SCHEMA, process.env)?.sweep())
+        .catch(() => console.error('Hosted backup sweep failed'));
       return json({ ran });
     }
     if (path === '/api/health') return await health(req);

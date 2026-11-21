@@ -68,6 +68,14 @@ pub fn github_config(out: &Outbound) -> Option<GitHubConfig> {
     all.iter().all(|v| !v.is_empty()).then_some(c)
 }
 
+/// The native shell uses Device Flow even when a parent process has hosted settings.
+pub(super) fn hosted_config(app: &crate::App) -> Option<GitHubConfig> {
+    if app.github_desktop {
+        return None;
+    }
+    github_config(&app.outbound)
+}
+
 /// HMAC-SHA256 of `data` under `secret`, ready to finish or to check a tag against.
 // TS: lib/github.ts:31
 fn hmac(secret: &[u8], data: &[u8]) -> Hmac<Sha256> {

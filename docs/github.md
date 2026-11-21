@@ -1,9 +1,40 @@
 # GitHub in KRNL OS
 
-A project can have its GitHub repositories connected. Work on GitHub then shows up where the work
-is tracked in KRNL OS: on the issue it is for, in the project's changelog, and in what agents know.
+A project can have its GitHub repositories connected. On the hosted service, work on GitHub then
+shows up where the work is tracked in KRNL OS: on the issue it is for, in the project's changelog, and in what agents know.
 
-## What v1 does
+## Sign in on the desktop
+
+A workspace owner or admin can open **GitHub** from a project's changelog or settings and choose
+**Sign in to GitHub**. Choose **Open GitHub** to open the default browser at
+`https://github.com/login/device`, enter the code shown in KRNL OS and approve the KRNL OS GitHub
+App. Back in KRNL OS, check the GitHub username and choose **Use this account** to finish.
+Choose **Cancel sign-in** to discard the pending approval. A code expires after up to 15 minutes.
+
+The desktop saves one account's expiring access and refresh tokens together in the system keychain
+for this local profile. The entry is tied to the database's canonical path. A database opened at a
+new path needs a new sign-in. You may be prompted to unlock the keychain or allow access. On Linux
+this requires Secret Service. **Disconnect account** removes the local sign-in for every project in this
+profile. The connected repositories and previously imported issues stay. To change accounts,
+disconnect the current one first. You can also revoke the authorisation in GitHub under
+**Settings → Applications → Authorized GitHub Apps**.
+
+After signing in, select **Install or manage the app on GitHub** if the App is missing or needs
+access to more repositories. Choose **Only select repositories**, then return to KRNL OS and select
+**Refresh repositories**. Only the repositories both GitHub and your account allow appear. Select
+**Connect** beside a repository to link it to the project. KRNL OS looks for merges from the last
+30 days that may finish an issue. **Import open issues** copies issues once and skips ones already
+imported. If GitHub revokes access before the app can save a link or an imported page, that write
+stops. An organisation owner may need to grant access to the installation or to a private repository.
+
+The desktop build takes the App's public **Client ID** from `KRNL_GITHUB_APP_CLIENT_ID` at compile time.
+For release builds, set that name as a GitHub Actions repository variable. The App owner must enable
+**Device Flow** in **GitHub App settings → General**. The desktop uses device authorisation and
+requests expiring tokens. GitHub activity polling and multi-device GitHub writes are pending.
+[GitHub Device Flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token)
+· [Refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)
+
+## What v1 does on the hosted service
 
 1. **Connect.** KRNL OS is a GitHub App. An owner or admin installs it on a GitHub account or
    organisation from KRNL OS (Project settings → GitHub → Connect), choosing which repositories it may

@@ -82,6 +82,7 @@ mod folders;
 mod form_turnstile;
 mod github;
 mod github_actions;
+pub(crate) mod github_device;
 pub(crate) mod github_http;
 mod github_ingest;
 mod github_issue_links;
@@ -134,7 +135,13 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+#[cfg(unix)]
+pub(crate) use database_form_html::FORM_BODY_LIMIT;
 pub(crate) use database_form_http::router as form_router;
+#[cfg(unix)]
+pub(crate) use database_form_http::serve_public_form;
+#[cfg(unix)]
+pub(crate) use database_forms::valid_form_token;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;

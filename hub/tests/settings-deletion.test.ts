@@ -276,6 +276,38 @@ test.each([workspace, account])('desktop $name: a refused prompt shows its words
   expect(dialog()).toBeNull();
 });
 
+test.each([
+  {
+    ...workspace,
+    code: 'linux_policy_missing',
+    message: 'The KRNL OS polkit policy is missing.',
+    guidance: 'Install the .deb, or ask an administrator to install the policy from your verified AppImage',
+  },
+  {
+    ...account,
+    code: 'linux_auth_session_unavailable',
+    message: 'System authentication is unavailable in this Linux session.',
+    guidance: 'Open KRNL OS in an active desktop session with a polkit authentication agent',
+  },
+])('desktop $name: $code shows Linux guidance and does not schedule deletion', async (c) => {
+  const os = prompt();
+  const schedule = vi.fn().mockRejectedValueOnce(reauth());
+  ui.calls[c.path] = schedule;
+  await show(c.component, c.open);
+  await type(c.value);
+  await press(c.submit);
+  await press('Use system authentication');
+  await os.fail(new ConvexError({ code: c.code, message: c.message }));
+  expect(alert()).toContain(c.guidance);
+  expect(button('Sign in again')).toBeUndefined();
+  expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
+  await enter();
+  expect(os.fn).toHaveBeenCalledTimes(2);
+  expect(schedule).toHaveBeenCalledTimes(1);
+  await press('Cancel');
+  expect(os.signal().aborted).toBe(true);
+});
+
 test('desktop: Enter sends the typed value first, and Enter while composing is held back', async () => {
   const os = prompt();
   const schedule = vi.fn().mockRejectedValueOnce(reauth());

@@ -14,6 +14,10 @@ use crate::Identity;
 
 const HOUR: f64 = 60.0 * 60.0 * 1000.0;
 
+fn loopback_link(token: &str) -> FormLink<'_> {
+    FormLink { token, workspace: None }
+}
+
 struct Fixture {
     w: World,
     db: String,
@@ -98,10 +102,10 @@ impl Fixture {
     fn page(&self, token: &str) -> Value {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.w.app, &nobody);
-        self.w.app.store.read(|r| public_form(&ctx, r, token).map_err(anyhow::Error::from)).unwrap()
+        self.w.app.store.read(|r| public_form(&ctx, r, loopback_link(token)).map_err(anyhow::Error::from)).unwrap()
     }
     fn attempt(&self, token: &str, ip: &str, now: f64) -> Value {
-        self.internal(|ctx, w| attempt(ctx, w, Some(ip), token, now)).unwrap()
+        self.internal(|ctx, w| attempt(ctx, w, Some(ip), loopback_link(token), now)).unwrap()
     }
     fn post(&self, token: &str, body: Value, ip: &str) -> Posted {
         self.post_at(token, body, ip, now_ms())
@@ -119,7 +123,7 @@ impl Fixture {
         };
         let mut values = body.as_object().cloned().unwrap();
         if values.get("_atlas_contact").is_some_and(|v| v != "") {
-            self.internal(|ctx, w| trap(ctx, w, token, now)).unwrap();
+            self.internal(|ctx, w| trap(ctx, w, loopback_link(token), now)).unwrap();
             return success(&form);
         }
         values.remove("_atlas_contact");
@@ -130,7 +134,7 @@ impl Fixture {
             _ => {}
         }
         let values = Value::Object(values);
-        match self.internal(|ctx, w| submit(ctx, w, token, &values, now)) {
+        match self.internal(|ctx, w| submit(ctx, w, loopback_link(token), &values, now)) {
             Ok(r) if r.get("errors").is_some() => done(422, r["errors"].clone()),
             Ok(r) if r.get("invalid").is_some() => done(400, Value::Null),
             Ok(r) if r.get("full").is_some() => done(429, json!("This form has reached its limit for today.")),
@@ -369,7 +373,7 @@ fn a_form_disabled_while_a_submission_is_in_flight_saves_nothing_and_says_so() {
     f.ui("databaseForms:publish", json!({"formId":f.form,"enabled":false}));
     assert_eq!(f.attempt(&token, "198.18.1.2", now_ms()), "unavailable");
     let values = json!({"title":"Late","email":"ok@example.com"});
-    let e = f.internal(|ctx, w| submit(ctx, w, &token, &values, now_ms())).unwrap_err();
+    let e = f.internal(|ctx, w| submit(ctx, w, loopback_link(&token), &values, now_ms())).unwrap_err();
     assert_eq!(e.to_string(), "This form is no longer available");
     assert_eq!(f.post(&token, values.clone(), "192.0.2.1").status, 404);
     assert_eq!(f.count(), 0);
@@ -705,7 +709,7 @@ fn checked(f: &Fixture, token: &str, body: Value, ip: &str, passed: bool) -> Val
     if allowed != "ok" || !passed {
         return allowed;
     }
-    f.internal(|ctx, w| submit(ctx, w, token, &body, now_ms())).unwrap()
+    f.internal(|ctx, w| submit(ctx, w, loopback_link(token), &body, now_ms())).unwrap()
 }
 
 // TS: hub/convex/databaseForms.test.ts:688. The check, the page and its headers are the page's; a response
@@ -962,7 +966,7 @@ fn a_publisher_and_database_without_a_workspace_answer_no_form() {
     f.patch_database(json!({"workspaceId":null}));
     assert!(f.page(&token).is_null());
     let values = json!({"title":"Lead","email":"ok@example.com"});
-    let e = f.internal(|ctx, w| submit(ctx, w, &token, &values, now_ms())).unwrap_err();
+    let e = f.internal(|ctx, w| submit(ctx, w, loopback_link(&token), &values, now_ms())).unwrap_err();
     assert_eq!(e.to_string(), "This form is no longer available");
 }
 
@@ -996,7 +1000,10 @@ fn an_error_after_staging_an_answer_rolls_back_the_persisted_daily_debit_and_dom
     let before_ops = ops();
     let error = f
         .internal(|ctx, w| {
-            assert_eq!(submit(ctx, w, &token, &json!({"title":"Staged","email":"ok@example.com"}), now)?, Value::Null);
+            assert_eq!(
+                submit(ctx, w, loopback_link(&token), &json!({"title":"Staged","email":"ok@example.com"}), now)?,
+                Value::Null
+            );
             let daily = held(w, &FORM_DAILY, &f.form)?.unwrap();
             assert_eq!(daily.value, FORM_DAILY_MAX - 1.0, "no daily debit was staged");
             let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", f.db.as_str());

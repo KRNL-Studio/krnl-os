@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use super::js::truthy;
 
 pub(super) const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
-pub(super) const FORM_BODY_LIMIT: usize = 256 * 1024;
+pub(crate) const FORM_BODY_LIMIT: usize = 256 * 1024;
 const FORM_TEXT_LIMIT: usize = 20_000;
 // TS: hub/shared/databaseFormHtml.ts:29.
 pub(super) const FORM_ANSWER_PREFIX: &str = "answer.";

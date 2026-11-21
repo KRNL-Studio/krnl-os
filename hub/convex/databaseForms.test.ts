@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { validEmail } from './lib/databaseValues';
 import { formLimiter } from './databaseFormLimits';
 import { FORM_BODY_LIMIT } from '../shared/databaseFormHtml';
+import tunnelResponses from './databaseForms.tunnel-fixture.json';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -72,6 +74,38 @@ test('legacy form submissions ignore extra answer keys and the rendered form mak
   expect((await post(action, encoded, '192.0.2.2', kind)).status).toBe(200);
   expect(await count()).toBe(2);
 });
+
+test('hosted public form responses match the member ingress fixtures', async () => {
+  vi.stubEnv('TURNSTILE_SITE_KEY', '');
+  vi.stubEnv('TURNSTILE_SECRET_KEY', '');
+  const { t, owner, databaseId, formId, form, publish, post, count } = await fixture();
+  const token = await publish();
+  const valid = { title: 'Acme', email: 'ok@example.com' };
+  const page = await t.withClient('192.0.2.1').fetch(`/api/forms/${token}`);
+  const submit = await post(token, valid);
+  const validation = await post(token, { title: 'Keep <this>', email: 'bad' });
+  const { name, fields, defaults, thankYou } = await form();
+  await owner.mutation(api.databaseForms.save, {
+    databaseId, formId, name, fields, defaults, thankYou, redirect: 'https://example.com/thanks',
+  });
+  const redirect = await post(token, valid);
+  const cases = { page, submit, validation, redirect };
+  const headers = [
+    'content-type', 'cache-control', 'content-security-policy', 'referrer-policy', 'x-content-type-options',
+    'permissions-policy', 'strict-transport-security', 'location',
+  ];
+  const actual = Object.fromEntries(await Promise.all(Object.entries(cases).map(async ([name, answer]) => [
+    name,
+    {
+      status: answer.status,
+      headers: Object.fromEntries(headers.map((header) => [header, answer.headers.get(header)])),
+      htmlSha256: createHash('sha256').update((await answer.text()).replaceAll(token, '{token}')).digest('hex'),
+    },
+  ])));
+  expect(actual).toEqual(tunnelResponses);
+  expect(await count()).toBe(2);
+});
+
 test('public forms start off, expose only questions, create attributed rows with templates and notify watchers', async () => {
   const { t, owner, databaseId, form, publish, post, count } = await fixture();
   expect((await form()).enabled).toBe(false);

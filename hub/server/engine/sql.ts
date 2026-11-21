@@ -7,6 +7,7 @@
 // index is a GIN index over the searched field's text.
 import { createHash } from 'node:crypto';
 import { convexToJson, type Value } from 'convex/values';
+import { backupStatements } from './backup-schema';
 import { allTables, type TableInfo } from './registry';
 
 
@@ -135,6 +136,7 @@ export function ddlStatements(schema = 'atlas'): string[] {
 );`,
     `create index if not exists write_receipts_by_time on ${schema}.write_receipts (created_at);`,
     `alter table ${schema}.write_receipts enable row level security;`,
+    ...backupStatements(schema),
     // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
     `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
     `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,

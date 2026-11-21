@@ -896,3 +896,6 @@ async fn a_write_failure_after_debit_rolls_back_domain_rows_not_the_attempt() {
     assert_eq!(f.count(), 1);
     assert!(changes.try_recv().is_ok());
 }
+
+#[cfg(unix)]
+mod tunnel;
