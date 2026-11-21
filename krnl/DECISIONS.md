@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 sync reduces fields within one row creation
+
+Decided for KOB-398, KOB-435, KOB-449 and KOB-509. The v2 store records admitted data by
+operation ID. It compares write kind, numeric HLC and canonical operation bytes, in that order.
+Whole `databaseRows.values` writes stay in the legacy reader. The v2 reducer uses typed cells
+and keeps an explicit null distinct from a clear. A delete wins within its creation origin.
+
+An edit without its creation waits. An edit to a different known incarnation is refused.
+Two admitted creations with the same typed row ID quarantine the row, remove it from the app
+tables and keep both candidate histories in the encrypted journal. Attaching a v2 origin to an
+existing legacy row requires the verified baseline path. Materialization preserves local fields
+outside the accepted operation set. These rules apply to the v2 path.
+
 ## 21 Nov 2026: v2 sync journal migration retains the native change log
 
 Decided for KOB-435 and KOB-449. The encrypted app store gains an independent v2 journal,

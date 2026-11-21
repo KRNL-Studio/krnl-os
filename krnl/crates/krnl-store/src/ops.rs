@@ -11,14 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use krnl_core::sync_types::{Change, Field, Operation, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind};
 use krnl_core::{Hlc, Table};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::docs::{refuse_nul, strip_nul, Doc};
-use crate::{track, Store, Write};
+use crate::{track, Read, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
@@ -226,6 +227,253 @@ pub struct Op {
 /// A `value` that is there, null included, is a value.
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
+}
+
+/// An accepted contribution, including candidates for a quarantined row. The sequence is a local
+/// journal locator. A transport can attach further provenance to it independently of deduplication.
+#[derive(Debug)]
+pub struct AcceptedV2Operation {
+    pub sequence: i64,
+    pub identity: Vec<u8>,
+    pub transaction: TransactionId,
+    pub origin: RowOrigin,
+    pub operation: Operation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum V2Apply {
+    Applied { recorded: usize, changed: bool },
+    DeferredCreation,
+    WrongOrigin,
+    NeedsBaseline,
+    Quarantined { recorded: usize, changed: bool },
+}
+
+impl Read<'_> {
+    /// The eligible-history input for rebuild, ordered by local sequence. The caller can use
+    /// transport receipts to filter it before replaying. A quarantined row retains both sets.
+    pub fn accepted_operations_v2(&self, row: &TypedRowId) -> Result<Vec<AcceptedV2Operation>> {
+        let mut stmt = self.conn().prepare_cached(
+            "select seq, op_id, transaction_id from sync_journal_v2 where tbl = ?1 and id = ?2 order by seq",
+        )?;
+        let mut rows = stmt.query((row.table().number(), row.id()))?;
+        let mut history = Vec::new();
+        while let Some(stored) = rows.next()? {
+            let identity: Vec<u8> = stored.get(1)?;
+            let (origin, indexed_row, operation) = Operation::from_id(&identity)?;
+            ensure!(indexed_row == *row, "sync journal identity does not match its index");
+            history.push(AcceptedV2Operation {
+                sequence: stored.get(0)?,
+                identity,
+                transaction: TransactionId(stored.get(2)?),
+                origin,
+                operation,
+            });
+        }
+        Ok(history)
+    }
+}
+
+fn validate_v2_op(table: Table, op: &Operation) -> Result<()> {
+    ensure!(op.hlc.millis <= 9_999_999_999_999 && op.hlc.counter <= 999_999, "sync clock out of range");
+    ensure!(
+        op.kind != WriteKind::Baseline || op.hlc == Operation::BASELINE_CLOCK,
+        "sync baseline carries a nonbaseline clock"
+    );
+    let (field, value) = match &op.change {
+        Change::Set { field, value } => (field, Some(value)),
+        Change::Clear { field } => (field, None),
+        Change::Delete => return Ok(()),
+    };
+    match field {
+        Field::Cell(key) => {
+            ensure!(table == Table::DatabaseRows, "cell outside a database row");
+            ensure!(!key.contains('\0'), "U+0000 in a cell key");
+        }
+        Field::Column(key) => {
+            ensure!(!key.contains('\0'), "U+0000 in a field key");
+            ensure!(per_key_field(table, key).is_none(), "whole values and legacy cell aliases are not v2 fields");
+            if key == "_creationTime" {
+                ensure!(
+                    value.and_then(Value::as_f64).is_some_and(|created| created.is_finite() && created >= 0.0),
+                    "invalid sync creation time"
+                );
+            } else {
+                ensure!(!key.starts_with('_'), "reserved sync field");
+            }
+        }
+    }
+    if let Some(value) = value {
+        refuse_nul(value, true)?;
+    }
+    Ok(())
+}
+
+fn is_v2_creation(op: &Operation) -> bool {
+    matches!(&op.change, Change::Set { field: Field::Column(key), .. } if key == "_creationTime")
+}
+
+impl Write<'_> {
+    /// Apply an admitted row mutation. The caller must verify its signed frontier, placement and
+    /// origin first. A missing creation can be retried. Other origins never contribute fields.
+    pub fn apply_v2(&self, mutation: &RowMutation) -> Result<V2Apply> {
+        self.apply_v2_mutation(mutation, false)
+    }
+
+    /// Install an admitted baseline from the verified manifest. This is the one path that can
+    /// attach a v2 journal to a pre-existing legacy row.
+    pub fn seed_v2(&self, mutation: &RowMutation) -> Result<V2Apply> {
+        ensure!(
+            !matches!(mutation.origin, RowOrigin::Created { .. })
+                && mutation.operations.iter().all(|op| op.kind == WriteKind::Baseline),
+            "only an import or legacy baseline can seed a v2 journal"
+        );
+        self.apply_v2_mutation(mutation, true)
+    }
+
+    fn apply_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Apply> {
+        let table = mutation.row.table();
+        ensure!(!table.is_local(), "device-local table cannot have a sync journal");
+        ensure!(!mutation.operations.is_empty(), "empty sync mutation");
+        for op in &mutation.operations {
+            validate_v2_op(table, op)?;
+        }
+        let creations = mutation.operations.iter().filter(|op| is_v2_creation(op)).count();
+        ensure!(creations <= 1, "multiple creation markers in a sync mutation");
+        let creating = creations == 1 || (seed && mutation.operations.iter().any(|op| op.change == Change::Delete));
+        self.conn().execute_batch("savepoint apply_sync_v2")?;
+        let writes = self.writes();
+        let result = self.record_v2_mutation(mutation, creating, seed);
+        if result.is_err() {
+            self.conn().execute_batch("rollback to apply_sync_v2; release apply_sync_v2")?;
+            self.writes.replace(writes);
+            return result;
+        }
+        self.conn().execute_batch("release apply_sync_v2")?;
+        if matches!(result, Ok(V2Apply::Applied { recorded: 1.., .. } | V2Apply::Quarantined { recorded: 1.., .. })) {
+            let mut clock = self.store.clock.lock().unwrap();
+            for op in &mutation.operations {
+                clock.observe(op.hlc);
+            }
+        }
+        result
+    }
+
+    fn record_v2_mutation(&self, mutation: &RowMutation, creating: bool, seed: bool) -> Result<V2Apply> {
+        let row = &mutation.row;
+        let table = row.table();
+        let number = table.number();
+        let id = row.id();
+        let origin = serde_json::to_string(&mutation.origin)?;
+        let (mut origin_count, known): (usize, bool) = self
+            .conn()
+            .prepare_cached(
+                "select count(*), coalesce(max(origin = ?3), 0) from sync_origins_v2 where tbl = ?1 and id = ?2",
+            )?
+            .query_row((number, id, &origin), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if !known {
+            if !creating {
+                return Ok(if origin_count == 0 { V2Apply::DeferredCreation } else { V2Apply::WrongOrigin });
+            }
+            if origin_count == 0 && !seed && self.read_untracked(table, id)?.is_some() {
+                return Ok(V2Apply::NeedsBaseline);
+            }
+            self.conn()
+                .prepare_cached("insert into sync_origins_v2 values (?1, ?2, ?3)")?
+                .execute((number, id, &origin))?;
+            origin_count += 1;
+        }
+
+        let mut record = self.conn().prepare_cached(
+            "insert into sync_journal_v2 (op_id, tbl, id, transaction_id) values (?1, ?2, ?3, ?4)
+             on conflict (op_id) do nothing",
+        )?;
+        let mut recorded = 0;
+        for op in &mutation.operations {
+            let key = op.id(&mutation.origin, row);
+            let inserted = record.execute((key.as_bytes(), number, id, mutation.transaction.0))?;
+            ensure!(
+                !(known && is_v2_creation(op) && inserted > 0),
+                "sync creation time changed for an existing origin"
+            );
+            recorded += inserted;
+        }
+        if origin_count > 1 {
+            let changed = self.remove_row(table, id)?.is_some();
+            return Ok(V2Apply::Quarantined { recorded, changed });
+        }
+        let changed = recorded > 0 && self.materialize_v2(row, &self.accepted_operations_v2(row)?)?;
+        Ok(V2Apply::Applied { recorded, changed })
+    }
+
+    pub(crate) fn materialize_v2(&self, row: &TypedRowId, history: &[AcceptedV2Operation]) -> Result<bool> {
+        let table = row.table();
+        let id = row.id();
+        let Some(first) = history.first() else { return Ok(self.remove_row(table, id)?.is_some()) };
+        if history.iter().any(|entry| entry.origin != first.origin)
+            || !history.iter().any(|entry| is_v2_creation(&entry.operation))
+        {
+            return Ok(self.remove_row(table, id)?.is_some());
+        }
+        let mut winners: BTreeMap<&Field, &AcceptedV2Operation> = BTreeMap::new();
+        for accepted in history {
+            let field = match &accepted.operation.change {
+                Change::Set { field, .. } | Change::Clear { field } => field,
+                Change::Delete => return Ok(self.remove_row(table, id)?.is_some()),
+            };
+            if winners.get(field).is_none_or(|old| v2_rank(old) < v2_rank(accepted)) {
+                winners.insert(field, accepted);
+            }
+        }
+        let before = self.read_untracked(table, id)?;
+        let mut doc = before.clone().unwrap_or_default();
+        if table == Table::DatabaseRows && before.is_none() {
+            doc.insert("values".into(), Value::Object(Doc::new()));
+        }
+        for (field, accepted) in winners {
+            let value = match &accepted.operation.change {
+                Change::Set { value, .. } => Some(value.clone()),
+                Change::Clear { .. } => None,
+                Change::Delete => unreachable!("tombstones are resolved before choosing fields"),
+            };
+            let (target, key) = match field {
+                Field::Column(key) => (&mut doc, key),
+                Field::Cell(key) => {
+                    let cells = doc.entry("values").or_insert_with(|| Value::Object(Doc::new()));
+                    if !cells.is_object() {
+                        *cells = Value::Object(Doc::new());
+                    }
+                    (cells.as_object_mut().expect("cells were initialized"), key)
+                }
+            };
+            match value {
+                Some(value) => target.insert(key.clone(), value),
+                None => target.remove(key),
+            };
+        }
+        doc.insert("_id".into(), Value::String(id.into()));
+        let created = doc.get("_creationTime").and_then(Value::as_f64).context("missing v2 creation time")?;
+        doc.insert("_creationTime".into(), serde_json::json!(created));
+        if before.as_ref() == Some(&doc) {
+            return Ok(false);
+        }
+        doc.remove("_creationTime");
+        doc.remove("_id");
+        self.conn()
+            .prepare_cached(&format!(
+                "insert into {} (id, created, doc) values (?1, ?2, ?3)
+             on conflict (id) do update set created = excluded.created, doc = excluded.doc",
+                table.name()
+            ))?
+            .execute((id, created, Value::Object(doc).to_string()))?;
+        let after = self.read_untracked(table, id)?;
+        track::note_write(self, table, before.as_ref(), after.as_ref())?;
+        Ok(true)
+    }
+}
+
+fn v2_rank(accepted: &AcceptedV2Operation) -> (WriteKind, Hlc, &[u8]) {
+    (accepted.operation.kind, accepted.operation.hlc, &accepted.identity)
 }
 
 impl Op {
@@ -437,6 +685,209 @@ mod tests {
     use crate::{temp_db, Op, Store};
     use krnl_core::Table;
     use serde_json::{json, Value};
+
+    mod v2 {
+        use super::*;
+        use crate::ops::V2Apply;
+        use krnl_core::sync_types::{
+            Change, Feature, Field, ImportOrigin, Operation, Place, Placement, RowMutation, RowOrigin, Scope,
+            TransactionId, TypedRowId, WriteKind,
+        };
+        use krnl_core::{new_id, Hlc};
+
+        fn mutation(table: Table, feature: Feature) -> RowMutation {
+            let scope = Scope {
+                workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature,
+                epoch: 1,
+            };
+            RowMutation {
+                transaction: TransactionId([1; 16]),
+                row: TypedRowId::new(table, new_id(table)).unwrap(),
+                origin: RowOrigin::Created { device: [1; 32], transaction: TransactionId([1; 16]) },
+                placement: Placement { before: None, after: Some(scope) },
+                operations: vec![user(1, set("title", json!("created"))), user(1, set("_creationTime", json!(1)))],
+            }
+        }
+
+        fn user(millis: u64, change: Change) -> Operation {
+            Operation { hlc: Hlc { millis, counter: 0, device: 9 }, kind: WriteKind::User, change }
+        }
+
+        fn baseline(change: Change) -> Operation {
+            Operation { hlc: Operation::BASELINE_CLOCK, kind: WriteKind::Baseline, change }
+        }
+
+        fn set(key: &str, value: Value) -> Change {
+            Change::Set { field: Field::Column(key.into()), value }
+        }
+
+        fn cell(key: &str, value: Value) -> Change {
+            Change::Set { field: Field::Cell(key.into()), value }
+        }
+
+        fn edited(create: &RowMutation, transaction: u8, operations: Vec<Operation>) -> RowMutation {
+            let placement = Placement { before: create.placement.after.clone(), after: create.placement.after.clone() };
+            RowMutation { transaction: TransactionId([transaction; 16]), placement, operations, ..create.clone() }
+        }
+
+        fn read(store: &Store, row: &TypedRowId) -> Option<super::super::Doc> {
+            store.read(|r| r.get(row.table(), row.id())).unwrap()
+        }
+
+        #[test]
+        fn equal_clocks_converge_across_scopes_and_on_one_field_and_replays_deduplicate() {
+            let first = mutation(Table::Issues, Feature::Issues);
+            let mut second = mutation(Table::Boards, Feature::Boards);
+            second.placement.after.as_mut().unwrap().workspace =
+                first.placement.after.as_ref().unwrap().workspace.clone();
+            let a = edited(&first, 2, vec![user(2, set("title", json!("A")))]);
+            let b = edited(&first, 3, vec![user(2, set("title", json!("B")))]);
+            let other_scope = edited(&second, 4, vec![user(2, set("title", json!("board")))]);
+            for edits in [[&a, &b, &other_scope], [&other_scope, &b, &a]] {
+                let store = Store::open(&temp_db("v2-equal-clocks"), &[5; 32]).unwrap();
+                for row in [&first, &second] {
+                    assert_eq!(
+                        store.write(|w| w.apply_v2(row)).unwrap(),
+                        V2Apply::Applied { recorded: 2, changed: true }
+                    );
+                }
+                for edit in edits {
+                    assert!(matches!(store.write(|w| w.apply_v2(edit)).unwrap(), V2Apply::Applied { recorded: 1, .. }));
+                }
+                let mut retry = b.clone();
+                retry.transaction = TransactionId([9; 16]);
+                let (result, writes) = store.write_tracked(|w| w.apply_v2(&retry)).unwrap();
+                assert_eq!(result, V2Apply::Applied { recorded: 0, changed: false });
+                assert!(writes.is_empty());
+                assert_eq!(read(&store, &first.row).unwrap()["title"], "B");
+                assert_eq!(read(&store, &second.row).unwrap()["title"], "board");
+                store
+                    .read(|r| {
+                        assert_eq!(r.accepted_operations_v2(&first.row)?.len(), 4);
+                        assert_eq!(r.accepted_operations_v2(&second.row)?.len(), 3);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(store.ops_since(0, 100).unwrap().0.is_empty());
+            }
+        }
+
+        #[test]
+        fn migrated_database_cells_and_late_baselines_preserve_edits_null_and_clear() {
+            let mut create = mutation(Table::DatabaseRows, Feature::Docs);
+            create.origin = RowOrigin::Imported(ImportOrigin { archive_sha256: [2; 32], importer_plan: 7 });
+            let path = temp_db("v2-legacy-values");
+            let key = [5; 32];
+            let store = Store::open(&path, &key).unwrap();
+            let legacy = [
+                ("_creationTime", json!(1)),
+                ("values", json!({"a": "old A", "b": "old B", "untouched": 3, "bad\0cell": 4})),
+            ];
+            let ops: Vec<_> = legacy
+                .into_iter()
+                .enumerate()
+                .map(|(i, (field, value))| Op {
+                    hlc: Hlc { millis: 1, counter: i as u32, device: 9 }.encode(),
+                    table: Table::DatabaseRows.number(),
+                    id: create.row.id().into(),
+                    field: field.into(),
+                    value: Some(value),
+                })
+                .collect();
+            store.write(|w| w.apply(&ops)).unwrap();
+            assert_eq!(
+                read(&store, &create.row).unwrap()["values"],
+                json!({"a": "old A", "b": "old B", "untouched": 3})
+            );
+
+            // Simulates the seed package turning the normalized current state into cell records.
+            let doc = read(&store, &create.row).unwrap();
+            create.operations = vec![baseline(set("_creationTime", doc["_creationTime"].clone()))];
+            create.operations.extend(
+                doc["values"].as_object().unwrap().iter().map(|(key, value)| baseline(cell(key, value.clone()))),
+            );
+            assert_eq!(store.write(|w| w.apply_v2(&create)).unwrap(), V2Apply::NeedsBaseline);
+            store.write(|w| w.seed_v2(&create)).unwrap();
+            let edit = edited(
+                &create,
+                2,
+                vec![user(2, Change::Clear { field: Field::Cell("a".into()) }), user(2, cell("b", Value::Null))],
+            );
+            store.write(|w| w.apply_v2(&edit)).unwrap();
+            let late = edited(
+                &create,
+                3,
+                vec![
+                    baseline(cell("a", json!("restored"))),
+                    baseline(cell("b", json!("new baseline"))),
+                    baseline(cell("late", json!(4))),
+                ],
+            );
+            store.write(|w| w.apply_v2(&late)).unwrap();
+            let wrong = edited(&create, 4, vec![user(3, set("values", json!({"a": "whole object"})))]);
+            assert!(store.write(|w| w.apply_v2(&wrong)).is_err());
+            assert_eq!(store.ops_since(0, 100).unwrap().0, ops);
+            drop(store);
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(read(&store, &create.row).unwrap()["values"], json!({"b": null, "untouched": 3, "late": 4}));
+        }
+
+        #[test]
+        fn deletion_waits_for_creation_then_wins_over_all_fields_of_that_origin() {
+            let create = mutation(Table::Issues, Feature::Issues);
+            let gone = edited(&create, 2, vec![user(2, Change::Delete)]);
+            let edit = edited(&create, 3, vec![user(3, set("title", json!("later")))]);
+            for after_create in [[&gone, &edit], [&edit, &gone]] {
+                let store = Store::open(&temp_db("v2-tombstone"), &[5; 32]).unwrap();
+                assert_eq!(store.write(|w| w.apply_v2(&gone)).unwrap(), V2Apply::DeferredCreation);
+                store.write(|w| w.apply_v2(&create)).unwrap();
+                for mutation in after_create {
+                    store.write(|w| w.apply_v2(mutation)).unwrap();
+                }
+                assert!(read(&store, &create.row).is_none());
+                assert_eq!(store.read(|r| Ok(r.accepted_operations_v2(&create.row)?.len())).unwrap(), 4);
+            }
+        }
+
+        #[test]
+        fn incompatible_creations_are_quarantined_in_both_orders_and_survive_restart() {
+            let native = mutation(Table::Issues, Feature::Issues);
+            let mut imported = native.clone();
+            imported.origin = RowOrigin::Imported(ImportOrigin { archive_sha256: [3; 32], importer_plan: 1 });
+            imported.operations =
+                vec![baseline(set("title", json!("imported"))), baseline(set("_creationTime", json!(2)))];
+            for (first, other) in [(&native, &imported), (&imported, &native)] {
+                let path = temp_db("v2-origin-collision");
+                let key = [5; 32];
+                let store = Store::open(&path, &key).unwrap();
+                store.write(|w| w.apply_v2(first)).unwrap();
+                let visible = read(&store, &first.row).unwrap();
+                for change in [set("title", json!("wrong origin")), Change::Delete] {
+                    let wrong = edited(other, 4, vec![user(3, change)]);
+                    assert_eq!(store.write(|w| w.apply_v2(&wrong)).unwrap(), V2Apply::WrongOrigin);
+                    assert_eq!(read(&store, &first.row).as_ref(), Some(&visible));
+                }
+                assert_eq!(
+                    store.write(|w| w.apply_v2(other)).unwrap(),
+                    V2Apply::Quarantined { recorded: 2, changed: true },
+                );
+                assert!(read(&store, &first.row).is_none());
+                drop(store);
+                let store = Store::open(&path, &key).unwrap();
+                assert!(read(&store, &first.row).is_none());
+                store
+                    .read(|r| {
+                        let history = r.accepted_operations_v2(&first.row)?;
+                        assert_eq!(history.iter().filter(|entry| entry.origin == first.origin).count(), 2);
+                        assert_eq!(history.iter().filter(|entry| entry.origin == other.origin).count(), 2);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
 
     fn obj(v: Value) -> serde_json::Map<String, Value> {
         v.as_object().unwrap().clone()
