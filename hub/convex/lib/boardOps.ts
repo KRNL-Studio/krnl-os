@@ -337,7 +337,7 @@ const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
  *  so are the changes that name it. Replay does the same, or a person's edit to card `c_1` would miss
  *  the `c.1` the snapshot still holds. */
 export function safeIds<T>(x: T, depth = 0): T {
-  if (depth > 200) fail('bad_request', 'Board nesting is too deep');
+  if (depth >= MAX_JSON_DEPTH) fail('bad_request', 'Board nesting is too deep');
   if (Array.isArray(x)) {
     for (const v of x) safeIds(v, depth + 1);
     return x;
@@ -356,25 +356,41 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   if (snapshot.length + operations.reduce((size, op) => size + op.length, 0) > MAX_REPLAY_CHARS) {
     fail('bad_request', 'Board changes are too large to read; open the board in KRNL OS to save it first');
   }
-  let board: unknown;
-  try {
-    board = JSON.parse(snapshot);
-  } catch {
-    fail('bad_request', 'Invalid board snapshot');
-  }
+  // Bound the JSON before parsing, including snapshots saved by older versions.
+  const board: unknown = parseBoardJson(snapshot, 'Invalid board snapshot');
   if (!isObject(board)) fail('bad_request', 'Invalid board content');
   if (board.cards !== undefined && !Array.isArray(board.cards)) fail('bad_request', 'Invalid board content');
   board.cards = list(board.cards);
   safeIds(board);
   for (const encoded of operations) {
-    let op: unknown;
-    try {
-      op = JSON.parse(encoded);
-    } catch {
-      fail('bad_request', 'Invalid board change');
-    }
+    const op: unknown = parseBoardJson(encoded, 'Invalid board change');
     if (!isObject(op)) fail('bad_request', 'Invalid board change');
     applyBoardOp(board, safeIds(op));
   }
   return board;
+}
+
+// safeIds counts the root at depth zero. Count only containers here, before decoding.
+const MAX_JSON_DEPTH = 201;
+export function assertBoardDepth(text: string) {
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '\\') i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') {
+      quoted = true;
+    } else if (c === '[' || c === '{') {
+      if (++depth > MAX_JSON_DEPTH) fail('bad_request', 'Board nesting is too deep');
+    } else if (c === ']' || c === '}') {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+}
+
+export function parseBoardJson(text: string, invalid: string) {
+  assertBoardDepth(text);
+  try { return JSON.parse(text); } catch { fail('bad_request', invalid); }
 }

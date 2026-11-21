@@ -1,6 +1,6 @@
 //! Board snapshots, operations, history and media. TS: hub/convex/boards.ts.
 use super::args::{args, id_arg, optional};
-use super::board_ops::{BOARD_OP_TYPES, MAX_BOARD, MAX_OP};
+use super::board_ops::{assert_board_depth, parse_board_json, BOARD_OP_TYPES, MAX_BOARD, MAX_OP};
 use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
 use super::prosemirror::take_rows;
@@ -32,13 +32,6 @@ pub const FUNCTIONS: Functions = &[
     ("boards:addMedia", Run::Mutation(add_media)),
     ("boards:media", Run::Query(media)),
 ];
-fn parse_json(text: &str) -> serde_json::Result<Value> {
-    let mut de = serde_json::Deserializer::from_str(text);
-    de.disable_recursion_limit();
-    let value = Value::deserialize(&mut de)?;
-    de.end()?;
-    Ok(value)
-}
 fn bad(s: &str) -> AppError {
     AppError::app("bad_request", s)
 }
@@ -152,7 +145,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let who = r.get(Table::Members, str_of(b, "updatedBy"))?;
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
-        if let Ok(parsed) = parse_json(str_of(b, "board")) {
+        if let Ok(parsed) = parse_board_json::<Value>(str_of(b, "board"), "Board is not valid JSON") {
             let cards = parsed.get("cards").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]));
             let count = if let Some(cards) = cards.as_array() {
                 Some(json!(cards.len()))
@@ -288,9 +281,10 @@ fn clean_name(s: &str) -> String {
 fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
     // An explicit theme short-circuits JSON.parse in createBoard.
     if explicit {
+        assert_board_depth(board)?;
         return Ok(fallback);
     }
-    let parsed: Value = parse_json(board).map_err(|_| bad("Board is not valid JSON"))?;
+    let parsed: Value = parse_board_json(board, "Board is not valid JSON")?;
     if parsed.is_null() {
         return Err(bad("Board is not valid JSON"));
     }
@@ -399,7 +393,7 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 // TS: hub/convex/boards.ts:228 (checkOpJson)
 fn check_op_json(s: &str) -> AppResult<()> {
-    let p: Value = parse_json(s).map_err(|_| bad("That change is not valid JSON"))?;
+    let p: Value = parse_board_json(s, "That change is not valid JSON")?;
     if !p.is_object() || !p.get("type").and_then(Value::as_str).is_some_and(|t| BOARD_OP_TYPES.contains(&t)) {
         return Err(bad("That change is not a board operation"));
     }

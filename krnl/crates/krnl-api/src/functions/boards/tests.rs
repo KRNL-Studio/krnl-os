@@ -427,6 +427,28 @@ fn board_json_parsing_reaches_the_typescript_nesting_limits() {
     assert_eq!(ops(&w, &b).len(), 1);
     w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":snapshot,"at":1}));
 }
+
+// TS: hub/convex/boards.test.ts:91
+#[test]
+fn board_writes_refuse_nesting_past_the_replay_limit() {
+    let w = World::new("board-write-depth");
+    let nested = |depth| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let label = json!("\\\"[".repeat(300));
+    let board = format!(r#"{{"cards":[],"metadata":{},"label":{label}}}"#, nested(200));
+    let deep_board = format!(r#"{{"cards":[],"metadata":{}}}"#, nested(20_000));
+    let b = w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":board}));
+    let error = "Board nesting is too deep";
+    assert_eq!(w.refused(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":deep_board})), error);
+    assert_eq!(w.refused(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":deep_board,"at":1})), error);
+    let noop = r#"{"type":"noop"}"#;
+    let deep_op = format!(r#"{{"type":"noop","metadata":{}}}"#, nested(20_000));
+    for (op, inv) in [(deep_op.as_str(), noop), (noop, deep_op.as_str())] {
+        let a = json!({"boardId":b,"ops":[{"hid":"deep","label":"Deep","op":op,"inv":inv}]});
+        assert_eq!(w.refused(&w.owner, "boards:appendOps", a), error);
+    }
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], board);
+    assert!(ops(&w, &b).is_empty());
+}
 #[test]
 fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
     let w = World::new("board-ops-after");

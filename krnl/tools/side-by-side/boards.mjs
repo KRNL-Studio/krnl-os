@@ -5,6 +5,7 @@
 import { m, q, missing } from './lib.mjs';
 const document = JSON.stringify({ id: 'side-board', name: 'Side plan', theme: 'paper', links: [], arrows: [], cards: [] });
 const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
+const deep = '['.repeat(300) + ']'.repeat(300);
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
@@ -15,6 +16,7 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('good-not-written'), { ...noop('bad'), op: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-type'), op: '{"type":"explode"}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-inverse'), inv: '[]' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('deep'), op: `{"type":"noop","metadata":${deep}}` }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('one')] })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
@@ -38,10 +40,12 @@ export default [
   m('boards:create', (s) => ({ workspaceId: s.ws, projectId: missing(10012) })),
   m('boards:create', (s) => ({ workspaceId: s.ws, folderId: s.boardsFolder })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: '{' })),
+  m('boards:create', (s) => ({ workspaceId: s.ws, board: `{"cards":[],"metadata":${deep}}` })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: 'x'.repeat(900001) })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: Array.from({ length: 201 }, () => noop('many')) })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('large'), op: 'x'.repeat(200001) }] })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: Number.MAX_SAFE_INTEGER })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: `{"cards":[],"metadata":${deep}}`, at: Number.MAX_SAFE_INTEGER })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: 'x'.repeat(900001), at: Number.MAX_SAFE_INTEGER })),
   m('boards:update', () => ({ boardId: missing(10003), name: 'Gone' })),
 ];

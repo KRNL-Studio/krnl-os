@@ -90,13 +90,6 @@ impl<'de> Deserialize<'de> for Node {
     }
 }
 impl Node {
-    pub fn parse(s: &str) -> Result<Self, serde_json::Error> {
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.disable_recursion_limit();
-        let value = Self::deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
-    }
     pub(crate) fn object() -> Self {
         Self::Object(vec![])
     }
@@ -713,7 +706,7 @@ pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
 }
 // TS: hub/convex/lib/boardOps.ts:339 (safeIds)
 pub fn safe_ids(x: &mut Node, depth: usize) -> AppResult<()> {
-    if depth > 200 {
+    if depth >= MAX_JSON_DEPTH {
         return Err(deep());
     }
     match x {
@@ -756,7 +749,7 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     if js_len(snapshot) + operations.iter().map(|s| js_len(s)).sum::<usize>() > MAX_REPLAY_CHARS {
         return Err(bad("Board changes are too large to read; open the board in KRNL OS to save it first"));
     }
-    let mut b = Node::parse(snapshot).map_err(|_| bad("Invalid board snapshot"))?;
+    let mut b: Node = parse_board_json(snapshot, "Invalid board snapshot")?;
     if !b.obj() || (b.has("cards") && !b.get("cards").array()) {
         return Err(bad("Invalid board content"));
     }
@@ -765,7 +758,7 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     }
     safe_ids(&mut b, 0)?;
     for encoded in operations {
-        let mut op = Node::parse(encoded).map_err(|_| bad("Invalid board change"))?;
+        let mut op: Node = parse_board_json(encoded, "Invalid board change")?;
         if !op.obj() {
             return Err(bad("Invalid board change"));
         }
@@ -773,6 +766,40 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
         apply_board_op(&mut b, &op)?;
     }
     Ok(b)
+}
+
+// TS: hub/convex/lib/boardOps.ts:372 (assertBoardDepth, parseBoardJson)
+const MAX_JSON_DEPTH: usize = 201;
+pub(crate) fn assert_board_depth(text: &str) -> AppResult<()> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut bytes = text.bytes();
+    while let Some(c) = bytes.next() {
+        match c {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return Err(deep());
+                }
+            }
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_board_json<'de, T: Deserialize<'de>>(text: &'de str, invalid: &str) -> AppResult<T> {
+    assert_board_depth(text)?;
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(|_| bad(invalid))?;
+    de.end().map_err(|_| bad(invalid))?;
+    Ok(value)
 }
 
 #[cfg(test)]

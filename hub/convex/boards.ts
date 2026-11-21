@@ -7,7 +7,7 @@ import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { claimsOf } from './lib/media';
 import { mintUploadUrl } from '../server/engine/runtime';
-import { BOARD_OP_TYPES, MAX_BOARD, MAX_OP } from './lib/boardOps';
+import { assertBoardDepth, BOARD_OP_TYPES, MAX_BOARD, MAX_OP, parseBoardJson } from './lib/boardOps';
 
 function starter(name: string) {
   return JSON.stringify({ id: 'b' + Math.random().toString(36).slice(2, 10), name, theme: 'paper', links: [], arrows: [], cards: [] });
@@ -71,7 +71,7 @@ export const list = query({
       let key = '';
       let preview: { x: number; y: number; w: number; h: number; label: string }[] = [];
       try {
-        const parsed = JSON.parse(b.board);
+        const parsed = parseBoardJson(b.board, 'Board is not valid JSON');
         cards = (parsed.cards ?? []).length;
         key = parsed.id ?? '';
         preview = (parsed.cards ?? []).slice(0, 24).filter((c: { x?: unknown; y?: unknown }) =>
@@ -135,7 +135,8 @@ export async function createBoard(
   const name = (a.name ?? '').trim().slice(0, 120) || 'Untitled board';
   const board = a.board ?? starter(name);
   if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
-  let theme = a.theme ?? 'paper';
+  assertBoardDepth(board);
+  let theme: string;
   try { theme = a.theme ?? JSON.parse(board).theme ?? 'paper'; } catch { fail('bad_request', 'Board is not valid JSON'); }
   return await ctx.db.insert('boards', {
     workspaceId: me.workspaceId,
@@ -226,8 +227,7 @@ export const ops = query({
 /** Every op type the canvas applies (lib/boardOps.ts mirrors its OPS table). Anything else would be
  *  stored, then fail to replay for every viewer, so it is refused at the door. */
 function checkOpJson(text: string) {
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { fail('bad_request', 'That change is not valid JSON'); }
+  const parsed: unknown = parseBoardJson(text, 'That change is not valid JSON');
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !BOARD_OP_TYPES.has((parsed as { type?: unknown }).type as string)) {
     fail('bad_request', 'That change is not a board operation');
   }
@@ -266,6 +266,7 @@ export const saveSnapshot = mutation({
     const { board: b } = await editable(ctx, boardId);
     if (at < b.snapshotAt) return null; // someone saved a later one already
     if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
+    assertBoardDepth(board);
     let theme = b.theme;
     try { theme = JSON.parse(board).theme ?? theme; } catch { fail('bad_request', 'Board is not valid JSON'); }
     await ctx.db.patch('boards', boardId, { board, snapshotAt: at, theme });
