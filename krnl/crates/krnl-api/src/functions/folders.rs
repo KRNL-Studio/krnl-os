@@ -14,19 +14,20 @@ use std::sync::Arc;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Tracked, Write};
+use krnl_store::{kept_field, Doc, Index, Order, Read, Tracked, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, js_number_text, js_slice, truthy};
-use super::{fields, now_ms, str_of, Functions, Run};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, ask_page, audience_changes, audience_of, current_members, decider_for, device_for, folders_of,
     in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens, Access,
     Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
+use crate::{scheduler, App};
 
 pub const FUNCTIONS: Functions = &[
     ("folders:create", Run::Mutation(create)),
@@ -39,6 +40,7 @@ pub const FUNCTIONS: Functions = &[
     ("folders:contents", Run::Query(contents)),
     ("folders:audience", Run::Query(audience)),
 ];
+pub const JOBS: Jobs = &[("folders:removeRest", Job::Mutation(remove_rest))];
 
 /// Most things filed in one folder that a single folder read or delete will handle.
 const FOLDER_CONTENTS: usize = 500;
@@ -260,7 +262,7 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(create_folder(ctx, w, &me, &project_id, parent_id.as_deref(), &name)?))
 }
 
-/// Make a folder, as the app and the agent API both do it. TS: folders.ts:86 `createFolder`
+/// Make a folder, as the app and the agent API both do it. TS: folders.ts:87 `createFolder`
 pub(crate) fn create_folder(
     ctx: &Ctx,
     w: &Write,
@@ -300,13 +302,13 @@ pub(crate) fn create_folder(
     Ok(w.insert(Table::Folders, doc)?)
 }
 
-/// The signed-in member, for a folder's workspace. TS: folders.ts:118 `signedIn`
+/// The signed-in member, for a folder's workspace. TS: folders.ts:119 `signedIn`
 fn signed_in(ctx: &Ctx, w: &Write, folder_id: &str) -> AppResult<Doc> {
     let row = w.get(Table::Folders, folder_id)?.ok_or_else(|| not_found("No such folder"))?;
     require_member(ctx, w, str_of(&row, "workspaceId"))
 }
 
-/// A folder the member may organise, and every folder in the workspace. TS: folders.ts:125 `organisable`
+/// A folder the member may organise, and every folder in the workspace. TS: folders.ts:126 `organisable`
 fn organisable(ac: &Access, r: &Read, folder_id: &str) -> AppResult<(Doc, Arc<Folders>)> {
     let f = visible_folder(ac, folder_id, None)?;
     if !can_organise(&ac.perms(opt(&f, "projectId"))?) {
@@ -331,7 +333,7 @@ pub fn rename(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// Rename a folder, as the app and the agent API both do it. TS: folders.ts:143 `renameFolder`
+/// Rename a folder, as the app and the agent API both do it. TS: folders.ts:144 `renameFolder`
 pub(crate) fn rename_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str, name: &str) -> AppResult<()> {
     organisable(&access(ctx, w, me), w, folder_id)?;
     w.patch(Table::Folders, folder_id, fields(json!({ "name": clean_name(name)? })))?;
@@ -376,7 +378,7 @@ fn height(all: &Folders, folder_id: &str, depth: usize) -> AppResult<usize> {
 }
 
 /// Move a folder, as the app and the agent API both do it. Only an owner or admin may change who can
-/// see what is in it by moving it. TS: folders.ts:160 `moveFolder`
+/// see what is in it by moving it. TS: folders.ts:161 `moveFolder`
 pub(crate) fn move_folder(
     ctx: &Ctx,
     w: &Write,
@@ -449,7 +451,7 @@ pub fn set_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 /// Restrict a folder to some members, or open it to everyone with access to its project (None): the
 /// browser, and agents over the API. An agent decides as its device's owner, never in a run
-/// (`decider_for`). TS: folders.ts:203 `setFolderAccess`
+/// (`decider_for`). TS: folders.ts:204 `setFolderAccess`
 pub(crate) fn set_folder_access(
     ctx: &Ctx,
     w: &Write,
@@ -527,7 +529,7 @@ pub fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Delete a folder, as the app and the agent API both do it. Returns how many things moved up to its
-/// parent. TS: folders.ts:239 `removeFolder`
+/// parent. TS: folders.ts:240 `removeFolder`
 pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> AppResult<usize> {
     let (f, all) = organisable(&access(ctx, w, me), w, folder_id)?;
     let project_id = str_of(&f, "projectId");
@@ -545,49 +547,84 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
             return Err(forbidden(ASK_AN_ADMIN));
         }
     }
+    remove_batch(w, &f, &all)
+}
+
+// TS: folders.ts:252 `removeRest`
+fn remove_rest(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let folder_id = folder_args(a)?;
+    if let Some(f) = w.get(Table::Folders, &folder_id)? {
+        let ctx = Ctx::new(app, &app.identity);
+        let all = folders_of(&ctx, w, str_of(&f, "workspaceId"))?;
+        remove_batch(w, &f, &all)?;
+    }
+    Ok(Value::Null)
+}
+
+// TS: folders.ts:262 `removeBatch`
+fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
+    let project_id = str_of(f, "projectId");
+    let up = opt(f, "parentId");
     let mut moved = 0;
-    let mut order = siblings(&all, project_id, up).last().and_then(|x| order_of(x)).unwrap_or(0.0) + 1.0;
-    for c in siblings(&all, project_id, Some(id(&f))) {
+    let mut order = siblings(all, project_id, up).last().and_then(|x| order_of(x)).unwrap_or(0.0) + 1.0;
+    for c in siblings(all, project_id, Some(id(f))) {
         let parent = up.map_or(Value::Null, |p| json!(p));
         w.patch(Table::Folders, id(c), fields(json!({ "parentId": parent, "order": js_number(order) })))?;
         order += 1.0;
         moved += 1;
     }
     // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
-    let issues = filed_in(w, Table::Issues, id(&f), FOLDER_CONTENTS + 1)?;
-    let channels = filed_in(w, Table::Channels, id(&f), FOLDER_CONTENTS + 1)?;
-    let docs = filed_in(w, Table::Docs, id(&f), FOLDER_CONTENTS + 1)?;
-    let boards = filed_in(w, Table::Boards, id(&f), FOLDER_CONTENTS + 1)?;
-    let databases = filed_in(w, Table::Databases, id(&f), FOLDER_CONTENTS + 1)?;
-    if [&issues, &channels, &docs, &boards, &databases].iter().any(|rows| rows.len() > FOLDER_CONTENTS) {
-        return Err(bad("This folder holds too much to delete at once; move some of it out first"));
-    }
     let folder = up.map_or(Value::Null, |p| json!(p));
-    for i in &issues {
-        w.patch(Table::Issues, id(i), fields(json!({ "folderId": folder })))?;
-        touch_issue(w, id(i))?;
+    let mut more = false;
+    for table in [Table::Issues, Table::Channels, Table::Docs, Table::Boards, Table::Databases] {
+        let rows = filed_in(w, table, id(f), FOLDER_CONTENTS + 1)?;
+        more |= rows.len() > FOLDER_CONTENTS;
+        for row in rows.iter().take(FOLDER_CONTENTS) {
+            w.patch(table, id(row), fields(json!({ "folderId": folder })))?;
+            if table == Table::Issues {
+                touch_issue(w, id(row))?;
+            }
+            moved += 1;
+        }
     }
-    for c in &channels {
-        w.patch(Table::Channels, id(c), fields(json!({ "folderId": folder })))?;
+    more |= move_kept_rows(w, f, up)?;
+    if more {
+        scheduler::run_after(w, 0.0, "folders:removeRest", json!({ "folderId": id(f) }))?;
+    } else {
+        w.delete(Table::Folders, id(f))?;
     }
-    for d in &docs {
-        w.patch(Table::Docs, id(d), fields(json!({ "folderId": folder })))?;
-    }
-    for b in &boards {
-        w.patch(Table::Boards, id(b), fields(json!({ "folderId": folder })))?;
-    }
-    for d in &databases {
-        w.patch(Table::Databases, id(d), fields(json!({ "folderId": folder })))?;
-    }
-    moved += issues.len() + channels.len() + docs.len() + boards.len() + databases.len();
-    w.delete(Table::Folders, id(&f))?;
     Ok(moved)
+}
+
+/// Move rows an earlier import kept aside, with the same bound as the live tables.
+fn move_kept_rows(w: &Write, f: &Doc, parent: Option<&str>) -> AppResult<bool> {
+    let filed = format!("workspaceId = ?1 and {} = ?2", kept_field("folderId"));
+    let workspace_id = str_of(f, "workspaceId");
+    let moved = w
+        .conn()
+        .execute(
+            &format!(
+                "update importedRows
+             set doc = case when ?4 is null then json_remove(doc, '$.folderId') else json_set(doc, '$.folderId', ?4) end
+             where id in (select id from importedRows where {filed} limit ?3)"
+            ),
+            (workspace_id, id(f), FOLDER_CONTENTS as i64, parent),
+        )
+        .map_err(anyhow::Error::from)?;
+    if moved < FOLDER_CONTENTS {
+        return Ok(false);
+    }
+    w.conn()
+        .query_row(&format!("select exists(select 1 from importedRows where {filed})"), (workspace_id, id(f)), |row| {
+            row.get(0)
+        })
+        .map_err(|e| anyhow::Error::from(e).into())
 }
 
 /// Where something about an issue or channel may be said: a channel no wider than any of the folders
 /// given. The preferred channel, else one filed in one of those folders, else the project's general
 /// (or its first channel); None when none is narrow enough. T4's reportChannel and T5's agent API
-/// call this. TS: folders.ts:280 `channelWithin`
+/// call this. TS: folders.ts:300 `channelWithin`
 pub(crate) fn channel_within(
     ctx: &Ctx,
     r: &Read,
@@ -613,7 +650,7 @@ pub(crate) fn channel_within(
 
 /* ------------------------------------------------------------------ filing */
 
-/// Where a kind of thing is kept. TS: folders.ts:312
+/// Where a kind of thing is kept. TS: folders.ts:332
 pub(crate) fn table_of(kind: ItemKind) -> AppResult<Table> {
     Ok(match kind {
         ItemKind::Channel => Table::Channels,
@@ -651,7 +688,7 @@ pub fn file(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// File a channel, issue, doc, board or database in a folder of its project, or with none take it out.
-/// TS: folders.ts:318 `fileItem`
+/// TS: folders.ts:338 `fileItem`
 pub(crate) fn file_item(
     ctx: &Ctx,
     w: &Write,
@@ -747,7 +784,7 @@ pub fn file_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Each thing is filed as one is, and one that cannot be is skipped, saying why. One id named twice is
-/// filed once, as the kind it was last named with. TS: folders.ts:363 `fileManyFor`
+/// filed once, as the kind it was last named with. TS: folders.ts:383 `fileManyFor`
 pub(crate) fn file_many_for(
     ctx: &Ctx,
     w: &Write,
@@ -877,7 +914,7 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                     o
                 }));
             }
-            // TS: folders.ts:430
+            // TS: folders.ts:450
             for d in listed_in(r, &viewer, Table::Databases, folder_id)? {
                 if truthy(d.get().get("archived")) {
                     continue;
@@ -889,7 +926,7 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 }));
             }
         }
-        // TS: folders.ts:433
+        // TS: folders.ts:453
         if p.boards != Level::None {
             for b in listed_in(r, &viewer, Table::Boards, folder_id)? {
                 if !truthy(b.get().get("archived")) {
@@ -1022,7 +1059,7 @@ mod tests {
             .unwrap()
     }
 
-    /// folders.ts:280 has no test of its own: T4's reportChannel and T5's agent API rely on this order.
+    /// folders.ts:300 has no test of its own: T4's reportChannel and T5's agent API rely on this order.
     #[test]
     fn a_channel_within_is_the_preferred_then_a_filed_then_general_then_the_first_and_never_wider() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

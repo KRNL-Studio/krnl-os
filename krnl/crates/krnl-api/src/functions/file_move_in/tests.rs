@@ -591,7 +591,7 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     let read = fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file}));
     assert_eq!(get(&fx.w.app, read["url"].as_str().unwrap(), None).await, (StatusCode::OK, fx.bytes[1].clone()));
 
-    // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:260). The
+    // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:272). The
     // exported claim was taken off the page in the list before; here it is shown in the list again.
     fx.w.patch(Table::DocMedia, first, json!({"removedAt":null}));
     let key = stored(&fx, file).unwrap()["key"].as_str().unwrap().to_owned();

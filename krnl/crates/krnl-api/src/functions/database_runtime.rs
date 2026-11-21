@@ -157,11 +157,11 @@ pub(crate) fn database_rows_for(
     selector: &RowSelector,
 ) -> AppResult<Vec<Value>> {
     enum By<'a> {
-        Ids(HashSet<&'a str>),
+        Ids(&'a [Value]),
         Key(&'a str, &'a [Value]),
     }
     let by = match (selector.row_ids, selector.key_property, selector.key_values) {
-        (Some(ids), _, _) if ids.len() <= 500 => By::Ids(ids.iter().filter_map(Value::as_str).collect()),
+        (Some(ids), _, _) if ids.len() <= 500 => By::Ids(ids),
         (_, Some(key), Some(values))
             if !key.is_empty()
                 && values.len() <= 500
@@ -175,18 +175,27 @@ pub(crate) fn database_rows_for(
         }
         _ => return Err(engine_error("Invalid row lookup")),
     };
-    let mut rows = database_rows(r, database_id)?;
-    rows.retain(|row| {
-        (selector.with_archived || field(row, "archived") == &Value::Bool(false))
-            && match &by {
-                By::Ids(ids) => ids.contains(string(field(row, "_id"))),
+    let live = |row: &Value| selector.with_archived || field(row, "archived") == &Value::Bool(false);
+    let rows = match by {
+        By::Ids(ids) => r
+            .get_by_ids(Table::DatabaseRows, ids, ("databaseId", database_id))?
+            .into_iter()
+            .map(Value::Object)
+            .filter(live)
+            .collect(),
+        By::Key(key, values) => {
+            let mut rows = database_rows(r, database_id)?;
+            rows.retain(|row| {
                 // (doc->'values'->key) = any(the key values), jsonb's equality.
-                By::Key(key, values) => row
-                    .get("values")
-                    .and_then(|v| v.get(*key))
-                    .is_some_and(|cell| values.iter().any(|v| jsonb_cmp(cell, v).is_eq())),
-            }
-    });
+                live(row)
+                    && row
+                        .get("values")
+                        .and_then(|v| v.get(key))
+                        .is_some_and(|cell| values.iter().any(|v| jsonb_cmp(cell, v).is_eq()))
+            });
+            rows
+        }
+    };
     if rows.len() > 1000 {
         return Err(engine_error("Key matches too many rows"));
     }
@@ -507,11 +516,15 @@ mod tests {
             x.store
                 .read(|r| database_rows_for(r, &x.database, &properties, selector).map_err(|e| anyhow::anyhow!("{e}")))
         };
-        let ids = [json!(a), json!(c), json!(d)];
+        let ids = [json!(d), json!(c), json!(b), json!(a), json!(a), json!(1)];
         let by_id = RowSelector { row_ids: Some(&ids), key_property: None, key_values: None, with_archived: false };
-        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), vec![a.clone()]);
+        let (rows, reads) =
+            x.store.read_tracked(|r| Ok(database_rows_for(r, &x.database, &properties, &by_id)?)).unwrap();
+        let returned: Vec<_> = rows.iter().map(|row| row["_id"].as_str().unwrap()).collect();
+        assert_eq!(returned, [a.as_str(), b.as_str()]);
+        assert_eq!(reads.0.keys().collect::<Vec<_>>(), [&format!("id:{}", x.database)]);
         let by_id = RowSelector { with_archived: true, ..by_id };
-        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), sorted(vec![a.clone(), c.clone()]));
+        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), sorted(vec![a.clone(), b.clone(), c.clone()]));
         // jsonb's equality: 2 is 2.0.
         let values = [json!(2)];
         let by_key =

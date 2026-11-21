@@ -1398,8 +1398,7 @@ fn board_image_refuses_a_large_old_or_missing_upload_and_one_a_document_holds() 
     assert_eq!(place("not-an-id"), "No such upload. Get a link with board_upload_url and upload the image first.");
     let big = upload(&w, "x", "image/png", id);
     w.patch(Table::Storage, &big, json!({ "size": 4 * 1024 * 1024 + 1 }));
-    // Through the dispatcher a refusal undoes the call, the upload's deletion with it, as a refused TS
-    // mutation does; World::call keeps what the call wrote, so it shows the deletion.
+    // A refusal rolls the upload deletion back through both the dispatcher and World::call.
     let Reply::Refused { message, .. } = w.dispatch(&key, BOT, "board_image", json!({ "id": id, "storageId": big }))
     else {
         panic!("a large picture was placed")
@@ -1407,7 +1406,7 @@ fn board_image_refuses_a_large_old_or_missing_upload_and_one_a_document_holds() 
     assert_eq!(message, "Images are limited to 4 MB");
     assert!(still_stored(&w, &big));
     assert_eq!(place(&big), "Images are limited to 4 MB");
-    assert!(!still_stored(&w, &big));
+    assert!(still_stored(&w, &big));
     // Only a fresh upload can be claimed: one from more than an hour ago is refused.
     let b = row(&w, Table::Boards, id);
     let old = krnl_core::new_id(Table::Storage);

@@ -21,6 +21,8 @@ export const IMPORT_MAX_ROWS = 50_000;
 export const IMPORT_CHUNK_ROWS = 500;
 /** What one chunk may carry, in characters, so a chunk fits in a request and in a document. */
 const CHUNK_CHARS = 2_000_000;
+/** Bound the chunk bodies read by one cleanup mutation. Short uploads may use up to one chunk per row. */
+const CLEANUP_CHUNKS = 16;
 /** Errors kept on the record. The count says how many there were in all. */
 const ERRORS_KEPT = 100;
 /** An import that has not finished after this long no longer blocks the next one. Rows still arriving go stale sooner. */
@@ -105,9 +107,20 @@ async function dropChunks(ctx: MutationCtx, importId: Id<'databaseImports'>) {
   const chunks = await ctx.db
     .query('databaseImportChunks')
     .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId))
-    .take(IMPORT_MAX_ROWS / IMPORT_CHUNK_ROWS + 1);
+    .take(CLEANUP_CHUNKS);
   for (const chunk of chunks) await ctx.db.delete('databaseImportChunks', chunk._id);
+  if (chunks.length === CLEANUP_CHUNKS)
+    await ctx.scheduler.runAfter(0, internal.databaseImports.cleanChunks, { importId });
 }
+
+export const cleanChunks = internalMutation({
+  args: { importId: v.id('databaseImports') },
+  returns: v.null(),
+  handler: async (ctx, { importId }) => {
+    await dropChunks(ctx, importId);
+    return null;
+  },
+});
 
 /** Ends an import that cannot go on. Rows already added stay in their batch, and the message says so. */
 async function stopJob(ctx: MutationCtx, job: Job, message: string) {
@@ -128,6 +141,7 @@ export const start = mutation({
     total: v.number(),
     /** The property for each CSV column, or null to skip the column. */
     columns: v.array(v.union(v.string(), v.null())),
+    headers: v.optional(v.array(v.string())),
     /** Properties the import creates, already named in `columns`. */
     newProperties: v.array(databaseProperty),
     keyProperty: v.optional(v.string()),
@@ -140,7 +154,8 @@ export const start = mutation({
     const database = await databaseFor(ctx, me, a.databaseId, 'edit');
     if (!Number.isInteger(a.total) || a.total < 1 || a.total > IMPORT_MAX_ROWS)
       fail('bad_request', `Import 1 to ${IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows at a time`);
-    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100) fail('bad_request', 'Invalid import');
+    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100 || (a.headers && a.headers.length !== a.columns.length))
+      fail('bad_request', 'Invalid import');
     const now = Date.now();
     const lately = await takeVisible(
       ctx.db.query('databaseImports').withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId)).order('desc'),
@@ -172,6 +187,7 @@ export const start = mutation({
       received: 0,
       done: 0,
       columns: a.columns,
+      ...(a.headers ? { headers: a.headers } : {}),
       ...(a.keyProperty ? { keyProperty: a.keyProperty } : {}),
       added: 0,
       updated: 0,
@@ -278,13 +294,22 @@ export const process = internalMutation({
     const me = await ctx.db.get('members', job.createdBy);
     if (!me || me.removed) fail('forbidden', 'The member who started this import has left the workspace');
     const database = await databaseFor(ctx, me, job.databaseId, 'edit');
+    const properties = database.properties;
+    const mapping = mappingOf(properties, job.columns);
+    for (const [i, id] of job.columns.entries()) {
+      if (!id) continue;
+      const property = mapping[i];
+      if (property && !automatic(property.type)) continue;
+      const header = job.headers?.[i] || String(i + 1);
+      const reason = property ? 'its property is now filled in automatically.' : 'its property was removed.';
+      await stopJob(ctx, job, `The column ${header} can no longer be imported: ${reason}`);
+      return { finished: true };
+    }
     const chunk = await ctx.db
       .query('databaseImportChunks')
       .withIndex('by_importId_and_offset', (q) => q.eq('importId', job._id).eq('offset', job.done))
       .first();
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
-    const properties = database.properties;
-    const mapping = mappingOf(properties, job.columns);
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
     const members = await membersOf(ctx, me.workspaceId);
     const done = job.done + chunk.records.length;

@@ -591,6 +591,28 @@ pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_
     if content_uses(&doc, storage_id) {
         return Err(fail("conflict", "The page still shows this file. Remove it from the page first."));
     }
+    let row = match doc.get("databaseRowId").and_then(Value::as_str) {
+        Some(row_id) => w.get(Table::DatabaseRows, row_id)?,
+        None => None,
+    };
+    if let Some(row) = row.filter(|row| row.get("pageId") == doc.get("_id")) {
+        let database = w.get(Table::Databases, str_of(&row, "databaseId"))?;
+        let listed = database
+            .as_ref()
+            .and_then(|db| db.get("properties"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("files"))
+            .filter_map(|p| row.get("values")?.get(p.get("id")?.as_str()?)?.as_array())
+            .any(|files| files.iter().any(|file| file.as_str() == Some(storage_id)));
+        if listed {
+            return Err(fail(
+                "bad_request",
+                "A Files property of this row still lists that file. Remove it there first.",
+            ));
+        }
+    }
     let touched = || fields(json!({ "updatedAt": js_number(now_ms()), "updatedBy": me["_id"] }));
     if revision_uses(w, str_of(&doc, "_id"), storage_id)? || elsewhere_uses(w, &doc, storage_id)? {
         w.patch(Table::DocMedia, str_of(claim, "_id"), fields(json!({ "removedAt": js_number(now_ms()) })))?;
@@ -613,7 +635,7 @@ struct DocFileArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:267 detach
+/// TS: hub/convex/filesAccess.ts:277 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DocFileArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -630,7 +652,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:272 attach
+/// TS: hub/convex/filesAccess.ts:282 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -639,7 +661,7 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
 }
 
-/// TS: hub/convex/filesAccess.ts:278 copy
+/// TS: hub/convex/filesAccess.ts:288 copy
 fn copy(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DocFileArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -655,7 +677,7 @@ struct CopyBatchArgs {
     storage_ids: Vec<String>,
 }
 
-/// TS: hub/convex/filesAccess.ts:283 copyBatch
+/// TS: hub/convex/filesAccess.ts:293 copyBatch
 fn copy_batch(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let CopyBatchArgs { doc_id, storage_ids } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -669,7 +691,7 @@ fn copy_batch(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(copy_attachments(ctx, w, &doc_id, &storage_ids)?))
 }
 
-/// TS: hub/convex/filesAccess.ts:291 copyAttachments
+/// TS: hub/convex/filesAccess.ts:301 copyAttachments
 fn copy_attachments(ctx: &Ctx, w: &Write, doc_id: &str, storage_ids: &[String]) -> AppResult<Vec<String>> {
     let (_, me) = upload_target(ctx, w, doc_id, None)?;
     let mut sources = Vec::new();

@@ -1103,3 +1103,42 @@ async fn a_readable_claim_with_missing_bytes_returns_the_same_rpc_error_as_r2() 
         "errorData": { "code": "not_found", "message": "That file is no longer stored" } });
     assert_eq!(value, json!({ "results": [error, error], "receipts": true }));
 }
+
+// TS: hub/server/files.test.ts:498
+#[tokio::test]
+async fn a_files_property_of_a_row_keeps_its_attachment_until_the_cell_is_cleared() {
+    let mut f = files("detach-row");
+    let o = &f.w.owner;
+    let database_id = f.w.ok(o, "databases:create", json!({
+        "workspaceId": f.w.ws, "name": "Files",
+        "properties": [{"id": "title", "name": "Name", "type": "title"}, {"id": "files", "name": "Files", "type": "files"}]
+    }));
+    let added = f.w.ok(o, "databases:rowsAdd", json!({"databaseId": database_id, "rows": [{ "title": "Item" }]}));
+    let row_id = &added["ids"][0];
+    let page = f.w.ok(o, "databases:ensurePage", json!({"databaseId": database_id, "rowId": row_id}));
+    f.doc = page.as_str().unwrap().to_owned();
+    let file = f.uploaded(o);
+    let id = file["storageId"].as_str().unwrap();
+    let detach = || f.w.call(o, "filesAccess:detach", json!({"docId": f.doc, "storageId": id}));
+    f.w.ok(
+        o,
+        "databases:appendFiles",
+        json!({
+            "databaseId": database_id, "rowId": row_id, "propertyId": "files", "storageIds": [id],
+        }),
+    );
+    assert_eq!(
+        detach().unwrap_err().to_string(),
+        "A Files property of this row still lists that file. Remove it there first."
+    );
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    f.w.ok(
+        o,
+        "databases:rowsUpdate",
+        json!({
+            "databaseId": database_id, "edits": [{"rowId": row_id, "values": {"files": []}}],
+        }),
+    );
+    assert_eq!(detach().unwrap(), Value::Null);
+    assert_ne!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}

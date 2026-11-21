@@ -144,8 +144,10 @@ impl World {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
         let call = Call { token_hash, agent, action, args: &args, session_id: None };
-        let ran = self.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)));
-        ran.unwrap()
+        self.app
+            .store
+            .write(|w| handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner).map_err(anyhow::Error::from))
+            .map_err(crate::rpc::app_error)
     }
 
     pub(crate) fn ok(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Value {
@@ -253,6 +255,16 @@ fn an_agent_key_creates_its_member_and_revocation_stops_later_calls() {
     // keys.ts `revoke`.
     w.patch(Table::ApiKeys, &id, json!({ "revoked": true }));
     assert!(message(w.call(&key, "codex@test", "checkin", json!({})).unwrap_err()).contains("not valid"));
+}
+
+#[test]
+fn a_refused_first_agent_call_rolls_back_its_member() {
+    let w = World::new("first-call-rollback");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let error = w.call(&key, "codex@test", "issue", json!({})).unwrap_err();
+    assert!(message(error).contains("Pass the issue key or id"));
+    assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!("codex@test"))]).is_none());
 }
 
 // TS: agentApi.test.ts:35. Priya's workspace is put in the store as workspaces.create makes it, with a

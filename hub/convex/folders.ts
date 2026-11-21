@@ -14,8 +14,9 @@
  * The access rule itself is in lib/access.ts (`access`).
  */
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
+import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
 import {
@@ -245,6 +246,20 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
     for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
     if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
   }
+  return await removeBatch(ctx, f, all);
+}
+
+export const removeRest = internalMutation({
+  args: { folderId: v.id('folders') },
+  returns: v.null(),
+  handler: async (ctx, { folderId }): Promise<null> => {
+    const f = await ctx.db.get('folders', folderId);
+    if (f) await removeBatch(ctx, f, await foldersOf(ctx, f.workspaceId));
+    return null;
+  },
+});
+
+async function removeBatch(ctx: MutationCtx, f: Doc<'folders'>, all: Map<Id<'folders'>, Doc<'folders'>>): Promise<{ moved: number }> {
   const up = f.parentId;
   let moved = 0;
   let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
@@ -258,8 +273,12 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
   const docs = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
   const boards = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
   const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-  if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
-    fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
+  let more = false;
+  for (const rows of [issues, channels, docs, boards, databases]) {
+    if (rows.length > FOLDER_CONTENTS) {
+      rows.pop();
+      more = true;
+    }
   }
   for (const i of issues) {
     await ctx.db.patch('issues', i._id, { folderId: up });
@@ -270,7 +289,8 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
   for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
   for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
   moved += issues.length + channels.length + docs.length + boards.length + databases.length;
-  await ctx.db.delete('folders', f._id);
+  if (more) await ctx.scheduler.runAfter(0, internal.folders.removeRest, { folderId: f._id });
+  else await ctx.db.delete('folders', f._id);
   return { moved };
 }
 

@@ -98,6 +98,12 @@ create table importedFiles (id text primary key, workspaceId text not null, cont
                 " where (case when json_valid(doc) then json_extract(doc, '$.storageId') end) is not null;\n",
             ),
         },
+        Migration {
+            name: "import/003-kept-folder-contents",
+            sql: "create index importedRows_by_workspaceId_and_folderId
+                  on importedRows (workspaceId, (case when json_valid(doc) then json_extract(doc, '$.folderId') end))
+                  where (case when json_valid(doc) then json_extract(doc, '$.folderId') end) is not null;",
+        },
     ],
     indexes: &[],
 };
@@ -123,7 +129,8 @@ mod tests {
             .read(|r| {
                 let mut stmt = r.conn().prepare(
                     "select name, sql from sqlite_master where type = 'index' and tbl_name = 'importedRows'
-                     and name like 'importedRows_by_%' and name != 'importedRows_by_tbl' order by name",
+                     and name like 'importedRows_by_%'
+                     and name not in ('importedRows_by_tbl', 'importedRows_by_workspaceId_and_folderId') order by name",
                 )?;
                 let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 Ok(rows.collect::<Result<_, _>>()?)

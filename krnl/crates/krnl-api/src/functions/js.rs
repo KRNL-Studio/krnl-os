@@ -1,6 +1,7 @@
 //! Values as JavaScript has them, for the ports of today's TypeScript to give the same answers.
 
-use serde_json::Value;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
 
 /// Whether JavaScript reads a field as true: present, and not null, false, 0 or "".
 pub fn truthy(v: Option<&Value>) -> bool {
@@ -44,6 +45,23 @@ pub fn js_number(n: f64) -> Value {
     }
 }
 
+/// A number as today's engine stores and answers it: as itself, or, when JSON cannot hold it (Infinity,
+/// -0), in Convex's `$float` form, the little-endian bytes in base64, which the app's client decodes back
+/// to the same number (hub/server/engine/runtime.ts documentJson).
+pub(super) fn engine_number(n: f64) -> Value {
+    if n.is_finite() && !(n == 0.0 && n.is_sign_negative()) {
+        js_number(n)
+    } else {
+        json!({"$float": STANDARD.encode(n.to_le_bytes())})
+    }
+}
+/// A number `engine_number` wrote, back as itself.
+pub(super) fn number_in(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| {
+        let bytes = STANDARD.decode(v.get("$float")?.as_str()?).ok()?;
+        Some(f64::from_le_bytes(bytes.try_into().ok()?))
+    })
+}
 /// A number as JavaScript writes it into a string.
 pub fn js_number_text(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 9.0e15 {

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { readCsv } from '../shared/databaseCsv';
@@ -154,4 +154,49 @@ test('one import runs at a time, and only its owner can see it or feed it rows',
   expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'failed', message: 'The import was cancelled.' });
   // Cancelled, so the next one may start.
   await start(w.owner);
+});
+
+test('cancelling clears every chunk, even when the upload used more than 101 chunks', async () => {
+  const { t, owner, databaseId } = await world();
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'many-chunks',
+    total: 103,
+    columns: ['title'],
+    newProperties: [],
+  });
+  for (let offset = 0; offset < 103; offset++)
+    await owner.mutation(api.databaseImports.addChunk, { importId, offset, records: [['Lead']] });
+  await owner.mutation(api.databaseImports.cancel, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.query('databaseImportChunks')
+    .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first())).toBeNull();
+});
+
+test.each([
+  ['removed', 'its property was removed.'],
+  ['automatic', 'its property is now filled in automatically.'],
+] as const)('stops an import when a mapped property is %s', async (change, reason) => {
+  const { t, owner, databaseId } = await world();
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId, batchId: 'mapping-change', total: 1, columns: ['title', 'notes'],
+    headers: ['Company', 'Sales notes'], newProperties: [{ id: 'notes', name: 'Notes', type: 'text' }],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Acme', 'Keep this']] });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  if (change === 'removed') {
+    await owner.mutation(api.databases.properties, { databaseId, properties });
+  } else {
+    expect(await t.mutation(internal.databaseImports.process, { importId })).toEqual({ finished: false });
+    expect((await owner.query(api.databaseImports.get, { importId })).status).toBe('writing');
+    await owner.mutation(api.databases.convertProperty, {
+      databaseId, property: { id: 'notes', name: 'Notes', type: 'created_time' }, batchId: 'make-automatic',
+    });
+  }
+  await t.action(internal.databaseImports.work, { importId });
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
+    status: 'failed', added: 0, message: `The column Sales notes can no longer be imported: ${reason}`,
+  });
+  expect(await titles(owner, databaseId)).toEqual([]);
 });

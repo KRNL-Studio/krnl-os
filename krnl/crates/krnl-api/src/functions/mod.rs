@@ -281,6 +281,7 @@ const MODULE_JOBS: &[Jobs] = &[
     docs_node::JOBS,
     file_move_in::JOBS,
     file_sweep::JOBS,
+    folders::JOBS,
     github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
