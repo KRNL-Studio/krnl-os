@@ -513,6 +513,9 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         })
     };
     let order = order_of(run);
+    let shared = shared_workspace(w, str_of(run, "workspaceId"))?;
+    // Shared redemption rechecks the same issues after reservation has marked this run running.
+    let other_running = |_: &Viewer, candidate: &Doc| !shared || id(candidate) != id(run);
     for issue_id in mine {
         let runs = |status: &str| {
             Ok::<_, AppError>(
@@ -522,7 +525,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
                     .eq("status", status),
             )
         };
-        if !w.walk(&runs("running")?, Order::Asc, None)?.visible_take(&viewer, &all, 1).is_empty() {
+        if !w.walk(&runs("running")?, Order::Asc, None)?.visible_take(&viewer, &other_running, 1).is_empty() {
             return Ok(true);
         }
         // Later runs wait for this one, so only runs and rows up to its order are read. Ended-run rows
@@ -540,7 +543,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
             return Ok(true);
         }
         read.set(0);
-        if shared_workspace(w, str_of(run, "workspaceId"))? {
+        if shared {
             let linked =
                 shared_live_links(w, str_of(run, "workspaceId"), str_of(run, "agentId"), &issue_id, Some(order), 501)?;
             if linked.len() > 500 || linked.iter().any(|parent| ahead(Some(parent))) {
