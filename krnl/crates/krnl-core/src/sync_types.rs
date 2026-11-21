@@ -1,7 +1,7 @@
 //! Native device sync v2 contracts. Changing a serialized shape or identity requires a new version.
 
 use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::{id::is_id_of, Hlc, Table};
@@ -10,6 +10,48 @@ pub const FORMAT: u16 = 2;
 pub const SYNC_ALPN_V2: &[u8] = b"krnl/sync/2";
 pub const JOIN_ALPN_V2: &[u8] = b"krnl/join/2";
 pub const PAIR_ALPN_V2: &[u8] = b"krnl/pair/2";
+
+/// The tag is checked before decoding the record's data.
+struct V2;
+
+impl Serialize for V2 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FORMAT.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for V2 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let format = u16::deserialize(deserializer)?;
+        if format == FORMAT {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom(format!("unsupported sync format {format}")))
+        }
+    }
+}
+
+// Keep the version at the encoding boundary and leave the domain types usable as ordinary
+// Rust values. Each standalone record uses [format, data], including when embedded in another.
+macro_rules! versioned {
+    ($record:ident, $remote:literal) => {
+        impl Serialize for $record {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                #[derive(Serialize)]
+                struct Wire<'a>(V2, #[serde(with = $remote)] &'a $record);
+                Wire(V2, self).serialize(serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $record {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                struct Wire(V2, #[serde(with = $remote)] $record);
+                Ok(Wire::deserialize(deserializer)?.1)
+            }
+        }
+    };
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RowId")]
@@ -67,13 +109,15 @@ pub enum Feature {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Scope {
     pub workspace: TypedRowId,
     pub place: Place,
     pub feature: Feature,
     pub epoch: u64,
 }
+
+versioned!(Scope, "Scope");
 
 impl Scope {
     /// Check the address shape. Admission must separately verify placement and the epoch's grant.
@@ -89,11 +133,13 @@ impl Scope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ImportOrigin {
     pub archive_sha256: [u8; 32],
     pub importer_plan: u32,
 }
+
+versioned!(ImportOrigin, "ImportOrigin");
 
 /// Chosen once at the writing transaction and retained on replay or retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,7 +147,7 @@ pub struct TransactionId(pub [u8; 16]);
 
 /// The creation of a row incarnation. Ordinary edits must carry the same origin.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RowOrigin {
     Created {
         device: [u8; 32],
@@ -114,6 +160,8 @@ pub enum RowOrigin {
     },
 }
 
+versioned!(RowOrigin, "RowOrigin");
+
 /// Changes address an entire ordinary field or an individual cell of databaseRows.values.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,9 +173,83 @@ pub enum Field {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Set { field: Field, value: Value },
-    Clear { field: Field },
+    Set {
+        field: Field,
+        #[serde(deserialize_with = "unique_value")]
+        value: Value,
+    },
+    Clear {
+        field: Field,
+    },
     Delete,
+}
+
+/// Read a change value directly from the decoder so no object can silently discard a key.
+fn unique_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+
+    #[derive(Deserialize)]
+    struct Unique(#[serde(deserialize_with = "unique_value")] Value);
+
+    struct UniqueValue;
+
+    impl<'de> Visitor<'de> for UniqueValue {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("JSON with unique object keys")
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
+            Ok(Value::from(value))
+        }
+
+        fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
+            Ok(Value::from(value))
+        }
+
+        fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
+            Ok(Value::from(value))
+        }
+
+        fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
+            serde_json::Number::from_f64(value).map(Value::Number).ok_or_else(|| E::custom("nonfinite sync number"))
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
+            Ok(Value::from(value))
+        }
+
+        fn visit_string<E: Error>(self, value: String) -> Result<Value, E> {
+            Ok(Value::from(value))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(Unique(value)) = seq.next_element()? {
+                values.push(value);
+            }
+            Ok(Value::Array(values))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(&key) {
+                    return Err(A::Error::custom("duplicate sync object key"));
+                }
+                let Unique(value) = map.next_value()?;
+                fields.insert(key, value);
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+
+    deserializer.deserialize_any(UniqueValue)
 }
 
 /// The declaration order is merge precedence, least to greatest.
@@ -139,13 +261,15 @@ pub enum WriteKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Operation {
     #[serde(with = "clock")]
     pub hlc: Hlc,
     pub kind: WriteKind,
     pub change: Change,
 }
+
+versioned!(Operation, "Operation");
 
 impl Operation {
     /// Baselines use one fixed stamp. Import scan order and promotion time do not affect identity.
@@ -207,14 +331,50 @@ mod clock {
 
 /// Claimed placement of a complete row mutation. The receiver resolves both sides independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Placement {
+    #[serde(deserialize_with = "nullable_scope")]
     pub before: Option<Scope>,
+    #[serde(deserialize_with = "nullable_scope")]
     pub after: Option<Scope>,
 }
 
+versioned!(Placement, "placement_wire");
+
+mod placement_wire {
+    use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(placement: &Placement, serializer: S) -> Result<S::Ok, S::Error> {
+        Placement::serialize(placement, serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Placement, D::Error> {
+        struct PlacementMap;
+
+        impl<'de> Visitor<'de> for PlacementMap {
+            type Value = Placement;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a placement object with before and after")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Placement, A::Error> {
+                Placement::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer.deserialize_map(PlacementMap)
+    }
+}
+
+fn nullable_scope<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Scope>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct RowMutation {
     pub transaction: TransactionId,
     pub row: TypedRowId,
@@ -223,9 +383,11 @@ pub struct RowMutation {
     pub operations: Vec<Operation>,
 }
 
+versioned!(RowMutation, "RowMutation");
+
 /// Transport provenance, kept independently of the identity of the operations being carried.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct BatchProvenance {
     pub scope: Scope,
     pub author: [u8; 32],
@@ -233,12 +395,16 @@ pub struct BatchProvenance {
     pub batch_hash: [u8; 32],
 }
 
+versioned!(BatchProvenance, "BatchProvenance");
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ApplyReceipt {
     pub batch: BatchProvenance,
     pub dirty_rows: Vec<TypedRowId>,
 }
+
+versioned!(ApplyReceipt, "ApplyReceipt");
 
 #[cfg(test)]
 mod tests {
@@ -246,7 +412,7 @@ mod tests {
     use serde_json::json;
 
     const ISSUE: &str = "k172tw8p8avjdc2405h7safvngsfa2ya";
-    const CREATED: &str = r#"{"created":{"device":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"transaction":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}}"#;
+    const CREATED: &str = r#"[2,{"created":{"device":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"transaction":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}}]"#;
 
     fn id(change: Change) -> String {
         let row = TypedRowId::new(Table::Issues, ISSUE.into()).unwrap();
@@ -275,7 +441,7 @@ mod tests {
         let change = Change::Set { field: Field::Cell("x".into()), value: json!({"z": [{"b": 2, "a": 1}], "a": 0}) };
         assert!(id(change.clone()).ends_with(r#",{"set":{"field":{"cell":"x"},"value":{"a":0,"z":[{"a":1,"b":2}]}}}]"#));
         let op = Operation { hlc: Operation::BASELINE_CLOCK, kind: WriteKind::Baseline, change };
-        let wire = r#"{"hlc":[0,0,0],"kind":"baseline","change":{"set":{"field":{"cell":"x"},"value":{"a":0,"z":[{"a":1,"b":2}]}}}}"#;
+        let wire = r#"[2,{"hlc":[0,0,0],"kind":"baseline","change":{"set":{"field":{"cell":"x"},"value":{"a":0,"z":[{"a":1,"b":2}]}}}}]"#;
         assert_eq!(serde_json::to_string(&op).unwrap(), wire);
         assert_eq!(serde_json::from_str::<Operation>(wire).unwrap(), op);
     }
@@ -294,6 +460,58 @@ mod tests {
     }
 
     #[test]
+    fn wire_rejects_duplicate_values_and_omitted_placement_sides() {
+        for value in [r#"{"x":1,"x":2}"#, r#"{"outer":[{"x":1,"\u0078":2}]}"#] {
+            let wire = format!(
+                r#"[2,{{"hlc":[0,0,0],"kind":"baseline","change":{{"set":{{"field":{{"cell":"x"}},"value":{value}}}}}}}]"#
+            );
+            let error = serde_json::from_str::<Operation>(&wire).unwrap_err();
+            assert!(error.to_string().contains("duplicate sync object key"), "{error}");
+        }
+        for body in
+            [r#"{"before":null}"#, r#"{"after":null}"#, r#"{"before":null,"before":null,"after":null}"#, "[null,null]"]
+        {
+            assert!(serde_json::from_str::<Placement>(&format!("[2,{body}]")).is_err());
+        }
+        let placement: Placement = serde_json::from_str(r#"[2,{"before":null,"after":null}]"#).unwrap();
+        assert_eq!(placement, Placement { before: None, after: None });
+    }
+
+    #[test]
+    fn golden_row_mutation_and_unknown_required_versions() {
+        let mutation = RowMutation {
+            transaction: TransactionId([1; 16]),
+            row: TypedRowId::new(Table::Issues, ISSUE.into()).unwrap(),
+            origin: RowOrigin::Created { device: [0; 32], transaction: TransactionId([1; 16]) },
+            placement: Placement { before: None, after: None },
+            operations: vec![Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Delete,
+            }],
+        };
+        let wire = format!(
+            concat!(
+                r#"[2,{{"transaction":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"row":{{"table":10008,"id":"{}"}},"#,
+                r#""origin":{},"placement":[2,{{"before":null,"after":null}}],"#,
+                r#""operations":[[2,{{"hlc":[0,0,0],"kind":"baseline","change":"delete"}}]]}}]"#
+            ),
+            ISSUE, CREATED,
+        );
+        assert_eq!(serde_json::to_string(&mutation).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<RowMutation>(&wire).unwrap(), mutation);
+        for future in [wire.replacen("[2,", "[3,", 1), wire.replace(r#""placement":[2,"#, r#""placement":[3,"#)] {
+            let error = serde_json::from_str::<RowMutation>(&future).unwrap_err();
+            assert!(error.to_string().contains("unsupported sync format 3"));
+        }
+        assert!(serde_json::from_str::<RowMutation>(&wire[3..wire.len() - 1]).is_err());
+        assert!(Operation::from_id(id(Change::Delete).replacen("[2,", "[3,", 1).as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported sync operation identity format 3"));
+    }
+
+    #[test]
     fn golden_scope_and_import_origin() {
         let workspace = "m5700000000000000000000000001vwg";
         let scope = Scope {
@@ -303,13 +521,13 @@ mod tests {
             epoch: 4,
         };
         let wire = format!(
-            r#"{{"workspace":{{"table":10017,"id":"{workspace}"}},"place":"workspace","feature":"docs","epoch":4}}"#
+            r#"[2,{{"workspace":{{"table":10017,"id":"{workspace}"}},"place":"workspace","feature":"docs","epoch":4}}]"#
         );
         assert_eq!(serde_json::to_string(&scope).unwrap(), wire);
         assert_eq!(serde_json::from_str::<Scope>(&wire).unwrap(), scope);
         assert!(scope < Scope { epoch: 5, ..scope.clone() });
         let placement = Placement { before: None, after: Some(scope.clone()) };
-        let placement_wire = format!(r#"{{"before":null,"after":{wire}}}"#);
+        let placement_wire = format!(r#"[2,{{"before":null,"after":{wire}}}]"#);
         assert_eq!(serde_json::to_string(&placement).unwrap(), placement_wire);
         assert_eq!(serde_json::from_str::<Placement>(&placement_wire).unwrap(), placement);
 
@@ -321,8 +539,8 @@ mod tests {
         const HASH: &str = "[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]";
         let receipt_wire = format!(
             concat!(
-                r#"{{"batch":{{"scope":{scope},"author":{author},"sequence":8,"batch_hash":{hash}}},"#,
-                r#""dirty_rows":[{{"table":10008,"id":"{issue}"}}]}}"#,
+                r#"[2,{{"batch":[2,{{"scope":{scope},"author":{author},"sequence":8,"batch_hash":{hash}}}],"#,
+                r#""dirty_rows":[{{"table":10008,"id":"{issue}"}}]}}]"#,
             ),
             scope = wire,
             author = AUTHOR,
@@ -331,10 +549,14 @@ mod tests {
         );
         assert_eq!(serde_json::to_string(&receipt).unwrap(), receipt_wire);
         assert_eq!(serde_json::from_str::<ApplyReceipt>(&receipt_wire).unwrap(), receipt);
+        let future_receipt = receipt_wire.replacen("[2,", "[3,", 1);
+        assert!(serde_json::from_str::<ApplyReceipt>(&future_receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported sync format 3"));
 
         let origin = ImportOrigin { archive_sha256: [2; 32], importer_plan: 3 };
-        let wire =
-            r#"{"archive_sha256":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"importer_plan":3}"#;
+        let wire = r#"[2,{"archive_sha256":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"importer_plan":3}]"#;
         assert_eq!(serde_json::to_string(&origin).unwrap(), wire);
         assert_eq!(serde_json::from_str::<ImportOrigin>(wire).unwrap(), origin);
         let row = TypedRowId::new(Table::Issues, ISSUE.into()).unwrap();

@@ -69,6 +69,15 @@ pub fn needs_shared_reselection(r: &Read, token: &str) -> Result<bool> {
     Ok(row(r, token)?.is_some_and(|row| row.adoption == Some(Adoption::LegacyUnverified)))
 }
 
+/// Read the pairing binding in one snapshot. An audited legacy choice cannot be forwarded.
+pub fn pairing_user(r: &Read, token: &str) -> Result<Option<String>> {
+    let Some(row) = row(r, token)? else { return Ok(None) };
+    if row.adoption == Some(Adoption::LegacyUnverified) {
+        bail!("select the local sign-in again before pairing");
+    }
+    Ok(Some(row.user_id))
+}
+
 /// Adopt this device's own sign-ins once, inside the migration transaction. A local assignment
 /// still has to hold on the unambiguous live user row.
 pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Result<()> {

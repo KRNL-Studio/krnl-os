@@ -86,6 +86,84 @@ starts at epoch one, and each handoff must be signed by the retiring device and 
 enrolled successor at the next epoch. The authority ledger enforces its local drain and
 retirement before signing. The reader blocks activation on an unsupported required format.
 
+## 21 Nov 2026: native v2 repair records effective batch eligibility
+
+Decided for KOB-398 and KOB-447. The sync host submits the verdict for each exact batch
+hash after verifying the signed cut or fork proof. The app store can record an exclusion
+before the batch arrives. Restoring eligibility removes the active exclusion and preserves
+both decisions in the local, monotonic repair audit.
+
+A repair transaction commits the eligibility changes, audit, affected rows and dirty keys
+together. It reuses the receive reducer and keeps local, baseline and surviving batch
+contributions. SQLite updates the existing row and search indexes. Old and new typed parent
+links identify dependency work, including when an absent row changes between a wait,
+tombstone and quarantine. Repeat verdicts return without generating new audit or dirty work.
+The sync host uses the effective row state and pending dirty keys to recheck dependencies
+and publish invalidations after commit.
+
+## 21 Nov 2026: native v2 baseline pages resume against one signed manifest
+
+Decided for KOB-435, KOB-509 and KOB-510. The signed baseline pin covers the canonical JSON
+manifest, its typed workspace, the full import digest and plan when present, and the ordered
+SHA-256 page commitments. The sync host supplies SHA-256 and verifies the signed pin. Each
+versioned page has up to 512 rows in typed-row order. An imported row carries the pinned
+import origin. A legacy row carries the manifest digest as its creation origin.
+
+The source reads normalized live columns and cells, including explicit null, and carries
+known deletions as baseline tombstones. The caller supplies the allowed fields and verified
+import provenance. The source records its legacy-log head in the same snapshot and checks
+it before applying pages or enabling capture. A changed source requires a fresh verified
+seed. Applying a page commits its contributions, materialized rows and next-page cursor
+together. The replica requires the complete manifest and its live workspace before activation.
+Original history remains available for native audit and sign-in adoption.
+
+## 21 Nov 2026: native v2 capture and apply commit with the app rows
+
+Decided for KOB-398, KOB-447 and KOB-509. Capture starts when a profile binds an enrolled
+device explicitly. Each SQLCipher outbox transaction has a random 128-bit ID and monotonic
+local sequence. Its versioned row records retain ordered operations, the first before image,
+and the last after image. The images stay local. The sender uses them to resolve scope and
+select permitted fields. Kept promotions use verified import origins and fixed baseline
+clocks. Explicit projection writes track app rows and indexes silently in both change logs.
+
+An admitted batch commits its receipt, operation links, row updates and dirty keys together.
+Every signed batch hash keeps its own links, including when another contribution has the same
+operation ID. Local and authorized baseline contributions have independent provenance.
+Eligibility keeps each operation with at least one surviving contribution. The store indexes
+batch exclusions and typed parent links for repair. Dirty keys have monotonic generations so
+an earlier acknowledgement cannot clear later work. The named migration runs on first v2 use.
+
+## 21 Nov 2026: native v2 decoders check record versions and JSON keys
+
+Decided for KOB-445, KOB-449 and KOB-510 after review. Each native scope, import or row
+origin, placement, operation, row mutation, batch provenance and apply receipt encodes as
+`[2, data]`. Every decoder checks the tag, including for embedded records. The operation ID
+tuple retains its numeric format tag and includes the versioned row origin. The vectors pin
+the corrected format before v2 networking is enabled.
+
+A wire set value must have unique object keys at every depth. Placement requires both
+`before` and `after` keys, with JSON null representing a side without a scope.
+
+## 21 Nov 2026: native v2 repair replays eligible creation and field history
+
+Decided for KOB-398, KOB-435, KOB-449 and KOB-509 after review. This supersedes the first
+v2 field-reducer decision below. Admitted edits and tombstones wait in the encrypted journal
+until their origin has a creation marker. A verified baseline can also establish an origin
+with a tombstone. Competing creations or inconsistent creation times for one origin hide
+the row and retain all contributions for repair.
+
+The reducer reconstructs the shared body from eligible fields and cells. Device-local
+projections are rebuilt from dirty rows. The comparison uses canonical body bytes and the
+SQLite creation column, preserving a winning signed zero and keeping a losing edit silent.
+The journal transaction advances a persisted v2 HLC watermark that the store reads on open.
+
+## 21 Nov 2026: pairing requires a verified local sign-in selection
+
+Decided for KOB-391 after review. The existing device reads its local binding before approving
+pairing. A binding marked `legacy_unverified` requires local reselection before the device
+writes any enrolment entries or names an app user in the welcome. Standalone sign-in can
+continue using the local binding. An unbound device may pair without naming an app user.
+
 ## 21 Nov 2026: v2 sync reduces fields within one row creation
 
 Decided for KOB-398, KOB-435, KOB-449 and KOB-509. The v2 store records admitted data by
