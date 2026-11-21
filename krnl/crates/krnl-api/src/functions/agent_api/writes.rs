@@ -19,7 +19,7 @@ use super::caller::{set_status, Status};
 use super::names::{decide, issue_for, member_for, project_for};
 use super::shapes::{after_merge, issue_out, key_text};
 use super::{shown_to, Verified};
-use crate::access::{access, current_members, in_workspace, unique, Feature, Level, Place};
+use crate::access::{access, current_members, in_workspace, sealed_run, unique, Feature, Level, Place};
 use crate::functions::branch_name::branch_name;
 use crate::functions::chat::{post_message, Kind, PostArgs};
 use crate::functions::claims::{assert_may_move, holds, CLAIM_LAPSE_MS};
@@ -590,17 +590,44 @@ pub fn summon(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResu
         None => None,
     };
     let project = project_for(ctx, r, me, str(a, "project", TEXT_MAX)?)?;
-    let project_id = match (&project, &issue) {
-        (Some(p), _) => Some(id(p).to_owned()),
-        (None, Some(i)) => Some(str_of(i, "projectId").to_owned()),
-        (None, None) => None,
+    let prompt = need(a, "prompt")?;
+    let cwd = str(a, "cwd", 500)?;
+    let thread = optional_ref(a, "thread", 200)?;
+    let parent = sealed_run(ctx, me);
+    let (root, channel) = if let Some(thread) = thread {
+        let gone = || fail("not_found", "No such thread");
+        let message = if is_id_of(thread, Table::Messages) { w.get(Table::Messages, thread)? } else { None };
+        let message = message.ok_or_else(gone)?;
+        let root = match opt(&message, "parentId") {
+            Some(parent) => w.get(Table::Messages, parent)?.ok_or_else(gone)?,
+            None => message.clone(),
+        };
+        let channel = w.get(Table::Channels, str_of(&root, "channelId"))?.ok_or_else(gone)?;
+        if root.get("channelId") != message.get("channelId")
+            || channel.get("workspaceId") != me.get("workspaceId")
+            || parent.as_ref().is_some_and(|p| p.get("channelId") != channel.get("_id"))
+            || !access(ctx, r, me).can(&Place::of(&channel), Feature::Chat, Level::View)?
+        {
+            return Err(gone());
+        }
+        (Some(root), Some(channel))
+    } else {
+        (None, None)
     };
+    let project_id = project
+        .as_ref()
+        .map(id)
+        .or_else(|| issue.as_ref().and_then(|i| opt(i, "projectId")))
+        .or_else(|| channel.as_ref().and_then(|c| opt(c, "projectId")))
+        .map(str::to_owned);
     let asked = SummonArgs {
         agent_id: id(&agent).to_owned(),
-        prompt: need(a, "prompt")?.to_owned(),
+        prompt: prompt.to_owned(),
         issue_id: issue.as_ref().map(|i| id(i).to_owned()),
         project_id,
-        cwd: str(a, "cwd", 500)?.map(str::to_owned),
+        cwd: cwd.map(str::to_owned),
+        thread_id: root.as_ref().map(|m| id(m).to_owned()),
+        channel_id: channel.as_ref().filter(|_| parent.is_none()).map(|c| id(c).to_owned()),
         ..SummonArgs::default()
     };
     Ok(plain(match runs::summon(ctx, w, me, &asked, None)? {

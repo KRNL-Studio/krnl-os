@@ -41,6 +41,17 @@ pub(super) static SCHEMA: Schema = Schema {
                 " ix_order_t, ix_order_v, created, id)",
             ),
         },
+        Migration {
+            name: "runs/003-conversation-indexes",
+            sql: concat!(
+                key!("runs", "channelId"),
+                "create index runs_by_threadId_and_agentId_and_status on runs ",
+                "(ix_threadId_t, ix_threadId_v, ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v, created, id);",
+                "create index runs_by_channelId_and_agentId_and_status_and_threadId on runs ",
+                "(ix_channelId_t, ix_channelId_v, ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v, ",
+                "ix_threadId_t, ix_threadId_v, created, id);",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
@@ -48,6 +59,12 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Runs, "by_deviceKeyId_and_status", &["deviceKeyId", "status"]),
         Index::new(Table::Runs, "by_issueId", &["issueId"]),
         Index::new(Table::Runs, "by_threadId", &["threadId"]),
+        Index::new(Table::Runs, "by_threadId_and_agentId_and_status", &["threadId", "agentId", "status"]),
+        Index::new(
+            Table::Runs,
+            "by_channelId_and_agentId_and_status_and_threadId",
+            &["channelId", "agentId", "status", "threadId"],
+        ),
         Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
         Index::new(Table::Runs, "by_agentId_and_status", &["agentId", "status"]),
         Index::new(

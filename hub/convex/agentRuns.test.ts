@@ -117,6 +117,38 @@ test('a queued mention uses the sender’s current run policy and keeps differen
   expect((await w.runOf(hers._id)).prompt).toBe(hers.prompt);
 });
 
+test('summon records its reply thread and mentions find it past older queued runs', async () => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Launch notes' });
+  const reply = await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: 'Add the date' });
+  await w.t.run(async (ctx) => {
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', {
+      workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, projectId: w.res,
+      channelId: w.general, prompt: `Unrelated request ${n}`, status: 'queued', expiresAt: Date.now() + 60_000,
+    });
+  });
+  const started = await w.http(w.key, 'summon', { to: 'cursor@mac', prompt: 'Draft the release notes', thread: reply }, 'claude-code@mac');
+  expect(started).toMatchObject({ status: 200, result: { run: expect.any(String) } });
+  expect(await w.runOf(started.result.run)).toMatchObject({ threadId: root, channelId: w.general });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.scout}> send a summary too` });
+  expect((await w.runsOf(w.ids.scout)).find((r) => r.afterRunId === started.result.run)).toMatchObject({ threadId: root });
+});
+
+test('a mention finds a legacy summon whose prompt names the thread', async () => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Launch notes' });
+  const legacy = await w.t.run(async (ctx) => {
+    const r = { workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, channelId: w.general, status: 'queued' as const, expiresAt: Date.now() + 60_000 };
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Unrelated request ${n}` });
+    const id = await ctx.db.insert('runs', { ...r, prompt: `Reply in thread ${root}` });
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Other request ${n}` });
+    return id;
+  });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.scout}> send a summary too` });
+  const followUp = await w.t.run((ctx) => ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', root)).first());
+  expect(followUp).toMatchObject({ afterRunId: legacy });
+});
+
 test('3. pairing a device with the same name does not take over someone else’s agents', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');

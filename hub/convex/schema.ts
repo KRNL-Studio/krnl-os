@@ -1408,6 +1408,8 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
+    .index('by_threadId_and_agentId_and_status', ['threadId', 'agentId', 'status'])
+    .index('by_channelId_and_agentId_and_status_and_threadId', ['channelId', 'agentId', 'status', 'threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
     // The runs of one channel and of one project, for deleting them (lib/purge.ts).

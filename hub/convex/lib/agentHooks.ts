@@ -105,7 +105,7 @@ export async function onAgentAddressed(
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
   const issueIds = a.batch ? a.batch.map((i) => i._id) : a.issueId ? [a.issueId] : [];
   const ac = access(ctx, a.by);
-  const live = (await Promise.all((await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id })).map(async (r) => (await ac.runVisible(r)) ? r : null))).filter((r) => r !== null);
+  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id }, (r) => ac.runVisible(r));
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
   const newest = (status: Doc<'runs'>['status']) =>
     live.filter((r) => r.status === status).sort((x, y) => (comesBefore(x, y) ? 1 : -1))[0] as Doc<'runs'> | undefined;
@@ -155,37 +155,33 @@ async function conversationRuns(
   ctx: MutationCtx,
   agentId: Id<'members'>,
   c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channelId?: Id<'channels'> },
+  visible: (r: Doc<'runs'>) => Promise<boolean>,
 ) {
   const found = new Map<Id<'runs'>, Doc<'runs'>>();
-  const live = (r: Doc<'runs'> | null): r is Doc<'runs'> =>
-    !!r && r.agentId === agentId && (r.status === 'queued' || r.status === 'running');
   for (const issueId of c.issueIds) {
     for (const status of ['queued', 'running'] as const)
-      for (const r of await ctx.db
-        .query('runs')
+      for (const r of (await takeVisible(ctx.db.query('runs')
         .withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
-        .order('desc')
-        .take(50))
+        .order('desc'), 50, visible, 500)).rows)
         found.set(r._id, r);
     const { rows } = await takeVisible(
       ctx.db.query('runIssues').withIndex('by_issueId_and_agentId_and_runOrder', (q) => q.eq('issueId', issueId).eq('agentId', agentId)).order('desc'),
       50,
-      async (x) => !!(await liveRunOf(ctx, x)),
+      async (x) => { const run = await liveRunOf(ctx, x); return !!run && await visible(run); },
       500,
     );
     for (const x of rows) found.set(x.runId, (await ctx.db.get('runs', x.runId))!);
   }
   if (c.rootId) {
     const rootId = c.rootId;
-    const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', rootId)).order('desc'), 50, live, 500);
-    for (const r of rows) found.set(r._id, r);
-    // A run the summon tool started names its thread only in its prompt.
     for (const status of ['queued', 'running'] as const) {
+      const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId_and_agentId_and_status', (q) => q.eq('threadId', rootId).eq('agentId', agentId).eq('status', status)).order('desc'), 50, visible, 500);
+      for (const r of rows) found.set(r._id, r);
+      // Older summon runs carry only the channel and mention the thread in their prompt.
       const named = await takeVisible(
-        ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agentId).eq('status', status)),
+        ctx.db.query('runs').withIndex('by_channelId_and_agentId_and_status_and_threadId', (q) => q.eq('channelId', c.channelId).eq('agentId', agentId).eq('status', status).eq('threadId', undefined)).order('desc'),
         50,
-        (r) => r.channelId === c.channelId && r.prompt.includes(rootId),
-        50,
+        async (r) => r.prompt.includes(rootId) && await visible(r),
       );
       for (const r of named.rows) found.set(r._id, r);
     }

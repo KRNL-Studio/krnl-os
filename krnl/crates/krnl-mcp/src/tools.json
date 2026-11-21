@@ -7016,6 +7016,10 @@
      "project": {
       "type": "string"
      },
+     "thread": {
+      "type": "string",
+      "description": "Message ID for the thread the agent should report in."
+     },
      "cwd": {
       "type": "string",
       "description": "Working directory on that device; must be one its runner allows."
@@ -7036,6 +7040,7 @@
     "prompt",
     "issue",
     "project",
+    "thread",
     "cwd",
     "agent"
    ]

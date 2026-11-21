@@ -529,6 +529,7 @@ const tools = [
     prompt: { type: 'string' },
     issue: { type: 'string' },
     project: { type: 'string' },
+    thread: { type: 'string', description: 'Message ID for the thread the agent should report in.' },
     cwd: { type: 'string', description: 'Working directory on that device; must be one its runner allows.' },
   }, ['to', 'prompt']),
   T('runs', 'Recent agent runs and how they went.', { to: { type: 'string' }, status: { type: 'string' } }),

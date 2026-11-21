@@ -191,12 +191,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     };
     let channel_id = a.channel.map(id);
     let ac = access(ctx, w, by);
-    let mut live = Vec::new();
-    for run in conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id)? {
-        if ac.run_visible(&run)? {
-            live.push(run);
-        }
-    }
+    let live = conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id, |r| ac.run_visible(r))?;
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
     // order.
     let newest = |status: &str| {
@@ -386,41 +381,45 @@ fn conversation_runs(
     issue_ids: &[&str],
     root_id: Option<&str>,
     channel_id: Option<&str>,
+    visible: impl Fn(&Doc) -> AppResult<bool>,
 ) -> AppResult<Vec<Doc>> {
     let viewer = anyone();
-    let all = |_: &Viewer, _: &Doc| true;
+    let failed = RefCell::new(None);
+    let keep = |_: &Viewer, r: &Doc| {
+        visible(r).unwrap_or_else(|e| {
+            failed.borrow_mut().get_or_insert(e);
+            false
+        })
+    };
     let mut found: Vec<Doc> = Vec::new();
     let mut add = |r: Doc| {
         if !found.iter().any(|x| id(x) == id(&r)) {
             found.push(r);
         }
     };
-    let live = |r: &Doc| str_of(r, "agentId") == agent_id && matches!(str_of(r, "status"), "queued" | "running");
     for issue_id in issue_ids {
         for status in ["queued", "running"] {
             let runs = Index::get(Table::Runs, "by_issueId_and_agentId_and_status_and_order")?
                 .eq("issueId", *issue_id)
                 .eq("agentId", agent_id)
                 .eq("status", status);
-            for r in w.walk(&runs, Order::Desc, None)?.visible_take(&viewer, &all, 50) {
+            let walk = w.walk(&runs, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+            for r in take_visible(walk, &viewer, 50, &keep, Some(500)).0 {
                 add(r.into_inner());
             }
         }
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
             .eq("issueId", *issue_id)
             .eq("agentId", agent_id);
-        let failed = RefCell::new(None);
-        let keep = |_: &Viewer, x: &Doc| match live_run_of(w, x) {
-            Ok(r) => r.is_some(),
+        let keep_related = |v: &Viewer, x: &Doc| match live_run_of(w, x) {
+            Ok(r) => r.as_ref().is_some_and(|r| keep(v, r)),
             Err(e) => {
                 failed.borrow_mut().get_or_insert(e);
                 false
             }
         };
-        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
-        if let Some(e) = failed.into_inner() {
-            return Err(e);
-        }
+        let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+        let (rows, _) = take_visible(walk, &viewer, 50, &keep_related, Some(500));
         for x in rows {
             if let Some(r) = w.get(Table::Runs, str_of(x.get(), "runId"))? {
                 add(r);
@@ -428,20 +427,27 @@ fn conversation_runs(
         }
     }
     if let Some(root_id) = root_id {
-        let range = Index::get(Table::Runs, "by_threadId")?.eq("threadId", root_id);
-        let keep = |_: &Viewer, r: &Doc| live(r);
-        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
-        rows.into_iter().for_each(|r| add(r.into_inner()));
-        // A run the summon tool started names its thread only in its prompt.
         for status in ["queued", "running"] {
-            let range = Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", agent_id).eq("status", status);
-            let named =
-                |_: &Viewer, r: &Doc| text(r, "channelId") == channel_id && str_of(r, "prompt").contains(root_id);
-            let (rows, _) = take_visible(w.walk(&range, Order::Asc, None)?, &viewer, 50, &named, Some(50));
+            let range = Index::get(Table::Runs, "by_threadId_and_agentId_and_status")?
+                .eq("threadId", root_id)
+                .eq("agentId", agent_id)
+                .eq("status", status);
+            let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+            let (rows, _) = take_visible(walk, &viewer, 50, &keep, Some(500));
+            rows.into_iter().for_each(|r| add(r.into_inner()));
+            // Older summon runs carry only the channel and mention the thread in their prompt.
+            let range = Index::get(Table::Runs, "by_channelId_and_agentId_and_status_and_threadId")?
+                .eq("channelId", json!(channel_id))
+                .eq("agentId", agent_id)
+                .eq("status", status)
+                .eq("threadId", Value::Null);
+            let named = |v: &Viewer, r: &Doc| str_of(r, "prompt").contains(root_id) && keep(v, r);
+            let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+            let (rows, _) = take_visible(walk, &viewer, 50, &named, None);
             rows.into_iter().for_each(|r| add(r.into_inner()));
         }
     }
-    Ok(found)
+    failed.into_inner().map_or(Ok(found), Err)
 }
 
 // Remove a row once its run ends or disappears, so later walks only have live runs to read.

@@ -2135,7 +2135,22 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!agent || agent.kind !== 'agent') fail('bad_request', 'You can only summon an agent');
     const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
     const project = await projectFor(ctx, me, str(a, 'project'));
-    const runId = await summon(ctx, me, { agentId: agent._id, prompt: need(a, 'prompt'), issueId: issue?._id, projectId: project?._id ?? issue?.projectId, cwd: str(a, 'cwd', 500) });
+    const prompt = need(a, 'prompt');
+    const cwd = str(a, 'cwd', 500);
+    const thread = optionalRef(a, 'thread', 200);
+    const parent = sealedRun(ctx, me);
+    let root: Doc<'messages'> | null = null;
+    let channel: Doc<'channels'> | null = null;
+    if (thread) {
+      const id = ctx.db.normalizeId('messages', thread);
+      const message = id ? await ctx.db.get('messages', id) : null;
+      root = message?.parentId ? await ctx.db.get('messages', message.parentId) : message;
+      channel = root ? await ctx.db.get('channels', root.channelId) : null;
+      if (!message || !root || root.channelId !== message.channelId || !channel || channel.workspaceId !== me.workspaceId ||
+          (parent && parent.channelId !== channel._id) || !(await access(ctx, me).can(channel, 'chat', 'view')))
+        fail('not_found', 'No such thread');
+    }
+    const runId = await summon(ctx, me, { agentId: agent._id, prompt, issueId: issue?._id, projectId: project?._id ?? issue?.projectId ?? channel?.projectId, cwd, threadId: root?._id, channelId: parent ? undefined : channel?._id });
     return typeof runId === 'string' ? { run: runId } : runId;
   },
 
