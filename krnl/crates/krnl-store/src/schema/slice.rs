@@ -1,8 +1,7 @@
 //! The slice's schema (KOB-165): the device's own tables and the rows the issues and chat slice
 //! needed, made before migrations were owned per module. These tables now belong to the modules
-//! that use them (members to people, issues to issues, and so on). A later change to one goes in
-//! its owning module's own schema file, never here: these three have run on development databases
-//! and stay byte for byte as they are.
+//! that use them (members to people, issues to issues, and so on). The first three migrations
+//! have run on development databases and stay byte for byte as they are. The journal lives here.
 
 use super::{Migration, Schema};
 use crate::Index;
@@ -111,6 +110,30 @@ pub(super) static SCHEMA: Schema = Schema {
         " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, ix_order_t, ix_order_v, created, id);\n",
         "create index grants_by_memberId_and_projectId on grants (ix_memberId_t, ix_memberId_v, ix_projectId_t, ix_projectId_v, created, id)",
     ) },
+        Migration {
+            name: "slice/004-sync-journal-v2",
+            sql: "create table sync_journal_v2 (
+                    seq integer primary key,
+                    op_id blob not null unique,
+                    tbl integer not null,
+                    id text not null,
+                    transaction_id blob not null check (length(transaction_id) = 16)
+                  );
+                  create index sync_journal_v2_by_row on sync_journal_v2 (tbl, id, seq);
+                  create table sync_origins_v2 (
+                    tbl integer not null,
+                    id text not null,
+                    origin text not null,
+                    primary key (tbl, id, origin)
+                  ) without rowid;
+                  create view legacy_sync_ops as
+                    select ops.*, cast(json_array(1, hlc, tbl, id, field,
+                      case when value is not null then hex(cast(value as blob)) end) as blob) as op_id
+                      from ops;
+                  create view legacy_sync_origins as
+                    select tbl, id, min(hlc) as creation_hlc from ops
+                      where field = '_creationTime' group by tbl, id;",
+        },
     ],
     indexes: &[
         Index::new(Table::Issues, "by_projectId_and_status_and_rank", &["projectId", "status", "rank"]),

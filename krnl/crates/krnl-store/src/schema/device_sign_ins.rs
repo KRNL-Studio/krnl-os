@@ -14,6 +14,15 @@ pub(super) static SCHEMA: Schema = Schema {
         // round, e30988d) still adopts its people once. `sign_in::adopt` does the work in this
         // migration's transaction.
         Migration { name: "deviceSignIns/002-adopt", sql: "-- sign_in::adopt" },
+        Migration {
+            name: "deviceSignIns/003-audit-adoption",
+            // /002 used an integer millisecond timestamp. Normal binding writes can have a
+            // fractional timestamp. At whole milliseconds the old rows are indistinguishable.
+            sql: "update deviceSignIns set doc = json_set(doc, '$.adoption', 'legacy_unverified')
+                  where doc ->> '$.via' in ('import', 'ensure')
+                    and json_type(doc, '$.adoption') is null
+                    and created = cast(created as integer)",
+        },
     ],
     indexes: &[],
 };

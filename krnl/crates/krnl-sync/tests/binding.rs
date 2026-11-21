@@ -3,20 +3,26 @@
 mod common;
 
 use common::{binding, owner, token, user_of, Device};
-use krnl_core::Table;
-use krnl_identity::{Asking, Pairing, Role};
-use krnl_store::sign_in::{bind, Binding, Via};
+use krnl_core::{Hlc, Table};
+use krnl_identity::{Asking, Pairing, Pending, Role};
+use krnl_store::sign_in::{bind, needs_shared_reselection, Binding, Via};
+use krnl_store::Op;
 use krnl_sync::profile::{now_ms, Profile, Welcome};
 
-fn pair(a: &Profile, n: &Profile) -> Welcome {
+fn request_pairing(a: &Profile, n: &Profile) -> (Asking, Pending) {
     let mut pairing = Pairing::new(user_of(a), a.device.id(), now_ms(), 600_000);
     let offer = pairing.offer().clone();
     let card = n.pairing_card(offer.user, "phone").unwrap();
     let (mut asking, request) = Asking::new(offer, card);
     let challenged = pairing.receive(&request, now_ms()).unwrap();
     let (answer, phone_code) = asking.answer(challenged.challenge()).unwrap();
-    let mut pending = challenged.reveal(&answer).unwrap();
+    let pending = challenged.reveal(&answer).unwrap();
     assert!(pending.code() == phone_code, "both devices show the same pairing code");
+    (asking, pending)
+}
+
+fn pair(a: &Profile, n: &Profile) -> Welcome {
+    let (asking, mut pending) = request_pairing(a, n);
     let (approval, welcome) = a.approve_pairing(&mut pending).unwrap();
     n.accept_pairing(&asking, &approval, &welcome).unwrap();
     welcome
@@ -84,5 +90,50 @@ fn a_paired_device_of_an_unbound_device_stays_unbound() {
     assert!(n.state().unwrap().live_device(&n.device.id()).is_some());
     assert_eq!(user_of(&n), user_of(&a));
     assert!(welcome.user.is_none());
+    assert_eq!(binding(&n), Binding::Unbound);
+}
+
+#[test]
+fn an_upgraded_stale_adoption_cannot_enrol_or_bind_a_paired_device() {
+    use common::obj;
+    use serde_json::{json, Value};
+
+    let mut a = owner("legacy-adoption");
+    let local_token = token(&a);
+    let stale = a
+        .store
+        .write(|w| {
+            let stale = w.insert(Table::Users, obj(json!({"tokenIdentifier": local_token})))?;
+            w.replace(Table::Users, &stale, obj(json!({})))?;
+            w.apply(&[Op {
+                hlc: Hlc { millis: now_ms() + 60_000, counter: 0, device: 1 }.encode(),
+                table: Table::Users.number(),
+                id: stale.clone(),
+                field: "tokenIdentifier".into(),
+                value: Some(Value::String(local_token.clone())),
+            }])?;
+            // The old /002 saw the unique live token and its earlier local assignment. Reproduce
+            // its binding row before letting the real /003 upgrade open the encrypted profile.
+            w.conn().execute("delete from migrations where name = 'deviceSignIns/003-audit-adoption'", [])?;
+            w.conn().execute(
+                "insert into deviceSignIns (id, created, doc) values (?1, ?2, ?3)",
+                (
+                    krnl_core::new_id(Table::DeviceSignIns),
+                    now_ms(),
+                    json!({"tokenIdentifier": local_token, "userId": stale, "via": "ensure"}).to_string(),
+                ),
+            )?;
+            Ok(stale)
+        })
+        .unwrap();
+    a.close();
+    a.reopen();
+    assert!(a.store.read(|r| needs_shared_reselection(r, &local_token)).unwrap());
+    assert_eq!(binding(&a), Binding::Bound { user_id: stale, via: Via::Ensure });
+
+    let n = Device::new("legacy-adoption-phone");
+    let (_, mut pending) = request_pairing(&a, &n);
+    assert!(a.approve_pairing(&mut pending).err().unwrap().to_string().contains("select the local sign-in"));
+    assert!(a.state().unwrap().live_device(&n.device.id()).is_none());
     assert_eq!(binding(&n), Binding::Unbound);
 }

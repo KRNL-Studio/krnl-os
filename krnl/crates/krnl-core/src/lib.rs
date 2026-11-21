@@ -8,6 +8,7 @@ pub mod hlc;
 pub mod id;
 pub mod managed_refs;
 pub mod parents;
+pub mod sync_types;
 pub mod text_search;
 
 pub use access::{Viewer, Visible};
