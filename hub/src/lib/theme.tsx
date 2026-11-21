@@ -26,6 +26,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     m.addEventListener('change', on);
     return () => m.removeEventListener('change', on);
   }, []);
+  useEffect(() => {
+    if (!('__KRNL_LOCAL__' in window)) return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === KEY || event.key === null)) set(read());
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
   const resolvedTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
   useEffect(() => {
     document.documentElement.classList.toggle('dark', resolvedTheme === 'dark');

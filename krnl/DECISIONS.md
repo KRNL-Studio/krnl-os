@@ -9,6 +9,7 @@ purpose, and who decided each one. A difference that is not listed here is a bug
 Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
 page colours. System clears the native override so the operating system can drive both.
 Only the desktop windows on the launched loopback origin may call the appearance command.
+Open desktop windows on that origin also follow each other's saved appearance changes.
 
 ## 21 Nov 2026: the macOS application menu opens workspace settings
 
