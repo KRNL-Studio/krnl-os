@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use super::agent_api::names::issue_at;
 use super::agent_api::shapes::template;
 use super::args::{args, id_arg};
-use super::github_lib::{github_config, has_done_when};
+use super::github_lib::{has_done_when, hosted_config};
 use super::github_management::managed;
 use super::github_store::{drop_repo, installations, project_repos, take, REPOS_PER_PROJECT};
 use super::issues::{
@@ -140,7 +140,7 @@ pub(crate) fn for_project_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: 
     } else {
         Vec::new()
     };
-    let configured = github_config(&ctx.app.outbound).is_some();
+    let configured = hosted_config(ctx.app).is_some();
     let repos: Vec<Value> = project_repos(r, project_id)?
         .iter()
         .map(|x| Value::Object(pick(x, &["_id", "fullName", "defaultBranch", "private", "automation"])))

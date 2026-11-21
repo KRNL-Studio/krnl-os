@@ -421,6 +421,75 @@ impl Store for OsKeychain {
     }
 }
 
+/// One GitHub credential record in the OS keychain. Its account is scoped to the canonical,
+/// locked database path and the keychain profile. This entry never uses the systemd fallback.
+pub struct GitHubEntry {
+    account: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHubKeychainError {
+    Unavailable,
+    Refused,
+}
+
+impl GitHubEntry {
+    pub fn new(profile: &str, database: &Path) -> Self {
+        let mut scope = Sha256::new();
+        scope.update((profile.len() as u64).to_be_bytes());
+        scope.update(profile);
+        scope.update(database.as_os_str().as_encoded_bytes());
+        Self { account: format!("github-device:{}", hex::encode(scope.finalize())) }
+    }
+
+    fn entry(&self) -> std::result::Result<keyring::Entry, GitHubKeychainError> {
+        // On other targets keyring may choose an in-memory mock.
+        if !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) || no_session_bus().is_some() {
+            return Err(GitHubKeychainError::Unavailable);
+        }
+        keyring::Entry::new(SERVICE, &self.account).map_err(github_keychain_error)
+    }
+
+    pub fn load(&self) -> std::result::Result<Option<String>, GitHubKeychainError> {
+        match self.entry()?.get_password() {
+            Ok(record) => Ok(Some(record)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+
+    pub fn save(&self, record: &str) -> std::result::Result<(), GitHubKeychainError> {
+        self.entry()?.set_password(record).map_err(github_keychain_error)
+    }
+
+    pub fn remove(&self) -> std::result::Result<(), GitHubKeychainError> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+}
+
+fn github_keychain_error(error: keyring::Error) -> GitHubKeychainError {
+    if no_secret_service(&error) {
+        GitHubKeychainError::Unavailable
+    } else {
+        GitHubKeychainError::Refused
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn github_keychain_entries_are_scoped_and_distinct_from_device_keys() {
+    let database = Path::new("/profiles/work/krnl.db");
+    let entry = GitHubEntry::new("Work", database);
+    assert_eq!(entry.account, GitHubEntry::new("Work", database).account);
+    assert_ne!(entry.account, GitHubEntry::new("work", database).account);
+    assert_ne!(entry.account, GitHubEntry::new("Work", Path::new("/another/krnl.db")).account);
+    assert_ne!(entry.account, Secret::DeviceRoot.account("Work"));
+    assert_ne!(entry.account, Secret::DatabaseKey.account("Work"));
+}
+
 /// Whether a keychain error, from a session bus that was there, means there is no Secret Service on
 /// it: nothing owns the Secret Service's name or can be started for it. keyring reports a refusal
 /// (`AccessDenied`), a timeout (`NoReply`) and a provider that failed to start as the same

@@ -4,6 +4,7 @@
    pointed at a core started by hand gets the token in the address instead, as #krnl=<token>; it is
    moved out of the address at once. Nothing here reaches the hosted app, whose sign-in is unchanged. */
 import type { ReactNode } from 'react';
+import { ConvexError } from 'convex/values';
 import type { McpDecision, McpHandoff } from '../src/auth';
 
 type Local = { token: string; name?: string; email?: string };
@@ -63,6 +64,9 @@ async function reauthenticate(signal?: AbortSignal): Promise<void> {
   if (ok && body?.ok === true) return;
   const code = body?.error?.code;
   const message = body?.error?.message;
+  if ((code === 'linux_policy_missing' || code === 'linux_auth_session_unavailable') && typeof message === 'string') {
+    throw new ConvexError({ code, message });
+  }
   throw new Error(typeof code === 'string' && REFUSALS.has(code) && typeof message === 'string' ? message : FAILED);
 }
 

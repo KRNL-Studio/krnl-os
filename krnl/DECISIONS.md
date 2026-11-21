@@ -4,6 +4,58 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 2026-11-21 · Member-device public ingress (KOB-187)
+
+A designated member device can explicitly bind an ingress-only Unix socket for one configured HTTPS
+hostname and workspace. A supervised named Cloudflare Tunnel forwards to that socket. The public
+listener checks the raw host, method and path, accepts a single connector-supplied client address,
+and bounds request volume, concurrency, size and duration before serving forms. Cloudflare terminates
+browser HTTPS. The native listener uses the local store and sends no request to KRNL OS's hosted
+application. H3 owns activation and withdrawal of the enrolled home profile.
+
+## 2026-11-21 · Member-device form links (KOB-187)
+
+The native ingress serves the existing form controller at the exact single-token path, keyed by the
+ingress address and scoped to the configured workspace on every lookup and write. The current
+single-device build adds the configured HTTPS URL to its authorised Forms list while the home profile
+is attached. Hosted links and the native app's unconfigured loopback links retain their existing
+behaviour. A14 adds device-local publication ownership for synced profiles. Moving publication to
+another device requires republishing with a new token.
+
+## 21 Nov 2026: the desktop links and imports with a GitHub user token
+
+Decided in KOB-187, plan G2. The owner or admin uses their local GitHub user credential to list
+installations and repositories. Linking and each issue import batch prove repository access before
+fetching and again before committing. The desktop claims an installation when a repository first
+links and rejects an installation claimed by another workspace. Single-device writes use the
+existing repository and issue helpers. Sync authority integration (R7) is pending. New native
+links start with automatic issue movement off while GitHub activity polling is pending (G3).
+
+## 21 Nov 2026: the desktop confirms GitHub sign-in through Device Flow
+
+Decided in KOB-187, plan G1. A desktop build with the KRNL GitHub App's public Client ID lets a
+workspace owner or admin request a code. The app opens GitHub in the default browser and asks
+the person to confirm the account it verified with GitHub before saving the rotating token pair
+in the system keychain for the local profile. Renewal is serialised with account replacement and
+disconnect. An uncertain renewal requires a fresh sign-in. The hosted installation callback
+and installation-token flow continue to use their existing configuration.
+
+## 21 Nov 2026: the desktop GitHub webhook is disabled
+
+KOB-187 decision D1 keeps the hosted callback and webhook in the headless core for parity.
+The desktop setup route redirects home and its webhook returns 503. The loopback desktop uses
+Device Flow for user approval and will use polling for GitHub activity (plan G3 and decision D2).
+The agent GitHub tools that fetch from GitHub still require the hosted App configuration, so a
+device key or a run cannot borrow a person's GitHub sign-in.
+
+## 21 Nov 2026: Linux desktop deletion asks polkit for administrator authentication
+
+The Linux shell extends native deletion reauthentication to an active local desktop session.
+It uses the root-managed `studio.krnl.os.delete-local-data` polkit action and requires a fresh
+administrator challenge. Without the policy or a session agent, both schedules stay blocked.
+The same profile-bound proof and deletion schedules apply on macOS and Linux. See
+[Linux deletion authentication](../docs/linux-deletion-auth.md) for package setup and checks.
+
 ## 21 Nov 2026: batch run links can arrive before their runs
 
 KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
@@ -202,6 +254,9 @@ server and reports whether the running build serves test identities. The desktop
 store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
 
 ## 21 Nov 2026: desktop GitHub needs Device Flow and polling
+
+This records the state before Device Flow. See the GitHub decisions above for current desktop
+sign-in and webhook behaviour. Polling is still pending.
 
 Under KOB-187 decision D1, TypeScript and the core read six `GITHUB_*` settings from the
 environment (`hub/convex/lib/github.ts:18-29`, `krnl/crates/krnl-api/src/functions/github_lib.rs:53-69`,
@@ -519,9 +574,8 @@ dialog and keeps an in-memory proof bound to the open profile for 10 minutes. Wi
 refusal is the same as `main`'s: `reauth` "Sign in again to confirm. Deleting needs a sign-in from the
 last 10 minutes."
 
-Only macOS has a prompt today (LocalAuthentication). On Linux, Windows and a headless core the route
-answers `unavailable` and both schedules keep refusing with `reauth`, so neither a local profile nor a
-workspace can be deleted there until the platform has a prompt.
+macOS uses LocalAuthentication. Linux support is recorded above. On Windows and a headless core
+the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.

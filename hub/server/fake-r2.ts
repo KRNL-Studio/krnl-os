@@ -87,6 +87,7 @@ export async function startFakeR2(bucket = 'atlas-test'): Promise<FakeR2> {
       return send(res, 200, { 'content-type': 'application/xml' }, '<?xml version="1.0"?><CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>');
     }
     if (method === 'PUT') {
+      if (req.headers['if-none-match'] === '*' && objects.has(key)) return send(res, 412, {}, xmlError('PreconditionFailed'));
       const metadata: Record<string, string> = {};
       for (const [name, value] of Object.entries(req.headers)) if (name.startsWith('x-amz-meta-')) metadata[name.slice('x-amz-meta-'.length)] = String(value);
       objects.set(key, { body, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), metadata });

@@ -32,12 +32,14 @@ on:
       - '.github/workflows/krnl-release.yml'
       - 'krnl/crates/krnl-desktop/tauri.conf.json'
       - 'krnl/crates/krnl-desktop/icons/**'
+      - 'krnl/crates/krnl-desktop/policy/**'
       - 'krnl/crates/krnl-desktop/Cargo.toml'
       - 'krnl/crates/krnl-desktop/src/update.rs'
       - 'krnl/tools/smoke.mjs'
       - 'krnl/tools/update-test.sh'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/verify-linux-deletion-packages.sh'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -51,6 +53,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Public Client ID from the KRNL OS GitHub App registration (a repository variable).
+  KRNL_GITHUB_APP_CLIENT_ID: ${{ vars.KRNL_GITHUB_APP_CLIENT_ID }}
   # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
   # Each build's update packages, made with a key of that runner's own (see above).
@@ -170,6 +174,8 @@ jobs:
             sleep $((try * 30))
           done
           exit 1
+      - name: Check the Linux deletion policy payloads
+        run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - uses: actions/upload-artifact@v4
         id: packages
         with:

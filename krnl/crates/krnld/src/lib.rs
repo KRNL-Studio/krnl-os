@@ -14,6 +14,8 @@ mod output;
 pub mod paths;
 pub mod protocol;
 #[cfg(unix)]
+pub mod public_tunnel;
+#[cfg(unix)]
 pub mod runner;
 mod screen;
 #[cfg(unix)]

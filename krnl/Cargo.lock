@@ -3505,6 +3505,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2",
+ "futures-util",
  "krnl-api",
  "krnl-import",
  "krnl-keys",
@@ -3520,6 +3521,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zbus",
 ]
 
 [[package]]
@@ -7591,6 +7594,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -9169,6 +9173,7 @@ dependencies = [
  "serde_repr",
  "sha1 0.10.7",
  "static_assertions",
+ "tokio",
  "tracing",
  "uds_windows",
  "windows-sys 0.52.0",

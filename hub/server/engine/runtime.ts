@@ -543,8 +543,20 @@ export async function insertDocuments(table: string, documents: Record<string, a
     };
     // COPY keeps the same indexes, validation and serializable transaction while
     // avoiding an intermediate JSONB recordset for import rows and cell history.
-    const stream = await tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`).writable();
-    await pipeline(Readable.from(chunks()), stream);
+    const copy = tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`);
+    // The client (postgres 3.4) completes this stream only when the COPY succeeds. An error Postgres reports after
+    // the end of the data (a serialization failure, an id already taken) goes to the query, which has already
+    // resolved with the stream, and was dropped: the insert never answered. Hear it from the query instead.
+    const refused = new Promise<never>((_, reject) => {
+      const query = copy as unknown as { reject: (error: Error) => void };
+      const drop = query.reject;
+      query.reject = (error) => {
+        drop(error);
+        reject(error);
+      };
+    });
+    const stream = await copy.writable();
+    await Promise.race([pipeline(Readable.from(chunks()), stream), refused]);
   } else if (rows.length) {
     await tx.unsafe(
       `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,

@@ -345,6 +345,31 @@ async fn failure_cancel_unavailable_and_panic_clear_previous_proof() {
     }
 }
 #[tokio::test]
+async fn linux_setup_refusals_clear_proof_and_leave_both_schedules_blocked() {
+    let (app, _, fake) = installed();
+    let workspace = proof_workspace(&app);
+    for (error, code, message) in [
+        (VerificationError::LinuxPolicyMissing, "linux_policy_missing", "The KRNL OS polkit policy is missing."),
+        (
+            VerificationError::LinuxSessionUnavailable,
+            "linux_auth_session_unavailable",
+            "System authentication is unavailable in this Linux session.",
+        ),
+    ] {
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        fake.push(Step::Error(error));
+        assert_eq!(authenticate(app.clone()).await, refused(503, code, message));
+        assert_reauth(guard(&app));
+        let before = lifecycle_rows(&app);
+        for (path, args) in schedule_calls(&workspace) {
+            let failure = lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err();
+            assert_reauth(Err(failure));
+        }
+        assert_eq!(lifecycle_rows(&app), before);
+    }
+}
+
+#[tokio::test]
 async fn one_challenge_per_app_busy_response_cannot_publish_proof_or_cancel_the_owner() {
     let (app, _, fake) = installed();
     let before = rows(&app);
