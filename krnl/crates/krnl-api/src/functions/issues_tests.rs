@@ -121,3 +121,46 @@ fn a_comment_tells_those_it_mentions_and_then_the_rest() {
     assert_eq!(n, 1);
     assert_eq!(inbox(&w, &priya)[0]["preview"], "@claude@mac again");
 }
+
+fn restricted_sub_issue_world(name: &str) -> (World, String, Identity, Value) {
+    let (w, vale, priya, _) = vale(name);
+    let folder = w.ok(&w.owner, "folders:create", json!({ "projectId": vale, "name": "Restricted" }));
+    w.ok(&w.owner, "folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    (w, vale, priya, folder)
+}
+
+// TS: hub/convex/subIssues.test.ts:237
+#[test]
+fn leaving_a_parent_takes_edit_access_to_it() {
+    let (w, vale, priya, folder) = restricted_sub_issue_world("sub-issue-detach");
+    let hidden =
+        w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "folderId": folder, "title": "Salary review" }));
+    let child =
+        w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Public part", "parentId": hidden["id"] }));
+    let refused = w.refused(&priya, "issues:update", json!({ "issueId": child["id"], "parentId": null }));
+    assert!(refused.contains("No such parent issue"), "{refused}");
+    let got = w.ok(&w.owner, "issues:get", json!({ "issueId": child["id"] }));
+    assert_eq!(got["issue"]["parentId"], hidden["id"]);
+}
+
+// TS: hub/convex/subIssues.test.ts:247
+#[test]
+fn closing_a_parent_hides_keys_and_counts_when_an_open_sub_issue_is_hidden() {
+    let (w, vale, priya, folder) = restricted_sub_issue_world("sub-issue-close");
+    let parent = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Ship it" }));
+    w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Visible part", "parentId": parent["id"] }));
+    let secret = w.ok(
+        &w.owner,
+        "issues:create",
+        json!({ "projectId": vale, "folderId": folder, "title": "Secret part", "parentId": parent["id"] }),
+    );
+    let key = parent["key"].as_str().unwrap();
+    let why = w.refused(&priya, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
+    assert!(
+        why.contains(&format!("{key} has open sub-issues. Close them first, or confirm closing it with them open.")),
+        "{why}"
+    );
+    assert!(!why.contains(secret["key"].as_str().unwrap()), "{why}");
+    let told = w.refused(&w.owner, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
+    assert!(told.contains(&format!("{key} has 2 open sub-issues")), "{told}");
+}

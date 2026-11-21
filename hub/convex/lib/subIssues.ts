@@ -3,7 +3,7 @@
 // joins or leaves, changes status, or is deleted.
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { fail } from './access';
+import { access, fail } from './access';
 import { addActivity } from './issueActivity';
 
 /** The most sub-issues one issue can have. */
@@ -58,15 +58,15 @@ export async function assertParent(
     fail('bad_request', `${parentKey} has ${CHILDREN_MAX} sub-issues, the most an issue can have`);
 }
 
-/** Refuses closing a parent whose children are still open, unless the person or agent said to close it anyway. */
-export async function assertMayClose(ctx: QueryCtx, issue: Doc<'issues'>, key: string) {
+/** Refuses closing a parent with open children unless the caller confirms. A hidden open child
+ *  makes the refusal generic. */
+export async function assertMayClose(ctx: QueryCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string) {
   const open = (await childrenOf(ctx, issue._id)).filter((c) => !isClosed(c.status));
   if (!open.length) return;
+  const ac = access(ctx, me);
+  for (const c of open) if (!(await ac.can(c, 'issues', 'view'))) fail('conflict', `${key} has open sub-issues. Close them first, or confirm closing it with them open.`);
   const keys = await Promise.all(open.slice(0, 5).map((c) => keyOf(ctx, c)));
-  fail(
-    'conflict',
-    `${key} has ${open.length === 1 ? '1 open sub-issue' : `${open.length} open sub-issues`} (${keys.join(', ')}${open.length > 5 ? ', …' : ''}). Close them first, or confirm closing it with them open.`,
-  );
+  fail('conflict', `${key} has ${open.length === 1 ? '1 open sub-issue' : `${open.length} open sub-issues`} (${keys.join(', ')}${open.length > 5 ? ', …' : ''}). Close them first, or confirm closing it with them open.`);
 }
 
 /** Takes an issue out of its family: from its parent, and its children from it. For a move to another project and

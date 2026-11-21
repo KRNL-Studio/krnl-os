@@ -223,3 +223,36 @@ test('agents file sub-issues and read a parent with its sub-issues', async () =>
   await w.agent('issue_update', { id: made[1].key, parent: null });
   expect((await w.agent('issue', { id: parent.key })).sub_issues_done).toBe('1 of 1');
 });
+
+async function withRestrictedFolder(w: Awaited<ReturnType<typeof world>>) {
+  const perms = { chat: 'view', issues: 'edit', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws, projectId: w.project, perms });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  const folderId = await w.owner.mutation(api.folders.create, { projectId: w.project, name: 'Restricted' });
+  await w.owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  return { sam, folderId };
+}
+
+test('leaving a parent takes edit access to it', async () => {
+  const w = await world();
+  const { sam, folderId } = await withRestrictedFolder(w);
+  const hidden = await w.owner.mutation(api.issues.create, { projectId: w.project, folderId, title: 'Salary review' });
+  const child = await w.make('Public part', { parentId: hidden.id });
+  await expect(sam.mutation(api.issues.update, { issueId: child.id, parentId: null })).rejects.toThrow('No such parent issue');
+  expect((await w.read(child.id)).issue.parentId).toBe(hidden.id);
+  expect(await w.said(hidden.id)).not.toContain(`removed sub-issue ${child.key}`);
+});
+
+test('closing a parent hides keys and counts when an open sub-issue is hidden', async () => {
+  const w = await world();
+  const { sam, folderId } = await withRestrictedFolder(w);
+  const parent = await w.make('Ship it');
+  await w.make('Visible part', { parentId: parent.id });
+  const secret = await w.owner.mutation(api.issues.create, { projectId: w.project, folderId, parentId: parent.id, title: 'Secret part' });
+  const why = await sam.mutation(api.issues.update, { issueId: parent.id, status: 'done' }).then(() => 'closed', (e: Error) => e.message);
+  expect(why).toContain(`${parent.key} has open sub-issues. Close them first, or confirm closing it with them open.`);
+  expect(why).not.toContain(secret.key);
+  // Someone who sees them all is told which, as before.
+  await expect(w.owner.mutation(api.issues.update, { issueId: parent.id, status: 'done' })).rejects.toThrow(`${parent.key} has 2 open sub-issues`);
+});

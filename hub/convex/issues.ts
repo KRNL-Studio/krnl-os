@@ -717,10 +717,9 @@ export async function updateIssue(
   if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, key);
   // The work queue closes what its review accepted, whatever the sub-issues say.
   if (a.status !== undefined && isClosed(a.status) && !isClosed(issue.status) && !fromQueue && !a.closeWithOpenChildren)
-    await assertMayClose(ctx, issue, key);
+    await assertMayClose(ctx, me, issue, key);
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
-
   if (a.title !== undefined) {
     const t = a.title.trim().slice(0, 300);
     if (!t) fail('bad_request', 'An issue needs a title');
@@ -779,6 +778,7 @@ export async function updateIssue(
   let parent: Doc<'issues'> | null = null;
   const oldParent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
   if (a.parentId !== undefined && (a.parentId ?? undefined) !== issue.parentId) {
+    if (oldParent) await assertCanAt(ctx, me, oldParent, 'issues', 'edit', 'parent issue'); // leaving writes on it too (kob-515)
     parent = a.parentId ? await parentFor(ctx, me, a.parentId, issue, issue.projectId) : null;
     patch.parentId = parent?._id;
     changes.push(parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`);

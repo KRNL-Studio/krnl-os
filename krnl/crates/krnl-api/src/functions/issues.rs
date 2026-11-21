@@ -1116,12 +1116,21 @@ fn parent_for(ctx: &Ctx, r: &Read, me: &Doc, parent_id: &str, child: Option<&Doc
     Ok(parent)
 }
 
-/// Refuses closing a parent whose sub-issues are still open, unless the caller said to close it anyway.
-fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
+/// Refuses closing a parent with open children unless the caller confirms. A hidden open child makes the
+/// refusal generic. TS: hub/convex/lib/subIssues.ts:63-72
+fn assert_may_close(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, key: &str) -> AppResult<()> {
     let open: Vec<Doc> =
         children_of(r, str_of(issue, "_id"))?.into_iter().filter(|c| !is_closed(str_of(c, "status"))).collect();
     if open.is_empty() {
         return Ok(());
+    }
+    let ac = access(ctx, r, me);
+    for c in &open {
+        if !ac.can(&Place::of(c), Feature::Issues, Level::View)? {
+            return Err(conflict(format!(
+                "{key} has open sub-issues. Close them first, or confirm closing it with them open."
+            )));
+        }
     }
     let mut keys = Vec::new();
     for c in open.iter().take(5) {
@@ -1734,7 +1743,7 @@ pub(crate) fn update_issue_told(
         && !from_queue
         && !a.close_with_open_children.unwrap_or(false)
     {
-        assert_may_close(w, &issue, &key)?;
+        assert_may_close(ctx, w, me, &issue, &key)?;
     }
 
     let mut patch = Doc::new();
@@ -1832,6 +1841,10 @@ pub(crate) fn update_issue_told(
     let mut new_parent = None;
     let reparents = a.parent_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "parentId"));
     if reparents {
+        // Leaving a parent writes on it too, so it takes edit access there as well (kob-515). TS: issues.ts:781
+        if let Some(old) = &old_parent {
+            need_at(ctx, w, me, old, Level::Edit, "parent issue")?;
+        }
         new_parent = match a.parent_id.as_ref().and_then(|to| to.as_deref()).filter(|id| !id.is_empty()) {
             Some(id) => Some(parent_for(ctx, w, me, id, Some(&issue), project_id)?),
             None => None,
