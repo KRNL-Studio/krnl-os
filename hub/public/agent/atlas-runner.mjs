@@ -760,6 +760,24 @@ function scopesWork() {
   return scopes;
 }
 
+const scopeStatus = async (unit) => (await quietly('systemctl', ['--user', 'is-active', unit])).out;
+
+async function cleanupGone(scope, group) {
+  if (scope) {
+    const state = await scopeStatus(scope);
+    if (state !== 'active') return state === 'inactive';
+    await quietly('systemctl', ['--user', 'stop', scope]);
+    return (await scopeStatus(scope)) === 'inactive';
+  }
+  if (WIN || !Number.isInteger(group) || group <= 0 || group > 2_147_483_647) return false;
+  try {
+    process.kill(-group, 0); // A remembered group is probed only, never signalled.
+    return false;
+  } catch (e) {
+    return e.code === 'ESRCH';
+  }
+}
+
 /** How a run's processes are started, signalled and found again. `alive()` is true while anything the
  *  run started may still be going, and true when that cannot be told (so the run is not let go of). */
 function boxFor(run, p) {
@@ -771,7 +789,7 @@ function boxFor(run, p) {
       opts: {},
       unit,
       what: unit,
-      alive: async () => !['inactive', 'failed'].includes((await quietly('systemctl', ['--user', 'is-active', unit])).out),
+      alive: async () => !['inactive', 'failed'].includes(await scopeStatus(unit)),
       signal: (sig) => {
         void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]);
         return true;
@@ -893,9 +911,9 @@ function writePrivateState(file, value) {
   }
 }
 
-function rememberLaunch(id, nonce, scope) {
+function rememberLaunch(id, nonce, scope, cleanup) {
   const file = path.join(privateLaunchDir(true), launchName(id, nonce));
-  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, url: cfg.url, device: cfg.device });
+  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, url: cfg.url, device: cfg.device, cleanup });
   return file;
 }
 
@@ -932,7 +950,14 @@ async function recoverLaunches() {
       } catch (e) {
         if (e.code !== 'ESRCH') continue;
       }
-      const liveScope = scope && (await quietly('systemctl', ['--user', 'is-active', scope])).out === 'active';
+      const { status, exit, tail, session, release } = record.cleanup?.report ?? {};
+      if (['done', 'failed', 'cancelled'].includes(status) && typeof release === 'string' && release &&
+        await cleanupGone(scope, record.cleanup.group)) {
+        const reply = await api('run_update', { id, nonce, status, exit, tail, session, release });
+        if (typeof reply?.status === 'string') forgetLaunch(file);
+        continue;
+      }
+      const liveScope = scope && await scopeStatus(scope) === 'active';
       const reason = liveScope ? 'runner restarted while its scope is still active' : 'runner restarted; its processes could not be accounted for';
       const result = await api('run_update', { id, nonce, recover: true, tail: `[atlas-runner] ${reason}. The run is held.` });
       if (result?.held === false) forgetLaunch(file);
@@ -1097,6 +1122,15 @@ async function launch(run, started = () => {}, claim = {}) {
       // The child is gone but something it started is not. The run ends now (its token stops working);
       // the device stays held to it until all of that is gone too.
       say(`run ${run.id} left processes going in ${box.what}; letting go of it once they end`);
+      try {
+        rememberLaunch(run.id, claim.nonce, box.unit, {
+          group: !box.unit && !WIN ? child.pid : null,
+          report: { ...ended, release: claim.release },
+        });
+      } catch {
+        say(`run ${run.id}: could not keep its pending release; the run stays held`);
+        return await finalReport({ ...ended, tail: note('could not keep its pending release; the run stays held') }, false);
+      }
       const first = finalReport(ended, false);
       const gone = await reap(box);
       await first;

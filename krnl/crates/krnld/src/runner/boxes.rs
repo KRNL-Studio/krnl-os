@@ -144,9 +144,26 @@ pub fn scopes_work() -> bool {
 }
 
 // TS: atlas-runner.mjs recoverLaunches
-pub(super) async fn scope_active(unit: &str) -> bool {
+pub(super) async fn scope_status(unit: &str) -> String {
     let args = ["--user".into(), "is-active".into(), unit.into()];
-    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await.out == "active"
+    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await.out
+}
+
+// TS: atlas-runner.mjs cleanupGone
+pub(super) async fn cleanup_gone(scope: Option<&str>, group: Option<i32>) -> bool {
+    if let Some(unit) = scope {
+        let state = scope_status(unit).await;
+        if state != "active" {
+            return state == "inactive";
+        }
+        let args = ["--user".into(), "stop".into(), unit.into()];
+        quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
+        return scope_status(unit).await == "inactive";
+    }
+    match group {
+        Some(group) => group_gone(group).await,
+        None => false,
+    }
 }
 
 pub(super) struct RunBox {
@@ -215,12 +232,14 @@ impl RunBox {
         self.unit.as_deref()
     }
 
+    pub(super) fn group(&self) -> Option<i32> {
+        (self.unit.is_none() && self.pgid > 0).then_some(self.pgid)
+    }
+
     // TS: atlas-runner.mjs boxFor.alive
     pub(super) async fn alive(&self) -> bool {
         if let Some(unit) = &self.unit {
-            let args = ["--user".into(), "is-active".into(), unit.clone()];
-            let result = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
-            return !matches!(result.out.as_str(), "inactive" | "failed");
+            return !matches!(scope_status(unit).await.as_str(), "inactive" | "failed");
         }
         if cfg!(windows) {
             return false;
@@ -228,18 +247,7 @@ impl RunBox {
         if self.gone.load(Ordering::SeqCst) {
             return false;
         }
-        let group = self.pgid;
-        if group <= 0 {
-            return true;
-        }
-        // A look at every process is not one moment: one that forks and exits while the look
-        // goes by can leave its child unseen. So it is gone only when two looks, a moment
-        // apart, find nothing, and a look that could not be finished finds something.
-        if !nothing_left(group) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if !nothing_left(group) {
+        if !group_gone(self.pgid).await {
             return true;
         }
         self.gone.store(true, Ordering::SeqCst);
@@ -348,6 +356,15 @@ fn pidfd_signal(handle: &OwnedFd, number: i32) -> bool {
         libc::syscall(libc::SYS_pidfd_send_signal, handle.as_raw_fd(), number, std::ptr::null::<libc::siginfo_t>(), 0)
             == 0
     }
+}
+
+/// Two scans reduce the chance of missing a fork while looking through the process list.
+async fn group_gone(group: i32) -> bool {
+    if group <= 0 || !nothing_left(group) {
+        return false;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    nothing_left(group)
 }
 
 /// Whether group `group` and the session it leads are both empty, as far as one look can tell.

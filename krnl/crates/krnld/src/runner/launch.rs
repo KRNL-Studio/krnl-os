@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use super::boxes::{self, RunBox, KILL_GRACE};
 use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
+use super::launches::Cleanup;
 use super::plan::{plan, tail_of, Plan};
 use super::resume::{self, SessionEnv};
 use super::tools::Level;
@@ -83,7 +84,7 @@ impl Launcher for Unported {
 }
 
 /// What a run_update says about a run that has ended.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Report {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -454,7 +455,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         };
         // TS: atlas-runner.mjs launch. Only a one-time authorisation lets this claim spawn.
         let nonce = claim.nonce.as_deref().ok_or(LaunchHeld)?;
-        hub.remember_launch(&run.id, nonce, processes.scope())
+        hub.remember_launch(&run.id, nonce, processes.scope(), None)
             .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
         let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
         if !permit.is_ok_and(|answer| answer["launched"] == true) {
@@ -749,6 +750,18 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
             entry.run.id,
             entry.processes.what
         );
+        // TS: atlas-runner.mjs launch.end. Save the release before starting cleanup.
+        let cleanup = Cleanup {
+            group: entry.processes.group(),
+            report: Report { release: claim.release.clone(), ..report.clone() },
+        };
+        if hub.remember_launch(&entry.run.id, &entry.nonce, entry.processes.scope(), Some(cleanup)).is_err() {
+            let message = "could not keep its pending release; the run stays held";
+            tracing::info!("run {}: {message}", entry.run.id);
+            hub.final_report(&entry.run, &claim, Report { tail: note(message), ..report }, false).await;
+            finish(&owner, &entry).await;
+            return;
+        }
         let (_, gone) = tokio::join!(biased; hub.final_report(&entry.run, &claim, report.clone(), false), boxes::reap(&entry.processes, owner.timing.left_grace));
         if gone {
             hub.final_report(&entry.run, &claim, report, true).await;

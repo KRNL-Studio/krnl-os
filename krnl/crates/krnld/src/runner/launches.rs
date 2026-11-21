@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::boxes;
 use super::cwd::scratch_name;
-use super::{state_dir, write_private, Config, Hub, Runner};
+use super::{state_dir, write_private, Config, Hub, Report, Runner};
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -20,6 +20,14 @@ struct Record {
     owner: i32,
     url: String,
     device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup: Option<Cleanup>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Cleanup {
+    pub group: Option<i32>,
+    pub report: Report,
 }
 
 fn launch_name(id: &str, nonce: &str) -> String {
@@ -58,7 +66,13 @@ fn forget(file: &Path) {
 
 impl Hub {
     // TS: atlas-runner.mjs rememberLaunch
-    pub(super) fn remember_launch(&self, id: &str, nonce: &str, scope: Option<&str>) -> io::Result<()> {
+    pub(super) fn remember_launch(
+        &self,
+        id: &str,
+        nonce: &str,
+        scope: Option<&str>,
+        cleanup: Option<Cleanup>,
+    ) -> io::Result<()> {
         let dir =
             launch_dir(&self.cfg, true).ok_or_else(|| io::Error::other("launch records need a private directory"))?;
         let file = dir.join(launch_name(id, nonce));
@@ -69,6 +83,7 @@ impl Hub {
             owner: std::process::id() as i32,
             url: self.cfg.url.clone(),
             device: self.cfg.device.clone(),
+            cleanup,
         };
         write_private(&file, &serde_json::to_vec(&record)?)?;
         fs::File::open(dir)?.sync_all()
@@ -95,7 +110,7 @@ impl Runner {
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
             let Ok(record) = serde_json::from_slice::<Record>(&bytes) else { continue };
-            let Record { id, nonce, scope, owner, url, device } = record;
+            let Record { id, nonce, scope, owner, url, device, cleanup } = record;
             if url != self.hub.cfg.url
                 || device != self.hub.cfg.device
                 || entry.file_name() != std::ffi::OsStr::new(&launch_name(&id, &nonce))
@@ -109,8 +124,29 @@ impl Runner {
             if unsafe { libc::kill(owner, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 continue;
             }
+            if let Some(Cleanup { group, mut report }) = cleanup.filter(|cleanup| {
+                matches!(cleanup.report.status.as_str(), "done" | "failed" | "cancelled")
+                    && cleanup.report.release.as_ref().is_some_and(|release| !release.is_empty())
+            }) {
+                if boxes::cleanup_gone(scope.as_deref(), group).await {
+                    #[derive(Serialize)]
+                    struct Recovered<'a> {
+                        id: &'a str,
+                        #[serde(flatten)]
+                        report: Report,
+                    }
+                    report.nonce = Some(nonce.clone());
+                    let args = Recovered { id: &id, report };
+                    match self.hub.api("run_update", &args).await {
+                        Ok(answer) if answer["status"].is_string() => forget(&entry.path()),
+                        Err(e) if e.status == Some(404) => forget(&entry.path()),
+                        _ => tracing::info!("a pending release could not be sent; the run stays held"),
+                    }
+                    continue;
+                }
+            }
             let live_scope = match scope.as_deref() {
-                Some(scope) if cfg!(target_os = "linux") => boxes::scope_active(scope).await,
+                Some(scope) if cfg!(target_os = "linux") => boxes::scope_status(scope).await == "active",
                 _ => false,
             };
             let reason = if live_scope {

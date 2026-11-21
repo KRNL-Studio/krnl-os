@@ -43,12 +43,23 @@ afterEach(async () => {
 
 type Call = { auth: string; agent?: string; action: string; args: Record<string, unknown>; at: number };
 
+type FakeHubOptions = {
+  old?: boolean;
+  noToken?: boolean;
+  owner?: boolean;
+  id?: string;
+  ids?: string[];
+  dropClaims?: number;
+  loseLaunch?: boolean;
+  onClaim?: (call: Call) => void;
+};
+
 /** A hub that hands out its runs one at a time, each until it is claimed, and answers a claim as a
  *  sealing hub does for someone else's run (or, with `owner`, for the device owner's own: no release
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, loseLaunch = false, onClaim = (_c: Call) => {} } = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, loseLaunch = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -254,6 +265,35 @@ setTimeout(() => {}, 60000);`, env);
   expect(reports(hub.calls)).toEqual([]);
 });
 
+test.skipIf(process.platform === 'win32')('restart sends a saved release once the old process group is gone (KOB-419)', async () => {
+  const hub = await fakeHub();
+  const env = { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_GRACE_MS: '30000' };
+  const first = startRunner(hub.url, leavesBehind(60_000, false), env);
+  await until(() => reports(hub.calls).length === 1);
+  expect(reports(hub.calls)[0].args.release).toBeUndefined();
+  const pid = leftPid(first.dir);
+  first.p.kill('SIGKILL');
+  expect(await first.closed).toBeNull();
+  expect(alive(pid)).toBe(true);
+  const records = path.join(first.dir, '.agent.json.krnld', 'launches');
+  const [record] = fs.readdirSync(records);
+  expect(fs.statSync(path.join(records, record)).mode & 0o777).toBe(0o600);
+
+  const second = startKit(first, env, true);
+  expect(await second.closed, second.log).toBe(0);
+  expect(reports(hub.calls)).toHaveLength(1);
+  expect(alive(pid)).toBe(true);
+
+  process.kill(pid, 'SIGTERM');
+  await until(() => !alive(pid));
+  const third = startKit(first, env, true);
+  expect(await third.closed, third.log).toBe(0);
+  expect(reports(hub.calls)).toHaveLength(2);
+  expect(reports(hub.calls)[1].args).toMatchObject({ id: hub.id, status: 'done', release: 'atlasrel_the-release' });
+  expect(hub.calls.filter((c) => c.args.launch)).toHaveLength(1);
+  expect(fs.readdirSync(records)).toEqual([]);
+});
+
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {
   // The nonce is on disk before the claim goes out, and the same one is sent again when the answer is lost.
   let nonceOnDisk: string | undefined;
@@ -408,7 +448,7 @@ function pidOf(dir: string, file: string) {
   return pid;
 }
 
-const modes = [
+const modes: { name: string; on: boolean; env: Record<string, string> }[] = [
   { name: 'systemd', on: scopes, env: {} },
   { name: 'process group', on: process.platform !== 'win32', env: { ATLAS_RUNNER_SCOPE: '0' } },
 ];

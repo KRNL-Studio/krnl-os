@@ -311,6 +311,40 @@ async fn a_launch_record_left_by_a_dead_runner_is_reported_before_the_first_poll
     assert!(file.exists(), "the attempted run is still held");
 }
 
+// TS: hub/tests/atlas-runner.test.ts:257
+#[tokio::test]
+async fn recovery_sends_a_saved_release_after_confirming_the_group_is_gone() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(200, json!({ "result": { "status": "done" } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("r1.nonce.json");
+    let record = json!({
+        "id": "r1", "nonce": "nonce", "scope": null, "owner": i32::MAX,
+        "url": hub.url, "device": "dev",
+        "cleanup": {
+            "group": i32::MAX,
+            "report": { "status": "done", "exit": 0, "tail": "work", "release": "held-release" },
+        },
+    });
+    std::fs::write(&file, record.to_string()).unwrap();
+    runner.run_loop().await.unwrap();
+    assert_eq!(
+        hub.args("run_update"),
+        [json!({
+            "id": "r1", "nonce": "nonce", "status": "done", "exit": 0, "tail": "work", "release": "held-release",
+        })]
+    );
+    assert!(!file.exists(), "the release was accepted");
+}
+
 #[tokio::test]
 async fn a_refused_claim_is_not_asked_again() {
     let hub = FakeHub::start(|_, _| {
