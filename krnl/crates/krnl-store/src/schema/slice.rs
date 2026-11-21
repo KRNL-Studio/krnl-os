@@ -111,6 +111,10 @@ pub(super) static SCHEMA: Schema = Schema {
         " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, ix_order_t, ix_order_v, created, id);\n",
         "create index grants_by_memberId_and_projectId on grants (ix_memberId_t, ix_memberId_v, ix_projectId_t, ix_projectId_v, created, id)",
     ) },
+        Migration {
+            name: "slice/004-redact-one-time-receipts",
+            sql: "update receipts set result = 'null' where path in ('devmode:connect', 'keys:create', 'keys:createWorkspaceKey', 'keys:startPairing', 'mcpOAuth:consent')",
+        },
     ],
     indexes: &[
         Index::new(Table::Issues, "by_projectId_and_status_and_rank", &["projectId", "status", "rank"]),

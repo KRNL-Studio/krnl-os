@@ -211,6 +211,14 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
     }
 }
 
+// TS: hub/server/engine/runtime.ts:1101 (ONE_TIME_RESULTS).
+fn one_time_result(path: &str) -> bool {
+    matches!(
+        path,
+        "devmode:connect" | "keys:create" | "keys:createWorkspaceKey" | "keys:startPairing" | "mcpOAuth:consent"
+    )
+}
+
 /// A change already made under this operation id: its first answer, and what it wrote.
 fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Value, Scopes)>> {
     let found: Option<(String, String, String)> = match w.conn().query_row(
@@ -226,6 +234,12 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
     if was != path {
         return Err(AppError::app("bad_request", "This operation id was already used for a different change."));
     }
+    if one_time_result(path) {
+        return Err(AppError::app(
+            "conflict",
+            "This operation already issued its one-time credential. Start a new operation to get another.",
+        ));
+    }
     let scopes: BTreeMap<String, Vec<String>> =
         serde_json::from_str(&writes).map_err(|e| AppError::Internal(e.into()))?;
     let mut out = Scopes::default();
@@ -238,6 +252,7 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
 }
 
 fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
+    let v = if one_time_result(path) { &Value::Null } else { v };
     let scopes = w.writes();
     let writes: BTreeMap<&String, Vec<&str>> =
         scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
@@ -614,5 +629,47 @@ mod tests {
             Binding::Unbound
         );
         assert!(user(&app).is_none());
+    }
+
+    // TS: hub/server/handler.test.ts:531 (a Dev Mode connection receipt keeps only the operation marker).
+    #[test]
+    fn a_dev_mode_receipt_never_stores_or_replays_the_one_time_credential() {
+        let app = app("one-time-receipt");
+        let run = |call: Value| run_call(&app, &app.identity, &call, false);
+        let mutate = |path: &str, args: Value| {
+            let Done::Mutation(value, _) = run(json!({ "kind": "mutation", "path": path, "args": args })) else {
+                panic!("{path} was refused");
+            };
+            value
+        };
+        mutate("users:ensure", json!({}));
+        let ws = mutate("workspaces:create", json!({ "name": "Dev Mode receipts" }));
+        let project = mutate("projects:create", json!({ "workspaceId": ws, "name": "Receipt project" }));
+        let origin = "https://app.test";
+        let site =
+            mutate("devmode:saveSite", json!({ "projectId": project, "name": "Receipt site", "origins": [origin] }));
+        let op = "dev-mode-receipt-123456";
+        let call = json!({ "kind": "mutation", "path": "devmode:connect", "args": { "siteId": site, "origin": origin }, "opId": op });
+        assert!(matches!(run(call.clone()), Done::Mutation(value, _) if value.is_string()));
+        let redacted = app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row("select result = 'null' from receipts where op_id = ?1", [op], |row| {
+                    row.get::<_, bool>(0)
+                })?)
+            })
+            .unwrap();
+        assert!(redacted);
+
+        app.store
+            .write(|w| {
+                w.conn().execute("update receipts set result = ?1 where op_id = ?2", ["\"old-token\"", op])?;
+                Ok(())
+            })
+            .unwrap();
+        let Done::Failed(replay) = run(call) else { panic!("the one-time result replayed") };
+        assert_eq!(replay["errorData"]["code"], "conflict");
+        assert!(replay.get("value").is_none());
+        assert_eq!(app.store.read(|r| r.count(Table::SiteConnections, &[("siteId", site)])).unwrap(), 1);
     }
 }

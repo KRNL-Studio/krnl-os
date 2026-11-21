@@ -1097,6 +1097,8 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
 export type WriteReceipt = { owner: string; opId: string };
 type Receipt = WriteReceipt & { path: string };
 const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
+// These mutations return a credential once and otherwise keep only its hash.
+const ONE_TIME_RESULTS = new Set(['devmode:connect', 'keys:create', 'keys:createWorkspaceKey', 'keys:startPairing', 'mcpOAuth:consent']);
 /** How long a write's result is kept for a resend: far longer than any client retries. */
 export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
 
@@ -1112,13 +1114,16 @@ export async function runMutation(root: Root, path: FunctionPath, args: Record<s
 
 /** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
 export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
-  const rows = await transact(WRITE, (tx) =>
-    tx.unsafe(
+  const rows = await transact(WRITE, async (tx) => {
+    await tx.unsafe(
+      `update ${schema}.write_receipts set result = 'null'::jsonb where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where path = any($1::text[]) and result <> 'null'::jsonb order by created_at limit $2)`,
+      [[...ONE_TIME_RESULTS], batch],
+    );
+    return tx.unsafe(
       `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
       [RECEIPT_TTL_MS / 1000, batch],
-    ),
-    sql,
-  );
+    );
+  }, sql);
   return rows.length;
 }
 
@@ -1166,6 +1171,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           }[];
           if (prior) {
             if (prior.path !== receipt.path) throw new ConvexError({ code: 'bad_request', message: 'This operation id was already used for a different change.' });
+            if (ONE_TIME_RESULTS.has(receipt.path)) throw new ConvexError({ code: 'conflict', message: 'This operation already issued its one-time credential. Start a new operation to get another.' });
             replayed = prior.writes;
             return jsonToConvex(prior.result);
           }
@@ -1183,7 +1189,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           // (40001, as the select above read the key), so the retry replays that copy's result.
           await tx.unsafe(
             `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
-            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
+            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(ONE_TIME_RESULTS.has(receipt.path) ? null : v)), JSON.stringify(writes)],
           );
         }
         return v;
