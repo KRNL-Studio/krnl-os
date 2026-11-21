@@ -99,6 +99,16 @@ pub(super) static SCHEMA: Schema = Schema {
                and id not in (select id from clock_job_replacement);
         drop table clock_job_replacement;
         delete from ops where tbl = 10110 and field = 'timeRefreshAt';",
+    }, Migration {
+        name: "databases/004-clock-row-cursor",
+        sql: "create table databaseRefreshCursorLocal (
+            databaseId text primary key, generation integer not null, rowId text not null,
+            foreign key(databaseId) references databaseRefreshLocal(databaseId) on delete cascade
+        ) without rowid;
+        insert or ignore into databaseRefreshLocal
+        select id, 1, doc ->> '$.timeRefreshAt', null from databases
+        where json_type(doc, '$.timeRefreshAt') in ('integer', 'real') and doc ->> '$.timeRefreshAt' > 0
+          and json_array_length(doc -> '$.storedComputed') > 0;",
     }],
     indexes: &[
         Index::new(Table::Databases, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),

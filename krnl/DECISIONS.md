@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native clock continuations use creation time and row ID
+
+Decided for KOB-425. The encrypted `databaseRefreshCursorLocal` table records the last
+row ID for its marker's generation. The marker's timestamp and this ID identify the
+last processed row. An upgraded timestamp-only continuation replays the full boundary
+timestamp once. Recovery schedules a missing continuation from the committed marker
+and cursor when the scheduler starts or performs its periodic check.
+
 ## 21 Nov 2026: native database projection work records its dependency and cursor
 
 Decided for KOB-424. The encrypted `databaseProjectionSchemaLocal` table records the

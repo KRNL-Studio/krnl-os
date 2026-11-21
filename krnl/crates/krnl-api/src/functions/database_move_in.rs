@@ -58,6 +58,9 @@ const BATCH: usize = 200;
 /// or the store refuses) keeps its place and is skipped, so it never holds the others up; its database's
 /// rows wait with a database that cannot move.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
+    if args.get("after").is_none() && super::databases::recover_clock_jobs(w)? {
+        crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
+    }
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
     let databases = kept(
         w,
