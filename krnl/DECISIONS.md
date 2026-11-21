@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: kept databases move in while the core serves (KOB-500)
+
+Hosted reads its database tables directly. The desktop starts serving health and the UI while
+its scheduler promotes legacy imports. Queries can find a kept database and its rows once their
+transaction commits. The promotion reads bounded pages inside that transaction, so a query
+cannot see a newly promoted database before its rows and views arrive.
+
 ## 21 Nov 2026: GitHub setup follows the native sign-in (KOB-187)
 
 Hosted checks the browser's active WorkOS session. The core uses the running app's launch
@@ -33,12 +40,6 @@ The desktop releases support 64-bit Linux and macOS. The native clock conversion
 (`krnl-api/src/native_auth.rs`, `continuous_time`) uses the clock types on those targets.
 Some 32-bit Linux ABIs would need an explicit widening conversion. Revisit that with the
 first 32-bit release target. Hosted sign-in uses the service session and has no native clock.
-
-## 21 Nov 2026: kept database rows move in before desktop search opens (KOB-500)
-
-The hosted app searches database rows directly. The core can open a store from a version that
-kept database rows aside during import. Finish moving those rows into their live tables before
-serving requests so the first search can find them under the same database permissions.
 
 ## 21 Nov 2026: board JSON keeps the core's number and text limits (m-js-values)
 

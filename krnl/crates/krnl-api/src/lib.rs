@@ -439,14 +439,32 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+// TS: hub/server/handler.ts:256 missing-asset
+fn missing_asset(method: &Method) -> Response {
+    let body = if *method == Method::HEAD { "" } else { "Not found" };
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        body,
+    )
+        .into_response()
+}
+
+fn is_versioned_asset(path: &str) -> bool {
+    path.starts_with("/assets/") || path.starts_with("/devmode/v/")
+}
+
 /// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
 /// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     if req.extensions().get::<FromNormalizedApiPath>().is_some() {
         return no_route();
     }
-    let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
     let path = req.uri().path();
+    let pinned = is_versioned_asset(path);
+    let Some(root) = &app.ui else {
+        return if pinned { missing_asset(req.method()) } else { (StatusCode::NOT_FOUND, "Not found").into_response() };
+    };
     if path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
     }
@@ -459,15 +477,16 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     // TS: hub/vercel.json:25-26,54 and hub/server/vite.ts:72-83. Built assets and the released dev mode
     // overlays never change, so they are cached for a year, and one that is missing is a 404: the app
     // shell in its place would be cached as the script.
-    let pinned = rel.starts_with("assets/") || rel.starts_with("devmode/v/");
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
         (file, pinned)
     } else if pinned {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
+        return missing_asset(req.method());
     } else {
         (root.join("index.html"), false)
     };
-    let Ok(bytes) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return if pinned { missing_asset(req.method()) } else { StatusCode::NOT_FOUND.into_response() };
+    };
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
@@ -524,11 +543,15 @@ fn request_id_of(headers: &HeaderMap) -> String {
 // is sent `/api/*` and `/.well-known/*` (hub/vercel.json, hub/server/vite.ts:24), so only those do.
 async fn request_id(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
+    let api = path.starts_with("/api/") || path.starts_with("/.well-known/");
+    if !api && !is_versioned_asset(path) {
         return next.run(req).await;
     }
     let id = request_id_of(req.headers());
     let mut res = next.run(req).await;
+    if !api && res.status() != StatusCode::NOT_FOUND {
+        return res;
+    }
     if let Ok(id) = HeaderValue::from_str(&id) {
         res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
     }
@@ -561,27 +584,26 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
     let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
-    if req.method() == Method::HEAD {
-        if path == "/api/missing-asset" {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
-            )
-                .into_response();
-        }
-        if [path, raw]
+    if path == "/api/missing-asset" {
+        return missing_asset(req.method());
+    }
+    if req.method() == Method::HEAD
+        && [path, raw]
             .iter()
             .any(|p| is_mcp_path(p) || p.starts_with("/api/") || p.starts_with("/.well-known/devmode-jwks.json"))
-        {
-            return (
-                StatusCode::METHOD_NOT_ALLOWED,
-                [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
-            )
-                .into_response();
-        }
+    {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
     }
     let mcp = is_mcp_path(path);
-    if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
+    if !mcp
+        && !is_pair_path(path)
+        && path != "/api/health"
+        && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p))
+    {
         return next.run(req).await;
     }
 
@@ -655,7 +677,6 @@ pub fn serve_on(
 ) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let port = listener.local_addr()?.port();
     app.port.set(port).ok();
-    functions::database_move_in::finish_before_serving(&app)?;
     scheduler::start(&app);
     let router = router(app);
     let task = tokio::spawn(async move {
@@ -804,7 +825,7 @@ mod tests {
         assert!(request_id_in(&head_of(&app, "/.well-known/oauth-authorization-server", "").await).is_some());
         // The UI's own files are not the handler's, so they carry none.
         assert_eq!(request_id_in(&head_of(&app, "/", "").await), None);
-        assert_eq!(request_id_in(&head_of(&app, "/assets/missing.js", "").await), None);
+        assert!(request_id_in(&head_of(&app, "/assets/missing.js", "").await).is_some());
     }
 
     // TS: hub/server/vite.ts:72-83. Versioned overlays have the same file policy as assets.
@@ -817,16 +838,24 @@ mod tests {
         let ui = std::env::temp_dir().join(format!("krnl-caller-{}-routes-overlay", std::process::id()));
         std::fs::write(ui.join("index.html"), "App shell").unwrap();
         app.ui = Some(ui);
-        let router = router(Arc::new(app));
-        let req = Request::builder()
-            .uri("/devmode/v/never-built/overlay.js")
-            .header("host", "127.0.0.1:0")
-            .body(Body::empty())
-            .unwrap();
-        let res = router.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
-        assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), "Not found");
+        for app in [app, self::tests::app("routes-overlay-headless")] {
+            let router = router(Arc::new(app));
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri("/devmode/v/never-built/overlay.js")
+                    .header("host", "127.0.0.1:0")
+                    .header("x-request-id", "overlay-missing-1")
+                    .body(Body::empty())
+                    .unwrap();
+                let res = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::NOT_FOUND);
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(res.headers()["x-request-id"], "overlay-missing-1");
+                let expected = if method == Method::HEAD { "" } else { "Not found" };
+                assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), expected);
+            }
+        }
     }
 
     // TS: hub/server/handler-platform.test.ts:105,164 (health and the deep check).
@@ -858,6 +887,7 @@ mod tests {
         assert_eq!(value["database"], "ok");
         assert!(value["ms"].is_u64());
         assert_eq!(value["commit"], "test-commit");
+        assert_eq!(ask("/", "").await.0, StatusCode::OK);
         assert_eq!(ask("?deep=1", "").await, (StatusCode::FORBIDDEN, json!({"error":"forbidden"})));
         assert_eq!(ask("?deep=1", "Bearer test-cron").await.1["config"], json!([]));
     }
