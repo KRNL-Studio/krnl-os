@@ -159,7 +159,7 @@ export function CanvasRows(props: Props) {
     if (!el) return;
     const resize = () => {
       const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 34;
-      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 44;
+      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 0;
       setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
     };
     const observer = new ResizeObserver(resize);
