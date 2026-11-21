@@ -10,9 +10,12 @@
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::sync_authority_store::{Action, AuthorityPin, AuthorityReceipt, Command, Phase, Refusal, Reservation};
 use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg};
 use super::database_relations::random_uuid;
@@ -225,6 +228,104 @@ fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
 /// A lease (`{ until }`) that has not run out.
 fn leased(project: &Doc, field: &str) -> bool {
     project.get(field).and_then(|l| l.get("until")).and_then(Value::as_f64).is_some_and(|until| until > now_ms())
+}
+
+/// The app ledger is installed from the accepted signed policy. A v2 profile
+/// holds one workspace, so the single app workspace is the pin's row.
+pub(super) fn release_authority(r: &Read, workspace: &str) -> AppResult<Option<AuthorityPin>> {
+    release_authority_pin(r, workspace, false)
+}
+
+pub(super) fn release_authority_for_finish(r: &Read, workspace: &str) -> AppResult<Option<AuthorityPin>> {
+    release_authority_pin(r, workspace, true)
+}
+
+fn release_authority_pin(r: &Read, workspace: &str, finishing: bool) -> AppResult<Option<AuthorityPin>> {
+    let Some(local) = r.sync_capture_device_v2()? else { return Ok(None) };
+    let unavailable = || fail("unavailable", "This change needs the workspace authority");
+    let ledger: bool = r
+        .conn()
+        .query_row("select exists(select 1 from sqlite_schema where name = 'sync_authority_epochs_v2')", [], |row| {
+            row.get(0)
+        })
+        .map_err(anyhow::Error::from)?;
+    if !ledger
+        || !r.baseline_progress_v2()?.is_some_and(|baseline| baseline.complete())
+        || r.get(Table::Workspaces, workspace)?.is_none()
+    {
+        return Err(unavailable());
+    }
+    let pinned: String = r
+        .conn()
+        .query_row("select manifest ->> '$.workspace.id' from sync_baseline_v2 where singleton = 1", [], |row| {
+            row.get(0)
+        })
+        .map_err(anyhow::Error::from)?;
+    if pinned != workspace {
+        return Err(unavailable());
+    }
+    let pin = r
+        .conn()
+        .query_row(
+            "select workspace, epoch from sync_authority_epochs_v2
+         where device = ?1 and (state = 'active' or (?2 and state = 'draining')) order by epoch desc limit 1",
+            (local, finishing),
+            |row| Ok(AuthorityPin { workspace: row.get(0)?, epoch: row.get(1)?, device: local }),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    pin.map(Some).ok_or_else(unavailable)
+}
+
+pub(super) fn release_resource(project: &str) -> Vec<u8> {
+    format!("release-project/2/{project}").into_bytes()
+}
+
+/// The ordinary API rights are checked by callers in this same transaction.
+pub(super) fn release_authority_step(
+    w: &Write,
+    pin: AuthorityPin,
+    resource: &[u8],
+    nonce: &str,
+    action: Action,
+    effect: impl FnOnce(&Write, Option<Reservation>) -> AppResult<Value>,
+) -> AppResult<AuthorityReceipt> {
+    let intent: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&(resource, nonce, action)).map_err(anyhow::Error::from)?).into();
+    let request = intent[..16].try_into().expect("authority request has 16 bytes");
+    let command = Command { request, intent, claimant: pin.device, resource, action };
+    w.execute_authority(pin, &command, |w, reservation| Ok(effect(w, reservation)?)).map_err(|e| {
+        match e.downcast_ref::<Refusal>() {
+            Some(Refusal::Unavailable) => fail("unavailable", "This change needs the workspace authority"),
+            Some(Refusal::Busy | Refusal::StaleFence) => fail("conflict", "A release change is still in progress"),
+            _ => crate::rpc::app_error(e),
+        }
+    })
+}
+
+pub(super) fn release_project_idle(r: &Read, pin: AuthorityPin, project: &str) -> AppResult<()> {
+    let busy = r
+        .authority_reservation(pin.workspace, &release_resource(project))?
+        .is_some_and(|reservation| reservation.phase != Phase::Finished);
+    let sends = krnl_store::Index::get(Table::ReleaseSends, "by_projectId_and_until")?.eq("projectId", project);
+    // Legacy sends have no definitive receipt. Keep their hold even after the
+    // old timer expires until the authority can reconcile them.
+    if busy || r.walk(&sends, krnl_store::Order::Asc, None)?.next().is_some() {
+        return Err(fail("conflict", "A release change may still be in flight. Reconcile it before deleting."));
+    }
+    Ok(())
+}
+
+/// The project reservation excludes a new send while this feed is removed.
+pub(super) fn drop_release_feed_at_authority(w: &Write, feed: &Doc) -> AppResult<()> {
+    let feed = str_of(feed, "_id");
+    for state in ["waiting", "stopped"] {
+        for row in super::github_store::queued(w, feed, state)? {
+            w.project_locally(|w| w.delete(Table::ReleaseFeedQueue, str_of(&row, "_id")))?;
+        }
+    }
+    w.delete(Table::ReleaseFeeds, feed)?;
+    Ok(())
 }
 
 /// Refuses unless `me` may delete this for good. TS: deleteForever.ts:152 rightTo
@@ -517,6 +618,31 @@ fn delete_allowed(
     item: &Item,
     budget: Option<&mut i64>,
 ) -> AppResult<bool> {
+    if let Target::Project(project_id) = t {
+        if let Some(pin) = release_authority(w, &item.workspace_id)? {
+            release_project_idle(w, pin, project_id)?;
+            let receipt = release_authority_step(
+                w,
+                pin,
+                &release_resource(project_id),
+                &random_uuid(),
+                Action::Control,
+                |w, _| Ok(json!(delete_allowed_inner(ctx, w, me, t, item, budget)?)),
+            )?;
+            return Ok(receipt.reply.result == Value::Bool(true));
+        }
+    }
+    delete_allowed_inner(ctx, w, me, t, item, budget)
+}
+
+fn delete_allowed_inner(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    t: &Target,
+    item: &Item,
+    budget: Option<&mut i64>,
+) -> AppResult<bool> {
     let by = || Options { by: Some(id_of(me).to_owned()), deletion_id: None };
     if let Target::Project(project_id) = t {
         // A project can take more than one call to go. Until it has, it is closed to everyone (access) and
@@ -735,3 +861,72 @@ fn what_goes_many(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(super) fn test_activate_release_authority(w: &Write, workspace: &str, local: bool) -> anyhow::Result<()> {
+    use krnl_core::sync_types::TypedRowId;
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+
+    let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
+    let row = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
+    let baseline = w.baseline_row_v2(row.clone(), BaselineOriginV2::Legacy, |_| true)?.expect("workspace baseline");
+    let page = BaselinePageV2::new(0, vec![baseline]);
+    let manifest = BaselineManifestV2::new(row, None, vec![page.digest(hash)?]);
+    let digest = manifest.digest(hash)?;
+    w.begin_baseline_v2(
+        digest,
+        &manifest,
+        BaselineTargetV2::Source { legacy_head: w.baseline_legacy_head_v2()? },
+        hash,
+    )?;
+    w.install_baseline_page_v2(digest, &page, hash)?;
+    let pin = AuthorityPin { workspace: [43; 32], device: [44; 32], epoch: 1 };
+    w.activate_baseline_v2(digest, if local { pin.device } else { [45; 32] })?;
+    if local {
+        w.activate_authority(pin, pin.device)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_shared_project_purge_waits_for_an_indeterminate_send() {
+    use super::world::World;
+    let owner = World::new("release-project-purge");
+    let project = owner
+        .app
+        .store
+        .write(|w| {
+            test_activate_release_authority(w, &owner.ws, true)?;
+            let project = w.insert(
+                Table::Projects,
+                fields(json!({
+                    "workspaceId":owner.ws,"name":"Release","key":"REL","status":"archived","order":0
+                })),
+            )?;
+            let pin = release_authority(w, &owner.ws)?.unwrap();
+            let resource = release_resource(&project);
+            let reservation = release_authority_step(
+                w,
+                pin,
+                &resource,
+                "send",
+                Action::Reserve { expected_generation: 0 },
+                |_, _| Ok(Value::Null),
+            )?
+            .reply
+            .reservation
+            .unwrap();
+            release_authority_step(w, pin, &resource, "send", Action::Start(reservation.fence), |_, _| {
+                Ok(Value::Null)
+            })?;
+            Ok(project)
+        })
+        .unwrap();
+    let error = owner.refused(
+        &owner.owner,
+        "deleteForever:remove",
+        json!({"target":{"kind":"project","id":project},"confirm":"Release"}),
+    );
+    assert!(error.contains("Reconcile it before deleting"), "{error}");
+}

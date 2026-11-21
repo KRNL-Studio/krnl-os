@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared release link changes and purges use the project reservation
+
+Decided for m-releases-device-races. The enrolled profile uses the verified baseline
+workspace row and current authority ledger. A link change reserves
+`release-project/2/<project ID>` and keeps its local lease under
+`whatChanged:lease:<project ID>` in encrypted metadata. The reservation is cleared
+after the link write. D4 leaves shared unlink as a local mutation and manual linking
+uses a read-only product check.
+
+Project and workspace purge inspect the same reservation and legacy pending sends in
+their admission transaction. A send with an unknown outcome continues to hold deletion
+after its old timer expires. Shared link writers put sealed credentials in the existing
+local product table and publish link metadata. Configured single-device flows retain
+their existing behavior.
+
 ## 21 Nov 2026: native clock continuations use creation time and row ID
 
 Decided for KOB-425. The encrypted `databaseRefreshCursorLocal` table records the last
