@@ -1966,7 +1966,7 @@ fn complete_sample() -> Sample {
     for table in tables.keys().filter(|t| !s.lines.iter().any(|l| l["table"] == t.as_str())) {
         let doc = match table.as_str() {
             "boards" => {
-                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board\0", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
+                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board \\u0000", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
             }
             "boardOps" => {
                 json!({ "boardId": id("boards"), "hid": "h", "by": me, "label": "Op", "op": "unparsed", "inv": "also unparsed" })
@@ -2005,7 +2005,7 @@ fn complete_sample() -> Sample {
                 doc
             }
             "docs" => {
-                json!({ "workspaceId": s.ws, "title": "Page\0", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
+                json!({ "workspaceId": s.ws, "title": "Page \\u0000", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
             }
             "docRevisions" => {
                 json!({ "workspaceId": s.ws, "docId": id("docs"), "revision": 1, "createdBy": me, "createdAt": 0 })
@@ -2879,9 +2879,8 @@ fn import_refuses_explicit_null_grants_and_preserves_literal_escape_text_and_bin
             let content: Vec<u8> =
                 r.conn().query_row("select content from importedFiles where id=?1", [&s.file], |r| r.get(0))?;
             assert_eq!(content, bytes);
-            let kept: String =
-                r.conn().query_row("select doc from importedRows where id=?1", [&s.repo], |r| r.get(0))?;
-            assert_eq!(serde_json::from_str::<Value>(&kept)?.get("fullName"), Some(&json!(r"krnl/literal\u0000")));
+            let repo = r.get(Table::GithubRepos, &s.repo)?.unwrap();
+            assert_eq!(repo.get("fullName"), Some(&json!(r"krnl/literal\u0000")));
             Ok(())
         })
         .unwrap();
