@@ -376,4 +376,70 @@ mod tests {
                 .unwrap();
         }
     }
+    #[test]
+    fn excluded_import_creation_allows_kept_promotion_but_an_eligible_tombstone_blocks_it() {
+        use krnl_core::sync_types::ImportOrigin;
+
+        let workspace = row(Table::Workspaces);
+        let kept = row(Table::Issues);
+        let origin = ImportOrigin { archive_sha256: [9; 32], importer_plan: 1 };
+        let peer = Store::open(&temp_db("repair-promoted-peer"), &[2; 32]).unwrap();
+        let target = Store::open(&temp_db("repair-promoted-target"), &[2; 32]).unwrap();
+        let clean = Store::open(&temp_db("repair-promoted-clean"), &[2; 32]).unwrap();
+        let promote = |w: &Write| {
+            w.insert_moved_with_origin(
+                kept.table(),
+                kept.id(),
+                42.0,
+                json!({"workspaceId": workspace.id(), "title": "Kept copy"}).as_object().unwrap().clone(),
+                origin.clone(),
+            )
+        };
+        for store in [&peer, &target, &clean] {
+            store.write(|w| w.enable_sync_capture_v2([2; 32])).unwrap();
+        }
+        peer.write(promote).unwrap();
+        let contribution =
+            peer.read(|r| Ok(r.sync_outbox_v2(0, 1)?.into_values().next().unwrap().remove(0).mutation)).unwrap();
+        let batch = BatchProvenance {
+            scope: Scope { workspace: workspace.clone(), place: Place::Workspace, feature: Feature::Issues, epoch: 1 },
+            author: [2; 32],
+            sequence: 1,
+            batch_hash: [1; 32],
+        };
+        let tombstone_batch = BatchProvenance { sequence: 2, batch_hash: [2; 32], ..batch.clone() };
+        let tombstone = edit(&contribution, 2, vec![Change::Delete]);
+        target
+            .write(|w| {
+                w.apply_batch_v2(&batch, &[contribution])?;
+                w.apply_batch_v2(&tombstone_batch, &[tombstone])?;
+                w.repair_sync_batches_v2(&BTreeMap::from([(batch.batch_hash, BatchEligibilityV2::Excluded)]))?;
+                assert_eq!(w.sync_row_state_v2(&kept)?, SyncRowStateV2::MissingCreation);
+                assert!(w.moved_in_already(kept.id())?);
+                assert!(promote(w).is_err());
+                w.repair_sync_batches_v2(&BTreeMap::from([(
+                    tombstone_batch.batch_hash,
+                    BatchEligibilityV2::Excluded,
+                )]))?;
+                assert!(!w.moved_in_already(kept.id())?);
+                promote(w)?;
+                Ok(())
+            })
+            .unwrap();
+        clean.write(promote).unwrap();
+        let shown = |store: &Store| store.read(|r| r.get(kept.table(), kept.id())).unwrap();
+        assert_eq!(shown(&target), shown(&clean));
+        target
+            .write(|w| {
+                w.delete(kept.table(), kept.id())?;
+                assert!(w.moved_in_already(kept.id())?);
+                assert!(promote(w).is_err());
+                assert_eq!(
+                    w.sync_row_state_v2(&kept)?,
+                    SyncRowStateV2::Tombstoned(RowOrigin::Imported(origin.clone()))
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }

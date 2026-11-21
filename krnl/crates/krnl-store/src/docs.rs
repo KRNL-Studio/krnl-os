@@ -601,6 +601,24 @@ impl<'c> Write<'c> {
         Ok(())
     }
 
+    fn sync_promotion_blocked(&self, row: &TypedRowId) -> Result<bool> {
+        let eligible = self.eligible_operations_v2(row)?;
+        if !matches!(crate::ops::v2_creation(&eligible), crate::ops::V2Creation::Missing) {
+            return Ok(true);
+        }
+        let mut known = self.conn.prepare_cached(
+            "select exists(select 1 from sync_origins_v2 where tbl = ?1 and id = ?2 and origin = ?3)",
+        )?;
+        for entry in eligible.iter().filter(|entry| entry.operation.change == Change::Delete) {
+            if known.query_row((row.table().number(), row.id(), serde_json::to_string(&entry.origin)?), |r| {
+                r.get::<_, bool>(0)
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn capture_origin(
         &self,
         row: &TypedRowId,
@@ -610,9 +628,9 @@ impl<'c> Write<'c> {
         import: Option<ImportOrigin>,
     ) -> Result<RowOrigin> {
         if creating {
-            ensure!(!self.sync_has_origin_v2(row)?, "sync row already has a creation origin");
+            ensure!(!self.sync_promotion_blocked(row)?, "sync row already has an eligible creation origin");
             let origin = import.map_or(RowOrigin::Created { device, transaction }, RowOrigin::Imported);
-            self.conn.prepare_cached("insert into sync_origins_v2 values (?1, ?2, ?3)")?.execute((
+            self.conn.prepare_cached("insert or ignore into sync_origins_v2 values (?1, ?2, ?3)")?.execute((
                 row.table().number(),
                 row.id(),
                 serde_json::to_string(&origin)?,
@@ -782,13 +800,13 @@ impl<'c> Write<'c> {
 
     /// Whether the change log has any change to the row `id`: it is here, or was and was deleted.
     pub fn moved_in_already(&self, id: &str) -> Result<bool> {
-        if self.sync_capture_device_v2()?.is_some()
-            && self
-                .conn
-                .prepare_cached("select exists(select 1 from sync_origins_v2 where tbl = ?1 and id = ?2)")?
-                .query_row((table_number_of(id), id), |r| r.get::<_, bool>(0))?
-        {
-            return Ok(true);
+        if self.sync_capture_device_v2()?.is_some() {
+            if let Some(table) = table_number_of(id).and_then(Table::from_number) {
+                let row = TypedRowId::new(table, id.to_owned())?;
+                if self.sync_has_origin_v2(&row)? {
+                    return self.sync_promotion_blocked(&row);
+                }
+            }
         }
         Ok(self
             .conn

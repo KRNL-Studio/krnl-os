@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native kept promotion follows eligible history
+
+Decided for KOB-398, KOB-447 and KOB-509. A cut can remove the only creation that made
+a kept row visible. Its origin remains as audit evidence, and the verified kept copy can
+be promoted again. Eligible creations, conflicts and tombstones still block promotion,
+including a tombstone with verified provenance whose creation was cut separately.
+
 ## 21 Nov 2026: native baseline activation verifies coverage and fences shared writes
 
 Decided for KOB-435, KOB-509 and KOB-510. A source enumerates the pinned workspace's
