@@ -64,6 +64,41 @@ pub(super) static SCHEMA: Schema = Schema {
             key!("databaseTemplates", "databaseId"),
             "create index databaseTemplates_by_databaseId on databaseTemplates (ix_databaseId_t, ix_databaseId_v, created, id);\n",
         ),
+    }, Migration {
+        name: "databases/003-local-clock-refresh",
+        sql: "create table databaseRefreshLocal (
+            databaseId text primary key,
+            generation integer not null check(generation > 0),
+            due real,
+            after real check(after is null or due is not null)
+        ) without rowid;
+        create trigger databaseRefreshLocal_deleted after delete on databases
+            begin update databaseRefreshLocal set due = null, after = null where databaseId = old.id; end;
+        create temp table clock_job_replacement as
+          select id, database, due, after from (
+            select j.id, d.id as database,
+                   j.doc ->> '$.args[0].at' as due,
+                   j.doc ->> '$.args[0].after' as after,
+                   row_number() over (partition by d.id order by
+                      (j.doc ->> '$.args[0].at' = d.doc ->> '$.timeRefreshAt') desc,
+                      j.doc ->> '$.args[0].at' desc,
+                      j.doc ->> '$.args[0].after' desc,
+                      j.created, j.id) as choice
+            from _scheduled_functions j join databases d on d.id = j.doc ->> '$.args[0].databaseId'
+            where j.doc ->> '$.name' = 'databases:refreshTimeFormulas'
+                and j.doc ->> '$.state.kind' = 'pending'
+                and json_type(j.doc, '$.args[0].at') in ('integer', 'real')
+                and coalesce(json_type(j.doc, '$.args[0].after'), 'null') in ('null', 'integer', 'real')
+          ) where choice = 1;
+        insert into databaseRefreshLocal select database, 1, due, after from clock_job_replacement;
+        update _scheduled_functions set doc = json_set(doc, '$.args[0].generation', 1)
+            where id in (select id from clock_job_replacement);
+        update _scheduled_functions set doc = json_set(doc, '$.state', json_object('kind', 'canceled'),
+            '$.completedTime', (julianday('now') - 2440587.5) * 86400000.0)
+            where doc ->> '$.name' = 'databases:refreshTimeFormulas' and doc ->> '$.state.kind' = 'pending'
+               and id not in (select id from clock_job_replacement);
+        drop table clock_job_replacement;
+        delete from ops where tbl = 10110 and field = 'timeRefreshAt';",
     }],
     indexes: &[
         Index::new(Table::Databases, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
@@ -85,3 +120,91 @@ pub(super) static SCHEMA: Schema = Schema {
 // TS: hub/convex/schema.ts:279
 pub(super) static SEARCH_TEXT: SearchIndex =
     SearchIndex::new(Table::DatabaseRows, "search_text", "searchText", &["workspaceId", "databaseId"]);
+
+#[cfg(test)]
+mod tests {
+    use super::super::migrations;
+    use crate::{connect, temp_db, Store};
+    use krnl_core::Table;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn upgrade_replaces_the_pending_legacy_clock_round_once() {
+        let path = temp_db("clock-job-upgrade");
+        let key = [31; 32];
+        {
+            let c = connect(&path, &key).unwrap();
+            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            for migration in migrations().filter(|m| m.name != "databases/003-local-clock-refresh") {
+                c.execute_batch(migration.sql).unwrap();
+                c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
+            }
+            c.execute("insert into databases values ('db',1,?1)", [json!({"timeRefreshAt":11}).to_string()]).unwrap();
+            for (id, due, after) in [("old", 9, 3), ("latest", 11, 27), ("dup", 11, 4), ("stale", 13, 9)] {
+                let job = json!({"name":"databases:refreshTimeFormulas",
+                    "state":{"kind":"pending"}, "scheduledTime":due,
+                    "args":[{"databaseId":"db","at":due,"after":after}]});
+                c.execute("insert into _scheduled_functions values (?1,1,?2)", (id, job.to_string())).unwrap();
+            }
+            c.execute(
+                "insert into ops (hlc,tbl,id,field,value) values ('clock',?1,'db','timeRefreshAt','11')",
+                [Table::Databases.number()],
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .read(|r| {
+                    let c = r.conn();
+                    let marker = c.query_row(
+                        "select generation,due,after from databaseRefreshLocal where databaseId = 'db'",
+                        [],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?)),
+                    )?;
+                    assert_eq!(marker, (1, 11.0, 27.0));
+                    let job: String = c.query_row(
+                        "select doc from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&job)?["args"][0],
+                        json!({"databaseId":"db","at":11,"after":27,"generation":1})
+                    );
+                    assert_eq!(
+                        c.query_row(
+                            "select count(*) from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
+                            [],
+                            |row| row.get::<_, i64>(0)
+                        )?,
+                        1
+                    );
+                    assert_eq!(
+                        c.query_row("select count(*) from ops where field = 'timeRefreshAt'", [], |row| row
+                            .get::<_, i64>(0))?,
+                        0
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .write(|w| {
+                let c = w.conn();
+                c.execute("delete from databases where id = 'db'", [])?;
+                let marker = c.query_row(
+                    "select generation,due,after from databaseRefreshLocal where databaseId = 'db'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?, row.get::<_, Option<f64>>(2)?)),
+                )?;
+                assert_eq!(marker, (1, None, None));
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

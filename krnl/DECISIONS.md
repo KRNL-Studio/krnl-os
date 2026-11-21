@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native formula clocks use a device-local generation
+
+Decided for KOB-425. The local `databaseRefreshLocal` row keeps the generation, due
+time and page cursor. The migration upgrades one pending legacy job per database
+and cancels duplicates. It retains the furthest valid page of the round the legacy
+row selected, or the newest local round when there is no matching job. Queued jobs
+run only for their current local generation and cursor. A deleted database keeps
+its last generation so an old job cannot match a later restoration. The native
+row's `timeRefreshAt` remains a local compatibility field. The migration removes
+legacy journal entries for that field. Formula refreshes and their next jobs
+create no outbound operations.
+
 ## 21 Nov 2026: native computed cells are rebuilt locally
 
 Decided for KOB-424. Stored computed cells and errors remain visible through the
