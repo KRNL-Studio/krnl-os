@@ -19,7 +19,6 @@ mod docs;
 mod index;
 mod numbers;
 mod ops;
-mod revision_files;
 mod schema;
 mod search;
 pub mod sign_in;
@@ -335,7 +334,6 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     )?;
     // The search indexes' triggers call it on every write (search.rs).
     search::register(&conn)?;
-    revision_files::register(&conn)?;
     Ok(conn)
 }
 
@@ -448,6 +446,56 @@ mod tests {
         assert!(DbLock::take(&path).is_err());
         drop(first);
         Store::open(&path, &key).unwrap();
+    }
+
+    #[test]
+    fn upgrading_saved_revisions_does_not_build_the_retired_file_index() {
+        for had_index in [false, true] {
+            let path = temp_db("retired-revision-file-index");
+            let key = [7u8; 32];
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    w.conn().execute_batch(
+                        "insert into docRevisions (id, created, doc) values (
+                        'revision', 1, '{\"workspaceId\":\"workspace\",\"docId\":\"doc\",\"markdown\":\"Saved text\"}'
+                     );
+                     delete from migrations where name in (
+                        'docs/003-revision-files', 'docs/004-retire-revision-file-text-index'
+                     );",
+                    )?;
+                    if had_index {
+                        w.conn().execute_batch(
+                            "insert into migrations (name, at) values ('docs/003-revision-files', 1);
+                         create table docRevisionFiles (revisionId text);
+                         create trigger docRevisionFiles_insert after insert on docRevisions begin select 1; end;
+                         create trigger docRevisionFiles_update after update on docRevisions begin select 1; end;",
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            drop(store);
+
+            let conn = connect(&path, &key).unwrap();
+            conn.create_scalar_function(
+                "krnl_revision_file_ids",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| -> rusqlite::Result<String> {
+                    panic!("historical revisions were scanned while opening the store");
+                },
+            )
+            .unwrap();
+            migrate(&conn).unwrap();
+            let markdown: String =
+                conn.query_row("select doc ->> '$.markdown' from docRevisions", [], |r| r.get(0)).unwrap();
+            assert_eq!(markdown, "Saved text");
+            let indexes: i64 = conn
+                .query_row("select count(*) from sqlite_master where name like 'docRevisionFiles%'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(indexes, 0);
+        }
     }
 
     /// The names of the migrations a database has run.
