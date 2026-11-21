@@ -4,6 +4,23 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native baseline activation verifies coverage and fences shared writes
+
+Decided for KOB-435, KOB-509 and KOB-510. A source enumerates the pinned workspace's
+live rows and known tombstones in the snapshot used to prepare its pages. Source
+installation and activation check that the manifest established the whole inventory.
+The scope policy still supplies field selection and verified import provenance.
+
+A pending pin fences ordinary shared writes and receive on both devices. A source may
+atomically replace its unactivated pin with a verified manifest from the same workspace.
+It removes the abandoned source journal contributions while retaining the original
+legacy rows. Replicas resume their authenticated pin.
+
+V2 row operations have a structural `values_present` field for database rows. A boolean
+records whether the `values` container exists, and cells keep their independent operation
+IDs. Older v2 histories without the marker retain their existing empty-object fallback.
+The core golden vector pins the new wire value and operation identity.
+
 ## 21 Nov 2026: native capture keeps row writes and dependency changes atomic
 
 Decided for KOB-398 and KOB-447. A captured row write has a savepoint for the SQL row,

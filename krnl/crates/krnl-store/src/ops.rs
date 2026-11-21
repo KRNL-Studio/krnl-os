@@ -292,6 +292,12 @@ fn validate_v2_op(table: Table, op: &Operation) -> Result<()> {
         Change::Delete => return Ok(()),
     };
     match field {
+        Field::ValuesPresent => {
+            ensure!(
+                table == Table::DatabaseRows && value.is_some_and(Value::is_boolean),
+                "invalid sync values presence"
+            );
+        }
         Field::Cell(key) => {
             ensure!(table == Table::DatabaseRows, "cell outside a database row");
             ensure!(!key.contains('\0'), "U+0000 in a cell key");
@@ -382,6 +388,7 @@ impl Write<'_> {
     }
 
     fn apply_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Apply> {
+        self.ensure_baseline_writable_v2()?;
         self.sync_atomic(|| {
             self.install_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?;
             let row = &mutation.row;
@@ -500,16 +507,22 @@ impl Write<'_> {
         let created = created.context("missing v2 creation time")?;
         let mut doc = Doc::new();
         let mut cells = Doc::new();
+        // An older baseline always materialized this object, even if it had no cells.
+        let mut values_present = true;
         for (field, accepted) in winners {
             if let Change::Set { value, .. } = &accepted.operation.change {
                 let (target, key) = match field {
                     Field::Column(key) => (&mut doc, key),
                     Field::Cell(key) => (&mut cells, key),
+                    Field::ValuesPresent => {
+                        values_present = value.as_bool().expect("validated values presence");
+                        continue;
+                    }
                 };
                 target.insert(key.clone(), value.clone());
             }
         }
-        if table == Table::DatabaseRows {
+        if table == Table::DatabaseRows && (values_present || !cells.is_empty()) {
             doc.insert("values".into(), Value::Object(cells));
         }
         let mut body = Value::Object(doc);
@@ -577,6 +590,9 @@ impl<'c> Write<'c> {
 
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
+        if !ops.is_empty() {
+            self.ensure_baseline_writable_v2()?;
+        }
         let mut changed = 0;
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;

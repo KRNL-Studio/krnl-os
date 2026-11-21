@@ -509,15 +509,19 @@ pub(super) mod tests {
         device: [u8; 32],
     ) -> anyhow::Result<()> {
         let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
-        let mut baseline = rows
-            .into_iter()
-            .chain([workspace.clone()])
+        let explicit: std::collections::BTreeSet<_> = rows.into_iter().chain([workspace.clone()]).collect();
+        let baseline = w
+            .baseline_workspace_rows_v2(&workspace)?
+            .union(&explicit)
             .map(|row| {
-                let origin = if import.is_some() { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
-                Ok(w.baseline_row_v2(row, origin, |_| true)?.expect("baseline fixture row"))
+                let origin = if import.is_some() && explicit.contains(row) {
+                    BaselineOriginV2::Imported
+                } else {
+                    BaselineOriginV2::Legacy
+                };
+                Ok(w.baseline_row_v2(row.clone(), origin, |_| true)?.expect("baseline fixture row"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        baseline.sort_by(|a, b| a.row.cmp(&b.row));
         let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
         let page = BaselinePageV2::new(0, baseline);
         let manifest = BaselineManifestV2::new(workspace, import, vec![page.digest(hash)?]);

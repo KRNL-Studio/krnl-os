@@ -162,12 +162,13 @@ pub enum RowOrigin {
 
 versioned!(RowOrigin, "RowOrigin");
 
-/// Changes address an entire ordinary field or an individual cell of databaseRows.values.
+/// Changes address an ordinary field, a cell, or the presence of databaseRows.values.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
     Column(String),
     Cell(String),
+    ValuesPresent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +445,16 @@ mod tests {
         let wire = r#"[2,{"hlc":[0,0,0],"kind":"baseline","change":{"set":{"field":{"cell":"x"},"value":{"a":0,"z":[{"a":1,"b":2}]}}}}]"#;
         assert_eq!(serde_json::to_string(&op).unwrap(), wire);
         assert_eq!(serde_json::from_str::<Operation>(wire).unwrap(), op);
+    }
+
+    #[test]
+    fn golden_values_presence_has_its_own_operation_identity() {
+        let change = Change::Set { field: Field::ValuesPresent, value: json!(false) };
+        let op = Operation { hlc: Operation::BASELINE_CLOCK, kind: WriteKind::Baseline, change: change.clone() };
+        let wire = r#"[2,{"hlc":[0,0,0],"kind":"baseline","change":{"set":{"field":"values_present","value":false}}}]"#;
+        assert_eq!(serde_json::to_string(&op).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Operation>(wire).unwrap(), op);
+        assert!(id(change).ends_with(r#",{"set":{"field":"values_present","value":false}}]"#));
     }
 
     #[test]

@@ -52,6 +52,11 @@ pub(crate) fn sync_fields(table: Table, doc: &Doc) -> Result<BTreeMap<Field, &Va
             fields.insert(Field::Column(key.clone()), value);
         }
     }
+    if table == Table::DatabaseRows {
+        static PRESENT: Value = Value::Bool(true);
+        static ABSENT: Value = Value::Bool(false);
+        fields.insert(Field::ValuesPresent, if doc.contains_key("values") { &PRESENT } else { &ABSENT });
+    }
     Ok(fields)
 }
 
@@ -492,6 +497,11 @@ impl<'c> Write<'c> {
     /// Enable capture after the caller has pinned the workspace and installed its baseline.
     /// The identity is the enrolled device public ID, independent of the legacy HLC namespace.
     pub fn enable_sync_capture_v2(&self, device: [u8; 32]) -> Result<()> {
+        self.ensure_baseline_writable_v2()?;
+        self.enable_sync_capture_after_baseline_v2(device)
+    }
+
+    pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
         if let Some(previous) = self.sync_capture_device_v2()? {
             ensure!(previous == device, "sync capture is already bound to a different device");
         } else {
@@ -618,6 +628,9 @@ impl<'c> Write<'c> {
     }
 
     fn sync_row_write<T>(&self, table: Table, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !table.is_local() {
+            self.ensure_baseline_writable_v2()?;
+        }
         if !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
             self.sync_atomic(f)
         } else {

@@ -796,10 +796,16 @@ fn two_imported_cores_retry_against_one_verified_seed() {
         .app
         .store
         .read(|r| {
-            let mut rows = [ws.clone(), doc.clone()]
-                .map(|id| r.baseline_row_v2(id, BaselineOriginV2::Imported, |_| true).unwrap().unwrap());
-            rows.sort_by(|a, b| a.row.cmp(&b.row));
-            Ok(BaselinePageV2::new(0, rows.into()))
+            let rows = r
+                .baseline_workspace_rows_v2(&ws)?
+                .into_iter()
+                .map(|row| {
+                    let origin =
+                        if row == ws || row == doc { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
+                    Ok(r.baseline_row_v2(row, origin, |_| true)?.unwrap())
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(BaselinePageV2::new(0, rows))
         })
         .unwrap();
     let manifest = BaselineManifestV2::new(ws.clone(), Some(origin), vec![baseline.digest(hash).unwrap()]);
