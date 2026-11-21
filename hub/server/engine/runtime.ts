@@ -391,9 +391,9 @@ export async function homesOf(scopes: Iterable<string>, db: Sql | Tx = cfg().sql
 async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?: Map<string, TopicHome | null>) {
   const homes = await homesOf(scoped.keys(), db, cache);
   const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
-  for (const [scope, tables] of scoped) {
+  for (const scope of [...scoped.keys()].sort()) {
     const home = homes.get(scope);
-    if (home) out.push({ topic: topicFor(scope, home), tables: [...tables], home });
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...scoped.get(scope)!].sort(), home });
   }
   return out;
 }

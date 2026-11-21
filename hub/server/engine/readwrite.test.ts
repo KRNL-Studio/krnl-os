@@ -17,6 +17,7 @@ import {
   cleanupWriteReceipts,
   configure,
   copyStoredFile,
+  depsOf,
   newRoot,
   pathOf,
   purgeJobs,
@@ -307,4 +308,14 @@ test('an upload to R2 notes its bytes, then stores them, on a pool that defaults
     await pool.end();
     await fake.close();
   }
+});
+
+test('live dependencies are ordered by scope and table name', async () => {
+  const root = newRoot(null);
+  root.reads.set('ws:z', new Set(['runs', 'apiKeys']));
+  root.reads.set('global', new Set(['workspaces']));
+  root.reads.set('ws:a', new Set(['messages', 'channels']));
+  const deps = await depsOf(root);
+  expect(deps.map(({ topic }) => topic.split('-').slice(0, 2).join('-'))).toEqual(['atlas-g', 'atlas-wa', 'atlas-wz']);
+  expect(deps.map(({ tables }) => tables)).toEqual([['workspaces'], ['channels', 'messages'], ['apiKeys', 'runs']]);
 });

@@ -50,7 +50,7 @@ impl Topics {
         let mut out = Vec::new();
         for (scope, tables) in &scopes.0 {
             // Older write receipts can still name tables that never reach live subscribers.
-            let tables: Vec<_> = tables.iter().filter(|table| !table.starts_with('_')).collect();
+            let tables: Vec<_> = tables.iter().filter(|table| public_dependency(table)).collect();
             if tables.is_empty() {
                 continue;
             }
@@ -64,6 +64,11 @@ impl Topics {
         }
         Ok(out)
     }
+}
+
+/// System tables are never sent as live dependencies.
+pub(crate) fn public_dependency(table: &str) -> bool {
+    !table.starts_with('_')
 }
 
 /// The home of a scope: `g`, `u<user>`, or `w<workspace>` (an `id:` scope lives in its row's workspace).
@@ -160,6 +165,32 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TS: hub/server/engine/readwrite.test.ts (live dependencies are ordered by scope and table).
+    #[test]
+    fn dependencies_are_sorted_by_scope_then_table() {
+        let world = crate::functions::agent_api::tests::World::new("live-dependency-order");
+        let mut scopes = Scopes::default();
+        for (scope, table) in [
+            ("ws:z", "runs"),
+            ("ws:z", "apiKeys"),
+            ("global", "workspaces"),
+            ("ws:a", "messages"),
+            ("ws:a", "channels"),
+        ] {
+            scopes.add(scope, table);
+        }
+        let topics = Topics::new([0; 32]);
+        let actual = world.app.store.read(|read| topics.deps(read, &scopes, None)).unwrap();
+        assert_eq!(
+            actual,
+            [
+                json!({ "topic": topics.topic("global", "g"), "tables": ["workspaces"] }),
+                json!({ "topic": topics.topic("ws:a", "wa"), "tables": ["channels", "messages"] }),
+                json!({ "topic": topics.topic("ws:z", "wz"), "tables": ["apiKeys", "runs"] }),
+            ]
+        );
+    }
 
     /// Same secret and scope as today's backend gives the same topic (hub/server/engine/runtime.ts topicFor).
     #[test]
