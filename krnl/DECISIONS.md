@@ -8,7 +8,11 @@ purpose, and who decided each one. A difference that is not listed here is a bug
 
 KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
 tombstone. The Issues scope can deliver the link before the Workspace scope delivers the run.
-The hosted backend removes a link when its run is missing (`hub/convex/lib/agentHooks.ts:200`).
+The hosted backend removes a link when its run is missing (`hub/convex/lib/agentHooks.ts:203`).
+When the core's claim check reaches its cleanup budget, an indexed lookup checks for a confirmed
+run in the same transaction. A retained link alone cannot hold the claim, and older unresolved
+links cannot hide a run that would block it. The core can grant the claim on that check when the
+hosted walk would wait for another cleanup batch.
 
 ## 21 Nov 2026: removing a folder also moves rows an import kept aside
 

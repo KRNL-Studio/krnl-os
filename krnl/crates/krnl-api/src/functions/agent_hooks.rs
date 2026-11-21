@@ -504,7 +504,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         }
         read.set(0);
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
-            .eq("issueId", issue_id)
+            .eq("issueId", issue_id.as_str())
             .eq("agentId", str_of(run, "agentId"))
             .lte("runOrder", js_number(order));
         let failed = RefCell::new(None);
@@ -525,7 +525,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         if let Some(e) = failed.into_inner() {
             return Err(e);
         }
-        if held {
+        if held && (read.get() < 500 || confirmed_batch_run_ahead(w, run, &issue_id)?) {
             return Ok(true);
         }
     }
@@ -536,6 +536,31 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
 /// agent's, on no other run of it, and seen by its requester. Called once the run has ended.
 /// TS: hub/convex/lib/agentHooks.ts:249
 fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> {
+// The Issues scope can precede Workspace. After a full cleanup batch, look for a confirmed blocker
+// in the same transaction, so unresolved links neither hold the claim nor hide a live run behind them.
+fn confirmed_batch_run_ahead(w: &Write, run: &Doc, issue_id: &str) -> AppResult<bool> {
+    Ok(w.conn()
+        .prepare_cached(
+            "select exists (select 1 from runs r indexed by runs_by_agentId_and_status
+             where r.ix_agentId_t = 4 and r.ix_agentId_v = ?2 and r.ix_status_t = 4
+               and r.ix_status_v in ('running', 'queued') and r.id <> ?4
+               and (r.ix_status_v = 'running' or
+                 (case when r.ix_order_t = 2 then r.ix_order_v else r.created end, r.id) < (?3, ?4))
+               and exists (select 1 from runIssues link indexed by runIssues_by_runId
+                 where link.ix_runId_t = 4 and link.ix_runId_v = r.id
+                   and link.ix_issueId_t = 4 and link.ix_issueId_v = ?1
+                   and link.ix_agentId_t = 4 and link.ix_agentId_v = ?2
+                   and (link.ix_runOrder_t < 2 or (link.ix_runOrder_t = 2 and link.ix_runOrder_v <= ?3))))",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(
+                krnl_store::rusqlite::params![issue_id, str_of(run, "agentId"), order_of(run), id(run)],
+                |r| r.get(0),
+            )
+        })
+        .map_err(anyhow::Error::from)?)
+}
+
     let theirs = access(ctx, w, by);
     // Every row is read: a run is given at most BULK_MAX issues (cover).
     let range = Index::get(Table::RunIssues, "by_runId")?.eq("runId", id(run));
@@ -863,6 +888,35 @@ mod tests {
     #[test]
     fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
         let f = Fixture::new("hooks-stale-rows");
+    #[test]
+    fn unresolved_links_neither_stall_a_claim_nor_hide_a_confirmed_blocker() {
+        let f = Fixture::new("hooks-unresolved-budget");
+        let run = f.run(&f.b, &f.agent, Some(20.0), "queued");
+        let older = f.run(&f.a, &f.agent, Some(10.0), "queued");
+        let late = krnl_core::new_id(Table::Runs);
+        f.w.app
+            .store
+            .write(|w| {
+                for _ in 0..501 {
+                    w.insert(
+                        Table::RunIssues,
+                        fields(json!({
+                            "workspaceId":f.ws, "runId":late, "agentId":f.agent, "issueId":f.b, "runOrder":0,
+                        })),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 501);
+        f.link(&older, &f.b, 10.0, 1);
+        assert!(f.waits(&run));
+        f.w.patch(Table::Runs, &older, json!({"status":"done"}));
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 501);
+    }
+
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
         for status in ["done", "failed", "cancelled"] {
