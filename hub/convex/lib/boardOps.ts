@@ -336,28 +336,27 @@ const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
 /** The canvas's safeIds(): an id it cannot use in a selector is rewritten when the board opens, and
  *  so are the changes that name it. Replay does the same, or a person's edit to card `c_1` would miss
  *  the `c.1` the snapshot still holds. */
-export function safeIds<T>(x: T, depth = 0): T {
-  if (depth >= MAX_JSON_DEPTH) fail('bad_request', 'Board nesting is too deep');
-  if (Array.isArray(x)) {
-    for (const v of x) safeIds(v, depth + 1);
-    return x;
+function safeIds<T>(root: T): T {
+  const pending: unknown[] = [root];
+  while (pending.length) {
+    const x = pending.pop();
+    if (Array.isArray(x)) {
+      for (const v of x) if (v && typeof v === 'object') pending.push(v);
+    } else if (isObject(x)) for (const [k, v] of Object.entries(x)) {
+      if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v))
+        setField(x, k, v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || '_');
+      else if (v && typeof v === 'object') pending.push(v);
+    }
   }
-  if (!isObject(x)) return x;
-  for (const k of Object.keys(x)) {
-    const v = x[k];
-    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v))
-      setField(x, k, v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || '_');
-    else if (v && typeof v === 'object') safeIds(v, depth + 1);
-  }
-  return x;
+  return root;
 }
 
 export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   if (snapshot.length + operations.reduce((size, op) => size + op.length, 0) > MAX_REPLAY_CHARS) {
     fail('bad_request', 'Board changes are too large to read; open the board in KRNL OS to save it first');
   }
-  // Bound the JSON before parsing, including snapshots saved by older versions.
-  const board: unknown = parseBoardJson(snapshot, 'Invalid board snapshot');
+  // Saved snapshots may predate the write limit. Both decoding and ID normalisation can read them.
+  const board: unknown = parseBoardSnapshot(snapshot, 'Invalid board snapshot');
   if (!isObject(board)) fail('bad_request', 'Invalid board content');
   if (board.cards !== undefined && !Array.isArray(board.cards)) fail('bad_request', 'Invalid board content');
   board.cards = list(board.cards);
@@ -370,10 +369,11 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   return board;
 }
 
-// safeIds counts the root at depth zero. Count only containers here, before decoding.
+// Count only containers. A scalar leaf at the limit adds no nesting.
 const MAX_JSON_DEPTH = 201;
-export function assertBoardDepth(text: string) {
+function boardDepth(text: string) {
   let depth = 0;
+  let max = 0;
   let quoted = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -383,14 +383,54 @@ export function assertBoardDepth(text: string) {
     } else if (c === '"') {
       quoted = true;
     } else if (c === '[' || c === '{') {
-      if (++depth > MAX_JSON_DEPTH) fail('bad_request', 'Board nesting is too deep');
+      max = Math.max(max, ++depth);
     } else if (c === ']' || c === '}') {
       depth = Math.max(0, depth - 1);
     }
   }
+  return max;
+}
+
+export function assertBoardDepth(text: string, previous?: string) {
+  const depth = boardDepth(text);
+  if (depth > MAX_JSON_DEPTH && (previous === undefined || depth > boardDepth(previous)))
+    fail('bad_request', 'Board nesting is too deep');
 }
 
 export function parseBoardJson(text: string, invalid: string) {
   assertBoardDepth(text);
+  return parseBoardSnapshot(text, invalid);
+}
+
+export function parseBoardSnapshot(text: string, invalid: string) {
   try { return JSON.parse(text); } catch { fail('bad_request', invalid); }
+}
+
+/** Serialize a parsed board without putting its legacy nesting on the call stack. */
+export function stringifyBoard(value: unknown, keepUndefined = false): string {
+  type Entry = { value: unknown } | string;
+  const pending: Entry[] = [{ value }];
+  const out: string[] = [];
+  while (pending.length) {
+    const entry = pending.pop()!;
+    if (typeof entry === 'string') { out.push(entry); continue; }
+    const v = entry.value;
+    if (Array.isArray(v)) {
+      out.push('[');
+      pending.push(']');
+      for (let i = v.length - 1; i >= 0; i--) {
+        if (i + 1 < v.length) pending.push(',');
+        pending.push({ value: v[i] });
+      }
+    } else if (isObject(v)) {
+      out.push('{');
+      pending.push('}');
+      const keys = Object.keys(v).filter((k) => keepUndefined || v[k] !== undefined);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        if (i + 1 < keys.length) pending.push(',');
+        pending.push({ value: v[keys[i]] }, `${JSON.stringify(keys[i])}:`);
+      }
+    } else out.push(JSON.stringify(v) ?? 'null');
+  }
+  return out.join('');
 }

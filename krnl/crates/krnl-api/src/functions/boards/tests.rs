@@ -449,6 +449,43 @@ fn board_writes_refuse_nesting_past_the_replay_limit() {
     assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], board);
     assert!(ops(&w, &b).is_empty());
 }
+
+// TS: hub/convex/boards.test.ts:111
+#[test]
+fn board_replay_accepts_both_leaves_and_legacy_snapshots_can_be_compacted() {
+    use super::super::board_ops::replay_board;
+    let w = World::new("board-legacy-depth");
+    let snapshot = |depth, leaf| {
+        format!(
+            r#"{{"id":"legacy","cards":[{{"x":1,"y":2}}],"metadata":{}{leaf}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    for leaf in ["", "0"] {
+        let board = snapshot(200, leaf);
+        let b = w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":board}));
+        w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":board,"at":1}));
+        assert_eq!(replay_board(&board, &[]).unwrap().get("id").str(), Some("legacy"));
+    }
+    let b = create(&w, "Legacy");
+    let board = snapshot(20_000, "0");
+    w.app.store.write(|db| db.patch(Table::Boards, b.as_str().unwrap(), fields(json!({"board":board})))).unwrap();
+    let library = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}));
+    let listed = library["boards"].as_array().unwrap().iter().find(|row| row["_id"] == b).unwrap();
+    assert_eq!(listed["key"], "legacy");
+    assert_eq!(listed["preview"], json!([{"x":1,"y":2,"w":380,"h":180,"label":""}]));
+    let change = r#"{"type":"setBoard","patch":{"name":"Replay"}}"#.to_owned();
+    let replayed = replay_board(&board, &[change]).unwrap();
+    assert_eq!(replayed.clone().json(), format!(r#"{},"name":"Replay"}}"#, &board[..board.len() - 1]));
+    assert_eq!(
+        w.refused(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":snapshot(20_001,"1"),"at":2})),
+        "Board nesting is too deep"
+    );
+    let updated = snapshot(20_000, "1");
+    w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":updated,"at":2}));
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], updated);
+}
 #[test]
 fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
     let w = World::new("board-ops-after");

@@ -37,8 +37,6 @@ fn replay_checks_limits_content_ids_and_changes() {
     )
     .unwrap();
     assert_eq!(b.json(), r#"{"id":"b_1","cards":[{"id":"c_1","x":2,"y":3}]}"#);
-    let mut deep = Node::object();
-    assert_eq!(safe_ids(&mut deep, 201).unwrap_err().to_string(), "Board nesting is too deep");
     let mut deep: Node = parse_board_json("{\"cards\":[]}", "Invalid board snapshot").unwrap();
     for _ in 0..102 {
         deep = obj(&[("cards", Node::Array(vec![obj(&[("children", deep.get("cards").clone())])]))]);
@@ -47,17 +45,8 @@ fn replay_checks_limits_content_ids_and_changes() {
 }
 
 #[test]
-fn replay_reaches_the_typescript_nesting_guard_past_jsons_default_limit() {
-    let snapshot = format!("{}0{}", "{\"next\":".repeat(202), "}".repeat(202));
-    assert_eq!(replay_board(&snapshot, &[]).unwrap_err().to_string(), "Board nesting is too deep");
-}
-
-#[test]
-fn replay_refuses_deep_containers_before_deserializing() {
+fn replay_refuses_deep_new_operations_before_deserializing() {
     let nested = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
-    let snapshot = format!(r#"{{"cards":[],"metadata":{nested}}}"#);
     let change = format!(r#"{{"type":"noop","metadata":{nested}}}"#);
-    for (board, changes) in [(snapshot.as_str(), vec![]), ("{}", vec![change])] {
-        assert_eq!(replay_board(board, &changes).unwrap_err().to_string(), "Board nesting is too deep");
-    }
+    assert_eq!(replay_board("{}", &[change]).unwrap_err().to_string(), "Board nesting is too deep");
 }

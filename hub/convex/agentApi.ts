@@ -33,7 +33,7 @@ import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc, updateDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard, updateBoard } from './boards';
-import { parseBoardJson, replayBoard, type BoardNode } from './lib/boardOps';
+import { parseBoardSnapshot, replayBoard, stringifyBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { archiveChannel, createChannel, updateChannel } from './channels';
@@ -750,7 +750,7 @@ async function writeBoardOps(ctx: Ctx, me: Doc<'members'>, b: Doc<'boards'>, w: 
   const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
   const chars = pending.chars + w.ops.reduce((n, o) => n + o.op.length, 0);
   if (pending.ops + w.ops.length >= FOLD_PENDING_OPS || chars >= FOLD_PENDING_CHARS) {
-    const snapshot = JSON.stringify(w.board);
+    const snapshot = stringifyBoard(w.board);
     const stored = last && (await ctx.db.get('boardOps', last));
     if (stored && snapshot.length <= MAX_BOARD) Object.assign(patch, { board: snapshot, snapshotAt: stored._creationTime });
   }
@@ -770,7 +770,7 @@ async function fillLookups(ctx: Ctx, me: Doc<'members'>, b: Doc<'boards'> | null
     // The canvas opens a linked board from its own project's library, so a link reaches only there.
     if (target.projectId !== projectId) fail('bad_request', `${l.where}: "${target.name}" is in another project; a board can link only to boards in its own project`);
     let key = '';
-    try { const id = (parseBoardJson(target.board, 'Invalid board snapshot') as { id?: unknown }).id; key = typeof id === 'string' ? id : ''; } catch { /* a board mid-migration */ }
+    try { const id = (parseBoardSnapshot(target.board, 'Invalid board snapshot') as { id?: unknown }).id; key = typeof id === 'string' ? id : ''; } catch { /* a board mid-migration */ }
     if (!key) fail('bad_request', `${l.where}: that board cannot be linked to yet; open it in KRNL OS once first`);
     Object.assign(l.part, { boardId: key, boardName: target.name });
   }

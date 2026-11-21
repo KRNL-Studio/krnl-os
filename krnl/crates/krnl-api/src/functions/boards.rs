@@ -1,6 +1,8 @@
 //! Board snapshots, operations, history and media. TS: hub/convex/boards.ts.
 use super::args::{args, id_arg, optional};
-use super::board_ops::{assert_board_depth, parse_board_json, BOARD_OP_TYPES, MAX_BOARD, MAX_OP};
+use super::board_ops::{
+    assert_board_depth, parse_board_json, parse_board_snapshot, Node, BOARD_OP_TYPES, MAX_BOARD, MAX_OP,
+};
 use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
 use super::prosemirror::take_rows;
@@ -145,48 +147,56 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let who = r.get(Table::Members, str_of(b, "updatedBy"))?;
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
-        if let Ok(parsed) = parse_board_json::<Value>(str_of(b, "board"), "Board is not valid JSON") {
-            let cards = parsed.get("cards").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]));
-            let count = if let Some(cards) = cards.as_array() {
-                Some(json!(cards.len()))
-            } else if let Some(cards) = cards.as_str() {
+        if let Ok(parsed) = parse_board_snapshot(str_of(b, "board"), "Board is not valid JSON") {
+            let cards = parsed.get("cards");
+            let count = if cards.array() || matches!(cards, Node::Undefined | Node::Scalar(Value::Null)) {
+                Some(json!(cards.arr().len()))
+            } else if let Some(cards) = cards.str() {
                 Some(json!(js_len(cards)))
             } else {
-                cards.get("length").cloned()
+                cards.get("length").scalar().cloned()
             };
             if let Some(count) = count {
                 o["cards"] = count;
             } else {
                 o.as_object_mut().unwrap().remove("cards");
             }
-            o["key"] = parsed.get("id").filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
-            if let Some(cards) = cards.as_array() {
+            o["key"] = parsed.get("id").scalar().filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
+            if cards.array() {
                 let mut previews = vec![];
                 let mut valid = true;
-                for c in cards.iter().take(24) {
-                    if c.is_null() {
+                for c in cards.arr().iter().take(24) {
+                    if matches!(c, Node::Scalar(Value::Null)) {
                         valid = false;
                         break;
                     }
-                    let (Some(x), Some(y)) = (c.get("x").and_then(Value::as_f64), c.get("y").and_then(Value::as_f64))
+                    let (Some(x), Some(y)) =
+                        (c.get("x").scalar().and_then(Value::as_f64), c.get("y").scalar().and_then(Value::as_f64))
                     else {
                         continue;
                     };
-                    let w = c.pointer("/width/value").filter(|v| !v.is_null()).cloned().unwrap_or(json!(380));
-                    let h = c.pointer("/height/value").filter(|v| !v.is_null()).cloned().unwrap_or(json!(180));
-                    let label = c
-                        .pointer("/components/0/text")
-                        .filter(|v| !v.is_null())
-                        .or_else(|| c.pointer("/components/0/title").filter(|v| !v.is_null()));
+                    let dimension = |key, default| {
+                        let value = c.get(key).get("value");
+                        if matches!(value, Node::Undefined | Node::Scalar(Value::Null)) {
+                            return default;
+                        }
+                        let json = serde_json::from_str::<Value>(&value.json()).ok();
+                        super::agent_api::args::js_to_number(json.as_ref())
+                    };
+                    let label = c.get("components").arr().first().and_then(|component| {
+                        [component.get("text"), component.get("title")]
+                            .into_iter()
+                            .find(|v| !matches!(v, Node::Undefined | Node::Scalar(Value::Null)))
+                    });
                     let label = match label {
                         None => "",
-                        Some(Value::String(s)) => s,
+                        Some(Node::Scalar(Value::String(s))) => s,
                         _ => {
                             valid = false;
                             break;
                         }
                     };
-                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(super::agent_api::args::js_to_number(Some(&w)).clamp(100.0,760.0)),"h":js_number(super::agent_api::args::js_to_number(Some(&h)).clamp(80.0,500.0)),"label":js_slice(label,36)}));
+                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(dimension("width",380.0).clamp(100.0,760.0)),"h":js_number(dimension("height",180.0).clamp(80.0,500.0)),"label":js_slice(label,36)}));
                 }
                 if valid {
                     o["preview"] = json!(previews);
@@ -281,7 +291,7 @@ fn clean_name(s: &str) -> String {
 fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
     // An explicit theme short-circuits JSON.parse in createBoard.
     if explicit {
-        assert_board_depth(board)?;
+        assert_board_depth(board, None)?;
         return Ok(fallback);
     }
     let parsed: Value = parse_board_json(board, "Board is not valid JSON")?;
@@ -457,7 +467,12 @@ fn save_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if js_len(&board) > MAX_BOARD {
         return Err(bad("That board is too large"));
     }
-    let theme = theme_of(&board, b["theme"].clone(), false)?;
+    assert_board_depth(&board, Some(str_of(&b, "board")))?;
+    let parsed = parse_board_snapshot(&board, "Board is not valid JSON")?;
+    if matches!(parsed, Node::Scalar(Value::Null)) {
+        return Err(bad("Board is not valid JSON"));
+    }
+    let theme = parsed.get("theme").scalar().filter(|v| !v.is_null()).cloned().unwrap_or_else(|| b["theme"].clone());
     w.patch(Table::Boards, &board_id, fields(json!({"board":board,"snapshotAt":js_number(at),"theme":theme})))?;
     Ok(Value::Null)
 }

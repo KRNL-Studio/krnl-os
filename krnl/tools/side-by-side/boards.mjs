@@ -6,6 +6,7 @@ import { m, q, missing } from './lib.mjs';
 const document = JSON.stringify({ id: 'side-board', name: 'Side plan', theme: 'paper', links: [], arrows: [], cards: [] });
 const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
 const deep = '['.repeat(300) + ']'.repeat(300);
+const boundary = `{"id":"side-board","cards":[],"metadata":${'['.repeat(200)}0${']'.repeat(200)}}`;
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
@@ -21,6 +22,8 @@ export default [
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: s.boardsAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: s.boardsAt })),
+  q('boards:load', (s) => ({ boardId: s.boardsPlan })),
   // Older malformed snapshots are ignored before JSON validation.
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: -1 })),
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: 'Renamed plan' })),
