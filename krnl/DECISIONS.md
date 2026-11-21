@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: verified native imports record archive and row origins
+
+Decided for KOB-398, KOB-399, KOB-435, KOB-509 and KOB-510. A native import records the
+SHA-256 of the exact compressed export bytes and importer plan 1 in
+`sync_import_archives_v2`. The per-row inventory records which import created each
+preserved ID in `sync_import_rows_v2`, even while a row is kept. Reused people keep
+their existing provenance. The same transaction validates the archive inventory and
+preserves the original kept content when unavailable attachments are rewritten. Raw document
+payloads await the final inventory in an encrypted staging table that is dropped before
+commit.
+
+The legacy log retains its tagged clock namespace for standalone import. The v2 seed
+and promotion use the full verified origin and the fixed foundation baseline clock.
+Older imports without this record require a verified reseed before they can assert an
+import origin.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names
