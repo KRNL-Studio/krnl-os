@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native run links follow the current parent and mentions keep their sources
+
+Decided for KOB-387 and KOB-497. Shared run links stay in admitted history. Local
+lookups join against live queued or running parents before applying the scan limit.
+Missing, terminal and tombstoned parents hide their links. Repair that restores an
+active parent makes the same links visible again.
+
+A shared run carries one immutable `syncMentionV1:` field for each source message
+or issue comment activity ID. The initial source has its own marker. Claim assembly
+sorts the source IDs and keeps the existing 40,000 UTF-16 unit limit. The authority
+freezes the included IDs. Overflow and late fragments each get a follow-up, with a
+per-source receipt on the original run. The authority writes the follow-up and
+its receipt together. Standalone runs use the existing prompt and link behavior.
+
 ## 21 Nov 2026: native attachment manifests bind the admitted claim and digest
 
 Decided for KOB-349, KOB-437 and m-sweep-sync-claim. Format 2 signs canonical JSON
