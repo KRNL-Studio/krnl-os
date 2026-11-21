@@ -3,6 +3,7 @@ import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { validEmail } from './lib/databaseValues';
 import { formLimiter } from './databaseFormLimits';
+import { FORM_BODY_LIMIT } from '../shared/databaseFormHtml';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -51,6 +52,26 @@ async function fixture() {
   const count = async () => (await owner.query(api.databases.get, { databaseId })).database.rowCount;
   return { t, owner, workspaceId, databaseId, formId, form, publish, post, count };
 }
+test('legacy form submissions ignore extra answer keys and the rendered form makes room for its encoding', async () => {
+  const { t, owner, databaseId, formId, publish, post, count } = await fixture();
+  const ids = ['one', 'two'];
+  await owner.mutation(api.databases.properties, { databaseId, properties: [
+    { id: 'title', name: 'Name', type: 'title' }, ...ids.map((id) => ({ id, name: id, type: 'text' as const })),
+  ] });
+  await owner.mutation(api.databaseForms.save, { databaseId, formId, name: 'Lengths', fields: ['title', ...ids].map((id) => ({ propertyId: id, label: id, required: true, help: '' })), defaults: {}, thankYou: 'Thanks' });
+  const token = await publish();
+  const kind = 'application/x-www-form-urlencoded';
+  const legacy = new URLSearchParams({ title: 'Old', 'answer.title': 'Ignored', one: '€'.repeat(14_000), two: '€'.repeat(14_000) });
+  legacy.set('ignored', 'x'.repeat(FORM_BODY_LIMIT - legacy.toString().length - '&ignored='.length));
+  expect(legacy.toString().length).toBe(FORM_BODY_LIMIT);
+  expect((await post(token, legacy.toString(), '192.0.2.1', kind)).status).toBe(200);
+  const html = await (await t.fetch(`/api/forms/${token}`)).text();
+  const action = /action="\/api\/forms\/([^"]+)"/.exec(html)![1];
+  const encoded = new URLSearchParams([['answer.title', 'New'], ['answer.one', legacy.get('one')!], ['answer.two', legacy.get('two')!], ['ignored', legacy.get('ignored')! + 'x'.repeat(30)]]).toString();
+  expect(encoded.length).toBeGreaterThan(FORM_BODY_LIMIT);
+  expect((await post(action, encoded, '192.0.2.2', kind)).status).toBe(200);
+  expect(await count()).toBe(2);
+});
 test('public forms start off, expose only questions, create attributed rows with templates and notify watchers', async () => {
   const { t, owner, databaseId, form, publish, post, count } = await fixture();
   expect((await form()).enabled).toBe(false);
@@ -839,14 +860,15 @@ test('a question named after the Turnstile response field saves its answer separ
   const token = await publish();
   const html = await (await t.fetch(`/api/forms/${token}`)).text();
   const name = html.match(/<textarea[^>]* name="([^"]+)"/)?.[1];
+  const action = /action="\/api\/forms\/([^"]+)"/.exec(html)![1];
   expect(name).toBeTruthy();
   const body = new URLSearchParams({ title: 'Plain', email: 'ok@example.com', [name!]: 'Without proof' });
-  expect((await post(token, body.toString(), '192.0.2.1', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect((await post(action, body.toString(), '192.0.2.1', 'application/x-www-form-urlencoded')).status).toBe(200);
   expect(name).not.toBe(propertyId);
   const calls = withTurnstile();
   body.set(name!, 'With proof');
   body.set(propertyId, 'proof-1');
-  expect((await post(token, body.toString(), '192.0.2.2', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect((await post(action, body.toString(), '192.0.2.2', 'application/x-www-form-urlencoded')).status).toBe(200);
   expect(calls.map((call) => call.body.get('response'))).toEqual(['proof-1']);
   const { rows } = await owner.query(api.databases.view, { databaseId, request: {} });
   expect(rows.map((row) => row.values[propertyId])).toEqual(['Without proof', 'With proof']);

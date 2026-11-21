@@ -549,6 +549,8 @@ async fn a_question_named_after_the_proof_field_is_saved_separately() {
     let (_, _, html) = f.get(&path, "192.0.2.1").await;
     assert!(html.contains("name=\"answer.cf-turnstile-response\""));
     assert!(html.contains("name=\"answer.title\""));
+    let path = format!("{path}?answers=1");
+    assert!(html.contains(&format!("action=\"{path}\"")));
     let kind = "application/x-www-form-urlencoded";
     let plain =
         Body::from("answer.title=Plain&answer.email=ok%40example.com&answer.cf-turnstile-response=Without+proof");
@@ -566,6 +568,42 @@ async fn a_question_named_after_the_proof_field_is_saved_separately() {
     assert_eq!(f.request("POST", &path, kind, checked, "192.0.2.2", &[]).await.0, 200);
     let values: Vec<_> = f.rows().into_iter().map(|row| row["values"][TURNSTILE_FIELD].clone()).collect();
     assert_eq!(values, [json!("Without proof"), json!("With proof")]);
+}
+
+// TS: hub/convex/databaseForms.test.ts:55
+#[tokio::test]
+async fn legacy_names_and_versioned_encoding_accept_submissions_at_the_old_byte_limit() {
+    let f = fixture("form-encoding-limit");
+    let properties = json!([
+        {"id":"title","name":"Name","type":"title"},
+        {"id":"one","name":"One","type":"text"},
+        {"id":"two","name":"Two","type":"text"},
+    ]);
+    f.ui("databases:properties", json!({"properties":properties}));
+    let fields: Vec<_> = ["title", "one", "two"]
+        .into_iter()
+        .map(|id| json!({"propertyId":id,"label":id,"required":true,"help":""}))
+        .collect();
+    f.ui(
+        "databaseForms:save",
+        json!({"formId":f.form,"name":"Lengths","fields":fields,"defaults":{},"thankYou":"Thanks"}),
+    );
+    let path = format!("/api/forms/{}", f.token);
+    let kind = "application/x-www-form-urlencoded";
+    let text = "%E2%82%AC".repeat(14_000);
+    let mut old = format!("title=Old&answer.title=Ignored&one={text}&two={text}&ignored=");
+    let fill = "x".repeat(FORM_BODY_LIMIT - old.len());
+    old.push_str(&fill);
+    assert_eq!(old.len(), FORM_BODY_LIMIT);
+    assert_eq!(f.request("POST", &path, kind, Body::from(old), "192.0.2.1", &[]).await.0, 200);
+    let new = format!("answer.title=New&answer.one={text}&answer.two={text}&ignored={fill}{}", "x".repeat(30));
+    assert!(new.len() > FORM_BODY_LIMIT);
+    let action = format!("{path}?answers=1");
+    assert_eq!(f.request("POST", &action, kind, Body::from(new), "192.0.2.2", &[]).await.0, 200);
+    assert_eq!(
+        f.rows().iter().map(|row| row["values"]["title"].clone()).collect::<Vec<_>>(),
+        [json!("Old"), json!("New")]
+    );
 }
 
 // TS: hub/convex/databaseForms.test.ts:688,725,758,772. Configured proofs here are fixtures, never live Cloudflare calls.

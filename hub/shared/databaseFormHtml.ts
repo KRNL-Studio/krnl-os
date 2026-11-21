@@ -27,6 +27,8 @@ export const FORM_DAILY_MAX = 10_000;
 export const FORM_TEXT_LIMIT = 20_000;
 /** The dot keeps question names separate from property IDs and form controls. */
 export const FORM_ANSWER_PREFIX = 'answer.';
+/** The renderer can add a prefix to 100 questions with up to 200 selections each. */
+export const FORM_ENCODED_LIMIT = FORM_BODY_LIMIT + 100 * 200 * FORM_ANSWER_PREFIX.length;
 export type FormFeedback = { answers: Record<string, unknown>; errors: Record<string, string>; notice?: string };
 const escape = (value: string) =>
   value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -55,7 +57,7 @@ export function formHtml(
     ? '<p>This form is no longer available.</p>'
     : submitted
       ? `<p role="status">${escape(form.thankYou)}</p>`
-      : `${feedback ? `<p role="alert" class="error">${escape(feedback.notice ?? 'Please check the marked answers and try again.')}</p>` : ''}<form method="post" action="/api/forms/${escape(token)}">
+      : `${feedback ? `<p role="alert" class="error">${escape(feedback.notice ?? 'Please check the marked answers and try again.')}</p>` : ''}<form method="post" action="/api/forms/${escape(token)}?answers=1">
     ${form.fields
       .map((f, i) => {
         const id = `f${i}`;

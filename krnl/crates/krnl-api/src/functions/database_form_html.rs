@@ -8,6 +8,7 @@ pub(super) const FORM_BODY_LIMIT: usize = 256 * 1024;
 const FORM_TEXT_LIMIT: usize = 20_000;
 // TS: hub/shared/databaseFormHtml.ts:29.
 pub(super) const FORM_ANSWER_PREFIX: &str = "answer.";
+pub(super) const FORM_ENCODED_LIMIT: usize = FORM_BODY_LIMIT + 100 * 200 * FORM_ANSWER_PREFIX.len();
 
 pub(super) struct Feedback {
     pub answers: Map<String, Value>,
@@ -67,7 +68,7 @@ pub(super) fn form_html(
                     )
                 })
                 .unwrap_or_default();
-            body.push_str(&format!("<form method=\"post\" action=\"/api/forms/{}\">\n    ", escape(token)));
+            body.push_str(&format!("<form method=\"post\" action=\"/api/forms/{}?answers=1\">\n    ", escape(token)));
             for (i, f) in form.get("fields").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 let id = format!("f{i}");
                 let property_id = text(f, "propertyId");
