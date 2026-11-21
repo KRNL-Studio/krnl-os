@@ -1251,11 +1251,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async docs_page(ctx, me, a) {
-    const { pageFor } = await import('./knowledge');
+    const { agentPageFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     if (a.archived !== undefined && typeof a.archived !== 'boolean') fail('bad_request', 'archived must be a boolean');
-    const result = await pageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+    const result = await agentPageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
       paginationOpts: knowledgePagination(a), archived: a.archived,
       docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES), status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES),
       tag: knowledgeText(a, 'tag', 100), folderId: folder?._id });
@@ -1263,13 +1263,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async doc_details(ctx, me, a) {
-    const { detailsFor } = await import('./knowledge');
+    const { detailsFor, projectAgentDetails } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     const result = await detailsFor(ctx, me, { docId: doc._id });
     if (!result) fail('not_found', 'No such document');
-    // Metadata only: doc_read returns the content.
-    const { markdown: _markdown, blocks: _blocks, ...metadata } = result.doc;
-    return { ...result, doc: metadata };
+    // Project metadata for the page and its visible references.
+    // The agent reads the page content through doc_read.
+    return await projectAgentDetails(ctx, me, result);
   },
 
   async doc_metadata(ctx, me, a) {

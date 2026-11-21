@@ -1231,3 +1231,36 @@ export const importDocument = action({
   returns: v.object({ docId: v.id('docs'), changed: v.boolean(), revision: v.number(), baseVersion: v.number() }),
   handler: async (ctx, a): Promise<ImportResult> => importForCaller(ctx, a, {}),
 });
+
+type AgentDocFields = Partial<Pick<Doc<'docs'>, 'markdown' | 'blocks' | 'searchTail' | 'supersededBy'>>;
+
+/** Agent metadata includes a successor ID only after checking access to that successor. */
+function agentDocProjection(ctx: Ctx, me: Doc<'members'>) {
+  const ac = access(ctx, me);
+  return async <T extends AgentDocFields>(doc: T) => {
+    const { markdown: _markdown, blocks: _blocks, searchTail: _tail, supersededBy, ...metadata } = doc;
+    const successor = supersededBy ? await visible(ctx, me, supersededBy, ac) : null;
+    return successor ? { ...metadata, supersededBy: successor._id } : metadata;
+  };
+}
+
+export async function agentPageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
+  const result = await pageFor(ctx, me, args);
+  const project = agentDocProjection(ctx, me);
+  return { ...result, page: await Promise.all(result.page.map((doc) => project(doc))) };
+}
+
+export async function projectAgentDetails(ctx: Ctx, me: Doc<'members'>, result: NonNullable<Awaited<ReturnType<typeof detailsFor>>>) {
+  const project = agentDocProjection(ctx, me);
+  const ref = (doc: DocReference | null) => doc ? project(doc) : null;
+  const refs = (docs: DocReference[]) => Promise.all(docs.map((doc) => project(doc)));
+  return {
+    ...result,
+    doc: await project(result.doc),
+    parent: await ref(result.parent),
+    successor: await ref(result.successor),
+    children: await refs(result.children),
+    links: await refs(result.links),
+    backlinks: await refs(result.backlinks),
+  };
+}

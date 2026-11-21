@@ -198,7 +198,11 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         folder_ids: None,
     };
     let result = page_for(ctx, r, me, &args)?;
-    Ok(result.map(|mut v| {
+    try_map(result, |mut v| {
+        // TS: hub/convex/knowledge.ts:1247 agentPageFor
+        for doc in v["page"].as_array_mut().into_iter().flatten() {
+            project_agent_doc(r, &ac, me, doc)?;
+        }
         let documents: Vec<Value> = v["page"]
             .as_array()
             .into_iter()
@@ -212,8 +216,8 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         let done = v["isDone"] == true;
         v["documents"] = json!(documents);
         v["nextCursor"] = if done { Value::Null } else { v["continueCursor"].clone() };
-        v
-    }))
+        Ok(v)
+    })
 }
 
 /// TS: agentApi.ts:2066 docs: the docs of a project (or the workspace's own), each with its folder.
@@ -379,13 +383,35 @@ pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible
     let doc = doc_for(ctx, r, me, a, false)?;
     let result =
         details_for(ctx, r, me, id(doc.get()))?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
-    Ok(result.map(|mut v| {
-        if let Some(d) = v["doc"].as_object_mut() {
-            d.remove("markdown");
-            d.remove("blocks");
+    let ac = access(ctx, r, me);
+    // TS: hub/convex/knowledge.ts:1253 projectAgentDetails
+    try_map(result, |mut v| {
+        for field in ["doc", "parent", "successor"] {
+            project_agent_doc(r, &ac, me, &mut v[field])?;
         }
-        v
-    }))
+        for field in ["children", "links", "backlinks"] {
+            for doc in v[field].as_array_mut().into_iter().flatten() {
+                project_agent_doc(r, &ac, me, doc)?;
+            }
+        }
+        Ok(v)
+    })
+}
+
+/// Agent metadata includes a successor ID only after checking access. TS: hub/convex/knowledge.ts:1238
+fn project_agent_doc(r: &Read, ac: &Access, me: &Doc, doc: &mut Value) -> AppResult<()> {
+    let Some(doc) = doc.as_object_mut() else { return Ok(()) };
+    let successor = match doc.get("supersededBy").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        Some(id) => super::visible(r, ac, me, id)?,
+        None => None,
+    };
+    doc.remove("markdown");
+    doc.remove("blocks");
+    doc.remove("searchTail");
+    if successor.is_none() {
+        doc.remove("supersededBy");
+    }
+    Ok(())
 }
 
 /// `Number.isSafeInteger(v) && v >= min` for an untyped argument.
