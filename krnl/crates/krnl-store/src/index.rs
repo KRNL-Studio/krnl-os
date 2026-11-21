@@ -70,6 +70,13 @@ impl Index {
         Cursor { keys }
     }
 
+    /// TS: hub/server/engine/runtime.ts:902 queryPage. Only fields used in the end bound are decoded.
+    pub fn decode_end(&self, s: &str) -> Option<Cursor> {
+        let mut cursor = Cursor::decode_keys(s, self.fields.len() + 2)?;
+        cursor.keys.resize(self.fields.len() + 2, None);
+        Some(cursor)
+    }
+
     /// Whether a walk in `order` comes to `doc` only after `end`: the stop for `Walk::visible_until`
     /// when a page runs up to an end cursor.
     pub fn is_past(&self, doc: &Doc, end: &Cursor, order: Order) -> bool {
@@ -179,9 +186,14 @@ impl Cursor {
     }
 
     pub fn decode(s: &str) -> Option<Cursor> {
+        Self::decode_keys(s, usize::MAX)
+    }
+
+    fn decode_keys(s: &str, limit: usize) -> Option<Cursor> {
         let Value::Array(items) = serde_json::from_str(s).ok()? else { return None };
         let keys = items
             .into_iter()
+            .take(limit)
             .map(|k| match k {
                 Value::Null => Some(None),
                 Value::String(text) => serde_json::from_str(&text).ok().map(Some),
@@ -191,9 +203,14 @@ impl Cursor {
         Some(Cursor { keys })
     }
 
-    /// End bounds are compared locally. Refuse decoded keys that Postgres cannot compare as JSONB.
-    pub fn refuse_nul(&self) -> Result<()> {
-        let mut pending: Vec<_> = self.keys.iter().flatten().collect();
+    /// TS: hub/server/engine/sql.ts:226 compare. Index fields are sent as JSONB, creation time
+    /// as float8 and id as text. Only JSONB comparisons read nested keys and values.
+    pub fn refuse_nul(&self, index: &Index) -> Result<()> {
+        let fields = index.fields.len();
+        for raw in self.keys.iter().skip(fields).take(2).flatten() {
+            anyhow::ensure!(!raw.as_str().is_some_and(|s| s.contains('\0')), "U+0000 in a cursor column");
+        }
+        let mut pending: Vec<_> = self.keys.iter().take(fields).flatten().collect();
         while let Some(value) = pending.pop() {
             match value {
                 Value::String(text) if text.contains('\0') => bail!("U+0000 in a JSON value"),

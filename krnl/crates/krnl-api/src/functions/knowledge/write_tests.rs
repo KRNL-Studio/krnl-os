@@ -475,6 +475,16 @@ fn revisions_page_newest_first_with_a_cursor_and_refuse_bad_pages() {
         [revision.clone(), json!(4)]
     );
     assert_eq!(first["isDone"], false);
+    // TS: hub/server/engine/floatDigits.test.ts:277 an end cursor ignores keys beyond the index.
+    let mut end_keys: Vec<Value> = serde_json::from_str(first["continueCursor"].as_str().unwrap()).unwrap();
+    end_keys.push(json!(json!("unused\0").to_string()));
+    let end = json!(end_keys).to_string();
+    let bounded = l.w.ok(
+        &l.w.owner,
+        "knowledge:revisions",
+        json!({ "docId": id, "paginationOpts": { "numItems": 1, "cursor": null, "endCursor": end } }),
+    );
+    assert_eq!(bounded["page"], first["page"]);
     let second = page(first["continueCursor"].clone());
     let third = page(second["continueCursor"].clone());
     assert_eq!(second["page"].as_array().unwrap().len(), 2);

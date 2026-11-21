@@ -273,3 +273,14 @@ test('string index scans and both cursor bounds use UTF-8 byte order under an IC
   expect((await query('strings', { project: 'a', order: 'desc', endCursor: bound })).projects).toEqual(['a']);
   expect((await query('strings', { project: 'a', order: 'asc', endCursor: bound })).projects).toEqual([]);
 });
+
+test('an end cursor ignores keys beyond the index without relaxing JSONB validation', async () => {
+  const first = await query('page', { numItems: 1, order: 'asc', cursor: null, byAt: true });
+  const keys = JSON.parse(first.continueCursor) as string[];
+  const page = (endCursor: string) => query('page', { numItems: 1, order: 'asc', cursor: null, byAt: true, endCursor });
+  for (const unused of [JSON.stringify('unused\0'), 'unused is not JSON']) {
+    const end = JSON.stringify([...keys, unused]);
+    await expect(page(end)).resolves.toMatchObject({ ids: [ids[0]], continueCursor: end });
+  }
+  await expect(page(JSON.stringify([JSON.stringify({ 'bad\0': true }), ...keys.slice(1)]))).rejects.toThrow();
+});

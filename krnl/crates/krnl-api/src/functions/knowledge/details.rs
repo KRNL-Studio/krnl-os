@@ -206,12 +206,15 @@ fn summary(r: &Read, labels: &mut HashMap<String, String>, snapshot: &Doc) -> Ap
 }
 
 /// Where a revisions cursor points: None, "" and "_end_cursor" point nowhere, as in the engine.
-fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
+fn place(cursor: Option<&str>, end: Option<&Index>) -> AppResult<Option<Cursor>> {
     match cursor {
         None | Some("" | "_end_cursor") => Ok(None),
-        Some(c) => {
-            Cursor::decode(c).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))
+        Some(c) => match end {
+            Some(ix) => ix.decode_end(c),
+            None => Cursor::decode(c),
         }
+        .map(Some)
+        .ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
     }
 }
 
@@ -250,13 +253,13 @@ pub(crate) fn revisions_for(ctx: &Ctx, r: &Read, me: &Doc, a: &RevisionsArgs) ->
     if opts.cursor.as_deref() == Some("_end_cursor") {
         return Ok(Visible::empty().map(|_: Value| paginated(Vec::new(), true, "_end_cursor".into())));
     }
-    let after = place(opts.cursor.as_deref())?;
-    let end = place(opts.end_cursor.as_deref())?;
-    if let Some(end) = &end {
-        end.refuse_nul()?;
-    }
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", a.doc_id.as_str());
     let ix = range.index();
+    let after = place(opts.cursor.as_deref(), None)?;
+    let end = place(opts.end_cursor.as_deref(), Some(ix))?;
+    if let Some(end) = &end {
+        end.refuse_nul(ix)?;
+    }
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     let (rows, done, cursor) = match &end {
         Some(end) => {

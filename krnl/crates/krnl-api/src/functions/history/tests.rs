@@ -1108,6 +1108,22 @@ fn history_end_cursor_refuses_a_nul_before_reading_rows() {
     assert_eq!(server_error(err), "U+0000 in a JSON value");
 }
 
+// TS: hub/server/engine/floatDigits.test.ts:277 an end cursor ignores keys beyond the index.
+#[test]
+fn history_end_cursor_ignores_unused_keys() {
+    let h = world("history-end-cursor-unused");
+    h.send(json!([session(json!({"id":"s1"})), session(json!({"id":"s2","startedAt":AT + 1}))]));
+    let list = |opts: Value| h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": opts }));
+    let first = list(json!({ "numItems": 1, "cursor": null }));
+    let keys = serde_json::from_str::<Vec<Value>>(first["continueCursor"].as_str().unwrap()).unwrap();
+    for extra in [json!(json!("unused\0").to_string()), json!("unused is not JSON")] {
+        let end = json!(keys.iter().cloned().chain([extra]).collect::<Vec<_>>()).to_string();
+        let page = list(json!({ "numItems": 1, "cursor": null, "endCursor": end }));
+        assert_eq!(page["page"], first["page"]);
+        assert_eq!(page["continueCursor"], end);
+    }
+}
+
 #[test]
 fn an_array_where_the_validator_wants_an_object_is_refused_with_todays_message() {
     let h = world("history-not-objects");

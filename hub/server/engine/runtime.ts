@@ -877,8 +877,8 @@ async function nextMatch(e: Exec, s: Stream): Promise<Record<string, any> | null
 function encodeCursor(keys: (Value | undefined)[]) {
   return JSON.stringify(keys.map((k) => (k === undefined ? null : JSON.stringify(convexToJson(k)))));
 }
-function decodeCursor(c: string): (Value | undefined)[] {
-  return (JSON.parse(c) as (string | null)[]).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
+function decodeCursor(c: string, limit?: number): (Value | undefined)[] {
+  return (JSON.parse(c) as (string | null)[]).slice(0, limit).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
 }
 
 /* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
@@ -908,7 +908,7 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   let continueCursor = '_end_cursor';
   let isDone = false;
   if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
-  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor), bound) : null);
+  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor, bound === 'end' ? s.fields.length : undefined), bound) : null);
   const [first, end] = await Promise.all([resume(a.cursor, 'start'), resume(a.endCursor, 'end')]);
   let lastKeys: (Value | undefined)[] | null = first;
   const scanned: Record<string, any>[] = [];
