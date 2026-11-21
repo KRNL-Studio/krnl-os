@@ -613,6 +613,29 @@ test('without systemd, a process that leaves the group with setsid is not seen (
   expect(reports(hub.calls)[0].args).toMatchObject({ status: 'done', release: 'atlasrel_the-release' });
 });
 
+test.skipIf(process.platform !== 'darwin')('a macOS cancellation holds a run when a detached job can survive (KOB-404)', async () => {
+  let cancelled = false;
+  const hub = await fakeHub({ cancelled: () => cancelled });
+  const runner = startRunner(hub.url, (dir) => `import { spawn } from 'node:child_process';
+    import fs from 'node:fs';
+    const job = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
+    job.unref();
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'left.pid'))}, String(job.pid));
+    setTimeout(() => {}, 60000);`, { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: '50' }, false);
+  try {
+    await until(() => fs.existsSync(path.join(runner.dir, 'left.pid')));
+    const job = pidOf(runner.dir, 'left.pid');
+    cancelled = true;
+    await until(() => reports(hub.calls).length > 0);
+    expect(reports(hub.calls)[0].args).toMatchObject({ status: 'cancelled', retain: true });
+    expect(reports(hub.calls)[0].args.release).toBeUndefined();
+    expect(alive(job)).toBe(true);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test('the runner says it holds its runs when it polls', async () => {
   const hub = await fakeHub();
   await runOnce(hub.url, 50);

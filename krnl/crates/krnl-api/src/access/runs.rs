@@ -65,7 +65,7 @@ pub fn foreign_run(run: &Doc, key: &Doc) -> bool {
 pub fn held_run(run: &Doc) -> bool {
     text(run, "status") != Some("queued")
         && !truthy(run, "releasedAt")
-        && (truthy(run, "releaseHash") || !truthy(run, "endedAt"))
+        && (truthy(run, "releaseHash") || truthy(run, "retained") || !truthy(run, "endedAt"))
 }
 
 /// Every hold the signed-in owner can release. TS: hub/convex/lib/access.ts:158
@@ -76,6 +76,11 @@ pub fn device_release_runs(r: &Read, key_id: &str, limit: usize) -> AppResult<Ve
         let range =
             Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
         rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, held_run));
+    }
+    for status in ["done", "failed"] {
+        let range =
+            Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
+        rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, |run| truthy(run, "retained") && held_run(run)));
     }
     let mut seen = HashSet::new();
     rows.retain(|row| seen.insert(id(row).to_owned()));

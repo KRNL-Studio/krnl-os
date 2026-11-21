@@ -95,6 +95,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retain: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
 }
 
@@ -742,7 +744,19 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         ((now_ms() - entry.started) / 1000.0).round()
     );
     let report = Report { status: status.into(), exit, tail: out, session: kept, ..Report::default() };
-    if !entry.processes.alive().await {
+    if cfg!(target_os = "macos") && entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
+        let message = "could not verify that every process stopped. The run is held.";
+        tracing::info!("run {}: {message}", entry.run.id);
+        let retained = Report {
+            retain: Some(true),
+            tail: format!("{outcome}\n[atlas-runner] {message}", outcome = report.tail),
+            ..report
+        };
+        tokio::join!(
+            hub.final_report(&entry.run, &claim, retained, false),
+            boxes::reap(&entry.processes, owner.timing.left_grace)
+        );
+    } else if !entry.processes.alive().await {
         hub.final_report(&entry.run, &claim, report, true).await;
     } else if !entry.held && killed.is_none() {
         tracing::info!("run {} left processes going in {}; they keep running", entry.run.id, entry.processes.what);

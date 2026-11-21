@@ -1374,6 +1374,7 @@ export default defineSchema({
     unstarted: v.optional(v.boolean()), // the claim nonce can still recover a lost answer
     // A missing value is a legacy claim whose process may have started. Only pending claims can be swept.
     launchState: v.optional(v.union(v.literal('pending'), v.literal('authorized'))),
+    retained: v.optional(v.boolean()), // the runner could not verify cleanup; only the owner can release it
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
     heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
     foreignHold: v.optional(v.boolean()), // stored at claim: indexes every new foreign hold, even if its quota starter owns the target

@@ -2982,13 +2982,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.recover === true) return await recoverRun(ctx, run, tail);
     const status = str(a, 'status', 20);
     const release = str(a, 'release', 200);
-    const releases = !run.releasedAt && (!run.releaseHash || (!!release && (await sha256(release)) === run.releaseHash));
+    const retain = a.retain === true && run.launchState === 'authorized';
+    const releases = !retain && !run.retained && !run.releasedAt && (!run.releaseHash || (!!release && (await sha256(release)) === run.releaseHash));
     if (status === 'done' || status === 'failed' || status === 'cancelled') {
       if (run.endedAt) {
         if (releases && run.releaseHash) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
         return { status: run.status };
       }
       if (releases) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
+      else if (retain && !run.releasedAt) await ctx.db.patch('runs', run._id, { retained: true });
       const final = run.status === 'cancelled' ? 'cancelled' : status;
       await keepSession(ctx, run, a.session);
       await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);

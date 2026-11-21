@@ -1231,7 +1231,14 @@ async function launch(run, started, claim, pending) {
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
     try {
       const ended = { status, exit, tail: out, ...kept };
-      if (err || !(await box.alive())) return await finalReport(ended);
+      if (err) return await finalReport(ended);
+      if (process.platform === 'darwin' && !box.unit && (held || entry.killed)) {
+        const message = 'could not verify that every process stopped. The run is held.';
+        say(`run ${run.id}: ${message}`);
+        await Promise.all([finalReport({ ...ended, retain: true, tail: out ? `${out}\n[atlas-runner] ${message}` : note(message) }, false), reap(box)]);
+        return;
+      }
+      if (!(await box.alive())) return await finalReport(ended);
       // The owner's own run (or one from a hub that holds none) ends now, and what it started keeps going
       // (a dev server the owner asked for), unless the run was stopped: cancelled, timed out or the runner stopping.
       if (!held && !entry.killed) {

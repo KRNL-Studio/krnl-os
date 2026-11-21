@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: an unverified terminal cleanup stays held
+
+Decided in KOB-404. Stopping a macOS run can signal the leader's group while it still owns
+the process ID. A terminal job can move into another group, so an uncontained run that
+requires cleanup ends with a hold and a message asking its device owner to verify the
+remaining processes before releasing it.
+
 ## 21 Nov 2026: End on a native run terminal cancels the run
 
 Decided in KOB-418. Ending a live run from its native terminal enters the same stop path as

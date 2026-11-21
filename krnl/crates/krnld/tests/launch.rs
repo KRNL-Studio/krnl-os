@@ -827,3 +827,24 @@ async fn a_supported_systemd_scope_contains_the_run_and_ends_empty() {
     assert!(matches!(status.trim(), "inactive" | "failed"), "{status}");
     assert_eq!(r.reports().last().unwrap()["release"], "scope-release");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos() {
+    let r = Rig::new(
+        "trap '' HUP; set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; exec sleep 60",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    eventually(|| r.code.join("left.pid").exists()).await;
+    r.daemon.session(&r.daemon.list()[0].id).unwrap().end().await;
+    ended(started).await;
+    let report = &r.reports()[0];
+    assert_eq!(report["status"], "cancelled");
+    assert_eq!(report["retain"], true);
+    assert!(report["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
+}

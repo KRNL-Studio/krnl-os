@@ -457,3 +457,22 @@ ${notice}`, heldOn: expect.anything(),
   expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: false });
   expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'done', tail: 'all done' });
 });
+
+test('an unverified owner cleanup ends the run but holds it for signed-in release (KOB-404)', async () => {
+  const { t, as, scout, owner, workspaceId } = await movable();
+  const id = await owner.action(api.runs.start, { agentId: scout, prompt: 'Keep the hold after End' });
+  const nonce = 'unverified-cleanup';
+  const invoke = (action: string, args: object = {}) => as('claude-code@macbook', action, { id, nonce, ...args });
+  expect(await invoke('run_claim', { device: 'macbook', authorize: true })).toMatchObject({ won: true });
+  expect(await invoke('run_update', { launch: true })).toEqual({ launched: true });
+  const report = { status: 'failed', tail: 'Could not verify that every process stopped. The run is held.' };
+  expect(await invoke('run_update', { ...report, retain: true })).toEqual({ status: 'failed' });
+  await invoke('run_update', report); // A replay cannot let go of a retained run.
+  const row = await t.run((ctx) => ctx.db.get('runs', id));
+  expect(row).toMatchObject({ status: 'failed', endedAt: expect.any(Number), tail: report.tail, retained: true });
+  expect(row?.releasedAt).toBeUndefined();
+  expect((await owner.query(api.runLimits.devices, { workspaceId })).flatMap((d) => d.held?.runs ?? []))
+    .toMatchObject([{ runId: id, foreign: false }]);
+  await owner.mutation(api.runs.release, { runId: id });
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+});

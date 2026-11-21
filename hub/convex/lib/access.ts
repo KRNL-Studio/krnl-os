@@ -151,17 +151,20 @@ export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
  *  is held until the runner (or the owner) lets go of it. A run with no release secret (the owner's
  *  own, or one claimed by an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
 export function heldRun(r: Doc<'runs'>) {
-  return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !r.endedAt);
+  return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !!r.retained || !r.endedAt);
 }
 
 /** Every hold the signed-in owner can release, without using the foreign access cap. */
 export async function deviceReleaseRuns(ctx: Ctx, keyId: Id<'apiKeys'>, limit: number) {
   const held = (q: FilterBuilder<DataModel['runs']>) =>
-    q.and(q.eq(q.field('releasedAt'), undefined), q.or(q.neq(q.field('releaseHash'), undefined), q.eq(q.field('endedAt'), undefined)));
+    q.and(q.eq(q.field('releasedAt'), undefined), q.or(q.neq(q.field('releaseHash'), undefined), q.eq(q.field('retained'), true), q.eq(q.field('endedAt'), undefined)));
   const rows = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId))
     .filter((q) => q.and(q.neq(q.field('status'), 'queued'), held(q))).take(limit);
   for (const status of ['running', 'cancelled'] as const) rows.push(...await ctx.db.query('runs')
     .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', status)).filter(held).take(limit));
+  for (const status of ['done', 'failed'] as const) rows.push(...await ctx.db.query('runs')
+    .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', status))
+    .filter((q) => q.and(q.eq(q.field('retained'), true), held(q))).take(limit));
   return [...new Map(rows.map((run) => [run._id, run])).values()].slice(0, limit);
 }
 

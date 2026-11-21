@@ -552,7 +552,10 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
     }
     let status = str(a, "status", 20)?;
     let release = str(a, "release", 200)?;
-    let releases = !truthy(run.get("releasedAt"))
+    let retain = a.get("retain") == Some(&Value::Bool(true)) && text(&run, "launchState") == Some("authorized");
+    let releases = !retain
+        && !truthy(run.get("retained"))
+        && !truthy(run.get("releasedAt"))
         && (!truthy(run.get("releaseHash"))
             || release.is_some_and(|s| Some(sha256_hex(s).as_str()) == text(&run, "releaseHash")));
     if let Some(status @ ("done" | "failed" | "cancelled")) = status {
@@ -564,6 +567,8 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
         }
         if releases {
             w.patch(Table::Runs, id(&run), fields(json!({ "releasedAt": js_number(now), "heldOn": null })))?;
+        } else if retain && !truthy(run.get("releasedAt")) {
+            w.patch(Table::Runs, id(&run), fields(json!({ "retained": true })))?;
         }
         let final_status = if str_of(&run, "status") == "cancelled" { "cancelled" } else { status };
         keep_session(ctx, w, &run, a.get("session").unwrap_or(&Value::Null))?;

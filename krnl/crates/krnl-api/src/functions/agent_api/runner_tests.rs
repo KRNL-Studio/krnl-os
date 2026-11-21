@@ -842,3 +842,26 @@ fn a_delayed_claim_retry_preserves_the_winning_credentials() {
     assert_eq!(f.run_of(&id)["status"], "done");
     assert!(f.run_of(&id)["releasedAt"].is_number());
 }
+
+// TS: hub/convex/agents.test.ts:461
+#[test]
+fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() {
+    let f = Sealed::new("retained-owner-cleanup");
+    let id = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Keep held until confirmed" }));
+    let nonce = "unverified-cleanup";
+    assert_eq!(f.runner("run_claim", json!({ "id": id, "device": "mac", "nonce": nonce }))["won"], true);
+    assert_eq!(f.runner("run_update", json!({ "id": id, "nonce": nonce, "launch": true }))["launched"], true);
+    let tail = "Could not verify that every process stopped. The run is held.";
+    let mut report = json!({ "id": id, "nonce": nonce, "status": "failed", "tail": tail, "retain": true });
+    assert_eq!(f.runner("run_update", report.clone())["status"], "failed");
+    report.as_object_mut().unwrap().remove("retain");
+    f.runner("run_update", report);
+    let held = f.run_of(&id);
+    assert!(held["endedAt"].is_number());
+    assert_eq!(held["retained"], true);
+    assert!(!held.contains_key("releasedAt"));
+    let devices = f.w.ui("runLimits:devices", json!({ "workspaceId": f.s.ws }));
+    assert_eq!(devices[0]["held"]["runs"][0]["runId"], id);
+    f.w.ui("runs:release", json!({ "runId": id }));
+    assert!(f.run_of(&id)["releasedAt"].is_number());
+}
