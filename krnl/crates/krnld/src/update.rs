@@ -741,31 +741,39 @@ async fn take_as(
                 tokio::time::sleep_until(at).await;
             }
         };
-        tokio::select! {
+        let candidate = tokio::select! {
             biased;
             // TS: the kit retry timer runs even while a scheduled kit waits for running work.
             // Leave the retry in the outer loop so it can fetch the latest release.
             () = retry_due, if *mode == Mode::Scheduled && pressed_retry.is_some() => return Ok(None),
-            held = daemon.hold_when_idle() => break held,
-            // TS: a press while a kit waits checks again, and a newer release takes its place.
-            () = updates.pressed.notified() => {
-                seen = updates.presses.load(SeqCst);
-                *mode = Mode::Pressed;
-                updates.hold_runs(true);
-                match check(source, &release.version).await {
-                    Ok(Some(newer)) => match newer.fetch(source).await {
-                        Ok(b) => {
-                            tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
-                            (binary, release) = (b, newer);
-                        }
-                        Err(e) => tracing::warn!("krnld {} could not be fetched: {e:#}", newer.version),
-                    },
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("krnld could not look for a newer release: {e:#}"),
-                }
-                tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
+            () = updates.pressed.notified() => None,
+            held = daemon.hold_when_idle() => Some(held),
+        };
+        let latest = updates.presses.load(SeqCst);
+        if let Some(held) = candidate {
+            if latest == seen {
+                break held;
             }
+        } else if latest == seen && *mode == Mode::Pressed {
+            continue;
         }
+        // TS: checkKit and kitWhenIdle. Refresh before applying, even if the daemon became
+        // idle at the same time as the next press arrived.
+        seen = latest;
+        *mode = Mode::Pressed;
+        updates.hold_runs(true);
+        match check(source, &release.version).await {
+            Ok(Some(newer)) => match newer.fetch(source).await {
+                Ok(b) => {
+                    tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
+                    (binary, release) = (b, newer);
+                }
+                Err(e) => tracing::warn!("krnld {} could not be fetched: {e:#}", newer.version),
+            },
+            Ok(None) => {}
+            Err(e) => tracing::warn!("krnld could not look for a newer release: {e:#}"),
+        }
+        tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
     };
     let (exe, version) = (exe.to_path_buf(), release.version.clone());
     let put_in = tokio::task::spawn_blocking(move || put(&exe, &binary, &version)).await.map_err(anyhow::Error::from);

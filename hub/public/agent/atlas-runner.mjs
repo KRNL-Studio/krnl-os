@@ -1262,6 +1262,7 @@ async function launch(run, started, claim, pending) {
     } finally {
       clearTimeout(entry.killTimer);
       if (active.get(run.id) === entry) active.delete(run.id);
+      void kitWhenIdle();
     }
   };
   // An error after it started (a signal that could not be sent) is not the end of the run.
@@ -1413,7 +1414,6 @@ async function checkKit(why, mode) {
     const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
     pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
-    await kitWhenIdle();
   } catch (e) {
     say(`kit update check failed (${e.message}); the current kit stays`);
     if (apply) retryKit(mode, undefined, request);
@@ -1423,6 +1423,8 @@ async function checkKit(why, mode) {
       const again = checkAgain;
       checkAgain = null;
       void checkKit('asked again', again);
+    } else {
+      void kitWhenIdle();
     }
   }
 }
@@ -1443,7 +1445,7 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
-  if (!pendingKit || applying || stopping || active.size || starting.size || reporting) return;
+  if (!pendingKit || checking || applying || stopping || active.size || starting.size || reporting) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;

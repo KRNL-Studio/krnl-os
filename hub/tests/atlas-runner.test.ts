@@ -396,6 +396,42 @@ test('a cancellation already seen during launch prevents the command from starti
   }
 });
 
+test.skipIf(process.platform === 'win32')('the kit waits for a newer Update press before applying a waiting release (KOB-483)', async () => {
+  let update = 0;
+  let cancelled = false;
+  const hub = await fakeHub({ owner: true, launchDelay: 1250, cancelled: () => cancelled, update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `let checks = 0;
+export async function checkForUpdate() {
+  const version = String(++checks + 1);
+  if (checks === 2) {
+    fs.writeFileSync(KIT_DIR + '/refreshing', '');
+    while (!fs.existsSync(KIT_DIR + '/ready')) await new Promise((r) => setTimeout(r, 20));
+  }
+  return { available: true, current: '1', latest: version, manifest: { version } };
+}
+export async function applyUpdate(_cfg, manifest) {
+  fs.writeFileSync(KIT_DIR + '/applied', manifest.version);
+}`);
+  const runner = startKit(copy, { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: '50' }, false);
+  try {
+    await until(() => hub.calls.some((c) => c.args.launch === true));
+    update = 1;
+    await until(() => runner.log.includes('kit 2 is available'));
+    update = 2;
+    await until(() => fs.existsSync(path.join(copy.dir, 'refreshing')));
+    cancelled = true;
+    await until(() => reports(hub.calls).length > 0);
+    await new Promise((r) => setTimeout(r, 250));
+    fs.writeFileSync(path.join(copy.dir, 'ready'), '');
+    expect(await runner.closed, runner.log).toBe(75);
+    expect(fs.readFileSync(path.join(copy.dir, 'applied'), 'utf8')).toBe('3');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test.skipIf(process.platform === 'win32')('a restart picks up a durable Update press whose check had not finished (KOB-480)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });

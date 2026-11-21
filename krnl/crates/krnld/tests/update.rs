@@ -631,3 +631,27 @@ async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
     assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.2.0"));
     drop(held);
 }
+
+#[tokio::test]
+async fn becoming_idle_and_receiving_a_second_press_together_applies_the_newer_release() {
+    for _ in 0..6 {
+        let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+        let source = server.release("99.1.0", &says("99.1.0"), &key);
+        let m = common::machine();
+        let work = m.daemon.work().unwrap();
+        let updates = Arc::new(update::Updates::new(&m.dir, false));
+        let schedule = update::Schedule { first: 3600..3600, ..soon() };
+        let keeping = tokio::spawn({
+            let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+            async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+        });
+        assert!(updates.requested(1.0));
+        eventually("the first release waits for idle", || updates.holds_runs()).await;
+        server.release("99.2.0", &says("99.2.0"), &key);
+        drop(work);
+        assert!(updates.requested(2.0));
+        let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+        assert_eq!(version, v("99.2.0"));
+        drop(held);
+    }
+}
