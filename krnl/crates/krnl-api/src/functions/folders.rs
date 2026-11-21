@@ -580,6 +580,7 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
         w.patch(Table::Databases, id(d), fields(json!({ "folderId": folder })))?;
     }
     moved += issues.len() + channels.len() + docs.len() + boards.len() + databases.len();
+    super::files_access::rebase_retained_files(w, &f, &all)?;
     w.delete(Table::Folders, id(&f))?;
     Ok(moved)
 }

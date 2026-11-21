@@ -1143,3 +1143,99 @@ async fn workspace_purge_advances_past_files_independently_claimed_by_another_wo
         })
         .unwrap();
 }
+
+// TS: hub/server/files.test.ts purging an active row keeps its shared page file across a continuation.
+#[test]
+fn purging_an_active_row_keeps_its_shared_page_file_across_a_continuation() {
+    let f = files("purge-row-page-file");
+    let folder = f.app().store.read(|r| r.get(Table::Folders, &f.folder)).unwrap().unwrap();
+    let database = f.w.ok(
+        &f.w.owner,
+        "databases:create",
+        json!({
+            "workspaceId": f.w.ws, "name": "Database", "projectId": folder["projectId"], "folderId": f.folder,
+        }),
+    );
+    let ids = f.w.ok(&f.w.owner, "databases:rowsAdd", json!({ "databaseId": database, "rows": [{"title":"Row"}] }));
+    let row = ids["ids"][0].as_str().unwrap();
+    let file = f.uploaded(&f.w.owner);
+    let id = str_of(file.as_object().unwrap(), "storageId");
+    f.w.patch(Table::DatabaseRows, row, json!({ "pageId": f.doc }));
+    f.w.patch(Table::Docs, &f.doc, json!({ "databaseRowId": row }));
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+    f.app()
+        .store
+        .write(|w| {
+            for revision in 1..=500 {
+                w.insert(
+                    Table::DocRevisions,
+                    fields(json!({
+                        "docId":f.doc, "workspaceId":f.w.ws, "revision": revision, "markdown":"",
+                        "createdBy":f.w.me, "createdAt":now_ms(), "kind":"edit",
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.read(&f.viewer, id)["storageId"], id);
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    let done = f
+        .app()
+        .store
+        .write(|w| {
+            let me = w.get(Table::Members, &f.w.me)?.unwrap();
+            let target = f::delete_forever::Target::Row(row.to_owned());
+            let done = f::delete_forever::delete_forever_for(&ctx, w, &me, &target, "Row")?;
+            f::folders::remove_folder(&ctx, w, &me, &f.folder)?;
+            Ok(done)
+        })
+        .unwrap();
+    assert!(!done);
+    crate::scheduler::run_due(f.app(), now_ms() + 60_000.0).unwrap();
+    assert!(f.app().store.read(|r| r.get(Table::DatabaseRows, row)).unwrap().is_none());
+    assert_eq!(f.read(&f.viewer, id)["storageId"], id);
+}
+
+// TS: hub/server/files.test.ts folder deletion preserves a retained file audience until its project ends.
+#[tokio::test]
+async fn folder_deletion_preserves_a_retained_file_audience_until_its_project_ends() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    for restricted in [false, true] {
+        let f = files(&format!("purge-file-folder-{restricted}"));
+        let folder = f.app().store.read(|r| r.get(Table::Folders, &f.folder)).unwrap().unwrap();
+        let file = f.uploaded(&f.w.owner);
+        let id = file["storageId"].as_str().unwrap();
+        if restricted {
+            f.restrict(Some(vec![]));
+        }
+        f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+        let purge_root = |kind, id: &str| {
+            f.app().store.write(|w| Ok(purge(w, &Root { kind, id: id.into() }, Options::default())?)).unwrap()
+        };
+        assert!(purge_root(RootKind::Doc, &f.doc).done);
+        assert_eq!(f.read(&f.viewer, id).is_null(), restricted);
+        f.w.ok(&f.w.owner, "folders:remove", json!({ "folderId": f.folder }));
+        assert_eq!(f.read(&f.viewer, id).is_null(), restricted);
+        assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+        f.app()
+            .store
+            .read(|r| {
+                let claims = claims_of(r, id)?;
+                assert!(claims.doc_media[0]["retainedPlace"].get("folderId").is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(purge_root(RootKind::Project, str_of(&folder, "projectId")).done);
+        f.app()
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Storage, id)?.is_none());
+                assert_eq!(claims_of(r, id)?.count, 0);
+                assert!(r.get(Table::Docs, &f.other_doc)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
+}

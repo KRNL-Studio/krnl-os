@@ -6,6 +6,8 @@ import type { Id } from '../convex/_generated/dataModel';
 import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
 import { attachFile } from '../convex/filesAccess';
+import { deleteForeverFor } from '../convex/deleteForever';
+import { removeFolder } from '../convex/folders';
 import { blocksNode } from '../convex/lib/document';
 import { purge } from '../convex/lib/purge';
 import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
@@ -574,5 +576,55 @@ test('workspace purge advances past files independently claimed by another works
     const meta = await ctx.db.system.get('_storage', shared.storageId);
     expect(meta).toMatchObject({ workspaceId: foreignWs });
     expect(meta).not.toHaveProperty('owner');
+  });
+});
+
+test('purging an active row keeps its shared page file across a continuation', async () => {
+  const mutate = (name: string, args: Record<string, unknown>) =>
+    runMutation(newRoot(owner), { component: '', udfPath: name }, args);
+  const databaseId = await mutate('databases:create', { workspaceId: ws, name: 'Database', projectId, folderId });
+  const { ids: [rowId] } = await mutate('databases:rowsAdd', { databaseId, rows: [{ title: 'Row' }] });
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.patch('databaseRows', rowId, { pageId: docId });
+    await ctx.db.patch('docs', docId, { databaseRowId: rowId });
+    await ctx.db.patch('docs', otherDocId, { markdown: `![](atlas://file/${file.storageId})` });
+    for (let revision = 1; revision <= 500; revision++)
+      await ctx.db.insert('docRevisions', { docId, workspaceId: ws, revision, markdown: '', createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+  });
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toMatchObject({ storageId: file.storageId });
+  const root = newRoot(owner);
+  const first = await runStorageMutation(root, async (ctx: MutationCtx) => {
+    const me = (await ctx.db.get('members', ownerId))!;
+    const progress = await deleteForeverFor(ctx, me, { kind: 'row', id: rowId }, 'Row');
+    // A folder can be deleted before the next batch of the row purge starts.
+    await removeFolder(ctx, me, folderId);
+    return progress;
+  });
+  expect(first).toEqual({ done: false });
+  await Promise.all(root.background);
+  await edit(owner, async ctx => { expect(await ctx.db.get('databaseRows', rowId)).toBeNull(); });
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toMatchObject({ storageId: file.storageId });
+});
+
+test.each([false, true])('folder deletion preserves a retained file audience (restricted = %s) until its project ends', async (restricted) => {
+  const { file } = await uploaded();
+  const canRead = () => query(viewer, 'filesAccess:read', { storageId: file.storageId });
+  await edit(owner, async ctx => {
+    if (restricted) await ctx.db.patch('folders', folderId, { restrictedTo: [] });
+    await ctx.db.patch('docs', otherDocId, { markdown: `![](atlas://file/${file.storageId})` });
+    await purge(ctx, { kind: 'doc', id: docId });
+  });
+  expect(!!await canRead()).toBe(!restricted);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'folders:remove' }, { folderId });
+  expect(!!await canRead()).toBe(!restricted);
+  expect((await download(file.url)).status).toBe(200);
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', file.storageId)).unique();
+    expect(claim?.retainedPlace).not.toHaveProperty('folderId');
+    await purge(ctx, { kind: 'project', id: projectId });
+    expect(await ctx.db.system.get('_storage', file.storageId)).toBeNull();
+    expect(await ctx.db.get('docMedia', claim!._id)).toBeNull();
+    expect(await ctx.db.get('docs', otherDocId)).not.toBeNull();
   });
 });

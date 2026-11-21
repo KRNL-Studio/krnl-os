@@ -35,6 +35,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { rebaseRetainedFiles } from './filesAccess';
 import { assertFoldersSettled } from './lib/moves';
 import { deciderFor } from './deleteForever';
 import { shownStatus } from '../shared/knowledgeStatus';
@@ -270,6 +271,7 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
   for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
   for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
   moved += issues.length + channels.length + docs.length + boards.length + databases.length;
+  await rebaseRetainedFiles(ctx, f, all);
   await ctx.db.delete('folders', f._id);
   return { moved };
 }

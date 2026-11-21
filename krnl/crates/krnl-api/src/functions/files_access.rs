@@ -23,7 +23,10 @@ use super::mcp_oauth::{agent_grant_live, principal_for};
 use super::prosemirror::{settle_edits, take_rows};
 use super::run_policy::CHAT_NO_FILES;
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::{access, in_workspace, member_of, viewer_for, Access, Feature, Level, Place, REVOKED_CONNECTION};
+use crate::access::{
+    access, in_workspace, is_admin, member_of, parties_of, viewer_for, Access, Feature, Folders, Level, Place,
+    REVOKED_CONNECTION,
+};
 use crate::rpc::{Ctx, Reply};
 use crate::storage::{self, StorageCredential};
 
@@ -183,6 +186,16 @@ fn attachment_for(
         };
         if ac.at(&place)?.docs < Level::View {
             return Ok(None);
+        }
+        if let Some(named) = a.get("retainedPlace").and_then(|p| p.get("restrictedTo")).and_then(Value::as_array) {
+            let mut parties = parties_of(ctx, r, &me)?;
+            parties.push(Some(me));
+            if parties
+                .iter()
+                .any(|m| m.as_ref().is_none_or(|m| !is_admin(m) && !m.get("_id").is_some_and(|id| named.contains(id))))
+            {
+                return Ok(None);
+            }
         }
         return Ok(Some(Attachment { name: str_of(&a, "name").to_owned(), claim: a }));
     }
@@ -674,6 +687,73 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
 }
 
+/// TS: hub/convex/filesAccess.ts rebaseRetainedFiles
+pub(crate) fn rebase_retained_files(w: &Write, folder: &Doc, all: &Folders) -> AppResult<()> {
+    let folder_id = str_of(folder, "_id");
+    let restriction = folder.get("restrictedTo").and_then(Value::as_array);
+    let mut affected = BTreeSet::new();
+    let rebase = |mut place: Doc, id: &str| {
+        if id == folder_id {
+            match folder.get("parentId") {
+                Some(parent) => {
+                    place.insert("folderId".into(), parent.clone());
+                }
+                None => {
+                    place.remove("folderId");
+                }
+            }
+        }
+        if let Some(named) = restriction {
+            let retained = place.entry("restrictedTo").or_insert_with(|| json!(named));
+            if let Some(previous) = retained.as_array_mut() {
+                previous.retain(|id| named.contains(id));
+            }
+        }
+        place
+    };
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    for id in all.ids() {
+        if id != folder_id {
+            if restriction.is_none() {
+                continue;
+            }
+            let mut ancestor = all.get(id).and_then(|f| f.get("parentId")).and_then(Value::as_str);
+            for _ in 0..32 {
+                if ancestor.is_none() || ancestor == Some(folder_id) {
+                    break;
+                }
+                ancestor = ancestor.and_then(|id| all.get(id)).and_then(|f| f.get("parentId")).and_then(Value::as_str);
+            }
+            if ancestor != Some(folder_id) {
+                continue;
+            }
+        }
+        affected.insert(id);
+        let range = Index::get(Table::DocMedia, "by_retained_folder")?
+            .eq("workspaceId", str_of(folder, "workspaceId"))
+            .eq("retainedPlace.folderId", id);
+        for claim in w.walk(&range, Order::Asc, None)?.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX) {
+            let claim = claim.get();
+            let Some(place) = claim.get("retainedPlace").and_then(Value::as_object).cloned() else { continue };
+            w.patch(Table::DocMedia, str_of(claim, "_id"), fields(json!({ "retainedPlace": rebase(place, id) })))?;
+        }
+    }
+    let range = Index::get(Table::Deletions, "by_workspaceId")?.eq("workspaceId", str_of(folder, "workspaceId"));
+    let affected_log = |_: &Viewer, log: &Doc| {
+        log.get("rowPlace")
+            .and_then(|p| p.get("folderId"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| affected.contains(id))
+    };
+    for log in w.walk(&range, Order::Asc, None)?.visible_take(&anyone, &affected_log, usize::MAX) {
+        let log = log.get();
+        let Some(place) = log.get("rowPlace").and_then(Value::as_object).cloned() else { continue };
+        let id = str_of(&place, "folderId").to_owned();
+        w.patch(Table::Deletions, str_of(log, "_id"), fields(json!({ "rowPlace": rebase(place, &id) })))?;
+    }
+    Ok(())
+}
+
 /// TS: hub/convex/filesAccess.ts:309 claimPlace
 fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
     if claim.get("workspaceId") != doc.get("workspaceId") {
@@ -691,7 +771,12 @@ fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
 
 /// Move the sole claim to a page that already refers to it, keeping its original access scope.
 /// TS: hub/convex/filesAccess.ts:321 retainPageFile
-pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &str) -> bool) -> AppResult<bool> {
+pub(crate) fn retain_page_file(
+    w: &Write,
+    claim: &Doc,
+    purging: impl Fn(Table, &str) -> bool,
+    row_place: Option<&Doc>,
+) -> AppResult<bool> {
     let workspace_id = str_of(claim, "workspaceId");
     let doc_id = str_of(claim, "docId");
     let storage_id = str_of(claim, "storageId");
@@ -702,9 +787,32 @@ pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &
         return Ok(false);
     }
     let Some(source) = w.get(Table::Docs, doc_id)? else { return Ok(false) };
-    let Some(place) = claim_place(w, claim, &source)? else { return Ok(false) };
-    if place.project_id.as_ref().is_some_and(|id| purging(Table::Projects, id)) {
+    if source.get("workspaceId") != claim.get("workspaceId") {
         return Ok(false);
+    }
+    let retained = claim.get("retainedPlace").and_then(Value::as_object).cloned();
+    let saved_scope = row_place.filter(|scope| scope.get("projectId") == source.get("projectId"));
+    let retained_place = if let Some(retained) = retained {
+        retained
+    } else if let Some(scope) = saved_scope {
+        let mut scope = scope.clone();
+        scope.remove("docId");
+        scope
+    } else {
+        let Some(place) = claim_place(w, claim, &source)? else { return Ok(false) };
+        let mut out = Doc::new();
+        out.extend(place.project_id.map(|id| ("projectId".into(), Value::String(id))));
+        out.extend(place.folder_id.map(|id| ("folderId".into(), Value::String(id))));
+        out
+    };
+    if let Some(project_id) = retained_place.get("projectId").and_then(Value::as_str) {
+        if purging(Table::Projects, project_id)
+            || w.get(Table::Projects, project_id)?.is_none_or(|project| {
+                str_of(&project, "workspaceId") != workspace_id || truthy(project.get("deletingAt"))
+            })
+        {
+            return Ok(false);
+        }
     }
     let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id);
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
@@ -724,9 +832,6 @@ pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &
         return Err(e);
     }
     let Some(other) = found.first() else { return Ok(false) };
-    let mut retained_place = Doc::new();
-    retained_place.extend(place.project_id.map(|id| ("projectId".into(), Value::String(id))));
-    retained_place.extend(place.folder_id.map(|id| ("folderId".into(), Value::String(id))));
     w.patch(
         Table::DocMedia,
         str_of(claim, "_id"),

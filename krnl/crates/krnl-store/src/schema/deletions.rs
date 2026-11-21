@@ -14,6 +14,14 @@ pub(super) static SCHEMA: Schema = Schema {
             key!("deletions", "workspaceId"),
             "create index deletions_by_workspaceId on deletions (ix_workspaceId_t, ix_workspaceId_v, created, id)",
         ),
+    }, Migration {
+        name: "deletions/002-by-root",
+        sql: concat!(
+            key!("deletions", "kind"),
+            key!("deletions", "rootId"),
+            "create index deletions_by_kind_and_rootId on deletions (ix_kind_t, ix_kind_v, ix_rootId_t, ix_rootId_v, created, id);"
+        ),
     }],
-    indexes: &[Index::new(Table::Deletions, "by_workspaceId", &["workspaceId"])],
+    indexes: &[Index::new(Table::Deletions, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::Deletions, "by_kind_and_rootId", &["kind", "rootId"])],
 };

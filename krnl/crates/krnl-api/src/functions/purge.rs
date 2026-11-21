@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
 use krnl_core::parents::{is_id_of_table, number_of, PARENTS};
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table, Viewer};
 use krnl_store::rusqlite::types::Value as SqlValue;
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
@@ -683,7 +683,10 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry {
         table: Table::Deletions,
         parents: &[in_workspace!("by_workspaceId")],
-        references: &[("by", "who asked is kept as an id, even once that person or workspace is gone")],
+        references: &[
+            ("by", "who asked is kept as an id, even once that person or workspace is gone"),
+            ("rowPlace", "the verified page scope is used during a row purge and cleared when it finishes"),
+        ],
         ..ENTRY
     },
     // The roots at the top: a workspace, and a person.
@@ -1300,7 +1303,7 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
 /// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
 /// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:656 pass
-fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bool> {
+fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64, row_place: Option<&Doc>) -> AppResult<bool> {
     let mut batch = batch;
     let root_table = root.kind.table();
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: w.get(root_table, &root.id)?, edge: 0 }];
@@ -1321,6 +1324,25 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
                 Swept::Page(page) => {
                     push(&mut stack, &mut open, Table::Docs, page);
                     continue;
+                }
+            }
+            if counts.room(batch) < cost(frame.table) {
+                return Ok(false);
+            }
+            if frame.table == Table::Projects {
+                if let Some(project) = &frame.row {
+                    let range = Index::get(Table::DocMedia, "by_retained_project")?
+                        .eq("workspaceId", str_of(project, "workspaceId"))
+                        .eq("retainedPlace.projectId", frame.id.as_str());
+                    for claim in take_rows(
+                        w.walk(&range, Order::Asc, None)?,
+                        (counts.room(batch) / cost(Table::DocMedia) + 1) as usize,
+                    ) {
+                        if counts.room(batch) < cost(Table::DocMedia) {
+                            return Ok(false);
+                        }
+                        remove_row(w, Table::DocMedia, &claim, counts)?;
+                    }
                 }
             }
             if counts.room(batch) < cost(frame.table) {
@@ -1372,8 +1394,20 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
                     if counts.room(batch) < cost(child) {
                         return Ok(false);
                     }
+                    let scope = row_place.filter(|place| {
+                        stack.get(1).is_some_and(|page| {
+                            page.table == Table::Docs
+                                && page.id == str_of(place, "docId")
+                                && page.row.as_ref().and_then(|doc| doc.get("workspaceId")) == row.get("workspaceId")
+                        })
+                    });
                     if child == Table::DocMedia
-                        && retain_page_file(w, row, |table, id| stack.iter().any(|f| f.table == table && f.id == id))?
+                        && retain_page_file(
+                            w,
+                            row,
+                            |table, id| stack.iter().any(|f| f.table == table && f.id == id),
+                            scope,
+                        )?
                     {
                         batch -= 1;
                         continue;
@@ -1751,13 +1785,33 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
 /// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
 /// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
 pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
-    let found = match &options.deletion_id {
+    purge_with_row_place(w, root, options, budget, None)
+}
+
+pub(crate) fn purge_with_row_place(
+    w: &Write,
+    root: &Root,
+    options: Options,
+    budget: Option<&mut i64>,
+    row_place: Option<Doc>,
+) -> AppResult<Progress> {
+    let mut found = match &options.deletion_id {
         Some(id) => w.get(Table::Deletions, id)?,
         None => None,
     };
     // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
     if let (Some(id), None) = (&options.deletion_id, &found) {
         return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+    }
+    if found.is_none() && root.kind == RootKind::Row {
+        let range = Index::get(Table::Deletions, "by_kind_and_rootId")?.eq("kind", "row").eq("rootId", root.id.as_str());
+        let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+        found = w
+            .walk(&range, Order::Desc, None)?
+            .visible_take(&anyone, &|_: &Viewer, log: &Doc| !log.contains_key("finishedAt"), 1)
+            .into_iter()
+            .next()
+            .map(|row| row.into_inner());
     }
     let log = match found {
         Some(log) => log,
@@ -1781,6 +1835,9 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
             if let Some(by) = &options.by {
                 row["by"] = json!(by);
             }
+            if let Some(place) = row_place {
+                row["rowPlace"] = Value::Object(place);
+            }
             let id = w.insert(Table::Deletions, fields(row))?;
             w.get(Table::Deletions, &id)?
                 .ok_or_else(|| AppError::Internal(anyhow::anyhow!("the deletion log is gone")))?
@@ -1795,7 +1852,13 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
         _ => None,
     };
     let mut removed = Counts::default();
-    let done = pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
+    let done = pass(
+        w,
+        root,
+        &mut removed,
+        budget.as_deref().copied().unwrap_or(PURGE_BATCH),
+        log.get("rowPlace").and_then(Value::as_object),
+    )?;
     if let Some(left) = budget {
         *left -= removed.rows + removed.files;
     }
@@ -1812,6 +1875,7 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
     });
     if done {
         patch["finishedAt"] = js_number(now_ms());
+        patch["rowPlace"] = Value::Null;
     }
     w.patch(Table::Deletions, &log_id, fields(patch))?;
     if let (true, Some(parent)) = (done, parent_id) {

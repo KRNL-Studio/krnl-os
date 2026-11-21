@@ -5,7 +5,7 @@ import { ConvexError, v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, atLeast, docPlace, fail, memberOf, REVOKED_CONNECTION, sealedRun, type Place } from './lib/access';
+import { access, atLeast, docPlace, fail, isAdmin, memberOf, partiesOf, REVOKED_CONNECTION, sealedRun, type Place } from './lib/access';
 import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
@@ -64,7 +64,9 @@ async function attachmentFor(ctx: Ctx, storageId: Id<'_storage'>, member?: Doc<'
     const me = member ?? await fileMember(ctx, doc.workspaceId, credential);
     if (me.removed || me.workspaceId !== doc.workspaceId) return null;
     const ac = access(ctx, me);
-    if (!atLeast((await ac.at((a.retainedPlace as Place | undefined) ?? await ac.docPlace(doc))).docs, 'view')) return null;
+    const retained = a.retainedPlace;
+    if (!atLeast((await ac.at((retained as Place | undefined) ?? await ac.docPlace(doc))).docs, 'view')) return null;
+    if (retained?.restrictedTo && [me, ...await partiesOf(ctx, me)].some(m => !m || !(isAdmin(m) || retained.restrictedTo!.includes(m._id)))) return null;
     return { name: a.name, workspaceId: doc.workspaceId };
   }
   const a = boards[0]; const board = await ctx.db.get('boards', a.boardId);
@@ -302,10 +304,41 @@ export function visitFileReferences(value: unknown, visit: (storageId: string) =
   walk(value);
 }
 
+type RetainedPlace = NonNullable<Doc<'docMedia'>['retainedPlace']>;
+
+/** Carry a removed folder's restriction on claims and pending row purges scoped through it. */
+export async function rebaseRetainedFiles(ctx: MutationCtx, folder: Doc<'folders'>, all: Map<Id<'folders'>, Doc<'folders'>>) {
+  const affected = new Set<Id<'folders'>>();
+  const rebase = <T extends RetainedPlace>(place: T, folderId: Id<'folders'>): T => {
+    const retained = place.restrictedTo;
+    const restrictedTo = retained && folder.restrictedTo
+      ? retained.filter(member => folder.restrictedTo!.includes(member))
+      : retained ?? folder.restrictedTo;
+    return { ...place, folderId: folderId === folder._id ? folder.parentId : folderId, restrictedTo };
+  };
+  for (const id of all.keys()) {
+    if (id !== folder._id) {
+      if (!folder.restrictedTo) continue;
+      let ancestor = all.get(id)?.parentId;
+      for (let depth = 0; ancestor && ancestor !== folder._id && depth < 32; depth++) ancestor = all.get(ancestor)?.parentId;
+      if (ancestor !== folder._id) continue;
+    }
+    affected.add(id);
+    for await (const claim of ctx.db.query('docMedia').withIndex('by_retained_folder', q => q.eq('workspaceId', folder.workspaceId).eq('retainedPlace.folderId', id)))
+      await ctx.db.patch('docMedia', claim._id, { retainedPlace: rebase(claim.retainedPlace!, id) });
+  }
+  for await (const log of ctx.db.query('deletions').withIndex('by_workspaceId', q => q.eq('workspaceId', folder.workspaceId))) {
+    const place = log.rowPlace;
+    if (place?.folderId && affected.has(place.folderId))
+      await ctx.db.patch('deletions', log._id, { rowPlace: rebase(place, place.folderId) });
+  }
+}
+
 /** A page without a resolved row or template cannot authorise a download. */
-async function claimPlace(ctx: Ctx, claim: Doc<'docMedia'>, doc: Doc<'docs'>) {
+async function claimPlace(ctx: Ctx, claim: Doc<'docMedia'>, doc: Doc<'docs'>, rowPlace?: RetainedPlace) {
   if (claim.workspaceId !== doc.workspaceId) return null;
   if (claim.retainedPlace) return claim.retainedPlace;
+  if (rowPlace && rowPlace.projectId === doc.projectId) return rowPlace;
   try {
     return await docPlace(ctx, doc);
   } catch (err) {
@@ -315,13 +348,17 @@ async function claimPlace(ctx: Ctx, claim: Doc<'docMedia'>, doc: Doc<'docs'>) {
 }
 
 /** Move the sole claim to a page that already refers to it, keeping its original access scope. */
-export async function retainPageFile(ctx: MutationCtx, claim: Doc<'docMedia'>, purging: { table: string; id: string }[]) {
+export async function retainPageFile(ctx: MutationCtx, claim: Doc<'docMedia'>, purging: { table: string; id: string }[], rowPlace?: RetainedPlace) {
   if (purging.some(f => f.table === 'workspaces' && f.id === claim.workspaceId)) return false;
   if ((await claimsOf(ctx, claim.storageId)).count !== 1) return false;
   if (!(await ctx.db.system.get('_storage', claim.storageId))) return false;
   const source = await ctx.db.get('docs', claim.docId);
-  const place = source && await claimPlace(ctx, claim, source);
+  const place = source && await claimPlace(ctx, claim, source, rowPlace);
   if (!place || purging.some(f => f.table === 'projects' && f.id === place.projectId)) return false;
+  if (place.projectId) {
+    const project = await ctx.db.get('projects', place.projectId);
+    if (project?.workspaceId !== claim.workspaceId || project?.deletingAt) return false;
+  }
   for await (const other of ctx.db.query('docs').withIndex('by_workspaceId', q => q.eq('workspaceId', claim.workspaceId))) {
     if (other._id === claim.docId || purging.some(f => f.table === 'docs' && f.id === other._id)) continue;
     if (!(await existingPageUse(ctx, other, claim.storageId))) continue;
