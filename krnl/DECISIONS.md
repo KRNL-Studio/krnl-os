@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 repair records effective batch eligibility
+
+Decided for KOB-398 and KOB-447. The sync host submits the verdict for each exact batch
+hash after verifying the signed cut or fork proof. The app store can record an exclusion
+before the batch arrives. Restoring eligibility removes the active exclusion and preserves
+both decisions in the local, monotonic repair audit.
+
+A repair transaction commits the eligibility changes, audit, affected rows and dirty keys
+together. It reuses the receive reducer and keeps local, baseline and surviving batch
+contributions. SQLite updates the existing row and search indexes. Old and new typed parent
+links identify dependency work, including when an absent row changes between a wait,
+tombstone and quarantine. Repeat verdicts return without generating new audit or dirty work.
+The sync host uses the effective row state and pending dirty keys to recheck dependencies
+and publish invalidations after commit.
+
 ## 21 Nov 2026: native v2 baseline pages resume against one signed manifest
 
 Decided for KOB-435, KOB-509 and KOB-510. The signed baseline pin covers the canonical JSON
