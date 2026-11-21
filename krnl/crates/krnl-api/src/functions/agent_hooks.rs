@@ -190,7 +190,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         None => a.issue_id.into_iter().collect(),
     };
     let channel_id = a.channel.map(id);
-    let live = conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id)?;
+    let ac = access(ctx, w, by);
+    let mut live = Vec::new();
+    for run in conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id)? {
+        if ac.run_visible(&run)? {
+            live.push(run);
+        }
+    }
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
     // order.
     let newest = |status: &str| {
@@ -221,7 +227,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         };
         notify(w, &viewer_for(by), id(by), notice)
     };
-    if let Some(queued) = queued {
+    let join = queued.and_then(|queued| {
         // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
         let was = str_of(queued, "prompt");
         let joined = if !said.is_empty() && !was.ends_with(said.as_str()) {
@@ -229,13 +235,8 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         } else {
             was.to_owned()
         };
-        if js_len(&joined) <= JOINED_MAX {
-            if joined != was {
-                w.patch(Table::Runs, id(queued), fields(json!({ "prompt": joined })))?;
-            }
-            return heard(id(queued), "It was added to the run waiting to start.");
-        }
-    }
+        (js_len(&joined) <= JOINED_MAX).then_some((queued, joined))
+    });
     if prompt.is_empty() {
         return Ok(());
     }
@@ -256,9 +257,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             session: a.session.map(str::to_owned),
             ..SummonArgs::default()
         },
+        join.as_ref().map(|(r, prompt)| (*r, prompt.as_str())),
     )?;
     let refused = match result {
         Ok(run_id) => {
+            if join.is_some_and(|(r, _)| id(r) == run_id) {
+                return heard(&run_id, "It was added to the run waiting to start.");
+            }
             if let Some(batch) = a.batch {
                 cover(w, &run_id, batch)?;
             }

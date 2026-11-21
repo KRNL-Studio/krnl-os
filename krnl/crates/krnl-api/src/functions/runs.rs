@@ -355,7 +355,13 @@ pub(crate) struct SummonArgs {
 
 /// Queue a run for an agent. A runner on its device picks it up. Returns the run's id, or why no run
 /// was queued. TS: hub/convex/runs.ts:135
-pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResult<Result<String, Refused>> {
+pub(crate) fn summon(
+    ctx: &Ctx,
+    w: &Write,
+    by: &Doc,
+    a: &SummonArgs,
+    join: Option<(&Doc, &str)>,
+) -> AppResult<Result<String, Refused>> {
     let agent = w.get(Table::Members, &a.agent_id)?.filter(|g| {
         str_of(g, "kind") == "agent" && !truthy(g.get("removed")) && g.get("workspaceId") == by.get("workspaceId")
     });
@@ -546,6 +552,26 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
         place_folder_id: place_folder.as_deref(),
         issue_folder_id: issue_folder.as_deref(),
     });
+    // TS: hub/convex/runs.ts:135 (summon): a join passes the policy for a new run and keeps its attribution and scope.
+    if let Some((r, joined)) = join.filter(|_| !a.fresh && a.session.is_none()) {
+        if text(r, "requestedBy") == Some(id(by))
+            && text(r, "starterId") == Some(id(starter))
+            && text(r, "deviceKeyId") == Some(id(&device.key))
+            && text(r, "projectId") == project_id.as_deref()
+            && text(r, "issueId") == a.issue_id.as_deref()
+            && text(r, "channelId") == channel_id.as_deref()
+            && text(r, "threadId") == chain.thread_id.as_deref()
+            && text(r, "parentRunId") == chain.parent_run_id.as_deref()
+            && text(r, "requesterKeyId") == chain.requester_key_id.as_deref()
+            && text(r, "conversation") == session.as_ref().map(|s| s.conversation.as_str())
+            && text(r, "audience") == session.as_ref().map(|s| s.audience.as_str())
+        {
+            if joined != str_of(r, "prompt") {
+                w.patch(Table::Runs, id(r), fields(json!({ "prompt": joined })))?;
+            }
+            return Ok(Ok(id(r).to_owned()));
+        }
+    }
     let named = if a.session.is_some() && !a.fresh { get(w, Table::LiveSessions, a.session.as_deref())? } else { None };
     let resume = match (&named, &session) {
         (Some(named), _) if may_resume_live(Some(named), id(&agent), &device.key, &people) => {
@@ -742,7 +768,7 @@ fn queue(ctx: &Ctx, w: &Write, a: &StartArgs) -> AppResult<Result<String, Refuse
         channel_id: a.channel_id.clone(),
         ..SummonArgs::default()
     };
-    summon(ctx, w, &me, &summoned)
+    summon(ctx, w, &me, &summoned, None)
 }
 
 /// The queue mutation commits refusal notifications before the caller hears an error. The run itself
@@ -1254,7 +1280,7 @@ mod tests {
                 if let Some(run) = sealed {
                     seal_to(ctx, &by, &w.get(Table::Runs, run)?.unwrap());
                 }
-                summon(ctx, w, &by, &a)
+                summon(ctx, w, &by, &a, None)
             })
         }
 

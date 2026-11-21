@@ -238,6 +238,44 @@ fn an_agent_given_an_issue_gets_a_run_about_it_and_one_given_it_by_itself_does_n
     assert!(x.inbox_titles(&x.w.app.identity).contains(&"claude-code@mac has your message".to_owned()));
 }
 
+// TS: hub/convex/agentRuns.test.ts:96 (KOB-491).
+#[test]
+fn a_queued_mention_respects_run_policy_and_accountable_starters() {
+    let x = Runs::new("hooks-queued-policy");
+    let (sam, sam_id) = x.join("sam");
+    let root = x.send(json!({ "channelId": x.general, "body": format!("<@{}> first request", x.lead) }));
+    let ask = |body| {
+        x.w.ui_as(
+            &sam,
+            "messages:send",
+            json!({
+                "channelId": x.general, "parentId": root, "body": format!("<@{}> {body}", x.lead),
+            }),
+        )
+        .unwrap();
+    };
+    let own = x.last_run(&x.lead);
+    ask("denied request");
+    assert_eq!(x.runs_of(&x.lead).len(), 1);
+    let run_of = |r: &Doc| x.row(Table::Runs, r["_id"].as_str().unwrap());
+    assert_eq!(run_of(&own)["prompt"], own["prompt"]);
+    let key = x.w.id_of(Table::ApiKeys, &[("tokenHash", json!(x.hash))]);
+    x.w.ui(
+        "runLimits:update",
+        json!({ "keyId": key, "settings": { "allowed": [sam_id], "dailyLimit": 1, "overrides": [] } }),
+    );
+    ask("allowed request");
+    let runs = x.runs_of(&x.lead);
+    assert_eq!(runs.len(), 2);
+    let hers = runs.iter().find(|r| r["starterId"] == sam_id).unwrap();
+    assert_eq!(hers["afterRunId"], own["_id"]);
+    assert_eq!(hers["accountableStarterIds"], json!([sam_id]));
+    assert!(hers["prompt"].as_str().unwrap().contains("allowed request"));
+    ask("over quota");
+    assert_eq!(x.runs_of(&x.lead).len(), 2);
+    assert_eq!(run_of(hers)["prompt"], hers["prompt"]);
+}
+
 // TS: hub/convex/runLimits.test.ts:42 (the mention)
 #[test]
 fn a_mention_a_person_may_not_start_leaves_a_readable_refusal_in_the_thread() {

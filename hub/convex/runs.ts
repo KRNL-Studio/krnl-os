@@ -132,7 +132,7 @@ export type SummonArgs = {
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
-export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Id<'runs'> | { error: { code: string; message: string } }> {
+export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs, join?: { run: Doc<'runs'>; prompt: string }): Promise<Id<'runs'> | { error: { code: string; message: string } }> {
   const agent = await ctx.db.get('members', a.agentId);
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
@@ -198,6 +198,17 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const root = chain.threadId ? await ctx.db.get('messages', chain.threadId) : null;
   const where = root ? await ctx.db.get('channels', root.channelId) : asked;
   const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
+  // Check a join under exactly the policy for a new run, and keep its attribution and access scope.
+  if (join && !a.fresh && !a.session) {
+    const r = join.run;
+    if (r.requestedBy === by._id && r.starterId === starter._id && r.deviceKeyId === device.key._id &&
+        r.projectId === projectId && r.issueId === a.issueId && r.channelId === channelId &&
+        r.threadId === chain.threadId && r.parentRunId === chain.parentRunId && r.requesterKeyId === chain.requesterKeyId &&
+        r.conversation === session?.conversation && r.audience === session?.audience) {
+      if (join.prompt !== r.prompt) await ctx.db.patch('runs', r._id, { prompt: join.prompt });
+      return r._id;
+    }
+  }
   const named = a.session && !a.fresh ? await ctx.db.get('liveSessions', a.session) : null;
   const resume = mayResumeLive(named, agent._id, device.key, accountable.people.map((p) => p._id))
     ? { sessionId: named.cliSessionId, live: named._id }

@@ -603,7 +603,7 @@ pub fn summon(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResu
         cwd: str(a, "cwd", 500)?.map(str::to_owned),
         ..SummonArgs::default()
     };
-    Ok(plain(match runs::summon(ctx, w, me, &asked)? {
+    Ok(plain(match runs::summon(ctx, w, me, &asked, None)? {
         Ok(run) => json!({ "run": run }),
         Err(refused) => json!({ "error": { "code": refused.code, "message": refused.message } }),
     }))

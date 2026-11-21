@@ -104,7 +104,8 @@ export async function onAgentAddressed(
   // One run at a time per agent per conversation. A mention while one waits to start joins it; one
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
   const issueIds = a.batch ? a.batch.map((i) => i._id) : a.issueId ? [a.issueId] : [];
-  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id });
+  const ac = access(ctx, a.by);
+  const live = (await Promise.all((await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id })).map(async (r) => (await ac.runVisible(r)) ? r : null))).filter((r) => r !== null);
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
   const newest = (status: Doc<'runs'>['status']) =>
     live.filter((r) => r.status === status).sort((x, y) => (comesBefore(x, y) ? 1 : -1))[0] as Doc<'runs'> | undefined;
@@ -119,14 +120,11 @@ export async function onAgentAddressed(
     notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
   // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
   const joined = queued && said && !queued.prompt.endsWith(said) ? `${queued.prompt}\n\n${a.by.name} added:\n\n${said}` : queued?.prompt;
-  if (queued && joined !== undefined && joined.length <= JOINED_MAX) {
-    if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
-    await heard(queued._id, 'It was added to the run waiting to start.');
-    return;
-  }
+  const join = queued && joined !== undefined && joined.length <= JOINED_MAX ? { run: queued, prompt: joined } : undefined;
   if (!prompt) return;
   // It waits for the run before it in this conversation: the one waiting, or the one running.
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session }, join);
+  if (join && result === join.run._id) return await heard(result, 'It was added to the run waiting to start.');
   if (typeof result === 'string' && a.batch) await cover(ctx, result, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {

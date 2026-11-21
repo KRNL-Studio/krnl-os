@@ -92,6 +92,31 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
   expect(await offered()).toContain(runs[1]._id);
 });
 
+test('a queued mention uses the sender’s current run policy and keeps different starters separate', async () => {
+  const w = await world();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  const samId = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'Sam')!.member._id;
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.ids.lead}> first request` });
+  const ask = (body: string) => sam.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.lead}> ${body}` });
+  const [own] = await w.runsOf(w.ids.lead);
+  await ask('denied request');
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(1);
+  expect((await w.runOf(own._id)).prompt).toBe(own.prompt);
+
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [samId], dailyLimit: 1, overrides: [] } });
+  await ask('allowed request');
+  const runs = await w.runsOf(w.ids.lead);
+  expect(runs).toHaveLength(2);
+  const hers = runs.find((r) => r.starterId === samId);
+  expect(hers).toMatchObject({ afterRunId: own._id, accountableStarterIds: [samId] });
+  expect(hers.prompt).toContain('allowed request');
+  await ask('over quota');
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(2);
+  expect((await w.runOf(hers._id)).prompt).toBe(hers.prompt);
+});
+
 test('3. pairing a device with the same name does not take over someone else’s agents', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
