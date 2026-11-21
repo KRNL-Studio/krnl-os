@@ -12,7 +12,7 @@ afterEach(() => vi.restoreAllMocks());
    cursor@mac is on the Admin folder's list (with Priya) and codex@mac is not. Admin holds the
    Salaries doc and RES-1. Each escape below is reproduced against what used to let it through. */
 async function world(waitForContent = true) {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });
@@ -351,7 +351,7 @@ test("an old kit's runner is not handed someone else's run; it waits, saying why
   const old = { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] };
   const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'tidy up' });
-  // An old runner polls with no `sealed` and claims with no `hold`.
+  // Exercise the sealed and hold gates independently of launch authorisation.
   expect((await runner.call('runner_poll', old)).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
   expect(await runner.call('run_claim', { id: samRun, device: 'mac', runner: 'old' })).toEqual({ won: false, status: 'queued' });
   expect(await runOf(samRun)).toMatchObject({ status: 'queued', waiting: "Waiting for this device's kit to update: its runner is older than sealed runs." });
@@ -385,14 +385,15 @@ test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narro
   });
   expect(await scoutReads()).toBe(true);
   expect((await scout.http('history_search', { query: 'x' })).status).toBe(200);
-  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: false, runs: [] });
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: true, runs: expect.arrayContaining([expect.objectContaining({ status, foreign: false })]) });
   await runner.call('runner_poll', { device: 'mac', agents: ['cursor@mac'], sealed: true, levels: true });
   const history = await owner.query(api.runs.list, { workspaceId: ws });
-  expect(history.every((r) => r.run.status === 'failed' && r.run.endedAt)).toBe(true);
+  expect(history).not.toHaveLength(0);
+  expect(history.every((r) => r.run.status === status && !r.run.endedAt)).toBe(true);
   expect(await scoutReads()).toBe(true);
 });
 
-test('the owner-run sweep uses heartbeat time and never releases quiet foreign runs the runner was heard from', async () => {
+test('polling preserves quiet owner and foreign claims the runner was heard from', async () => {
   const { t, ws, ids, keyId, runner, runOf, owner, claim } = await world();
   const fresh = await owner.action(api.runs.start, { agentId: ids.codex, prompt: 'quiet work' });
   await claim(fresh);
@@ -409,7 +410,8 @@ test('the owner-run sweep uses heartbeat time and never releases quiet foreign r
   });
   await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true, levels: true });
   expect(await runOf(fresh)).toMatchObject({ status: 'running' });
-  expect(await runOf(old.cancelled)).toMatchObject({ status: 'failed', endedAt: expect.any(Number) });
+  expect(await runOf(old.cancelled)).toMatchObject({ status: 'cancelled', heldOn: keyId });
+  expect((await runOf(old.cancelled)).releasedAt).toBeUndefined();
   expect(await runOf(old.foreign)).toMatchObject({ status: 'cancelled', heldOn: keyId });
   expect((await runOf(old.foreign)).releasedAt).toBeUndefined();
 });
@@ -638,7 +640,7 @@ test('runner_poll reads the folders once, however many runs are queued', async (
         return typeof v === 'function' ? v.bind(target) : v;
       },
     });
-    return (await handleCall({ ...raw, db }, { tokenHash, agent: 'claude-code@mac', action: 'runner_poll', args: { device: 'mac', agents: ['claude-code@mac', 'cursor@mac'] } })) as { runs: unknown[] };
+    return (await handleCall({ ...raw, db }, { tokenHash, agent: 'claude-code@mac', action: 'runner_poll', args: { device: 'mac', agents: ['claude-code@mac', 'cursor@mac'], authorize: true } })) as { runs: unknown[] };
   });
   expect(out.runs).toHaveLength(8);
   expect(queries.folders).toBe(1);

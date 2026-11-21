@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,18 +32,31 @@ impl FakeClaude {
         let path = bin.join("claude");
         let keep = dir.join("claude.keep");
         std::fs::write(&keep, "").unwrap();
-        let script = format!(
-            "#!/bin/sh\ntrap '' HUP\nn=0\nwhile [ -e '{}' ] && [ $n -lt 300 ]; do sleep 1; n=$((n+1)); done\n",
-            keep.display()
-        );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS hides system binaries' environments from other processes. An executable of
+        // our own lets the scanner see the session marker, as it can with the agent CLI.
+        symlink(std::env::current_exe().unwrap(), &path).unwrap();
         FakeClaude { path, keep }
     }
 
-    async fn in_session(&self, client: &Client) -> String {
-        // The session stays alive for as long as the test agent does, until we explicitly end it.
-        shell(client, &format!("'{}' & wait $!", self.path.display())).await
+    fn command(&self) -> String {
+        let keep = self.keep.display();
+        let claude = self.path.display();
+        format!(
+            "(trap '' HUP; export KRNL_TEST_CLAUDE_KEEP='{keep}'; exec '{claude}' --ignored --exact fake_claude_process) & \
+             while [ -e '{keep}' ]; do sleep 1; done"
+        )
+    }
+}
+
+#[test]
+#[ignore = "started as the fake Claude process by the agent-list tests"]
+fn fake_claude_process() {
+    let keep = PathBuf::from(std::env::var_os("KRNL_TEST_CLAUDE_KEEP").unwrap());
+    for _ in 0..60 {
+        if !keep.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -79,7 +92,7 @@ async fn an_agent_in_a_session_is_krnlds_and_a_leftover_once_the_session_ends() 
     let m = machine();
     let fake = FakeClaude::new(&m.dir);
     let c = m.viewer("ada").await;
-    let id = fake.in_session(&c).await;
+    let id = shell(&c, &fake.command()).await;
 
     let found = agents_until(&c, &id, |a| a.len() == 1).await;
     let a = &found[0];
@@ -102,7 +115,7 @@ async fn a_viewer_watching_the_list_hears_when_an_agent_starts() {
     // A request can consume unsolicited frames while it waits for its reply. Start the agent from
     // another connection so the watcher sees the first event even if the spawn reply is delayed.
     let runner = m.viewer("ada").await;
-    let id = fake.in_session(&runner).await;
+    let id = shell(&runner, &fake.command()).await;
     let heard = async {
         loop {
             if let Frame::Json(v) = c.next().await.expect("the connection stayed open") {

@@ -6,8 +6,8 @@ import { setup, signIn } from '../tests/setup';
 
 afterEach(() => vi.restoreAllMocks());
 
-async function paired() {
-  const t = setup();
+async function paired(currentRunner = true) {
+  const t = setup({ currentRunner });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { pairingId, code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'MacBook' });
@@ -294,32 +294,20 @@ test('an ended run whose processes are still going holds the agent on its device
   await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).resolves.toBeNull();
 });
 
-test('a claim sent again with its nonce wins again with new secrets; another nonce does not (AG-8)', async () => {
+test('a delayed claim retry preserves the winning token and release secret (KOB-403)', async () => {
   const { t, as, scout, priya } = await movable();
-  const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
-  const first = await claim(as, runId, 'nonce-a');
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  const nonce = 'nonce-a';
+  const device = 'claude-code@macbook';
+  const first = await claim(as, id, nonce);
   expect(first).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/), release: expect.stringMatching(/^atlasrel_/) });
-  // The answer was lost on its way back: the same nonce asks again and gets the same win, with new secrets.
-  const second = await claim(as, runId, 'nonce-a');
-  expect(second).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/), release: expect.stringMatching(/^atlasrel_/) });
-  expect(second.token).not.toBe(first.token);
-  expect(second.release).not.toBe(first.release);
-  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({
-    status: 'running', tokenHash: await sha256(second.token), releaseHash: await sha256(second.release),
-  });
-  // The first answer's token no longer speaks for the run.
-  await expect(t.mutation(internal.agentApi.call, { tokenHash: await sha256(first.token), agent: 'Scout', action: 'checkin', args: {} })).rejects.toThrow(/not valid/);
-  // Another nonce is another claim, and loses.
-  expect(await claim(as, runId, 'nonce-b')).toEqual({ won: false, status: 'running' });
-  // The first release secret cannot let go of the run; the second one can.
-  await as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0, release: first.release });
-  const held = await t.run((ctx) => ctx.db.get('runs', runId));
-  expect(held).toMatchObject({ status: 'done', heldOn: expect.anything() });
-  expect(held!.releasedAt).toBeUndefined();
-  await as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0, release: second.release });
-  const released = await t.run((ctx) => ctx.db.get('runs', runId));
-  expect(released).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
-  expect(released!.heldOn).toBeUndefined();
+  const retry = await claim(as, id, nonce);
+  expect(retry.won && retry.token === first.token && retry.release === first.release).toBe(true);
+  expect(await claim(as, id, 'nonce-b')).toEqual({ won: false, status: 'running' });
+  expect(await as(device, 'run_update', { id, nonce, launch: true })).toEqual({ launched: true });
+  await expect(t.mutation(internal.agentApi.call, { tokenHash: await sha256(first.token), agent: 'Scout', action: 'checkin', args: {} })).resolves.toBeTruthy();
+  await as(device, 'run_update', { id, nonce, status: 'done', exit: 0, release: first.release });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
 });
 
 // KOB-384: the nonce stands for a lost answer. A runner that has reported on the run had its answer.
@@ -327,6 +315,7 @@ test('a claim sent again with its nonce after the runner has reported wins nothi
   const { t, as, scout, priya } = await movable();
   const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
   const first = await claim(as, runId, 'nonce-started');
+  await as('claude-code@macbook', 'run_update', { id: runId, nonce: 'nonce-started', launch: true });
   await as('claude-code@macbook', 'run_update', { id: runId, tail: 'working' });
   expect(await claim(as, runId, 'nonce-started')).toEqual({ won: false, status: 'running' });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({
@@ -334,24 +323,71 @@ test('a claim sent again with its nonce after the runner has reported wins nothi
   });
 });
 
-test('a claim with no nonce, from a runner from before nonces, is won once as before', async () => {
-  const { t, owner, workspaceId, as } = await paired();
-  await as('claude-code@macbook', 'checkin', {});
-  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
-  const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'From an old runner' });
-  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'old' })).toMatchObject({ won: true });
-  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'old' })).toEqual({ won: false, status: 'running' });
-  const row = await t.run((ctx) => ctx.db.get('runs', runId));
-  expect(row).toMatchObject({ status: 'running' });
-  expect(row!.claimNonceHash).toBeUndefined();
+test('an installed kit can receive Update and report old claims but cannot claim new work (KOB-403)', async () => {
+  const { t, owner, workspaceId, as } = await paired(false);
+  const agent = 'claude-code@macbook';
+  const poll = () => as(agent, 'runner_poll', { device: 'macbook', agents: [agent], kit: 'old' });
+  await poll();
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === agent)!.member._id;
+  const id = await owner.action(api.runs.start, { agentId: host, prompt: 'Keep this queued' });
+  expect(await poll()).toMatchObject({ runs: [] });
+  const reason = 'Update this device’s kit to start runs.';
+  expect(await as(agent, 'run_claim', { id, device: 'macbook', runner: 'old' }))
+    .toEqual({ won: false, status: 'queued', reason });
+  expect(await as(agent, 'run_claim', { id, device: 'macbook', runner: 'old', nonce: 'legacy-nonce' }))
+    .toEqual({ won: false, status: 'queued', reason });
+  const queued = await t.run((ctx) => ctx.db.get('runs', id));
+  expect(queued?.status).toBe('queued');
+  expect(queued?.claimNonceHash).toBeUndefined();
+  expect((await owner.query(api.members.list, { workspaceId })).find((m) => m.member._id === host)?.status?.doing)
+    .toBe('Update this device’s kit to start runs.');
+  await owner.mutation(api.agents.requestKitUpdate, { memberId: host });
+  expect(await poll()).toMatchObject({ runs: [], update: expect.any(Number) });
+  const deviceKeyId = (await owner.query(api.keys.list, { workspaceId }))[0]._id;
+  await t.run((ctx) => ctx.db.patch('runs', id, { status: 'running', deviceKeyId, unstarted: true }));
+  expect(await as(agent, 'run_update', { id })).toEqual({ status: 'running', acted: true });
+  expect(await as(agent, 'run_update', { id, status: 'done' })).toEqual({ status: 'done' });
 });
 
-test('a claim the runner never reported on goes back to the queue after 30 minutes, even a foreign one whose release secret was lost (AG-8)', async () => {
+test('a quiet owner run stays held after six hours and appears for signed-in release (KOB-403)', async () => {
+  const { t, owner, workspaceId, as } = await paired(false);
+  const agent = 'claude-code@macbook';
+  const poll = () => as(agent, 'runner_poll', { device: 'macbook', agents: [agent], authorize: true });
+  await poll();
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === agent)!.member._id;
+  const id = await owner.action(api.runs.start, { agentId: host, prompt: 'Keep this held' });
+  const nonce = 'owner-launch';
+  expect(await as(agent, 'run_claim', { id, device: 'macbook', authorize: true, nonce })).toMatchObject({ won: true });
+  expect(await as(agent, 'run_update', { id, nonce, launch: true })).toEqual({ launched: true });
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 7 * 60 * 60_000);
+  await poll();
+  expect(await owner.query(api.runLimits.devices, { workspaceId })).toMatchObject([
+    { held: { runs: [{ runId: id, foreign: false, quiet: true, status: 'running' }] } },
+  ]);
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toBeUndefined();
+  await owner.mutation(api.runs.cancel, { runId: id });
+  const ownerId = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.kind === 'human')!.member._id;
+  const keyId = (await owner.query(api.keys.list, { workspaceId }))[0]._id;
+  const ended = await t.run((ctx) => ctx.db.insert('runs', {
+    workspaceId, agentId: host, requestedBy: ownerId, deviceKeyId: keyId, heldOn: keyId,
+    prompt: 'Old marker', status: 'done', endedAt: Date.now(), expiresAt: Date.now(),
+  }));
+  expect(await owner.mutation(api.runs.releaseDevice, { keyId })).toBe(1);
+  const unmarked = await t.run((ctx) => ctx.db.get('runs', ended));
+  expect(unmarked?.heldOn).toBeUndefined();
+  expect(unmarked?.releasedAt).toBeUndefined();
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+});
+
+test('a claim without launch authorisation goes back to the queue after 30 minutes, including its foreign hold', async () => {
   const { t, as, scout, priya } = await movable();
   const t0 = Date.now();
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
   const foreign = await priya.action(api.runs.start, { agentId: scout, prompt: 'Priya asks' });
-  expect(await claim(as, foreign, 'nonce-lost')).toMatchObject({ won: true, release: expect.any(String) });
+  const claimWith = (nonce: string) => as('claude-code@macbook', 'run_claim', {
+    id: foreign, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce, authorize: true,
+  });
+  expect(await claimWith('nonce-lost')).toMatchObject({ won: true, release: expect.any(String) });
   // Twenty-nine minutes of silence is not enough: the runner may still be starting it.
   spy.mockReturnValue(t0 + 29 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
@@ -361,8 +397,12 @@ test('a claim the runner never reported on goes back to the queue after 30 minut
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   const back = await t.run((ctx) => ctx.db.get('runs', foreign));
   expect(back).toMatchObject({ status: 'queued' });
-  for (const k of ['heldOn', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
-  expect(await claim(as, foreign, 'nonce-again')).toMatchObject({ won: true });
+  expect(back?.deviceKeyId).toEqual(expect.any(String));
+  for (const k of ['heldOn', 'launchState', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
+  expect(await claimWith('nonce-again')).toMatchObject({ won: true });
+  await expect(as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-lost', launch: true })).rejects.toThrow(/No such run/);
+  await expect(as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-lost', status: 'failed' })).rejects.toThrow(/No such run/);
+  expect(await as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-again', launch: true })).toEqual({ launched: true });
 });
 
 test('a requeued run keeps its device and can be ended by revoking its key', async () => {
@@ -387,6 +427,7 @@ test('a claim the runner has reported on is never released by the sweep (AG-8)',
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
   const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Quiet task' });
   await claim(as, runId, 'nonce-quiet');
+  await as('claude-code@macbook', 'run_update', { id: runId, nonce: 'nonce-quiet', launch: true });
   spy.mockReturnValue(t0 + 60_000);
   await as('claude-code@macbook', 'run_update', { id: runId, tail: 'still working' });
   spy.mockReturnValue(t0 + 31 * 60_000);
@@ -403,7 +444,7 @@ test('a cancelled claim the runner never started is ended after 30 minutes, not 
   const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'Cancelled before it started' });
   const t0 = Date.now();
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
-  expect(await claim(as, runId, 'nonce-cancel')).toMatchObject({ won: true });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce: 'nonce-cancel', authorize: true })).toMatchObject({ won: true });
   await owner.mutation(api.runs.cancel, { runId });
   spy.mockReturnValue(t0 + 31 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
@@ -471,4 +512,103 @@ test('a claim of a run that has become hidden returns the missing-run response',
   await desktop('runner_poll', { device: 'desktop', agents: ['claude-code@desktop'] });
   expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'failed' });
   await expect(claim(id)).rejects.toThrow('No such run');
+});
+
+test('an authorised run and a legacy claim are held through silence on the device (KOB-403)', async () => {
+  const { t, as, scout, priya, keyOf } = await movable();
+  const t0 = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+  const authorized = await priya.action(api.runs.start, { agentId: scout, prompt: 'Authorised run' });
+  const legacy = await priya.action(api.runs.start, { agentId: scout, prompt: 'Legacy claim' });
+  const args = { id: authorized, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce: 'nonce-intent', authorize: true };
+  expect(await as('claude-code@macbook', 'run_claim', args)).toMatchObject({ won: true });
+  expect(await as('claude-code@macbook', 'run_update', { id: authorized, nonce: args.nonce, launch: true })).toEqual({ launched: true });
+  expect(await as('claude-code@macbook', 'run_update', { id: authorized, nonce: args.nonce, launch: true })).toEqual({ launched: false });
+  expect(await as('claude-code@macbook', 'run_claim', args)).toEqual({ won: false, status: 'running' });
+  // A legacy record could have been written before this backend was deployed.
+  const deviceKeyId = keyOf('MacBook');
+  await t.run((ctx) => ctx.db.patch('runs', legacy, {
+    status: 'running', unstarted: true, startedAt: t0, deviceKeyId, heldOn: deviceKeyId, foreignHold: true,
+  }));
+  spy.mockReturnValue(t0 + 31 * 60_000);
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  expect(await t.run((ctx) => ctx.db.get('runs', authorized))).toMatchObject({ status: 'running', launchState: 'authorized', heldOn: expect.anything() });
+  expect(await t.run((ctx) => ctx.db.get('runs', legacy))).toMatchObject({ status: 'running', heldOn: expect.anything() });
+});
+
+
+test('a restart can report an authorised hold without overwriting the run tail or releasing it (KOB-416)', async () => {
+  const { t, as, scout, priya } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Recover this run' });
+  const invoke = (action: string, args: object = {}) => as('claude-code@macbook', action, { id, nonce: 'recovery', ...args });
+  const claim = await invoke('run_claim', { device: 'macbook', runner: 'r1', hold: true, levels: true, authorize: true }) as { release: string };
+  expect(claim.release).toEqual(expect.any(String));
+  const notice = 'The runner restarted while work may still be active.';
+  expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: false });
+  expect(await invoke('run_update', { launch: true })).toEqual({ launched: true });
+  await invoke('run_update', { tail: 'work so far' });
+  for (let i = 0; i < 2; i++) expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: true });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({
+    status: 'running', tail: `work so far
+${notice}`, heldOn: expect.anything(),
+  });
+  await invoke('run_update', { status: 'done', release: claim.release, tail: 'all done' });
+  expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: false });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'done', tail: 'all done' });
+});
+
+test('an unverified owner cleanup ends the run but holds it for signed-in release (KOB-404)', async () => {
+  const { t, as, scout, owner, workspaceId } = await movable();
+  const id = await owner.action(api.runs.start, { agentId: scout, prompt: 'Keep the hold after End' });
+  const nonce = 'unverified-cleanup';
+  const invoke = (action: string, args: object = {}) => as('claude-code@macbook', action, { id, nonce, ...args });
+  expect(await invoke('run_claim', { device: 'macbook', authorize: true })).toMatchObject({ won: true });
+  expect(await invoke('run_update', { launch: true })).toEqual({ launched: true });
+  const report = { status: 'failed', tail: 'Could not verify that every process stopped. The run is held.' };
+  expect(await invoke('run_update', { ...report, retain: true })).toEqual({ status: 'failed' });
+  await invoke('run_update', report); // A replay cannot let go of a retained run.
+  const row = await t.run((ctx) => ctx.db.get('runs', id));
+  expect(row).toMatchObject({ status: 'failed', endedAt: expect.any(Number), tail: report.tail, retained: true });
+  expect(row?.releasedAt).toBeUndefined();
+  expect((await owner.query(api.runLimits.devices, { workspaceId })).flatMap((d) => d.held?.runs ?? []))
+    .toMatchObject([{ runId: id, foreign: false }]);
+  await owner.mutation(api.runs.release, { runId: id });
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+});
+
+test('an old claim remains visible for signed-in release after revocation and re-pairing (KOB-434)', async () => {
+  const { t, as, scout, owner, priya, workspaceId, keyOf } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Hold across pairing' });
+  const nonce = 'old-device-claim';
+  const first = await claim(as, id, nonce);
+  expect(await as('claude-code@macbook', 'run_update', { id, nonce, launch: true })).toEqual({ launched: true });
+  const keyId = keyOf('MacBook');
+  await owner.mutation(api.keys.revoke, { keyId });
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'MacBook' });
+  const replacement = await t.mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] });
+  if (!replacement.ok) throw new Error(replacement.error);
+  const args = { id, nonce, status: 'done', release: first.release };
+  await expect(t.mutation(internal.agentApi.call, {
+    tokenHash: await sha256(replacement.key), agent: 'claude-code@macbook', action: 'run_update', args,
+  })).rejects.toThrow(/No such run/);
+  const device = (await owner.query(api.runLimits.devices, { workspaceId })).find((row) => row.keyId === keyId);
+  expect(device).toMatchObject({ revoked: true, held: { runs: [{ runId: id, foreign: true }] } });
+  expect((await priya.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+  await owner.mutation(api.runs.release, { runId: id });
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+  expect((await owner.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+});
+
+test('a cancellation committed before the permit settles the pending claim immediately (KOB-508)', async () => {
+  const { t, as, scout, priya, owner } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Cancel before the permit' });
+  const nonce = 'before-permit';
+  expect(await claim(as, id, nonce)).toMatchObject({ won: true, release: expect.any(String) });
+  await owner.mutation(api.runs.cancel, { runId: id });
+  for (let request = 0; request < 2; request++) {
+    expect(await as('claude-code@macbook', 'run_update', { id, nonce, launch: true })).toEqual({ launched: false, cancelled: true });
+  }
+  const row = await t.run((ctx) => ctx.db.get('runs', id));
+  expect(row).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
+  expect(row?.heldOn).toBeUndefined();
 });

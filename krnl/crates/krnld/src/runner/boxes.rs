@@ -1,9 +1,13 @@
 //! The process group or systemd scope that belongs to a run.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -13,6 +17,7 @@ use super::cwd::scratch_name;
 use super::plan::Plan;
 use super::Run;
 use crate::protocol::Signal;
+use crate::session::Session;
 
 // TS: atlas-runner.mjs KILL_GRACE_MS
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(10);
@@ -138,12 +143,35 @@ pub fn scopes_work() -> bool {
     })
 }
 
+// TS: atlas-runner.mjs recoverLaunches
+pub(super) async fn scope_status(unit: &str) -> String {
+    let args = ["--user".into(), "is-active".into(), unit.into()];
+    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await.out
+}
+
+// TS: atlas-runner.mjs cleanupGone
+pub(super) async fn cleanup_gone(scope: Option<&str>, container: Option<&str>) -> bool {
+    let Some(unit) = scope.filter(|_| container.is_none_or(|kind| kind == "scope")) else {
+        return false;
+    };
+    let state = scope_status(unit).await;
+    if state != "active" {
+        return state == "inactive";
+    }
+    let args = ["--user".into(), "stop".into(), unit.into()];
+    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
+    scope_status(unit).await == "inactive"
+}
+
 pub(super) struct RunBox {
     pub file: String,
     pub args: Vec<String>,
     pub what: String,
     unit: Option<String>,
-    pgid: AtomicI32,
+    pgid: i32,
+    leader: Option<Arc<Session>>,
+    #[cfg(target_os = "linux")]
+    owned: Mutex<HashMap<i32, OwnedFd>>,
     /// Seen with nothing left in it. No process can join a session or a group that has none,
     /// so it stays empty, and its ids may be handed out again: nothing is signalled after this.
     gone: AtomicBool,
@@ -151,9 +179,9 @@ pub(super) struct RunBox {
 }
 
 // TS: atlas-runner.mjs boxFor
-pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox {
+pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
     if scopes {
-        let unit = format!("atlas-run-{}{suffix}.scope", scratch_name(&run.id));
+        let unit = format!("atlas-run-{}.scope", scratch_name(&run.id));
         let mut args = vec![
             "--user".into(),
             "--scope".into(),
@@ -169,7 +197,10 @@ pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox
             args,
             what: unit.clone(),
             unit: Some(unit),
-            pgid: AtomicI32::new(0),
+            pgid: 0,
+            leader: None,
+            #[cfg(target_os = "linux")]
+            owned: Mutex::new(HashMap::new()),
             gone: AtomicBool::new(false),
             signals: Mutex::new(Vec::new()),
         };
@@ -179,23 +210,29 @@ pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox
         args: p.args.clone(),
         what: if cfg!(windows) { "its process" } else { "its process group" }.into(),
         unit: None,
-        pgid: AtomicI32::new(0),
+        pgid: 0,
+        leader: None,
+        #[cfg(target_os = "linux")]
+        owned: Mutex::new(HashMap::new()),
         gone: AtomicBool::new(false),
         signals: Mutex::new(Vec::new()),
     }
 }
 
 impl RunBox {
-    pub(super) fn set_pid(&self, pid: Option<u32>) {
-        self.pgid.store(pid.map_or(0, |p| p as i32), Ordering::SeqCst);
+    pub(super) fn set_leader(&mut self, leader: Arc<Session>) {
+        self.pgid = leader.view().pid.map_or(0, |pid| pid as i32);
+        self.leader = Some(leader);
+    }
+
+    pub(super) fn scope(&self) -> Option<&str> {
+        self.unit.as_deref()
     }
 
     // TS: atlas-runner.mjs boxFor.alive
     pub(super) async fn alive(&self) -> bool {
         if let Some(unit) = &self.unit {
-            let args = ["--user".into(), "is-active".into(), unit.clone()];
-            let result = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
-            return !matches!(result.out.as_str(), "inactive" | "failed");
+            return scope_status(unit).await != "inactive";
         }
         if cfg!(windows) {
             return false;
@@ -203,18 +240,7 @@ impl RunBox {
         if self.gone.load(Ordering::SeqCst) {
             return false;
         }
-        let group = self.pgid.load(Ordering::SeqCst);
-        if group <= 0 {
-            return true;
-        }
-        // A look at every process is not one moment: one that forks and exits while the look
-        // goes by can leave its child unseen. So it is gone only when two looks, a moment
-        // apart, find nothing, and a look that could not be finished finds something.
-        if !nothing_left(group) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if !nothing_left(group) {
+        if !group_gone(self.pgid).await {
             return true;
         }
         self.gone.store(true, Ordering::SeqCst);
@@ -222,13 +248,13 @@ impl RunBox {
     }
 
     // TS: atlas-runner.mjs boxFor.signal
-    pub(super) fn signal(&self, sig: Signal) {
-        let (name, number) = match sig {
-            Signal::Interrupt => ("SIGINT", libc::SIGINT),
-            Signal::Terminate => ("SIGTERM", libc::SIGTERM),
-            Signal::Kill => ("SIGKILL", libc::SIGKILL),
-        };
+    pub(super) fn signal(&self, sig: Signal) -> bool {
         if let Some(unit) = &self.unit {
+            let name = match sig {
+                Signal::Interrupt => "SIGINT",
+                Signal::Terminate => "SIGTERM",
+                Signal::Kill => "SIGKILL",
+            };
             let args = vec!["--user".into(), "kill".into(), format!("--signal={name}"), unit.clone()];
             let task = tokio::spawn(async move {
                 let _ = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
@@ -236,18 +262,49 @@ impl RunBox {
             let mut signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
             signals.retain(|t| !t.is_finished());
             signals.push(task);
-        } else if !cfg!(windows) {
-            let group = self.pgid.load(Ordering::SeqCst);
-            if group > 0 && !self.gone.load(Ordering::SeqCst) {
-                // TS has this window too: a group id handed out again could be signalled. The session's own signal never has it.
-                // SAFETY: a negative, non-zero pid addresses only that process group.
-                unsafe { libc::kill(-group, number) };
-                for other in session_groups(group).into_iter().filter(|g| *g != group) {
-                    // SAFETY: as above, for a group inside the run's terminal session.
-                    unsafe { libc::kill(-other, number) };
-                }
-            }
+            return true;
         }
+        // Session guards its group under the lock the wait thread clears before reaping the leader.
+        !self.gone.load(Ordering::SeqCst) && self.leader.as_ref().is_some_and(|leader| self.signal_session(leader, sig))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn signal_session(&self, leader: &Session, sig: Signal) -> bool {
+        leader.signal(sig).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_session(&self, leader: &Session, sig: Signal) -> bool {
+        let number = match sig {
+            Signal::Interrupt => return leader.signal(sig).is_ok(),
+            Signal::Terminate => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
+        if leader
+            .with_process_group(|sid| {
+                let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+                for pid in session_members(sid).unwrap_or_default() {
+                    let Some((handle, group)) = session_process(pid, sid) else { continue };
+                    if group != sid {
+                        pidfd_signal(&handle, number);
+                    }
+                    owned.insert(pid, handle);
+                }
+                // SAFETY: the terminal's wait lock pins this ID until the signal has been sent.
+                unsafe { libc::kill(-sid, number) };
+            })
+            .is_some()
+        {
+            return true;
+        }
+        // Once the leader is reaped, only the handles bound to processes during its
+        // lifetime can be signalled. None can refer to a process that reused a PID.
+        let owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut signalled = false;
+        for handle in owned.values() {
+            signalled |= pidfd_signal(handle, number);
+        }
+        signalled
     }
 
     pub(super) async fn finish(&self) {
@@ -262,7 +319,46 @@ impl RunBox {
 // A run starts a terminal session of its own, which its process leads, so the session's id is that
 // process's id, as is the group's. A pipe's child (TS) keeps everything it starts in its group, but
 // in a terminal an interactive shell puts each job in a group of its own; those jobs are still in
-// the session, so a run is tracked and signalled by its session as well as its group.
+// the session, so liveness checks account for the whole session.
+
+#[cfg(target_os = "linux")]
+fn session_process(pid: i32, sid: i32) -> Option<(OwnedFd, i32)> {
+    // SAFETY: pidfd_open takes a process ID and flags. The descriptor it returns is ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: a successful pidfd_open returned a new descriptor.
+    let handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    // SAFETY: getsid and getpgid only query the given pid. Check membership after opening
+    // the handle, which can never refer to a later process that reuses the pid.
+    let group = unsafe {
+        if libc::getsid(pid) == sid {
+            libc::getpgid(pid)
+        } else {
+            -1
+        }
+    };
+    (group > 0).then_some((handle, group))
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_signal(handle: &OwnedFd, number: i32) -> bool {
+    // SAFETY: the fd is a live descriptor from pidfd_open. A null siginfo is allowed.
+    unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, handle.as_raw_fd(), number, std::ptr::null::<libc::siginfo_t>(), 0)
+            == 0
+    }
+}
+
+/// Two scans reduce the chance of missing a fork while looking through the process list.
+async fn group_gone(group: i32) -> bool {
+    if group <= 0 || !nothing_left(group) {
+        return false;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    nothing_left(group)
+}
 
 /// Whether group `group` and the session it leads are both empty, as far as one look can tell.
 fn nothing_left(group: i32) -> bool {
@@ -285,20 +381,6 @@ fn session_members(sid: i32) -> Option<Vec<i32>> {
         }
     }
     Some(members)
-}
-
-/// The process groups in session `sid` that a look finds.
-fn session_groups(sid: i32) -> Vec<i32> {
-    let mut groups: Vec<i32> = session_members(sid)
-        .unwrap_or_default()
-        .into_iter()
-        // SAFETY: getpgid(2) reads no memory of ours.
-        .map(|pid| unsafe { libc::getpgid(pid) })
-        .filter(|g| *g > 0)
-        .collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups
 }
 
 #[cfg(target_os = "linux")]
@@ -350,8 +432,11 @@ pub(super) async fn reap(processes: &RunBox, left_grace: Duration) -> bool {
         }
         let Some(signal) = signal else { break };
         let name = if signal == Signal::Terminate { "SIGTERM" } else { "SIGKILL" };
+        if !processes.signal(signal) {
+            tracing::info!("ownership of {} could not be verified", processes.what);
+            break;
+        }
         tracing::info!("stopping what is left in {} ({name})", processes.what);
-        processes.signal(signal);
     }
     !processes.alive().await
 }

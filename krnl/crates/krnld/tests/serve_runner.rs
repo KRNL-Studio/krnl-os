@@ -12,6 +12,7 @@
 //! person runs once by hand; CI has neither CLI signed in.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -160,7 +161,7 @@ impl Krnld {
         Krnld::start_with(root, home, args, &[])
     }
 
-    fn start_with(root: &Path, home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Krnld {
+    fn start_with(root: &Path, home: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Krnld {
         let dir = root.join("krnld");
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_krnld"));
         cmd.arg("serve").arg("--dir").arg(&dir).args(args);
@@ -267,7 +268,8 @@ async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_th
     let started = t.0.join("started");
     let agent = format!("touch {}; exec sleep 120", started.display());
     let cfg = config(&t.0.join("kit"), &core, "lab", json!({ "fake": { "cmd": ["/bin/sh", "-c", agent] } }));
-    let mut krnld = Krnld::start(&t.0, &home, &["--runner", "--config", cfg.to_str().unwrap()]);
+    let args = ["--runner", "--config", cfg.to_str().unwrap()];
+    let mut krnld = Krnld::start_with(&t.0, &home, &args, &[("ATLAS_RUNNER_SCOPE", OsStr::new("0"))]);
     let agent_id = core.agent_of("lab").await;
     let run_id = core.call("action", "runs:start", json!({ "agentId": agent_id, "prompt": "wait" })).await;
     let run_id = run_id.as_str().unwrap_or_else(|| run_id["runId"].as_str().unwrap()).to_owned();
@@ -298,7 +300,13 @@ async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_th
     }
     let kept: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
     assert_eq!(kept["report"]["status"], "failed", "{kept}");
-    assert_eq!(kept["report"]["tail"], "[atlas-runner] runner stopped", "{kept}");
+    assert_eq!(kept["report"]["retain"], true, "{kept}");
+    assert!(kept["report"].get("release").is_none(), "{kept}");
+    assert_eq!(
+        kept["report"]["tail"],
+        "[atlas-runner] runner stopped\n[atlas-runner] could not verify that every process stopped. The run is held.",
+        "{kept}"
+    );
     // krnld itself goes on serving terminals.
     assert!(krnld.child.try_wait().unwrap().is_none(), "krnld exited");
     krnld.sessions().await;
@@ -358,7 +366,7 @@ async fn real_agent_in_a_terminal() {
     // on this test's config, never ~/.atlas/agent.json.
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     let args = ["--runner", "--config", cfg.to_str().unwrap()];
-    let mut krnld = Krnld::start_with(&t.0, &home, &args, &[("ATLAS_CONFIG", cfg.as_path())]);
+    let mut krnld = Krnld::start_with(&t.0, &home, &args, &[("ATLAS_CONFIG", cfg.as_os_str())]);
     let agent_id = core.agent_of("lab").await;
     let prompt = "Reply with exactly the words: krnld runner check ok. Do not use any tools.";
     let run_id = core.call("action", "runs:start", json!({ "agentId": agent_id, "prompt": prompt })).await;

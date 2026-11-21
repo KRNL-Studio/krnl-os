@@ -235,7 +235,7 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         "folder": folder_path(ac.folders()?.as_ref(), folder.as_ref().map(|f| str_of(f, "_id"))) })))
 }
 
-// TS: hub/convex/agentApi.ts:3054 (doc_update)
+// TS: hub/convex/agentApi.ts:3055 (doc_update)
 pub(super) fn doc_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, w, me, a, false)?;
     // A database row's page names its row, which takes a longer title than a page does.

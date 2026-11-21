@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { mutation, query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, currentMembers, fail, foreignRun, heardAt, heldRuns, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { assertCan, currentMembers, deviceReleaseRuns, fail, foreignRun, heardAt, RUNS_READ, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
@@ -56,21 +56,19 @@ const heldOut = v.object({
   })),
 });
 
-/** Someone else's runs held on the device, and any whose runner has gone quiet: why the device is narrowed. */
+/** The runs the owner can release, including their own. */
 async function heldOn(ctx: QueryCtx, key: Doc<'apiKeys'>) {
-  const rows = await heldRuns(ctx, key._id);
-  if (!rows) return { unreadable: true, runs: [] };
+  const rows = await deviceReleaseRuns(ctx, key._id, RUNS_READ);
   const now = Date.now();
   const runs = [];
   for (const r of rows) {
     const quiet = heardAt(r) < now - STALE_RUN_MS;
     const foreign = foreignRun(r, key);
-    if (!foreign && !quiet) continue;
     const agent = await ctx.db.get('members', r.agentId);
     const by = await ctx.db.get('members', r.starterId ?? r.requestedBy);
     runs.push({ runId: r._id, agent: agent?.name ?? 'agent', startedBy: by?.name ?? 'someone', status: r.status, startedAt: r.startedAt, heardAt: heardAt(r), foreign, quiet });
   }
-  return { unreadable: false, runs };
+  return { unreadable: rows.length === RUNS_READ, runs };
 }
 
 /** A device's settings as its owner edits them: every allowed person with a level, those allowed before levels at edit. */
@@ -87,7 +85,7 @@ export const devices = query({
   args: { workspaceId: v.id('workspaces'), refreshAt: v.optional(v.number()) },
   returns: v.array(v.object({
     keyId: v.id('apiKeys'), label: v.string(), ownerId: v.id('members'), ownerName: v.string(),
-    settings: v.optional(runSettings), access: accessOut,
+    settings: v.optional(runSettings), access: accessOut, revoked: v.optional(v.boolean()),
     usage: v.array(v.object({ memberId: v.id('members'), access: accessOut })),
     // For the owner only: the runs this device is held to that matter to them (lib/access.ts heldRuns).
     held: v.optional(heldOut),
@@ -106,15 +104,21 @@ export const devices = query({
       for await (const agent of keyAgents(ctx, key._id, workspaceId)) if (await sees(agent)) return true;
       return false;
     };
-    // Revoked keys, and keys whose owner has gone, are passed over without using up the 200.
+    // Only the owner sees a disconnected key, and only while a run still holds it.
     const owners = new Map<string, Doc<'members'>>();
+    const disconnected = new Map<string, Awaited<ReturnType<typeof heldOn>>>();
     const { rows: keys } = await takeVisible(
-      ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).filter((q) => q.eq(q.field('revoked'), false)),
+      ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).filter((q) => q.or(q.eq(q.field('revoked'), false), q.eq(q.field('createdBy'), me._id))),
       200,
       async (key) => {
         const owner = await ctx.db.get('members', key.createdBy);
         if (!owner || owner.removed || owner.kind !== 'human' || owner.workspaceId !== workspaceId) return false;
-        if (!(await hostsSeen(key))) return false;
+        if (key.revoked) {
+          if (owner._id !== me._id) return false;
+          const held = await heldOn(ctx, key);
+          if (!held.runs.length) return false;
+          disconnected.set(key._id, held);
+        } else if (!(await hostsSeen(key))) return false;
         owners.set(key._id, owner);
         return true;
       },
@@ -123,6 +127,13 @@ export const devices = query({
     for (const key of keys) {
       const owner = owners.get(key._id)!;
       const own = owner._id === me._id;
+      const held = disconnected.get(key._id);
+      if (held) {
+        out.push({ keyId: key._id, label: key.label, ownerId: owner._id, ownerName: owner.name,
+          access: { ...(await deviceAccess(ctx, key, owner, me)), allowed: false, reason: 'This device was disconnected.' },
+          usage: [], revoked: true, held });
+        continue;
+      }
       const usage = [];
       if (own) {
         for (const id of new Set([owner._id, ...(key.runSettings?.allowed ?? [])])) {

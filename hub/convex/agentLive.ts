@@ -8,7 +8,7 @@ import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { existingAgent, feedMessages, fitsDevice, stillVisible } from './agentApi';
 import { sha256 } from './keys';
-import { access, fail, foldersOf, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
+import { access, fail, foldersOf, keyAgents, namedRunnerAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
 import { movedRunRefusal, startersLive } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
 import { mayPush } from './lib/sessionRoute';
@@ -35,7 +35,7 @@ export const feed = query({
  *  when someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the
  *  runner then calls runner_poll to fetch and claim them. */
 export const runnerWatch = query({
-  args: { token: v.string(), agent: v.string(), device: v.string() },
+  args: { token: v.string(), agent: v.string(), device: v.string(), agents: v.optional(v.array(v.string())) },
   returns: v.object({
     queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })),
     cancelled: v.array(v.id('runs')),
@@ -44,14 +44,14 @@ export const runnerWatch = query({
   handler: async (ctx, a) => {
     // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
     const { key, me } = await liveAgent(ctx, a.token, a.agent, true);
-    return await runnerWork(ctx, key, me, a.device);
+    return await runnerWork(ctx, key, me, a.device, a.agents);
   },
 });
 
 /** What runnerWatch returns, exported so tests can measure it. */
-export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
-    // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
-    const { rows: agents } = await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt);
+export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string, names?: string[]) {
+    // Older kits omit the host list. Their watch still uses the device-wide window.
+    const agents = names ? await watchedAgents(ctx, key, names) : (await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt)).rows;
     // Like runner_poll, skip expired runs and runs that fail its visibility or moved-device checks.
     // Runs skipped by these checks do not use up the 20.
     const now = Date.now();
@@ -126,3 +126,12 @@ export const sessionPush = query({
     }));
   },
 });
+
+async function watchedAgents(ctx: QueryCtx, key: Doc<'apiKeys'>, names: string[]) {
+  const agents = [];
+  for (const name of names.slice(0, 20)) {
+    const { me: host } = await existingAgent(ctx, key.tokenHash, name, true);
+    if (host && !host.archivedAt) agents.push(host, ...await namedRunnerAgents(ctx, key, host));
+  }
+  return agents;
+}

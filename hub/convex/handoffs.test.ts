@@ -9,7 +9,7 @@ import { setup, signIn } from '../tests/setup';
 /* Agents handing work to each other. Rohit owns the workspace and the MacBook, whose runner hosts
    lead, scout, codex and claude-code. Sam is a member who owns a device of his own. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

@@ -31,8 +31,10 @@ mod claims;
 mod config;
 mod cwd;
 mod cycle;
+mod exec;
 mod js;
 mod launch;
+mod launches;
 mod live;
 mod outbox;
 mod plan;
@@ -42,6 +44,7 @@ mod tools;
 pub use api::{ApiError, Hub};
 pub use boxes::scopes_work;
 pub use config::{config_path, load_config, Config, Preset};
+pub use exec::exec_target;
 pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
 pub use live::Live;
 
@@ -89,6 +92,16 @@ pub struct Claim {
     pub level: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(skip)]
+    pub nonce: Option<String>,
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Claim {
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+    }
 }
 
 /// TS: POLL_MS, IDLE_POLL_MS and CLAIM_RETRY_MS, with their environment overrides.
@@ -127,7 +140,7 @@ struct State {
     /// TS: active, runId -> entry.
     active: HashMap<String, Arc<dyn Active>>,
     /// TS: starting, runs being claimed or started that are not in `active` yet.
-    starting: usize,
+    starting: HashMap<String, Arc<AtomicBool>>,
     /// Runs claimed and handed to the launcher whose last report has not gone yet: those in
     /// `active`, and those refused or ended whose report is still being sent (TS: `reporting`).
     launched: usize,
@@ -136,7 +149,7 @@ struct State {
 impl State {
     /// TS: `active.size + starting + reporting`, the work `once` and shutdown wait for.
     fn busy(&self) -> usize {
-        self.starting + self.launched
+        self.starting.len() + self.launched
     }
 }
 
@@ -246,7 +259,7 @@ impl Runner {
 
 /// Where the runner keeps its own state for one config: `.<config's name>.krnld/` beside it, so
 /// two configs in one folder (one for each of two hubs) keep theirs apart, and no file can be
-/// both the config and the runner's state. It holds `claims.json`, `scratch.json` and `reports/`.
+/// both the config and the runner's state. It holds claims, scratch records, reports and launches.
 fn state_path(cfg: &Config) -> PathBuf {
     let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = cfg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -282,7 +295,7 @@ fn state_dir(cfg: &Config, make: bool) -> Option<PathBuf> {
 
 /// Writes a file only this account can read, whole or not at all: through a new file of a name
 /// no one else can have made first (so not through a link someone put there), then renamed.
-fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

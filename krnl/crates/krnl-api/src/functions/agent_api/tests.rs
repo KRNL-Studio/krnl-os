@@ -139,8 +139,30 @@ impl World {
         )
     }
 
-    /// `internal.agentApi.call`.
-    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
+    /// `internal.agentApi.call` from a current runner. Protocol tests can send exact wire arguments.
+    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, mut args: Value) -> AppResult<Value> {
+        if let Some(fields) = args.as_object_mut() {
+            if matches!(action, "runner_poll" | "run_claim") {
+                fields.entry("authorize").or_insert(json!(true));
+            }
+            if let Some(id) = fields.get("id").and_then(Value::as_str) {
+                let needs_nonce = action == "run_claim"
+                    || (action == "run_update"
+                        && self
+                            .app
+                            .store
+                            .read(|r| r.get(Table::Runs, id))?
+                            .is_some_and(|row| row.contains_key("launchState")));
+                if needs_nonce {
+                    let nonce = format!("test-runner:{id}");
+                    fields.entry("nonce").or_insert(json!(nonce));
+                }
+            }
+        }
+        self.call_wire(token_hash, agent, action, args)
+    }
+
+    pub(crate) fn call_wire(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
         let call = Call { token_hash, agent, action, args: &args, session: None };

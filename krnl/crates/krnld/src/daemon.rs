@@ -19,7 +19,7 @@ use crate::protocol::{
     event, read_frame, refusal, reply, write_frame, Agent, Begin, Code, Exit, Frame, Kind, Machine, Mode, ProtoError,
     ReadError, Request, SessionView, Spawn, State, Viewer, VERSION,
 };
-use crate::session::{now_ms, Attachment, Command, Event, Session};
+use crate::session::{now_ms, Attachment, Command, EndHook, Event, Session};
 
 /// Ended sessions, with their output, are kept this long.
 const KEEP_ENDED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -163,6 +163,15 @@ impl Daemon {
     /// Starts a session. When `cmd` has a key a kept session already has, it starts nothing and
     /// returns that session, so a viewer that lost the reply can safely ask again.
     pub fn spawn(&self, cmd: Command) -> Result<Arc<Session>, ProtoError> {
+        self.spawn_with_end(cmd, None, None)
+    }
+
+    pub(crate) fn spawn_with_end(
+        &self,
+        cmd: Command,
+        on_end: Option<EndHook>,
+        confirm: Option<&dyn Fn() -> anyhow::Result<()>>,
+    ) -> Result<Arc<Session>, ProtoError> {
         let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = &cmd.key {
             if let Some(s) = self.sessions().values().find(|s| s.view().key.as_ref() == Some(key)) {
@@ -173,8 +182,15 @@ impl Daemon {
             return Err(ProtoError::new(Code::Busy, "This krnld is being replaced; try again in a moment."));
         }
         let id = format!("s_{}", uuid::Uuid::now_v7().simple());
-        let session = Session::spawn(id.clone(), self.sessions_dir.join(&id), cmd, self.changes.clone())
-            .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
+        let session = Session::spawn_with_end(
+            id.clone(),
+            self.sessions_dir.join(&id),
+            cmd,
+            self.changes.clone(),
+            on_end,
+            confirm,
+        )
+        .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
         self.sessions().insert(id, session.clone());
         Ok(session)
     }

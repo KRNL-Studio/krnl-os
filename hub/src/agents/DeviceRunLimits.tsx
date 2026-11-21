@@ -32,6 +32,7 @@ function usageText(a: Device['access']) {
 
 export function DeviceRunLimits({ device, members }: { device: Device; members: Member[] }) {
   const w = useWorkspace();
+  if (device.revoked) return <HeldRuns device={device} />;
   if (!device.settings) {
     return <div className="px-3 pb-3 text-xs text-muted-foreground">
       <p>Owned by {device.ownerName} · {usageText(device.access)} in the last 24 hours</p>
@@ -46,7 +47,7 @@ export function DeviceRunLimits({ device, members }: { device: Device; members: 
 
 const RELEASE_WARNING = 'Only release if no run is still going on this device. Releasing tells KRNL OS that nothing this run started is left running there, and lifts the limits it puts on the device.';
 
-/** Why the device is narrowed: someone else's runs it is held to, and runs whose runner has gone quiet. */
+/** Runs the device owner can release. */
 function HeldRuns({ device }: { device: Device }) {
   const release = useMutation(api.runs.release);
   const releaseAll = useMutation(api.runs.releaseDevice);
@@ -58,7 +59,7 @@ function HeldRuns({ device }: { device: Device }) {
     <p className="text-base font-medium">Held to runs</p>
     <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
     <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
-    {held.unreadable && <p className="text-destructive">More runs are held here than KRNL OS reads at once, so this device reaches nothing restricted until they are released.</p>}
+    {held.unreadable && <p className="text-destructive">More runs may be held here. Release all handles them a batch at a time.</p>}
     <ul className="space-y-1">
       {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 rounded-md border p-2">
         <span className="min-w-0 flex-1">

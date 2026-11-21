@@ -106,7 +106,7 @@ fn read_made(cfg: &Config) -> Made {
     }
     let Ok(text) = fs::read(made_path(cfg)) else { return Made::new() };
     let mut names: Made = serde_json::from_slice(&text).unwrap_or_else(|_| {
-        // Older ledgers listed only names. Keep their existing sweep behaviour.
+        // A legacy name is readable but does not identify the current entry.
         let legacy: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
         legacy.into_iter().map(|name| (name, None)).collect()
     });
@@ -229,14 +229,14 @@ pub(super) fn sweep_scratch<'a>(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
                 st => st?,
             };
-            if recorded.is_some_and(|entry| entry != identity(&st)) {
+            let Some(recorded) = recorded else { return Ok(false) };
+            if recorded != identity(&st) {
                 return Ok(true);
             }
             let prompt = starting && name.ends_with(".stdin") && st.is_file();
             if !prompt && now - mtime_ms(&st) <= SCRATCH_KEEP_MS {
                 return Ok(false);
             }
-            // For a legacy entry the link itself can be swept, as before.
             let result = if st.is_dir() { fs::remove_dir_all(&dir) } else { fs::remove_file(&dir) };
             match result {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -511,12 +511,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scratch_sweeping_keeps_a_replacement_and_still_removes_a_legacy_entry() {
+    async fn scratch_sweeping_keeps_replacements_and_entries_without_an_identity() {
         let t = Temp::new();
         let cfg = t.config(&[]);
         state_dir(&cfg, true).unwrap();
         fs::write(made_path(&cfg), r#"["legacy"]"#).unwrap();
         let legacy = t.dir("runs/legacy");
+        fs::write(legacy.join("keep"), "replacement for a legacy name").unwrap();
         let path = scratch_for(&cfg, &run_of("replaced")).await.unwrap();
         fs::rename(&path, t.0.join("original")).unwrap();
         fs::create_dir(&path).unwrap();
@@ -526,8 +527,8 @@ mod tests {
 
         sweep_scratch(&cfg, [], false);
         assert!(path.join("keep").exists());
-        assert!(!legacy.exists());
-        assert!(read_made(&cfg).is_empty());
+        assert!(legacy.join("keep").exists());
+        assert_eq!(read_made(&cfg), BTreeMap::from([("legacy".into(), None)]));
     }
 
     // KOB-414: a config beside a `runs/` folder of someone else's, or one the TS runner made.

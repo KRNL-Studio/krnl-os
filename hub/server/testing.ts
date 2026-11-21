@@ -41,7 +41,7 @@ export type Harness = Omit<ConvexHarness, 'withIdentity' | 'withRequestMetadata'
   withClient: (ip: string | null) => Harness;
 };
 
-export function pgTest(): Harness {
+export function pgTest(options: { currentRunner?: boolean } = {}): Harness {
   const db = (sql ??= postgres(URL_, { max: 6, onnotice: () => {}, prepare: false }));
   const schema = `t_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const notices: Notice[] = [];
@@ -71,6 +71,20 @@ export function pgTest(): Harness {
     if (backgroundErrors.length) throw new AggregateError(backgroundErrors, 'Scheduled jobs failed outside their handlers');
   };
 
+  const claims = new Map<string, string>();
+  // Older fixtures stand in for a current device. Wire protocol tests use the raw harness.
+  const currentRunner = (call: Record<string, any>) => {
+    const { action, args } = call;
+    if (!options.currentRunner || !args || typeof args !== 'object' || Array.isArray(args)) return call;
+    if (action === 'runner_poll') return { ...call, args: { authorize: true, ...args } };
+    if (action === 'run_claim' && typeof args.id === 'string') {
+      const nonce = args.nonce ?? `test-runner:${args.id}`;
+      if (!claims.has(args.id)) claims.set(args.id, nonce);
+      return { ...call, args: { authorize: true, nonce, ...args } };
+    }
+    if (action === 'run_update' && claims.has(args.id)) return { ...call, args: { nonce: claims.get(args.id), ...args } };
+    return call;
+  };
   const harness = (identity: Identity | null, client?: { ip: string | null }): Harness => {
     const withEngine: Harness['withEngine'] = async (run) => {
       const root = newRoot(identity, client);
@@ -109,14 +123,23 @@ export function pgTest(): Harness {
         ),
       withClient: (ip: string | null) => harness(identity, { ip }),
       query: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runQuery(root, pathOf(ref), args)),
-      mutation: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runMutation(root, pathOf(ref), args)),
+      mutation: (ref: any, args: Record<string, any> = {}) => withEngine((root) => {
+        const path = pathOf(ref);
+        return runMutation(root, path, path.udfPath === 'agentApi:call' ? currentRunner(args) : args);
+      }),
       action: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runAction(root, pathOf(ref), args)),
       run: (fn: (ctx: any) => any) => withEngine((root) => runInlineMutation(root, fn)),
       fetch: (path: string, init?: RequestInit) => withEngine(async (root) => {
         const router = ((await appModules.http()) as any).default;
         const found = router.lookup(path.split('?')[0], init?.method ?? 'GET');
         if (!found) return new Response('Not found', { status: 404 });
-        return runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init));
+        let request = new Request(`https://atlas.test${path}`, init);
+        if (options.currentRunner && path === '/api/agent' && init?.method === 'POST' && typeof init.body === 'string') {
+          const call = JSON.parse(init.body);
+          const updated = call && typeof call === 'object' ? currentRunner(call) : call;
+          if (updated !== call) request = new Request(request, { body: JSON.stringify(updated) });
+        }
+        return runHttp(root, found[0]._handler ?? found[0], request);
       }),
       finishInProgressScheduledFunctions: finish,
       finishAllScheduledFunctions: finish,

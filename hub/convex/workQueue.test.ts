@@ -4,7 +4,7 @@ import { setup, signIn } from '../tests/setup';
 import type { Id } from './_generated/dataModel';
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Owner');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Queue test' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Queue' });

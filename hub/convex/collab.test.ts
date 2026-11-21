@@ -9,7 +9,7 @@ import { boardPresenceId, verifyPresence } from '../shared/presence';
 const ALL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } as const;
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });

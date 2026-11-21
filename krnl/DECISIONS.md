@@ -4,6 +4,36 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a native terminal is published after target exec succeeds
+
+Decided in KOB-396. The kit receives the target's exec result directly for pipe runs
+and through a helper in a systemd scope. Native runs use the helper inside their
+terminal, including without a scope. The daemon publishes the terminal only after the
+target's positive reply. If startup cannot be verified, the launch record preserves
+the hold.
+
+## 21 Nov 2026: restart requires a verified process container to release a run
+
+Decided in KOB-419. Both runners tag their process container in the saved launch record.
+The native runner starts PTY sessions. The kit runner starts process groups. Either can
+recover a systemd scope. An empty leading process group cannot establish that an
+uncontained run is gone, so both runners preserve its hold for its owner.
+
+## 21 Nov 2026: an unverified terminal cleanup stays held
+
+Decided in KOB-404. Stopping a macOS run can signal the leader's group while it still owns
+the process ID. A terminal job can move into another group, so an uncontained run that
+requires cleanup ends with a hold and a message asking its device owner to verify the
+remaining processes before releasing it.
+
+## 21 Nov 2026: End on a native run terminal cancels the run
+
+Decided in KOB-418. Ending a live run from its native terminal enters the same stop path as
+cancelling the run. Without a systemd scope, krnld on Linux also stops jobs in the terminal's
+other process groups using process handles opened while the session ID is pinned. The Node
+runner has no native terminal End command. If ownership cannot be verified, a held run stays
+held.
+
 ## 21 Nov 2026: imported open work queue snapshots stay inert
 
 A workspace export can be followed by hosted claims, recoveries and completions.

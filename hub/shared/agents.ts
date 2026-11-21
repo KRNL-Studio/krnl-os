@@ -1,3 +1,5 @@
+export const RUNNER_UPDATE_REQUIRED = 'Update this device’s kit to start runs.';
+
 /** How long an agent goes unseen before the Agents page folds it under Idle (KOB-3). */
 export const IDLE_DAYS = 7;
 const IDLE_MS = IDLE_DAYS * 24 * 60 * 60_000;

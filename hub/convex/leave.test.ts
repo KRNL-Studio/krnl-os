@@ -19,7 +19,7 @@ const VERIFIER = 'a'.repeat(43);
 /* Rohit owns the workspace and his MacBook. Priya is an admin with a laptop of her own; Sam is a member. */
 async function world() {
   vi.stubEnv('ATLAS_PUBLIC_URL', 'https://atlas.test');
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

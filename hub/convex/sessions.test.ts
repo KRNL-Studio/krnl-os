@@ -8,7 +8,7 @@ import { setup, signIn } from '../tests/setup';
 /* An agent's conversation in a thread. Rohit owns the workspace and the MacBook, whose runner hosts
    lead. Sam may start runs on the MacBook too. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

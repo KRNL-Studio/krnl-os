@@ -30,10 +30,24 @@ pub(super) static SCHEMA: Schema = Schema {
                 " (ix_userId_t, ix_userId_v, ix_workspaceId_t, ix_workspaceId_v, created, id);",
             ),
         },
+        Migration {
+            name: "people/004-members-runner-indexes",
+            // TS: hub/convex/schema.ts, by_workspaceId_and_name and by_workspaceId_and_agentKeyId_and_hostId.
+            sql: concat!(
+                key!("members", "name"),
+                "create index members_by_workspaceId_and_name on members (ix_workspaceId_t, ix_workspaceId_v, ix_name_t, ix_name_v, created, id);\n",
+                key!("members", "agent_keyId", "agent.keyId"),
+                key!("members", "agent_hostId", "agent.hostId"),
+                "create index members_by_workspaceId_and_agentKeyId_and_hostId on members (",
+                "ix_workspaceId_t, ix_workspaceId_v, ix_agent_keyId_t, ix_agent_keyId_v, ix_agent_hostId_t, ix_agent_hostId_v, created, id);\n",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Members, "by_workspaceId_and_kind", &["workspaceId", "kind"]),
         Index::new(Table::Members, "by_userId_and_workspaceId", &["userId", "workspaceId"]),
+        Index::new(Table::Members, "by_workspaceId_and_name", &["workspaceId", "name"]),
+        Index::new(Table::Members, "by_workspaceId_and_agentKeyId_and_hostId", &["workspaceId", "agent.keyId", "agent.hostId"]),
         Index::new(Table::Grants, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
     ],
 };

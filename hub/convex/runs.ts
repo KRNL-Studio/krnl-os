@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, activeDeletion, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
+import { access as reach, activeDeletion, assertCan, atLeast, deviceReleaseRuns, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -448,12 +448,12 @@ export const releaseDevice = mutation({
   returns: v.number(),
   handler: async (ctx, { keyId }) => {
     await ownDevice(ctx, keyId);
-    const rows = [
-      ...(await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(100)),
-      ...(await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running')).take(100)),
-    ];
+    const rows = await deviceReleaseRuns(ctx, keyId, 100);
+    // Clear old marks on already-ended runs without counting them as releases.
+    const marked = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(100);
+    for (const run of marked) if (!heldRun(run)) await letGo(ctx, run);
     let n = 0;
-    for (const run of new Map(rows.map((r) => [r._id, r])).values()) if (await letGo(ctx, run)) n++;
+    for (const run of rows) if (await letGo(ctx, run)) n++;
     return n;
   },
 });

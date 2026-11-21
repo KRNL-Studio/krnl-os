@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 include!("common/hub.rs");
 
 const KEY: &str = "atlas_test_launch_0123456789abcdef";
+const NONCE: &str = "test-claim-nonce";
 const SESSION_ID: &str = "12345678-1234-1234-1234-123456789abc";
 static ENV: Mutex<()> = Mutex::new(());
 
@@ -34,7 +35,6 @@ impl Settings {
             "ATLAS_RUNNER_TAIL_MS",
             "ATLAS_RUNNER_BEAT_MS",
             "ATLAS_RUNNER_GRACE_MS",
-            "ATLAS_RUNNER_RESUME_FAIL_MS",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
         ];
@@ -67,6 +67,9 @@ impl Drop for Settings {
 
 struct Options {
     scopes: bool,
+    lose_launch: bool,
+    cancel_pending_launch: bool,
+    missing_interpreter: bool,
     timeout_minutes: f64,
     preset: Option<Preset>,
     env: Vec<(&'static str, &'static str)>,
@@ -74,7 +77,15 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { scopes: false, timeout_minutes: 60.0, preset: None, env: Vec::new() }
+        Self {
+            scopes: false,
+            lose_launch: false,
+            cancel_pending_launch: false,
+            missing_interpreter: false,
+            timeout_minutes: 60.0,
+            preset: None,
+            env: Vec::new(),
+        }
     }
 }
 
@@ -105,10 +116,28 @@ impl Rig {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&code).unwrap();
         let settings = Settings::new(&home, &options.env);
-        let fake = FakeHub::start(answer).await;
+        let fake = FakeHub::start(move |body, n| {
+            if body["args"]["launch"] == true {
+                return if options.lose_launch {
+                    Answer::Drop
+                } else if options.cancel_pending_launch {
+                    Answer::Reply(200, json!({ "result": { "launched": false, "cancelled": true } }))
+                } else {
+                    Answer::Reply(200, json!({ "result": { "launched": true } }))
+                };
+            }
+            answer(body, n.saturating_sub(usize::from(body["action"] == "run_update")))
+        })
+        .await;
         let mut cmd = vec!["/bin/sh".into(), "-c".into(), script.into(), "krnld-test-agent".into()];
         if prompt_arg {
             cmd.push("{prompt}".into());
+        }
+        if options.missing_interpreter {
+            let unstartable = code.join("unstartable");
+            std::fs::write(&unstartable, "#!/nonexistent/krnl-test-interpreter\nexit 0\n").unwrap();
+            std::fs::set_permissions(&unstartable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cmd = vec![unstartable.to_string_lossy().into_owned()];
         }
         let cfg = Config {
             path: root.join("kit/agent.json"),
@@ -124,7 +153,12 @@ impl Rig {
             auto_update: false,
         };
         let daemon = Daemon::open(&root.join("daemon")).unwrap();
-        let launcher = Arc::new(PtyLauncher::new(daemon.clone(), home.clone(), options.scopes));
+        let launcher = Arc::new(PtyLauncher::new(
+            daemon.clone(),
+            home.clone(),
+            options.scopes,
+            PathBuf::from(env!("CARGO_BIN_EXE_krnld")),
+        ));
         let hub = Arc::new(Hub::new(cfg).unwrap());
         Self { daemon, launcher, hub, fake, code, home, root, _settings: settings }
     }
@@ -170,7 +204,7 @@ impl Drop for Rig {
         if let Ok(pid) = std::fs::read_to_string(&marker) {
             if let Ok(pid) = pid.trim().parse::<i32>() {
                 if pid > 0 {
-                    // SAFETY: this marker names the background sleep started by this test's script.
+                    // SAFETY: this marker names a process started by this test's script.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
@@ -189,7 +223,7 @@ fn answer(body: &Value, _: usize) -> Answer {
 }
 
 fn claim() -> Claim {
-    Claim { won: true, level: Some("edit".into()), ..Claim::default() }
+    Claim { won: true, level: Some("edit".into()), nonce: Some(NONCE.into()), ..Claim::default() }
 }
 
 async fn eventually(done: impl Fn() -> bool) {
@@ -218,7 +252,10 @@ async fn successful_and_failed_exit_codes_keep_output_and_session_metadata() {
             Rig::new(&format!("printf '\\033[31mhello\\033[0m'; exit {exit}"), true, Options::default(), answer).await;
         let run = r.run("prompt");
         ended(r.start(&run, claim()).await).await;
-        assert_eq!(r.reports(), [json!({ "id": run.id, "status": status, "exit": exit, "tail": "hello" })]);
+        assert_eq!(
+            r.reports(),
+            [json!({ "id": run.id, "nonce": NONCE, "status": status, "exit": exit, "tail": "hello" })]
+        );
         let views = r.daemon.list();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].kind, Kind::Shell);
@@ -240,7 +277,7 @@ async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
         assert_eq!(
             r.reports(),
             [
-                json!({ "id": run.id, "status": "failed", "tail": format!("hello\n[atlas-runner] killed by SIG{signal}") })
+                json!({ "id": run.id, "nonce": NONCE, "status": "failed", "tail": format!("hello\n[atlas-runner] killed by SIG{signal}") })
             ]
         );
         assert_eq!(r.daemon.list()[0].exit.as_ref().unwrap().signal_number, Some(number));
@@ -307,7 +344,7 @@ async fn a_token_removes_an_inherited_device_key_and_a_legacy_claim_gets_the_con
 }
 
 #[tokio::test]
-async fn a_named_agent_and_an_older_claim_use_the_device_preset_in_its_own_chat_folder() {
+async fn a_named_agent_with_no_claim_level_uses_the_device_preset_in_its_own_chat_folder() {
     let r = Rig::new(
         "printf '%s|%s|%s' \"$ATLAS_AGENT\" \"$ATLAS_RUN_LEVEL\" \"$PWD\"",
         true,
@@ -318,7 +355,7 @@ async fn a_named_agent_and_an_older_claim_use_the_device_preset_in_its_own_chat_
     let mut run = r.run("p");
     run.agent = "scout".into();
     run.via = Some("agent@dev".into());
-    ended(r.start(&run, Claim::default()).await).await;
+    ended(r.start(&run, Claim { level: None, ..claim() }).await).await;
     assert_eq!(r.reports()[0]["tail"], format!("scout|chat|{}", r.root.join(format!("kit/runs/{}", run.id)).display()));
     assert_eq!(r.daemon.list()[0].kind, Kind::Claude);
 }
@@ -353,22 +390,33 @@ async fn cancellation_keeps_the_tail_and_the_first_stop_reason() {
     ended(started).await;
     let reports = r.reports();
     assert_eq!(reports[0]["status"], "cancelled");
-    assert_eq!(reports[0]["tail"], "waiting\n[atlas-runner] cancelled");
+    assert_eq!(reports[0]["retain"], true);
+    assert!(reports[0]["tail"].as_str().unwrap().starts_with("waiting\n[atlas-runner] cancelled\n"));
     assert!(reports[0].get("exit").is_none());
 }
 
 #[tokio::test]
-async fn a_child_that_ignores_terminate_is_killed_after_the_grace_period() {
-    let r = Rig::new("trap '' TERM; touch ready; exec sleep 60", true, Options::default(), answer).await;
+async fn a_child_that_ignores_interrupt_and_terminate_is_killed_after_the_grace_period() {
+    let r =
+        Rig::new("trap '' INT TERM; echo $$ > left.pid; touch ready; exec sleep 60", true, Options::default(), answer)
+            .await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
     eventually(|| r.code.join("ready").exists()).await;
+    let marker = r.code.join("left.pid");
+    let pid = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    assert!(pid_alive(pid));
+    let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
+    terminal.signal(Signal::Interrupt).unwrap();
     let at = std::time::Instant::now();
     started.run.terminate(Stop::Cancelled);
     ended(started).await;
     assert!(at.elapsed() >= Duration::from_millis(9500));
     assert_eq!(r.reports()[0]["status"], "cancelled");
+    assert_eq!(r.reports()[0]["retain"], true);
     assert_eq!(r.daemon.list()[0].state, State::Ended);
+    eventually(|| !pid_alive(pid)).await;
+    std::fs::remove_file(marker).unwrap();
 }
 
 #[tokio::test]
@@ -410,10 +458,11 @@ async fn a_timeout_reports_the_configured_minutes() {
         ended(r.start(&run, claim()).await).await;
         let reports = r.reports();
         assert_eq!(reports[0]["status"], "failed");
+        assert_eq!(reports[0]["retain"], true);
         assert!(reports[0]["tail"]
             .as_str()
             .unwrap()
-            .ends_with(&format!("[atlas-runner] timed out after {text} minute(s)")));
+            .contains(&format!("[atlas-runner] timed out after {text} minute(s)\n")));
     }
 }
 
@@ -458,11 +507,16 @@ async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
     ended(r.start(&run, claim()).await).await;
     assert!(seen.load(Ordering::SeqCst));
     assert_eq!(r.reports()[0]["status"], "cancelled");
-    assert!(r.fake.args("run_update").iter().any(|a| a.get("tail").is_none() && a.get("status").is_none()));
+    assert!(r
+        .fake
+        .args("run_update")
+        .iter()
+        .any(|a| a.get("tail").is_none() && a.get("status").is_none() && a.get("launch").is_none()));
 }
 
+// TS: hub/tests/atlas-runner.test.ts:330
 #[tokio::test]
-async fn a_held_run_reports_before_reaping_then_sends_its_release() {
+async fn a_held_run_cannot_signal_its_group_after_the_leader_was_reaped() {
     let r = Rig::new(
         "trap '' HUP; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; printf child-done",
         true,
@@ -479,11 +533,10 @@ async fn a_held_run_reports_before_reaping_then_sends_its_release() {
     let pid: i32 = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
     ended(started).await;
     let reports = r.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["status"], "done");
-    assert_eq!(reports[1]["release"], "test-release");
-    assert!(!pid_alive(pid));
-    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+    assert!(reports[0].get("release").is_none());
+    assert!(pid_alive(pid));
 }
 
 #[tokio::test]
@@ -509,15 +562,44 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
     assert!(r.reports()[0].get("release").is_none(), "not let go of while the job runs");
     ended(started).await;
     let reports = r.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["status"], "done");
-    assert_eq!(reports[1]["release"], "test-release");
-    assert!(!pid_alive(pid), "the job was stopped before the run was let go of");
+    assert!(reports[0].get("release").is_none());
+    assert!(pid_alive(pid), "the job still needs to be accounted for before release");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_the_hold() {
+    let r = Rig::new(
+        "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
+         ps -o pgid= -p $! > job.group; echo $$ > run.group; exec sleep 60",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    eventually(|| r.code.join("run.group").exists()).await;
+    let read = |name| std::fs::read_to_string(r.code.join(name)).unwrap().trim().parse::<i32>().unwrap();
+    let pid = read("left.pid");
+    assert_ne!(read("job.group"), read("run.group"));
+    assert!(pid_alive(pid));
+    let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
+    terminal.end().await; // The daemon's End request calls this.
+    ended(started).await;
+    assert_eq!(r.reports()[0]["status"], "cancelled");
+    assert!(!pid_alive(pid), "the job was stopped with the rest of its run");
+    let report = &r.reports()[0];
+    assert_eq!(report["status"], "cancelled");
+    assert_eq!(report["retain"], true);
+    assert!(report["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
     std::fs::remove_file(r.code.join("left.pid")).unwrap();
 }
 
 #[tokio::test]
-async fn the_stdin_shell_is_never_found_through_a_relative_path_entry() {
+async fn the_exec_helper_ignores_a_relative_path_entry() {
     struct SavedPath(Option<OsString>);
     impl Drop for SavedPath {
         fn drop(&mut self) {
@@ -614,20 +696,18 @@ async fn an_unheld_runs_leftover_can_still_print_once_the_run_has_ended() {
 }
 
 #[tokio::test]
-async fn a_run_that_ignores_no_hangup_of_its_own_still_ends_with_its_session() {
+async fn manually_ending_a_run_reports_it_as_cancelled() {
     let r = Rig::new("touch ready; exec sleep 60", true, Options::default(), answer).await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
     eventually(|| r.code.join("ready").exists()).await;
     let id = r.daemon.list().into_iter().find(|v| v.state == State::Running).unwrap().id;
-    let at = std::time::Instant::now();
     r.daemon.session(&id).unwrap().end().await;
     ended(started).await;
-    // The hangup it ignores, then the terminate 5 s later.
-    assert!(at.elapsed() >= Duration::from_secs(5));
     let reports = r.reports();
-    assert_eq!(reports[0]["status"], "failed");
-    assert!(reports[0]["tail"].as_str().unwrap().starts_with("[atlas-runner] killed by "), "{}", reports[0]["tail"]);
+    assert_eq!(reports[0]["status"], "cancelled");
+    assert_eq!(reports[0]["retain"], true);
+    assert!(reports[0]["tail"].as_str().unwrap().starts_with("[atlas-runner] cancelled\n"));
 }
 
 #[tokio::test]
@@ -664,6 +744,45 @@ async fn invalid_folders_are_refused_at_the_same_stage_with_the_typescript_words
     }
 }
 
+// TS: hub/tests/atlas-runner.test.ts:216
+#[tokio::test]
+async fn an_authorized_run_cancelled_during_startup_spawns_no_command() {
+    let r = Rig::new("touch launched", true, Options::default(), answer).await;
+    let run = r.run("prompt");
+    let claim = Claim { cancel: Some(Arc::new(AtomicBool::new(true))), ..claim() };
+    let result = r.launcher.launch(r.hub.clone(), run, claim).await;
+    let Err(error) = result else { panic!("a cancelled command started") };
+    assert_eq!(error.to_string(), "cancelled");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("launched").exists());
+}
+
+#[tokio::test]
+async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
+    let r = Rig::new("touch started", true, Options { lose_launch: true, ..Options::default() }, answer).await;
+    let run = r.run("p");
+    let error = r.launcher.launch(r.hub.clone(), run.clone(), claim()).await.err().expect("the run is held");
+    assert_eq!(error.to_string(), "launch authorisation was not confirmed");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("started").exists());
+    assert_eq!(r.fake.args("run_update"), [json!({ "id": run.id, "nonce": NONCE, "launch": true })]);
+}
+
+// TS: hub/tests/atlas-runner.test.ts, KOB-508
+#[tokio::test]
+async fn a_settled_cancellation_drops_the_launch_record_without_spawning() {
+    let r =
+        Rig::new("touch started", true, Options { cancel_pending_launch: true, ..Options::default() }, answer).await;
+    let run = r.run("p");
+    let err = r.launcher.launch(r.hub.clone(), run, claim()).await.err().expect("the command did not start");
+    assert_eq!(err.to_string(), "cancelled before its runner started it");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("started").exists());
+    let launches = r.root.join("kit/.agent.json.krnld/launches");
+    assert_eq!(std::fs::read_dir(launches).unwrap().count(), 0);
+    assert!(r.reports().is_empty());
+}
+
 #[tokio::test]
 async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
     let dropped = Arc::new(AtomicBool::new(false));
@@ -683,39 +802,25 @@ async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
     assert_eq!(r.daemon.list().len(), 1);
 }
 
+// TS: hub/tests/atlas-runner-sessions.test.ts:248,310
 #[tokio::test]
-async fn a_failed_resume_waits_for_the_fresh_run_and_the_original_handle_can_cancel_it() {
-    let r = Rig::new("case \" $* \" in *' --resume '*) printf 'no conversation found'; exit 3;; esac; printf fresh; touch fresh-ready; exec sleep 60", true, Options { preset: Some(Preset::Claude), ..Options::default() }, |body, n| {
-        if body["args"].get("status").is_none() { Answer::Reply(200, json!({ "result": { "status": "running", "acted": false } })) } else { answer(body, n) }
-    }).await;
-    r.transcript();
-    let mut run = r.run("p");
-    run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-    let started = r.start(&run, claim()).await;
-    eventually(|| r.code.join("fresh-ready").exists()).await;
-    assert!(r.reports().is_empty());
-    assert_eq!(r.daemon.list().len(), 2);
-    started.run.terminate(Stop::Cancelled);
-    ended(started).await;
-    assert_eq!(r.reports().len(), 1);
-    assert_eq!(r.reports()[0]["status"], "cancelled");
-    assert!(r.reports()[0]["tail"]
-        .as_str()
-        .unwrap()
-        .contains("could not resume its conversation (exit 3); started a fresh one"));
-    assert!(r.reports()[0]["tail"].as_str().unwrap().ends_with("fresh\n[atlas-runner] cancelled"));
-}
-
-#[tokio::test]
-async fn work_already_done_in_the_hub_or_a_stopping_launcher_prevents_a_fresh_retry() {
-    for stopping in [false, true] {
+async fn a_failed_resume_ends_after_one_command() {
+    for (acted, output) in [
+        (None, "no conversation found"),
+        (Some(false), "posted the plan to the thread"),
+        (Some(true), "no conversation found"),
+    ] {
         let r = Rig::new(
-            "printf 'no conversation found'; touch ready; sleep 0.3; exit 3",
+            &format!("echo start >> starts; printf '{output}'; exit 3"),
             true,
             Options { preset: Some(Preset::Claude), ..Options::default() },
             move |body, n| {
                 if body["args"].get("status").is_none() {
-                    Answer::Reply(200, json!({ "result": { "status": "running", "acted": !stopping } }))
+                    let result = acted.map_or_else(
+                        || json!({ "status": "running" }),
+                        |acted| json!({ "status": "running", "acted": acted }),
+                    );
+                    Answer::Reply(200, json!({ "result": result }))
                 } else {
                     answer(body, n)
                 }
@@ -725,20 +830,19 @@ async fn work_already_done_in_the_hub_or_a_stopping_launcher_prevents_a_fresh_re
         r.transcript();
         let mut run = r.run("p");
         run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-        let started = r.start(&run, claim()).await;
-        if stopping {
-            eventually(|| r.code.join("ready").exists()).await;
-            r.launcher.stop();
-        }
-        ended(started).await;
+        ended(r.start(&run, claim()).await).await;
+        assert_eq!(std::fs::read_to_string(r.code.join("starts")).unwrap(), "start\n");
         assert_eq!(r.daemon.list().len(), 1);
-        assert_eq!(r.reports()[0]["exit"], 3);
-        assert_eq!(r.reports()[0]["status"], "failed");
+        assert_eq!(
+            r.reports(),
+            [json!({ "id": run.id, "nonce": NONCE, "status": "failed", "exit": 3, "tail": output,
+                "session": { "id": SESSION_ID, "cwd": r.code } })]
+        );
     }
 }
 
 #[tokio::test]
-async fn a_stopped_launcher_starts_no_first_attempt_either() {
+async fn a_stopped_launcher_starts_no_command() {
     let r = Rig::new("touch ran", true, Options::default(), answer).await;
     r.launcher.stop();
     let run = r.run("p");
@@ -746,38 +850,6 @@ async fn a_stopped_launcher_starts_no_first_attempt_either() {
     assert_eq!(e.to_string(), "runner stopped");
     assert!(r.daemon.list().is_empty(), "no terminal was started");
     assert!(!r.code.join("ran").exists());
-}
-
-#[tokio::test]
-async fn a_launcher_stopped_while_a_fresh_retry_is_being_decided_does_not_start_it() {
-    let slot: Arc<Mutex<Option<Arc<PtyLauncher>>>> = Arc::default();
-    let launcher = slot.clone();
-    let r = Rig::new(
-        "printf 'no conversation found'; sleep 0.3; exit 3",
-        true,
-        Options { preset: Some(Preset::Claude), ..Options::default() },
-        move |body, n| {
-            if body["args"].get("status").is_none() {
-                // The runner is told to stop while it asks whether the failed resume did anything.
-                if let Some(l) = launcher.lock().unwrap().as_ref() {
-                    l.stop();
-                }
-                Answer::Reply(200, json!({ "result": { "status": "running", "acted": false } }))
-            } else {
-                answer(body, n)
-            }
-        },
-    )
-    .await;
-    *slot.lock().unwrap() = Some(r.launcher.clone());
-    r.transcript();
-    let mut run = r.run("p");
-    run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-    ended(r.start(&run, claim()).await).await;
-    assert_eq!(r.daemon.list().len(), 1, "no fresh start after the stop");
-    assert_eq!(r.reports().len(), 1);
-    assert_eq!(r.reports()[0]["status"], "failed");
-    assert_eq!(r.reports()[0]["tail"], "[atlas-runner] runner stopped");
 }
 
 #[tokio::test]
@@ -809,4 +881,45 @@ async fn a_supported_systemd_scope_contains_the_run_and_ends_empty() {
     let status = String::from_utf8_lossy(&output.stdout);
     assert!(matches!(status.trim(), "inactive" | "failed"), "{status}");
     assert_eq!(r.reports().last().unwrap()["release"], "scope-release");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos() {
+    let r = Rig::new(
+        "trap '' HUP; set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; exec sleep 60",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    eventually(|| r.code.join("left.pid").exists()).await;
+    r.daemon.session(&r.daemon.list()[0].id).unwrap().end().await;
+    ended(started).await;
+    let report = &r.reports()[0];
+    assert_eq!(report["status"], "cancelled");
+    assert_eq!(report["retain"], true);
+    assert!(report["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
+}
+
+// TS: hub/tests/atlas-runner.test.ts, KOB-396.
+#[tokio::test]
+async fn an_executable_with_a_missing_interpreter_is_never_registered_as_started() {
+    let scopes_available = {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        scopes_work()
+    };
+    for scopes in [false, true] {
+        if scopes && !scopes_available {
+            continue;
+        }
+        let rig =
+            Rig::new("", false, Options { scopes, missing_interpreter: true, ..Options::default() }, answer).await;
+        let run = rig.run("prompt");
+        let err = rig.launcher.launch(rig.hub.clone(), run, claim()).await.err().expect("exec should fail");
+        assert!(err.to_string().contains("could not start"), "{err}");
+        assert!(rig.daemon.list().is_empty(), "a failed exec must not become a published terminal");
+    }
 }
