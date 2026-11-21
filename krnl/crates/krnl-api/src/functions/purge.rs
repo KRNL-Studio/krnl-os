@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::is_deleted;
-use super::files_access::{claimed_file_workspace, claims_of, retain_page_file};
+use super::files_access::{claimed_file_workspace, claims_of, retain_page_file, retained_page_claim};
 use super::js::js_number;
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of};
@@ -771,6 +771,7 @@ pub(crate) fn reachable_from(table: Table) -> Vec<Table> {
 /// What a purge removed. TS: lib/purge.ts:568 Counts
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Counts {
+    kept_retained: i64,
     pub rows: i64,
     pub files: i64,
     pub bytes: f64,
@@ -778,7 +779,7 @@ pub(crate) struct Counts {
 
 impl Counts {
     fn room(&self, batch: i64) -> i64 {
-        batch - self.rows - self.files
+        batch - self.rows - self.files - self.kept_retained
     }
 
     pub(crate) fn to_json(self) -> Value {
@@ -1017,16 +1018,52 @@ fn surviving_file_workspace(r: &Read, file: &str, leaving: &str) -> AppResult<Op
     }
     let [a, b, c] = super::files_access::MEDIA_TABLES;
     let sql = format!(
-        "select workspaceId from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and {} = ?4
+        "select id, tbl, workspaceId, doc from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and {} = ?4
          and workspaceId <> ?5 and exists(select 1 from workspaces where id = importedRows.workspaceId)
-         order by workspaceId limit 1",
+         order by workspaceId",
         kept_field("storageId"),
         kept_text("storageId")
     );
-    Ok(r.conn()
-        .query_row(&sql, params![a, b, c, file, leaving], |row| row.get(0))
-        .optional()
-        .map_err(anyhow::Error::from)?)
+    let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
+    let rows = stmt
+        .query_map(params![a, b, c, file, leaving], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })
+        .map_err(anyhow::Error::from)?;
+    for row in rows {
+        let (id, table, workspace, body) = row.map_err(anyhow::Error::from)?;
+        let table = match table.as_str() {
+            "docMedia" => Table::DocMedia,
+            "boardMedia" => Table::BoardMedia,
+            _ => Table::IssueMedia,
+        };
+        let Ok(claim) = serde_json::from_str::<Doc>(&body) else { continue };
+        if verified_kept_claim(r, table, &id, &workspace, &claim)? {
+            return Ok(Some(workspace));
+        }
+    }
+    Ok(None)
+}
+
+/// A live row or tombstone takes precedence over an old imported claim.
+fn verified_kept_claim(r: &Read, table: Table, id: &str, workspace: &str, claim: &Doc) -> AppResult<bool> {
+    if !is_id_of_table(id, table.name())
+        || r.get(table, id)?.is_some()
+        || r.conn()
+            .query_row("select exists(select 1 from ops where id = ?1 and field = '_deleted')", [id], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(anyhow::Error::from)?
+        || (table.in_workspace() && claim.get("workspaceId").and_then(Value::as_str) != Some(workspace))
+    {
+        return Ok(false);
+    }
+    let (parent, key) = match table {
+        Table::DocMedia => (Table::Docs, "docId"),
+        Table::IssueMedia => (Table::Issues, "issueId"),
+        _ => (Table::Boards, "boardId"),
+    };
+    Ok(r.get(parent, str_of(claim, key))?.is_some_and(|row| str_of(&row, "workspaceId") == workspace))
 }
 
 /// A kept row: its table, its id, the file it claims, the page it holds, the next kept table under it to look
@@ -1169,6 +1206,53 @@ fn drop_kept_row(w: &Write, row: &Kept, counts: &mut Counts) -> AppResult<()> {
     }
 }
 
+/// Preserve the sole kept page claim while its imported bytes wait for move-in.
+fn retain_kept_page_file(
+    w: &Write,
+    row: &Kept,
+    workspace: &str,
+    live: &HashSet<(Table, String)>,
+    row_place: Option<&Doc>,
+    origin: Option<&url::Url>,
+) -> AppResult<bool> {
+    let Some(file) = row.file.as_deref().filter(|_| row.table == "docMedia") else { return Ok(false) };
+    let (body, has_bytes): (String, bool) = w
+        .conn()
+        .query_row(
+            "select doc, exists(select 1 from importedFiles where id = ?2) from importedRows where id = ?1",
+            params![row.id, file],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(anyhow::Error::from)?;
+    if !has_bytes && w.get(Table::Storage, file)?.is_none() {
+        return Ok(false);
+    }
+    let Ok(claim) = serde_json::from_str::<Doc>(&body) else { return Ok(false) };
+    if !verified_kept_claim(w, Table::DocMedia, &row.id, workspace, &claim)? || claims_of(w, file)?.count != 0 {
+        return Ok(false);
+    }
+    let [a, b, c] = super::files_access::MEDIA_TABLES;
+    let other_sql = format!(
+        "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and id <> ?5)",
+        kept_field("storageId"),
+    );
+    if w.conn()
+        .query_row(&other_sql, params![a, b, c, file, row.id], |r| r.get::<_, bool>(0))
+        .map_err(anyhow::Error::from)?
+    {
+        return Ok(false);
+    }
+    let scope = row_place.filter(|scope| scope.get("docId") == claim.get("docId"));
+    let purging = |table, id: &str| live.contains(&(table, id.to_owned()));
+    let Some(patch) = retained_page_claim(w, &claim, purging, scope, origin)? else { return Ok(false) };
+    let mut claim = claim;
+    claim.extend(patch);
+    w.conn()
+        .execute("update importedRows set doc = ?2 where id = ?1", params![row.id, json!(claim).to_string()])
+        .map_err(anyhow::Error::from)?;
+    Ok(true)
+}
+
 /// The kept rows under a row that is about to go, and the kept rows under those in turn (a kept release
 /// feed under a kept repository), each with its file. Depth first and within the call's room, as `pass`
 /// walks the live rows. A kept row that holds a live page (one not on `pass`'s stack, `live`) waits for it:
@@ -1179,6 +1263,8 @@ fn drop_kept_under(
     live: &HashSet<(Table, String)>,
     counts: &mut Counts,
     batch: i64,
+    row_place: Option<&Doc>,
+    origin: Option<&url::Url>,
 ) -> AppResult<Swept> {
     let Some(workspace) = workspace_of(frame) else { return Ok(Swept::Done) };
     let page_of = |kept: &Kept| -> AppResult<Option<Doc>> {
@@ -1240,7 +1326,12 @@ fn drop_kept_under(
             if let Some(page) = page_of(&row)? {
                 return Ok(Swept::Page(page));
             }
-            drop_kept_row(w, &row, counts)?;
+            if retain_kept_page_file(w, &row, workspace, live, row_place, origin)? {
+                // Charge the traversal to this batch even though the claim survived.
+                counts.kept_retained += 1;
+            } else {
+                drop_kept_row(w, &row, counts)?;
+            }
         }
     }
     Ok(Swept::Done)
@@ -1336,7 +1427,7 @@ fn pass(
         let below = edges_of(frame.table);
         if frame.edge >= below.len() {
             // Everything beneath is gone: what was kept aside under the row goes, and then the row.
-            match drop_kept_under(w, frame, &open, counts, batch)? {
+            match drop_kept_under(w, frame, &open, counts, batch, row_place, origin)? {
                 Swept::Done => {}
                 Swept::Full => return Ok(false),
                 Swept::Page(page) => {
@@ -1882,7 +1973,7 @@ pub(crate) fn purge_from(
         origin,
     )?;
     if let Some(left) = budget {
-        *left -= removed.rows + removed.files;
+        *left -= removed.rows + removed.files + removed.kept_retained;
     }
     // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
     let next = match done {

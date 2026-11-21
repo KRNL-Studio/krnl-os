@@ -769,18 +769,32 @@ pub(crate) fn retain_page_file(
     row_place: Option<&Doc>,
     origin: Option<&Url>,
 ) -> AppResult<bool> {
+    let storage_id = str_of(claim, "storageId");
+    if claims_of(w, storage_id)?.count != 1 || w.get(Table::Storage, storage_id)?.is_none() {
+        return Ok(false);
+    }
+    let Some(patch) = retained_page_claim(w, claim, purging, row_place, origin)? else { return Ok(false) };
+    w.patch(Table::DocMedia, str_of(claim, "_id"), patch)?;
+    Ok(true)
+}
+
+/// Compute the same retention patch for a live or kept claim, after its caller checks ownership.
+pub(super) fn retained_page_claim(
+    w: &Write,
+    claim: &Doc,
+    purging: impl Fn(Table, &str) -> bool,
+    row_place: Option<&Doc>,
+    origin: Option<&Url>,
+) -> AppResult<Option<Doc>> {
     let workspace_id = str_of(claim, "workspaceId");
     let doc_id = str_of(claim, "docId");
     let storage_id = str_of(claim, "storageId");
-    if purging(Table::Workspaces, workspace_id) || claims_of(w, storage_id)?.count != 1 {
-        return Ok(false);
+    if purging(Table::Workspaces, workspace_id) {
+        return Ok(None);
     }
-    if w.get(Table::Storage, storage_id)?.is_none() {
-        return Ok(false);
-    }
-    let Some(source) = w.get(Table::Docs, doc_id)? else { return Ok(false) };
+    let Some(source) = w.get(Table::Docs, doc_id)? else { return Ok(None) };
     if source.get("workspaceId") != claim.get("workspaceId") {
-        return Ok(false);
+        return Ok(None);
     }
     let retained = claim.get("retainedPlace").and_then(Value::as_object).cloned();
     let saved_scope = row_place.filter(|scope| scope.get("projectId") == source.get("projectId"));
@@ -791,7 +805,7 @@ pub(crate) fn retain_page_file(
         scope.remove("docId");
         scope
     } else {
-        let Some(place) = claim_place(w, claim, &source)? else { return Ok(false) };
+        let Some(place) = claim_place(w, claim, &source)? else { return Ok(None) };
         let mut out = Doc::new();
         out.extend(place.project_id.map(|id| ("projectId".into(), Value::String(id))));
         out.extend(place.folder_id.map(|id| ("folderId".into(), Value::String(id))));
@@ -803,7 +817,7 @@ pub(crate) fn retain_page_file(
                 str_of(&project, "workspaceId") != workspace_id || truthy(project.get("deletingAt"))
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id);
@@ -815,18 +829,13 @@ pub(crate) fn retain_page_file(
         existing_page_use(w, other, storage_id, origin)
     })?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    w.patch(
-        Table::DocMedia,
-        str_of(claim, "_id"),
-        fields(json!({
-            "docId": str_of(&other, "_id"),
-            "removedAt": claim.get("removedAt").filter(|at| !at.is_null()).cloned().unwrap_or_else(|| js_number(now_ms())),
-            "retainedPlace": retained_place,
-        })),
-    )?;
-    Ok(true)
+    Ok(Some(fields(json!({
+        "docId": str_of(&other, "_id"),
+        "removedAt": claim.get("removedAt").filter(|at| !at.is_null()).cloned().unwrap_or_else(|| js_number(now_ms())),
+        "retainedPlace": retained_place,
+    }))))
 }
 
 /// TS: hub/convex/filesAccess.ts:356 existingPageUse

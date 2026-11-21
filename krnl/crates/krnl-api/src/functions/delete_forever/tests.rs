@@ -1376,6 +1376,78 @@ fn deleting_a_row_takes_its_kept_sub_items_and_incoming_edges() {
 }
 
 #[test]
+fn purging_a_page_preserves_its_kept_file_for_a_surviving_revision() {
+    let x = Fx::new("purge-kept-referenced-page-file");
+    let ws = x.s.ws.as_str();
+    let source = x.doc(&x.rohit, "Pictures", None);
+    let other = x.doc(&x.rohit, "Other page", None);
+    let file = krnl_core::new_id(Table::Storage);
+    let claim = krnl_core::new_id(Table::DocMedia);
+    x.keep_files(ws, std::slice::from_ref(&file));
+    x.keep_as(
+        ws,
+        &claim,
+        "claim",
+        "docMedia",
+        json!({ "workspaceId": ws, "docId": source, "storageId": file, "name": "Picture" }),
+    );
+    x.w.put(
+        Table::DocRevisions,
+        json!({
+            "workspaceId": ws, "docId": other, "revision": 1,
+            "markdown": format!("![](atlas://file/{file})"),
+        }),
+    );
+
+    x.remove(&x.rohit, "doc", &source, "Pictures").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Docs, &source));
+    x.w.app
+        .store
+        .read(|r| {
+            let row: String =
+                r.conn().query_row("select doc from importedRows where id = ?1", [&claim], |r| r.get(0))?;
+            let row: Value = serde_json::from_str(&row)?;
+            assert_eq!(row["docId"], other);
+            assert_eq!(row["retainedPlace"]["projectId"], x.vale);
+            let bytes: Vec<u8> =
+                r.conn().query_row("select content from importedFiles where id = ?1", [&file], |r| r.get(0))?;
+            assert_eq!(bytes, [1, 2, 3]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn workspace_purge_does_not_transfer_bytes_on_a_stale_kept_claim() {
+    let x = Fx::new("purge-stale-kept-claim");
+    let ws = x.s.ws.as_str();
+    let other = x.made(&x.rohit, "workspaces:create", json!({ "name": "Still here" }));
+    let board = x.w.put(Table::Boards, json!({ "workspaceId": other, "name": "Pictures" }));
+    let other_file = krnl_core::new_id(Table::Storage);
+    let claim = x.w.put(Table::BoardMedia, json!({ "boardId": board, "storageId": other_file, "name": "Picture" }));
+    let old_file = krnl_core::new_id(Table::Storage);
+    x.keep_files(ws, std::slice::from_ref(&old_file));
+    x.keep_as(
+        &other,
+        &claim,
+        "old claim",
+        "boardMedia",
+        json!({ "boardId": board, "storageId": old_file, "name": "Old picture" }),
+    );
+    x.w.app
+        .store
+        .write(|w| {
+            use crate::functions::purge::{purge, Options, Root, RootKind};
+            assert!(purge(w, &Root { kind: RootKind::Workspace, id: ws.to_owned() }, Options::default())?.done);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(x.kept_ids().1, Vec::<String>::new());
+    assert_eq!(x.row(Table::BoardMedia, &claim).unwrap()["storageId"], other_file);
+}
+
+#[test]
 fn a_kept_file_follows_its_surviving_claim_when_the_import_workspace_goes() {
     let x = Fx::new("purge-shared-kept-file");
     let ws = x.s.ws.as_str();
