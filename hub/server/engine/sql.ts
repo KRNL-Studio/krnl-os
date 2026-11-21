@@ -143,19 +143,11 @@ export function ddlStatements(schema = 'atlas'): string[] {
       generation bigint not null
     );`,
     `alter table ${schema}.storage_ceiling_generation enable row level security;`,
-    // A transaction can read its own release before rolling back. Never reuse that generation.
-    `create sequence if not exists ${schema}.storage_ceiling_release_seq;`,
     `insert into ${schema}.storage_ceiling_generation values (true, 0) on conflict do nothing;`,
-    `create or replace function ${schema}.release_ceiling_bytes() returns trigger language plpgsql as $release_ceiling$
-      begin
-        update ${schema}.storage_ceiling_generation set generation = nextval('${schema}.storage_ceiling_release_seq');
-        return null;
-      end
-      $release_ceiling$;`,
-    `create or replace trigger storage_ceiling_file_deleted after delete on ${DOCS}
-      for each row when (old.tbl = '_storage') execute function ${schema}.release_ceiling_bytes();`,
-    `create or replace trigger storage_ceiling_upload_expired after delete on ${schema}.file_uploads
-      for each row when (old.storage_id is null) execute function ${schema}.release_ceiling_bytes();`,
+    `drop trigger if exists storage_ceiling_file_deleted on ${DOCS};`,
+    `drop trigger if exists storage_ceiling_upload_expired on ${schema}.file_uploads;`,
+    `drop function if exists ${schema}.release_ceiling_bytes();`,
+    `drop sequence if exists ${schema}.storage_ceiling_release_seq;`,
     `drop index if exists ${schema}.doc_revisions_file_refs;`,
     `drop function if exists ${schema}.revision_file_refs(jsonb);`,
     // The scheduler (runtime.ts): due jobs, expired leases, and finished jobs to purge, each

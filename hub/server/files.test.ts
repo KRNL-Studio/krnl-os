@@ -1,7 +1,7 @@
 // Adversarial storage checks against disposable, local Postgres only.
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
 import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
@@ -13,7 +13,7 @@ import { purge } from '../convex/lib/purge';
 import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
-import { createBlobs } from './blobs';
+import { createBlobs, reserveStorage } from './blobs';
 import { moduleLoaders } from './modules';
 import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 
@@ -242,7 +242,54 @@ test('detach skips unrelated revisions and ignores file references in another wo
   expect((await download(file.url)).status).not.toBe(200);
 });
 
-test('a committed file deletion and upload expiry release the cached ceiling immediately', async () => {
+function uploadLatch<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+test('a deletion cannot release an uncommitted upload reservation in another workspace', async () => {
+  const blobs = createBlobs(sql, schema, null, { ceilingBytes: 100 });
+  const put = (tx: Parameters<typeof blobs.reserveCeiling>[0], id: string, workspaceId: string, size: number) =>
+    tx.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+      values ($1, '_storage', 1, jsonb_build_object('workspaceId', $2::text, 'size', $3::int))`, [id, workspaceId, size]);
+  await put(sql, 'old-ceiling-file', foreignWs, 20);
+  const reserved = uploadLatch<void>();
+  const resume = uploadLatch<void>();
+  const first = sql.begin('read write', async (tx) => {
+    await reserveStorage(tx, schema, blobs, ws, 60);
+    reserved.resolve();
+    await resume.promise;
+    await put(tx, 'first-ceiling-file', ws, 60);
+  });
+  try {
+    await Promise.race([reserved.promise, first]);
+    await sql.unsafe(`delete from ${schema}.documents where id = 'old-ceiling-file'`);
+    const pid = uploadLatch<number>();
+    const second = sql.begin('read write', async (tx) => {
+      const [row] = await tx.unsafe('select pg_backend_pid() as pid');
+      pid.resolve(Number(row.pid));
+      await reserveStorage(tx, schema, blobs, foreignWs, 60);
+      await put(tx, 'second-ceiling-file', foreignWs, 60);
+    }).then(() => null, (error: unknown) => error);
+    const backend = await pid.promise;
+    await Promise.race([
+      second,
+      vi.waitFor(async () => {
+        const [row] = await sql.unsafe('select cardinality(pg_blocking_pids($1)) as blockers', [backend]);
+        expect(Number(row.blockers)).toBeGreaterThan(0);
+      }),
+    ]);
+    resume.resolve();
+    await first;
+    expect(await second).toMatchObject({ data: { code: 'storage_full' } });
+  } finally {
+    resume.resolve();
+    await first;
+  }
+});
+
+test('a committed file deletion and upload expiry release the ceiling immediately', async () => {
   const { file } = await uploaded(Buffer.from('abc'));
   const blobs = createBlobs(sql, schema, null, { ceilingBytes: 3 });
   await blobs.reserveCeiling(sql, schema, 0);
