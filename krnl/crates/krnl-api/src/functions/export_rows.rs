@@ -1,10 +1,11 @@
 //! Export access checks and row shaping. TS: hub/convex/lib/exportRows.ts.
 use super::{export_format as format, js::truthy, str_of};
 use crate::{
-    access::{access, folder_path, take, visible_project_ids, Access, Feature, Level, Place, Projects},
+    access::{access, folder_path, take, visible_project_ids, Access, Feature, Level, Place, Projects, UNRESOLVED},
     rpc::Ctx,
 };
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{id::is_id_of, AppError, AppResult, Table};
+use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Index, Order, Read};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
@@ -28,8 +29,43 @@ impl<'a> Exporter<'a> {
             return Ok(v.clone());
         }
         let row = self.r.get(table, id)?;
+        let row = match row {
+            Some(row) => Some(row),
+            None if matches!(
+                table,
+                Table::Docs | Table::Databases | Table::DatabaseRows | Table::DatabaseTemplates
+            ) =>
+            {
+                self.kept_parent(table, id)?
+            }
+            None => None,
+        };
         self.cache.borrow_mut().insert(key, row.clone());
         Ok(row)
+    }
+    /// Only the export can read these legacy parents while they are kept. A live row always wins.
+    fn kept_parent(&self, table: Table, id: &str) -> AppResult<Option<Doc>> {
+        if !is_id_of(id, table) {
+            return Ok(None);
+        }
+        let stored: Option<(f64, String)> = self
+            .r
+            .conn()
+            .query_row(
+                "select created, doc from importedRows where tbl = ?1 and id = ?2 and workspaceId = ?3",
+                params![table.name(), id, str_of(&self.me, "workspaceId")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        let Some((created, body)) = stored else { return Ok(None) };
+        let Ok(mut row) = serde_json::from_str::<Doc>(&body) else { return Ok(None) };
+        if !self.same_workspace(&row) {
+            return Ok(None);
+        }
+        row.insert("_id".into(), json!(id));
+        row.insert("_creationTime".into(), json!(created));
+        Ok(Some(row))
     }
     fn project_ok(&self, id: Option<&str>) -> bool {
         id.is_none_or(|id| self.projects.has(id))
@@ -69,9 +105,30 @@ impl<'a> Exporter<'a> {
     }
     fn doc_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::Docs, id)? else { return Ok(false) };
-        Ok(self.same_workspace(&d)
-            && self.project_ok(text(&d, "projectId"))
-            && self.ac.at(&self.ac.list_place(&d, None)?)?.docs >= Level::View)
+        if !self.same_workspace(&d) || !self.project_ok(text(&d, "projectId")) {
+            return Ok(false);
+        }
+        match self.doc_place(&d) {
+            Ok(place) => {
+                if place.folder_id.as_deref() == Some(UNRESOLVED) && self.r.get(Table::Docs, id)?.is_none() {
+                    return Ok(false);
+                }
+                self.ac.can(&place, Feature::Docs, Level::View)
+            }
+            Err(AppError::App { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    fn doc_place(&self, doc: &Doc) -> AppResult<Place> {
+        let place = Access::resolve_doc_place_with(doc, |table, id| {
+            Ok(self.get(table, id)?.filter(|parent| {
+                self.same_workspace(parent) && (table != Table::Docs || parent.get("projectId") == doc.get("projectId"))
+            }))
+        });
+        if matches!(place, Err(AppError::App { .. })) && self.r.get(Table::Docs, str_of(doc, "_id"))?.is_some() {
+            return self.ac.list_place(doc, None);
+        }
+        place
     }
     fn database_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::Databases, id)? else { return Ok(false) };
@@ -82,7 +139,7 @@ impl<'a> Exporter<'a> {
     }
     fn row_ok(&self, id: &str) -> AppResult<bool> {
         let Some(d) = self.get(Table::DatabaseRows, id)? else { return Ok(false) };
-        Ok(!truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
+        Ok(self.same_workspace(&d) && !truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
     }
     // TS: hub/convex/lib/exportRows.ts:95 readers, each `sees` in its original short-circuit order.
     pub fn sees(&self, table: &str, d: &Doc) -> AppResult<bool> {
@@ -221,7 +278,7 @@ impl<'a> Exporter<'a> {
             }
             "docs" => {
                 let folders = self.ac.folders()?;
-                let place = self.ac.list_place(d, None)?;
+                let place = self.doc_place(d)?;
                 vec![format::doc_file(
                     d,
                     if truthy(d.get("projectId")) { Some(self.scope_key(text(d, "projectId"))?) } else { None },

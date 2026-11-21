@@ -1188,6 +1188,53 @@ fn kept_media_is_exported_but_kept_file_bytes_get_no_unauthorised_link() {
     );
 }
 
+#[test]
+fn kept_only_docs_and_databases_are_visible_with_their_owned_children() {
+    let w = World::new("export-kept-parents");
+    let doc = kept(
+        &w,
+        "docs",
+        Table::Docs.number(),
+        json!({
+            "workspaceId": w.ws, "title": "Kept page", "markdown": "The page", "updatedAt": 1,
+        }),
+    );
+    let media_data = |doc_id: &str| {
+        json!({
+            "workspaceId": w.ws, "docId": doc_id, "storageId": krnl_core::new_id(Table::Storage), "name": "Kept.png",
+        })
+    };
+    let media = kept(&w, "docMedia", Table::DocMedia.number(), media_data(&doc));
+    let foreign = kept(
+        &w,
+        "docs",
+        Table::Docs.number(),
+        json!({
+            "workspaceId": krnl_core::new_id(Table::Workspaces), "title": "Foreign page", "markdown": "private", "updatedAt": 1,
+        }),
+    );
+    let foreign_media = kept(&w, "docMedia", Table::DocMedia.number(), media_data(&foreign));
+    let database = kept(
+        &w,
+        "databases",
+        Table::Databases.number(),
+        json!({
+            "workspaceId": w.ws, "name": "Kept database", "archived": false,
+        }),
+    );
+    let row =
+        kept(&w, "databaseRows", Table::DatabaseRows.number(), json!({ "workspaceId": w.ws, "databaseId": database }));
+
+    let docs = ids(&page(&w, &w.owner, "docs", None));
+    assert!(docs.contains(&doc));
+    assert!(!docs.contains(&foreign));
+    let claims = ids(&page(&w, &w.owner, "docMedia", None));
+    assert!(claims.contains(&media));
+    assert!(!claims.contains(&foreign_media));
+    assert!(ids(&page(&w, &w.owner, "databases", None)).contains(&database));
+    assert!(ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
+}
+
 // Direct native integration gap: a mixed live/kept index must merge in the store's SQL order.
 // Choosing UTF-16 order here could put the last row ahead of an unreturned kept row and skip it.
 #[test]

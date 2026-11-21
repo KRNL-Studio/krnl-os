@@ -143,28 +143,35 @@ impl Access<'_> {
 
     /// TS: lib/access.ts:656 docPlace
     pub(crate) fn resolve_doc_place(r: &Read, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
+        Self::resolve_doc_place_with(doc, |table, id| {
+            if table == Table::Docs {
+                if let Some(row) = known.and_then(|rows| rows.get(id)) {
+                    return Ok(Some(row.clone()));
+                }
+            }
+            Ok(r.get(table, id)?)
+        })
+    }
+
+    pub(crate) fn resolve_doc_place_with(
+        doc: &Doc,
+        mut get: impl FnMut(Table, &str) -> AppResult<Option<Doc>>,
+    ) -> AppResult<Place> {
         let unresolved =
             || Place { project_id: text(doc, "projectId").map(str::to_owned), folder_id: Some(UNRESOLVED.into()) };
         let mut top = doc.clone();
         let mut depth = 0;
         while let Some(parent_id) = text(&top, "parentId").map(str::to_owned) {
-            let parent = if depth < MAX_DEPTH {
-                match known.and_then(|k| k.get(&parent_id)) {
-                    Some(p) => Some(p.clone()),
-                    None => r.get(Table::Docs, &parent_id)?,
-                }
-            } else {
-                None
-            };
+            let parent = if depth < MAX_DEPTH { get(Table::Docs, &parent_id)? } else { None };
             let Some(parent) = parent else { return Ok(unresolved()) };
             top = parent;
             depth += 1;
         }
         if truthy(&top, "databaseTemplateId") {
             // TS: lib/access.ts:664-669: a template page is filed where its database is.
-            let template = r.get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
+            let template = get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
             let database = match &template {
-                Some(template) => r.get(Table::Databases, text(template, "databaseId").unwrap_or_default())?,
+                Some(template) => get(Table::Databases, text(template, "databaseId").unwrap_or_default())?,
                 None => None,
             };
             let placed = match (&template, &database) {
@@ -188,9 +195,9 @@ impl Access<'_> {
         if truthy(&top, "databaseRowId") {
             // A row's page is filed where its database is. TS: lib/access.ts:670
             let ws = text(doc, "workspaceId");
-            let row = r.get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
+            let row = get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
             let database = match &row {
-                Some(row) => r.get(Table::Databases, text(row, "databaseId").unwrap_or_default())?,
+                Some(row) => get(Table::Databases, text(row, "databaseId").unwrap_or_default())?,
                 None => None,
             };
             let placed = match (&row, &database) {

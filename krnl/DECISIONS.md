@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: exports check kept document and database parents
+
+A legacy native export can read a kept parent after checking its workspace stamp and the
+same project and folder access used for a live parent. A live copy takes precedence.
+An unresolved kept page stays out of the export. The hosted backend reads live parents.
+
 ## 21 Nov 2026: a table port includes move-in for its kept rows
 
 Every workspace table carried by the hosted export must have a native table at release
