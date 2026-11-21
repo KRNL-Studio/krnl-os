@@ -126,6 +126,15 @@ fn jsonb_contains(list: Option<&Value>, item: &Value) -> bool {
     list.and_then(Value::as_array).is_some_and(|l| l.iter().any(|v| jsonb_element_cmp(v, item).is_eq()))
 }
 
+fn has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(fields) => fields.iter().any(|(key, value)| key.contains('\0') || has_nul(value)),
+        _ => false,
+    }
+}
+
 /// A number as jsonb prints it: the decimal JavaScript sent, without an exponent (PG: numeric.c numeric_out).
 fn numeric_text(n: f64) -> String {
     let text = number_text(n);
@@ -550,6 +559,38 @@ impl View<'_> {
         self.property(id).map_or("", |p| string(field(p, "type")))
     }
 
+    /// TS: hub/server/engine/databaseQuery.ts:75-148. PostgreSQL casts these JSON parameters
+    /// during planning, even with no matching rows. A constant group can stop planning later arms.
+    fn check_filter_casts(&self, filter: &Value) -> AppResult<Option<bool>> {
+        let op = string(field(filter, "op"));
+        if op == "and" || op == "or" {
+            let and = op == "and";
+            let mut constant = Some(and);
+            for child in field(filter, "filters").as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                match self.check_filter_casts(child)? {
+                    Some(value) if value != and => return Ok(Some(value)),
+                    None => constant = None,
+                    _ => {}
+                }
+            }
+            return Ok(constant);
+        }
+        let ty = self.ty(string(field(filter, "propertyId")));
+        let value = field(filter, "value");
+        let raw = match op {
+            "any_of" | "none_of" | "contains" | "not_contains" if LIST_TYPES.contains(&ty) => Some(value),
+            "equals" | "not_equals" | "gt" | "gte" | "lt" | "lte" => {
+                let operand = filter_operand(ty, value);
+                operand.filter(|v| ty != "date" || !v.is_string())
+            }
+            _ => None,
+        };
+        if raw.is_some_and(has_nul) {
+            return Err(sql_error("unsupported Unicode escape sequence"));
+        }
+        Ok(None)
+    }
+
     fn zone(&self) -> AppResult<jiff::tz::TimeZone> {
         if let Some(z) = self.zone.borrow().as_ref() {
             return Ok(z.clone());
@@ -644,8 +685,7 @@ impl View<'_> {
             return Ok(Some(if op == "contains" { hit } else { !hit }));
         }
         if ty == "date" {
-            let start = if value.is_object() { field(value, "start") } else { value };
-            if let Some(start) = start.as_str() {
+            if let Some(start) = filter_operand(ty, value).and_then(Value::as_str) {
                 if is_day(start) {
                     // A day compares with the day each value falls on, so 10 October matches 10:00 that day.
                     let day = self.day_of(jsonb_text(e), false)?;
@@ -655,8 +695,7 @@ impl View<'_> {
                 return Ok(compare(op, at, Some(instant_ms(start)), |a, b| a.total_cmp_pg(b)));
             }
         }
-        let value = if ty == "date" && value.is_object() { value.get("start") } else { Some(value) };
-        let value = value.filter(|v| !v.is_null());
+        let value = filter_operand(ty, value).filter(|v| !v.is_null());
         Ok(compare(op, e, value, jsonb_cmp))
     }
 
@@ -783,6 +822,14 @@ fn is_day(s: &str) -> bool {
         && b[4] == b'-'
         && b[7] == b'-'
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn filter_operand<'a>(ty: &str, value: &'a Value) -> Option<&'a Value> {
+    if ty == "date" && value.is_object() {
+        value.get("start")
+    } else {
+        Some(value)
+    }
 }
 
 /// `a OP b` for the comparison filters: equals is `is not distinct from`, not_equals `is distinct from`, and the
@@ -1006,6 +1053,10 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         return Err(bad("Page size must be 1–500"));
     }
     let limit = limit as usize;
+    let filters = request.get("filters").filter(|f| truthy(Some(f)));
+    if let Some(filter) = filters {
+        v.check_filter_casts(filter)?;
+    }
     // The cursor's keys are cast in SQL, once the request has been accepted, and only when they are used.
     let cursor = match (&row_ids, cursor) {
         (None, Some(keys)) => Some(
@@ -1019,7 +1070,6 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
 
     // The rows the view matches. TS: databaseQuery.ts:150-180
     let by_id: HashMap<&str, &Value> = rows.iter().map(|r| (string(field(r, "_id")), r)).collect();
-    let filters = request.get("filters").filter(|f| truthy(Some(f)));
     let mut filtered: Vec<(&Value, Vec<Key>)> = Vec::new();
     for row in rows {
         if field(row, "databaseId") != database_id || field(row, "archived") != &json!(false) {
