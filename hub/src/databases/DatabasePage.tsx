@@ -984,6 +984,7 @@ export function DatabaseView({
             visible={visible}
             editable={data.canEdit && !data.database.conversion}
             imported={setLastBatch}
+            undoImport={undoBatch}
             members={members}
           />
         </div>

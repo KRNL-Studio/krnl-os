@@ -126,14 +126,43 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
   );
 }
 /** The status sits under a long column list, so when an import ends it is scrolled into view. */
-function ImportStatus(props: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+function ImportStatus(props: Parameters<typeof statusBody>[0] & { undoImport?: (batchId: string) => Promise<void> }) {
   const end = useRef<HTMLDivElement>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [undoneBatch, setUndoneBatch] = useState<string>();
   const ended = !props.sending && !props.earlier && (props.job?.status === 'done' || props.job?.status === 'failed');
   useEffect(() => {
     if (ended) end.current?.scrollIntoView?.({ block: 'nearest' });
   }, [ended]);
   const body = statusBody(props);
-  return body ? <div ref={end}>{body}</div> : null;
+  if (!body) return null;
+  const { job, undoImport } = props;
+  const partial = !props.sending && job?.status === 'failed' && job.added + job.updated > 0 ? job : undefined;
+  return (
+    <div ref={end}>
+      {body}
+      {partial && undoImport && partial.batchId !== undoneBatch && (
+        <Button
+          className="mt-2"
+          variant="outline"
+          disabled={undoing}
+          onClick={async () => {
+            setUndoing(true);
+            try {
+              await undoImport(partial.batchId);
+              setUndoneBatch(partial.batchId);
+            } catch (error) {
+              toast.error(errorText(error));
+            } finally {
+              setUndoing(false);
+            }
+          }}
+        >
+          {undoing ? 'Undoing…' : 'Undo import'}
+        </Button>
+      )}
+    </div>
+  );
 }
 export function ImportExport({
   database,
@@ -141,6 +170,7 @@ export function ImportExport({
   visible,
   editable,
   imported,
+  undoImport,
   members,
   mode,
   onClose,
@@ -154,6 +184,7 @@ export function ImportExport({
   visible: Property[];
   editable: boolean;
   imported: (batchId: string) => void;
+  undoImport: (batchId: string) => Promise<void>;
   members: { id: string; name: string }[];
 }) {
   const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });
@@ -716,6 +747,7 @@ export function ImportExport({
               job={job ?? (parsed || busy ? undefined : recent(lastImport))}
               earlier={!job && !parsed && !busy}
               sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
+              undoImport={editable ? undoImport : undefined}
             />
             {notice && (
               <p className="text-base text-destructive" role="alert">
