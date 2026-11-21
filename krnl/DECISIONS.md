@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared document intents carry causal checkpoint heads
+
+Decided for KOB-465 and KOB-466. Native metadata and placement intents use a `v1` JSON
+format, typed row IDs, a transaction ID and a baseline checkpoint digest with sorted causal
+heads. Intent IDs hash the versioned JSON with distinct SHA-256 domains. Replay follows
+known parents and uses the intent ID to order concurrent records. An unknown dependency
+waits. The writer supplies heads from the admitted document or placement scope.
+
+Metadata stores explicit clear and set separately. Concurrent distinct values stay in the
+local conflict projection. The page shows the last common value, or its checkpoint value
+when no unambiguous common edit exists. A resolution identifies the fields it resolves and
+must follow their conflicting heads. Placement commits parent and folder as one pair. A
+cycle, depth overflow or scope change leaves the previous pair in place. Admission, local
+persistence and the resolve API are owned by the writer and sync host packages.
+
 ## 21 Nov 2026: the shared native editor uses exact update-set bases
 
 Decided for KOB-390 and KOB-452. The native editor reads and submits through
