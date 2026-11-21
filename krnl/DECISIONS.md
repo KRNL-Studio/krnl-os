@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: archive restore revisions hold placeholders
+
+Decided in the v0.2 sync plan (KOB-437). Content commits inert `#attachment-unavailable`
+and `#document-unavailable` destinations in Markdown and blocks. Links receives the original
+archive again and resolves those destinations against the live target and its exclusive
+attachment claim. Managed IDs are decoded once before lookup. This also covers URLs with
+line terminators in their query or fragment.
+
+Both cores check the committed upload metadata and digest. Native also hashes the
+destination's stored chunks in the Links transaction. The hosted mutation interface
+exposes the upload's verified digest and metadata. Direct verification of the hosted
+backing object needs a storage engine hook.
+
 ## 21 Nov 2026: product credentials belong to the device that holds them
 
 Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypted profile

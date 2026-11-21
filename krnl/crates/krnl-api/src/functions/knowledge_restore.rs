@@ -2,16 +2,18 @@
 //! preparation; the final mutation rechecks the caller, destination, mappings and live guards.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use krnl_core::managed_refs::{parse_url, ManagedUrl, UNAVAILABLE_ATTACHMENT};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_docs::document::{blocks_node, document_blocks, parse_document};
 use krnl_docs::knowledge::{review_date, tags, MAX_DOCUMENT_DEPTH, MAX_LINKS};
 use krnl_docs::revisions::RevisionKind;
-use krnl_store::{Doc, Index, Order, Read, Write};
-use regex::Regex;
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::agent_api::agent_for;
@@ -19,9 +21,10 @@ use super::agent_api::names::{folder_for, project_for};
 use super::args::{args, optional};
 use super::docs::{create_doc, CreateDocArgs};
 use super::docs_node::prepare_document;
+use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::knowledge::{move_for, safe_integer, update_metadata_for};
-use super::prosemirror::{commit_prepared_document, initialize_document, take_rows};
+use super::prosemirror::{commit_prepared_document, initialize_document};
 use super::{fields, now_ms, str_of};
 use crate::access::{access, assert_can_at, Feature, Level, Place};
 use crate::rpc::{ActionCtx, Ctx};
@@ -46,7 +49,7 @@ struct FileMapping {
     url: String,
 }
 
-// TS: hub/convex/knowledgeRestore.ts:13 args
+// TS: hub/convex/knowledgeRestore.ts:14 args
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RestoreArgs {
@@ -100,7 +103,7 @@ fn archive_review(d: &Value) -> AppResult<Option<f64>> {
     };
     review_date(value)
 }
-// TS: hub/convex/knowledgeRestore.ts:65 archive
+// TS: hub/convex/knowledgeRestore.ts:66 archive
 fn archive(a: &RestoreArgs) -> AppResult<&Value> {
     let d = &a.document;
     if !d.is_object() || js_len(&serde_json::to_string(d)?) > 2_000_000 {
@@ -192,6 +195,7 @@ fn archive(a: &RestoreArgs) -> AppResult<&Value> {
                         || f.get("url").is_some_and(|v| !v.is_string())
                         || f.get("size").is_some_and(|v| v.as_f64().is_none_or(|n| !safe_integer(n) || n < 0.0))
                         || f.get("contentType").is_some_and(|v| !v.is_string())
+                        || f.get("sha256").is_some_and(|v| v.as_str().and_then(attachment_digest).is_none())
                 })
         })
     }) {
@@ -199,7 +203,7 @@ fn archive(a: &RestoreArgs) -> AppResult<&Value> {
     }
     Ok(d)
 }
-// TS: hub/convex/knowledgeRestore.ts:137 visibleDoc
+// TS: hub/convex/knowledgeRestore.ts:139 visibleDoc
 fn visible_doc(ctx: &Ctx, r: &Read, me: &Doc, reference: &str, edit: bool) -> AppResult<Doc> {
     let doc = if is_id_of(reference, Table::Docs) { r.get(Table::Docs, reference)? } else { None };
     let doc = doc
@@ -221,7 +225,7 @@ struct State {
 fn doc_id(doc: Option<&Doc>) -> Option<&str> {
     doc.map(|d| str_of(d, "_id"))
 }
-// TS: hub/convex/knowledgeRestore.ts:148 state
+// TS: hub/convex/knowledgeRestore.ts:150 state
 fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
     let d = archive(a)?;
     if a.mcp_token_hash.is_some()
@@ -321,42 +325,54 @@ fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
     }
     Ok(State { me, target, parent, project, folder })
 }
-// TS: hub/convex/knowledgeRestore.ts:210 authorize (internalMutation)
+// TS: hub/convex/knowledgeRestore.ts:212 authorize (internalMutation)
 fn authorize(ctx: &Ctx, w: &Write, value: Value) -> AppResult<Value> {
     state(ctx, w, &args(value)?)?;
     Ok(Value::Null)
 }
-// TS: hub/convex/knowledgeRestore.ts:219 docUrl. JavaScript's `.` matches no line terminator.
-fn doc_url(value: &str) -> Option<(String, String, bool)> {
-    static ATLAS: OnceLock<Regex> = OnceLock::new();
-    static PATH: OnceLock<Regex> = OnceLock::new();
-    let atlas = ATLAS
-        .get_or_init(|| Regex::new(r"^atlas://doc/([^/?#]+)([?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern"));
-    if let Some(c) = atlas.captures(value) {
-        return Some((c[1].into(), c.get(2).map_or("", |v| v.as_str()).into(), true));
-    }
-    let path = PATH.get_or_init(|| {
-        Regex::new(r"^(?:https?://[^/]+)?/(?:w/[^/]+/(?:p/[^/]+/)?)?docs/([^/?#]+)([?#][^\n\r\x{2028}\x{2029}]*)?$")
-            .expect("valid pattern")
-    });
-    path.captures(value).map(|c| (c[1].into(), c.get(2).map_or("", |v| v.as_str()).into(), false))
+// TS: hub/convex/knowledgeRestore.ts:221 attachmentDigest.
+fn attachment_digest(value: &str) -> Option<[u8; 32]> {
+    let bytes = if value.len() == 64 { hex::decode(value).ok()? } else { STANDARD.decode(value).ok()? };
+    bytes.try_into().ok()
 }
-// TS: hub/convex/knowledgeRestore.ts:225 fileId
-fn file_id(value: &str) -> Option<String> {
-    static ATLAS: OnceLock<Regex> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| {
-        Regex::new(r"^atlas://file/([^/?#]+)(?:[?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern")
-    });
-    if let Some(c) = atlas.captures(value) {
-        return Some(c[1].into());
+
+/// Native's storage transaction owns the bytes alongside their metadata and claims.
+fn verify_attachment(w: &Write, meta: &Doc, digest: [u8; 32]) -> AppResult<()> {
+    let bad_checksum = || bad("Mapped attachment bytes do not match their checksum");
+    let size = meta.get("size").and_then(Value::as_u64).ok_or_else(bad_checksum)?;
+    let path = meta.get("path").and_then(Value::as_str).unwrap_or_default();
+    let key = meta.get("key").and_then(Value::as_str).unwrap_or(path);
+    let mut query = w
+        .conn()
+        .prepare_cached("select n, bytes from fileChunks where id = ?1 order by n")
+        .map_err(anyhow::Error::from)?;
+    let mut chunks = query.query([key]).map_err(anyhow::Error::from)?;
+    let mut expected_number = 0;
+    let mut remaining = size;
+    let mut hash = Sha256::new();
+    while let Some(chunk) = chunks.next().map_err(anyhow::Error::from)? {
+        let number: u64 = chunk.get(0).map_err(anyhow::Error::from)?;
+        let bytes: Vec<u8> = chunk.get(1).map_err(anyhow::Error::from)?;
+        let length = remaining.min(storage::ATTACHMENT_CHUNK_BYTES as u64);
+        if number != expected_number || (length == 0 && number != 0) || bytes.len() as u64 != length {
+            return Err(bad_checksum());
+        }
+        hash.update(bytes);
+        remaining -= length;
+        expected_number += 1;
     }
-    let url =
-        Url::options().base_url(Some(&Url::parse("https://archive.invalid").expect("valid base"))).parse(value).ok()?;
-    url.path()
-        .starts_with("/api/storage/")
-        .then(|| url.query_pairs().find(|(k, _)| k == "storageId").map(|(_, v)| v.into_owned()))
-        .flatten()
+    let actual: [u8; 32] = hash.finalize().into();
+    if expected_number == 0 || remaining != 0 || actual != digest {
+        return Err(bad_checksum());
+    }
+    Ok(())
 }
+
+// TS: hub/convex/knowledgeRestore.ts:244 managedUrl.
+fn managed_url(value: &str) -> AppResult<Option<ManagedUrl<'_>>> {
+    parse_url(value).map_err(|e| bad(e.to_string()))
+}
+
 struct Remap<'a, 'b> {
     ctx: &'a Ctx<'b>,
     w: &'a Write<'a>,
@@ -382,40 +398,30 @@ impl Remap<'_, '_> {
         }
         let mapping =
             own(&self.a.storage_map, old).ok_or_else(|| bad(format!("Missing attachment mapping for {old}")))?;
-        let valid = is_id_of(&mapping.storage_id, Table::Storage);
-        let rows = if valid {
-            take_rows(
-                self.w.walk(
-                    &Index::get(Table::DocMedia, "by_storageId")?.eq("storageId", mapping.storage_id.as_str()),
-                    Order::Asc,
-                    None,
-                )?,
-                2,
-            )
+        let meta = if is_id_of(&mapping.storage_id, Table::Storage) {
+            let claims = claims_of(self.w, &mapping.storage_id)?;
+            let claimed = claims.count == 1
+                && claims.doc_media.first().is_some_and(|claim| {
+                    claim.get("removedAt").is_none()
+                        && claim.get("docId").and_then(Value::as_str) == doc_id(self.state.target.as_ref())
+                        && claim.get("workspaceId") == self.state.me.get("workspaceId")
+                });
+            if claimed {
+                self.w.get(Table::Storage, &mapping.storage_id)?
+            } else {
+                None
+            }
         } else {
-            Vec::new()
+            None
         };
-        let board = if valid {
-            !take_rows(
-                self.w.walk(
-                    &Index::get(Table::BoardMedia, "by_storageId")?.eq("storageId", mapping.storage_id.as_str()),
-                    Order::Asc,
-                    None,
-                )?,
-                1,
-            )
-            .is_empty()
-        } else {
-            false
-        };
-        let meta = if valid { self.w.get(Table::Storage, &mapping.storage_id)? } else { None };
-        let claimed = rows.len() == 1
-            && rows[0].get("docId").and_then(Value::as_str) == doc_id(self.state.target.as_ref())
-            && rows[0].get("workspaceId") == self.state.me.get("workspaceId")
-            && !board;
-        let Some(meta) = meta.filter(|_| claimed) else {
+        let Some(meta) = meta.filter(|meta| meta.get("workspaceId") == self.state.me.get("workspaceId")) else {
             return Err(AppError::app("forbidden", "Mapped attachment does not belong to the restored document"));
         };
+        let digest = meta
+            .get("sha256")
+            .and_then(Value::as_str)
+            .and_then(attachment_digest)
+            .ok_or_else(|| bad("Mapped attachment checksum is unavailable"))?;
         let archived = self
             .a
             .document
@@ -427,6 +433,7 @@ impl Remap<'_, '_> {
                 || text(f, "contentType").is_some_and(|t| {
                     t != meta.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream")
                 })
+                || text(f, "sha256").is_some_and(|hash| attachment_digest(hash) != Some(digest))
         }) {
             return Err(bad("Mapped attachment metadata differs from the archive"));
         }
@@ -444,84 +451,129 @@ impl Remap<'_, '_> {
             || url.query_pairs().find(|(k, _)| k == "storageId").is_none_or(|(_, v)| v != mapping.storage_id)
             || current
                 .as_ref()
-                .is_some_and(|current| Url::parse(current).map_or(true, |current| current.origin() != url.origin()))
+                .is_none_or(|current| Url::parse(current).map_or(true, |current| current.origin() != url.origin()))
         {
             return Err(bad("Mapped attachment URL does not address the uploaded file"));
         }
+        verify_attachment(self.w, &meta, digest)?;
         let reference = format!("atlas://file/{}", mapping.storage_id);
         self.files.insert(old.into(), reference.clone());
         Ok(reference)
     }
+}
+
+trait BlockReferences {
+    fn url(&mut self, value: &str) -> AppResult<String>;
+    fn storage_id(&mut self, old: &str) -> AppResult<Option<String>>;
+}
+
+impl BlockReferences for Remap<'_, '_> {
     fn url(&mut self, value: &str) -> AppResult<String> {
-        if let Some((old, suffix, atlas)) = doc_url(value) {
-            let doc = self.mapped_doc(&old)?;
-            return Ok(if atlas {
-                format!("atlas://doc/{}{suffix}", str_of(&doc, "_id"))
-            } else {
-                let project = doc
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .filter(|p| !p.is_empty())
-                    .map(|p| format!("p/{p}/"))
-                    .unwrap_or_default();
-                format!("/w/{}/{project}docs/{}{suffix}", str_of(&self.state.me, "workspaceId"), str_of(&doc, "_id"))
-            });
+        if let Some(old) = self.attachment_urls.get(value).cloned() {
+            return self.mapped_file(&old);
         }
-        let storage_id = self.attachment_urls.get(value).cloned().or_else(|| file_id(value)).filter(|s| !s.is_empty());
-        match storage_id {
-            Some(id) => self.mapped_file(&id),
+        match managed_url(value)? {
+            Some(ManagedUrl::Document { id, suffix, atlas }) => {
+                let doc = self.mapped_doc(&id)?;
+                Ok(if atlas {
+                    format!("atlas://doc/{}{suffix}", str_of(&doc, "_id"))
+                } else {
+                    let project = doc
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!("p/{p}/"))
+                        .unwrap_or_default();
+                    format!(
+                        "/w/{}/{project}docs/{}{suffix}",
+                        str_of(&self.state.me, "workspaceId"),
+                        str_of(&doc, "_id")
+                    )
+                })
+            }
+            Some(ManagedUrl::Attachment { id }) => self.mapped_file(&id),
             None => Ok(value.into()),
         }
     }
-    fn inline(&mut self, value: &mut Value) -> AppResult<()> {
-        if let Some(items) = value.as_array_mut() {
-            for item in items {
-                self.inline(item)?;
-            }
-            return Ok(());
-        }
-        let Some(node) = value.as_object_mut() else { return Ok(()) };
-        if node.get("type").and_then(Value::as_str) == Some("link") {
-            if let Some(href) = node.get("href").and_then(Value::as_str) {
-                let mapped = self.url(href)?;
-                node.insert("href".into(), json!(mapped));
-            }
-        }
-        for key in ["content", "rows", "cells"] {
-            if let Some(value) = node.get_mut(key) {
-                self.inline(value)?;
-            }
-        }
-        Ok(())
-    }
-    fn block(&mut self, value: &mut Value) -> AppResult<()> {
-        let Some(node) = value.as_object_mut() else { return Ok(()) };
-        if let Some(content) = node.get_mut("content") {
-            self.inline(content)?;
-        }
-        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            for child in children {
-                self.block(child)?;
-            }
-        }
-        if matches!(node.get("type").and_then(Value::as_str), Some("image" | "file" | "audio" | "video")) {
-            if let Some(props) = node.get_mut("props").and_then(Value::as_object_mut) {
-                if let Some(url) = props.get("url").and_then(Value::as_str) {
-                    let mapped = self.url(url)?;
-                    props.insert("url".into(), json!(mapped));
-                }
-                if let Some(old) = props.get("storageId").and_then(Value::as_str) {
-                    self.mapped_file(old)?;
-                    let mapping = own(&self.a.storage_map, old)
-                        .ok_or_else(|| bad(format!("Missing attachment mapping for {old}")))?;
-                    props.insert("storageId".into(), json!(mapping.storage_id));
-                }
-            }
-        }
-        Ok(())
+
+    fn storage_id(&mut self, old: &str) -> AppResult<Option<String>> {
+        self.mapped_file(old)?;
+        Ok(own(&self.a.storage_map, old).map(|mapping| mapping.storage_id.clone()))
     }
 }
-// TS: hub/convex/knowledgeRestore.ts:238 remap
+
+struct Placeholders<'a>(HashSet<&'a str>);
+
+// TS: hub/convex/knowledgeRestore.ts:460 contentPlaceholder.
+impl BlockReferences for Placeholders<'_> {
+    fn url(&mut self, value: &str) -> AppResult<String> {
+        if self.0.contains(value) {
+            return Ok(UNAVAILABLE_ATTACHMENT.into());
+        }
+        Ok(match managed_url(value)? {
+            Some(ManagedUrl::Document { .. }) => "#document-unavailable",
+            Some(ManagedUrl::Attachment { .. }) => UNAVAILABLE_ATTACHMENT,
+            None => value,
+        }
+        .into())
+    }
+
+    fn storage_id(&mut self, _old: &str) -> AppResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+// TS: hub/convex/knowledgeRestore.ts:470 mapBlocks.
+fn map_inline(references: &mut impl BlockReferences, value: &mut Value) -> AppResult<()> {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            map_inline(references, item)?;
+        }
+        return Ok(());
+    }
+    let Some(node) = value.as_object_mut() else { return Ok(()) };
+    if node.get("type").and_then(Value::as_str) == Some("link") {
+        if let Some(href) = node.get("href").and_then(Value::as_str) {
+            let mapped = references.url(href)?;
+            node.insert("href".into(), json!(mapped));
+        }
+    }
+    for key in ["content", "rows", "cells"] {
+        if let Some(value) = node.get_mut(key) {
+            map_inline(references, value)?;
+        }
+    }
+    Ok(())
+}
+fn map_block(references: &mut impl BlockReferences, value: &mut Value) -> AppResult<()> {
+    let Some(node) = value.as_object_mut() else { return Ok(()) };
+    if let Some(content) = node.get_mut("content") {
+        map_inline(references, content)?;
+    }
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            map_block(references, child)?;
+        }
+    }
+    if matches!(node.get("type").and_then(Value::as_str), Some("image" | "file" | "audio" | "video")) {
+        if let Some(props) = node.get_mut("props").and_then(Value::as_object_mut) {
+            if let Some(url) = props.get("url").and_then(Value::as_str) {
+                let mapped = references.url(url)?;
+                props.insert("url".into(), json!(mapped));
+            }
+            if let Some(old) = props.get("storageId").and_then(Value::as_str) {
+                if let Some(mapped) = references.storage_id(old)? {
+                    props.insert("storageId".into(), json!(mapped));
+                } else {
+                    props.remove("storageId");
+                    props.insert("url".into(), json!(UNAVAILABLE_ATTACHMENT));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+// TS: hub/convex/knowledgeRestore.ts:266 remap
 fn remap(
     ctx: &Ctx,
     w: &Write,
@@ -553,11 +605,11 @@ fn remap(
         .transpose()?;
     let source_url = text(&a.document, "sourceUrl").map(|url| mapper.url(url)).transpose()?;
     for block in &mut blocks {
-        mapper.block(block)?;
+        map_block(&mut mapper, block)?;
     }
     Ok((blocks, successor, source_url))
 }
-// TS: hub/convex/knowledgeRestore.ts:353 commit (internalMutation)
+// TS: hub/convex/knowledgeRestore.ts:356 commit (internalMutation)
 fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
     let content = value
         .as_object_mut()
@@ -595,6 +647,21 @@ fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
         w.patch(Table::Docs, id, patch)?;
         return Ok(json!({ "documentId": id, "revision": written.revision, "baseVersion": written.base_version }));
     }
+    let mut placeholders = Placeholders(
+        d.get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| text(file, "url"))
+            .collect(),
+    );
+    let source = document_blocks(&parse_document(&content)?)?;
+    let mut blocks = source.clone();
+    for block in &mut blocks {
+        map_block(&mut placeholders, block)?;
+    }
+    let content = if blocks == source { content } else { blocks_node(&json!(blocks))?.to_json_string() };
+    let source_url = text(d, "sourceUrl").map(|url| placeholders.url(url)).transpose()?;
     let id = match doc_id(s.target.as_ref()) {
         Some(id) => id.to_owned(),
         None => create_doc(
@@ -639,7 +706,7 @@ fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
     }
     w.patch(Table::Docs, &id, fields(json!({
         "title": js_trim(text(d, "title").unwrap_or_default()), "icon": d.get("icon"), "docType": text(d, "docType").unwrap_or("note"),
-        "tags": archive_tags(d)?, "reviewDueAt": archive_review(d)?.map(js_number), "sourceUrl": d.get("sourceUrl"), "restoreProvenance": provenance,
+        "tags": archive_tags(d)?, "reviewDueAt": archive_review(d)?.map(js_number), "sourceUrl": source_url, "restoreProvenance": provenance,
         "status": "draft", "reviewedAt": null, "reviewedBy": null, "supersededBy": null,
         "sourceHash": null, "sourceRevision": null, "sourceBaseVersion": null, "updatedAt": js_number(now_ms()), "updatedBy": str_of(&s.me, "_id"),
     })))?;
@@ -657,7 +724,7 @@ fn guards(value: &mut Value, a: &RestoreArgs) {
 type CommitHook = Box<dyn FnOnce(&ActionCtx)>;
 #[cfg(test)]
 thread_local! { static BEFORE_COMMIT: std::cell::RefCell<Option<CommitHook>> = const { std::cell::RefCell::new(None) }; }
-// TS: hub/convex/knowledgeRestore.ts:439 call (internalAction)
+// TS: hub/convex/knowledgeRestore.ts:446 call (internalAction)
 pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     let a: RestoreArgs = args(value.clone())?;
     let d = archive(&a)?;

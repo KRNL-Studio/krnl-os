@@ -7,6 +7,7 @@ import { createDoc } from './docs';
 import { access, assertCanAt, atLeast, fail } from './lib/access';
 import { blocksNode, documentBlocks, parseDocument } from './lib/document';
 import { MAX_DOCUMENT_DEPTH, MAX_LINKS, reviewDate, tags } from './lib/knowledge';
+import { claimsOf } from './lib/media';
 import { moveFor, updateMetadataFor } from './knowledge';
 import { commitPreparedDocument, initializeDocument } from './prosemirror';
 
@@ -24,8 +25,8 @@ const args = {
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
 };
-type RestoreArgs = Infer<ReturnType<typeof validator>>;
-function validator() {
+type RestoreArgs = Infer<ReturnType<typeof _validator>>;
+function _validator() {
   return v.object(args);
 }
 type ArchiveDocument = {
@@ -54,7 +55,7 @@ type ArchiveDocument = {
     restoredAt: number;
   };
   links?: { id?: string; _id?: string }[];
-  attachments?: { storageId: string; url?: string; size?: number; contentType?: string }[];
+  attachments?: { storageId: string; url?: string; size?: number; contentType?: string; sha256?: string }[];
 };
 type RestoreResult = { documentId: Id<'docs'>; revision: number; baseVersion: number };
 const result = v.object({ documentId: v.id('docs'), revision: v.number(), baseVersion: v.number() });
@@ -127,7 +128,8 @@ function archive(a: RestoreArgs): ArchiveDocument {
           !file.storageId ||
           (file.url !== undefined && typeof file.url !== 'string') ||
           (file.size !== undefined && (!Number.isSafeInteger(file.size) || file.size < 0)) ||
-          (file.contentType !== undefined && typeof file.contentType !== 'string'),
+          (file.contentType !== undefined && typeof file.contentType !== 'string') ||
+          (file.sha256 !== undefined && !attachmentDigest(file.sha256)),
       ))
   )
     fail('bad_request', 'Invalid archive attachments');
@@ -216,23 +218,49 @@ export const authorize = internalMutation({
   },
 });
 
-function docUrl(value: string): { id: string; suffix: string; atlas: boolean } | null {
-  const atlas = /^atlas:\/\/doc\/([^/?#]+)([?#].*)?$/.exec(value);
-  if (atlas) return { id: atlas[1], suffix: atlas[2] ?? '', atlas: true };
-  const path = /^(?:https?:\/\/[^/]+)?\/(?:w\/[^/]+\/(?:p\/[^/]+\/)?)?docs\/([^/?#]+)([?#].*)?$/.exec(value);
-  return path ? { id: path[1], suffix: path[2] ?? '', atlas: false } : null;
-}
-function fileId(value: string): string | undefined {
-  const atlas = /^atlas:\/\/file\/([^/?#]+)(?:[?#].*)?$/.exec(value);
-  if (atlas) return atlas[1];
-  try {
-    const parsed = new URL(value, 'https://archive.invalid');
-    return parsed.pathname.startsWith('/api/storage/')
-      ? (parsed.searchParams.get('storageId') ?? undefined)
-      : undefined;
-  } catch {
-    return undefined;
+function attachmentDigest(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (/^[a-f0-9]{64}$/i.test(value)) return value.toLowerCase();
+  if (/^[A-Za-z0-9+/]{43}=$/.test(value)) {
+    const digest = Buffer.from(value, 'base64');
+    if (digest.toString('base64') === value) return digest.toString('hex');
   }
+  return undefined;
+}
+function decoded(value: string, query: boolean) {
+  try {
+    return decodeURIComponent(query ? value.replace(/\+/g, ' ') : value);
+  } catch {
+    return fail('bad_request', 'Invalid managed reference URL');
+  }
+}
+function oldId(value: string, query = false) {
+  const id = decoded(value, query);
+  if (id && !/[/\\?#]/.test(id) && !id.includes('\0')) return id;
+  return fail('bad_request', 'Invalid managed reference URL');
+}
+
+type ManagedUrl = { kind: 'doc'; id: string; suffix: string; atlas: boolean } | { kind: 'file'; id: string };
+function managedUrl(value: string): ManagedUrl | undefined {
+  const end = value.search(/[?#]/);
+  const path = end === -1 ? value : value.slice(0, end);
+  const suffix = end === -1 ? '' : value.slice(end);
+  if (path.startsWith('atlas://doc/')) return { kind: 'doc', id: oldId(path.slice(12)), suffix, atlas: true };
+  if (path.startsWith('atlas://file/')) return { kind: 'file', id: oldId(path.slice(13)) };
+  const absolute = /^(?:([a-z][a-z0-9+.-]*):)?\/\/[^/]*/i.exec(path);
+  if (absolute?.[1] && !/^https?$/i.test(absolute[1])) return undefined;
+  const local = absolute ? path.slice(absolute[0].length) : path;
+  if (local.startsWith('/api/storage/') || local.startsWith('api/storage/')) {
+    const query = suffix.startsWith('?') ? suffix.slice(1).split('#', 1)[0] : '';
+    for (const pair of query.split('&')) {
+      const equal = pair.indexOf('=');
+      if (equal >= 0 && decoded(pair.slice(0, equal), true) === 'storageId')
+        return { kind: 'file', id: oldId(pair.slice(equal + 1), true) };
+    }
+    return fail('bad_request', 'Invalid managed reference URL');
+  }
+  const doc = /^\/(?:w\/[^/]+\/(?:p\/[^/]+\/)?)?docs\/([^/?#]+)$/.exec(local);
+  return doc ? { kind: 'doc', id: oldId(doc[1]), suffix, atlas: false } : undefined;
 }
 
 async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typeof state>>, blocks: unknown[]) {
@@ -251,38 +279,33 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
     if (files.has(old)) return files.get(old)!;
     const mapping = own(a.storageMap, old) ?? fail('bad_request', `Missing attachment mapping for ${old}`);
     const storageId = ctx.db.system.normalizeId('_storage', mapping.storageId);
-    const rows =
-      storageId &&
-      (await ctx.db
-        .query('docMedia')
-        .withIndex('by_storageId', (q) => q.eq('storageId', storageId))
-        .take(2));
-    const board =
-      storageId &&
-      (await ctx.db
-        .query('boardMedia')
-        .withIndex('by_storageId', (q) => q.eq('storageId', storageId))
-        .first());
+    const claims = storageId && (await claimsOf(ctx, storageId));
+    const claim = claims && claims.docMedia[0];
     const meta = storageId && (await ctx.db.system.get('_storage', storageId));
     if (
-      !rows ||
-      rows.length !== 1 ||
-      rows[0].docId !== target._id ||
-      rows[0].workspaceId !== s.me.workspaceId ||
-      board ||
-      !meta
+      !claims ||
+      claims.count !== 1 ||
+      !claim ||
+      claim.removedAt !== undefined ||
+      claim.docId !== target._id ||
+      claim.workspaceId !== s.me.workspaceId ||
+      !meta ||
+      !('workspaceId' in meta) ||
+      meta.workspaceId !== s.me.workspaceId
     )
       fail('forbidden', 'Mapped attachment does not belong to the restored document');
+    const digest = attachmentDigest(meta.sha256);
+    if (!digest) fail('bad_request', 'Mapped attachment checksum is unavailable');
     const archived = s.d.attachments?.find((f) => f.storageId === old);
     if (
       archived &&
       ((archived.size !== undefined && archived.size !== meta.size) ||
         (archived.contentType !== undefined &&
-          archived.contentType !== (meta.contentType ?? 'application/octet-stream')))
+          archived.contentType !== (meta.contentType ?? 'application/octet-stream')) ||
+        (archived.sha256 !== undefined && attachmentDigest(archived.sha256) !== digest))
     )
       fail('bad_request', 'Mapped attachment metadata differs from the archive');
     // The upload URL must address this stored object, never an arbitrary replacement URL.
-    const raw = meta as typeof meta & { path?: string };
     let url: URL;
     try {
       url = new URL(mapping.url);
@@ -290,13 +313,14 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
       fail('bad_request', 'Invalid mapped attachment URL');
     }
     const current = await ctx.storage.getUrl(storageId);
+    const path = 'path' in meta && typeof meta.path === 'string' ? meta.path : '';
     if (
       !['https:', 'http:'].includes(url.protocol) ||
       url.username ||
       url.password ||
-      url.pathname !== `/api/storage/${encodeURIComponent(raw.path ?? '')}` ||
+      url.pathname !== `/api/storage/${encodeURIComponent(path)}` ||
       url.searchParams.get('storageId') !== storageId ||
-      (current && new URL(current).origin !== url.origin)
+      (!current || new URL(current).origin !== url.origin)
     )
       fail('bad_request', 'Mapped attachment URL does not address the uploaded file');
     // Stored content keeps the stable file reference; download links are short-lived and
@@ -306,47 +330,26 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
     return reference;
   };
   const url = async (value: string) => {
-    const linked = docUrl(value);
-    if (linked) {
+    const attached = attachmentUrls.get(value);
+    if (attached) return await mappedFile(attached);
+    const linked = managedUrl(value);
+    if (linked?.kind === 'doc') {
       const doc = await mappedDoc(linked.id);
       return linked.atlas
         ? `atlas://doc/${doc._id}${linked.suffix}`
         : `/w/${s.me.workspaceId}/${doc.projectId ? `p/${doc.projectId}/` : ''}docs/${doc._id}${linked.suffix}`;
     }
-    const storageId = attachmentUrls.get(value) ?? fileId(value);
-    return storageId ? await mappedFile(storageId) : value;
-  };
-  // Visit only BlockNote link destinations and media props, including nested/table content.
-  const inline = async (value: unknown): Promise<unknown> => {
-    if (Array.isArray(value)) return Promise.all(value.map(inline));
-    if (!value || typeof value !== 'object') return value;
-    const node = value as Record<string, unknown>;
-    const copy = { ...node };
-    if (node.type === 'link' && typeof node.href === 'string') copy.href = await url(node.href);
-    for (const key of ['content', 'rows', 'cells']) if (node[key] !== undefined) copy[key] = await inline(node[key]);
-    return copy;
-  };
-  const block = async (value: unknown): Promise<unknown> => {
-    const node = value as Record<string, unknown>;
-    const copy = { ...node };
-    if (node.content !== undefined) copy.content = await inline(node.content);
-    if (Array.isArray(node.children)) copy.children = await Promise.all(node.children.map(block));
-    if (mediaTypes.has(String(node.type)) && node.props && typeof node.props === 'object') {
-      const props = { ...(node.props as Record<string, unknown>) };
-      if (typeof props.url === 'string') props.url = await url(props.url);
-      if (typeof props.storageId === 'string') {
-        await mappedFile(props.storageId);
-        props.storageId = own(a.storageMap, props.storageId)!.storageId;
-      }
-      copy.props = props;
-    }
-    return copy;
+    return linked?.kind === 'file' ? await mappedFile(linked.id) : value;
   };
   for (const link of s.d.links ?? []) await mappedDoc((link.id ?? link._id)!);
   for (const file of s.d.attachments ?? []) await mappedFile(file.storageId);
   const supersededBy = s.d.supersededBy ? (await mappedDoc(s.d.supersededBy))._id : undefined;
   const sourceUrl = s.d.sourceUrl && (await url(s.d.sourceUrl));
-  return { blocks: await Promise.all(blocks.map(block)), supersededBy, sourceUrl };
+  const mapped = await mapBlocks(blocks, url, async (id) => {
+    await mappedFile(id);
+    return own(a.storageMap, id)!.storageId;
+  });
+  return { blocks: mapped, supersededBy, sourceUrl };
 }
 
 /** Authorization, current scope, version checks, mappings, and writes share this transaction. */
@@ -384,6 +387,10 @@ export const commit = internalMutation({
       });
       return { documentId: s.target!._id, revision: written.revision, baseVersion: written.baseVersion };
     }
+    const placeholder = contentPlaceholder(s.d);
+    const source = documentBlocks(parseDocument(a.content));
+    const blocks = await mapBlocks(source, (value) => Promise.resolve(placeholder(value)), () => Promise.resolve(undefined));
+    const content = JSON.stringify(blocks) === JSON.stringify(source) ? a.content : JSON.stringify(blocksNode(blocks).toJSON());
     const id =
       s.target?._id ??
       (await createDoc(
@@ -401,20 +408,20 @@ export const commit = internalMutation({
     const written = s.target
       ? await commitPreparedDocument(ctx, s.me, {
           docId: id,
-          content: a.content,
+          content,
           expectedRevision: a.expectedRevision,
           baseVersion: a.baseVersion,
           reason: 'Archive content restore',
           kind: 'restore',
         })
-      : await initializeDocument(ctx, id, s.me._id, a.content, 'Archive content restore', 'restore');
+      : await initializeDocument(ctx, id, s.me._id, content, 'Archive content restore', 'restore');
     await ctx.db.patch('docs', id, {
       title: s.d.title.trim(),
       icon: s.d.icon,
       docType: s.d.docType ?? 'note',
       tags: tags(s.d.tags),
       reviewDueAt: reviewDate(s.d.reviewDueAt),
-      sourceUrl: s.d.sourceUrl,
+      sourceUrl: s.d.sourceUrl && placeholder(s.d.sourceUrl),
       restoreProvenance: {
         documentId: s.d._id,
         workspaceId: s.d.workspaceId,
@@ -449,3 +456,51 @@ export const call = internalAction({
     return await ctx.runMutation(internal.knowledgeRestore.commit, { ...a, content: prepared.content });
   },
 });
+
+function contentPlaceholder(document: ArchiveDocument) {
+  const attachmentUrls = new Set((document.attachments ?? []).map((file) => file.url));
+  return (value: string) => {
+    if (attachmentUrls.has(value)) return '#attachment-unavailable';
+    const linked = managedUrl(value);
+    if (linked?.kind === 'doc') return '#document-unavailable';
+    return linked?.kind === 'file' ? '#attachment-unavailable' : value;
+  };
+}
+
+async function mapBlocks(
+  blocks: unknown[],
+  url: (value: string) => Promise<string>,
+  storageId: (value: string) => Promise<string | undefined>,
+) {
+  // Visit only BlockNote link destinations and media props, including nested/table content.
+  const inline = async (value: unknown): Promise<unknown> => {
+    if (Array.isArray(value)) return Promise.all(value.map(inline));
+    if (!value || typeof value !== 'object') return value;
+    const node = value as Record<string, unknown>;
+    const copy = { ...node };
+    if (node.type === 'link' && typeof node.href === 'string') copy.href = await url(node.href);
+    for (const key of ['content', 'rows', 'cells']) if (node[key] !== undefined) copy[key] = await inline(node[key]);
+    return copy;
+  };
+  const block = async (value: unknown): Promise<unknown> => {
+    if (!value || typeof value !== 'object') return value;
+    const node = value as Record<string, unknown>;
+    const copy = { ...node };
+    if (node.content !== undefined) copy.content = await inline(node.content);
+    if (Array.isArray(node.children)) copy.children = await Promise.all(node.children.map(block));
+    if (mediaTypes.has(String(node.type)) && node.props && typeof node.props === 'object') {
+      const props = { ...(node.props as Record<string, unknown>) };
+      if (typeof props.url === 'string') props.url = await url(props.url);
+      if (typeof props.storageId === 'string') {
+        const id = await storageId(props.storageId);
+        if (id === undefined) {
+          delete props.storageId;
+          props.url = '#attachment-unavailable';
+        } else props.storageId = id;
+      }
+      copy.props = props;
+    }
+    return copy;
+  };
+  return Promise.all(blocks.map(block));
+}

@@ -1,5 +1,5 @@
 //! knowledgeRestore.test.ts: 7 of 7 cases. Fixtures seed the existing local store instead of
-//! hosted sign-in/upload provisioning. No remote-object or file-byte coverage is claimed.
+//! hosted sign-in/upload provisioning. Native restore tests also inspect the committed bytes.
 use super::*;
 use crate::functions::agent_api::tests::{Studio, World};
 use crate::functions::docs_node::{read_document, write_document};
@@ -257,7 +257,7 @@ fn attachments_require_exclusive_ownership_metadata_and_object_url() {
     let source = json!({ "_id": "oldMediaPage", "title": "Media", "archived": true,
         "attachments": [{ "storageId": "oldStorage", "size": 3, "contentType": "image/png", "url": old_url }],
         "blocks": [{ "id": "image", "type": "image", "props": { "url": old_url, "caption": format!("Literal {old_url}") } },
-            { "id": "download", "type": "paragraph", "content": [{ "type": "link", "href": "atlas://file/oldStorage", "content": text_blocks("Download") }] }] });
+            { "id": "download", "type": "paragraph", "content": [{ "type": "link", "href": "atlas://file/%6FldStorage", "content": text_blocks("Download") }] }] });
     let target = f.copy(source.clone());
     let id = &target["documentId"];
     assert_eq!(f.read(id)["doc"]["archived"], false);
@@ -266,6 +266,7 @@ fn attachments_require_exclusive_ownership_metadata_and_object_url() {
         f.w.app
             .store
             .write(|w| {
+                storage::put_bytes(w, "restored-image", b"abc")?;
                 storage::record_upload(
                     w,
                     &storage::UploadRecord {
@@ -276,7 +277,7 @@ fn attachments_require_exclusive_ownership_metadata_and_object_url() {
                         owner: "unused-owner".into(),
                         size: 3,
                         content_type: Some("image/png".into()),
-                        sha256: "abc".into(),
+                        sha256: STANDARD.encode(Sha256::digest(b"abc")),
                         grant: None,
                     },
                 )
@@ -300,7 +301,10 @@ fn attachments_require_exclusive_ownership_metadata_and_object_url() {
     f.w.patch(Table::DocMedia, &media, json!({ "workspaceId": "foreign" }));
     error(f.restore(links.clone()), "forbidden", "Mapped attachment does not belong to the restored document");
     f.w.patch(Table::DocMedia, &media, json!({ "workspaceId": f.s.ws }));
-    for metadata in [json!({ "size": 4 }), json!({ "contentType": "audio/ogg" })] {
+    f.w.patch(Table::DocMedia, &media, json!({ "removedAt": 123 }));
+    error(f.restore(links.clone()), "forbidden", "Mapped attachment does not belong to the restored document");
+    f.w.patch(Table::DocMedia, &media, json!({ "removedAt": null }));
+    for metadata in [json!({ "size": 4 }), json!({ "contentType": "audio/ogg" }), json!({"sha256":"00".repeat(32)})] {
         let mut changed = links.clone();
         for (key, value) in metadata.as_object().unwrap() {
             changed["document"]["attachments"][0][key] = value.clone();
@@ -330,6 +334,24 @@ fn attachments_require_exclusive_ownership_metadata_and_object_url() {
         );
     }
     unchanged(&f, id, &before);
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute("update fileChunks set bytes = ?1 where id = 'restored-image'", [b"bad".as_slice()])?;
+            Ok(())
+        })
+        .unwrap();
+    error(f.restore(links.clone()), "bad_request", "Mapped attachment bytes do not match their checksum");
+    unchanged(&f, id, &before);
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute("delete from fileChunks where id = 'restored-image'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    error(f.restore(links.clone()), "bad_request", "Mapped attachment bytes do not match their checksum");
+    f.w.app.store.write(|w| storage::put_bytes(w, "restored-image", b"abc")).unwrap();
     let restored = f.restore(links).unwrap();
     let current = f.read(id);
     assert_eq!(current["blocks"][0]["props"]["url"], format!("atlas://file/{storage_id}"));
@@ -464,7 +486,7 @@ fn exact_internal_validators_and_rpc_visibility() {
     let mut missing = base;
     missing.as_object_mut().unwrap().remove("document");
     assert!(matches!(args::<RestoreArgs>(missing), Err(AppError::BadArgs(_))));
-    // Internal functions that knowledgeTransport.call runs directly (knowledgeRestore.ts:444, :449;
+    // Internal functions that knowledgeTransport.call runs directly (knowledgeRestore.ts:451, :456;
     // knowledgeTransport.ts:296): nothing schedules them, so they are no scheduler job either.
     for (name, kind) in [("authorize", "mutation"), ("commit", "mutation"), ("call", "action")] {
         let path = format!("knowledgeRestore:{name}");
@@ -487,7 +509,7 @@ fn authorization_precedes_preparation_and_remains_its_own_transaction() {
     error(f.restore(a), "unauthorized", "That key is not valid");
 }
 
-// knowledgeRestore.ts:188: a copy into a place where the device can only view pages is refused at the
+// knowledgeRestore.ts:190: a copy into a place where the device can only view pages is refused at the
 // destination, before any page is made.
 #[test]
 fn copy_needs_edit_access_at_the_restore_destination() {
@@ -502,19 +524,26 @@ fn copy_needs_edit_access_at_the_restore_destination() {
     assert!(f.w.first(Table::Docs, &[("title", json!("Viewed only"))]).is_none());
 }
 
-// knowledgeRestore.ts:220, :222, :226: JavaScript's `.` matches no line terminator, so a link whose suffix holds
-// one is neither a page nor a file link, and the links phase keeps it as it is.
+// TS: hub/convex/knowledgeRestore.test.ts:461. Line terminators in a query or fragment do not hide a
+// managed destination from the restore checks.
 #[test]
-fn links_with_a_line_terminator_in_their_suffix_are_kept_as_they_are() {
+fn managed_links_with_line_terminators_in_their_suffix_still_require_mappings() {
     let f = RestoreWorld::new("restore-line-terminator");
-    for (i, href) in ["/docs/oldOther?x\ry", "atlas://doc/oldOther#a\u{2028}b", "atlas://file/oldFile?\u{2029}"]
-        .into_iter()
-        .enumerate()
+    for (i, (href, placeholder, message)) in [
+        ("/docs/oldOther?x\ry", "#document-unavailable", "Missing document mapping for oldOther"),
+        ("atlas://doc/oldOther#a\u{2028}b", "#document-unavailable", "Missing document mapping for oldOther"),
+        ("atlas://file/oldFile?\u{2029}", UNAVAILABLE_ATTACHMENT, "Missing attachment mapping for oldFile"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let source = json!({ "_id": "oldPage", "title": format!("Page {i}"), "blocks": [{ "id": "link", "type": "paragraph", "content": [{ "type": "link", "href": href, "content": text_blocks("Other") }] }] });
         let copied = f.copy(source.clone());
-        f.restore(json!({ "document": source, "mode": "copy", "phase": "links", "idMap": { "oldPage": copied["documentId"] }, "expectedRevision": copied["revision"] })).unwrap();
-        assert_eq!(f.read(&copied["documentId"])["blocks"][0]["content"][0]["href"], href);
+        let id = &copied["documentId"];
+        let before = f.read(id);
+        assert_eq!(before["blocks"][0]["content"][0]["href"], placeholder);
+        error(f.restore(json!({ "document": source, "mode": "copy", "phase": "links", "idMap": { "oldPage": id }, "expectedRevision": copied["revision"] })), "bad_request", message);
+        unchanged(&f, id, &before);
     }
 }
 
@@ -590,4 +619,77 @@ fn final_commit_rechecks_current_edit_permissions() {
     })));
     error(f.restore(json!({ "document": { "_id": "old", "title": "Page", "markdown": "After" }, "mode": "update", "phase": "content", "idMap": { "old": target["documentId"] }, "expectedRevision": target["revision"] })), "not_found", "No such restore document");
     unchanged(&f, &target["documentId"], &before);
+}
+
+fn content_attachment_placeholder(markdown: bool) {
+    use crate::App;
+    use krnl_store::Store;
+    use std::sync::Arc;
+
+    let mut f = RestoreWorld::new("restore-source-detach");
+    let source = f.create("Source attachment");
+    let source_id =
+        f.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, "source-file", b"abc")?;
+                storage::record_upload(
+                    w,
+                    &storage::UploadRecord {
+                        path: "source-file".into(),
+                        store: "postgres".into(),
+                        key: "source-file".into(),
+                        workspace_id: f.s.ws.clone(),
+                        owner: f.s.owner.clone(),
+                        size: 3,
+                        content_type: Some("image/png".into()),
+                        sha256: STANDARD.encode(Sha256::digest(b"abc")),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    f.w.put(
+        Table::DocMedia,
+        json!({
+            "workspaceId":f.s.ws,"docId":source,"storageId":source_id,"createdBy":f.s.owner,
+            "name":"source.png","size":3,"contentType":"image/png"
+        }),
+    );
+    let original = format!("atlas://file/%{:02X}{}", source_id.as_bytes()[0], &source_id[1..]);
+    let mut document = json!({
+        "_id":source,"title":"Restored attachment",
+        "attachments":[{"storageId":source_id,"size":3,"contentType":"image/png","sha256":storage::digest(b"abc")}]
+    });
+    if markdown {
+        document["markdown"] = json!(format!("[Source image]({original})"));
+    } else {
+        document["blocks"] = json!([{"type":"image","props":{"url":original,"caption":"Source image"}}]);
+    }
+    let copied = f.copy(document);
+    let id = &copied["documentId"];
+    let before = f.read(id);
+    assert!(before["markdown"].as_str().unwrap().contains(UNAVAILABLE_ATTACHMENT));
+    assert!(!before["blocks"].to_string().contains(&source_id));
+    let history = f.w.ui("docs:revisions", json!({"docId":id}));
+    assert!(!history.to_string().contains(&source_id));
+
+    f.w.ui("filesAccess:detach", json!({"docId":source,"storageId":source_id}));
+    assert!(f.w.app.store.read(|r| r.get(Table::Storage, &source_id)).unwrap().is_none());
+    let path = f.w.app.store.path().to_owned();
+    let identity = f.w.app.identity.clone();
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[5; 32]).unwrap(), identity, None));
+    unchanged(&f, id, &before);
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts:428 content and revision placeholders, with a native profile restart.
+#[test]
+fn content_blocks_and_revisions_keep_placeholders_after_source_detach_and_restart() {
+    content_attachment_placeholder(false);
+}
+
+#[test]
+fn content_markdown_and_revisions_keep_placeholders_after_source_detach_and_restart() {
+    content_attachment_placeholder(true);
 }
