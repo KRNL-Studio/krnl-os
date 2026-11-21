@@ -4,6 +4,15 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native computed cells are rebuilt locally
+
+Decided for KOB-424. Stored computed cells and errors remain visible through the
+normal row indexes. Native writes them as local tracked projections. View selection
+and transient leases are local, and `databaseComputedLeasesLocal` retains leases
+across accepted row materialization. The sync host can replay dirty keys after receive,
+repair or restart. Dirty generations are acknowledged in the same transaction as the
+refresh. Computed filters and sorts wait while the relevant projections are pending.
+
 ## 21 Nov 2026: native database relation edges are local projections
 
 Decided for KOB-423 and KOB-509. Native edges have a unique
