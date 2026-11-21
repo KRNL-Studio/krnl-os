@@ -16,6 +16,8 @@
 pub(crate) mod agent;
 mod details;
 mod edit;
+mod sync_metadata;
+mod sync_placement;
 pub(crate) use edit::{move_for, update_metadata_for};
 mod page;
 pub(crate) use page::{page_for, PageArgs};
@@ -43,6 +45,8 @@ pub const FUNCTIONS: Functions = &[
     ("knowledge:search", Run::Query(search)),
     ("knowledge:details", Run::Query(details::details)),
     ("knowledge:updateMetadata", Run::Mutation(edit::update_metadata)),
+    ("knowledge:nativeMetadataState", Run::Query(edit::native_metadata_state)),
+    ("knowledge:nativeMetadataWrite", Run::Mutation(edit::native_metadata_write)),
     ("knowledge:move", Run::Mutation(edit::move_doc)),
     ("knowledge:revisions", Run::Query(details::revisions)),
     ("knowledge:exportPage", Run::Action(transfer::export_page)),
@@ -206,6 +210,29 @@ pub(crate) fn refresh_links_for(w: &Write, doc_id: &str, markdown: &str, blocks:
         }
     }
     Ok(())
+}
+
+/// H2 dispatches this with the signed scope resolver while holding its policy snapshot.
+#[allow(dead_code)]
+pub(crate) fn move_in_signed_scope(ctx: &Ctx, w: &Write, args: Value, scope: &edit::MoveScope<'_>) -> AppResult<Value> {
+    edit::move_rpc(ctx, w, args, Some(scope))
+}
+
+/// Rebuild the local metadata projection after committed sync apply or cut repair.
+#[allow(dead_code)]
+pub(crate) fn project_shared_metadata(w: &Write, id: &str) -> AppResult<()> {
+    edit::replay_document_metadata(w, id)
+}
+
+/// Rebuild parent and folder projections for a signed scope after incoming apply or repair.
+#[allow(dead_code)]
+pub(crate) fn project_shared_placements(
+    w: &Write,
+    location: &crate::access::Place,
+    scope: &krnl_core::sync_types::Scope,
+    resolve_scope: &edit::MoveScope<'_>,
+) -> AppResult<Value> {
+    edit::replay_document_placements(w, location, scope, resolve_scope)
 }
 
 #[cfg(test)]

@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native document edits append scoped intents
+
+Decided for KOB-465 and KOB-466. A shared page carries immutable `syncMetadataV1:`
+and `syncPlacementV1:` columns keyed by the existing intent digest. Metadata starts
+from the current eligible shared fields for that row incarnation. The native write
+checks a SHA-256 token for the checkpoint and its sorted heads in the transaction.
+Only a document editor can read conflict candidates or submit a resolution. Shared
+successor links require the same effective location. Shared moves use the sync host's
+signed location resolver and replay placements as one parent and folder pair.
+
+A move to another audience creates fresh IDs and commits source tombstones and
+destination rows together. The sender routes each to its own scope. Files and
+managed links require reference remapping before they can move across audiences.
+The writer refuses those moves before committing a change. Placement replay reads
+at most 2,048 pages per project.
+
 ## 21 Nov 2026: native protocol and baseline use the same values marker and pin
 
 Decided for KOB-435 and KOB-510. V2 export, batch verification and row admission accept
