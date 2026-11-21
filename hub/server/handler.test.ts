@@ -548,6 +548,10 @@ test('a Dev Mode connection receipt keeps only the operation marker and refuses 
 
     // A receipt from before this rule must give the same refusal.
     await sql.unsafe(`update ${SCHEMA}.write_receipts set result = '"old-token"'::jsonb where op_id = $1`, [call.opId]);
+    const malformed = (await writeAs(who, [{ ...call, args: { siteId } }])).results[0];
+    expect(malformed).toMatchObject({ status: 'error', errorMessage: 'Server Error' });
+    expect(malformed.errorData).toBeUndefined();
+
     const replay = (await writeAs(who, [call])).results[0];
     expect({ status: replay.status, code: replay.errorData?.code }).toEqual({ status: 'error', code: 'conflict' });
     expect(replay.value === undefined).toBe(true);

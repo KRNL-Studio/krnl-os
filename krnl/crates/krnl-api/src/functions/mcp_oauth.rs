@@ -793,7 +793,7 @@ enum JoinAs {
 // TS: mcpOAuth.ts:203-212
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConsentArgs {
+pub(super) struct ConsentArgs {
     client_id: String,
     redirect_uri: String,
     resource: String,
@@ -813,6 +813,14 @@ struct ConsentArgs {
     agent_perms: Option<PermsArg>,
 }
 
+impl ConsentArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+        Ok(a)
+    }
+}
+
 /// The person approves the request for one workspace, as themself or as an agent, and the client is given
 /// a code for it. TS: mcpOAuth.ts:203-257 consent
 fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -826,8 +834,7 @@ fn consent_at(
     now: &dyn Fn() -> f64,
     mcp_resource: &dyn Fn() -> AppResult<String>,
 ) -> AppResult<Value> {
-    let a: ConsentArgs = args(a)?;
-    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    let a = ConsentArgs::checked(a)?;
     let user = require_user(ctx, w)?;
     let member = require_member(ctx, w, &a.workspace_id)?;
     if str_of(&member, "kind") != "human"

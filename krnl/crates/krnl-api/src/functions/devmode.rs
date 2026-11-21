@@ -90,9 +90,17 @@ struct IssueArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConnectArgs {
+pub(super) struct ConnectArgs {
     site_id: String,
     origin: String,
+}
+
+impl ConnectArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.site_id, Table::Sites, "siteId")?;
+        Ok(a)
+    }
 }
 // TS: hub/convex/devmode.ts:78 (sites)
 fn sites(ctx: &Ctx, r: &Read, a: Value) -> Reply {
@@ -280,8 +288,7 @@ fn connect_info(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 // TS: hub/convex/devmode.ts:265 (connect)
 fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let ConnectArgs { site_id: sid, origin: raw } = args(a)?;
-    id_arg(&sid, Table::Sites, "siteId")?;
+    let ConnectArgs { site_id: sid, origin: raw } = ConnectArgs::checked(a)?;
     let site = w.get(Table::Sites, &sid)?;
     let origin = clean_origin(&raw);
     let (site, origin) = site

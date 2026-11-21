@@ -177,6 +177,12 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
             Err(e) => failed(app, report, path, &AppError::Internal(e)),
         },
         Run::Mutation(m) => {
+            // TS: hub/server/engine/runtime.ts:1107 (checkArgs before mutate).
+            if let Some(validate) = op_id.and_then(|_| functions::one_time_args(path)) {
+                if let Err(e) = validate(args.clone()) {
+                    return failed(app, report, path, &e);
+                }
+            }
             let owner = &caller.token_identifier;
             let ran = app.store.write_tracked(|w| {
                 if let Some(op) = op_id {
@@ -211,14 +217,6 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
     }
 }
 
-// TS: hub/server/engine/runtime.ts:1101 (ONE_TIME_RESULTS).
-fn one_time_result(path: &str) -> bool {
-    matches!(
-        path,
-        "devmode:connect" | "keys:create" | "keys:createWorkspaceKey" | "keys:startPairing" | "mcpOAuth:consent"
-    )
-}
-
 /// A change already made under this operation id: its first answer, and what it wrote.
 fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Value, Scopes)>> {
     let found: Option<(String, String, String)> = match w.conn().query_row(
@@ -234,7 +232,7 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
     if was != path {
         return Err(AppError::app("bad_request", "This operation id was already used for a different change."));
     }
-    if one_time_result(path) {
+    if functions::one_time_args(path).is_some() {
         return Err(AppError::app(
             "conflict",
             "This operation already issued its one-time credential. Start a new operation to get another.",
@@ -252,7 +250,7 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
 }
 
 fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
-    let v = if one_time_result(path) { &Value::Null } else { v };
+    let v = if functions::one_time_args(path).is_some() { &Value::Null } else { v };
     let scopes = w.writes();
     let writes: BTreeMap<&String, Vec<&str>> =
         scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
@@ -667,6 +665,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let mut malformed = call.clone();
+        malformed["args"].as_object_mut().unwrap().remove("origin");
+        let Done::Failed(refusal) = run(malformed) else { panic!("invalid arguments replayed") };
+        assert_eq!(refusal, json!({ "status": "error", "errorMessage": "Server Error" }));
+
         let Done::Failed(replay) = run(call) else { panic!("the one-time result replayed") };
         assert_eq!(replay["errorData"]["code"], "conflict");
         assert!(replay.get("value").is_none());

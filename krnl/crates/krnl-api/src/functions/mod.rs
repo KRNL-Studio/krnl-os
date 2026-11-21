@@ -189,6 +189,18 @@ pub enum Run {
     Action(Action),
 }
 
+/// Structural validation for the mutations whose operation receipts store only a marker.
+pub(crate) fn one_time_args(path: &str) -> Option<fn(Value) -> AppResult<()>> {
+    match path {
+        "devmode:connect" => Some(|v| devmode::ConnectArgs::checked(v).map(drop)),
+        "keys:create" => Some(|v| keys::CreateArgs::checked(v).map(drop)),
+        "keys:createWorkspaceKey" => Some(|v| keys::CreateWorkspaceKeyArgs::checked(v).map(drop)),
+        "keys:startPairing" => Some(|v| keys::StartPairingArgs::checked(v).map(drop)),
+        "mcpOAuth:consent" => Some(|v| mcp_oauth::ConsentArgs::checked(v).map(drop)),
+        _ => None,
+    }
+}
+
 /// A function only the app runs, which the scheduler runs by its path.
 #[derive(Clone, Copy)]
 pub enum Job {
