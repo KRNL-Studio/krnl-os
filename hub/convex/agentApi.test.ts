@@ -4,7 +4,7 @@ import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
 test('an agent key creates its member, and revocation stops later calls', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { id, key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -33,7 +33,7 @@ test('an agent key creates its member, and revocation stops later calls', async 
 });
 
 test('a key cannot impersonate a person or read another workspace', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -51,7 +51,7 @@ test('a key cannot impersonate a person or read another workspace', async () => 
 });
 
 test('a device cannot claim another key’s run or finish an unclaimed run', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const first = await owner.mutation(api.keys.create, { workspaceId, label: 'First device' });
@@ -72,7 +72,7 @@ test('a device cannot claim another key’s run or finish an unclaimed run', asy
 });
 
 test('claude code joins, hears a mention, claims an issue and reports back', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
@@ -112,7 +112,7 @@ test('claude code joins, hears a mention, claims an issue and reports back', asy
 });
 
 test('an agent deletes its own messages, and only its own', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -132,7 +132,7 @@ test('an agent deletes its own messages, and only its own', async () => {
 });
 
 test('messages and the live feed expose resolved mention names, omitted when empty', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -149,7 +149,7 @@ test('messages and the live feed expose resolved mention names, omitted when emp
 });
 
 test('check-in defaults to a compact personal inbox and issue summaries, with full opt-in', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
@@ -193,7 +193,7 @@ test('check-in defaults to a compact personal inbox and issue summaries, with fu
 });
 
 test('check-in stops showing assigned issues and mentions once the agent cannot view them (SEC-3)', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
@@ -219,7 +219,7 @@ test('check-in stops showing assigned issues and mentions once the agent cannot 
 });
 
 test('the agent run listing shows only runs in projects where the agent has agents access (AG-1, SEC-4)', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
@@ -245,7 +245,7 @@ test('the agent run listing shows only runs in projects where the agent has agen
 });
 
 test('the agent issue list is not crowded out by issues in projects it cannot see (SEC-13)', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const hidden = await owner.mutation(api.projects.create, { workspaceId, name: 'Aardvark' });
@@ -270,7 +270,7 @@ test('the agent issue list is not crowded out by issues in projects it cannot se
 });
 
 test('the agent issue list reaches a visible project behind more than 200 hidden ones (SEC-13)', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -298,7 +298,7 @@ test('the agent issue list reaches a visible project behind more than 200 hidden
 });
 
 test('the agent issue list finds a project’s issues for an assignee with more than 500 elsewhere', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const busy = await owner.mutation(api.projects.create, { workspaceId, name: 'Busy' });
@@ -320,7 +320,7 @@ test('the agent issue list finds a project’s issues for an assignee with more 
 });
 
 test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -338,7 +338,7 @@ test('an agent cannot delete its own message once it can no longer comment where
 });
 
 test('agent docs and boards are not crowded out by 500 archived ones', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
@@ -361,7 +361,7 @@ test('agent docs and boards are not crowded out by 500 archived ones', async () 
 });
 
 test('checkin lists a visible notice behind 30 newer ones about what the agent cannot see', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const hidden = await owner.mutation(api.projects.create, { workspaceId, name: 'Hidden' });
@@ -386,7 +386,7 @@ test('checkin lists a visible notice behind 30 newer ones about what the agent c
 });
 
 test('posting, a new board or a new doc in a project that does not exist is refused, not a new project', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });

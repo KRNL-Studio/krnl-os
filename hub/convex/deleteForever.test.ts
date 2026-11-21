@@ -12,7 +12,7 @@ import { setup, signIn } from '../tests/setup';
 import { appModules } from '../server/modules';
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });

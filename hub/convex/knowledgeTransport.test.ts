@@ -18,7 +18,7 @@ const text = (value: string) => [{ type: 'text', text: value, styles: {} }];
 type Reply = { status: number; result?: any; error?: { code: string; message: string } };
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Knowledge' });

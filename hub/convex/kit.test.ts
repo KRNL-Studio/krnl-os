@@ -9,7 +9,7 @@ import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
 type Role = 'owner' | 'admin' | 'member' | 'guest';
 
 async function device() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId, label: 'ROG' });

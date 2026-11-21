@@ -8,8 +8,8 @@ afterEach(async () => {
 });
 
 /** A fresh Atlas on the real engine and a real Postgres (see server/testing.ts). */
-export function setup() {
-  const fixture = pgTest();
+export function setup(options?: Parameters<typeof pgTest>[0]) {
+  const fixture = pgTest(options);
   fixtures.add(fixture);
   return fixture;
 }

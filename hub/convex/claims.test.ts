@@ -12,7 +12,7 @@ afterEach(() => vi.useRealTimers());
 async function world() {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2030-03-01T09:00:00Z'));
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const project = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Claims' });

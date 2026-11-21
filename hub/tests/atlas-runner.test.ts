@@ -616,7 +616,7 @@ test('without systemd, a process that leaves the group with setsid is not seen (
 test('the runner says it holds its runs when it polls', async () => {
   const hub = await fakeHub();
   await runOnce(hub.url, 50);
-  expect(hub.calls.find((c) => c.action === 'runner_poll')!.args).toMatchObject({ sealed: true, device: 'testbox' });
+  expect(hub.calls.find((c) => c.action === 'runner_poll')!.args).toMatchObject({ sealed: true, authorize: true, device: 'testbox' });
 });
 
 /* The device owner's own runs: the hub gives them no release secret, since they narrow nothing. What

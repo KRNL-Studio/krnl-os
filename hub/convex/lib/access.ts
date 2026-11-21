@@ -1,5 +1,6 @@
 import { ConvexError, type Infer } from 'convex/values';
-import type { Doc, Id } from '../_generated/dataModel';
+import type { FilterBuilder } from 'convex/server';
+import type { DataModel, Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
@@ -135,7 +136,6 @@ export function isAdmin(m: Doc<'members'>) {
 
 export const STALE_RUN_MS = 30 * 60_000;
 export const RUNS_READ = 50;
-export const STALE_OWNER_RUN_MS = 6 * 60 * 60_000;
 
 /** Whoever started a run: who asked and, when an agent asked, the person behind it. */
 export function startersOf(r: Doc<'runs'>) {
@@ -152,6 +152,17 @@ export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
  *  own, or one claimed by an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
 export function heldRun(r: Doc<'runs'>) {
   return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !r.endedAt);
+}
+
+/** Every hold the signed-in owner can release, without using the foreign access cap. */
+export async function deviceReleaseRuns(ctx: Ctx, keyId: Id<'apiKeys'>, limit: number) {
+  const held = (q: FilterBuilder<DataModel['runs']>) =>
+    q.and(q.eq(q.field('releasedAt'), undefined), q.or(q.neq(q.field('releaseHash'), undefined), q.eq(q.field('endedAt'), undefined)));
+  const rows = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId))
+    .filter((q) => q.and(q.neq(q.field('status'), 'queued'), held(q))).take(limit);
+  for (const status of ['running', 'cancelled'] as const) rows.push(...await ctx.db.query('runs')
+    .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', status)).filter(held).take(limit));
+  return [...new Map(rows.map((run) => [run._id, run])).values()].slice(0, limit);
 }
 
 /** When the runner was last heard from about a run. */

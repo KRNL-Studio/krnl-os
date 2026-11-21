@@ -32,7 +32,7 @@ import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { isAgent } from '@/lib/members';
-import { foldIdle, IDLE_DAYS } from '../../shared/agents';
+import { foldIdle, IDLE_DAYS, RUNNER_UPDATE_REQUIRED } from '../../shared/agents';
 import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 import { Card } from '@/components/ui/card';
 
@@ -551,7 +551,8 @@ function DeviceRow({
   const request = useMutation(api.agents.requestKitUpdate);
   const { status: s } = device;
   const online = now - s.lastSeen < ONLINE_MS;
-  const behind = !!s.kit && !!latest && s.kit !== latest;
+  const needsUpdate = s.doing === RUNNER_UPDATE_REQUIRED;
+  const behind = needsUpdate || (!!s.kit && !!latest && s.kit !== latest);
   const updating = behind && !!s.updateRequestedAt && now - s.updateRequestedAt < UPDATE_WAIT_MS;
   const update = () => void request({ memberId: device.hosts[0].member._id }).catch((e) => toast.error(errorText(e)));
   return (
@@ -561,12 +562,12 @@ function DeviceRow({
         {s.kit ? (
           <span className="block text-xs text-muted-foreground">
             Kit <span className="font-mono">{s.kit}</span>
-            {latest && ` · ${updating ? 'Updating…' : behind ? 'Update available' : 'Up to date'}`}
+            {(latest || needsUpdate) && ` · ${updating ? 'Updating…' : behind ? 'Update available' : 'Up to date'}`}
             {!online && ` · seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}`}
           </span>
         ) : (
           <span className="block text-xs text-muted-foreground">
-            Kit too old to update itself:{' '}
+            To update the kit manually,{' '}
             {s.platform === 'win32' ? (
               <>
                 in PowerShell, run <Command text={UPDATE_PS1} /> once
@@ -585,6 +586,7 @@ function DeviceRow({
             )}
           </span>
         )}
+        {needsUpdate && <span className="block text-xs text-muted-foreground">{RUNNER_UPDATE_REQUIRED}</span>}
         {/* Its owner is asked for a projects folder (KOB-11). A runner from before says nothing about one. */}
         {own && s.projects === false && (
           <span className="block text-xs text-muted-foreground">

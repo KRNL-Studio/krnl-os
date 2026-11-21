@@ -8,7 +8,7 @@ import { setup, signIn } from '../tests/setup';
    Admin folder's list and codex@mac is not. Admin holds #payroll, RES-1 and the Salaries doc;
    HR (Priya only) holds RES-2 and no channel. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

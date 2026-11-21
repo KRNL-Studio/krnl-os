@@ -27,8 +27,9 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at, require_member,
-    sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
+    access, assert_can, device_for, device_release_runs, foreign_run, held_run, in_workspace, lets, live_project,
+    perms_at, require_member, sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level,
+    Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -848,15 +849,14 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DeviceArgs { key_id } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
     own_device(ctx, w, &key_id)?;
-    let held = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
-    let running =
-        index(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id.as_str()).eq("status", "running");
-    let mut rows = rows_of(w.walk(&held, Order::Asc, None)?, 100);
-    rows.extend(rows_of(w.walk(&running, Order::Asc, None)?, 100));
-    // `new Map(rows.map((r) => [r._id, r]))`: each run once, where it first came.
-    let mut seen = std::collections::HashSet::new();
+    let rows = device_release_runs(w, &key_id, 100)?;
+    // Clear old marks on already-ended runs without counting them as releases.
+    let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
+    for run in rows_of(w.walk(&range, Order::Asc, None)?, 100).iter().filter(|run| !held_run(run)) {
+        let_go(w, run)?;
+    }
     let mut n = 0;
-    for run in rows.iter().filter(|r| seen.insert(id(r).to_owned())) {
+    for run in &rows {
         if let_go(w, run)? {
             n += 1;
         }

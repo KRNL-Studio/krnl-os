@@ -271,7 +271,7 @@ fn an_old_kits_runner_gets_the_owners_run_behind_twenty_foreign_runs() {
 
 // TS: hub/convex/sealedRuns.test.ts:351
 #[test]
-fn the_owner_run_sweep_uses_heartbeat_time_and_never_releases_quiet_foreign_runs() {
+fn polling_keeps_quiet_owner_and_foreign_claims_held() {
     let f = Sealed::new("runner-sweep-heartbeat");
     let fresh = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "quiet work" }));
     f.claim(&fresh);
@@ -303,8 +303,9 @@ fn the_owner_run_sweep_uses_heartbeat_time_and_never_releases_quiet_foreign_runs
     f.runner("runner_poll", json!({ "device": "mac", "agents": [CODEX], "sealed": true, "levels": true }));
     assert_eq!(f.run_of(&fresh)["status"], "running");
     let ended = f.run_of(&cancelled);
-    assert_eq!(ended["status"], "failed");
-    assert!(ended["endedAt"].is_number());
+    assert_eq!(ended["status"], "cancelled");
+    assert!(!ended.contains_key("endedAt"));
+    assert!(!ended.contains_key("releasedAt"));
     let held = f.run_of(&foreign);
     assert_eq!(held["status"], "cancelled");
     assert_eq!(held["heldOn"], f.key_id);
@@ -455,10 +456,9 @@ fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
     );
 }
 
-// TS: hub/convex/agents.test.ts "a claim sent again with its nonce wins again with new secrets" and "a claim
-// sent again with its nonce after the runner has reported wins nothing and changes no secret" (KOB-384).
+// TS: hub/convex/agents.test.ts:295 (KOB-384).
 #[test]
-fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() {
+fn a_claim_sent_again_with_its_nonce_wins_again_only_until_launch_authorisation() {
     let f = Sealed::new("runner-claim-nonce");
     let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Scout the plan" }));
     let claim = || {
@@ -467,14 +467,14 @@ fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() 
     };
     let first = claim();
     assert_eq!(first["won"], true);
-    // The answer was lost on its way back: the same nonce gets the same win, with a new token.
+    // The answer was lost on its way back: the same nonce gets the same win and token.
     let second = claim();
     assert_eq!(second["won"], true);
-    assert_ne!(second["token"], first["token"]);
+    assert!(second["token"] == first["token"]);
     let hash = |answer: &Value| json!(sha256(answer["token"].as_str().unwrap()));
     assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
-    // The runner reports: its answer arrived, and the nonce wins nothing more.
-    f.runner("run_update", json!({ "id": run, "tail": "working" }));
+    f.runner("run_update", json!({ "id": run, "nonce": "nonce-a", "launch": true }));
+    f.runner("run_update", json!({ "id": run, "nonce": "nonce-a", "tail": "working" }));
     assert_eq!(claim(), json!({ "won": false, "status": "running" }));
     assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
 }
@@ -502,6 +502,7 @@ fn only_unapproved_launches_are_swept_and_an_old_nonce_cannot_launch_or_end_the_
     assert_eq!(claim(&started, "first"), json!({ "won": false, "status": "running" }));
     assert_eq!(claim(&pending, "pending")["won"], true);
     f.claim(&legacy);
+    f.w.patch(Table::Runs, &legacy, json!({ "launchState": null, "claimNonceHash": null }));
     // Simulate 31 minutes without a report or a service restart losing any live presence.
     f.w.app
         .store
@@ -713,7 +714,7 @@ fn runner_poll_reads_the_folders_once_however_many_runs_are_queued() {
         f.start_owner(json!({ "agentId": f.ids.scout, "prompt": format!("task {i}"), "issueId": issue["id"] }));
     }
     let hash = sha256(&f.key);
-    let args = json!({ "device": "mac", "agents": [RUNNER, SCOUT] });
+    let args = json!({ "device": "mac", "agents": [RUNNER, SCOUT], "authorize": true });
     let (out, reads) = f
         .w
         .app
@@ -766,4 +767,78 @@ fn thread_returns_the_newest_replies_of_a_long_thread() {
     assert_eq!(texts[0], "Long one");
     assert_eq!(texts.last(), Some(&"reply 229"));
     assert_eq!(texts[1], "reply 30");
+}
+
+// TS: hub/convex/agents.test.ts:311
+#[test]
+fn installed_kits_can_receive_updates_and_report_legacy_claims_but_cannot_claim() {
+    let f = Sealed::new("runner-old-kit-protocol");
+    let call = |action, args| f.w.call_wire(&f.hash, RUNNER, action, args).unwrap();
+    let poll = || call("runner_poll", json!({ "device": "mac", "agents": [RUNNER, CODEX], "kit": "old" }));
+    let id = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Keep queued" }));
+    assert_eq!(poll()["runs"], json!([]));
+    let message = "Update this device’s kit to start runs.";
+    assert_eq!(
+        call("run_claim", json!({ "id": id, "device": "mac", "nonce": "legacy-nonce" })),
+        json!({ "won": false, "status": "queued", "reason": message })
+    );
+    let list = f.w.ui("members:list", json!({ "workspaceId": f.s.ws }));
+    let codex = list.as_array().unwrap().iter().find(|m| m["member"]["_id"] == f.ids.codex).unwrap();
+    assert_eq!(codex["status"]["doing"], message);
+    f.w.ui("agents:requestKitUpdate", json!({ "memberId": f.ids.codex }));
+    assert!(poll()["update"].is_number());
+    f.w.patch(Table::Runs, &id, json!({ "status": "running", "deviceKeyId": f.key_id, "unstarted": true }));
+    assert_eq!(call("run_update", json!({ "id": id })), json!({ "status": "running", "acted": true }));
+    assert_eq!(call("run_update", json!({ "id": id, "status": "done" })), json!({ "status": "done" }));
+}
+
+// TS: hub/convex/agents.test.ts:331
+#[test]
+fn a_quiet_owner_run_stays_held_after_six_hours_and_can_be_released() {
+    let f = Sealed::new("runner-quiet-owner-hold");
+    let id = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Keep held" }));
+    let nonce = "owner-launch";
+    let claim = f.runner("run_claim", json!({ "id": id, "device": "mac", "authorize": true, "nonce": nonce }));
+    assert_eq!(claim["won"], true);
+    assert_eq!(
+        f.runner("run_update", json!({ "id": id, "nonce": nonce, "launch": true })),
+        json!({ "launched": true })
+    );
+    f.w.patch(Table::Runs, &id, json!({ "heartbeatAt": now_ms() - 7.0 * 60.0 * 60_000.0 }));
+    f.runner("runner_poll", json!({ "device": "mac", "agents": [CODEX] }));
+    let devices = f.w.ui("runLimits:devices", json!({ "workspaceId": f.s.ws }));
+    let run = &devices[0]["held"]["runs"][0];
+    assert_eq!(
+        (&run["runId"], &run["foreign"], &run["quiet"], &run["status"]),
+        (&json!(id), &json!(false), &json!(true), &json!("running"))
+    );
+    assert!(!f.run_of(&id).contains_key("releasedAt"));
+    f.w.ui("runs:cancel", json!({ "runId": id }));
+    assert_eq!(f.w.ui("runs:releaseDevice", json!({ "keyId": f.key_id })), json!(1));
+    assert!(f.run_of(&id)["releasedAt"].is_number());
+}
+
+// TS: hub/convex/agents.test.ts:282
+#[test]
+fn a_delayed_claim_retry_preserves_the_winning_credentials() {
+    let f = Sealed::new("runner-stable-claim-secrets");
+    let id = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Work once" }));
+    let claim = |nonce| {
+        f.runner(
+            "run_claim",
+            json!({ "id": id, "device": "mac", "hold": true, "levels": true, "authorize": true, "nonce": nonce }),
+        )
+    };
+    let first = claim("nonce-a");
+    assert_eq!(first["won"], true);
+    assert!(claim("nonce-a") == first);
+    assert_eq!(claim("nonce-b"), json!({ "won": false, "status": "running" }));
+    assert_eq!(
+        f.runner("run_update", json!({ "id": id, "nonce": "nonce-a", "launch": true })),
+        json!({ "launched": true })
+    );
+    f.raw(first["token"].as_str().unwrap(), "checkin", json!({}), Some(SCOUT)).unwrap();
+    f.runner("run_update", json!({ "id": id, "nonce": "nonce-a", "status": "done", "release": first["release"] }));
+    assert_eq!(f.run_of(&id)["status"], "done");
+    assert!(f.run_of(&id)["releasedAt"].is_number());
 }

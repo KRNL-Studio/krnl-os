@@ -8,7 +8,7 @@ import { setup, signIn } from '../tests/setup';
 
 /* Rohit owns the workspace and the MacBook, whose runner hosts lead, scout and codex. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });
@@ -93,7 +93,7 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
 });
 
 test('3. pairing a device with the same name does not take over someone else’s agents', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, role: 'admin' });

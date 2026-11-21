@@ -83,7 +83,7 @@
  *
  * Claims are retried safely: each claim carries a nonce, kept in claims.json beside the config until
  * the claim is answered. If the answer is lost (no response, a dropped connection, a server error),
- * the claim is sent again with the same nonce and the hub returns the same win with a fresh token and
+ * the claim is sent again with the same nonce and the hub returns the same win with the same token and
  * release secret. Before spawning, the runner needs a one-time launch authorisation from the hub.
  * If no authorisation comes back, the runner leaves the claim held and logs why.
  *
@@ -1303,7 +1303,7 @@ async function cycle() {
   // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's. levels: it keeps a
   // chat run to the KRNL OS tools, so it may be handed one. projects: whether edit runs have a projects folder here.
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, projects });
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
@@ -1326,7 +1326,7 @@ async function cycle() {
 
 // A claim's answer can be lost after the hub has won the run for us. So each claim is sent with a nonce that is
 // written to CLAIMS_PATH first, and when the answer is lost the same nonce is sent again: the hub returns the same
-// win with a fresh token, and the child launches once, from the answer that arrives. Only one claim is in flight
+// win with the same token, and the child launches once, from the answer that arrives. Only one claim is in flight
 // at a time, so the file holds at most one. A runner that dies in between leaves the run to the hub's sweep
 // (releaseUnstarted in convex/agentApi.ts): nothing had started, so nothing is lost by that.
 const CLAIMS_PATH = path.join(path.dirname(CONFIG_PATH), 'claims.json');

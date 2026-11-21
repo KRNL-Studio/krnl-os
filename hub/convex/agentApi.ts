@@ -11,10 +11,10 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, namedRunnerAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
+import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, namedRunnerAgents, liveRun, ownerRuns, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
 import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
-import { keyFor, newSecret, sha256 } from './keys';
+import { keyFor, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor } from './messages';
 import { deciderFor, deleteForeverFor, removeManyFor as deleteManyForever } from './deleteForever';
@@ -62,7 +62,7 @@ import { moveManyFor, undoManyFor, updateManyFor, type UndoItem } from './issueB
 import { BULK_MAX, MOVE_MAX } from '../shared/bulk';
 import { provisioning } from './lib/provision';
 import { addReview, REVIEW_DEFAULTS, reviewRulesOf, reviewRulesOut, roundsOf } from './reviews';
-
+import { RUNNER_UPDATE_REQUIRED } from '../shared/agents';
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
 
@@ -1066,29 +1066,10 @@ async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: 
   return await allSee(ctx, folders, people, spots);
 }
 
-/** A crashed owner runner leaves no narrowing to preserve. Retire a bounded batch each poll;
- *  foreign runs are deliberately never swept, since their processes may still be going. */
-async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
-  const now = Date.now();
-  for (const status of ['running', 'cancelled'] as const) {
-    for (const starter of [key.createdBy, undefined]) {
-      const cutoff = now - STALE_OWNER_RUN_MS;
-      const query = ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', (q) => q.eq('deviceKeyId', key._id).eq('status', status).eq('starterId', starter).lte('heartbeatAt', cutoff))
-        .filter((q) => q.and(
-          q.eq(q.field('endedAt'), undefined),
-          q.neq(q.field('foreignHold'), true),
-          starter ? true : q.eq(q.field('requestedBy'), key.createdBy),
-          q.or(q.neq(q.field('heartbeatAt'), undefined),
-            q.and(q.neq(q.field('startedAt'), undefined), q.lte(q.field('startedAt'), cutoff)),
-            q.and(q.eq(q.field('startedAt'), undefined), q.lte(q.field('_creationTime'), cutoff))),
-        ));
-      // A foreign run the filter could not tell apart is skipped without using up the batch.
-      const { rows } = await takeVisible(query, RUNS_READ, (run) => !run.endedAt && !foreignRun(run, key) && heardAt(run) <= cutoff);
-      for (const run of rows) {
-        await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: now, releasedAt: now, heldOn: undefined, tail: run.tail ?? 'Runner not heard from for six hours.' });
-      }
-    }
-  }
+/** The same claim always receives the same secrets. The device's credential and the claim
+ *  nonce stay with the runner, so its process cannot derive the release secret from its token. */
+async function claimSecret(prefix: string, key: Doc<'apiKeys'>, run: Doc<'runs'>, nonce: string) {
+  return prefix + await sha256(JSON.stringify([prefix, key.tokenHash, run._id, nonce]));
 }
 
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
@@ -1154,12 +1135,11 @@ async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await tellLeft(ctx, run);
 }
 
-/** A repeated claim with the nonce that won the run: the same win, with new secrets. The old token and release
- *  secret stop working at once; neither was handed to a process, since a claim's answer is given only once. */
-async function reissueClaim(ctx: Ctx, run: Doc<'runs'>, hold: boolean) {
-  const token = newSecret('atlasrun_');
-  const release = hold && run.foreignHold ? newSecret('atlasrel_') : undefined;
-  await ctx.db.patch('runs', run._id, { tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}) });
+/** A retry of a claim issued before stable credentials cannot reconstruct the old secrets. */
+async function repeatClaim(key: Doc<'apiKeys'>, run: Doc<'runs'>, nonce: string) {
+  const token = await claimSecret('atlasrun_', key, run, nonce);
+  const release = run.releaseHash ? await claimSecret('atlasrel_', key, run, nonce) : undefined;
+  if (await sha256(token) !== run.tokenHash || (release && await sha256(release) !== run.releaseHash)) return null;
   return { won: true, token, level: run.level ?? 'chat', ...(release ? { release } : {}) };
 }
 
@@ -2822,12 +2802,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     const sealed = a.sealed === true;
     const levels = a.levels === true;
+    const authorize = a.authorize === true;
     const kit = clip(a, 'kit', 40);
     const platform = clip(a, 'platform', 20);
     const projects = typeof a.projects === 'boolean' ? a.projects : undefined;
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
-    await sweepOwnerRuns(ctx, key);
     await releaseUnstarted(ctx, key);
     const out = [];
     for (const name of names) {
@@ -2841,7 +2821,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
-        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform, projects });
+        const doing = !authorize ? RUNNER_UPDATE_REQUIRED : busy.length && s?.doing !== RUNNER_UPDATE_REQUIRED ? s?.doing ?? 'running' : 'idle';
+        await setStatus(ctx, agent, { device, runner: true, doing, kit, platform, projects });
+        if (!authorize) continue;
         // Expired queued runs are retired a batch at a time, and never offered: the read skips them, so they
         // cannot fill the window that a fresh run has to fit in.
         const now = Date.now();
@@ -2909,16 +2891,20 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
-    // A lost answer can be reissued with new secrets only until the runner has its launch
-    // authorisation (or a legacy runner has reported). The original secrets stop working.
     const nonce = str(a, 'nonce', 200);
     const authorize = a.authorize === true;
     if (authorize && !nonce) fail('bad_request', 'Launch authorisation requires a claim nonce');
     const nonceHash = nonce ? await sha256(nonce) : undefined;
-    if (run.status === 'running' && run.unstarted === true && (run.launchState === 'pending') === authorize && nonceHash && run.claimNonceHash === nonceHash && run.deviceKeyId === me.agent?.keyId && (!run.foreignHold || a.hold === true)) {
-      return await reissueClaim(ctx, run, a.hold === true);
+    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    if (authorize && nonce && run.status === 'running' && run.unstarted === true && run.launchState === 'pending' && run.claimNonceHash === nonceHash && run.deviceKeyId === key._id && (!run.foreignHold || a.hold === true)) {
+      const repeated = await repeatClaim(key, run, nonce);
+      if (repeated) return repeated;
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
+    if (!authorize || !nonce) {
+      await waitFor(ctx, run, RUNNER_UPDATE_REQUIRED);
+      return { won: false, status: 'queued', reason: RUNNER_UPDATE_REQUIRED };
+    }
     // Archiving cancels an agent's queued runs, a batch at a time. One the batches have not reached yet never starts.
     if (agent!.archivedAt) {
       await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
@@ -2934,7 +2920,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await withhold(ctx, run, agent!);
       return { won: false, status: 'failed' };
     }
-    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     // A run moved here from another device is started only under this device's own policy.
     if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
     // A session that no longer fits is dropped, and the run is offered again to start fresh.
@@ -2967,13 +2952,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // of the run, once what the run left going is gone. The owner's own runs narrow nothing, so there
     // is nothing to hold: with no secret, the runner lets go at the end and leaves what they started
     // running (a dev server the owner asked for), as before sealed runs.
-    const token = newSecret('atlasrun_');
-    const release = a.hold === true && foreignRun(run, key) ? newSecret('atlasrel_') : undefined;
+    const token = await claimSecret('atlasrun_', key, run, nonce);
+    const release = a.hold === true && foreignRun(run, key) ? await claimSecret('atlasrel_', key, run, nonce) : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
       status: 'running', device, claimedBy: clip(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
-      unstarted: true, claimNonceHash: nonceHash, level, launchState: authorize ? 'pending' : undefined,
+      unstarted: true, claimNonceHash: nonceHash, level, launchState: 'pending',
     });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
     return { won: true, token, level, ...(release ? { release } : {}) };
@@ -3013,7 +2998,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const beat = heldRun(run) && (!run.heartbeatAt || now - run.heartbeatAt > 60_000);
     const legacyStarted = run.launchState === undefined && run.unstarted === true;
     if (tail !== undefined || beat || legacyStarted) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}), ...(legacyStarted ? { unstarted: undefined } : {}) });
-    return { status: run.status, acted: !!run.actedAt };
+    return { status: run.status, acted: run.launchState === undefined || !!run.actedAt };
   },
 
   async message_edit(ctx, me, a) {

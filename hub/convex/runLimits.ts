@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { mutation, query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, currentMembers, fail, foreignRun, heardAt, heldRuns, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { assertCan, currentMembers, deviceReleaseRuns, fail, foreignRun, heardAt, RUNS_READ, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
@@ -56,21 +56,19 @@ const heldOut = v.object({
   })),
 });
 
-/** Someone else's runs held on the device, and any whose runner has gone quiet: why the device is narrowed. */
+/** The runs the owner can release, including their own. */
 async function heldOn(ctx: QueryCtx, key: Doc<'apiKeys'>) {
-  const rows = await heldRuns(ctx, key._id);
-  if (!rows) return { unreadable: true, runs: [] };
+  const rows = await deviceReleaseRuns(ctx, key._id, RUNS_READ);
   const now = Date.now();
   const runs = [];
   for (const r of rows) {
     const quiet = heardAt(r) < now - STALE_RUN_MS;
     const foreign = foreignRun(r, key);
-    if (!foreign && !quiet) continue;
     const agent = await ctx.db.get('members', r.agentId);
     const by = await ctx.db.get('members', r.starterId ?? r.requestedBy);
     runs.push({ runId: r._id, agent: agent?.name ?? 'agent', startedBy: by?.name ?? 'someone', status: r.status, startedAt: r.startedAt, heardAt: heardAt(r), foreign, quiet });
   }
-  return { unreadable: false, runs };
+  return { unreadable: rows.length === RUNS_READ, runs };
 }
 
 /** A device's settings as its owner edits them: every allowed person with a level, those allowed before levels at edit. */

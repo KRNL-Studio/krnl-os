@@ -10,14 +10,12 @@ use super::caller::{agent_for, key_id_of, set_status, Status};
 use super::reads::{try_map, Take};
 use super::{shown_to, Verified};
 use crate::access::{
-    device_for, folders_of, foreign_run, foreign_starters, heard_at, held_run, held_runs, in_workspace,
-    named_runner_agents, owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ,
-    STALE_OWNER_RUN_MS, STALE_RUN_MS,
+    device_for, folders_of, foreign_run, foreign_starters, held_run, held_runs, in_workspace, named_runner_agents,
+    owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ, STALE_RUN_MS,
 };
 use crate::functions::agent_dispatch::sha256_hex;
 use crate::functions::agent_hooks::on_issue_of_another;
 use crate::functions::js::{js_number, js_slice, truthy};
-use crate::functions::keys::new_secret;
 use crate::functions::notify::{notify, Notice};
 use crate::functions::run_policy::{refuse_moved_run, run_level_of, RunLevel};
 use crate::functions::runs::{
@@ -115,54 +113,13 @@ fn fits_device(ctx: &Ctx, r: &Read, key: &Doc, folders: &Folders, run: &Doc) -> 
 }
 
 // TS: hub/convex/agentApi.ts:1071
-fn sweep_owner_runs(w: &Write, key: &Doc) -> AppResult<()> {
-    let now = now_ms();
-    for status in ["running", "cancelled"] {
-        for starter in [key.get("createdBy"), None] {
-            let cutoff = now - STALE_OWNER_RUN_MS;
-            let range = Index::get(Table::Runs, "by_deviceKeyId_and_status_and_starterId_and_heartbeatAt")?
-                .eq("deviceKeyId", id(key))
-                .eq("status", status)
-                .eq("starterId", starter.cloned().unwrap_or(Value::Null))
-                .lte("heartbeatAt", js_number(cutoff));
-            let query = w.walk(&range, Order::Asc, None)?.filter(|run| {
-                !run.contains_key("endedAt")
-                    && run.get("foreignHold") != Some(&Value::Bool(true))
-                    && (truthy(starter) || run.get("requestedBy") == key.get("createdBy"))
-                    && (run.contains_key("heartbeatAt")
-                        || match run.get("startedAt") {
-                            Some(at) => at.as_f64().is_some_and(|at| at <= cutoff),
-                            None => run.get("_creationTime").and_then(Value::as_f64).is_some_and(|at| at <= cutoff),
-                        })
-            });
-            let viewer = anyone();
-            let (rows, _) = take_visible(
-                query,
-                &viewer,
-                RUNS_READ,
-                &|_: &Viewer, run: &Doc| {
-                    !truthy(run.get("endedAt")) && !foreign_run(run, key) && heard_at(run) <= cutoff
-                },
-                None,
-            );
-            for run in rows {
-                let run = run.into_inner();
-                w.patch(
-                    Table::Runs,
-                    id(&run),
-                    fields(json!({
-                        "status": "failed", "endedAt": js_number(now), "releasedAt": js_number(now),
-                        "heldOn": null,
-                        "tail": given(&run, "tail").cloned().unwrap_or(json!("Runner not heard from for six hours.")),
-                    })),
-                )?;
-            }
-        }
-    }
-    Ok(())
+fn claim_secret(prefix: &str, key: &Doc, run: &Doc, nonce: &str) -> String {
+    let material = json!([prefix, key["tokenHash"], run["_id"], nonce]);
+    format!("{prefix}{}", sha256_hex(&material.to_string()))
 }
 
-// TS: hub/convex/agentApi.ts:1094
+// TS: hub/shared/agents.ts:1
+const RUNNER_UPDATE_REQUIRED: &str = "Update this device’s kit to start runs.";
 const OLD_KIT: &str = "Waiting for this device's kit to update: its runner is older than sealed runs.";
 // TS: hub/convex/agentApi.ts:1095
 const OLD_KIT_LEVELS: &str = "Waiting for this device's kit to update: its runner is older than chat-only runs.";
@@ -182,7 +139,7 @@ fn still_behind(w: &Write, run: &Doc) -> AppResult<Option<&'static str>> {
     Ok(on_issue_of_another(w, run)?.then_some(SAME_ISSUE))
 }
 
-// TS: hub/convex/agentApi.ts:1110
+// TS: hub/convex/agentApi.ts:1091
 fn wait_for(w: &Write, run: &Doc, why: &str) -> AppResult<()> {
     if run.get("waiting").and_then(Value::as_str) != Some(why) {
         w.patch(Table::Runs, id(run), fields(json!({ "waiting": why })))?;
@@ -190,7 +147,7 @@ fn wait_for(w: &Write, run: &Doc, why: &str) -> AppResult<()> {
     Ok(())
 }
 
-// TS: hub/convex/agentApi.ts:1119
+// TS: hub/convex/agentApi.ts:1100
 fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
     let now = now_ms();
     let cutoff = now - STALE_RUN_MS;
@@ -238,12 +195,12 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
     Ok(())
 }
 
-// TS: hub/convex/agentApi.ts:1145
+// TS: hub/convex/agentApi.ts:1126
 fn expire_run(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
     fail_queued(ctx, w, run, EXPIRED)
 }
 
-// TS: hub/convex/agentApi.ts:1149
+// TS: hub/convex/agentApi.ts:1130
 fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
     w.patch(
         Table::Runs,
@@ -269,16 +226,16 @@ fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
     crate::functions::agent_hooks::tell_left(ctx, w, run)
 }
 
-// TS: hub/convex/agentApi.ts:1159
-fn reissue_claim(w: &Write, run: &Doc, hold: bool) -> AppResult<Value> {
-    let token = new_secret("atlasrun_");
-    let release = if hold && truthy(run.get("foreignHold")) { Some(new_secret("atlasrel_")) } else { None };
-    let mut patch = fields(json!({ "tokenHash": sha256_hex(&token) }));
-    if let Some(release) = &release {
-        patch.insert("releaseHash".into(), json!(sha256_hex(release)));
+// TS: hub/convex/agentApi.ts:1139
+fn repeat_claim(key: &Doc, run: &Doc, nonce: &str) -> Option<Value> {
+    let token = claim_secret("atlasrun_", key, run, nonce);
+    let release = truthy(run.get("releaseHash")).then(|| claim_secret("atlasrel_", key, run, nonce));
+    if text(run, "tokenHash") != Some(sha256_hex(&token).as_str())
+        || release.as_ref().is_some_and(|secret| text(run, "releaseHash") != Some(sha256_hex(secret).as_str()))
+    {
+        return None;
     }
-    w.patch(Table::Runs, id(run), patch)?;
-    Ok(Value::Object(present(vec![
+    Some(Value::Object(present(vec![
         ("won", Some(json!(true))),
         ("token", Some(json!(token))),
         ("level", Some(given(run, "level").cloned().unwrap_or(json!("chat")))),
@@ -286,11 +243,12 @@ fn reissue_claim(w: &Write, run: &Doc, hold: bool) -> AppResult<Value> {
     ])))
 }
 
-// TS: hub/convex/agentApi.ts:2821
+// TS: hub/convex/agentApi.ts:2801
 pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let device = clip(a, "device", 60)?.ok_or_else(|| fail("bad_request", "device is required"))?;
     let sealed = a.get("sealed") == Some(&Value::Bool(true));
     let levels = a.get("levels") == Some(&Value::Bool(true));
+    let authorize = a.get("authorize") == Some(&Value::Bool(true));
     let kit = clip(a, "kit", 40)?;
     let platform = clip(a, "platform", 20)?;
     let projects = a.get("projects").and_then(Value::as_bool);
@@ -300,7 +258,6 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
     let (viewer, _) = shown_to(me)?;
     let shown_key = check(&viewer, key.clone(), &in_workspace)
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("runner's key outside its workspace")))?;
-    sweep_owner_runs(w, &key)?;
     release_unstarted(w, &key)?;
     let mut out = Vec::new();
     for name in names.iter().take(20) {
@@ -315,10 +272,13 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
                 Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", id(&agent)).eq("status", "running");
             let busy = w.walk(&running, Order::Asc, None)?.visible_take(&viewer, &in_workspace, 10);
             let s = unique(w, Table::AgentStatus, &[("memberId", agent["_id"].clone())])?;
-            let doing = if busy.is_empty() {
-                "idle"
+            let previous = s.as_ref().and_then(|s| text(s, "doing"));
+            let doing = if !authorize {
+                RUNNER_UPDATE_REQUIRED
+            } else if !busy.is_empty() && previous != Some(RUNNER_UPDATE_REQUIRED) {
+                previous.unwrap_or("running")
             } else {
-                s.as_ref().and_then(|s| s.get("doing")).and_then(Value::as_str).unwrap_or("running")
+                "idle"
             };
             set_status(
                 w,
@@ -326,6 +286,9 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
                 &Status { device: Some(device), runner: Some(true), doing: Some(doing), kit, platform, projects },
                 false,
             )?;
+            if !authorize {
+                continue;
+            }
             let now = now_ms();
             let queued =
                 Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", id(&agent)).eq("status", "queued");
@@ -416,7 +379,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         .map(|((runs, cancelled), key)| json!({ "runs": runs, "cancelled": cancelled, "update": key.get("updateRequestedAt").unwrap_or(&Value::Null) })))
 }
 
-// TS: hub/convex/agentApi.ts:2906
+// TS: hub/convex/agentApi.ts:2888
 pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let run = w.get(Table::Runs, need(a, "id")?)?;
     let run = run
@@ -434,20 +397,27 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     let nonce_hash = nonce.map(sha256_hex);
     let (viewer, _) = shown_to(me)?;
     let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
-    // A lost answer can be reissued only until launch authorisation or a legacy runner's report.
-    if str_of(&run, "status") == "running"
+    let key = get(w, Table::ApiKeys, key_id_of(me).and_then(Value::as_str))?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("runner has no device key")))?;
+    if authorize
+        && str_of(&run, "status") == "running"
         && run.get("unstarted") == Some(&Value::Bool(true))
-        && (text(&run, "launchState") == Some("pending")) == authorize
-        && nonce_hash.is_some()
-        && run.get("claimNonceHash").and_then(Value::as_str) == nonce_hash.as_deref()
-        && run.get("deviceKeyId") == key_id_of(me)
+        && text(&run, "launchState") == Some("pending")
+        && text(&run, "claimNonceHash") == nonce_hash.as_deref()
+        && run.get("deviceKeyId") == key.get("_id")
         && (!truthy(run.get("foreignHold")) || a.get("hold") == Some(&Value::Bool(true)))
     {
-        return try_map(shown, |run| reissue_claim(w, &run, a.get("hold") == Some(&Value::Bool(true))));
+        if let Some(repeated) = nonce.and_then(|nonce| repeat_claim(&key, &run, nonce)) {
+            return Ok(shown.map(|_| repeated));
+        }
     }
     if str_of(&run, "status") != "queued" {
         return Ok(shown.map(|r| json!({ "won": false, "status": r["status"] })));
     }
+    let Some(nonce) = nonce.filter(|_| authorize) else {
+        wait_for(w, &run, RUNNER_UPDATE_REQUIRED)?;
+        return Ok(shown.map(|_| json!({ "won": false, "status": "queued", "reason": RUNNER_UPDATE_REQUIRED })));
+    };
     let agent = agent.ok_or_else(|| AppError::Internal(anyhow::anyhow!("run has no agent")))?;
     if truthy(agent.get("archivedAt")) {
         w.patch(Table::Runs, id(&run), fields(json!({ "status": "cancelled", "endedAt": js_number(now_ms()) })))?;
@@ -462,8 +432,6 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         withhold(ctx, w, &run, &agent)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
-    let key = get(w, Table::ApiKeys, key_id_of(me).and_then(Value::as_str))?
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("runner has no device key")))?;
     if refuse_moved_run(w, &viewer, &key, &run)? {
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
@@ -489,9 +457,9 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         return Ok(shown.map(|_| json!({ "won": false, "status": "queued" })));
     }
     let device = clip(a, "device", 60)?.ok_or_else(|| fail("bad_request", "device is required"))?;
-    let token = new_secret("atlasrun_");
+    let token = claim_secret("atlasrun_", &key, &run, nonce);
     let release = if a.get("hold") == Some(&Value::Bool(true)) && foreign_run(&run, &key) {
-        Some(new_secret("atlasrel_"))
+        Some(claim_secret("atlasrel_", &key, &run, nonce))
     } else {
         None
     };
@@ -506,7 +474,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         "heldOn": if foreign_run(&run, &key) { key.get("_id") } else { None },
         "foreignHold": foreign_run(&run, &key), "waiting": null, "tokenHash": sha256_hex(&token),
         "unstarted": true, "claimNonceHash": nonce_hash, "level": level,
-        "launchState": authorize.then_some("pending"),
+        "launchState": "pending",
     }));
     if let Some(release) = &release {
         patch.insert("releaseHash".into(), json!(sha256_hex(release)));
@@ -531,7 +499,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     }))
 }
 
-// TS: hub/convex/agentApi.ts:2982
+// TS: hub/convex/agentApi.ts:2967
 pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let run = w.get(Table::Runs, need(a, "id")?)?;
     let run = run
@@ -621,7 +589,8 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
         }
         w.patch(Table::Runs, id(&run), patch)?;
     }
-    Ok(shown.map(|r| json!({ "status": r["status"], "acted": truthy(r.get("actedAt")) })))
+    Ok(shown
+        .map(|r| json!({ "status": r["status"], "acted": !r.contains_key("launchState") || truthy(r.get("actedAt")) })))
 }
 
 #[cfg(test)]

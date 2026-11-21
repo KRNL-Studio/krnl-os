@@ -75,6 +75,7 @@ impl Runner {
             platform: &'a str,
             sealed: bool,
             levels: bool,
+            authorize: bool,
             projects: bool,
         }
         // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's.
@@ -87,6 +88,7 @@ impl Runner {
             platform: platform(),
             sealed: true,
             levels: true,
+            authorize: true,
             projects,
         };
         let r: Poll = serde_json::from_value(self.hub.api("runner_poll", &args).await?)?;

@@ -397,7 +397,7 @@ async fn a_cycle_claims_only_its_own_agents_runs_and_no_more_than_it_may_run() {
     let platform = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
     let expected = json!({
         "device": "dev", "agents": ["my-tool@dev", "helper@dev"], "platform": platform,
-        "sealed": true, "levels": true, "projects": false,
+        "sealed": true, "levels": true, "authorize": true, "projects": false,
     });
     assert_eq!(*poll, expected);
     let call = hub.calls.lock().unwrap()[0].clone();
