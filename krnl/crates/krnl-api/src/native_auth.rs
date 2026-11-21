@@ -93,6 +93,8 @@ impl Authenticated {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerificationError {
     Unavailable,
+    LinuxPolicyMissing,
+    LinuxSessionUnavailable,
     Cancelled,
     Failed,
     TimedOut,
@@ -127,14 +129,20 @@ impl Challenge {
 
     /// Check before prompting and while waiting. Late callbacks can never resurrect a challenge.
     pub fn is_cancelled(&self) -> bool {
+        self.check().is_err()
+    }
+
+    /// Check liveness and report the reason when a worker observes cancellation or expiry.
+    pub fn check(&self) -> Result<(), VerificationError> {
         if self.cancelled.load(Ordering::Acquire) {
-            return true;
+            return Err(VerificationError::Cancelled);
         }
-        if !Moment::now().is_ok_and(|now| now.within(self.started, self.limit)) {
+        let result = Moment::now()
+            .and_then(|now| now.within(self.started, self.limit).then_some(()).ok_or(VerificationError::TimedOut));
+        if result.is_err() {
             self.cancelled.store(true, Ordering::Release);
-            return true;
         }
-        false
+        result
     }
 }
 
@@ -335,6 +343,20 @@ pub(crate) async fn reauthenticate(State(app): State<Arc<App>>, req: Request) ->
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "OS authentication is unavailable on this platform.",
+            );
+        }
+        Ok(Ok(Err(VerificationError::LinuxPolicyMissing))) => {
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "linux_policy_missing",
+                "The KRNL OS polkit policy is missing.",
+            );
+        }
+        Ok(Ok(Err(VerificationError::LinuxSessionUnavailable))) => {
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "linux_auth_session_unavailable",
+                "System authentication is unavailable in this Linux session.",
             );
         }
         Err(_) | Ok(Ok(Err(VerificationError::TimedOut))) => {
