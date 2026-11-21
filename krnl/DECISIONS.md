@@ -4,6 +4,23 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared work queue attempts reserve their working revision
+
+Decided for KOB-448. Shared work queue mutations run at the workspace authority.
+The attempt reservation uses the issue ID and the resulting working revision.
+The receipt key uses the authenticated member, issue, requested revision and
+operation. Its digest also binds the payload. Agent issue claims supply the same
+revision as the human API and send the claim as its own mutation. Submission,
+review and recovery check the current revision in the same transaction.
+
+A run-authenticated claim binds the verified run for the same worker and issue.
+A human can request `startAgent: true` for the issue's assigned agent. The
+authority makes the attempt and its queued run in one transaction and returns the
+same run ID on retry. The attempt uses the existing job `runId` field. Its run
+must match the verified credential at submission. Review or recovery can cancel
+an unstarted associated run and retire its reservation in the same transaction.
+A redeemed run needs confirmed stop before review or recovery can proceed.
+
 ## 21 Nov 2026: shared run claims require an authority fence before launch
 
 Decided for KOB-385 and KOB-386. The enabled profile's activated local authority

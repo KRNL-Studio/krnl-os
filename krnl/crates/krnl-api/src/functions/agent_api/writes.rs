@@ -23,6 +23,7 @@ use crate::access::{access, current_members, in_workspace, unique, Feature, Leve
 use crate::functions::branch_name::branch_name;
 use crate::functions::chat::{post_message, Kind, PostArgs};
 use crate::functions::claims::{assert_may_move, CLAIM_LAPSE_MS};
+use crate::functions::doc_content::shared_workspace;
 use crate::functions::folders::channel_within;
 use crate::functions::github::merges_move;
 use crate::functions::inbox::{mark_many_done_for, reopen_many_for};
@@ -30,7 +31,7 @@ use crate::functions::issues::{comment_on, move_issue_for, update_issue, valid_p
 use crate::functions::js::{js_len, js_number, js_number_text, truthy};
 use crate::functions::reviews::{review_rules_of, review_rules_out};
 use crate::functions::runs::{self, default_channel, SummonArgs};
-use crate::functions::work_queue::claim_work;
+use crate::functions::work_queue::{claim_work, claim_work_bound};
 use crate::functions::work_queue_state::open_queue_job;
 use crate::functions::working_rules::{rules_of, rules_out};
 use crate::functions::{fields, now_ms, str_of};
@@ -394,7 +395,16 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
     }
     let session_id = verified.session.clone();
     if claim {
-        if open_queue_job(&i) {
+        let queued = open_queue_job(&i);
+        let shared_queue_claim = (queued || (a.contains_key("revision") && i.contains_key("workQueue")))
+            && shared_workspace(w, str_of(&i, "workspaceId"))?;
+        if shared_queue_claim {
+            if a.keys().any(|key| !matches!(key.as_str(), "id" | "key" | "claim" | "revision")) {
+                return Err(bad("Send a shared queue claim separately from other issue changes"));
+            }
+            let revision = a.get("revision").and_then(Value::as_f64);
+            claim_work_bound(ctx, w, me, &issue_id, revision, verified.run.as_deref())?;
+        } else if queued {
             claim_work(ctx, w, me, &issue_id, None)?;
         } else {
             // Finished work is not picked up again by accident.
@@ -460,7 +470,12 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
             }
         }
         let doing = format!("working on {}", issue_key(r, &i)?);
-        set_status(w, me, &Status { doing: Some(&doing), ..Status::default() }, false)?;
+        let status = Status { doing: Some(&doing), ..Status::default() };
+        if shared_queue_claim {
+            w.project_locally(|w| Ok(set_status(w, me, &status, false)?)).map_err(crate::rpc::app_error)?;
+        } else {
+            set_status(w, me, &status, false)?;
+        }
     }
     let assignee_ref = if a.get("assignee") == Some(&Value::Null) { None } else { Some(str(a, "assignee", TEXT_MAX)?) };
     let parent_ref = if a.get("parent") == Some(&Value::Null) { None } else { Some(optional_ref(a, "parent", 200)?) };
