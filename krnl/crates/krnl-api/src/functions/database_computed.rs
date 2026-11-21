@@ -777,7 +777,6 @@ pub fn reads_clock(r: &Read, database: &Value) -> AppResult<bool> {
             if truthy(target.get("archived")) || field(&target, "workspaceId") != field(db, "workspaceId") {
                 return Ok(false);
             }
-            self.databases.insert(string_of(&target, "_id").to_owned());
             let input = properties(&target).iter().find(|p| {
                 property_ref.is_some_and(|reference| field(p, "id") == reference || field(p, "name") == reference)
             });
@@ -1059,6 +1058,7 @@ pub fn assert_computed_visible(
                 }
                 _ => return Err(fail("forbidden", "Computed filter uses a restricted database")),
             };
+            self.databases.insert(string_of(&target, "_id").to_owned());
             let input = properties(&target).iter().find(|p| {
                 property_ref.is_some_and(|reference| field(p, "id") == reference || field(p, "name") == reference)
             });
