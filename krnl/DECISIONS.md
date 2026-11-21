@@ -41,8 +41,6 @@ and recreating the relation.
 Keep the following differences for requests and stored rows the hub client does not produce.
 The stored-data cases would widen the desktop query or require a fuller PostgreSQL cast implementation.
 
-- PostgreSQL keeps microseconds from a date cell and rounds longer fractions. The core reads
-  date text to millisecond precision (`database_query.rs`, `timestamptz` and `instant_of`).
 - Node's base64url decoder can stop at characters the core skips (`cursor_keys` and
   `base64_lenient`). A hand-written view cursor can therefore decode on the core alone.
 - A valid cursor sent with `rowIds` passes the core's cursor checks and the IDs select the

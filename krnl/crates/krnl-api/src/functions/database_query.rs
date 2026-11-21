@@ -271,7 +271,7 @@ fn timestamptz(text: &str) -> AppResult<f64> {
     if ms.is_nan() {
         return Err(sql_error(format!("invalid input syntax for type timestamp with time zone: \"{text}\"")));
     }
-    Ok(ms)
+    Ok(ms + fractional_millisecond_carry(text))
 }
 
 fn has_offset(text: &str) -> bool {
@@ -286,7 +286,20 @@ fn instant_of(text: &str) -> AppResult<f64> {
     if ms.is_nan() {
         return Err(sql_error(format!("invalid input syntax for type timestamp: \"{text}\"")));
     }
-    Ok(ms)
+    Ok(ms + fractional_millisecond_carry(text))
+}
+
+/// PostgreSQL rounds the fractional second to microseconds before the view floors to milliseconds.
+/// Date.parse already supplied the truncated milliseconds, so add only the carry.
+fn fractional_millisecond_carry(text: &str) -> f64 {
+    let Some((_, fraction)) = text.split_once('.') else { return 0.0 };
+    let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+    if digits <= 6 {
+        return 0.0;
+    }
+    let micros = (format!("0.{}", &fraction[..digits]).parse::<f64>().expect("decimal fraction") * 1_000_000.0)
+        .round_ties_even();
+    (micros / 1000.0).floor() - fraction[..3].parse::<f64>().expect("millisecond digits")
 }
 
 /// `to_timestamp(seconds)`, in microseconds since 1970 (PG: timestamp.c float8_timestamptz).

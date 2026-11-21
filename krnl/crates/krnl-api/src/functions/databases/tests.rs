@@ -461,6 +461,23 @@ fn calendar_paging_includes_overlapping_date_ranges_and_rejects_unsafe_property_
     d.refused("databases:view", json!({ "request": { "dateRange": unsafe_range } }));
 }
 
+// TS: hub/convex/databases.test.ts:382
+#[test]
+fn pasted_fractional_dates_use_postgres_rounded_milliseconds_in_a_view() {
+    let d = fixture("fractional-date");
+    d.properties(leads_with(json!([{ "id": "date", "name": "Date", "type": "date" }])));
+    d.add(json!([
+        { "title": "Pasted", "date": { "start": "2026-11-21T10:00:00.0009999Z" } },
+        { "title": "Below carry", "date": { "start": "2026-11-21T10:00:00.0009994Z" } },
+    ]));
+    for (ms, title) in [("000", "Below carry"), ("001", "Pasted")] {
+        let page = d.view(json!({"filters":{"op":"and","filters":[
+            {"propertyId":"date","op":"equals","value":{"start":format!("2026-11-21T10:00:00.{ms}Z")}}
+        ]}}));
+        assert_eq!(titles(&page), [json!(title)]);
+    }
+}
+
 #[test]
 fn batched_imports_roll_back_invalid_rows_merge_repeated_keys_and_keep_undo_history() {
     let d = fixture("batched-imports");
