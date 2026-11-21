@@ -209,9 +209,18 @@ test('template attachments are privately copied and survive template removal', a
     expect(copiedPage).toContain(`atlas://file/${attachment!.storageId}`);
     expect(copiedPage).toContain(`storageId=${attachment!.storageId}`);
     expect(copiedPage).not.toContain(sourceMedia!.storageId);
+    await owner.mutation(api.databaseTemplates.save, { databaseId, templateId: id, name: 'With image', values: { text: 'Default note' } });
+    await owner.mutation(api.databaseTemplates.configure, { databaseId, defaultId: id });
+    const result = await owner.mutation(api.databaseRowCopies.duplicate, { databaseId, rowIds: ids });
+    const rowCopy = (await owner.query(api.databases.row, { databaseId, rowId: result.ids[0] }))!;
+    const copyFiles = await owner.query(api.filesAccess.list, { docId: rowCopy.pageId! as Id<'docs'> });
+    expect(copyFiles).toHaveLength(1);
+    expect(copyFiles[0].storageId).not.toBe(attachment!.storageId);
+    expect(rowCopy.values.files).toEqual([copyFiles[0].storageId]);
+    expect(rowCopy.values.text).toBeUndefined();
     await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: id });
     expect(await owner.query(api.docs.get, { docId: pageId })).toBeTruthy();
-    expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(3);
+    expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(4);
   } finally {
     await sql.end();
   }

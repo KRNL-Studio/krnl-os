@@ -231,6 +231,16 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert!(markdown.contains(&format!("atlas://file/{copied}")));
     assert!(markdown.contains(&format!("storageId={copied}")));
     assert!(!markdown.contains(&storage_id));
+    // TS: databaseTemplates.test.ts:212. Duplicating a row uses its page and values, even with a default template.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"text":"Default note"}}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    let copies = d.call("databaseRowCopies:duplicate", json!({"rowIds":added["ids"]}));
+    let row_copy = d.row(&copies["ids"][0]);
+    let copy_files = d.w.ok(&d.w.owner, "filesAccess:list", json!({"docId":row_copy["pageId"]}));
+    assert_eq!(copy_files.as_array().unwrap().len(), 1);
+    assert_ne!(copy_files[0]["storageId"], attachment["storageId"]);
+    assert_eq!(row_copy["values"]["files"], json!([copy_files[0]["storageId"]]));
+    assert!(row_copy["values"].get("text").is_none());
     d.call("databaseTemplates:remove", json!({"templateId":id}));
     assert!(!d.w.ok(&d.w.owner, "docs:get", json!({"docId":row["pageId"]})).is_null());
     let count: i64 =
@@ -238,10 +248,10 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
             .store
             .read(|r| Ok(r.conn().query_row("select count(distinct id) from fileChunks", [], |r| r.get(0))?))
             .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
 }
 
-// TS: databaseTemplates.test.ts:219 "viewers cannot write templates or their bodies; current private folders govern every template path"
+// TS: databaseTemplates.test.ts:228 "viewers cannot write templates or their bodies; current private folders govern every template path"
 #[test]
 fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern_every_template_path() {
     let d = fixture("template-viewer");
@@ -284,7 +294,7 @@ fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern
     d.w.refused(&viewer, "prosemirror:getSnapshot", json!({"id":template["pageId"]}));
 }
 
-// TS: databaseTemplates.test.ts:262 "schema changes drop presets the new schema rejects, so rows still create and import"
+// TS: databaseTemplates.test.ts:271 "schema changes drop presets the new schema rejects, so rows still create and import"
 #[test]
 fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_import() {
     let d = fixture("template-schema");
@@ -303,7 +313,7 @@ fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_i
     assert_eq!(d.templates()[0]["values"], json!({"title":"Preset"}));
 }
 
-// TS: databaseTemplates.test.ts:289 "email addresses that contain a token are literal text, while standalone tokens still expand"
+// TS: databaseTemplates.test.ts:298 "email addresses that contain a token are literal text, while standalone tokens still expand"
 #[test]
 fn email_addresses_that_contain_a_token_are_literal_text_while_standalone_tokens_still_expand() {
     let me = fields(json!({"name":"Rohit","_id":"member-1"}));
