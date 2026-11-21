@@ -191,23 +191,25 @@ impl Cursor {
         Some(Cursor { keys })
     }
 
-    /// The key columns' values to resume after, leaving out the first `eq` fields the range fixes.
-    fn resume(&self, index: &Index, eq: usize) -> Result<Vec<Sql>> {
+    /// Where this cursor is relative to the range's fixed prefix, and the remaining key columns.
+    fn resume(&self, index: &Index, eq: &[Value]) -> Result<(Ordering, Vec<Sql>)> {
         let n = index.fields.len();
         let created = self.keys.get(n).and_then(Option::as_ref).and_then(Value::as_f64);
         let id = self.keys.get(n + 1).and_then(Option::as_ref).and_then(Value::as_str);
         let (Some(created), Some(id), true) = (created, id, self.keys.len() == n + 2) else {
             bail!("the cursor is not one of {}.{}", index.table.name(), index.name)
         };
-        let mut out = Vec::with_capacity(2 * (n - eq) + 2);
-        for k in &self.keys[eq..n] {
+        let prefix: Vec<_> = eq.iter().map(|v| (!v.is_null()).then(|| v.clone())).collect();
+        let order = cmp_keys(&self.keys[..eq.len()], &prefix);
+        let mut out = Vec::with_capacity(2 * (n - eq.len()) + 2);
+        for k in &self.keys[eq.len()..n] {
             let (t, v) = sort_key(k.as_ref());
             out.push(Sql::Integer(t));
             out.push(v);
         }
         out.push(Sql::Real(created));
         out.push(Sql::Text(id.to_owned()));
-        Ok(out)
+        Ok((order, out))
     }
 }
 
@@ -383,7 +385,11 @@ impl<'c> Read<'c> {
                 bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
             }
         }
-        let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        let (after, done) = match after.map(|c| c.resume(index, &range.eq)).transpose()? {
+            Some((Ordering::Equal, keys)) => (Some(keys), false),
+            Some((prefix, _)) => (None, prefix == if order == Order::Asc { Ordering::Greater } else { Ordering::Less }),
+            None => (None, false),
+        };
         Ok(IndexScan {
             read: self,
             table: index.table,
@@ -393,7 +399,7 @@ impl<'c> Read<'c> {
             order,
             after,
             batch: Vec::new().into_iter(),
-            done: false,
+            done,
         })
     }
 }
@@ -463,7 +469,8 @@ mod tests {
                             let pairs: Vec<(String, Value)> =
                                 index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
                             let mut doc = obj(json!({"_creationTime": 1, "_id": "i"}));
-                            for f in index.fields {
+                            doc.extend(pairs.iter().cloned());
+                            for f in &index.fields[eq..] {
                                 doc.insert((*f).to_owned(), json!(3));
                             }
                             let (sql, params) = r.index_scan(&range, &pairs, order, Some(&index.cursor(&doc)))?.query();
@@ -738,6 +745,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revisions, vec![json!(5), json!(4)]);
+    }
+
+    #[test]
+    fn resuming_with_another_prefix_uses_the_whole_index_key() {
+        let store = Store::open(&temp_db("index-prefix"), &[16u8; 32]).unwrap();
+        store
+            .write(|w| {
+                for rev in [1, 3] {
+                    w.insert(
+                        Table::IssueDescriptions,
+                        obj(json!({"issueId":"b","revision":rev,"description":"text","authorId":"m"})),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let index = Index::get(Table::IssueDescriptions, "by_issueId_and_revision").unwrap();
+        let range = index.eq("issueId", "b");
+        let cursor = |issue| index.cursor(&obj(json!({"issueId":issue,"revision":2,"_creationTime":0,"_id":"id"})));
+        let revisions = |order, issue| {
+            store
+                .read(|r| {
+                    Ok(r.walk(&range, order, Some(&cursor(issue)))?
+                        .visible_take(&anyone(), &all, 10)
+                        .into_iter()
+                        .map(|d| d.get()["revision"].clone())
+                        .collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(revisions(Order::Asc, "a"), [json!(1), json!(3)]);
+        assert!(revisions(Order::Asc, "c").is_empty());
+        assert_eq!(revisions(Order::Desc, "c"), [json!(3), json!(1)]);
+        assert!(revisions(Order::Desc, "a").is_empty());
+        assert_eq!(revisions(Order::Asc, "b"), [json!(3)]);
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.
