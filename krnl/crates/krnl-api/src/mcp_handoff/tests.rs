@@ -2,13 +2,13 @@
 //! page in a browser and the app's window call it (hub/desktop/authkit.tsx).
 
 use super::*;
-use crate::functions::agent_api::tests::World;
+use crate::functions::{agent_api::tests::World, fields, str_of};
 use crate::Identity;
 use axum::body::Body;
 use axum::http::Method;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use krnl_core::Table;
+use futures_util::{stream, StreamExt};
 use krnl_store::Store;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,6 +51,16 @@ fn core(opener: Option<bool>) -> (Arc<App>, Opened) {
     let mut app = App::new(store, identity, None);
     app.port.set(12345).unwrap();
     app.set_mcp_origin(ORIGIN);
+    app.store
+        .write(|w| {
+            w.insert(
+                Table::McpClients,
+                fields(json!({
+                    "clientId": client_id(), "name": "Test client", "redirectUris": [REDIRECT], "createdAt": now_ms(),
+                })),
+            )
+        })
+        .unwrap();
     let opened = Opened::default();
     if let Some(shows) = opener {
         let seen = opened.clone();
@@ -94,7 +104,7 @@ async fn handed_id(app: &Arc<App>) -> String {
 }
 
 async fn poll(app: &Arc<App>, id: &str) -> (u16, Value) {
-    send(app, Method::GET, &format!("{PATH}/{id}"), &[(POLL_HEADER, "1")], "").await
+    send(app, Method::GET, &format!("{PATH}/poll"), &[(POLL_HEADER, id)], "").await
 }
 
 /// The app's window: its launch token.
@@ -106,14 +116,33 @@ async fn pending(app: &Arc<App>) -> (u16, Value) {
     send(app, Method::GET, PATH, &[("authorization", &bearer(app))], "").await
 }
 
-async fn decide(app: &Arc<App>, id: &str, decision: Value) -> (u16, Value) {
-    let auth = bearer(app);
-    let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
-    send(app, Method::POST, &format!("{PATH}/{id}/done"), &headers, &decision.to_string()).await
+async fn review_id(app: &Arc<App>) -> String {
+    let (status, body) = pending(app).await;
+    assert_eq!(status, 200);
+    body["review"].as_str().unwrap().to_owned()
 }
 
-async fn deny(app: &Arc<App>, id: &str) -> (u16, Value) {
-    decide(app, id, json!({ "decision": "deny" })).await
+async fn decide(app: &Arc<App>, review: &str, decision: Value) -> (u16, Value) {
+    let auth = bearer(app);
+    let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
+    send(app, Method::POST, &format!("{PATH}/{review}/done"), &headers, &decision.to_string()).await
+}
+
+async fn deny(app: &Arc<App>, review: &str) -> (u16, Value) {
+    decide(app, review, json!({ "decision": "deny" })).await
+}
+
+async fn collected(app: &Arc<App>, review: &str) -> (u16, Value) {
+    send(app, Method::GET, &format!("{PATH}/{review}/done"), &[("authorization", &bearer(app))], "").await
+}
+
+fn patch_registration(app: &App, patch: Value) {
+    app.store
+        .write(|w| {
+            let row = w.first(Table::McpClients, &[("clientId", json!(client_id()))])?.unwrap();
+            w.patch(Table::McpClients, str_of(&row, "_id"), fields(patch))
+        })
+        .unwrap();
 }
 
 fn records(app: &App, table: Table) -> usize {
@@ -142,7 +171,7 @@ fn is_gone() -> (u16, Value) {
 }
 
 #[tokio::test]
-async fn a_handed_over_request_is_answered_in_the_window_and_read_once_in_the_browser() {
+async fn a_handed_over_request_has_separate_credentials_and_a_repeatable_answer() {
     let (app, opened) = core(Some(true));
     let id = handed_id(&app).await;
     assert_eq!(id.len(), 43);
@@ -150,24 +179,23 @@ async fn a_handed_over_request_is_answered_in_the_window_and_read_once_in_the_br
     assert_eq!(poll(&app, &id).await, waiting());
     let (status, current) = pending(&app).await;
     assert_eq!(status, 200);
-    assert_eq!(current["id"], id);
+    assert!(current.get("id").is_none());
     assert_eq!(current["search"], format!("?{}", search()));
     let review = current["review"].as_str().unwrap();
     assert!(is_secret(review, ""));
     assert_ne!(review, id);
     assert_eq!(*opened.lock().unwrap(), vec![format!("/connect/mcp#review-mcp={review}")]);
     assert_eq!(poll(&app, review).await, is_gone());
-    assert_eq!(deny(&app, review).await, refused(404, "gone", GONE));
+    assert_eq!(deny(&app, &id).await, refused(404, "gone", GONE));
+    assert_ne!(send(&app, Method::GET, &format!("{PATH}/{id}"), &[(POLL_HEADER, "1")], "").await.0, 200);
     let to = format!("{REDIRECT}?error=access_denied&state=the+client%27s+own&iss=http%3A%2F%2F127.0.0.1%3A12345");
-    assert_eq!(deny(&app, &id).await, (200, json!({ "ok": true })));
+    assert_eq!(deny(&app, review).await, (200, json!({ "ok": true })));
     // Answered: the window has nothing more to answer, and a second answer is refused.
     assert_eq!(pending(&app).await, (200, Value::Null));
-    assert_eq!(deny(&app, &id).await, refused(409, "answered", "This request has been answered already."));
-    assert_eq!(poll(&app, &id).await, (200, json!({ "state": "done", "to": to })));
-    // Read once, then forgotten.
-    assert_eq!(poll(&app, &id).await, is_gone());
-    assert_eq!(deny(&app, &id).await, refused(404, "gone", GONE));
-    assert_eq!(pending(&app).await, (200, Value::Null));
+    assert_eq!(deny(&app, review).await, refused(409, "answered", "This request has been answered already."));
+    for _ in 0..2 {
+        assert_eq!(poll(&app, &id).await, (200, json!({ "state": "done", "to": to })));
+    }
 }
 
 #[tokio::test]
@@ -278,6 +306,7 @@ async fn a_request_the_connect_page_would_refuse_is_refused() {
 async fn the_reply_preserves_the_registered_redirect_query_and_long_state() {
     let (app, _) = core(Some(true));
     let redirect = format!("{REDIRECT}?keep=one&code=old&keep=two&state=old&iss=old&error=old&next=%2F");
+    patch_registration(&app, json!({ "redirectUris": [redirect] }));
     let long = "ś".repeat(1024);
     let search = replace_param("redirect_uri", &redirect);
     let search = url::form_urlencoded::Serializer::new(String::new())
@@ -286,15 +315,16 @@ async fn the_reply_preserves_the_registered_redirect_query_and_long_state() {
         .finish();
     let (_, body) = hand_over(&app, &search).await;
     let id = body["id"].as_str().unwrap();
+    let review = review_id(&app).await;
     let auth = bearer(&app);
-    let done = format!("{PATH}/{id}/done");
+    let done = format!("{PATH}/{review}/done");
     let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
     for body in ["", "{}", r#"{"decision":"deny","to":"https://elsewhere.test"}"#, r#"["deny"]"#] {
         assert_eq!(send(&app, Method::POST, &done, &headers, body).await.0, 400, "{body}");
     }
     assert_eq!(send(&app, Method::POST, &done, &headers, &" ".repeat(DONE_BODY + 1)).await.0, 413);
     assert_eq!(poll(&app, id).await, waiting());
-    assert_eq!(deny(&app, id).await.0, 200);
+    assert_eq!(deny(&app, &review).await.0, 200);
     let (_, body) = poll(&app, id).await;
     let to = body["to"].as_str().unwrap();
     assert!(to.starts_with(&format!("{REDIRECT}?keep=one&keep=two&next=%2F&error=access_denied&state=")));
@@ -326,18 +356,20 @@ async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
         .append_pair("code_challenge", &challenge)
         .finish();
     let decision = json!({ "decision": "approve", "selection": { "workspaceId": workspace, "scope": "read" } });
-    let (status, expired) = hand_over(&app, &request).await;
+    let (status, _) = hand_over(&app, &request).await;
     assert_eq!(status, 200);
-    app.mcp_handoff.pending.lock().await.as_mut().unwrap().wall -= LIFE;
-    assert_eq!(decide(&app, expired["id"].as_str().unwrap(), decision.clone()).await, refused(404, "gone", GONE));
+    let expired = review_id(&app).await;
+    app.mcp_handoff.requests.lock().await.waiting.as_mut().unwrap().lifetime.wall -= LIFE;
+    assert_eq!(decide(&app, &expired, decision.clone()).await, refused(404, "gone", GONE));
     assert_eq!(records(&app, Table::McpGrants), 0);
     assert_eq!(records(&app, Table::McpCodes), 0);
     let (status, handed) = hand_over(&app, &request).await;
     assert_eq!(status, 200);
     let id = handed["id"].as_str().unwrap();
+    let review = review_id(&app).await;
     let approve = |selection| json!({ "decision": "approve", "selection": selection });
     let auth = bearer(&app);
-    let done = format!("{PATH}/{id}/done");
+    let done = format!("{PATH}/{review}/done");
     assert_eq!(
         send(&app, Method::POST, &done, &[("content-type", "application/json")], &decision.to_string()).await.0,
         401
@@ -346,7 +378,7 @@ async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
     assert_eq!(
         decide(
             &app,
-            id,
+            &review,
             approve(json!({ "workspaceId": workspace, "scope": "read", "redirectUri": "https://other.test" }))
         )
         .await
@@ -354,22 +386,37 @@ async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
         400
     );
     assert_eq!(
-        decide(&app, id, approve(json!({ "workspaceId": krnl_core::new_id(Table::Workspaces), "scope": "read" })))
+        decide(&app, &review, approve(json!({ "workspaceId": krnl_core::new_id(Table::Workspaces), "scope": "read" })))
             .await
             .0,
         400
     );
     assert_eq!(records(&app, Table::McpGrants), 0);
     assert_eq!(records(&app, Table::McpCodes), 0);
-    let (first, second) = tokio::join!(decide(&app, id, decision.clone()), decide(&app, id, decision));
+    // The review ends between polls, but the code has its own delivery window from issuance.
+    app.mcp_handoff.requests.lock().await.waiting.as_mut().unwrap().lifetime.wall -= LIFE - Duration::from_secs(10);
+    assert_eq!(poll(&app, id).await, waiting());
+    let (first, second) = tokio::join!(decide(&app, &review, decision.clone()), decide(&app, &review, decision));
     let mut statuses = [first.0, second.0];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 409]);
     assert_eq!(records(&app, Table::McpGrants), 1);
     assert_eq!(records(&app, Table::McpCodes), 1);
-    let (first, second) = tokio::join!(poll(&app, id), poll(&app, id));
-    let (received, gone) = if first.0 == 200 { (first, second) } else { (second, first) };
-    assert_eq!(gone, is_gone());
+    assert_eq!(collected(&app, &review).await, (200, json!({"state":"approved"})));
+    app.mcp_handoff.requests.lock().await.completed[0].delivery.lifetime.wall -= Duration::from_secs(10);
+    // The first response is dropped without reading it, as an interrupted fetch would drop it.
+    let request = Request::builder()
+        .uri(format!("{PATH}/poll"))
+        .header("host", "127.0.0.1:12345")
+        .header(POLL_HEADER, id)
+        .body(Body::empty())
+        .unwrap();
+    let interrupted = crate::router(app.clone()).oneshot(request).await.unwrap();
+    assert_eq!(interrupted.status(), StatusCode::OK);
+    drop(interrupted);
+    let received = poll(&app, id).await;
+    assert_eq!(poll(&app, id).await, received);
+    assert_eq!(collected(&app, &review).await, (200, json!({"state":"approved"})));
     assert_eq!(received.1["state"], "done");
     let (base, query) = received.1["to"].as_str().unwrap().split_once('?').unwrap();
     assert_eq!(base, REDIRECT);
@@ -393,18 +440,23 @@ async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
     assert_eq!(status, 200);
     assert_eq!(token["scope"], "read");
     assert!(token["access_token"].is_string());
+    assert_eq!(collected(&app, &review).await, (200, json!({"state":"connected"})));
+    app.mcp_handoff.requests.lock().await.completed[0].delivery.lifetime.wall -= CODE_LIFE;
+    assert_eq!(poll(&app, id).await, is_gone());
 }
 
 #[tokio::test]
 async fn only_the_apps_own_window_sees_or_answers_the_request() {
     let (app, _) = core(Some(true));
     let id = handed_id(&app).await;
+    let review = review_id(&app).await;
     let unauthenticated = refused(401, "unauthenticated", "Authenticate with this app's launch token.");
     let body = json!({ "decision": "deny" }).to_string();
-    let done = format!("{PATH}/{id}/done");
+    let done = format!("{PATH}/{review}/done");
     for headers in [vec![], vec![("authorization", "Bearer wrong")], vec![("cookie", "krnl_signed_in=1")]] {
         assert_eq!(send(&app, Method::GET, PATH, &headers, "").await, unauthenticated, "{headers:?}");
         assert_eq!(send(&app, Method::POST, &done, &headers, &body).await, unauthenticated, "{headers:?}");
+        assert_eq!(send(&app, Method::GET, &done, &headers, "").await, unauthenticated, "{headers:?}");
     }
     let auth = bearer(&app);
     let foreign =
@@ -419,23 +471,24 @@ async fn only_the_apps_own_window_sees_or_answers_the_request() {
 }
 
 #[tokio::test]
-async fn cross_origin_reads_and_navigations_cannot_consume_a_reply() {
+async fn cross_origin_reads_and_navigations_cannot_read_a_reply() {
     let (app, _) = core(Some(true));
     let id = handed_id(&app).await;
-    assert_eq!(deny(&app, &id).await.0, 200);
-    let url = format!("{PATH}/{id}");
+    assert_eq!(deny(&app, &review_id(&app).await).await.0, 200);
+    let url = format!("{PATH}/poll");
     for (name, value) in [
         ("origin", "http://another.test"),
         ("sec-fetch-site", "same-site"),
         ("sec-fetch-site", "cross-site"),
         ("sec-fetch-site", "none"),
     ] {
-        assert_eq!(send(&app, Method::GET, &url, &[(name, value), (POLL_HEADER, "1")], "").await.0, 403);
+        assert_eq!(send(&app, Method::GET, &url, &[(name, value), (POLL_HEADER, &id)], "").await.0, 403);
     }
-    let alias = [("host", "localhost:12345"), ("sec-fetch-site", "same-origin"), (POLL_HEADER, "1")];
+    let alias = [("host", "localhost:12345"), ("sec-fetch-site", "same-origin"), (POLL_HEADER, id.as_str())];
     assert_eq!(send(&app, Method::GET, &url, &alias, "").await.0, 403);
     assert_eq!(send(&app, Method::GET, &url, &[], "").await, is_gone());
-    assert_eq!(send(&app, Method::HEAD, &url, &[(POLL_HEADER, "1")], "").await.0, 405);
+    assert_eq!(send(&app, Method::GET, &url, &[(POLL_HEADER, &id), (POLL_HEADER, &id)], "").await, is_gone());
+    assert_eq!(send(&app, Method::HEAD, &url, &[(POLL_HEADER, &id)], "").await.0, 405);
     assert_eq!(
         send(
             &app,
@@ -453,10 +506,10 @@ async fn cross_origin_reads_and_navigations_cannot_consume_a_reply() {
         405
     );
     assert_eq!(
-        send(&app, Method::GET, &url, &[("sec-fetch-site", "same-origin"), (POLL_HEADER, "1")], "").await.1["state"],
+        send(&app, Method::GET, &url, &[("sec-fetch-site", "same-origin"), (POLL_HEADER, &id)], "").await.1["state"],
         "done"
     );
-    assert_eq!(poll(&app, &id).await, is_gone());
+    assert_eq!(poll(&app, &id).await.1["state"], "done");
 }
 
 #[tokio::test]
@@ -476,9 +529,9 @@ async fn a_wrong_id_learns_nothing() {
 async fn a_request_ends_after_ten_minutes() {
     let (app, _) = core(Some(true));
     async fn age(app: &App, by: Duration) {
-        let mut slot = app.mcp_handoff.pending.lock().await;
-        let pending = slot.as_mut().unwrap();
-        pending.wall -= by;
+        let mut slot = app.mcp_handoff.requests.lock().await;
+        let pending = slot.waiting.as_mut().unwrap();
+        pending.lifetime.wall -= by;
     }
     let id = handed_id(&app).await;
     age(&app, LIFE - Duration::from_secs(5)).await;
@@ -488,22 +541,18 @@ async fn a_request_ends_after_ten_minutes() {
     assert_eq!(pending(&app).await, (200, Value::Null));
     // Run out before the person answered: the answer is refused, as is reading it later.
     let id = handed_id(&app).await;
-    assert_eq!(pending(&app).await.1["id"], json!(id));
+    let review = review_id(&app).await;
     age(&app, LIFE).await;
-    assert_eq!(deny(&app, &id).await, refused(404, "gone", GONE));
-    // Answered, then run out before the browser read it.
-    let id = handed_id(&app).await;
-    assert_eq!(deny(&app, &id).await.0, 200);
-    age(&app, LIFE).await;
+    assert_eq!(deny(&app, &review).await, refused(404, "gone", GONE));
     assert_eq!(poll(&app, &id).await, is_gone());
     // A wall clock moved back counts as run out too.
     let id = handed_id(&app).await;
-    app.mcp_handoff.pending.lock().await.as_mut().unwrap().wall += Duration::from_secs(60);
+    app.mcp_handoff.requests.lock().await.waiting.as_mut().unwrap().lifetime.wall += Duration::from_secs(60);
     assert_eq!(poll(&app, &id).await, is_gone());
 }
 
 #[tokio::test]
-async fn simultaneously_starting_requests_get_one_slot_until_the_browser_reads() {
+async fn simultaneously_starting_requests_get_one_review_slot() {
     let (app, opened) = core(Some(true));
     let search = search();
     let (one, two) = tokio::join!(hand_over(&app, &search), hand_over(&app, &search));
@@ -512,20 +561,163 @@ async fn simultaneously_starting_requests_get_one_slot_until_the_browser_reads()
     assert_eq!(busy.1["error"]["code"], "busy");
     let first_id = first.1["id"].as_str().unwrap();
     assert_eq!(opened.lock().unwrap().len(), 1);
-    assert_eq!(deny(&app, first_id).await.0, 200);
-    assert_eq!(hand_over(&app, &search).await.0, 409);
-    assert_eq!(poll(&app, first_id).await.1["state"], "done");
+    assert_eq!(deny(&app, &review_id(&app).await).await.0, 200);
+    // The first browser may have closed; the pending review slot is available immediately.
     let second = handed_id(&app).await;
     assert_ne!(first_id, second);
-    assert_eq!(poll(&app, first_id).await, is_gone());
-    assert_eq!(pending(&app).await.1["id"], json!(second));
+    assert_eq!(poll(&app, first_id).await.1["state"], "done");
+    assert_eq!(poll(&app, &second).await, waiting());
 }
 
 #[tokio::test]
 async fn monotonic_expiry_releases_the_slot_even_if_the_wall_clock_is_fresh() {
     let (app, _) = core(Some(true));
     let id = handed_id(&app).await;
-    app.mcp_handoff.pending.lock().await.as_mut().unwrap().started -= LIFE;
+    app.mcp_handoff.requests.lock().await.waiting.as_mut().unwrap().lifetime.started -= LIFE;
     assert_eq!(poll(&app, &id).await, is_gone());
     assert_ne!(handed_id(&app).await, id);
+}
+
+#[tokio::test]
+async fn the_answer_cache_preserves_undelivered_answers_until_they_expire() {
+    let (app, _) = core(Some(true));
+    let mut ids = Vec::new();
+    for _ in 0..MAX_COMPLETED {
+        ids.push(handed_id(&app).await);
+        assert_eq!(deny(&app, &review_id(&app).await).await.0, 200);
+    }
+    assert_eq!(hand_over(&app, &search()).await.0, 503);
+    for id in &ids {
+        assert_eq!(poll(&app, id).await.1["state"], "done");
+    }
+    app.mcp_handoff.requests.lock().await.completed[0].delivery.lifetime.started -= CODE_LIFE;
+    assert_eq!(poll(&app, &ids[0]).await, is_gone());
+    assert_eq!(poll(&app, &handed_id(&app).await).await, waiting());
+    assert_eq!(poll(&app, &ids[1]).await.1["state"], "done");
+}
+
+#[tokio::test]
+async fn discard_admits_a_registered_request_while_unknown_clients_keep_trying() {
+    let (app, opened) = core(Some(true));
+    let abandoned = handed_id(&app).await;
+    let review = review_id(&app).await;
+    let unknown = replace_param("client_id", &format!("atlas_client_{}", "b".repeat(43)));
+    let discard = json!({"decision":"discard"});
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            &format!("{PATH}/{review}/done"),
+            &[("content-type", "application/json")],
+            &discard.to_string()
+        )
+        .await
+        .0,
+        401,
+    );
+    let (next, ()) = tokio::join!(
+        async {
+            assert_eq!(decide(&app, &review, discard).await.0, 200);
+            handed_id(&app).await
+        },
+        async {
+            for _ in 0..8 {
+                assert_eq!(hand_over(&app, &unknown).await, refused(400, "bad_request", INVALID));
+            }
+        }
+    );
+    assert_eq!(poll(&app, &abandoned).await, is_gone());
+    assert_eq!(poll(&app, &next).await, waiting());
+    assert_eq!(opened.lock().unwrap().len(), 2);
+    assert_eq!(records(&app, Table::McpGrants), 0);
+}
+
+#[tokio::test]
+async fn the_redirect_must_be_registered_at_start_and_each_delivery() {
+    let (app, opened) = core(Some(true));
+    let other = format!("{REDIRECT}?unregistered=yes");
+    assert_eq!(hand_over(&app, &replace_param("redirect_uri", &other)).await, refused(400, "bad_request", INVALID));
+    assert_eq!(pending(&app).await, (200, Value::Null));
+    assert!(opened.lock().unwrap().is_empty());
+    let id = handed_id(&app).await;
+    assert_eq!(deny(&app, &review_id(&app).await).await.0, 200);
+    assert_eq!(poll(&app, &id).await.1["state"], "done");
+    patch_registration(&app, json!({"redirectUris":[other]}));
+    assert_eq!(poll(&app, &id).await, is_gone());
+    patch_registration(&app, json!({"redirectUris":[REDIRECT]}));
+    assert_eq!(poll(&app, &id).await, is_gone());
+}
+
+#[tokio::test]
+async fn a_registration_that_expires_during_review_gets_neither_answer() {
+    let (app, _) = core(Some(true));
+    let workspace = World { app: app.clone() }.studio("MCP review").ws;
+    for decision in [
+        json!({"decision":"deny"}),
+        json!({"decision":"approve", "selection":{"workspaceId":workspace, "scope":"read"}}),
+    ] {
+        patch_registration(&app, json!({"createdAt":now_ms()}));
+        let id = handed_id(&app).await;
+        let review = review_id(&app).await;
+        patch_registration(&app, json!({"createdAt":now_ms() - 25.0 * 60.0 * 60_000.0}));
+        assert_eq!(decide(&app, &review, decision).await, refused(404, "gone", GONE));
+        assert_eq!(poll(&app, &id).await, is_gone());
+        assert_eq!(pending(&app).await, (200, Value::Null));
+    }
+    assert_eq!(records(&app, Table::McpGrants), 0);
+    assert_eq!(records(&app, Table::McpCodes), 0);
+}
+
+#[tokio::test]
+async fn a_request_expiring_inside_consent_rolls_back_the_code_and_grant() {
+    let (app, _) = core(Some(true));
+    let workspace = World { app: app.clone() }.studio("MCP review").ws;
+    let id = handed_id(&app).await;
+    let review = review_id(&app).await;
+    let approve =
+        serde_json::from_value(json!({"decision":"approve", "selection":{"workspaceId":workspace, "scope":"read"}}))
+            .unwrap();
+    let core = app.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        let checks = std::cell::Cell::new(0);
+        let response = finish(&core, &review, approve, |_| {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert_eq!(checks.get(), 2);
+        response
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(poll(&app, &id).await, is_gone());
+    assert_eq!(records(&app, Table::McpGrants), 0);
+    assert_eq!(records(&app, Table::McpCodes), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_start_bodies_time_out_and_release_their_capacity() {
+    let (app, opened) = core(Some(true));
+    let mut stalled = Vec::new();
+    for _ in 0..START_READS {
+        let stream = stream::iter([Ok::<_, std::io::Error>("{\"search\":\"")]).chain(stream::pending());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(PATH)
+            .header("host", "127.0.0.1:12345")
+            .header("origin", ORIGIN)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let mut request = Box::pin(crate::router(app.clone()).oneshot(req));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        stalled.push(request);
+    }
+    assert_eq!(hand_over(&app, &search()).await.0, 503);
+    tokio::time::advance(BODY_TIMEOUT).await;
+    for request in stalled {
+        assert_eq!(request.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert!(opened.lock().unwrap().is_empty());
+    assert_eq!(hand_over(&app, &search()).await.0, 200);
 }

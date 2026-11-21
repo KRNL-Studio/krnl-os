@@ -3,6 +3,7 @@
 //! connection again.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -76,6 +77,12 @@ fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// TS: mcpOAuth.ts:56-61. Duplicate registrations fail `.unique()` rather than choosing a name.
 fn client_for(r: &Read, client_id: &str) -> AppResult<Option<Doc>> {
     unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))
+}
+
+// TS: hub/convex/mcpOAuth.ts:430-434
+pub(crate) fn code_for(r: &Read, code: &str) -> AppResult<Option<Doc>> {
+    let hash = sha256(code);
+    unique_in(r, &Index::get(Table::McpCodes, "by_codeHash")?.eq("codeHash", hash.as_str()))
 }
 
 // This is the function's narrower validator, not paginationOptsValidator (no read-limit fields).
@@ -345,6 +352,8 @@ fn current_grant_member(r: &Read, grant: &Doc) -> AppResult<Option<Doc>> {
 
 /// `limiter` in mcpOAuth.ts:30 times the minute it counts in.
 const MINUTE: f64 = 60_000.0;
+// TS: hub/convex/mcpOAuth.ts:252
+pub(crate) const CODE_LIFE: Duration = Duration::from_secs(120);
 
 /// A client that nobody has approved is a stranger's registration, so it lapses after a day: the connect
 /// screen refuses it, and `expireClient` removes it. Once someone has approved it, it stays.
@@ -511,9 +520,7 @@ fn exchange_at(
             if !is_verifier(verifier) || !is_secret(code, "atlas_code_") {
                 return refused("invalid_grant");
             }
-            let hash = sha256(code);
-            let authorization =
-                unique_in(w, &Index::get(Table::McpCodes, "by_codeHash")?.eq("codeHash", hash.as_str()))?;
+            let authorization = code_for(w, code)?;
             let challenge = json!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
             // TS: hub/convex/mcpOAuth.ts:430-448 checks expiry after lookup and PKCE.
             let Some(authorization) = authorization.filter(|a| {
@@ -733,6 +740,33 @@ struct InspectArgs {
     requested_scope: Option<String>,
 }
 
+// TS: hub/convex/mcpOAuth.ts:103-104
+fn inspect_client(
+    r: &Read,
+    a: &InspectArgs,
+    now: &dyn Fn() -> f64,
+    mcp_resource: &dyn Fn() -> AppResult<String>,
+) -> AppResult<Option<Doc>> {
+    let request = AuthorizationRequest {
+        redirect_uri: &a.redirect_uri,
+        resource: &a.resource,
+        challenge: &a.challenge,
+        response_type: &a.response_type,
+        challenge_method: &a.challenge_method,
+        requested_scope: a.requested_scope.as_deref(),
+    };
+    let Some(client) = client_for(r, &a.client_id)? else { return Ok(None) };
+    if !request_valid(&request, client.get("redirectUris"), mcp_resource)? || !still_open(r, &client, now())? {
+        return Ok(None);
+    }
+    Ok(Some(client))
+}
+
+/// The same registration checks as inspect, for the desktop's hand-off before the person reviews it.
+pub(crate) fn handoff_request_valid(app: &App, r: &Read, a: &Map<String, Value>) -> AppResult<bool> {
+    Ok(inspect_client(r, &args(Value::Object(a.clone()))?, &now_ms, &|| mcp_resource(app))?.is_some())
+}
+
 /// Validate before presenting consent. No caller-provided origin can change the audience.
 /// TS: mcpOAuth.ts:87-112 inspect
 fn inspect(ctx: &Ctx, r: &Read, a: Value) -> Reply {
@@ -748,18 +782,7 @@ fn inspect_at(
 ) -> Reply {
     let a: InspectArgs = args(a)?;
     require_user(ctx, r)?;
-    let request = AuthorizationRequest {
-        redirect_uri: &a.redirect_uri,
-        resource: &a.resource,
-        challenge: &a.challenge,
-        response_type: &a.response_type,
-        challenge_method: &a.challenge_method,
-        requested_scope: a.requested_scope.as_deref(),
-    };
-    let Some(client) = client_for(r, &a.client_id)? else { return Ok(Visible::empty()) };
-    if !request_valid(&request, client.get("redirectUris"), mcp_resource)? || !still_open(r, &client, now())? {
-        return Ok(Visible::empty());
-    }
+    let Some(client) = inspect_client(r, &a, now, mcp_resource)? else { return Ok(Visible::empty()) };
     // `new URL(args.redirectUri).hostname`: requestValid has parsed it already.
     let host = url::Url::parse(&a.redirect_uri).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
     let reply = json!({
@@ -890,7 +913,7 @@ fn consent_at(
             "redirectUri": a.redirect_uri,
             "resource": resource,
             "challenge": a.challenge,
-            "expiresAt": now() + 2.0 * MINUTE,
+            "expiresAt": now() + CODE_LIFE.as_millis() as f64,
         })),
     )?;
     Ok(json!({ "code": code, "redirectUri": a.redirect_uri }))

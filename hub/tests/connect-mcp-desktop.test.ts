@@ -37,7 +37,6 @@ const { dom, SEARCH } = await vi.hoisted(async () => {
 
 const REDIRECT = 'http://127.0.0.1:45678/callback';
 const REVIEW_ID = 'a'.repeat(43);
-const ID = 'b'.repeat(43);
 const ISSUER = 'http://127.0.0.1:12345';
 
 const ui = vi.hoisted(() => ({
@@ -51,9 +50,11 @@ const ui = vi.hoisted(() => ({
         wait: ReturnType<typeof vi.fn>;
         pending: ReturnType<typeof vi.fn>;
         answer: ReturnType<typeof vi.fn>;
+        collected: ReturnType<typeof vi.fn>;
       },
   signIn: vi.fn(),
   consent: vi.fn(),
+  invalidClient: false,
 }));
 
 // Tests have no '@' alias (vitest.config.ts): the page's own components are loaded by path, the rest stand in.
@@ -87,7 +88,7 @@ vi.mock('convex/react', () => ({
     if (args === 'skip') return undefined;
     const name = getFunctionName(ref);
     if (name === 'mcpOAuth:inspect')
-      return {
+      return ui.invalidClient ? null : {
         name: 'Claude Code',
         redirectUri: REDIRECT,
         host: '127.0.0.1',
@@ -116,7 +117,9 @@ beforeEach(() => {
     wait: vi.fn(() => new Promise(() => {})),
     pending: vi.fn(async () => null),
     answer: vi.fn(async () => 'done'),
+    collected: vi.fn(() => new Promise(() => {})),
   };
+  ui.invalidClient = false;
   ui.signIn.mockReset();
   ui.consent.mockReset();
   ui.consent.mockResolvedValue({ code: 'the-code', redirectUri: REDIRECT });
@@ -146,7 +149,7 @@ async function press(label: string) {
 }
 function openedInWindow(search: string | null = SEARCH) {
   ui.handoff!.inWindow = true;
-  ui.handoff!.pending.mockResolvedValue(search === null ? null : { id: ID, search });
+  ui.handoff!.pending.mockResolvedValue(search === null ? null : { search });
   ui.search = '';
   ui.hash = `#review-mcp=${REVIEW_ID}`;
   dom.history.replaceState(null, '', `/connect/mcp${ui.hash}`);
@@ -203,6 +206,17 @@ test('in a browser, a core with no window says so and the person can try again',
   await says('Waiting for you in KRNL OS…');
 });
 
+test('in a browser, a core that stops answering offers to start again', async () => {
+  ui.handoff!.wait.mockResolvedValueOnce({ state: 'unavailable' });
+  await show(McpSignIn, 'Review in KRNL OS');
+  await press('Review in KRNL OS');
+  await says('KRNL OS is not answering');
+  await press('Start again');
+  await says('Waiting for you in KRNL OS…');
+  expect(ui.handoff!.start).toHaveBeenCalledTimes(2);
+  expect(assign).not.toHaveBeenCalled();
+});
+
 test('the hosted sign-in page is unchanged', async () => {
   ui.handoff = undefined;
   await show(McpSignIn, 'Sign in to review access');
@@ -215,18 +229,23 @@ test('the hosted sign-in page is unchanged', async () => {
 });
 
 test('in the app, approving a request a browser handed over sends the answer back to it', async () => {
+  let collect!: (connected: boolean) => void;
+  ui.handoff!.collected.mockImplementation(() => new Promise((resolve) => (collect = resolve)));
   openedInWindow();
   await show(ConnectMcp, 'Allow read access');
   expect(ui.handoff!.pending).toHaveBeenCalledWith(REVIEW_ID, expect.any(AbortSignal));
   await press('Allow read access');
   await says('You can go back to 127.0.0.1.');
   expect(ui.consent).not.toHaveBeenCalled();
-  expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(ID, {
+  expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(REVIEW_ID, {
     decision: 'approve',
     selection: { workspaceId: 'ws1', scope: 'read' },
   });
   expect(assign).not.toHaveBeenCalled();
-  expect(host.querySelector('h1')?.textContent).toBe('Connected');
+  expect(host.querySelector('h1')?.textContent).toBe('Approved');
+  await vi.waitFor(() => expect(ui.handoff!.collected).toHaveBeenCalledWith(REVIEW_ID, expect.any(AbortSignal)));
+  collect(true);
+  await says('Connected');
   expect([...host.querySelectorAll('a[href="/"]')].map((a) => a.textContent)).toContain('Back to KRNL OS');
 });
 
@@ -237,7 +256,18 @@ test('in the app, cancelling a request a browser handed over tells that browser 
   await says('You can go back to 127.0.0.1.');
   expect(host.querySelector('h1')?.textContent).toBe('Not connected');
   expect(ui.consent).not.toHaveBeenCalled();
-  expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(ID, { decision: 'deny' });
+  expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(REVIEW_ID, { decision: 'deny' });
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test('in the app, the person can discard a request whose registration became invalid', async () => {
+  openedInWindow();
+  ui.invalidClient = true;
+  await show(ConnectMcp, 'Discard this request');
+  await says('This connection request is invalid');
+  await press('Discard this request');
+  await says('This request has ended');
+  expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(REVIEW_ID, { decision: 'discard' });
   expect(assign).not.toHaveBeenCalled();
 });
 

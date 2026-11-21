@@ -63,7 +63,7 @@ test('a core with no window says so in its own words, and anything else gets the
   await expect((await handoff()).start(SEARCH)).resolves.toEqual({ message: NOT_OPENED });
 });
 
-test('the browser asks every second until the answer comes, and reads it once', async () => {
+test('the browser retries an interrupted poll and sends the secret only in a header', async () => {
   vi.useFakeTimers();
   fetcher
     .mockResolvedValueOnce(Response.json({ state: 'waiting' }))
@@ -78,10 +78,26 @@ test('the browser asks every second until the answer comes, and reads it once', 
   await vi.advanceTimersByTimeAsync(2000);
   await expect(answer).resolves.toBe(TO);
   expect(fetcher).toHaveBeenCalledTimes(3);
-  expect(sent(2)).toEqual({ url: '/api/native/mcp-handoff/an%2Fid', init: { ...plain, signal: expect.any(AbortSignal), headers: { 'X-KRNL-MCP-Poll': '1' } } });
+  expect(sent(2)).toEqual({ url: '/api/native/mcp-handoff/poll', init: { ...plain, signal: expect.any(AbortSignal), headers: { 'X-KRNL-MCP-Poll': 'an/id' } } });
 });
 
-test('the browser stops waiting when the request has gone, after ten minutes, or when the page stops', async () => {
+test('the browser reports sustained failure after a successful start and a healthy poll', async () => {
+  vi.useFakeTimers();
+  fetcher.mockResolvedValueOnce(Response.json({ ok: true, id: 'the-id' }));
+  const calls = await handoff();
+  await expect(calls.start(SEARCH)).resolves.toEqual({ id: 'the-id' });
+  fetcher.mockRejectedValueOnce(new Error('a missed poll'))
+    .mockResolvedValueOnce(Response.json({ state: 'waiting' }))
+    .mockRejectedValue(new Error('core stopped'));
+  const report = vi.fn();
+  void calls.wait('the-id', new AbortController().signal).then(report);
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(report).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(report).toHaveBeenCalledExactlyOnceWith({ state: 'unavailable' });
+});
+
+test('the browser allows delivery past the review deadline and stops on gone or abort', async () => {
   vi.useFakeTimers();
   fetcher.mockResolvedValueOnce(Response.json({ state: 'gone' }, { status: 404 }));
   const gone = (await handoff()).wait('id', new AbortController().signal);
@@ -89,12 +105,12 @@ test('the browser stops waiting when the request has gone, after ten minutes, or
   await expect(gone).resolves.toBeNull();
 
   fetcher.mockReset();
-  fetcher.mockImplementation(async () => Response.json({ state: 'waiting' }));
+  fetcher.mockImplementation(async () => Response.json(
+    fetcher.mock.calls.length > 600 ? { state: 'done', to: TO } : { state: 'waiting' },
+  ));
   const late = (await handoff()).wait('id', new AbortController().signal);
-  await vi.advanceTimersByTimeAsync(10 * 60_000);
-  await expect(late).resolves.toBeNull();
-  expect(fetcher.mock.calls.length).toBeGreaterThanOrEqual(599);
-  expect(fetcher.mock.calls.length).toBeLessThanOrEqual(600);
+  await vi.advanceTimersByTimeAsync(601_000);
+  await expect(late).resolves.toBe(TO);
 
   fetcher.mockClear();
   const controller = new AbortController();
@@ -108,11 +124,11 @@ test('the browser stops waiting when the request has gone, after ten minutes, or
 
 test('the window reads only the request identified by its launch URL, with its launch token', async () => {
   browser.__KRNL_LOCAL__ = { token: TOKEN };
-  fetcher.mockImplementation(async () => Response.json({ id: 'the-id', review: 'the-review', search: SEARCH }));
+  fetcher.mockImplementation(async () => Response.json({ review: 'the-review', search: SEARCH }));
   const calls = await handoff();
   const signal = new AbortController().signal;
   expect(calls.inWindow).toBe(true);
-  await expect(calls.pending('the-review', signal)).resolves.toEqual({ id: 'the-id', search: SEARCH });
+  await expect(calls.pending('the-review', signal)).resolves.toEqual({ search: SEARCH });
   expect(sent()).toEqual({
     url: '/api/native/mcp-handoff',
     init: { ...plain, signal: expect.any(AbortSignal), headers: { Authorization: `Bearer ${TOKEN}` } },
@@ -126,14 +142,14 @@ test('the window reads only the request identified by its launch URL, with its l
   await expect(calls.pending('the-review', signal)).resolves.toBeNull();
 });
 
-test('the window sends the decision with its launch token, and only a literal success counts', async () => {
+test('the window sends the decision with its review ID and launch token, and only a literal success counts', async () => {
   browser.__KRNL_LOCAL__ = { token: TOKEN };
   fetcher.mockResolvedValueOnce(Response.json({ ok: true }));
   const calls = await handoff();
   const decision = { decision: 'deny' } as const;
-  await expect(calls.answer('the/id', decision)).resolves.toBe('done');
+  await expect(calls.answer('the/review', decision)).resolves.toBe('done');
   expect(sent()).toEqual({
-    url: '/api/native/mcp-handoff/the%2Fid/done',
+    url: '/api/native/mcp-handoff/the%2Freview/done',
     init: {
       ...plain,
       signal: expect.any(AbortSignal),
@@ -162,7 +178,25 @@ test('a page with no launch token never reads or answers the request in the wind
   expect(calls.inWindow).toBe(false);
   await expect(calls.pending('the-id', new AbortController().signal)).resolves.toBeNull();
   await expect(calls.answer('the-id', { decision: 'deny' })).resolves.toHaveProperty('message');
+  await expect(calls.collected('the-review', new AbortController().signal)).resolves.toBe(false);
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+test('the window waits for confirmed OAuth exchange using its review ID and launch token', async () => {
+  vi.useFakeTimers();
+  browser.__KRNL_LOCAL__ = { token: TOKEN };
+  fetcher.mockResolvedValueOnce(Response.json({ state: 'approved' }));
+  fetcher.mockResolvedValueOnce(Response.json({ state: 'connected' }));
+  const report = vi.fn();
+  void (await handoff()).collected('the-review', new AbortController().signal).then(report);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(report).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(report).toHaveBeenCalledExactlyOnceWith(true);
+  expect(sent(1)).toEqual({
+    url: '/api/native/mcp-handoff/the-review/done',
+    init: { ...plain, signal: expect.any(AbortSignal), headers: { Authorization: `Bearer ${TOKEN}` } },
+  });
 });
 
 test('an unresponsive poll is aborted so the browser can keep waiting', async () => {
@@ -173,7 +207,7 @@ test('an unresponsive poll is aborted so the browser can keep waiting', async ()
   }));
   fetcher.mockResolvedValueOnce(Response.json({ state: 'done', to: TO }));
   const answer = (await handoff()).wait('the-id', new AbortController().signal);
-  await vi.advanceTimersByTimeAsync(12_000);
+  await vi.advanceTimersByTimeAsync(5000);
   await expect(answer).resolves.toBe(TO);
   expect(fetcher).toHaveBeenCalledTimes(2);
 });

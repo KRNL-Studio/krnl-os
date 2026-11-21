@@ -12,7 +12,7 @@ export type { User };
 
 type Session = { user: User | null; accessToken?: string };
 export type McpDecision =
-  | { decision: 'deny' }
+  | { decision: 'deny' | 'discard' }
   | {
       decision: 'approve';
       selection: Pick<
@@ -24,9 +24,10 @@ export type McpDecision =
 export type McpHandoff = {
   inWindow: boolean;
   start: (search: string) => Promise<{ id: string } | { message: string }>;
-  wait: (id: string, signal: AbortSignal) => Promise<string | null>;
-  pending: (review: string, signal: AbortSignal) => Promise<{ id: string; search: string } | null>;
-  answer: (id: string, decision: McpDecision) => Promise<'done' | 'gone' | { message: string }>;
+  wait: (id: string, signal: AbortSignal) => Promise<string | { state: 'unavailable' } | null>;
+  pending: (review: string, signal: AbortSignal) => Promise<{ search: string } | null>;
+  answer: (review: string, decision: McpDecision) => Promise<'done' | 'gone' | { message: string }>;
+  collected: (review: string, signal: AbortSignal) => Promise<boolean>;
 };
 
 type Auth = {

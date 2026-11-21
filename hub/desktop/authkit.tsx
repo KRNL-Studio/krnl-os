@@ -72,8 +72,11 @@ async function reauthenticate(signal?: AbortSignal): Promise<void> {
 const HANDOFF = '/api/native/mcp-handoff';
 const NOT_OPENED = 'KRNL OS could not open this request. Start the connection again from your MCP client.';
 const NOT_ANSWERED = 'KRNL OS could not finish this connection. Try again.';
-const WAIT_MS = 10 * 60_000;
+const DELIVERY_MS = 2 * 60_000;
+const WAIT_MS = 10 * 60_000 + DELIVERY_MS;
 const POLL_MS = 1000;
+const POLL_TIMEOUT = 3000;
+const FAILED_POLLS = 3;
 const HERE: RequestInit = { cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error' };
 type Reply = Record<string, unknown> | null;
 
@@ -134,23 +137,29 @@ const mcpHandoff = {
   },
   async wait(id: string, signal: AbortSignal) {
     const until = performance.now() + WAIT_MS;
+    let failed = 0;
     while (performance.now() < until) {
       await pause(POLL_MS, signal);
       const remaining = until - performance.now();
       if (remaining <= 0) break;
       try {
         const { ok, body } = await ask(
-          `${HANDOFF}/${encodeURIComponent(id)}`,
-          { headers: { 'X-KRNL-MCP-Poll': '1' }, signal },
-          Math.min(10_000, remaining),
+          `${HANDOFF}/poll`,
+          { headers: { 'X-KRNL-MCP-Poll': id }, signal },
+          Math.min(POLL_TIMEOUT, remaining),
         );
         if (signal.aborted) throw stoppedWaiting();
         if (ok && body?.state === 'done' && typeof body.to === 'string') return body.to;
         if (body?.state === 'gone') return null;
+        if (ok && body?.state === 'waiting') {
+          failed = 0;
+          continue;
+        }
       } catch {
         // Keep waiting through a missed poll.
         if (signal.aborted) throw stoppedWaiting();
       }
+      if (++failed === FAILED_POLLS) return { state: 'unavailable' } as const;
     }
     return null;
   },
@@ -158,17 +167,17 @@ const mcpHandoff = {
     if (!given?.token) return null;
     try {
       const { ok, body } = await ask(HANDOFF, { headers: { Authorization: `Bearer ${given.token}` }, signal });
-      return ok && body?.review === review && typeof body.id === 'string' && typeof body.search === 'string'
-        ? { id: body.id, search: body.search }
+      return ok && body?.review === review && typeof body.search === 'string'
+        ? { search: body.search }
         : null;
     } catch {
       return null;
     }
   },
-  async answer(id: string, decision: McpDecision) {
+  async answer(review: string, decision: McpDecision) {
     if (!given?.token) return { message: NOT_ANSWERED };
     try {
-      const { ok, body } = await ask(`${HANDOFF}/${encodeURIComponent(id)}/done`, {
+      const { ok, body } = await ask(`${HANDOFF}/${encodeURIComponent(review)}/done`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${given.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(decision),
@@ -181,6 +190,22 @@ const mcpHandoff = {
       // Offline or refused.
     }
     return { message: NOT_ANSWERED };
+  },
+  async collected(review: string, signal: AbortSignal) {
+    if (!given?.token) return false;
+    const path = `${HANDOFF}/${encodeURIComponent(review)}/done`;
+    const until = performance.now() + DELIVERY_MS;
+    while (!signal.aborted && performance.now() < until) {
+      try {
+        const { ok, body } = await ask(path, { headers: { Authorization: `Bearer ${given.token}` }, signal }, POLL_TIMEOUT);
+        if (ok && body?.state === 'connected') return true;
+        if (body?.state === 'gone') return false;
+      } catch {
+        if (signal.aborted) return false;
+      }
+      await pause(POLL_MS, signal).catch(() => {});
+    }
+    return false;
   },
 } satisfies McpHandoff;
 

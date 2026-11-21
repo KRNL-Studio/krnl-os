@@ -37,7 +37,7 @@ const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
 /** Whether `to` lets an agent do something `from` did not. */
 const widens = (from: Perms, to: Perms) => (Object.keys(from) as (keyof Perms)[]).some((k) => RANK[to[k]] > RANK[from[k]]);
 
-function InvalidRequest() {
+function InvalidRequest({ action }: { action?: ReactNode }) {
   return (
     <McpFrame>
       <h1 className="font-display text-xl font-bold">This connection request is invalid</h1>
@@ -45,6 +45,7 @@ function InvalidRequest() {
       <Button className="mt-5" variant="outline" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
+      {action}
     </McpFrame>
   );
 }
@@ -107,12 +108,13 @@ function EndedRequest() {
   );
 }
 
-function LoadingRequest() {
+function LoadingRequest({ action }: { action?: ReactNode }) {
   return (
     <McpFrame>
       <p className="flex items-center gap-2 text-base" role="status">
         <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
       </p>
+      {action}
     </McpFrame>
   );
 }
@@ -120,7 +122,7 @@ function LoadingRequest() {
 /** The desktop app's connect page in a browser, which is never signed in: the request is answered in the app's
     own window, and this page waits there for the answer and then returns to the client with it. */
 function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirectUri: string; handoff: McpHandoff }) {
-  const [step, setStep] = useState<'ready' | 'opening' | 'waiting' | 'returning' | 'ended'>('ready');
+  const [step, setStep] = useState<'ready' | 'opening' | 'waiting' | 'returning' | 'ended' | 'unavailable'>('ready');
   const [id, setId] = useState('');
   const [message, setMessage] = useState('');
   useEffect(() => {
@@ -129,10 +131,10 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
     handoff.wait(id, controller.signal).then(
       (to) => {
         if (controller.signal.aborted) return;
-        if (to && returnsTo(to, redirectUri)) {
+        if (typeof to === 'string' && returnsTo(to, redirectUri)) {
           setStep('returning');
           window.location.assign(to);
-        } else setStep('ended');
+        } else setStep(to && typeof to === 'object' ? 'unavailable' : 'ended');
       },
       () => {
         if (!controller.signal.aborted) setStep('ended');
@@ -140,7 +142,28 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
     );
     return () => controller.abort();
   }, [handoff, id, redirectUri]);
+  async function start() {
+    setId('');
+    setStep('opening');
+    setMessage('');
+    const handed = await handoff.start(search);
+    if ('id' in handed) {
+      setId(handed.id);
+      setStep('waiting');
+    } else {
+      setMessage(handed.message);
+      setStep('ready');
+    }
+  }
   if (step === 'ended') return <EndedRequest />;
+  if (step === 'unavailable')
+    return (
+      <McpFrame>
+        <h1 className="font-display text-xl font-bold" role="alert">KRNL OS is not answering</h1>
+        <p className="mt-3 text-base text-muted-foreground">Open the KRNL OS app, then start again.</p>
+        <Button className="mt-5" onClick={() => void start()}>Start again</Button>
+      </McpFrame>
+    );
   if (step === 'waiting' || step === 'returning')
     return (
       <McpFrame>
@@ -169,18 +192,7 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
       <Button
         className="mt-6 w-full"
         disabled={step === 'opening'}
-        onClick={async () => {
-          setStep('opening');
-          setMessage('');
-          const handed = await handoff.start(search);
-          if ('id' in handed) {
-            setId(handed.id);
-            setStep('waiting');
-          } else {
-            setMessage(handed.message);
-            setStep('ready');
-          }
-        }}
+        onClick={() => void start()}
       >
         Review in KRNL OS
       </Button>
@@ -207,8 +219,44 @@ export function ConnectMcp() {
   return request ? <ConsentRequest key={search} request={request} requestSearch={search} /> : <InvalidRequest />;
 }
 
+type Review = { id: string; handoff: McpHandoff; onDiscard: () => void };
+
+function DiscardRequest({ review, disabled, onBusyChange }: {
+  review: Review;
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  return (
+    <>
+      <Button
+        variant="ghost"
+        disabled={busy || disabled}
+        onClick={async () => {
+          setBusy(true);
+          onBusyChange?.(true);
+          setError('');
+          try {
+            const result = await review.handoff.answer(review.id, { decision: 'discard' });
+            if (typeof result === 'string') review.onDiscard();
+            else setError(result.message);
+          } finally {
+            setBusy(false);
+            onBusyChange?.(false);
+          }
+        }}
+      >
+        Discard this request
+      </Button>
+      {error && <p className="mt-3 text-base text-destructive" role="alert">{error}</p>}
+    </>
+  );
+}
+
 function DesktopReview({ reviewId, handoff }: { reviewId: string; handoff: McpHandoff }) {
-  const [pending, setPending] = useState<{ id: string; search: string } | null>();
+  const [pending, setPending] = useState<{ search: string } | null>();
+  const [discarded, setDiscarded] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     void handoff.pending(reviewId, controller.signal).then((pending) => {
@@ -216,13 +264,38 @@ function DesktopReview({ reviewId, handoff }: { reviewId: string; handoff: McpHa
     });
     return () => controller.abort();
   }, [handoff, reviewId]);
-  if (pending === undefined) return <LoadingRequest />;
-  if (pending === null) return <EndedRequest />;
+  if (discarded || pending === null) return <EndedRequest />;
+  const review: Review = { id: reviewId, handoff, onDiscard: () => setDiscarded(true) };
+  const discard = <DiscardRequest review={review} />;
+  if (pending === undefined) return <LoadingRequest action={discard} />;
   const request = parseMcpAuthorizationRequest(pending.search);
   return request ? (
-    <ConsentRequest request={request} requestSearch={pending.search} review={{ id: pending.id, reviewId, handoff }} />
+    <ConsentRequest request={request} requestSearch={pending.search} review={review} />
   ) : (
-    <InvalidRequest />
+    <InvalidRequest action={discard} />
+  );
+}
+
+function ReviewAnswered({ approved, host, review }: { approved: boolean; host: string; review?: Review }) {
+  const [connected, setConnected] = useState(false);
+  const handoff = review?.handoff;
+  const reviewId = review?.id;
+  useEffect(() => {
+    if (!approved || !handoff || !reviewId) return;
+    const controller = new AbortController();
+    void handoff.collected(reviewId, controller.signal).then((collected) => {
+      if (!controller.signal.aborted) setConnected(collected);
+    });
+    return () => controller.abort();
+  }, [approved, handoff, reviewId]);
+  return (
+    <McpFrame>
+      <h1 className="font-display text-xl font-bold">{connected ? 'Connected' : approved ? 'Approved' : 'Not connected'}</h1>
+      <p className="mt-3 break-words text-base text-muted-foreground">You can go back to {host}.</p>
+      <Button className="mt-5" variant="outline" render={<Link to="/" />}>
+        Back to KRNL OS
+      </Button>
+    </McpFrame>
   );
 }
 
@@ -233,7 +306,7 @@ function ConsentRequest({
 }: {
   request: NonNullable<ReturnType<typeof parseMcpAuthorizationRequest>>;
   requestSearch: string;
-  review?: { id: string; reviewId: string; handoff: McpHandoff };
+  review?: Review;
 }) {
   const { state, ...args } = request;
   const client = useQuery(api.mcpOAuth.inspect, args);
@@ -246,7 +319,7 @@ function ConsentRequest({
   const [preset, setPreset] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [answered, setAnswered] = useState<{ connected: boolean; host: string } | 'gone' | null>(null);
+  const [answered, setAnswered] = useState<{ approved: boolean; host: string } | 'gone' | null>(null);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -258,12 +331,12 @@ function ConsentRequest({
   const stillHere = () =>
     live.current &&
     window.location.pathname === '/connect/mcp' &&
-    (review ? window.location.hash === `#review-mcp=${review.reviewId}` : window.location.search === requestSearch);
+    (review ? window.location.hash === `#review-mcp=${review.id}` : window.location.search === requestSearch);
 
   const answerBrowser = async (active: NonNullable<typeof review>, decision: McpDecision, host: string) => {
     const result = await active.handoff.answer(active.id, decision);
     if (!stillHere()) return;
-    if (result === 'done') setAnswered({ connected: decision.decision === 'approve', host });
+    if (result === 'done') setAnswered({ approved: decision.decision === 'approve', host });
     else if (result === 'gone') setAnswered('gone');
     else setError(result.message);
   };
@@ -278,18 +351,10 @@ function ConsentRequest({
       : 'skip',
   );
   if (answered === 'gone') return <EndedRequest />;
-  if (answered)
-    return (
-      <McpFrame>
-        <h1 className="font-display text-xl font-bold">{answered.connected ? 'Connected' : 'Not connected'}</h1>
-        <p className="mt-3 break-words text-base text-muted-foreground">You can go back to {answered.host}.</p>
-        <Button className="mt-5" variant="outline" render={<Link to="/" />}>
-          Back to KRNL OS
-        </Button>
-      </McpFrame>
-    );
-  if (client === null) return <InvalidRequest />;
-  if (!client || !workspaces) return <LoadingRequest />;
+  if (answered) return <ReviewAnswered {...answered} review={review} />;
+  const discard = review && <DiscardRequest review={review} disabled={busy} onBusyChange={setBusy} />;
+  if (client === null) return <InvalidRequest action={discard} />;
+  if (!client || !workspaces) return <LoadingRequest action={discard} />;
   const callback = new URL(client.redirectUri);
   // An owner or admin can let the client join as its own agent: it checks in, chats and takes issues.
   const canAgent = client.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
@@ -534,6 +599,7 @@ function ConsentRequest({
                 : 'Allow read access'}
         </Button>
       </div>
+      {discard}
     </McpFrame>
   );
 }
