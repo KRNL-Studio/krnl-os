@@ -26,7 +26,7 @@ import {
   appendFilesFor,
 } from './databases';
 import { computedReferences, prepareLocalComputed } from './lib/databaseComputed';
-import { relationProperties, resolveRelations, restrictedRelations, visibleRelationQuery, visibleRelationValues } from './lib/databaseRelations';
+import { projectDatabase, relationProperties, resolveRelations, restrictedRelations, visibleRelationQuery, visibleRelationValues } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
 import { databaseDescendants, databaseRowsFor } from '../server/engine/runtime';
 import {
@@ -590,13 +590,15 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       await forms.removeFormFor(ctx, me, database, form._id);
       return { ok: true };
     }
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    const properties = relationProperties(database.properties, hidden);
     if (!form && a.questions === undefined) fail('bad_request', 'Give a new form its questions');
     const fields =
       a.questions === undefined
         ? form!.fields
         : (Array.isArray(a.questions) ? a.questions : fail('bad_request', 'questions must be a list')).map((q) => {
             const question = typeof q === 'string' ? { property: q } : onlyKnown(q, 'A question', ['property', 'label', 'help', 'required']);
-            const property = propertyFor(database.properties, question.property);
+            const property = propertyFor(properties, question.property);
             return {
               propertyId: property.id,
               label: question.label === undefined ? property.name : words(question.label, 'Question label'),
@@ -608,7 +610,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       formId: form?._id,
       name: a.name === undefined ? (form?.name ?? fail('bad_request', 'Give the form a name')) : words(a.name, 'Form name'),
       fields,
-      defaults: a.defaults === undefined ? (form?.defaults ?? {}) : valuesFor(database.properties, a.defaults, members),
+      defaults: a.defaults === undefined ? (form?.defaults ?? {}) : valuesFor(properties, a.defaults, members),
       thankYou: a.thank_you === undefined ? (form?.thankYou ?? '') : words(a.thank_you, 'Thank-you message'),
       redirect: a.redirect === undefined ? form?.redirect : a.redirect === null ? undefined : words(a.redirect, 'Redirect'),
       // Left out, saveFormFor keeps the limit the form has.
@@ -617,12 +619,12 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
           ? a.daily_limit
           : fail('bad_request', 'daily_limit must be a number of responses a day'),
     });
-    return formShown(database, (await ctx.db.get('databaseForms', id))!);
+    const saved = (await ctx.db.get('databaseForms', id))!;
+    return formShown(database, { ...saved, defaults: visibleRelationValues(saved.defaults, hidden) });
   }
   if (action === 'db_schema') {
     const views = await viewsOf(ctx, database._id);
-    const hidden = await restrictedRelations(ctx, me, database.properties);
-    const properties = relationProperties(database.properties, hidden);
+    const { database: { properties }, hidden } = await projectDatabase(ctx, me, database);
     return {
       id: database._id,
       name: database.name,

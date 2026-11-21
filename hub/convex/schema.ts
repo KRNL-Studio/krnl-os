@@ -310,7 +310,7 @@ export default defineSchema({
     undoneBy: v.optional(v.string()),
     // Set on the record an undo writes, so later undos do not count it as a later edit.
     undo: v.optional(v.boolean()),
-    pending: v.optional(v.boolean()),
+    pending: v.optional(v.boolean()), relationDatabaseId: v.optional(v.string()),
   })
     .index('by_rowId', ['rowId'])
     .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])

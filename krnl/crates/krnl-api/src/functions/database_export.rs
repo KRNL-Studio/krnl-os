@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::agent_api::args::string_to_number;
 use super::args::{args, id_arg, optional};
-use super::database_relations::{relation_properties, restricted_relations, visible_relation_query};
+use super::database_relations::{project_database, visible_relation_query};
 use super::database_shared::{computed, field, js_string};
 use super::databases::{database_for, paginate, views_of, visible_view};
 use super::js::{js_number, truthy};
@@ -43,7 +43,7 @@ fn archive_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let me = require_member(ctx, r, str_of(&db, "workspaceId"))?;
     let database = database_for(ctx, r, &me, &a.database_id, Level::View)?;
     let props = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let hidden = restricted_relations(ctx, r, &me, props)?;
+    let (shown, hidden) = project_database(ctx, r, &me, Value::Object(database.clone()))?;
     if truthy(database.get("conversion")) {
         return Err(AppError::app("conflict", "Finish the property conversion before exporting"));
     }
@@ -133,8 +133,7 @@ fn archive_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 v
             })
             .collect();
-        out["database"] = json!(database);
-        out["database"]["properties"] = json!(relation_properties(props, &hidden));
+        out["database"] = shown;
         out["views"] = json!(views);
     }
     check(&viewer, database, &in_workspace)

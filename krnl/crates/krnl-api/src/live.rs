@@ -3,7 +3,7 @@
 //! tables changed and the window re-runs the queries that read them. The topic names and their
 //! rules are today's (wire-protocol notes, section 6), so the UI's client needs no change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -55,7 +55,12 @@ impl Topics {
                     continue;
                 }
             }
-            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables.iter().collect::<Vec<_>>() }));
+            // TS: hub/server/engine/runtime.ts:420 topicsOf. Old write receipts can still carry row-specific event keys.
+            let tables: BTreeSet<_> = tables
+                .iter()
+                .map(|table| if table.starts_with("databaseRow:") { "databaseRows" } else { table.as_str() })
+                .collect();
+            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables }));
         }
         Ok(out)
     }

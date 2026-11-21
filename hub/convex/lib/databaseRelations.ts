@@ -1,25 +1,63 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { access, fail, liveProject } from './access';
-import { computedRelations, refreshComputed, syncStoredComputed, validateComputed } from './databaseComputed';
+import { assertComputedVisible, computedRelations, refreshComputed, syncStoredComputed, validateComputed } from './databaseComputed';
 import { cleanConfig, validateProperties } from './databaseValues';
-import { databaseRowsFor } from '../../server/engine/runtime';
+import { databaseRowsFor, readDatabaseForAccess, readDatabaseRowForAccess } from '../../server/engine/runtime';
 import { JOIN_MAX, joinKnown, type DatabaseRow, type Filter, type Property, type Values, type ViewConfig } from '../../shared/databases';
 
 type Ctx = MutationCtx | QueryCtx;
 const ids = (value: unknown): string[] => (Array.isArray(value) ? value : []);
-async function targetFor(ctx: Ctx, me: Doc<'members'>, p: Property, edit = false) {
-  const id = ctx.db.normalizeId('databases', p.settings?.relation?.databaseId ?? '');
-  const target = id && (await ctx.db.get('databases', id));
+export async function relationTarget(ctx: Ctx, me: Doc<'members'>, ref: string, edit = false) {
+  const id = ctx.db.normalizeId('databases', ref);
+  const target = id && (await readDatabaseForAccess(me.workspaceId, id));
   if (
     !target ||
-    target.archived ||
+    me.removed || target.archived ||
     target.workspaceId !== me.workspaceId ||
     (target.projectId && !(await liveProject(ctx, target.projectId))) ||
     !(await access(ctx, me).can(target, 'docs', edit ? 'edit' : 'view'))
   )
     fail('forbidden', 'Relation database unavailable');
   return target;
+}
+
+const targetFor = (ctx: Ctx, me: Doc<'members'>, p: Property, edit = false) =>
+  relationTarget(ctx, me, p.settings?.relation?.databaseId ?? '', edit);
+
+export async function projectDatabase(ctx: Ctx, me: Doc<'members'>, database: Doc<'databases'>) {
+  const hidden = await restrictedRelations(ctx, me, database.properties);
+  for (const p of database.properties) if (p.type === 'formula' || p.type === 'rollup') {
+    try { await assertComputedVisible(ctx, me, database, [p.id], false); } catch { hidden.add(p.id); }
+  }
+  return { database: { ...database, properties: relationProperties(database.properties, hidden) }, hidden };
+}
+
+export const historyRelationTarget = (properties: Property[], propertyId: string) =>
+  properties.find((p) => p.id === propertyId && p.type === 'relation')?.settings?.relation?.databaseId;
+
+export async function visibleHistoryValues(ctx: Ctx, me: Doc<'members'>, change: Doc<'databaseChanges'>) {
+  const { relationDatabaseId, ...shown } = change;
+  if (shown.undoDatabaseId && shown.undoDatabaseId !== shown.databaseId) {
+    try { await relationTarget(ctx, me, shown.undoDatabaseId); } catch { delete shown.undoDatabaseId; }
+  }
+  try {
+    if (relationDatabaseId) await relationTarget(ctx, me, relationDatabaseId);
+    else for (const value of [change.before, change.after]) {
+      if (!Array.isArray(value)) continue;
+      // Older records have no target. A row ID supplies one only while that row still exists.
+      for (const ref of value) {
+        const id = typeof ref === 'string' && ctx.db.normalizeId('databaseRows', ref);
+        if (!id) continue;
+        const row = await readDatabaseRowForAccess(id);
+        if (!row) throw new Error('Unknown historical relation target');
+        await relationTarget(ctx, me, row.databaseId);
+      }
+    }
+    return shown;
+  } catch {
+    return { ...shown, before: null, after: null };
+  }
 }
 
 const RESTRICTED_RELATION = 'Restricted relation';
@@ -33,10 +71,15 @@ export async function restrictedRelations(ctx: Ctx, me: Doc<'members'>, properti
 }
 
 export function relationProperties(properties: Property[], hidden: Set<string>) {
-  const names = new Set(properties.filter((p) => !hidden.has(p.id)).map((p) => p.name.toLowerCase()));
+  const names = new Set(properties.filter((p) => p.type !== 'relation' || !hidden.has(p.id)).map((p) => p.name.toLowerCase()));
   let number = 1;
   return properties.map((p) => {
     if (!hidden.has(p.id)) return p;
+    if (p.type === 'formula') {
+      const resultType = p.settings?.formula?.resultType;
+      return resultType ? { ...p, settings: { ...p.settings, formula: { expression: '', resultType } } } : p;
+    }
+    if (p.type === 'rollup') return { ...p, settings: { ...p.settings, rollup: undefined } };
     let name: string;
     do { name = number === 1 ? RESTRICTED_RELATION : `${RESTRICTED_RELATION} ${number}`; number++; }
     while (names.has(name.toLowerCase()));
@@ -53,7 +96,7 @@ export function visibleRelationQuery<T extends ViewConfig>(config: T, hidden: Se
   };
   return { ...config, ...(config.filters ? { filters: filter(config.filters) } : {}),
     ...(config.sorts ? { sorts: config.sorts.filter((s) => !hidden.has(s.propertyId)) } : {}),
-    ...(config.groupBy && hidden.has(config.groupBy) ? { groupBy: undefined } : {}) };
+    ...(config.groupBy && hidden.has(config.groupBy) ? { groupBy: undefined } : {}), ...(config.totals ? { totals: visibleRelationValues(config.totals, hidden) } : {}) };
 }
 
 export function visibleRelationValues<T extends Record<string, unknown>>(values: T, hidden: Set<string>): T {
@@ -195,7 +238,7 @@ async function record(
   after: unknown,
   batchId: string,
   undoDatabaseId: Id<'databases'> = row.databaseId,
-  derived = false,
+  derived = false, relationDatabaseId?: string,
 ) {
   await ctx.db.insert('databaseChanges', {
     workspaceId: me.workspaceId,
@@ -208,7 +251,7 @@ async function record(
     at: Date.now(),
     batchId,
     undoDatabaseId,
-    derived,
+    derived, relationDatabaseId,
   });
 }
 async function edge(
@@ -258,7 +301,7 @@ export async function syncRelations(
       const updated = add ? [...new Set([...links, rowId])] : links.filter((id) => id !== rowId);
       if (updated.length > 200) fail('bad_request', 'Related row link limit reached');
       if (JSON.stringify(links) !== JSON.stringify(updated)) {
-        await record(ctx, me, row, paired, row.values[paired], updated, batchId, database._id, true);
+        await record(ctx, me, row, paired, row.values[paired], updated, batchId, database._id, true, historyRelationTarget(target.properties, paired));
         await ctx.db.patch('databaseRows', targetId, {
           ...relationTouch(target, { ...row.values, [paired]: updated }, me),
         });
@@ -302,7 +345,7 @@ export async function clearIncoming(
         source.values[e.propertyId],
         values[e.propertyId],
         batchId,
-        undoDatabaseId,
+        undoDatabaseId, false, historyRelationTarget(database.properties, e.propertyId),
       );
       await ctx.db.patch('databaseRows', source._id, relationTouch(database, values, me));
       await syncRelations(ctx, me, database, source._id, source.values, values, batchId);
@@ -313,13 +356,14 @@ export async function clearIncoming(
 
 export async function relationRows(ctx: Ctx, me: Doc<'members'>, database: Doc<'databases'>, rows: DatabaseRow[]) {
   for (const p of database.properties.filter((p) => p.type === 'relation')) {
-    if (rows.every((row) => row.relations && p.id in row.relations)) continue;
+    if (!rows.length) continue;
     let target: Doc<'databases'> | null = null;
     try {
       target = await targetFor(ctx, me, p);
     } catch {
       /* Only a count is visible without access. */
     }
+    if (target && rows.every((row) => row.relations?.[p.id]?.available)) continue;
     const title = target?.properties.find((p) => p.type === 'title');
     const refs = [...new Set(rows.flatMap((r) => ids(r.values[p.id])))];
     const visible = new Map<string, { id: string; title: string; href: string }>();

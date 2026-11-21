@@ -11,8 +11,8 @@ use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, optional};
 use super::database_computed::{
-    can, cell, computed_relations, each_row_page, get_by, list, normalize, properties, refresh_computed,
-    relation_target, row_href, sync_stored_computed, validate_computed,
+    assert_computed_visible, can, cell, computed_relations, each_row_page, get_by, list, normalize, properties,
+    refresh_computed, relation_target, row_href, sync_stored_computed, validate_computed,
 };
 use super::database_query::database_view;
 use super::database_runtime::{database_rows_for, walk_after, RowSelector};
@@ -50,17 +50,31 @@ fn relation_setting<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
 /// The database a relation links to, when the member may see it (or, with `edit`, edit it).
 /// TS: databaseRelations.ts:11 targetFor
 fn target_for(ctx: &Ctx, r: &Read, me: &Doc, p: &Value, edit: bool) -> AppResult<Value> {
-    let target = get_by(r, Table::Databases, relation_target(p))?;
-    let a = access(ctx, r, me);
+    read_relation_target(r, me, &access(ctx, r, me), relation_target(p), edit)
+}
+
+// TS: hub/convex/lib/databaseRelations.ts:11 relationTarget
+pub(super) fn read_relation_target(
+    r: &Read,
+    me: &Doc,
+    a: &crate::access::Access,
+    reference: &Value,
+    edit: bool,
+) -> AppResult<Value> {
+    let target = match normalize(Table::Databases, reference) {
+        Some(id) => r.database_for_access(str_of(me, "workspaceId"), id)?.map(Value::Object),
+        None => None,
+    };
     match target {
         Some(t)
-            if !truthy(t.get("archived"))
+            if !truthy(me.get("removed"))
+                && !truthy(t.get("archived"))
                 && field(&t, "workspaceId") == me.get("workspaceId").unwrap_or(&Value::Null)
                 && match t.get("projectId").and_then(Value::as_str) {
                     Some(id) => live_project(r, id)?.is_some(),
                     None => true,
                 }
-                && can(&a, &t, if edit { Level::Edit } else { Level::View })? =>
+                && can(a, &t, if edit { Level::Edit } else { Level::View })? =>
         {
             Ok(t)
         }
@@ -79,10 +93,71 @@ pub(super) fn restricted_relations(ctx: &Ctx, r: &Read, me: &Doc, properties: &[
     Ok(hidden)
 }
 
+// TS: hub/convex/lib/databaseRelations.ts:28 projectDatabase
+pub(super) fn project_database(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    mut database: Value,
+) -> AppResult<(Value, HashSet<String>)> {
+    let props = properties(&database);
+    let mut hidden = restricted_relations(ctx, r, me, props)?;
+    for p in props.iter().filter(|p| matches!(field(p, "type").as_str(), Some("formula" | "rollup"))) {
+        let id = field(p, "id");
+        if swallow(assert_computed_visible(ctx, r, me, &database, std::slice::from_ref(id), false))?.is_err() {
+            hidden.insert(js_string(Some(id)));
+        }
+    }
+    database["properties"] = json!(relation_properties(props, &hidden));
+    Ok((database, hidden))
+}
+
+// TS: hub/convex/lib/databaseRelations.ts:36 historyRelationTarget, visibleHistoryValues
+pub(super) fn history_relation_target<'p>(properties: &'p [Value], property_id: &str) -> Option<&'p str> {
+    properties
+        .iter()
+        .find(|p| field(p, "id") == property_id && field(p, "type") == "relation")
+        .and_then(|p| relation_target(p).as_str())
+}
+
+pub(super) fn visible_history_values(ctx: &Ctx, r: &Read, me: &Doc, mut change: Doc) -> AppResult<Doc> {
+    let a = access(ctx, r, me);
+    let target = change.remove("relationDatabaseId");
+    if let Some(undo) = change.get("undoDatabaseId").filter(|v| truthy(Some(v)) && Some(*v) != change.get("databaseId"))
+    {
+        if swallow(read_relation_target(r, me, &a, undo, false))?.is_err() {
+            change.remove("undoDatabaseId");
+        }
+    }
+    let visible = if let Some(target) = target.filter(|v| truthy(Some(v))) {
+        swallow(read_relation_target(r, me, &a, &target, false))?.is_ok()
+    } else {
+        let mut visible = true;
+        for reference in ["before", "after"].iter().flat_map(|key| list(change.get(*key))) {
+            let Some(id) = normalize(Table::DatabaseRows, reference) else { continue };
+            let Some(row) = r.get_untracked(Table::DatabaseRows, id)? else {
+                visible = false;
+                break;
+            };
+            if swallow(read_relation_target(r, me, &a, row.get("databaseId").unwrap_or(&Value::Null), false))?.is_err()
+            {
+                visible = false;
+                break;
+            }
+        }
+        visible
+    };
+    if !visible {
+        change.insert("before".into(), Value::Null);
+        change.insert("after".into(), Value::Null);
+    }
+    Ok(change)
+}
+
 pub(super) fn relation_properties(properties: &[Value], hidden: &HashSet<String>) -> Vec<Value> {
     let names: HashSet<_> = properties
         .iter()
-        .filter(|p| !hidden.contains(field(p, "id").as_str().unwrap_or_default()))
+        .filter(|p| field(p, "type") != "relation" || !hidden.contains(field(p, "id").as_str().unwrap_or_default()))
         .filter_map(|p| field(p, "name").as_str())
         .map(str::to_lowercase)
         .collect();
@@ -92,6 +167,18 @@ pub(super) fn relation_properties(properties: &[Value], hidden: &HashSet<String>
         .cloned()
         .map(|mut p| {
             if hidden.contains(field(&p, "id").as_str().unwrap_or_default()) {
+                if field(&p, "type") == "formula" {
+                    if let Some(result_type) = p.pointer("/settings/formula/resultType").filter(|v| truthy(Some(v))) {
+                        p["settings"]["formula"] = json!({ "expression": "", "resultType": result_type });
+                    }
+                    return p;
+                }
+                if field(&p, "type") == "rollup" {
+                    if let Some(settings) = p["settings"].as_object_mut() {
+                        settings.remove("rollup");
+                    }
+                    return p;
+                }
                 let name = loop {
                     let name = if number == 1 {
                         "Restricted relation".into()
@@ -132,6 +219,7 @@ pub(super) fn visible_relation_query(mut config: Value, hidden: &HashSet<String>
         if out.get("groupBy").and_then(Value::as_str).is_some_and(|id| hidden.contains(id)) {
             out.remove("groupBy");
         }
+        redact_relation_values(out, "totals", hidden);
     }
     config
 }
@@ -408,8 +496,9 @@ fn record(
     batch_id: &str,
     undo_database_id: Option<&Value>,
     derived: bool,
+    relation_database_id: Option<&str>,
 ) -> AppResult<()> {
-    let change = json!({
+    let mut change = json!({
         "workspaceId": me.get("workspaceId"),
         "databaseId": field(row, "databaseId"),
         "rowId": field(row, "_id"),
@@ -422,6 +511,9 @@ fn record(
         "undoDatabaseId": undo_database_id.unwrap_or_else(|| field(row, "databaseId")),
         "derived": derived,
     });
+    if let Some(id) = relation_database_id {
+        change["relationDatabaseId"] = json!(id);
+    }
     w.insert(Table::DatabaseChanges, change.as_object().cloned().unwrap_or_default())?;
     Ok(())
 }
@@ -524,6 +616,7 @@ pub fn sync_relations(
                     batch_id,
                     Some(field(database, "_id")),
                     true,
+                    history_relation_target(properties(&target), &paired_key),
                 )?;
                 let mut values = row.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
                 values.insert(paired_key, json!(updated));
@@ -580,6 +673,7 @@ pub fn clear_incoming(w: &Write, me: &Doc, row_id: &str, batch_id: &str, undo_da
                 batch_id,
                 Some(undo_database_id),
                 false,
+                history_relation_target(properties(&database), &pkey),
             )?;
             let touched = relation_touch(&database, values, me);
             let source_id = field(&source, "_id").as_str().unwrap_or_default().to_owned();
@@ -597,16 +691,17 @@ pub fn clear_incoming(w: &Write, me: &Doc, row_id: &str, batch_id: &str, undo_da
 }
 
 /// Each relation's labels on a page of rows: the linked rows the member may see, with their titles and links, and
-/// how many are hidden. Rows that already have them are left as they are. TS: databaseRelations.ts:279 relationRows
+/// how many are hidden. Rows that already have them are left as they are. TS: databaseRelations.ts:357 relationRows
 pub fn relation_rows(ctx: &Ctx, r: &Read, me: &Doc, database: &Value, rows: &mut [Value]) -> AppResult<()> {
     for p in super::database_computed::properties(database).iter().filter(|p| field(p, "type") == "relation") {
         let pid = js_string(Some(field(p, "id")));
-        if rows.iter().all(|row| row.get("relations").and_then(Value::as_object).is_some_and(|m| m.contains_key(&pid)))
-        {
+        if rows.is_empty() {
             continue;
         }
-        // Only a count is visible without access.
         let target = swallow(target_for(ctx, r, me, p, false))?.ok();
+        if target.is_some() && rows.iter().all(|row| row["relations"][&pid]["available"] == true) {
+            continue;
+        }
         let title = target.as_ref().and_then(title_of);
         let mut refs: Vec<Value> = Vec::new();
         for id in rows.iter().flat_map(|row| list(cell(row, field(p, "id")))) {

@@ -34,6 +34,8 @@ export default [
   signIn('relviewer'),
   by('relviewer', m('rooms:enter', (s) => ({ code: s.relationRoom }))),
   by('relviewer', q('databases:get', (s) => ({ databaseId: s.relationSource }))),
+  by('relviewer', q('databases:open', (s) => ({ databaseId: s.relationSource }))),
+  by('relviewer', q('databases:changedRows', (s) => ({ databaseId: s.relationSource, rowIds: [s.relationSourceRow], request: {} }))),
   by('relviewer', q('databases:row', (s) => ({ databaseId: s.relationSource, rowId: s.relationSourceRow }))),
   by('relviewer', q('databases:view', (s) => ({ databaseId: s.relationSource, request: { sorts: [{ propertyId: 'target', direction: 'asc' }] } }))),
   q('databaseRelations:targets', () => ({ databaseId: NO_DATABASE })),

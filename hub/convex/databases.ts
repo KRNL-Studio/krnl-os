@@ -49,7 +49,7 @@ import {
   relationRows,
   removeRelations,
   resolveRelationFilters,
-  relationProperties, restrictedRelations, visibleRelationQuery,
+  relationProperties, restrictedRelations, visibleRelationQuery, projectDatabase, historyRelationTarget, visibleHistoryValues,
 } from './lib/databaseRelations';
 import {
   computeRows,
@@ -106,7 +106,7 @@ export async function listFor(ctx: Ctx, me: Doc<'members'>, projectId?: Id<'proj
     .take(1000);
   const out = [];
   for (const database of rows) if (!database.archived && (await ac.can(database, 'docs', 'view')))
-    out.push({ ...database, properties: relationProperties(database.properties, await restrictedRelations(ctx, me, database.properties)) });
+    out.push((await projectDatabase(ctx, me, database)).database);
   return out;
 }
 export const list = query({
@@ -175,9 +175,9 @@ export const get = query({
     const { me, database } = await signed(ctx, a.databaseId);
     const perms = await access(ctx, me).at(database);
     const views = await viewsOf(ctx, a.databaseId);
-    const hidden = await restrictedRelations(ctx, me, database.properties);
+    const { database: shown, hidden } = await projectDatabase(ctx, me, database);
     return {
-      database: { ...database, properties: relationProperties(database.properties, hidden) },
+      database: shown,
       memberId: me._id,
       views: views.filter((view) => visibleView(view, me)).sort((a, b) => a.order - b.order).map((view) => ({ ...view, config: visibleRelationQuery(view.config, hidden) })),
       canEdit: atLeast(perms.docs, 'edit'),
@@ -331,7 +331,7 @@ async function change(
   after: unknown,
   batchId: string,
   undoDatabaseId: Id<'databases'> = databaseId,
-  undo = false,
+  undo = false, relationDatabaseId?: string,
 ) {
   await ctx.db.insert('databaseChanges', {
     workspaceId: me.workspaceId,
@@ -344,7 +344,7 @@ async function change(
     at: Date.now(),
     batchId,
     undoDatabaseId,
-    ...(undo ? { undo: true } : {}),
+    ...(undo ? { undo: true } : {}), relationDatabaseId,
   });
 }
 export async function updateFor(
@@ -377,7 +377,7 @@ export async function updateFor(
   const next = automaticValues(database, { ...row, editedAt: now, editedBy: me._id }, { ...row.values, ...input });
   for (const [id, after] of Object.entries(input))
     if (JSON.stringify(row.values[id] ?? null) !== JSON.stringify(after))
-      await change(ctx, me, database._id, rowId, id, row.values[id], after, batchId);
+      await change(ctx, me, database._id, rowId, id, row.values[id], after, batchId, database._id, false, historyRelationTarget(database.properties, id));
   if (order !== undefined && order !== row.order)
     await change(ctx, me, database._id, rowId, '__order', row.order, order, batchId);
   if (archived !== undefined && archived !== row.archived) {
@@ -544,7 +544,7 @@ export async function addFor(
           by: actorId,
           at: now,
           batchId,
-          undoDatabaseId: databaseId,
+          undoDatabaseId: databaseId, relationDatabaseId: historyRelationTarget(database.properties, id),
         });
     const full = automaticValues(database, { ...row, editedBy: actorId, editedAt: now }, { ...row.values, ...input });
     row = { ...row, values: full, editedBy: actorId, editedAt: now, searchText: searchText(database.properties, full) };
@@ -1101,8 +1101,7 @@ export const history = query({
   args: { databaseId: v.id('databases'), rowId: v.id('databaseRows'), cursor: v.optional(v.string()) },
   returns: v.any(),
   handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId);
-    const hidden = await restrictedRelations(ctx, me, database.properties);
+    const { me } = await signed(ctx, a.databaseId);
     const row = await ctx.db.get('databaseRows', a.rowId);
     if (!row || row.databaseId !== a.databaseId) fail('not_found', 'No such row');
     const page = await ctx.db
@@ -1141,8 +1140,7 @@ export const history = query({
       ...page,
       page: await Promise.all(
         page.page.map(async (c) => ({
-          ...c,
-          ...(hidden.has(c.propertyId) ? { before: null, after: null } : {}),
+          ...(await visibleHistoryValues(ctx, me, c)),
           author: (await ctx.db.get('members', c.by))?.name ?? 'Someone',
           batchRows: Math.max(1, batches.get(c.batchId)?.rows ?? 1),
           batchMore: batches.get(c.batchId)?.more ?? false,
@@ -1302,7 +1300,7 @@ export const undo = mutation({
           archived: restoredRow.archived,
         });
       }
-      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
+      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true, c.relationDatabaseId ?? historyRelationTarget(changedDatabase.properties, c.propertyId));
       await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
       await refreshComputed(ctx, [row._id]);
       restored++;
@@ -1396,8 +1394,8 @@ export const open = query({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const allViews = await viewsOf(ctx, a.databaseId);
-    const views = allViews.filter((view) => visibleView(view, me));
+    const { database: shown, hidden } = await projectDatabase(ctx, me, database);
+    const views = (await viewsOf(ctx, a.databaseId)).filter((view) => visibleView(view, me)).map((view) => ({ ...view, config: visibleRelationQuery(view.config, hidden) }));
     views.sort((a, b) => a.order - b.order);
     const config = (views[0]?.config ?? {}) as ViewConfig;
     const request = requestForView(
@@ -1409,7 +1407,7 @@ export const open = query({
     const initial = await queryFor(ctx, me, a.databaseId, request);
     const perms = await access(ctx, me).at(database);
     return {
-      database,
+      database: shown,
       memberId: me._id,
       views,
       request,

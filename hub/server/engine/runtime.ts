@@ -286,8 +286,13 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
-    if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
-    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
+    if (t.key === 'databases') {
+      addTo(e.writes, `id:${d._id}`, t.key);
+      if (docs.length === 1 || ['properties', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key])))
+        addTo(e.writes, `ws:${d.workspaceId}`, 'databaseAccess');
+    }
+    // A workspace topic can outlive the listener's access to a database. Refresh through the ACL-checked query.
+    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, 'databaseRows'); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     const scopes = await scopesOf(e, t, d);
     for (const s of scopes) addTo(e.writes, s, t.key);
     if (!scopes.length) addTo(e.writes, 'global', t.key);
@@ -312,6 +317,19 @@ export async function* boardSearchRows(workspaceId: Id<'workspaces'>) {
     if (rows.length < 64) return;
     last = rows[rows.length - 1];
   }
+}
+
+// A relation must recheck access after a move or schema change without subscribing to a hidden target.
+export async function readDatabaseForAccess(workspaceId: Id<'workspaces'>, id: Id<'databases'>) {
+  const e = current();
+  addTo(e.root.reads, `ws:${workspaceId}`, 'databaseAccess');
+  const row = await readRow(e, id);
+  return row?.tbl === 'databases' ? toDoc(row) as Doc<'databases'> : null;
+}
+
+export async function readDatabaseRowForAccess(id: Id<'databaseRows'>) {
+  const row = await readRow(current(), id);
+  return row?.tbl === 'databaseRows' ? toDoc(row) as Doc<'databaseRows'> : null;
 }
 
 /** Called only after the database's Docs ACL has been checked by the app function. */
@@ -404,7 +422,8 @@ async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?:
   const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
   for (const [scope, tables] of scoped) {
     const home = homes.get(scope);
-    if (home) out.push({ topic: topicFor(scope, home), tables: [...tables], home });
+    // Old write receipts may still carry the row-specific event key.
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...new Set([...tables].map((table) => table.startsWith('databaseRow:') ? 'databaseRows' : table))], home });
   }
   return out;
 }

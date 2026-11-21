@@ -9,7 +9,7 @@ import { callerKey, sha256 } from './keys';
 import { formLimiter, roomToday } from './databaseFormLimits';
 import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX, FORM_TEXT_LIMIT } from '../shared/databaseFormHtml';
 import { notify } from './lib/notify';
-import { presetRelations } from './lib/databaseRelations';
+import { presetRelations, restrictedRelations, visibleRelationValues } from './lib/databaseRelations';
 import { validPresets } from './databaseTemplates';
 
 export type FormField = { propertyId: string; label: string; help: string; required: boolean };
@@ -45,7 +45,6 @@ export const list = query({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const { restrictedRelations, visibleRelationValues } = await import('./lib/databaseRelations');
     const hidden = await restrictedRelations(ctx, me, database.properties);
     return (await listFormsFor(ctx, me, a.databaseId)).map((f) => ({ ...f, defaults: visibleRelationValues(f.defaults, hidden) }));
   },
@@ -94,10 +93,12 @@ export async function saveFormFor(ctx: MutationCtx, me: Doc<'members'>, database
   }
   if (a.fields.some((f) => Object.prototype.hasOwnProperty.call(a.defaults ?? {}, f.propertyId)))
     fail('bad_request', 'Defaults belong to hidden properties');
-  validateValues(database.properties, a.defaults);
+  const hidden = await restrictedRelations(ctx, me, database.properties);
+  const defaults = a.defaults && typeof a.defaults === 'object' && !Array.isArray(a.defaults) ? visibleRelationValues(a.defaults, hidden) : a.defaults;
+  validateValues(database.properties, defaults);
   if (
     database.properties.some((p) => {
-      const preset = a.defaults[p.id];
+      const preset = defaults[p.id];
       return p.type === 'files' && Array.isArray(preset) && preset.length > 0;
     })
   )
@@ -117,7 +118,7 @@ export async function saveFormFor(ctx: MutationCtx, me: Doc<'members'>, database
   const patch = {
     name: a.name.trim(),
     fields: a.fields,
-    defaults: a.defaults,
+    defaults,
     thankYou: a.thankYou || 'Thank you. Your response has been received.',
     redirect: a.redirect || undefined,
   };
@@ -125,8 +126,9 @@ export async function saveFormFor(ctx: MutationCtx, me: Doc<'members'>, database
   const forms = await listFormsFor(ctx, me, database._id);
   if (a.formId) {
     const form = forms.find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
-    // Leaving the limit out keeps the one the form has.
-    await ctx.db.patch('databaseForms', form._id, { ...patch, dailyLimit: dailyLimit ?? form.dailyLimit });
+    // Restricted defaults are omitted by the editor. Keep them as they were saved.
+    const kept = Object.fromEntries(Object.entries(form.defaults ?? {}).filter(([id]) => hidden.has(id)));
+    await ctx.db.patch('databaseForms', form._id, { ...patch, defaults: { ...defaults, ...kept }, dailyLimit: dailyLimit ?? form.dailyLimit });
     await ctx.db.patch('members', form.actorId, { name: `Form: ${patch.name}` });
     return form._id;
   }

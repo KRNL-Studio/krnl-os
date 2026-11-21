@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg};
 use super::database_computed::{assert_computed_visible, computed_references, properties};
+use super::database_relations::{project_database, visible_relation_query};
 use super::database_values::{clean_config, validate_config};
 use super::databases::{query_for, request_for_view, views_of, visible_view};
 use super::js::{to_iso_string, truthy};
@@ -29,7 +30,7 @@ struct PickerArgs {
     workspace_id: String,
 }
 
-// TS: hub/convex/databaseLinked.ts:15 picker
+// TS: hub/convex/databaseLinked.ts:16 picker
 fn picker(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: PickerArgs = args(a)?;
     id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
@@ -64,8 +65,18 @@ fn picker(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let mut results = Vec::new();
     for database in databases {
         let views = views_of(r, str_of(database.get(), "_id"))?;
-        let views: Vec<Value> = views.into_iter().filter(|view| visible_view(view, &me)).collect();
-        results.push(database.map(|database| json!({ "database": database, "views": views })));
+        let (shown, hidden) = project_database(ctx, r, &me, Value::Object(database.get().clone()))?;
+        let views: Vec<Value> = views
+            .into_iter()
+            .filter(|view| visible_view(view, &me))
+            .map(|mut view| {
+                if let Some(config) = view.get_mut("config") {
+                    *config = visible_relation_query(config.take(), &hidden);
+                }
+                view
+            })
+            .collect();
+        results.push(database.map(|_| json!({ "database": shown, "views": views })));
     }
     Ok(Visible::from_rows(results).flatten().map(Value::Array))
 }
@@ -80,7 +91,7 @@ struct OpenArgs {
     config: Value,
 }
 
-// TS: hub/convex/databaseLinked.ts:35 open
+// TS: hub/convex/databaseLinked.ts:36 open
 fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: OpenArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
@@ -111,12 +122,20 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if !visible_view(&view, &me) {
         return shown(json!({ "status": "no_access" }));
     }
-    let props = database.get("properties").unwrap_or(&Value::Null);
-    let config = match clean_config(props, &a.config).and_then(|c| validate_config(props, &c).map(|_| c)) {
+    let database = Value::Object(database);
+    let (visible_database, hidden) = project_database(ctx, r, &me, database.clone())?;
+    let props = &database["properties"];
+    // A requested computed filter or sort still goes through its existing refusal.
+    let mut hidden_relations = hidden;
+    hidden_relations
+        .retain(|id| properties(&database).iter().any(|p| p["type"] == "relation" && p["id"] == id.as_str()));
+    let config = match clean_config(props, &a.config)
+        .map(|c| visible_relation_query(c, &hidden_relations))
+        .and_then(|c| validate_config(props, &c).map(|_| c))
+    {
         Ok(config) => config,
         Err(_) => return shown(json!({ "status": "invalid_config" })),
     };
-    let database = Value::Object(database);
     let today = to_iso_string(now_ms()).map(|t| t[..10].to_owned()).unwrap_or_default();
     let request = request_for_view(properties(&database), view["type"].as_str().unwrap_or_default(), &config, &today);
     let ids = computed_references(properties(&database), &request);
@@ -130,7 +149,7 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let perms = ac.at(&Place::of(database.as_object().expect("database row")))?;
     view["config"] = config;
     let mut result = json!({
-        "status": "ready", "database": database, "memberId": me.get("_id"),
+        "status": "ready", "database": visible_database, "memberId": me.get("_id"),
         "views": [view], "request": request,
         "canEdit": perms.docs >= Level::Edit, "canComment": perms.docs >= Level::Comment,
     });

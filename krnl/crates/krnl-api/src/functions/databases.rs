@@ -23,9 +23,9 @@ use super::database_computed::{
 };
 use super::database_query::database_view;
 use super::database_relations::{
-    clear_incoming, prepare_relations, preset_relations, random_uuid, relation_properties, relation_rows,
-    remove_relations, resolve_relation_filters, resolve_relations, restricted_relations, sync_relations,
-    visible_relation_query,
+    clear_incoming, history_relation_target, prepare_relations, preset_relations, project_database, random_uuid,
+    relation_properties, relation_rows, remove_relations, resolve_relation_filters, resolve_relations,
+    restricted_relations, sync_relations, visible_history_values, visible_relation_query,
 };
 use super::database_runtime::{
     archive_created_rows, database_option_usage, database_rows_for, finish_property_conversion, replace_documents,
@@ -212,12 +212,8 @@ pub(crate) fn list_for(ctx: &Ctx, r: &Read, me: &Doc, project_id: Option<&str>) 
     let mut out = Vec::new();
     for database in rows {
         if !truthy(database.get().get("archived")) && ac.can(&Place::of(database.get()), Feature::Docs, Level::View)? {
-            let props = list(database.get().get("properties"));
-            let props = relation_properties(props, &restricted_relations(ctx, r, me, props)?);
-            out.push(database.map(|mut doc| {
-                doc.insert("properties".into(), json!(props));
-                doc
-            }));
+            let (shown, _) = project_database(ctx, r, me, Value::Object(database.get().clone()))?;
+            out.push(database.map(|_| fields(shown)));
         }
     }
     Ok(out)
@@ -380,9 +376,7 @@ fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
     let perms = access(ctx, r, &me).at(&place_of(&database))?;
-    let props = properties(&database);
-    let hidden = restricted_relations(ctx, r, &me, props)?;
-    let visible_database = with(&database, "properties", json!(relation_properties(props, &hidden)));
+    let (visible_database, hidden) = project_database(ctx, r, &me, database.clone())?;
     let mut views = visible_views(r, &database_id, &me)?;
     for view in &mut views {
         if let Some(config) = view.get_mut("config") {
@@ -675,6 +669,7 @@ fn change(
     batch_id: &str,
     undo_database_id: &str,
     undo: bool,
+    relation_database_id: Option<&str>,
 ) -> AppResult<()> {
     let mut doc = json!({
         "workspaceId": me["workspaceId"],
@@ -690,6 +685,9 @@ fn change(
     });
     if undo {
         doc["undo"] = json!(true);
+    }
+    if let Some(id) = relation_database_id {
+        doc["relationDatabaseId"] = json!(id);
     }
     w.insert(Table::DatabaseChanges, fields(doc))?;
     Ok(())
@@ -770,13 +768,37 @@ pub(crate) fn update_for(
     for id in &cells {
         let after = &input[id];
         if !same_json(before.get(id).unwrap_or(&Value::Null), after) {
-            change(w, me, &database_id, row_id, id, before.get(id), Some(after), batch_id, &database_id, false)?;
+            change(
+                w,
+                me,
+                &database_id,
+                row_id,
+                id,
+                before.get(id),
+                Some(after),
+                batch_id,
+                &database_id,
+                false,
+                history_relation_target(properties(database), id),
+            )?;
         }
     }
     if let Some(order) = order {
         if Some(order) != field(&row, "order").as_f64() {
             let (was, now) = (row.get("order").cloned(), js_number(order));
-            change(w, me, &database_id, row_id, "__order", was.as_ref(), Some(&now), batch_id, &database_id, false)?;
+            change(
+                w,
+                me,
+                &database_id,
+                row_id,
+                "__order",
+                was.as_ref(),
+                Some(&now),
+                batch_id,
+                &database_id,
+                false,
+                None,
+            )?;
         }
     }
     if let Some(archived) = archived {
@@ -793,6 +815,7 @@ pub(crate) fn update_for(
                 batch_id,
                 &database_id,
                 false,
+                None,
             )?;
             let count = row_count(&current) + if archived { -1.0 } else { 1.0 };
             patch(w, Table::Databases, &database_id, json!({ "rowCount": js_number(count) }))?;
@@ -1025,11 +1048,15 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         let had = values_of(&row);
         for (pid, after) in &input {
             if !is_fresh && stable_serialize(had.get(pid).unwrap_or(&Value::Null)) != stable_serialize(after) {
-                changes.push(json!({
+                let mut change = json!({
                     "workspaceId": me["workspaceId"], "databaseId": database_id, "rowId": id, "propertyId": pid,
                     "before": had.get(pid).cloned().unwrap_or(Value::Null), "after": after, "by": actor_id, "at": now,
                     "batchId": batch_id, "undoDatabaseId": database_id,
-                }));
+                });
+                if let Some(target) = history_relation_target(props, pid) {
+                    change["relationDatabaseId"] = json!(target);
+                }
+                changes.push(change);
             }
         }
         let mut merged = had.clone();
@@ -1927,13 +1954,12 @@ fn revertable(c: &Doc) -> bool {
 }
 
 /// A row's history, newest first, a page at a time, with how many rows each batch would still revert.
-/// TS: databases.ts:1089 history
+/// TS: databases.ts:1100 history
 fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let HistoryArgs { database_id, row_id, cursor } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
     id_arg(&row_id, Table::DatabaseRows, "rowId")?;
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
-    let hidden = restricted_relations(ctx, r, &me, properties(&database))?;
     let found = r.get(Table::DatabaseRows, &row_id)?;
     if found.is_none_or(|row| str_of(&row, "databaseId") != database_id) {
         return Err(fail("not_found", "No such row"));
@@ -1985,11 +2011,7 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             None => None,
         };
         let (rows, more) = batches.get(str_of(&c, "batchId")).copied().unwrap_or((1, false));
-        let mut c = c;
-        if hidden.contains(str_of(&c, "propertyId")) {
-            c.insert("before".into(), Value::Null);
-            c.insert("after".into(), Value::Null);
-        }
+        let mut c = visible_history_values(ctx, r, &me, c)?;
         c.insert("author".into(), author.filter(|a| !a.is_null()).unwrap_or_else(|| json!("Someone")));
         c.insert("batchRows".into(), json!(rows.max(1)));
         c.insert("batchMore".into(), json!(more));
@@ -2204,6 +2226,9 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             &undo_id,
             &database_id,
             true,
+            c.get("relationDatabaseId")
+                .and_then(Value::as_str)
+                .or_else(|| history_relation_target(properties(&changed_database), &property_id)),
         )?;
         patch(w, Table::DatabaseChanges, str_of(&c, "_id"), json!({ "undoneBy": undo_id }))?;
         refresh_computed(w, std::slice::from_ref(&row_id))?;
@@ -2387,12 +2412,18 @@ pub(crate) fn request_for_view(properties: &[Value], ty: &str, config: &Value, a
     Value::Object(request)
 }
 
-/// A database as it opens: its views, the first one's request and its first page. TS: databases.ts:1381 open
+/// A database as it opens: its views, the first one's request and its first page. TS: databases.ts:1392 open
 fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let DatabaseArgs { database_id } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
-    let views = visible_views(r, &database_id, &me)?;
+    let (visible_database, hidden) = project_database(ctx, r, &me, database.clone())?;
+    let mut views = visible_views(r, &database_id, &me)?;
+    for view in &mut views {
+        if let Some(config) = view.get_mut("config") {
+            *config = visible_relation_query(config.take(), &hidden);
+        }
+    }
     let first_view = views.first();
     let config = first_view.and_then(|v| v.get("config")).filter(|c| !c.is_null()).cloned().unwrap_or(json!({}));
     let ty = first_view.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("table");
@@ -2401,7 +2432,7 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let initial = query_for(ctx, r, &me, &database_id, request.clone())?;
     let perms = access(ctx, r, &me).at(&place_of(&database))?;
     let reply = json!({
-        "database": database,
+        "database": visible_database,
         "memberId": me["_id"],
         "views": views,
         "request": request,

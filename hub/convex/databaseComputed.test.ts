@@ -1,3 +1,4 @@
+import { topicFor } from '../server/engine/runtime';
 import { expect, test } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
@@ -290,7 +291,7 @@ test('formula property bindings survive local and related renames, and page-only
     databaseId: target,
     edits: [{ rowId: inputs.ids[0], values: { amount: 8 } }],
   });
-  expect(t.notices.some((notice) => notice.tables.includes(`databaseRow:${sources.ids[0]}`))).toBe(true);
+  expect(t.notices.some((notice) => notice.topic === topicFor(`id:${databaseId}`, `w${workspaceId}`) && notice.tables.includes('databaseRows'))).toBe(true);
   expect((await owner.query(api.databases.row, { databaseId, rowId: sources.ids[0] }))!.values.formula).toBe(8);
   expect(
     await t.run(async (ctx) => Object.hasOwn((await ctx.db.get('databaseRows', sources.ids[0]))!.values, 'formula')),

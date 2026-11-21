@@ -295,19 +295,17 @@ impl<'a> Computation<'a> {
         if let Some(db) = self.databases.borrow().get(&key) {
             return Ok(db.clone());
         }
-        let db = get_by(self.r, Table::Databases, id)?;
-        let restricted = match (&db, &self.me) {
-            (None, _) => true,
-            (Some(db), _) if truthy(db.get("archived")) => true,
-            (Some(db), Some((me, a))) => {
-                field(db, "workspaceId") != me.get("workspaceId").unwrap_or(&Value::Null) || !can(a, db, Level::View)?
+        let db = if let Some((me, a)) = &self.me {
+            match super::database_relations::read_relation_target(self.r, me, a, id, false) {
+                Ok(db) => db,
+                Err(AppError::App { .. }) => return Err(message("Related database is restricted")),
+                Err(error) => return Err(error.into()),
             }
-            _ => false,
+        } else {
+            get_by(self.r, Table::Databases, id)?
+                .filter(|db| !truthy(db.get("archived")))
+                .ok_or_else(|| message("Related database is restricted"))?
         };
-        if restricted {
-            return Err(message("Related database is restricted"));
-        }
-        let db = db.unwrap();
         self.databases.borrow_mut().insert(key, db.clone());
         Ok(db)
     }
@@ -464,6 +462,9 @@ impl<'a> Computation<'a> {
         self.steps.set(self.steps.get() + 1);
         if self.steps.get() > 1_000_000 || depth > 24 {
             return Err(message("Computed dependency limit reached"));
+        }
+        if field(property, "type") == "relation" && self.me.is_some() {
+            self.database(relation_target(property))?;
         }
         if !computed(field(property, "type")) {
             return Ok(cell(row, field(property, "id")).cloned().unwrap_or(Value::Null));
@@ -999,21 +1000,21 @@ pub fn assert_computed_visible(
     impl Walk<'_> {
         fn related(&mut self, db: &Value, relation_id: &Value, property_ref: Option<&Value>) -> AppResult<()> {
             let relation = properties(db).iter().find(|p| field(p, "id") == relation_id);
-            let target = get_by(self.r, Table::Databases, relation.map_or(&Value::Null, relation_target))?;
-            let target = match target {
-                Some(t)
-                    if !truthy(t.get("archived"))
-                        && field(&t, "workspaceId") == self.me.get("workspaceId").unwrap_or(&Value::Null)
-                        && can(self.a, &t, Level::View)? =>
-                {
-                    t
-                }
-                _ => return Err(fail("forbidden", "Computed filter uses a restricted database")),
-            };
+            let target = super::database_relations::read_relation_target(
+                self.r,
+                self.me,
+                self.a,
+                relation.map_or(&Value::Null, relation_target),
+                false,
+            )
+            .map_err(|error| match error {
+                AppError::App { .. } => fail("forbidden", "Computed filter uses a restricted database"),
+                error => error,
+            })?;
             let input = properties(&target).iter().find(|p| {
                 property_ref.is_some_and(|reference| field(p, "id") == reference || field(p, "name") == reference)
             });
-            if let Some(input) = input.filter(|i| computed(field(i, "type"))).cloned() {
+            if let Some(input) = input.cloned() {
                 self.visit(&target, &input)?;
             }
             Ok(())
@@ -1023,6 +1024,9 @@ pub fn assert_computed_visible(
             let key = format!("{}:{}", js_string(Some(field(db, "_id"))), js_string(Some(field(property, "id"))));
             if !self.visited.insert(key) {
                 return Ok(());
+            }
+            if field(property, "type") == "relation" {
+                self.related(db, field(property, "id"), None)?;
             }
             if field(property, "type") == "rollup" {
                 let config = property
@@ -1036,7 +1040,7 @@ pub fn assert_computed_visible(
                 for name in &deps.properties {
                     let bound = binding(config, "bindings", name);
                     let input = properties(db).iter().find(|p| names(p, name, bound)).cloned();
-                    if let Some(input) = input.filter(|i| computed(field(i, "type"))) {
+                    if let Some(input) = input {
                         self.visit(db, &input)?;
                     }
                 }

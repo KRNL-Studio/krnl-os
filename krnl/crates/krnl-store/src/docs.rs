@@ -189,6 +189,15 @@ impl Iterator for Scan<'_, '_> {
 impl<'c> Read<'c> {
     /// One row by id, if it is in `table`.
     pub fn get(&self, table: Table, id: &str) -> Result<Option<Doc>> {
+        let doc = self.get_untracked(table, id)?;
+        if let Some(doc) = &doc {
+            track::note_doc_read(self, table, doc)?;
+        }
+        Ok(doc)
+    }
+
+    /// A lookup for an access check. The caller adds an ID-free dependency when needed.
+    pub fn get_untracked(&self, table: Table, id: &str) -> Result<Option<Doc>> {
         if !krnl_core::id::is_id_of(id, table) {
             return Ok(None);
         }
@@ -198,9 +207,13 @@ impl<'c> Read<'c> {
             .query_row([id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)))
             .optional()?;
         let Some((created, body)) = row else { return Ok(None) };
-        let doc = row_to_doc(id.to_owned(), created, &body)?;
-        track::note_doc_read(self, table, &doc)?;
-        Ok(Some(doc))
+        Ok(Some(row_to_doc(id.to_owned(), created, &body)?))
+    }
+
+    // TS: hub/server/engine/runtime.ts:323 readDatabaseForAccess
+    pub fn database_for_access(&self, workspace_id: &str, id: &str) -> Result<Option<Doc>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace_id}"), "databaseAccess");
+        self.get_untracked(Table::Databases, id)
     }
 
     /// Rows whose fields equal `eq` (a null means the field is absent), walked in creation order

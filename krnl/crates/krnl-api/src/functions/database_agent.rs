@@ -8,7 +8,7 @@ use super::agent_api::{
 use super::database_computed::{computed_references, prepare_local_computed, properties};
 use super::database_forms as forms;
 use super::database_relations::{
-    random_uuid, relation_properties, resolve_relations, restricted_relations, visible_relation_query,
+    project_database, random_uuid, relation_properties, resolve_relations, restricted_relations, visible_relation_query,
 };
 use super::database_runtime::{database_descendants, database_rows_for, RowSelector};
 use super::database_shared::{automatic, field, join_known, parse_cell, stable_serialize};
@@ -652,7 +652,7 @@ fn row_in(value: &str) -> AppResult<&str> {
     }
 }
 
-// TS: hub/convex/databaseAgent.ts:483 (databaseAction)
+// TS: hub/convex/databaseAgent.ts:487 (databaseAction)
 pub(crate) fn database_action(
     ctx: &Ctx,
     r: &Read,
@@ -899,6 +899,8 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
             forms::remove_form_for(ctx, w, me, &database, form["_id"].as_str().unwrap_or_default())?;
             return Ok(json!({"ok":true}));
         }
+        let hidden = restricted_relations(ctx, r, me, p)?;
+        let visible = relation_properties(p, &hidden);
         if form.is_none() && !a.contains_key("questions") {
             return Err(bad("Give a new form its questions"));
         }
@@ -919,7 +921,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                         }
                         _ => only_known(q, "A question", &["property", "label", "help", "required"])?.clone(),
                     };
-                    let property = property_for(p, question.get("property"))?;
+                    let property = property_for(&visible, question.get("property"))?;
                     Ok(forms::FormField {
                         property_id: property["id"].as_str().unwrap_or_default().into(),
                         label: match question.get("label") {
@@ -944,7 +946,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         };
         let defaults = match a.get("defaults") {
             None => form.and_then(|f| f.get("defaults")).cloned().unwrap_or(json!({})),
-            Some(v) => values_for(p, Some(v), &members, false)?,
+            Some(v) => values_for(&visible, Some(v), &members, false)?,
         };
         let thank_you = match a.get("thank_you") {
             None => form.and_then(|f| f["thankYou"].as_str()).unwrap_or_default(),
@@ -975,12 +977,13 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                 daily_limit,
             },
         )?;
-        let row = w.get(Table::DatabaseForms, &saved)?.ok_or_else(|| fail("not_found", "No such form"))?;
+        let mut row = w.get(Table::DatabaseForms, &saved)?.ok_or_else(|| fail("not_found", "No such form"))?;
+        super::database_relations::redact_relation_values(&mut row, "defaults", &hidden);
         return Ok(form_shown(&database, &Value::Object(row)));
     }
     if action == "db_schema" {
-        let hidden = restricted_relations(ctx, r, me, p)?;
-        let props = relation_properties(p, &hidden);
+        let (shown, hidden) = project_database(ctx, r, me, database.clone())?;
+        let props = properties(&shown);
         let views: Vec<_> = views_of(r, id)?
             .into_iter()
             .filter(|v| visible_view(v, me))
