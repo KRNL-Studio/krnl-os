@@ -21,14 +21,24 @@ test('agent refusals use action argument order, including numeric keys in quoted
   expect(await call('done', '{"ids":[{"n":1000000000000000100}]}')).toBe('No such inbox item: {"n":1000000000000000100}');
 });
 
-test.each(['é', '$reserved', 'a'.repeat(1025), 'a\u001f'])('invalid argument field names answer a client error', async (field) => {
+test.each(['é', '$reserved', '__proto__', 'a'.repeat(1025), 'a\u001f'])('invalid argument field names answer a client error', async (field) => {
   const t = setup();
   const response = await t.fetch('/api/agent', {
     method: 'POST', headers: { authorization: 'Bearer invalid', 'content-type': 'application/json' },
     body: JSON.stringify({ agent: 'codex@test', action: 'done', args: { ids: [{ [field]: 'text' }] } }),
   });
   expect(response.status).toBe(400);
-  expect(await response.json()).toEqual({ error: { code: 'bad_request', message: 'Argument field names must use printable ASCII, contain at most 1,024 characters and never start with $.' } });
+  expect(await response.json()).toEqual({ error: { code: 'bad_request', message: 'Argument field names must use printable ASCII and contain at most 1,024 characters. They cannot start with $ or be __proto__.' } });
+});
+
+test('a lone surrogate in the request body is a JSON parse error', async () => {
+  const t = setup();
+  const response = await t.fetch('/api/agent', {
+    method: 'POST', headers: { authorization: 'Bearer invalid', 'content-type': 'application/json' },
+    body: '{"action":"done","args":{"ids":[{"\\ud800":"text"}]}}',
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: { code: 'bad_request', message: 'Body must be JSON' } });
 });
 
 test('an agent key creates its member, and revocation stops later calls', async () => {

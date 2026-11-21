@@ -942,7 +942,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_argument_fields_answer_a_client_error_before_dispatch() {
         let w = World::new("invalid-agent-argument-fields");
-        for field in ["é".to_owned(), "$reserved".to_owned(), "a".repeat(1025), "a\u{001f}".to_owned()] {
+        for field in
+            ["é".to_owned(), "$reserved".to_owned(), "__proto__".to_owned(), "a".repeat(1025), "a\u{001f}".to_owned()]
+        {
             let body = json!({ "agent": "codex@test", "action": "done", "args": { "ids": [{ (field): "text" }] } });
             let mut headers = HeaderMap::new();
             headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer invalid"));
@@ -954,6 +956,22 @@ mod tests {
                 json!({ "error": { "code": "bad_request", "message": krnl_mcp::INVALID_ARGUMENT_FIELD } })
             );
         }
+    }
+
+    // TS: hub/convex/agentApi.test.ts (a lone surrogate is a JSON parse error).
+    #[tokio::test]
+    async fn a_lone_surrogate_is_an_agent_json_parse_error() {
+        let w = World::new("invalid-agent-json-string");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer invalid"));
+        let bytes = Bytes::from_static(br#"{"action":"done","args":{"ids":[{"\ud800":"text"}]}}"#);
+        let out = agent_route(State(w.app.clone()), headers, bytes).await;
+        assert_eq!(out.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(out.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "error": { "code": "bad_request", "message": "Body must be JSON" } })
+        );
     }
 
     // TS: hub/server/handler.ts:244-250 trims every trailing slash before hub/server/mcp.ts:165-174.

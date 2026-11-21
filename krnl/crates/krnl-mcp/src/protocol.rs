@@ -19,7 +19,7 @@ pub const MCP_VERSIONS: [&str; 4] = [MCP_VERSION, "2025-11-25", "2025-06-18", "2
 
 // TS: hub/shared/agentArgs.ts:4.
 pub const INVALID_ARGUMENT_FIELD: &str =
-    "Argument field names must use printable ASCII, contain at most 1,024 characters and never start with $.";
+    "Argument field names must use printable ASCII and contain at most 1,024 characters. They cannot start with $ or be __proto__.";
 
 pub fn valid_argument_fields(args: &Value) -> bool {
     let mut remaining = vec![args];
@@ -28,7 +28,11 @@ pub fn valid_argument_fields(args: &Value) -> bool {
             Value::Array(items) => remaining.extend(items),
             Value::Object(fields) => {
                 for (key, child) in fields {
-                    if key.len() > 1024 || key.starts_with('$') || !key.bytes().all(|b| (32..=126).contains(&b)) {
+                    if key.len() > 1024
+                        || key.starts_with('$')
+                        || key == "__proto__"
+                        || !key.bytes().all(|b| (32..=126).contains(&b))
+                    {
                         return false;
                     }
                     remaining.push(child);

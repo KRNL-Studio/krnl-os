@@ -8,7 +8,7 @@ import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
-import { INVALID_ARGUMENT_FIELD, validArgumentFields } from '../shared/agentArgs';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
 
 const http = httpRouter();
@@ -56,6 +56,7 @@ http.route({
     let body: unknown;
     try {
       body = await req.json();
+      if (!wellFormedJsonStrings(body)) throw new SyntaxError('Invalid JSON string');
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }

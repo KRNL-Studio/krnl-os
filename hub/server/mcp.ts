@@ -1,5 +1,5 @@
 import { unknownArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
-import { INVALID_ARGUMENT_FIELD, validArgumentFields } from '../shared/agentArgs';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 
 export { validRedirect } from './mcpConfig';
 
@@ -263,6 +263,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   const malformedId = req.headers.get('mcp-protocol-version') === MCP_VERSION ? {} : { id: null };
   try {
     body = JSON.parse(await limitedBody(req));
+    if (!wellFormedJsonStrings(body)) throw new SyntaxError('Invalid JSON string');
   } catch (error) {
     return reply(
       {
