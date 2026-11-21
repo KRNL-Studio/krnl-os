@@ -15,6 +15,7 @@ Only the desktop windows on the launched loopback origin may call the appearance
 Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
 the current workspace's Settings in the focused window. The Help menu opens the existing
 command menu. The native menu sends these actions to the same React shell that the hosted app uses.
+Settings opens only when the current window has no open modal.
 
 ## 21 Nov 2026: legacy sync changes with U+0000 keys
 

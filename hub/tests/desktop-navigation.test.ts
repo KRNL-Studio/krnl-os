@@ -64,6 +64,28 @@ test('native menu events act in the desktop and stop after the workspace unmount
   expect(settings).toHaveBeenCalledOnce();
 });
 
+test('native Settings leaves an active modal open and works again after it closes', () => {
+  enterDesktop();
+  const sheet = document.createElement('div');
+  sheet.setAttribute('role', 'dialog');
+  sheet.setAttribute('data-open', '');
+  sheet.textContent = 'Map CSV columns';
+  document.body.append(sheet);
+  const settings = vi.fn(() => sheet.remove());
+  const unsubscribe = listenForDesktopMenu(settings, vi.fn())!;
+  try {
+    window.dispatchEvent(new Event('krnl:open-settings'));
+    expect(sheet.isConnected).toBe(true);
+    expect(settings).not.toHaveBeenCalled();
+    sheet.remove();
+    window.dispatchEvent(new Event('krnl:open-settings'));
+    expect(settings).toHaveBeenCalledOnce();
+  } finally {
+    unsubscribe();
+    sheet.remove();
+  }
+});
+
 test.each(['project', 'folder'] as const)(
   'a desktop %s keeps its open state when remounted away from it',
   async (kind) => {

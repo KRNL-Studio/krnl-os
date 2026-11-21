@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { modalOpen } from './keys';
 
 const LAST_PLACE = 'atlas.desktop.lastPlace';
 const inDesktop = () => typeof window !== 'undefined' && '__KRNL_LOCAL__' in window;
@@ -39,10 +40,11 @@ export function restoreDesktopPlace() {
 
 export function listenForDesktopMenu(openSettings: () => void, openCommands: () => void) {
   if (!inDesktop()) return;
-  window.addEventListener('krnl:open-settings', openSettings);
+  const settings = () => { if (!modalOpen()) openSettings(); };
+  window.addEventListener('krnl:open-settings', settings);
   window.addEventListener('krnl:open-command-menu', openCommands);
   return () => {
-    window.removeEventListener('krnl:open-settings', openSettings);
+    window.removeEventListener('krnl:open-settings', settings);
     window.removeEventListener('krnl:open-command-menu', openCommands);
   };
 }
