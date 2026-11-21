@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: document metadata replay preserves the last valid common value
+
+Decided for KOB-465. Concurrent resolutions can have a common frontier that still contains
+a conflict. The native reducer walks back through that frontier to its last agreed value.
+A superseded status and its successor are validated together. If concurrent intents make
+the pair invalid, the reducer retains both candidates and publishes the last valid common
+pair until an explicit resolution. The v1 intent format is unchanged.
+
 ## 21 Nov 2026: native document commits check exact bases and report missing dependencies
 
 Decided for KOB-390 and KOB-452. The shared native read includes the exact update-set

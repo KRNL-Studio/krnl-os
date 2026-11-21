@@ -137,6 +137,112 @@ fn has_conflict(candidates: &[&Candidate]) -> bool {
     candidates.first().is_some_and(|first| candidates.iter().any(|c| !first.change.same_value(&c.change)))
 }
 
+type Fields = BTreeMap<MetadataField, MetadataChange>;
+type Edits = BTreeMap<MetadataField, Vec<Candidate>>;
+type Ancestry = BTreeMap<IntentId, BTreeSet<IntentId>>;
+type Conflicts = BTreeMap<MetadataField, Vec<Candidate>>;
+
+fn common_past(frontier: &[&Candidate], ancestors: &Ancestry) -> BTreeSet<IntentId> {
+    let Some((first, rest)) = frontier.split_first() else {
+        return BTreeSet::new();
+    };
+    let mut common = ancestors[&first.intent].clone();
+    for candidate in rest {
+        common.retain(|id| ancestors[&candidate.intent].contains(id));
+    }
+    common
+}
+
+fn candidates<'a>(
+    edits: &'a Edits,
+    ancestors: &Ancestry,
+    field: MetadataField,
+    past: Option<&BTreeSet<IntentId>>,
+) -> Vec<&'a Candidate> {
+    maximal(
+        edits.get(&field).into_iter().flatten().filter(|edit| past.is_none_or(|ids| ids.contains(&edit.intent))),
+        ancestors,
+    )
+}
+
+fn last_agreed(
+    edits: &Edits,
+    ancestors: &Ancestry,
+    field: MetadataField,
+    mut frontier: Vec<&Candidate>,
+) -> Option<MetadataChange> {
+    while has_conflict(&frontier) {
+        let common = common_past(&frontier, ancestors);
+        frontier = candidates(edits, ancestors, field, Some(&common));
+    }
+    frontier.first().map(|candidate| candidate.change.clone())
+}
+
+const LIFECYCLE: [MetadataField; 2] = [MetadataField::Status, MetadataField::SupersededBy];
+
+fn valid_lifecycle(fields: &Fields) -> bool {
+    !matches!(fields.get(&MetadataField::Status), Some(MetadataChange::Set(status)) if status == "superseded")
+        || matches!(fields.get(&MetadataField::SupersededBy), Some(MetadataChange::Set(target))
+            if target.as_str().is_some_and(|target| !target.is_empty()))
+}
+
+fn publish(
+    initial: &Fields,
+    edits: &Edits,
+    ancestors: &Ancestry,
+    past: Option<&BTreeSet<IntentId>>,
+) -> (Fields, Conflicts) {
+    let mut fields = initial.clone();
+    let mut conflicts = BTreeMap::new();
+    for &field in edits.keys() {
+        let mut current = candidates(edits, ancestors, field, past);
+        if current.is_empty() {
+            continue;
+        }
+        let value = last_agreed(edits, ancestors, field, current.clone())
+            .or_else(|| initial.get(&field).cloned())
+            .unwrap_or(MetadataChange::Clear);
+        fields.insert(field, value);
+        if has_conflict(&current) {
+            current.sort_by_key(|edit| edit.intent);
+            conflicts.insert(field, current.into_iter().cloned().collect());
+        }
+    }
+    if !valid_lifecycle(&fields) {
+        let frontier: Vec<_> = LIFECYCLE
+            .into_iter()
+            .flat_map(|field| {
+                let mut current = candidates(edits, ancestors, field, past);
+                current.sort_by_key(|edit| edit.intent);
+                if !current.is_empty() {
+                    conflicts.insert(field, current.iter().map(|edit| (*edit).clone()).collect());
+                }
+                current
+            })
+            .collect();
+        let mut common = common_past(&frontier, ancestors);
+        loop {
+            let mut common_frontier = Vec::new();
+            for field in LIFECYCLE {
+                let current = candidates(edits, ancestors, field, Some(&common));
+                let value =
+                    last_agreed(edits, ancestors, field, current.clone()).or_else(|| initial.get(&field).cloned());
+                if let Some(value) = value {
+                    fields.insert(field, value);
+                } else {
+                    fields.remove(&field);
+                }
+                common_frontier.extend(current);
+            }
+            if valid_lifecycle(&fields) {
+                break;
+            }
+            common = common_past(&common_frontier, ancestors);
+        }
+    }
+    (fields, conflicts)
+}
+
 pub(super) fn replay_metadata(
     doc: &TypedRowId,
     checkpoint: [u8; 32],
@@ -144,6 +250,7 @@ pub(super) fn replay_metadata(
     intents: impl IntoIterator<Item = MetadataIntent>,
 ) -> Result<MetadataReplay> {
     ensure!(doc.table() == Table::Docs, "metadata needs a document row");
+    ensure!(valid_lifecycle(initial), "metadata checkpoint has an invalid lifecycle");
     let mut journal = BTreeMap::new();
     for intent in intents {
         ensure!(&intent.doc == doc && intent.base.checkpoint == checkpoint, "metadata intent names another baseline");
@@ -162,15 +269,12 @@ pub(super) fn replay_metadata(
             heads.remove(parent);
         }
         heads.insert(id);
+        let (mut base_fields, base_conflicts) = publish(initial, &edits, &ancestors, Some(&past));
+        base_fields.extend(entry.fields.iter().map(|(&field, change)| (field, change.clone())));
         let ready = !entry.fields.is_empty()
             && entry.resolve.iter().all(|field| entry.fields.contains_key(field))
-            && entry.fields.keys().all(|field| {
-                let known = maximal(
-                    edits.get(field).into_iter().flatten().filter(|old| past.contains(&old.intent)),
-                    &ancestors,
-                );
-                entry.resolve.contains(field) == has_conflict(&known)
-            });
+            && entry.fields.keys().all(|field| entry.resolve.contains(field) == base_conflicts.contains_key(field))
+            && valid_lifecycle(&base_fields);
         ancestors.insert(id, past);
         if !ready {
             rejected.insert(id);
@@ -181,27 +285,7 @@ pub(super) fn replay_metadata(
         }
     }
 
-    let mut fields = initial.clone();
-    let mut conflicts = BTreeMap::new();
-    for (field, changes) in edits {
-        let mut current = maximal(changes.iter(), &ancestors);
-        if has_conflict(&current) {
-            // Only a value known to every candidate can stay published during a conflict.
-            let common = maximal(
-                changes.iter().filter(|old| current.iter().all(|c| ancestors[&c.intent].contains(&old.intent))),
-                &ancestors,
-            );
-            if let Some(old) = common.first().filter(|_| !has_conflict(&common)) {
-                fields.insert(field, old.change.clone());
-            } else {
-                fields.entry(field).or_insert(MetadataChange::Clear);
-            }
-            current.sort_by_key(|candidate| candidate.intent);
-            conflicts.insert(field, current.into_iter().cloned().collect());
-        } else if let Some(candidate) = current.first() {
-            fields.insert(field, candidate.change.clone());
-        }
-    }
+    let (fields, conflicts) = publish(initial, &edits, &ancestors, None);
     Ok(MetadataReplay { base: IntentBase { checkpoint, heads }, fields, conflicts, rejected, waiting })
 }
 
@@ -313,5 +397,47 @@ pub(super) mod tests {
         let resolved = replay(list_a.into_iter().chain([final_edit]).collect());
         assert!(resolved.conflicts.is_empty());
         assert_eq!(resolved.fields[&SourceUrl], change(7));
+    }
+    #[test]
+    fn partitioned_resolutions_preserve_the_last_agreed_url() {
+        use MetadataChange::Set;
+        use MetadataField::SourceUrl;
+        let doc = TypedRowId::new(Table::Docs, new_id(Table::Docs)).unwrap();
+        let initial = BTreeMap::from([(SourceUrl, Set(json!("checkpoint")))]);
+        let agreed = edit(&doc, 1, [], SourceUrl, Set(json!("agreed")), false);
+        let base = [agreed.id().unwrap()];
+        let left = edit(&doc, 2, base, SourceUrl, Set(json!("left")), false);
+        let right = edit(&doc, 3, base, SourceUrl, Set(json!("right")), false);
+        let base = [left.id().unwrap(), right.id().unwrap()];
+        let a = edit(&doc, 4, base, SourceUrl, Set(json!("a")), true);
+        let b = edit(&doc, 5, base, SourceUrl, Set(json!("b")), true);
+        let [a, b] = through_stores("metadata-agreed-url", &[agreed, left, right, a, b]);
+        let result = replay_metadata(&doc, [7; 32], &initial, a).unwrap();
+        assert_eq!(result, replay_metadata(&doc, [7; 32], &initial, b).unwrap());
+        assert_eq!(result.fields[&SourceUrl], Set(json!("agreed")));
+        assert_eq!(result.conflicts[&SourceUrl].len(), 2);
+    }
+
+    #[test]
+    fn concurrent_lifecycle_edits_wait_for_a_valid_explicit_resolution() {
+        use MetadataChange::{Clear, Set};
+        use MetadataField::{Status, SupersededBy};
+        let doc = TypedRowId::new(Table::Docs, new_id(Table::Docs)).unwrap();
+        let successor = new_id(Table::Docs);
+        let initial = BTreeMap::from([(Status, Set(json!("approved"))), (SupersededBy, Set(json!(successor)))]);
+        let status = edit(&doc, 1, [], Status, Set(json!("superseded")), false);
+        let clear = edit(&doc, 2, [], SupersededBy, Clear, false);
+        let [a, b] = through_stores("metadata-lifecycle", &[status.clone(), clear.clone()]);
+        let result = replay_metadata(&doc, [7; 32], &initial, a.clone()).unwrap();
+        assert_eq!(result, replay_metadata(&doc, [7; 32], &initial, b).unwrap());
+        assert_eq!(result.fields, initial);
+        assert_eq!(result.conflicts[&Status][0].intent, status.id().unwrap());
+        assert_eq!(result.conflicts[&SupersededBy][0].intent, clear.id().unwrap());
+        let mut resolution = edit(&doc, 3, result.base.heads, Status, Set(json!("approved")), true);
+        resolution.fields.insert(SupersededBy, Clear);
+        resolution.resolve.insert(SupersededBy);
+        let result = replay_metadata(&doc, [7; 32], &initial, a.into_iter().chain([resolution])).unwrap();
+        assert!(result.conflicts.is_empty());
+        assert_eq!(result.fields[&SupersededBy], Clear);
     }
 }
