@@ -49,13 +49,18 @@ impl Topics {
     pub fn deps(&self, read: &Read, scopes: &Scopes, may_hear: Option<&dyn Fn(&str) -> bool>) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for (scope, tables) in &scopes.0 {
+            // Older write receipts can still name tables that never reach live subscribers.
+            let tables: Vec<_> = tables.iter().filter(|table| !table.starts_with('_')).collect();
+            if tables.is_empty() {
+                continue;
+            }
             let Some(home) = home_of(read, scope)? else { continue };
             if let Some(f) = may_hear {
                 if !f(&home) {
                     continue;
                 }
             }
-            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables.iter().collect::<Vec<_>>() }));
+            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables }));
         }
         Ok(out)
     }

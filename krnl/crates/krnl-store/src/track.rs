@@ -20,7 +20,7 @@ use crate::{Doc, Read, Write};
 /// `databaseRow:<id>` (one row changed, so a window patches that row in place) and `databaseSchema` (a database's
 /// properties, name or place changed, so a window drops the view pages it holds).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Scopes(pub BTreeMap<String, BTreeSet<String>>);
+pub struct Scopes(pub BTreeMap<String, BTreeSet<String>>, bool);
 
 impl Scopes {
     pub fn add(&mut self, scope: impl Into<String>, table: impl Into<String>) {
@@ -28,6 +28,7 @@ impl Scopes {
     }
 
     pub fn merge(&mut self, other: Scopes) {
+        self.1 |= other.1;
         for (s, tables) in other.0 {
             self.0.entry(s).or_default().extend(tables);
         }
@@ -35,6 +36,11 @@ impl Scopes {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether this transaction touched the local scheduler's queue.
+    pub fn scheduled(&self) -> bool {
+        self.1
     }
 }
 
@@ -49,6 +55,7 @@ fn pinnable(v: &Value) -> Option<&str> {
 fn via(read: &Read, table: Table, doc: &Doc) -> Result<Option<String>> {
     let (field, of) = match table {
         Table::IssueActivity => ("issueId", Table::Issues),
+        Table::BoardOps | Table::BoardMedia => ("boardId", Table::Boards),
         _ => return Ok(None),
     };
     let Some(id) = doc.get(field).and_then(Value::as_str) else { return Ok(None) };
@@ -91,6 +98,9 @@ fn scopes_of(read: &Read, table: Table, doc: &Doc) -> Result<Vec<String>> {
 }
 
 pub(crate) fn note_doc_read(read: &Read, table: Table, doc: &Doc) -> Result<()> {
+    if table.name().starts_with('_') {
+        return Ok(());
+    }
     // A database or one of its rows is pinned to its own id. TS: runtime.ts:245
     if matches!(table, Table::Databases | Table::DatabaseRows) {
         let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default();
@@ -105,13 +115,17 @@ pub(crate) fn note_doc_read(read: &Read, table: Table, doc: &Doc) -> Result<()> 
 /// Notes a range read by the first id it is pinned to. Returns whether it was pinned; if not, each
 /// row the walk gives is noted instead.
 pub(crate) fn note_range_read(read: &Read, table: Table, eq: &[(String, Value)]) -> Result<bool> {
-    for (_, v) in eq {
+    if table.name().starts_with('_') {
+        return Ok(true);
+    }
+    for (field, v) in eq {
         let Some(s) = v.as_str() else { continue };
         let Some(of) = table_number_of(s).and_then(Table::from_number) else { continue };
         let scope = match of {
             Table::Workspaces => format!("ws:{s}"),
             Table::Users => format!("u:{s}"),
-            t if t.in_workspace() => format!("id:{s}"),
+            // TS: hub/server/engine/runtime.ts:259 (noteRangeRead): writes announce top-level fields.
+            t if t.in_workspace() && !field.contains('.') => format!("id:{s}"),
             t => match scope_of_id(read, t, s)? {
                 Some(scope) => scope,
                 None => continue,
@@ -127,7 +141,31 @@ pub(crate) fn note_range_read(read: &Read, table: Table, eq: &[(String, Value)])
 const DATABASE_SCHEMA_FIELDS: [&str; 7] =
     ["properties", "name", "description", "archived", "projectId", "folderId", "storedComputed"];
 
+// TS: hub/server/engine/runtime.ts:208 (quietBoardWrite).
+fn quiet_board_write(before: &Doc, after: &Doc) -> bool {
+    let minute = |d: &Doc| d.get("updatedAt").and_then(Value::as_f64).map(|at| (at / 60_000.0).floor());
+    let Some(then) = minute(before) else { return false };
+    if Some(then) != minute(after) {
+        return false;
+    }
+    const LIVE: [&str; 5] = ["board", "snapshotAt", "theme", "updatedAt", "updatedBy"];
+    before
+        .keys()
+        .chain(after.keys())
+        .all(|key| key.starts_with('_') || LIVE.contains(&key.as_str()) || before.get(key) == after.get(key))
+}
+
 pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: Option<&Doc>) -> Result<()> {
+    // TS: hub/server/engine/runtime.ts:282 (noteWrite).
+    if table.name().starts_with('_') {
+        if table == Table::ScheduledFunctions {
+            w.writes.borrow_mut().1 = true;
+        }
+        return Ok(());
+    }
+    if table == Table::Boards && before.zip(after).is_some_and(|(b, a)| quiet_board_write(b, a)) {
+        return Ok(());
+    }
     // Only a change of a database, before and after, can say its schema changed: today's insert and delete note
     // one document. TS: runtime.ts:285
     if let (Table::Databases, Some(b), Some(a)) = (table, before, after) {
@@ -175,6 +213,74 @@ mod tests {
 
     fn obj(v: Value) -> Doc {
         v.as_object().unwrap().clone()
+    }
+
+    // TS: hub/server/engine/runtime.ts:191 (VIA).
+    #[test]
+    fn board_data_without_its_own_workspace_is_scoped_via_the_board() {
+        let store = Store::open(&temp_db("board-parent-track"), &[4u8; 32]).unwrap();
+        let space = store.write(|w| w.insert(Table::Workspaces, obj(json!({ "name": "Studio" })))).unwrap();
+        let board = store.write(|w| w.insert(Table::Boards, obj(json!({ "workspaceId": space })))).unwrap();
+        for table in [Table::BoardOps, Table::BoardMedia] {
+            let (id, writes) = store.write_tracked(|w| w.insert(table, obj(json!({ "boardId": board })))).unwrap();
+            let (_, reads) = store.read_tracked(|r| r.get(table, &id)).unwrap();
+            assert_eq!(reads.0.keys().next(), Some(&format!("ws:{space}")));
+            assert!(writes.0[&format!("ws:{space}")].contains(table.name()));
+            assert!(writes.0[&format!("id:{board}")].contains(table.name()));
+            assert!(!writes.0.contains_key("global"));
+        }
+    }
+
+    // TS: hub/server/engine/runtime.ts:259 (noteRangeRead, nested keys).
+    #[test]
+    fn a_nested_field_range_listens_at_the_workspace() {
+        let store = Store::open(&temp_db("nested-track"), &[4u8; 32]).unwrap();
+        let space = store.write(|w| w.insert(Table::Workspaces, obj(json!({ "name": "Studio" })))).unwrap();
+        let key = store.write(|w| w.insert(Table::ApiKeys, obj(json!({ "workspaceId": space })))).unwrap();
+        let (pinned, reads) =
+            store.read_tracked(|r| note_range_read(r, Table::Members, &[("agent.keyId".into(), json!(key))])).unwrap();
+        assert!(pinned);
+        assert!(reads.0[&format!("ws:{space}")].contains("members"));
+        assert!(!reads.0.contains_key(&format!("id:{key}")));
+    }
+
+    // TS: hub/server/engine/runtime.ts:198 (silent). A job still wakes the scheduler.
+    #[test]
+    fn system_tables_do_not_broadcast_or_create_query_dependencies() {
+        let store = Store::open(&temp_db("system-track"), &[4u8; 32]).unwrap();
+        for table in [Table::ScheduledFunctions, Table::Storage] {
+            let (id, writes) = store.write_tracked(|w| w.insert(table, Doc::new())).unwrap();
+            assert!(writes.is_empty());
+            assert_eq!(writes.scheduled(), table == Table::ScheduledFunctions);
+            let (_, reads) = store
+                .read_tracked(|r| {
+                    r.get(table, &id)?;
+                    r.first(table, &[("missing", json!("none"))])
+                })
+                .unwrap();
+            assert!(reads.is_empty());
+        }
+    }
+
+    // TS: hub/server/engine/runtime.ts:208 (quietBoardWrite).
+    #[test]
+    fn only_live_board_edits_in_the_same_minute_are_silent() {
+        let store = Store::open(&temp_db("quiet-board-track"), &[4u8; 32]).unwrap();
+        let (id, created) = store
+            .write_tracked(|w| {
+                w.insert(
+                    Table::Boards,
+                    obj(json!({
+                        "workspaceId": krnl_core::new_id(Table::Workspaces), "name": "Plan", "updatedAt": 60_001,
+                    })),
+                )
+            })
+            .unwrap();
+        assert!(!created.is_empty());
+        let patch = |v: Value| store.write_tracked(|w| w.patch(Table::Boards, &id, obj(v))).unwrap().1;
+        assert!(patch(json!({ "board": "more", "updatedAt": 119_999 })).is_empty());
+        assert!(!patch(json!({ "board": "more again", "updatedAt": 120_000 })).is_empty());
+        assert!(!patch(json!({ "name": "Second plan", "updatedAt": 120_001 })).is_empty());
     }
 
     /// A post in a channel wakes that channel's message list and nothing pinned elsewhere.

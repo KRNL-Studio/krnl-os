@@ -58,7 +58,7 @@ impl Scheduler {
     /// A write has committed. If it scheduled a job, the loop looks again, as the job may be due
     /// sooner than any it was waiting for.
     pub(crate) fn wrote(&self, writes: &Scopes) {
-        if writes.0.values().any(|tables| tables.contains(Table::ScheduledFunctions.name())) {
+        if writes.scheduled() {
             self.wake.notify_one();
         }
     }
@@ -122,6 +122,7 @@ fn state_of(job: &krnl_store::Doc) -> &str {
 
 /// Tell open windows what a job wrote, and the loop if it scheduled more.
 pub(crate) fn announce(app: &App, writes: &Scopes) {
+    app.scheduler.wrote(writes);
     if writes.is_empty() {
         return;
     }
@@ -129,7 +130,6 @@ pub(crate) fn announce(app: &App, writes: &Scopes) {
         Ok(topics) => app.hub.changed(&topics),
         Err(e) => tracing::error!("[jobs] announcing a job's writes: {e:#}"),
     }
-    app.scheduler.wrote(writes);
 }
 
 /// Start the app's loop. Only the first call starts one.
