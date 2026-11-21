@@ -4,6 +4,24 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 2026-11-21 · Member-device public ingress (KOB-187)
+
+A designated member device can explicitly bind an ingress-only Unix socket for one configured HTTPS
+hostname and workspace. A supervised named Cloudflare Tunnel forwards to that socket. The public
+listener checks the raw host, method and path, accepts a single connector-supplied client address,
+and bounds request volume, concurrency, size and duration before serving forms. Cloudflare terminates
+browser HTTPS. The native listener uses the local store and sends no request to KRNL OS's hosted
+application. H3 owns activation and withdrawal of the enrolled home profile.
+
+## 2026-11-21 · Member-device form links (KOB-187)
+
+The native ingress serves the existing form controller at the exact single-token path, keyed by the
+ingress address and scoped to the configured workspace on every lookup and write. The current
+single-device build adds the configured HTTPS URL to its authorised Forms list while the home profile
+is attached. Hosted links and the native app's unconfigured loopback links retain their existing
+behaviour. A14 adds device-local publication ownership for synced profiles. Moving publication to
+another device requires republishing with a new token.
+
 ## 21 Nov 2026: the desktop links and imports with a GitHub user token
 
 Decided in KOB-187, plan G2. The owner or admin uses their local GitHub user credential to list
