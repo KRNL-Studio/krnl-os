@@ -22,7 +22,7 @@ use super::{shown_to, Verified};
 use crate::access::{access, current_members, in_workspace, unique, Feature, Level, Place};
 use crate::functions::branch_name::branch_name;
 use crate::functions::chat::{post_message, Kind, PostArgs};
-use crate::functions::claims::{assert_may_move, CLAIM_LAPSE_MS};
+use crate::functions::claims::{assert_may_move, holds, CLAIM_LAPSE_MS};
 use crate::functions::folders::channel_within;
 use crate::functions::github::merges_move;
 use crate::functions::inbox::{mark_many_done_for, reopen_many_for};
@@ -335,7 +335,7 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
     )?;
     // A result is the end of the work, so its claim goes (KOB-14).
     if let Some(i) = &issue {
-        let held = i.get("claim").and_then(|c| c.get("memberId")).and_then(Value::as_str) == Some(id(me));
+        let held = i.get("claim").is_some_and(|c| holds(c, me, verified.run.as_deref(), verified.session.as_deref()));
         if kind == Kind::Result && held {
             w.patch(Table::Issues, id(i), fields(json!({ "claim": null })))?;
         }
@@ -435,13 +435,14 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
             // Checked here as well as in update_issue, which sees no change when another session of this
             // agent holds it.
             if let Some(held) = i.get("claim").filter(|c| truthy(Some(c))) {
-                assert_may_move(r, me, held, session_id.as_deref())?;
+                assert_may_move(r, me, held, verified.run.as_deref(), session_id.as_deref())?;
             }
             let take = UpdateIssueArgs {
                 issue_id: issue_id.clone(),
                 assignee_id: Some(Some(id(me).to_owned())),
                 status: Some("in_progress".into()),
                 session_id: session_id.clone(),
+                run_id: verified.run.clone(),
                 ..UpdateIssueArgs::default()
             };
             update_issue(ctx, w, me, &take, false, None)?;
@@ -493,6 +494,7 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
         parent_id,
         close_with_open_children: Some(close_with_open_children),
         session_id,
+        run_id: verified.run.clone(),
     };
     update_issue(ctx, w, me, &change, false, None)?;
     if let Some(beside) = after.as_ref().or(before.as_ref()) {

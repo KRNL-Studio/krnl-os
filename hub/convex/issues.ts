@@ -674,6 +674,7 @@ export type UpdateIssueArgs = {
   labels?: string[];
   /** The agent session making the change, so a claim another session holds is kept (KOB-14). */
   sessionId?: Id<'liveSessions'>;
+  runId?: Id<'runs'>;
   /** Makes it a sub-issue of this issue, or with null no one's (KOB-127). */
   parentId?: Id<'issues'> | null;
   /** Closes a parent whose sub-issues are still open. Without it, that is refused. */
@@ -698,7 +699,7 @@ export async function updateIssue(
   if (openQueueJob(issue) && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
     fail('conflict', 'Use Work queue to claim, review or cancel this issue');
   const moves = (a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId);
-  if (moves && issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, a.sessionId);
+  if (moves && issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, a.runId, a.sessionId);
   // Accepted work keeps the scope its reviewer signed off. Canceled work hands the issue back.
   if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');

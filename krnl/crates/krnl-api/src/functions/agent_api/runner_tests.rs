@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::super::tests::{message, Studio, World};
 use crate::access::{foreign_run, held_runs, perms_for, run_starters, seal_to};
 use crate::functions::agent_api::{handle_call, Call};
+use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply, Session};
 use crate::functions::keys::sha256;
 use crate::functions::world::person;
 use crate::functions::{fields, now_ms};
@@ -477,6 +478,46 @@ fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() 
     f.runner("run_update", json!({ "id": run, "tail": "working" }));
     assert_eq!(claim(), json!({ "won": false, "status": "running" }));
     assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
+}
+
+// TS: hub/convex/claims.test.ts:137, 202 (KOB-514).
+#[test]
+fn only_the_run_that_holds_a_claim_can_move_it_or_release_it_with_a_result() {
+    let f = Sealed::new("runner-scoped-claim");
+    let issue = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Check claim identity" }));
+    let key = issue["key"].clone();
+    let run = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Check the claim" }));
+    let held = f.claim(&run);
+    let as_run = |action, args| f.raw(&held.token, action, args, None).unwrap();
+    let as_session = |action, args: Value| {
+        dispatch(
+            &f.w.app,
+            &Dispatch {
+                token_hash: &f.hash,
+                agent: CODEX,
+                action,
+                args: &args,
+                arg_keys: vec![],
+                grant_token_hash: None,
+                session: Some(Session {
+                    cli: "claude".into(),
+                    id: "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f".into(),
+                    cwd: None,
+                }),
+            },
+        )
+    };
+    as_run("issue_update", json!({ "id": key, "claim": true }));
+    assert!(matches!(as_session("issue_update", json!({ "id": key, "claim": true })),
+        Reply::Refused { code, .. } if code == "conflict"));
+    refusal(f.w.call(&f.hash, CODEX, "issue_update", json!({ "id": key, "status": "done" })), "conflict", None);
+    assert_eq!(as_run("issue_update", json!({ "id": key, "status": "in_review" }))["status"], "in_review");
+    let result = json!({ "text": "Work is done.", "kind": "result", "issue": key });
+    assert!(matches!(as_session("post", result.clone()), Reply::Result(_)));
+    let claim = || f.w.app.store.read(|r| r.get(Table::Issues, issue["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(claim()["claim"]["runId"], run);
+    as_run("post", result);
+    assert!(claim().get("claim").is_none());
 }
 
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and

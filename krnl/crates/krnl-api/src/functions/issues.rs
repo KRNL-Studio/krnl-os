@@ -1623,6 +1623,8 @@ pub(crate) struct UpdateIssueArgs {
     /// arguments never do.
     #[serde(skip)]
     pub(crate) session_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) run_id: Option<String>,
 }
 
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -1700,7 +1702,7 @@ pub(crate) fn update_issue_told(
     // A live claim lets only its holder or a person move the issue. TS: hub/convex/issues.ts:701
     if new_status.is_some() || reassigns {
         if let Some(claim) = issue.get("claim").filter(|c| truthy(Some(*c))) {
-            crate::functions::claims::assert_may_move(w, me, claim, a.session_id.as_deref())?;
+            crate::functions::claims::assert_may_move(w, me, claim, a.run_id.as_deref(), a.session_id.as_deref())?;
         }
     }
     let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title"))

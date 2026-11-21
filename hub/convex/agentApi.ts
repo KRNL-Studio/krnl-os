@@ -44,7 +44,7 @@ import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
-import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
+import { assertMayMoveClaimed, claimHolder, claimLapsesAt, holdsClaim } from './lib/claims';
 import { live, mayPush } from './lib/sessionRoute';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { acceptProposalsFor, connectedRepo, dismissProposalsFor, dismissStrayFor, forProjectFor, linksOf, proposalsFor, setAutomationFor, setNoRepositoryFor, unlinkRepoFor } from './github';
@@ -857,7 +857,7 @@ async function updateMany(ctx: Ctx, me: Doc<'members'>, a: Args) {
   const fields = Object.values(change).some((x) => x !== undefined);
   if (!fields && !comment) fail('bad_request', 'Choose what to change: status, priority, assignee, due, add_labels, remove_labels or comment');
   const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
-  const r = fields && found.length ? await updateManyFor(ctx, me, { issueIds: found.map((i) => i._id), ...change, ...(sessionId ? { sessionId } : {}) }) : { updated: 0, skipped: [], undo: [] };
+  const r = fields && found.length ? await updateManyFor(ctx, me, { issueIds: found.map((i) => i._id), ...change, sessionId, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined }) : { updated: 0, skipped: [], undo: [] };
   const refused = new Set(r.skipped.map((x) => x.issueId));
   if (comment) {
     const body = await linkMentions(ctx, me, comment);
@@ -1519,7 +1519,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
     const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined });
     // A result is the end of the work, so its claim goes (KOB-14).
-    if (kind === 'result' && issue?.claim?.memberId === me._id) await ctx.db.patch('issues', issue._id, { claim: undefined });
+    if (kind === 'result' && issue?.claim && holdsClaim(issue.claim, me, a[VERIFIED_RUN] as Id<'runs'> | undefined, a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined)) await ctx.db.patch('issues', issue._id, { claim: undefined });
     // Say who it missed, so the agent can ask someone who can see the channel instead.
     return {
       id,
@@ -1834,6 +1834,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const before = beforeRef ? await issueFor(ctx, me, beforeRef) : undefined;
     if (after && before) fail('bad_request', 'Give after or before, not both');
     const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
@@ -1852,9 +1853,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
         }
         // Checked here as well as in updateIssue, which sees no change when another session of this agent holds it.
-        if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, sessionId);
-        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', sessionId });
-        const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
+        if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, runId, sessionId);
+        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', runId, sessionId });
         await ctx.db.patch('issues', i._id, {
           claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), ...(runId ? { runId } : {}), at: Date.now() },
         });
@@ -1875,7 +1875,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
       labels,
-      sessionId,
+      runId, sessionId,
     });
     const beside = after ?? before;
     if (beside) {
@@ -1922,7 +1922,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!Array.isArray(a.undo) || !a.undo.length) fail('bad_request', 'undo must be the undo list a bulk issue_update returned');
     fewer('undo', a.undo, BULK_MAX);
     const items = a.undo.map((x) => undoItemOf(ctx, x));
-    const r = await undoManyFor(ctx, me, items);
+    const r = await undoManyFor(ctx, me, items, { runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined });
     const skipped = [];
     for (const x of r.skipped) {
       const issue = await ctx.db.get('issues', x.issueId);

@@ -57,13 +57,11 @@ pub(crate) fn lapses_at(r: &Read, claim: &Value) -> AppResult<f64> {
     Ok(heard + CLAIM_LAPSE_MS)
 }
 
-/// Whether the caller is the claim's holder. A call that says no session (a run, or an older kit) is
-/// not told apart. TS: lib/claims.ts:44 holdsClaim
-pub(crate) fn holds(claim: &Value, me: &Doc, session_id: Option<&str>) -> bool {
+/// Whether the caller has the same verified identity as the holder, including a run or session if present.
+/// TS: lib/claims.ts:44 holdsClaim
+pub(crate) fn holds(claim: &Value, me: &Doc, run_id: Option<&str>, session_id: Option<&str>) -> bool {
     let mine = claim.get("memberId").and_then(Value::as_str) == me.get("_id").and_then(Value::as_str);
-    let theirs = text(claim, "sessionId");
-    let session_id = session_id.filter(|s| !s.is_empty());
-    mine && (theirs.is_none() || session_id.is_none() || theirs == session_id)
+    mine && text(claim, "runId") == run_id && text(claim, "sessionId") == session_id
 }
 
 /// Who holds the claim, as a person reads it: the agent, and its session's handle when it has one.
@@ -88,8 +86,14 @@ pub(crate) fn holder(r: &Read, claim: &Value) -> AppResult<(String, Option<Strin
 
 /// Refuse anyone but the holder or a person while the claim is live, naming the holder and when it
 /// lapses. TS: lib/claims.ts:56 assertMayMoveClaimed
-pub(crate) fn assert_may_move(r: &Read, me: &Doc, claim: &Value, session_id: Option<&str>) -> AppResult<()> {
-    if me.get("kind").and_then(Value::as_str) == Some("human") || holds(claim, me, session_id) {
+pub(crate) fn assert_may_move(
+    r: &Read,
+    me: &Doc,
+    claim: &Value,
+    run_id: Option<&str>,
+    session_id: Option<&str>,
+) -> AppResult<()> {
+    if me.get("kind").and_then(Value::as_str) == Some("human") || holds(claim, me, run_id, session_id) {
         return Ok(());
     }
     let lapses_at = lapses_at(r, claim)?;
@@ -121,7 +125,7 @@ mod tests {
 
     fn refusal(w: &World, me: &str, claim: Value, session: Option<&str>) -> Option<String> {
         let me = w.app.store.read(|r| r.get(Table::Members, me)).unwrap().unwrap();
-        match w.app.store.read(|r| Ok(assert_may_move(r, &me, &claim, session))).unwrap() {
+        match w.app.store.read(|r| Ok(assert_may_move(r, &me, &claim, None, session))).unwrap() {
             Ok(()) => None,
             Err(AppError::App { code, message, .. }) => {
                 assert_eq!(code, "conflict");
@@ -149,7 +153,7 @@ mod tests {
 
         assert_eq!(refusal(&w, &s.owner, claim.clone(), None), None, "a person");
         assert_eq!(refusal(&w, &holder, claim.clone(), Some(&session)), None, "its own session");
-        assert_eq!(refusal(&w, &holder, claim.clone(), None), None, "a call that names no session");
+        assert!(refusal(&w, &holder, claim.clone(), None).is_some(), "a call that names no session");
         let theirs = refusal(&w, &other, claim.clone(), None).unwrap();
         assert!(
             theirs.starts_with("codex@rog (session brisk-otter) holds this issue. Until the claim lapses at "),

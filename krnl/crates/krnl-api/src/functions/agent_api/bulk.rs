@@ -116,6 +116,7 @@ pub(super) fn update_many(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &V
         remove_labels: labels("remove_labels")?,
         runs: None,
         session_id: verified.session.clone(),
+        run_id: verified.run.clone(),
     };
     let fields = change.status.is_some()
         || change.priority.is_some()
@@ -207,7 +208,7 @@ fn undo_item_of(x: &Value) -> AppResult<UndoItem> {
 /// Put back what a bulk issue_update changed, from the undo list it returned (KOB-148). An issue changed since is
 /// kept as it is, and counted.
 // TS: hub/convex/agentApi.ts:1921 (issue_undo)
-pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     let list = match a.get("undo") {
         Some(Value::Array(list)) if !list.is_empty() => list,
@@ -215,7 +216,7 @@ pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
     };
     fewer("undo", list.len(), BULK_MAX)?;
     let items = list.iter().map(undo_item_of).collect::<AppResult<Vec<_>>>()?;
-    let done = undo_many_for(ctx, w, me, &items)?;
+    let done = undo_many_for(ctx, w, me, &items, verified)?;
     let ac = access(ctx, r, me);
     let mut skipped = Vec::new();
     for x in &done.skipped {

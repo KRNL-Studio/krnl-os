@@ -137,6 +137,8 @@ test('a claim lapses 30 minutes after its holder was last heard from, and every 
 test('posting a result for the issue releases its claim', async () => {
   const w = await world();
   await w.claude('issue_update', { id: w.id, claim: true });
+  await w.as('claude-code@rog', B)('post', { text: 'Other work is done.', kind: 'result', issue: w.id });
+  expect((await w.read())!.claim).toMatchObject({ session: '7f3a' });
   await w.claude('post', { text: 'Importer is idempotent now. PR #12.', kind: 'result', issue: w.id });
   expect((await w.read())!.claim).toBeUndefined();
   await w.codex('issue_update', { id: w.id, status: 'in_review' });
@@ -217,6 +219,12 @@ test('a claim made by a run lasts while its runner reports on it, and lapses whe
   };
   await asRun('issue_update', { id: w.id, claim: true });
   expect((await w.t.run(async (ctx: any) => ctx.db.get('issues', w.issueId))).claim).toMatchObject({ runId });
+
+  const session = w.as('codex@rog', B);
+  await expect(session('issue_update', { id: w.id, claim: true })).rejects.toThrow(/codex@rog holds this issue/);
+  await expect(w.codex('issue_update', { id: w.id, status: 'done' })).rejects.toThrow(/codex@rog holds this issue/);
+  await asRun('issue_update', { id: w.id, status: 'in_review' });
+  expect((await w.read())!.issue.status).toBe('in_review');
 
   // The runner's word about the run keeps the claim; the agent's own calls elsewhere do not.
   w.later(25);

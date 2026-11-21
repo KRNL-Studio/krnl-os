@@ -92,7 +92,7 @@ export const update = mutation({
   handler: async (ctx, { workspaceId, ...args }) => await updateManyFor(ctx, await requireMember(ctx, workspaceId), args),
 });
 
-export type BulkUpdate = Pick<UpdateIssueArgs, 'status' | 'priority' | 'assigneeId' | 'dueDate' | 'sessionId'> & {
+export type BulkUpdate = Pick<UpdateIssueArgs, 'status' | 'priority' | 'assigneeId' | 'dueDate' | 'runId' | 'sessionId'> & {
   issueIds: Id<'issues'>[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -116,7 +116,7 @@ export async function updateManyFor(ctx: MutationCtx, me: Doc<'members'>, { runs
 async function changeIssues(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  { addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>,
+  { addLabels, removeLabels, runId, sessionId, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>,
   ids: Id<'issues'>[],
   told: Told,
 ) {
@@ -129,7 +129,7 @@ async function changeIssues(
   for (const id of ids) if ((await ctx.db.get('issues', id))?.children) parents.add(id);
   for (const issueId of [...ids.filter((id) => !parents.has(id)), ...parents]) {
     const was = await ctx.db.get('issues', issueId);
-    const change: UpdateIssueArgs = { ...set };
+    const change: UpdateIssueArgs = { ...set, runId, sessionId };
     if (was && (addLabels?.length || off.size))
       change.labels = [...was.labels, ...(addLabels ?? [])].filter((l) => !off.has(l.trim().toLowerCase()));
     try {
@@ -146,7 +146,7 @@ async function changeIssues(
   return { updated: undo.length, skipped, undo };
 }
 
-function nothingToChange({ addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>) {
+function nothingToChange({ addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds' | 'runId' | 'sessionId'>) {
   if (Object.values(set).every((x) => x === undefined) && !addLabels?.length && !removeLabels?.length)
     fail('bad_request', 'Choose what to change');
 }
@@ -166,16 +166,16 @@ export const undo = mutation({
   handler: async (ctx, { workspaceId, items }) => await undoManyFor(ctx, await requireMember(ctx, workspaceId), items),
 });
 
-export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[]) {
+export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], caller?: Pick<UpdateIssueArgs, 'runId' | 'sessionId'>) {
   if (items.length > BULK_MAX) fail('bad_request', `Undo at most ${BULK_MAX} issues at once, not ${items.length}`);
   const told: Told = { assigned: [], done: [] };
-  const result = await restoreIssues(ctx, me, items, told);
+  const result = await restoreIssues(ctx, me, items, told, caller);
   // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
   await tellAll(ctx, me, told, false);
   return result;
 }
 
-async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], told: Told) {
+async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], told: Told, caller?: Pick<UpdateIssueArgs, 'runId' | 'sessionId'>) {
   const skipped: Skip[] = [];
   let restored = 0;
   let kept = 0;
@@ -197,7 +197,7 @@ async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoIt
     const back: UpdateIssueArgs = Object.fromEntries(changed.map((f) => [f, before[f]]));
     if (!Object.keys(back).length) continue;
     try {
-      await updateIssue(ctx, me, issueId, back, false, told);
+      await updateIssue(ctx, me, issueId, { ...back, ...caller }, false, told);
       restored++;
     } catch (e) {
       skipped.push({ issueId, reason: reason(e) });
