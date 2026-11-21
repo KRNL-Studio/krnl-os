@@ -598,6 +598,15 @@ impl Connection {
             Ok((value, deps)) => {
                 self.watches[i].failures = 0;
                 self.watches[i].retry_at = None;
+                // A broadcast on an already joined topic may have reached only other watches.
+                let watch = &self.watches[i];
+                let catch_up = deps.iter().any(|dep| {
+                    self.topics.get(&dep.topic).is_some_and(|topic| topic.joined.is_some())
+                        && dep.tables.iter().any(|table| {
+                            !watch.deps.iter().any(|old| old.topic == dep.topic && old.tables.contains(table))
+                        })
+                });
+                self.watches[i].again |= catch_up;
                 self.track(&deps, true).await;
                 let old = std::mem::replace(&mut self.watches[i].deps, deps);
                 self.track(&old, false).await;
@@ -731,6 +740,49 @@ mod tests {
         assert!(topic.acknowledged(Some(6), true, now));
         assert_eq!(topic.deadline, None);
         assert_eq!(topic.failures, 0);
+    }
+
+    // TS: hub/tests/atlas-live.test.ts (a second watch catches up after its first read).
+    #[tokio::test]
+    async fn a_second_watch_catches_up_on_a_topic_that_is_already_joined() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (say, _) = mpsc::unbounded_channel();
+        let dep = Dep { topic: "watched".into(), tables: vec!["runs".into()] };
+        let watch = |deps| Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps,
+            running: true,
+            again: false,
+            failures: 0,
+            retry_at: None,
+            asking: None,
+        };
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(true)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            url: String::new(),
+            pass: None,
+            say,
+            watches: vec![watch(vec![dep.clone()]), watch(Vec::new())],
+            topics: HashMap::from([("watched".into(), Topic { watches: 1, joined: Some(1), ..Topic::default() })]),
+            ws: None,
+            r#ref: 1,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: None,
+        };
+        conn.on_frame(r#"{"topic":"realtime:watched","event":"broadcast","payload":{"event":"changed","payload":{"tables":["runs"]}}}"#);
+        assert!(conn.watches[0].again);
+        assert!(!conn.watches[1].again);
+        conn.answered(1, Ok((json!(1), vec![dep.clone()]))).await;
+        assert!(conn.watches[1].running);
+        conn.watches[1].asking.take().unwrap().abort();
+        conn.answered(1, Ok((json!(2), vec![dep]))).await;
+        assert!(!conn.watches[1].running);
+        assert_eq!(conn.topics["watched"].watches, 2);
     }
 
     // TS: hub/tests/atlas-live.test.ts (a channel error rejoins while the socket stays open).

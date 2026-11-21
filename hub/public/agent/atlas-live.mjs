@@ -259,9 +259,14 @@ export async function live(cfg, log = () => {}) {
               clearTimeout(retry);
               retry = null;
               if (stopped || closed) break;
-              track(r.deps ?? [], +1);
+              const next = r.deps ?? [];
+              // A broadcast on an already joined topic may have reached only other watches.
+              if (next.some((d) => topics.get(d.topic)?.joined != null
+                && d.tables.some((table) => !deps.some((old) => old.topic === d.topic && old.tables.includes(table)))))
+                again = true;
+              track(next, +1);
               track(deps, -1);
-              deps = r.deps ?? [];
+              deps = next;
               if (!stopped) onUpdate(r.value);
             } catch (e) {
               onError(e);

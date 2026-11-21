@@ -252,3 +252,40 @@ test.each(['phx_error', 'phx_close'])('a channel %s rejoins while the socket sta
     link.close();
   }
 });
+
+test('a second watch catches up when its first read predates a broadcast on an already joined topic', async () => {
+  const { sent, socket } = fakeSocket();
+  const topic = 'atlas-wW1-abc';
+  let value = 1;
+  let release: (() => void) | undefined;
+  const read = { a: 0, b: 0 };
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/config')) return Response.json({ realtime: { url: 'https://rt.test', key: 'k' } });
+    if (url.endsWith('/api/realtime-token')) return Response.json({ pass: { token: 'pass', expiresAt: Date.now() + 600_000 } });
+    const watch = JSON.parse(String(init!.body)).calls[0].args.watch as keyof typeof read;
+    const snapshot = value;
+    if (++read[watch] === 1 && watch === 'b') await new Promise<void>((resolve) => { release = resolve; });
+    return Response.json({ results: [{ status: 'success', value: snapshot, deps: [{ topic, tables: ['runs'] }] }] });
+  });
+  const { live } = await import('../public/agent/atlas-live.mjs');
+  const link = (await live({ url: 'https://hub.test', key: 'k' }))!;
+  try {
+    socket().readyState = 1;
+    await socket().onopen!();
+    await new Promise((resolve) => link.watch('agentLive:runnerWatch', { watch: 'a' }, resolve));
+    const joins = () => sent.filter((m) => m.event === 'phx_join');
+    const join = joins()[0];
+    const frame = (message: object) => socket().onmessage!({ data: JSON.stringify({ topic: join.topic, ...message }) });
+    frame({ event: 'phx_reply', ref: join.ref, payload: { status: 'ok' } });
+    const seen: unknown[] = [];
+    link.watch('agentLive:runnerWatch', { watch: 'b' }, (result: unknown) => seen.push(result));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    value = 2;
+    frame({ event: 'broadcast', payload: { event: 'changed', payload: { tables: ['runs'] } } });
+    release!();
+    await vi.waitFor(() => expect(seen).toEqual([1, 2]));
+    expect(joins()).toHaveLength(1);
+  } finally {
+    link.close();
+  }
+});
