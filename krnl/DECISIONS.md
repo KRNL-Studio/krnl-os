@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: open work queue jobs keep their exported state
+
+The KOB-187 move-in decision preserves queued, working and in-review jobs. A native import holds
+these fields under `issues.workQueue` (`krnl/crates/krnl-import/src/lib.rs`). The core checks the
+issue and reviewer's workspace before restoring the job through the issue's change log at startup
+and every five minutes (`krnl/crates/krnl-api/src/functions/work_queue_move_in.rs`).
+
+Moving a job in launches no work. A job left working stays working, where its worker can report
+back or a person can use Recover, as on the hosted app (`hub/convex/workQueue.ts`). A different job
+set on the device takes precedence and the imported copy stays aside. The hosted app has no
+move-in.
+
 ## 21 Nov 2026: Purging a page preserves existing file access
 
 Decided in KOB-431 and KOB-501 for both backends. A surviving page in the same workspace can
