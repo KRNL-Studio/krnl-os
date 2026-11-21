@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: board JSON keeps the core's number and text limits (m-js-values)
+
+Keep the current desktop behaviour for v0.1.0. Revisit an individual case when a supported
+client or saved board depends on it.
+
+The hosted board and agent code uses JavaScript numbers and UTF-16. The core's JSON parser
+refuses a lone surrogate escape or a number outside the supported range
+(`board_ops.rs`, `parse_board_json`). Board output already uses JavaScript-style number
+rendering, including zero and rounding to a double (`Node::json`).
+The core's 40-unit diagnostic truncation stops at a whole character (`agent_boards.rs`,
+`shown`, and `js.rs`, `js_slice`). Resize undo spreads a string into Unicode characters
+(`board_ops.rs`, `assign`), where the hosted spread uses UTF-16 units.
+Field handling keeps the existing own-property checks and board ID rules. The base64 decoder
+for a stored board image digest can accept partial padding that hosted `atob` refuses
+(`agent_api/boards.rs`, `digest_hex`).
+
 ## 21 Nov 2026: relation settings compare by key and value (KOB-430)
 
 Keep the core's sorted JSON maps. Reordering keys in a relation setting preserves its target,
