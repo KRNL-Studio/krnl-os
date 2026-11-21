@@ -313,42 +313,47 @@ fn runs_keep_the_response_shape_and_limit_each_status_before_the_final_thirty() 
     let s = w.studio("KRNL");
     let key = agents(&w, &s);
     let runner = w.member(&s, RUNNER);
-    let parent = start(&w, &runner, json!({}));
+    let run = start(&w, &runner, json!({}));
     assert_eq!(
         w.ok(&key, BOT, "runs", json!({ "to": RUNNER })),
         json!([
-            { "id": parent, "to": RUNNER, "status": "queued" }
+            { "id": run, "to": RUNNER, "status": "queued" }
         ])
     );
     w.patch(
         Table::Runs,
-        &parent,
+        &run,
         json!({ "status": "done", "device": "test", "exit": 0,
-        "startedAt": 1_793_892_337_880_i64, "depth": 2, "requestedBy": s.owner, "parentRunId": parent,
+        "startedAt": 1_793_892_337_880_i64, "depth": 2, "requestedBy": s.owner, "parentRunId": run,
         "tail": format!("{}{}", "discard".repeat(100), "é".repeat(500)) }),
     );
+    // TS: hub/convex/lib/access.ts, runLineage refuses a chain that never reaches a root.
+    assert_eq!(w.ok(&key, BOT, "runs", json!({ "to": RUNNER, "status": "done" })), json!([]));
+    let bot = w.member(&s, BOT);
+    let parent = start(&w, &bot, json!({}));
+    w.patch(Table::Runs, &parent, json!({ "status": "done" }));
+    w.patch(Table::Runs, &run, json!({ "parentRunId": parent }));
     assert_eq!(
         w.ok(&key, BOT, "runs", json!({ "to": RUNNER, "status": "done" })),
         json!([
-            { "id": parent, "to": RUNNER, "status": "done", "device": "test", "exit": 0,
+            { "id": run, "to": RUNNER, "status": "done", "device": "test", "exit": 0,
               "started": "2026-11-05T15:25:37.880Z", "handOff": "2 of 3", "by": "Rohit", "fromRun": parent,
               "tail": "é".repeat(500) }
         ])
     );
-    w.patch(Table::Runs, &parent, json!({ "startedAt": 0, "depth": 0, "tail": "" }));
+    w.patch(Table::Runs, &run, json!({ "startedAt": 0, "depth": 0, "tail": "" }));
     let zero = w.ok(&key, BOT, "runs", json!({ "to": RUNNER }));
     assert_eq!(zero[0]["started"], 0);
     assert_eq!(zero[0]["tail"], "");
     assert!(zero[0].get("handOff").is_none());
     for status in ["queued", "running", "done", "failed", "cancelled"] {
-        w.patch(Table::Runs, &parent, json!({ "status": status }));
+        w.patch(Table::Runs, &run, json!({ "status": status }));
         let found = w.ok(&key, BOT, "runs", json!({ "to": RUNNER, "status": status }));
         assert_eq!(found.as_array().unwrap().len(), 1);
         assert_eq!(found[0]["status"], status);
     }
-    w.patch(Table::Runs, &parent, json!({ "status": "done" }));
+    w.patch(Table::Runs, &run, json!({ "status": "done" }));
 
-    let bot = w.member(&s, BOT);
     let (queued, done) = w
         .app
         .store
@@ -377,7 +382,7 @@ fn runs_keep_the_response_shape_and_limit_each_status_before_the_final_thirty() 
     );
     let expected = done.iter().rev().take(20).chain(queued.iter().rev().take(10)).cloned().collect::<Vec<_>>();
     assert_eq!(ids(w.ok(&key, BOT, "runs", json!({ "to": BOT }))), expected);
-    assert_eq!(ids(w.ok(&key, BOT, "runs", json!({ "to": RUNNER }))), vec![parent]);
+    assert_eq!(ids(w.ok(&key, BOT, "runs", json!({ "to": RUNNER }))), vec![run]);
 }
 
 #[test]
