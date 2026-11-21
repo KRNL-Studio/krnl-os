@@ -44,7 +44,7 @@ export function NewBoardDialog({
                 aria-label={c.name}
                 aria-describedby={`new-board-${c.id}`}
                 onClick={() => void pick(c.template)}
-                className="group block w-full rounded-xl bg-card p-3 text-left shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-60"
+                className="group block h-full w-full rounded-xl bg-card p-3 text-left shadow-raised transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-60"
               >
                 <div aria-hidden>
                   <BoardThumbnail cards={c.template ? templatePreview(c.template) : []} className="mb-3 h-28" />

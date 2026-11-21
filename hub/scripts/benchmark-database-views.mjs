@@ -91,7 +91,8 @@ try {
       return false;
     }, selector);
   };
-  await page.route('http://atlas-views-benchmark.test/**', async (route) => {
+  // A .localhost name is a secure context, so the app has crypto.randomUUID (every write's id).
+  await page.route('http://atlas-views-benchmark.localhost/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/rpc') {
       const { calls } = route.request().postDataJSON();
@@ -130,7 +131,7 @@ try {
       await route.fulfill({ status: 404, body: 'Not found' });
     }
   });
-  await page.goto('http://atlas-views-benchmark.test/');
+  await page.goto('http://atlas-views-benchmark.localhost/');
   await page.locator('.db-timeline-bar').first().waitFor({ timeout: 30000 });
   // Warm both renderer trees and their query caches once before measuring navigation.
   await page.evaluate(() => window.benchmark.show('doc'));
@@ -312,6 +313,9 @@ try {
   await page.evaluate(() => window.benchmark.show('doc'));
   await tableReady('.db-linked-view .db-grid-canvas');
   const embeddedGrid = page.locator('.db-linked-view .db-grid').first();
+  // The first arrow key wakes the grid on its first cell; the next one moves.
+  await embeddedGrid.press('ArrowDown');
+  await page.waitForFunction(() => document.querySelector('.db-linked-view [data-cell="0:0"]'));
   await embeddedGrid.press('ArrowDown');
   await page.waitForFunction(() => document.querySelector('.db-linked-view [data-cell="1:0"]'));
   await embeddedGrid.press('Control+Enter');
@@ -394,8 +398,10 @@ try {
   await page.getByRole('button', { name: 'Database actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByRole('button', { name: 'Add sort', exact: true }).click();
-  await page.getByLabel('Sort 1 property', { exact: true }).selectOption('amount');
-  await page.getByLabel('Sort 1 direction', { exact: true }).selectOption('desc');
+  // The sort's property is a menu and its direction two buttons (selectOption works on a native select only).
+  await page.getByLabel('Sort 1 property', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Amount', exact: true }).click();
+  await page.getByRole('group', { name: 'Sort 1 direction', exact: true }).getByRole('button', { name: 'High to low' }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('[data-cell="0:0"]')?.textContent?.includes('Lead 09999'));
@@ -521,7 +527,8 @@ try {
   await firstCombined.locator(`[role="gridcell"][id$="-${combinedRows.ids[1]}-title"]`).waitFor();
   await firstCombined.getByRole('button', { name: 'Database actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
-  await page.getByLabel('Sort 1 property', { exact: true }).selectOption('count');
+  await page.getByLabel('Sort 1 property', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Count', exact: true }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('.db-linked-view')?.textContent.includes('Combined child'));

@@ -41,7 +41,7 @@ export function BoardThumbnail({
             stroke="var(--border)"
             strokeWidth="3"
           />
-          <text x={card.x + 18} y={card.y + 36} fill="var(--foreground)" fontSize="22" fontWeight="600">
+          <text x={card.x + 18} y={card.y + 36} fill="var(--foreground)" fontSize="20" fontWeight="600">
             {card.label}
           </text>
         </g>

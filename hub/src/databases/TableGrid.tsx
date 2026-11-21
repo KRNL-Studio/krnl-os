@@ -9,11 +9,13 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Avatar } from '@/shell/Avatar';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
 import { gridLabels } from './gridLabels';
-import { presentValue } from './presentation';
+import { presentValue, totalLabel, type CellMember } from './presentation';
 import {
   COLUMN_WIDTH,
   NAME_COLUMN_WIDTH,
@@ -60,7 +62,7 @@ type Props = {
   config: ViewConfig;
   metadata: ViewResult;
   editable: boolean;
-  members: { id: string; name: string }[];
+  members: CellMember[];
   loading: boolean;
   hasMore: boolean;
   loadMore: () => void;
@@ -593,7 +595,6 @@ export function TableGrid({
             databaseId={databaseId}
             cellPrefix={cellPrefix}
             scroll={scroll}
-            hasTotals={hasTotals}
             rows={rows}
             layout={layout}
             properties={properties}
@@ -624,7 +625,7 @@ export function TableGrid({
               {visibleColumns.map((i) => (
                 <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
                   {config.totals?.[properties[i].id]
-                    ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
+                    ? `${totalLabel(config.totals[properties[i].id])}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
                     : ''}
                 </div>
               ))}
@@ -638,7 +639,8 @@ export function TableGrid({
   );
 }
 
-function GroupChips({
+/** One chip per group: its value and count. A click folds the group away or brings it back. */
+export function GroupChips({
   metadata,
   group,
   collapsed,
@@ -672,7 +674,11 @@ function GroupChips({
               })
             }
           >
-            <span aria-hidden>{collapsed.has(key) ? '▸' : '▾'}</span>
+            {collapsed.has(key) ? (
+              <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+            ) : (
+              <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+            )}
             <Badge tone={tone} variant="outline" dot={false} className="max-w-48 truncate">
               {groupLabel(g.value, group) || 'Empty'}
             </Badge>
@@ -724,7 +730,7 @@ export function RowsFooter({
 
 /**
  * Phone table: each row becomes a card. The status pill comes first, then the title, then up to three
- * more fields. Person values show names, as they do in the table.
+ * more fields. People show their avatar and name, as they do in the table.
  */
 function CardList({
   rows,
@@ -740,7 +746,7 @@ function CardList({
 }: {
   rows: DatabaseRow[];
   properties: Property[];
-  members: { id: string; name: string }[];
+  members: CellMember[];
   offset: number;
   open: (row: DatabaseRow) => void;
   hasMore: boolean;
@@ -759,7 +765,12 @@ function CardList({
         {rows.map((row, index) => {
           const statusValue = status ? row.values[status.id] : undefined;
           return (
-            <li key={row._id} className="db-card-row" data-select-row style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+            <li
+              key={row._id}
+              className="db-card-row"
+              data-select-row
+              style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}
+            >
               {ticks && !row.contextOnly && (
                 <SelectCheck
                   name={(title && displayValue(row.values[title.id])) || 'Untitled'}
@@ -787,7 +798,22 @@ function CardList({
                         <div key={p.id} className="db-card-field">
                           <dt>{p.name}</dt>
                           <dd>
-                            {pills && (Array.isArray(value) || typeof value === 'string') ? (
+                            {p.type === 'person' && (Array.isArray(value) || typeof value === 'string') ? (
+                              (Array.isArray(value) ? value : [value]).map((id) => {
+                                const member = members.find((m) => m.id === id);
+                                return (
+                                  <span key={id} className="mr-2 inline-flex max-w-full min-w-0 items-center gap-1.5">
+                                    <Avatar
+                                      name={member?.name ?? 'Member'}
+                                      url={member?.url}
+                                      agent={member?.agent}
+                                      size={18}
+                                    />
+                                    <span className="truncate">{member?.name ?? 'Member'}</span>
+                                  </span>
+                                );
+                              })
+                            ) : pills && (Array.isArray(value) || typeof value === 'string') ? (
                               (Array.isArray(value) ? value : [value]).map((id) => (
                                 <Badge
                                   key={id}

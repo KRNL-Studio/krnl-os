@@ -1,8 +1,9 @@
-import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Cell } from './Cell';
 import { Link, useNavigate } from 'react-router';
 import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
-import { optionHex } from './optionTone';
+import { optionSwatch, TONE_TOKENS, type CellMember, type OptionTone } from './presentation';
+import { hueOf } from '@/lib/identity';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -15,6 +16,7 @@ import {
   TITLE_RESERVED,
   TREE_CONTROL_WIDTH,
   TREE_INDENT,
+  canvasHeight,
   rowAt,
   rowBand,
   titleControls,
@@ -29,7 +31,6 @@ type Props = {
   toggleItem: (id: string) => void;
   cellPrefix: string;
   scroll: RefObject<HTMLDivElement | null>;
-  hasTotals: boolean;
   rows: DatabaseRow[];
   /** Row tops and heights, and each title's lines, from the same pass that sized the virtual list. */
   layout: RowLayout;
@@ -41,7 +42,7 @@ type Props = {
   visibleColumns: number[];
   end: Coordinate;
   range: { top: number; bottom: number; left: number; right: number };
-  members: { id: string; name: string }[];
+  members: CellMember[];
   editable: boolean;
   newRowId?: string;
   onLeaveNewRow?: () => void;
@@ -70,46 +71,130 @@ function fitText(context: CanvasRenderingContext2D, text: string, max: number) {
   return text.slice(0, lo) + '…';
 }
 
+/** Where a cell's value starts and ends: the cell's own padding, as `.db-grid-cell` pads the cell above it. */
+const CELL_PADDING = 10;
+/** People in a cell: an 18 pixel avatar, 6 pixels, the name, and 12 pixels before the next one (Cell.tsx). */
+const AVATAR_SIZE = 18;
+
+type Tone = { fill: string; text: string; dot: boolean };
+
 /**
- * A select or status option as a pill. Status options lead with a dot; multi-select tags are outlined.
- * The colour is the option's own; the label keeps the text colour so it reads in both themes.
+ * A select, status or multi-select option, as Badge draws it: 20 pixels tall, 12 pixel medium text in the tone's
+ * colour on its fill, led by a dot unless the tone is neutral. Returns the width it took.
  */
 function drawPill(
   context: CanvasRenderingContext2D,
   x: number,
-  y: number,
+  cy: number,
   label: string,
-  color: string,
-  foreground: string,
-  { dot = false, outline = false, alpha = 1, max }: { dot?: boolean; outline?: boolean; alpha?: number; max: number },
+  tone: Tone,
+  { alpha = 1, max, font }: { alpha?: number; max: number; font: string },
 ) {
-  const lead = dot ? 12 : 0;
-  const shown = fitText(context, label, Math.max(0, max - 14 - lead));
-  const width = Math.min(max, context.measureText(shown).width + 14 + lead);
   context.save();
-  context.beginPath();
-  context.roundRect(x, y, width, PILL_HEIGHT, PILL_HEIGHT / 2);
-  if (outline) {
-    context.globalAlpha = alpha * 0.55;
-    context.strokeStyle = color;
-    context.lineWidth = 1;
-    context.stroke();
-  } else {
-    context.globalAlpha = alpha * 0.16;
-    context.fillStyle = color;
-    context.fill();
-  }
+  context.font = font;
+  const lead = tone.dot ? 12 : 0;
+  const shown = fitText(context, label, Math.max(0, max - 16 - lead));
+  const width = Math.min(max, context.measureText(shown).width + 16 + lead);
   context.globalAlpha = alpha;
-  if (dot) {
+  context.beginPath();
+  context.roundRect(x, cy - PILL_HEIGHT / 2, width, PILL_HEIGHT, PILL_HEIGHT / 2);
+  context.fillStyle = tone.fill;
+  context.fill();
+  context.fillStyle = tone.text;
+  if (tone.dot) {
     context.beginPath();
-    context.arc(x + 10, y + PILL_HEIGHT / 2, 3, 0, Math.PI * 2);
-    context.fillStyle = color;
+    context.arc(x + 11, cy, 3, 0, Math.PI * 2);
     context.fill();
   }
-  context.fillStyle = foreground;
-  context.fillText(shown, x + 7 + lead, y + PILL_HEIGHT / 2);
+  context.fillText(shown, x + 8 + lead, cy);
   context.restore();
   return width;
+}
+
+/** A person's initials, as Avatar.tsx takes them. */
+const initials = (name: string) =>
+  name
+    .split(/[\s@._-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0].toUpperCase())
+    .join('');
+
+/** Pictures for avatars, loaded once for every grid. */
+const pictures = new Map<string, HTMLImageElement>();
+
+/**
+ * A person as Avatar.tsx draws them at 18 pixels: their picture, or their initials on their identity tint
+ * (`.id-tint` in index.css). People are round; agents are rounded squares with mono initials.
+ */
+function drawAvatar(
+  context: CanvasRenderingContext2D,
+  x: number,
+  cy: number,
+  member: { name: string; url?: string; agent?: boolean },
+  identity: { idL: string; idC: string; textL: string; tintL: string; tintC: string; sans: string; mono: string },
+  loaded: () => void,
+) {
+  const size = AVATAR_SIZE;
+  const y = cy - size / 2;
+  const shape = (inset: number) => {
+    context.beginPath();
+    if (member.agent) context.roundRect(x + inset, y + inset, size - inset * 2, size - inset * 2, size * 0.3 - inset);
+    else context.arc(x + size / 2, cy, size / 2 - inset, 0, Math.PI * 2);
+  };
+  context.save();
+  let picture: HTMLImageElement | undefined;
+  if (member.url && !member.agent) {
+    picture = pictures.get(member.url);
+    if (!picture) {
+      picture = new Image();
+      picture.src = member.url;
+      pictures.set(member.url, picture);
+    }
+    if (!picture.complete) picture.addEventListener('load', loaded, { once: true });
+  }
+  shape(0);
+  if (picture?.complete && picture.naturalWidth) {
+    context.clip();
+    context.drawImage(picture, x, y, size, size);
+  } else {
+    const h = hueOf(member.name);
+    context.fillStyle = `oklch(${identity.tintL} ${identity.tintC} ${h})`;
+    context.fill();
+    shape(0.5);
+    context.strokeStyle = `oklch(${identity.idL} ${identity.idC} ${h} / 0.3)`;
+    context.lineWidth = 1;
+    context.stroke();
+    context.fillStyle = `oklch(${identity.textL} ${identity.idC} ${h})`;
+    context.font = member.agent ? `500 10px ${identity.mono}` : `600 10px ${identity.sans}`;
+    context.textAlign = 'center';
+    context.fillText(initials(member.name), x + size / 2, cy);
+  }
+  context.restore();
+}
+
+/** Lucide's ChevronRight or ChevronDown at 14 pixels, centred on (cx, cy), as the DOM draws a fold. */
+function drawChevron(context: CanvasRenderingContext2D, cx: number, cy: number, open: boolean, color: string) {
+  const points = open
+    ? [
+        [-3.5, -1.75],
+        [0, 1.75],
+        [3.5, -1.75],
+      ]
+    : [
+        [-1.75, -3.5],
+        [1.75, 0],
+        [-1.75, 3.5],
+      ];
+  context.save();
+  context.strokeStyle = color;
+  context.lineWidth = 1.25;
+  context.lineCap = 'round';
+  context.lineJoin = 'round';
+  context.beginPath();
+  points.forEach(([dx, dy], index) => (index ? context.lineTo(cx + dx, cy + dy) : context.moveTo(cx + dx, cy + dy)));
+  context.stroke();
+  context.restore();
 }
 
 /** A checkbox: a rounded box, filled with ink and ticked in the page colour when on, so the tick shows in both themes. */
@@ -146,31 +231,60 @@ function drawCheck(
 }
 
 export function CanvasRows(props: Props) {
-  const { scroll, rows, properties, widths, frozen, range, end, offset, members, layout, hasTotals } = props;
+  const { scroll, rows, properties, widths, frozen, range, end, offset, members, layout } = props;
   const { tops, heights, lines } = layout;
   const canvas = useRef<HTMLCanvasElement>(null);
   const activeElement = useRef<HTMLDivElement>(null);
   const hovered = useRef<Coordinate | null>(null);
   const repaint = useRef<(() => void) | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0, header: 34 });
+  const [size, setSize] = useState({ width: 0, viewport: 0, header: 34, footer: 0 });
+  const height = canvasHeight(size.viewport, size.header, size.footer, layout.total);
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
+  const byId = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  // A picture that finishes loading paints the grid again (drawAvatar). One function, so it is added once.
+  const pictureLoaded = useCallback(() => repaint.current?.(), []);
   const navigate = useNavigate();
-  useLayoutEffect(() => {
+  // The scroller's size, its sticky header and its totals row (none when the view has no totals). The totals
+  // row comes and goes with the view's settings while the scroller keeps its size, so its arrival is watched too.
+  useEffect(() => {
     const el = scroll.current;
     if (!el) return;
-    const totals = hasTotals ? el.querySelector<HTMLElement>('.db-grid-totals') : null;
-    const resize = () => {
-      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 34;
-      const footer = totals?.clientHeight ?? 0;
-      setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
+    const measure = () => {
+      const next = {
+        width: el.clientWidth,
+        viewport: el.clientHeight,
+        header: el.querySelector<HTMLElement>(':scope > .db-grid-header')?.offsetHeight ?? 34,
+        footer: el.querySelector<HTMLElement>(':scope > .db-grid-totals')?.offsetHeight ?? 0,
+      };
+      setSize((old) =>
+        old.width === next.width &&
+        old.viewport === next.viewport &&
+        old.header === next.header &&
+        old.footer === next.footer
+          ? old
+          : next,
+      );
     };
-    const observer = new ResizeObserver(resize);
-    observer.observe(el);
-    if (totals) observer.observe(totals);
-    return () => observer.disconnect();
-  }, [scroll, hasTotals]);
+    const sizes = new ResizeObserver(measure);
+    const watch = () => {
+      sizes.disconnect();
+      sizes.observe(el);
+      for (const part of el.querySelectorAll<HTMLElement>(':scope > .db-grid-header, :scope > .db-grid-totals'))
+        sizes.observe(part);
+    };
+    const children = new MutationObserver(() => {
+      watch();
+      measure();
+    });
+    children.observe(el, { childList: true });
+    watch();
+    return () => {
+      sizes.disconnect();
+      children.disconnect();
+    };
+  }, [scroll]);
   useLayoutEffect(() => {
     const el = scroll.current;
     const surface = canvas.current;
@@ -178,7 +292,7 @@ export function CanvasRows(props: Props) {
     const context = surface.getContext('2d')!;
     const ratio = window.devicePixelRatio || 1;
     surface.width = Math.round(size.width * ratio);
-    surface.height = Math.round(size.height * ratio);
+    surface.height = Math.round(height * ratio);
     const truncated = new Map<string, string>();
     const rich = new Map<string, ReturnType<typeof gridTextParts>>();
     let disposed = false;
@@ -189,17 +303,42 @@ export function CanvasRows(props: Props) {
       const background = css.backgroundColor;
       const foreground = css.color;
       const primary = gridCss.getPropertyValue('--primary').trim();
-      const errorColor = gridCss.getPropertyValue('--destructive').trim() || '#c44';
+      const errorColor = gridCss.getPropertyValue('--destructive').trim() || foreground;
       const border = gridCss.borderTopColor;
       const strong = gridCss.getPropertyValue('--muted-foreground').trim() || border;
+      const token = (name: string) => gridCss.getPropertyValue(name).trim();
+      const tones = new Map<OptionTone, Tone>();
+      const tone = (color: string | undefined) => {
+        const name = optionSwatch(color).tone;
+        let found = tones.get(name);
+        if (!found) {
+          const [fill, text] = TONE_TOKENS[name];
+          found = { fill: token(fill), text: token(text), dot: name !== 'neutral' };
+          tones.set(name, found);
+        }
+        return found;
+      };
+      const textFont = `13px ${css.fontFamily}`;
+      const pillFont = `500 12px ${css.fontFamily}`;
+      const chipFont = `12px ${css.fontFamily}`;
+      const chipFill = token('--ink-100');
+      const identity = {
+        idL: token('--id-l'),
+        idC: token('--id-c'),
+        textL: token('--idt-l'),
+        tintL: token('--tint-l'),
+        tintC: token('--tint-c'),
+        sans: css.fontFamily,
+        mono: token('--font-mono') || 'monospace',
+      };
       const selecting = props.checked.size > 0;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      context.clearRect(0, 0, size.width, size.height);
+      context.clearRect(0, 0, size.width, height);
       context.fillStyle = background;
-      context.fillRect(0, 0, size.width, size.height);
-      context.font = `13px ${css.fontFamily}`;
+      context.fillRect(0, 0, size.width, height);
+      context.font = textFont;
       context.textBaseline = 'middle';
-      const { first, last } = rowBand(layout, el.scrollTop, size.height);
+      const { first, last } = rowBand(layout, el.scrollTop, height);
       const pinned = widths.slice(0, frozen).reduce((a, b) => a + b, 0);
       // The interactive cell sits above the canvas; clip it at the same frozen edge.
       if (activeElement.current)
@@ -243,20 +382,25 @@ export function CanvasRows(props: Props) {
           context.globalAlpha = alpha;
           context.fillStyle = foreground;
           if (p.type === 'relation' && !error) {
+            // Linked rows are neutral chips, as RelationCell draws them; "+2 more", restricted rows and the
+            // add control are muted text.
+            context.font = chipFont;
             const chips = gridRelationChips(row, p, width, (text) => context.measureText(text).width, props.editable);
             for (const chip of chips) {
               if (chip.kind === 'edit' && !(props.engaged && r === end.row) && r !== hovered.current?.row) continue;
-              if (chip.kind !== 'restricted') {
-                context.fillStyle = primary;
-                context.globalAlpha = 0.16 * alpha;
+              if (chip.kind === 'link') {
+                context.fillStyle = chipFill;
                 context.beginPath();
                 context.roundRect(x + chip.left, cy - PILL_HEIGHT / 2, chip.width, PILL_HEIGHT, 4);
                 context.fill();
-                context.globalAlpha = alpha;
               }
-              context.fillStyle = chip.kind === 'restricted' ? foreground : primary;
-              context.fillText(chip.text, x + chip.left + 7, cy);
+              // Text sits where RelationCell puts it: inside a chip's padding, after the gap for
+              // "restricted", and inside the trigger's 4 pixels for "+N more".
+              const inset = { link: 6, restricted: 0, more: 4, edit: 6 }[chip.kind];
+              context.fillStyle = chip.kind === 'link' ? primary : strong;
+              context.fillText(chip.text, x + chip.left + inset, cy);
             }
+            context.font = textFont;
           } else if (p.type === 'checkbox' && !error) {
             drawCheck(context, x + 10, cy, row.values[p.id] === true, {
               border: strong,
@@ -291,25 +435,45 @@ export function CanvasRows(props: Props) {
               (p.type === 'select' || p.type === 'status') &&
               p.settings?.options?.find((o) => o.id === row.values[p.id]);
             const values = row.values[p.id];
+            const people =
+              !error && p.type === 'person'
+                ? (Array.isArray(values) ? values : [values]).filter(
+                    (id): id is string => typeof id === 'string' && !!id,
+                  )
+                : [];
+            const limit = x + width - CELL_PADDING;
             if (option) {
-              drawPill(context, x + 8, cy - PILL_HEIGHT / 2, option.name, optionHex(option.color), foreground, {
-                dot: p.type === 'status',
+              drawPill(context, x + CELL_PADDING, cy, option.name, tone(option.color), {
                 alpha,
-                max: width - 16,
+                max: width - CELL_PADDING * 2,
+                font: pillFont,
               });
             } else if (!error && p.type === 'multi_select' && Array.isArray(values)) {
-              let at = x + 8;
+              // As many whole pills as fit, 4 pixels apart; a first pill too long for the cell is cut short.
+              let at = x + CELL_PADDING;
               for (const id of values) {
                 const option = p.settings?.options?.find((o) => o.id === id);
-                const label = option?.name ?? id;
-                const chip = context.measureText(label).width + 14;
-                if (at + chip > x + width - 6) break;
-                at +=
-                  drawPill(context, at, cy - PILL_HEIGHT / 2, label, optionHex(option?.color), foreground, {
-                    outline: true,
-                    alpha,
-                    max: x + width - 6 - at,
-                  }) + 4;
+                const label = option?.name ?? 'Unknown option';
+                const look = tone(option?.color);
+                context.font = pillFont;
+                const whole = context.measureText(label).width + 16 + (look.dot ? 12 : 0);
+                context.font = textFont;
+                if (at + whole > limit && at > x + CELL_PADDING) break;
+                at += drawPill(context, at, cy, label, look, { alpha, max: limit - at, font: pillFont }) + 4;
+              }
+            } else if (people.length) {
+              let at = x + CELL_PADDING;
+              for (const id of people) {
+                if (at + AVATAR_SIZE > limit) break;
+                const member = byId.get(id);
+                const name = member?.name ?? 'Member';
+                drawAvatar(context, at, cy, { name, url: member?.url, agent: member?.agent }, identity, pictureLoaded);
+                at += AVATAR_SIZE + 6;
+                context.fillStyle = foreground;
+                const shown = fitText(context, name, Math.max(0, limit - at));
+                context.fillText(shown, at, cy);
+                if (shown !== name) break;
+                at += context.measureText(shown).width + 12;
               }
             } else if (!error && p.type === 'text' && typeof values === 'string' && /[*_`[<]/.test(values)) {
               let parts = rich.get(values);
@@ -329,7 +493,7 @@ export function CanvasRows(props: Props) {
                 at += context.measureText(value).width;
                 if (value !== part.text) break;
               }
-              context.font = `13px ${css.fontFamily}`;
+              context.font = textFont;
             } else {
               if (error) context.fillStyle = errorColor;
               else if (['url', 'email', 'phone'].includes(p.type)) context.fillStyle = primary;
@@ -350,10 +514,12 @@ export function CanvasRows(props: Props) {
                   alpha: ticked || hover ? 1 : 0.6,
                 });
               if (props.tree && row.hasChildren)
-                context.fillText(
-                  props.collapsedItems.has(row._id) ? '▸' : '▾',
-                  x + CHECK_GUTTER + depth * TREE_INDENT + TREE_CONTROL_WIDTH / 2 - 4,
+                drawChevron(
+                  context,
+                  x + CHECK_GUTTER + depth * TREE_INDENT + TREE_CONTROL_WIDTH / 2,
                   cy,
+                  !props.collapsedItems.has(row._id),
+                  strong,
                 );
               if (hover || (props.engaged && r === end.row)) {
                 // Hover controls sit over the end of the title on the cell's own background: Open, then the row menu.
@@ -403,6 +569,7 @@ export function CanvasRows(props: Props) {
   }, [
     scroll,
     size,
+    height,
     rows,
     layout,
     tops,
@@ -416,6 +583,8 @@ export function CanvasRows(props: Props) {
     end.column,
     end.row,
     labels,
+    byId,
+    pictureLoaded,
     offset,
     members,
     props.collapsedItems,
@@ -537,14 +706,15 @@ export function CanvasRows(props: Props) {
     </div>
   );
   return (
-    <div style={{ height: Math.max(layout.total, size.height), width: totalWidth, position: 'relative' }}>
+    // The rows' own height, not the canvas's: the canvas fits inside it, so painting can never grow the scroller.
+    <div style={{ height: layout.total, width: totalWidth, position: 'relative' }}>
       <canvas
         ref={canvas}
         className="db-grid-canvas"
         aria-hidden="true"
         style={{
           width: size.width,
-          height: size.height,
+          height,
           position: 'sticky',
           top: size.header,
           left: 0,
@@ -584,7 +754,10 @@ export function CanvasRows(props: Props) {
           }
           props.select(next, event.shiftKey);
           if (p.type === 'relation' && !event.shiftKey) {
+            // Measured in the chips' own font, as they were painted.
             const context = canvas.current!.getContext('2d')!;
+            context.save();
+            context.font = `12px ${getComputedStyle(canvas.current!).fontFamily}`;
             const chips = gridRelationChips(
               rows[next.row],
               p,
@@ -592,6 +765,7 @@ export function CanvasRows(props: Props) {
               (text) => context.measureText(text).width,
               props.editable,
             );
+            context.restore();
             const chip = chips.find((chip) => localX >= chip.left && localX < chip.left + chip.width);
             if (chip?.href) navigate(chip.href);
             else if (chip && ['edit', 'more'].includes(chip.kind))

@@ -9,11 +9,16 @@ import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX } from '../../shared/databaseFormHtm
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Card } from '@/components/ui/card';
+import { Textarea } from '@/components/ui/textarea';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
-import { cellMembers } from '@/lib/members';
+import { cellMembers } from './presentation';
+import { OptionSelect } from '@/components/OptionSelect';
+import { PropertyIcon } from './PropertyIcon';
 
 const publicTypes = [
   'title',
@@ -59,18 +64,17 @@ export function Forms({
             <SheetDescription>Collect responses as rows. Public links start off.</SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
-            <select
+            <OptionSelect
               aria-label="Choose a form"
+              className="w-full sm:w-64"
+              size="default"
               value={selected}
-              onChange={(e) => setSelected(e.target.value as Id<'databaseForms'> | 'new')}
-            >
-              <option value="new">New form</option>
-              {forms?.map((f) => (
-                <option key={f._id} value={f._id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
+              onChange={(value) => setSelected(value as Id<'databaseForms'> | 'new')}
+              options={[
+                { value: 'new', label: 'New form' },
+                ...(forms ?? []).map((f) => ({ value: f._id, label: f.name })),
+              ]}
+            />
             {(selected === 'new' || form) && (
               <FormBuilder key={selected} database={database} form={form} saved={setSelected} />
             )}
@@ -118,58 +122,79 @@ function FormBuilder({
   };
   return (
     <div className="space-y-5">
-      <Input aria-label="Form name" value={name} onChange={(e) => setName(e.target.value)} />
-      <fieldset className="space-y-2">
-        <legend className="font-medium text-base mb-2">Questions</legend>
-        {fields.map((f, i) => (
-          <div key={f.propertyId} className="border rounded p-3 space-y-2">
-            <Input
-              aria-label={`Question ${i + 1} label`}
-              value={f.label}
-              onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
-            />
-            <Input
-              aria-label={`Help for ${f.label}`}
-              placeholder="Help text"
-              value={f.help}
-              onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, help: e.target.value } : x)))}
-            />
-            <label className="text-base flex gap-2">
-              <input
-                type="checkbox"
-                checked={f.required}
-                onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, required: e.target.checked } : x)))}
-              />
-              Required
-            </label>
-            <div className="flex gap-2">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={i === 0}
-                onClick={() => {
-                  const next = [...fields];
-                  [next[i - 1], next[i]] = [next[i], next[i - 1]];
-                  setFields(next);
-                }}
-              >
-                Move up
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setFields(fields.filter((x) => x.propertyId !== f.propertyId))}
-              >
-                Remove
-              </Button>
-            </div>
-          </div>
-        ))}
-        <select
+      <div className="space-y-2">
+        <Label htmlFor="form-name">Form name</Label>
+        <Input id="form-name" value={name} onChange={(e) => setName(e.target.value)} />
+      </div>
+      <fieldset className="space-y-3">
+        <legend className="mb-2 text-sm font-medium">Questions</legend>
+        {fields.length > 0 && (
+          <Card variant="list" render={<ol />}>
+            {fields.map((f, i) => {
+              const property = database.properties.find((p) => p.id === f.propertyId);
+              return (
+                <li key={f.propertyId} className="space-y-2 p-3">
+                  {property && (
+                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <PropertyIcon type={property.type} className="size-3.5" />
+                      {property.name}
+                    </p>
+                  )}
+                  <Input
+                    aria-label={`Question ${i + 1} label`}
+                    value={f.label}
+                    onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
+                  />
+                  <Input
+                    aria-label={`Help for ${f.label}`}
+                    placeholder="Help text"
+                    value={f.help}
+                    onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, help: e.target.value } : x)))}
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="mr-auto flex min-h-8 items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="db-check"
+                        checked={f.required}
+                        onChange={(e) =>
+                          setFields(fields.map((x, j) => (j === i ? { ...x, required: e.target.checked } : x)))
+                        }
+                      />
+                      Required
+                    </label>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={i === 0}
+                      onClick={() => {
+                        const next = [...fields];
+                        [next[i - 1], next[i]] = [next[i], next[i - 1]];
+                        setFields(next);
+                      }}
+                    >
+                      Move up
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setFields(fields.filter((x) => x.propertyId !== f.propertyId))}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </Card>
+        )}
+        <OptionSelect
+          size="sm"
           aria-label="Add a question"
+          className="w-full sm:w-64"
           value=""
-          onChange={(e) => {
-            const p = database.properties.find((p) => p.id === e.target.value);
+          onChange={(value) => {
+            const p = database.properties.find((p) => p.id === value);
             if (p) {
               setFields([...fields, { propertyId: p.id, label: p.name, help: '', required: false }]);
               const next = { ...defaults };
@@ -177,25 +202,22 @@ function FormBuilder({
               setDefaults(next);
             }
           }}
-        >
-          <option value="">Add a question…</option>
-          {database.properties
-            .filter((p) => publicTypes.includes(p.type) && !fields.some((f) => f.propertyId === p.id))
-            .map((p) => (
-              <option value={p.id} key={p.id}>
-                {p.name}
-              </option>
-            ))}
-        </select>
+          options={[
+            { value: '', label: 'Add a question…' },
+            ...database.properties
+              .filter((p) => publicTypes.includes(p.type) && !fields.some((f) => f.propertyId === p.id))
+              .map((p) => ({ value: p.id, label: p.name })),
+          ]}
+        />
       </fieldset>
       <fieldset className="space-y-3">
-        <legend className="text-base font-medium mb-2">Hidden defaults</legend>
+        <legend className="mb-2 text-sm font-medium">Hidden defaults</legend>
         {database.properties
           .filter((p) => !automatic(p.type) && p.type !== 'files' && !fields.some((f) => f.propertyId === p.id))
           .map((p) => (
             <div className="flex gap-3 items-center" key={p.id}>
-              <span className="text-base w-28 shrink-0">{p.name}</span>
-              <div className="db-property-value min-w-0 flex-1 p-2 rounded">
+              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
+              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
                 <Cell
                   property={p}
                   value={defaults[p.id]}
@@ -212,10 +234,10 @@ function FormBuilder({
             </div>
           ))}
       </fieldset>
-      <label className="block text-base space-y-2">
+      <label className="block space-y-2 text-sm font-medium">
         Thank-you message
-        <textarea
-          className="block w-full rounded border p-2 bg-background"
+        <Textarea
+          className="font-normal"
           value={thankYou}
           onChange={(e) => setThankYou(e.target.value)}
           maxLength={2000}
@@ -228,7 +250,7 @@ function FormBuilder({
         onChange={(e) => setRedirect(e.target.value)}
       />
       <div className="space-y-2">
-        <label className="block text-base" htmlFor="form-daily-limit">
+        <label className="block text-sm font-medium" htmlFor="form-daily-limit">
           Responses per day
         </label>
         <Input
@@ -270,7 +292,7 @@ function FormBuilder({
       </Button>
       {form && (
         <div className="border-t pt-4 space-y-3">
-          <p className="text-base">Public link: {form.enabled ? 'On' : 'Off'}</p>
+          <p className="text-sm">Public link: {form.enabled ? 'On' : 'Off'}</p>
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={busy}

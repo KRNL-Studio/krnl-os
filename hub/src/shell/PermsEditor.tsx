@@ -1,4 +1,5 @@
-import { NativeSelect } from '@/components/NativeSelect';
+import { ChevronRight } from 'lucide-react';
+import { OptionSelect } from '@/components/OptionSelect';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from './access';
 import type { Level } from './workspace';
 
@@ -11,9 +12,10 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <label htmlFor={`${idPrefix}-preset`} className="text-base font-medium">Access</label>
-        <NativeSelect
+        <OptionSelect
           id={`${idPrefix}-preset`}
-          className="w-48"
+          aria-label="Access"
+          className="w-56"
           value={preset}
           onChange={(k) => {
             const p = PRESETS.find((x) => x.key === k);
@@ -23,8 +25,11 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
         />
       </div>
       <p className="text-xs text-muted-foreground">{PRESETS.find((p) => p.key === preset)?.hint ?? 'Set per feature below'}</p>
-      <details className="rounded-md border px-3 py-2 text-base">
-        <summary className="cursor-pointer select-none text-muted-foreground">Per feature</summary>
+      <details className="group rounded-lg bg-muted px-3 py-2 text-base">
+        <summary className="flex cursor-pointer items-center gap-1.5 select-none text-muted-foreground">
+          <ChevronRight className="size-4 transition-transform group-open:rotate-90" aria-hidden />
+          Per feature
+        </summary>
         <div className="mt-3 grid grid-cols-[1fr_auto] items-center gap-2">
           {(Object.keys(FEATURE_LABELS) as (keyof Perms)[]).map((f) => (
             <div key={f} className="contents">
@@ -33,8 +38,10 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
                 {FEATURE_LABELS[f]}
                 <span className="sr-only"> access</span>
               </label>
-              <NativeSelect
+              <OptionSelect
                 id={`${idPrefix}-${f}`}
+                aria-label={`${FEATURE_LABELS[f]} access`}
+                size="sm"
                 className="w-36"
                 value={value[f]}
                 onChange={(lv) => onChange({ ...value, [f]: lv as Level })}

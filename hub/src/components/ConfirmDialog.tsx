@@ -25,10 +25,13 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  cancelLabel,
   destructive = false,
   finalFocus,
   onConfirm,
 }: ConfirmAsk & {
+  /** What not confirming keeps, when "Cancel" would be unclear: "Keep it open". */
+  cancelLabel?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => unknown;
@@ -55,7 +58,7 @@ export function ConfirmDialog({
           {description && <AlertDialogDescription>{description}</AlertDialogDescription>}
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={pending} />
+          <AlertDialogCancel disabled={pending}>{cancelLabel}</AlertDialogCancel>
           <Button variant={destructive ? 'destructive' : 'default'} disabled={pending} onClick={() => void run()}>
             {pending ? 'Working…' : confirmLabel}
           </Button>

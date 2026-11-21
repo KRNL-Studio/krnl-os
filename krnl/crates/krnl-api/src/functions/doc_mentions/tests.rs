@@ -13,7 +13,9 @@ use serde_json::json;
 
 use super::*;
 use crate::access::Perms;
+use crate::functions::agent_dispatch::tests::agent_tool;
 use crate::functions::fields;
+use crate::functions::github_management::tests::post;
 use crate::functions::world::World;
 
 struct Page {
@@ -422,4 +424,66 @@ fn malformed_null_blocks_fail_and_string_spreads_that_need_lone_surrogates_are_u
                 .unwrap();
         assert_eq!(matches!(error, krnl_core::AppError::Unported(_)), unported);
     }
+}
+
+// TS: lib/document.ts:118,241 and docsNode.ts:25. Reads and transfers project blocks from
+// the checked live document, so a primitive cannot reach withCurrentNames through these routes.
+#[tokio::test]
+async fn public_document_writes_cannot_persist_primitive_blocks_for_read_or_transfer() {
+    let w = World::new("primitive-document-blocks");
+    let key = w.ok(&w.owner, "keys:create", json!({ "workspaceId": w.ws, "label": "Document key" }));
+    let key = key["key"].as_str().unwrap();
+    const AGENT: &str = "codex@doc";
+    let (status, made) = agent_tool(
+        &w.app,
+        key,
+        AGENT,
+        "doc_write",
+        json!({ "title": "Persisted page", "markdown": "An ordinary 😀 character" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{made}");
+    let page = &made["result"];
+    let args = json!({ "id": page["id"], "format": "blocks" });
+    let before = agent_tool(&w.app, key, AGENT, "doc_read", args.clone()).await;
+    assert_eq!(before.0, 200, "{:?}", before.1);
+    assert_eq!(before.1["result"]["blocks"][0]["content"][0]["text"], "An ordinary 😀 character");
+
+    for blocks in [json!(["😀"]), json!([{ "type": "paragraph", "children": ["😀"] }])] {
+        for (action, input) in [
+            ("doc_write", json!({ "id": page["id"], "expectedRevision": page["revision"], "blocks": blocks })),
+            (
+                "knowledge_import",
+                json!({ "title": "Invalid import", "sourceId": "invalid-block", "sourceHash": "v1",
+                "blocks": blocks }),
+            ),
+        ] {
+            let (status, body) = agent_tool(&w.app, key, AGENT, action, input).await;
+            assert_eq!(
+                (status, &body["error"]),
+                (
+                    400,
+                    &json!({
+                        "code": "bad_request", "message": "Invalid document blocks"
+                    })
+                )
+            );
+        }
+    }
+
+    // The legacy blocks column can contain arbitrary JSON. The read and transfer project fresh
+    // blocks from the stored live content, whose objects already passed the editor schema.
+    w.patch(Table::Docs, page["id"].as_str().unwrap(), json!({ "blocks": ["😀"] }));
+    assert_eq!(agent_tool(&w.app, key, AGENT, "doc_read", args).await, before);
+    let (status, exported) = post(
+        &w.app,
+        "/api/rpc",
+        Some(&w.app.token),
+        json!({ "calls": [{ "kind": "action", "path": "knowledge:exportPage", "args": { "docId": page["id"] } }] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{exported}");
+    let exported = &exported["results"][0];
+    assert_eq!(exported["status"], "success", "{exported}");
+    assert_eq!(exported["value"]["blocks"], before.1["result"]["blocks"]);
 }

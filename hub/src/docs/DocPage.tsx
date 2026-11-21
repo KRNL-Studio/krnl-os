@@ -52,7 +52,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { DocProperties } from './DocProperties';
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { DocProperties, type DocOwner } from './DocProperties';
 import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
@@ -157,7 +166,11 @@ function DocumentPage() {
       sent.push(next);
       // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
       void backend
-        .mutation(api.docs.update, { docId: docId as Id<'docs'>, title: next }, closing ? { keepalive: true } : undefined)
+        .mutation(
+          api.docs.update,
+          { docId: docId as Id<'docs'>, title: next },
+          closing ? { keepalive: true } : undefined,
+        )
         .catch((e: unknown) => {
           sentTitles.current.splice(sentTitles.current.indexOf(next), 1);
           toast.error(errorText(e));
@@ -227,11 +240,7 @@ function DocumentPage() {
         <PageHeader title="Not found" />
         <Empty
           title="Document unavailable"
-          action={
-            <Button variant="outline" render={<Link to={back} />}>
-              Back to docs
-            </Button>
-          }
+          action={{ label: 'Back to docs', render: <Link to={back} /> }}
         >
           It may have been removed, or you may not have access.
         </Empty>
@@ -240,41 +249,35 @@ function DocumentPage() {
 
   const { doc, canEdit } = data;
   if (doc.archived) {
+    const restore = async () => {
+      setBusy(true);
+      try {
+        await update({ docId: doc._id, archived: false });
+        toast.success('Document restored');
+      } catch (error) {
+        toast.error(errorText(error));
+      } finally {
+        setBusy(false);
+      }
+    };
     return (
       <>
         <PageHeader title={doc.title} />
         <Empty
           title="This doc is archived"
-          action={
-            <div className="flex flex-wrap justify-center gap-2">
-              {canEdit && (
-                <Button
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      await update({ docId: doc._id, archived: false });
-                      toast.success('Document restored');
-                    } catch (error) {
-                      toast.error(errorText(error));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Restore document
-                </Button>
-              )}
-              {canEdit && !doc.databaseRowId && !doc.databaseTemplateId && mayDeleteForever(w, doc.createdBy) && (
-                <Button variant="outline" className="text-destructive" onClick={() => setDeleteOpen(true)}>
-                  <Trash2 /> Delete forever
-                </Button>
-              )}
-              <Button variant="outline" render={<Link to={back} />}>
-                Back to docs
-              </Button>
-            </div>
-          }
+          action={[
+            canEdit && {
+              label: 'Restore document',
+              main: true,
+              disabled: busy,
+              onClick: () => void restore(),
+            },
+            canEdit &&
+              !doc.databaseRowId &&
+              !doc.databaseTemplateId &&
+              mayDeleteForever(w, doc.createdBy) && { label: <><Trash2 /> Delete forever</>, className: 'text-destructive', onClick: () => setDeleteOpen(true) },
+            { label: 'Back to docs', render: <Link to={back} /> },
+          ]}
         >
           It is out of the list, and nobody can edit it until it is restored.
         </Empty>
@@ -360,9 +363,14 @@ function DocumentPage() {
   // Project › Knowledge › Folder › Parent › Page. A nested page's folder is its top page's.
   const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
   const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
-  const nameOf = (id?: string) => members?.find((m) => m.member._id === id)?.member.name ?? archivedNames?.find((a) => a.id === id)?.name;
-  const ownerName = nameOf(doc.createdBy);
-  const editorName = nameOf(doc.updatedBy);
+  const whoIs = (id?: string): DocOwner | undefined => {
+    const row = members?.find((m) => m.member._id === id);
+    if (row) return { name: row.member.name, agent: row.member.kind === 'agent', avatarUrl: row.avatarUrl };
+    const archived = archivedNames?.find((a) => a.id === id);
+    return archived && { name: archived.name, agent: true };
+  };
+  const owner = whoIs(doc.createdBy);
+  const editorName = whoIs(doc.updatedBy)?.name;
   // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
   // trail shows only the folder, with a back arrow to Knowledge.
   const trail: Crumb[] = [
@@ -537,12 +545,7 @@ function DocumentPage() {
               </div>
             )}
             <div className="mt-4 px-3 sm:px-[54px]">
-              <DocProperties
-                doc={doc}
-                canEdit={canEdit}
-                ownerName={ownerName}
-                onSettings={() => setSettingsOpen(true)}
-              />
+              <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
               <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening…</p>}>
@@ -592,7 +595,8 @@ function DocumentPage() {
       )}
       {mobile && (
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-          <SheetContent side="bottom" className="h-[85dvh] gap-0 p-0">
+          {/* The panel has its own close button beside its tabs. */}
+          <SheetContent side="bottom" showCloseButton={false} className="h-[85dvh] gap-0 p-0">
             <SheetHeader className="sr-only">
               <SheetTitle>Page panel</SheetTitle>
               <SheetDescription>Outline, backlinks, activity and revisions</SheetDescription>
@@ -612,35 +616,33 @@ function DocumentPage() {
           </div>
         </SheetContent>
       </Sheet>
-      <Dialog
+      <AlertDialog
         open={archiveOpen}
         onOpenChange={(open) => {
           if (!busy) setArchiveOpen(open);
         }}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Archive “{normalizeTitle(doc.title)}”?</DialogTitle>
-            <DialogDescription>
+        <AlertDialogContent aria-busy={busy || undefined}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Archive “{normalizeTitle(doc.title)}”?</AlertDialogTitle>
+            <AlertDialogDescription>
               It leaves the list with its subpages, and nobody can edit them until it is restored. Restoring it brings
               its subpages back. Its history is kept.
-            </DialogDescription>
-          </DialogHeader>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
           {archiveError && (
             <p role="alert" className="text-sm text-destructive">
               {archiveError}
             </p>
           )}
-          <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setArchiveOpen(false)}>
-              Cancel
-            </Button>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy} />
             <Button variant="destructive" disabled={busy} onClick={() => void archive()}>
               {busy ? 'Archiving…' : 'Archive page'}
             </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <Dialog
         open={jsonOpen}
         onOpenChange={(open) => {

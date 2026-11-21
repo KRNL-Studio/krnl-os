@@ -1,5 +1,15 @@
-import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type KeyboardEvent } from 'react';
+import { ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+  type KeyboardEvent,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { ViewProps } from './Views';
 import { Button } from '@/components/ui/button';
@@ -81,7 +91,7 @@ const PropertyPane = memo(function PropertyPane({
             {row && values ? (
               <ReadOnlyCell row={row} property={property} value={values[property.id]} members={members} open={open} />
             ) : (
-              property.name
+              <span>{property.name}</span>
             )}
           </div>
         ))}
@@ -95,6 +105,8 @@ const scales = { day: 64, week: 20, month: 6, quarter: 2 };
 const UNDATED = '__undated';
 /** A single-day bar is never narrower than this, so it can be grabbed. */
 const MIN_BAR = 96;
+/** Space between the property pane and day one, kept clear as the timeline scrolls (databases.css). */
+const PANE_GAP = 8;
 export function Timeline(props: ViewProps) {
   const settings = props.config.settings ?? {};
   const property =
@@ -113,18 +125,24 @@ export function Timeline(props: ViewProps) {
   const zoom = settings.timelineZoom ?? 'week';
   const scale = scales[zoom];
   const showTable = settings.timelineTable !== false;
-  const tableWidth = showTable
-    ? Math.min(props.properties.length * 160, Math.max(160, Math.min(480, viewportWidth * 0.42)))
+  // The pane shows whole columns, so a value is never cut at its edge. Day one starts a gap
+  // further on, so a bar or its label never runs into the pane's hairline.
+  const paneWidth = showTable
+    ? Math.min(
+        props.properties.length * 160,
+        Math.max(160, Math.floor(Math.min(480, viewportWidth * 0.42) / 160) * 160),
+      )
     : 0;
+  const tableWidth = showTable ? paneWidth + PANE_GAP : 0;
   const panes = useRef(new Map<string, HTMLDivElement>());
   const propertyScroll = useRef(0);
   const [firstColumn, setFirstColumn] = useState(0);
   const columns = useMemo(
     () =>
       props.properties
-        .slice(firstColumn, firstColumn + Math.ceil(tableWidth / 160) + 1)
+        .slice(firstColumn, firstColumn + Math.ceil(paneWidth / 160) + 1)
         .map((property, index) => ({ property, index: index + firstColumn })),
-    [props.properties, firstColumn, tableWidth],
+    [props.properties, firstColumn, paneWidth],
   );
   const registerPane = useCallback((key: string, element: HTMLDivElement | null) => {
     if (element) {
@@ -140,7 +158,7 @@ export function Timeline(props: ViewProps) {
   const propertyPane = (key: string, row?: DatabaseRow, values = row?.values) => (
     <PropertyPane
       paneKey={key}
-      width={tableWidth}
+      width={paneWidth}
       count={props.properties.length}
       columns={columns}
       row={row}
@@ -394,7 +412,15 @@ export function Timeline(props: ViewProps) {
         >
           <div
             ref={virtual.containerRef}
-            style={{ width: tableWidth + totalDays * scale, minHeight: 240, position: 'relative' }}
+            style={
+              {
+                'width': tableWidth + totalDays * scale,
+                'minHeight': 240,
+                'position': 'relative',
+                '--timeline-pane': `${paneWidth}px`,
+                '--timeline-inset': `${tableWidth}px`,
+              } as CSSProperties
+            }
           >
             <div className="db-timeline-header" style={{ width: tableWidth + totalDays * scale }}>
               {showTable && propertyPane('header')}
@@ -445,7 +471,12 @@ export function Timeline(props: ViewProps) {
                         })
                       }
                     >
-                      {collapsed.has(entry.key) ? '▸' : '▾'} {entry.label}
+                      {collapsed.has(entry.key) ? (
+                        <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+                      )}
+                      {entry.label}
                     </button>
                   </div>
                 );
@@ -501,7 +532,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Move ${label}`}
                       onDoubleClick={() => props.open(row)}
                     >
-                      {outside ? '' : label}
+                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
                     </button>
                     {outside && (
                       <span className="db-timeline-outside-label" aria-hidden>
@@ -513,7 +544,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Open ${name(row)}`}
                       className="db-timeline-open"
                     >
-                      ↗
+                      <ArrowUpRight aria-hidden />
                     </button>
                     <button
                       {...control(row, 'end')}
@@ -526,7 +557,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Open ${name(row)}`}
                       onClick={() => props.open(row)}
                     >
-                      {name(row)}
+                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
                     </button>
                   </div>
                 </div>
@@ -539,13 +570,16 @@ export function Timeline(props: ViewProps) {
           {tray.rows.slice(shownTrayPage * 100, (shownTrayPage + 1) * 100).map((row) => (
             <div
               key={row._id}
+              className="db-timeline-tray-item"
               draggable={props.editable}
               onDragStart={(event) => event.dataTransfer.setData('atlas-timeline-row', row._id)}
             >
-              <button onClick={() => props.open(row)}>{name(row)}</button>
+              <button onClick={() => props.open(row)} title={name(row)}>
+                {name(row)}
+              </button>
               {props.editable && (
                 <Button
-                  size="sm"
+                  size="xs"
                   variant="ghost"
                   onClick={() =>
                     props.edit(row, {
@@ -562,6 +596,7 @@ export function Timeline(props: ViewProps) {
           {(shownTrayPage > 0 || tray.offset > 0) && (
             <Button
               size="sm"
+              variant="ghost"
               onClick={() => {
                 if (shownTrayPage > 0) setTrayPage(shownTrayPage - 1);
                 else tray.loadPrevious();
@@ -573,6 +608,7 @@ export function Timeline(props: ViewProps) {
           {(tray.hasMore || (shownTrayPage + 1) * 100 < tray.rows.length) && (
             <Button
               size="sm"
+              variant="ghost"
               disabled={tray.loading}
               onClick={() => {
                 if ((shownTrayPage + 1) * 100 >= tray.rows.length) tray.loadMore();

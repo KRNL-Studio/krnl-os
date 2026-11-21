@@ -28,7 +28,7 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
-import { SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { isAgent } from '@/lib/members';
@@ -182,7 +182,7 @@ export function AgentsPage() {
           </>
         )}
       </PageHeader>
-      <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
+      <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[320px_1fr]">
         {canUse && runBlocked && availability && (
           <p id="run-unavailable" className="flex items-start gap-2 text-xs text-muted-foreground lg:col-span-2">
             <Info className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -657,7 +657,7 @@ function RunsBar({ chosen, onClear }: { chosen: Run[]; onClear: () => void }) {
       {chosen.length > 0 && (
         <SelectionDock count={chosen.length} label="Selected runs" onClear={onClear}>
           <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setStopping({ runs: chosen, open: true })}>
-            <Square />
+            <Square className="fill-current" />
             Stop
           </Button>
         </SelectionDock>
@@ -699,10 +699,12 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   // A run has no title of its own: the agent and what it was asked say which row a button is for.
   const runName = `${r.agent.name}, ${ask}`;
-  const tick =
-    canUse && live ? (
-      <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
-    ) : null;
+  // A finished run cannot be ticked, but keeps the tick column, so every row's avatar lines up.
+  const tick = !canUse ? null : live ? (
+    <SelectCheck label={rowAction('Select', runName)} checked={checked} onCheck={onCheck} />
+  ) : (
+    <SelectCheckSpace />
+  );
   return (
     <Card
       render={<li />}
@@ -730,7 +732,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
               </DropdownMenuItem>
               {canUse && live && (
                 <DropdownMenuItem onClick={stop}>
-                  <Square /> Stop run
+                  <Square className="fill-current" /> Stop run
                 </DropdownMenuItem>
               )}
             </DropdownMenuContent>
@@ -782,7 +784,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
           </div>
           {canUse && live && (
             <Button variant="ghost" size="sm" onClick={stop} aria-label={rowAction('Stop', runName)}>
-              <Square /> Stop
+              <Square className="fill-current" /> Stop
             </Button>
           )}
         </div>

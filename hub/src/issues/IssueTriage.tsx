@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
 import {
   Dialog,
@@ -55,7 +56,7 @@ export function IssueTriage({
   };
 
   return (
-    <section className="mt-6 rounded-lg border bg-muted/40 px-4 py-3" aria-label="Triage">
+    <Card render={<section />} className="mt-6 px-4 py-3" aria-label="Triage">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <StatusIcon status="triage" />
         <p className="min-w-0 flex-1 text-base">
@@ -118,7 +119,7 @@ export function IssueTriage({
         onCancel={() => setAsking(null)}
         onDecline={(reason) => void decide({ decision: 'decline', reason }, `${issueKey} declined`)}
       />
-    </section>
+    </Card>
   );
 }
 

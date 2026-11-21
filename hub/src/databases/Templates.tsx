@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useImperativeHandle, useState, useSyncExternalStore, type Ref, type RefObject } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -6,27 +6,92 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { automatic, type Values } from '../../shared/databases';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
+import { OptionSelect } from '@/components/OptionSelect';
+import { cellMembers } from './presentation';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
-import { ChevronDown } from 'lucide-react';
-import { cellMembers } from '@/lib/members';
+import { ChevronDown, Plus } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubTrigger,
+  DropdownMenuSubContent,
 } from '@/components/ui/dropdown-menu';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
-export function TemplateMenu({ database, create, creating }: {
+
+/** What the database's actions menu reaches in TemplateMenu: a new row from a template, and the Templates sheet. */
+export type TemplateActions = { create: (template?: string) => void; manage: () => void };
+
+/** The template chooser: a blank row, a row from each template, and Manage templates. */
+function TemplateChoices({ database, actions }: { database: Doc<'databases'>; actions: TemplateActions }) {
+  const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
+  return (
+    <>
+      <DropdownMenuItem onClick={() => actions.create('')}>Blank row</DropdownMenuItem>
+      {templates?.map((t) => (
+        <DropdownMenuItem key={t._id} onClick={() => actions.create(t.name)}>
+          {t.name}
+          {database.defaultTemplateId === t._id ? ' · Default' : ''}
+        </DropdownMenuItem>
+      ))}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onClick={actions.manage}>Manage templates</DropdownMenuItem>
+    </>
+  );
+}
+
+// The toolbar's end (New and the template chooser) gives its room to search below 640px (tableViews.css).
+const narrowToolbar = '(max-width: 639px)';
+function useNarrowToolbar() {
+  return useSyncExternalStore(
+    (change) => {
+      const query = window.matchMedia(narrowToolbar);
+      query.addEventListener('change', change);
+      return () => query.removeEventListener('change', change);
+    },
+    () => window.matchMedia(narrowToolbar).matches,
+  );
+}
+
+/** Where the toolbar hides the template chooser, the database's actions menu holds the same chooser as Templates. */
+export function TemplatesSubmenu({ database, actions }: { database: Doc<'databases'>; actions: RefObject<TemplateActions | null> }) {
+  const narrow = useNarrowToolbar();
+  if (!narrow) return null;
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger>Templates</DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="min-w-56">
+        <TemplateChoices
+          database={database}
+          actions={{ create: (template) => actions.current?.create(template), manage: () => actions.current?.manage() }}
+        />
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  );
+}
+
+export function TemplateMenu({
+  database,
+  create,
+  creating,
+  ref,
+}: {
   database: Doc<'databases'>;
   create: (template?: string) => void;
   creating: boolean;
+  ref?: Ref<TemplateActions>;
 }) {
   const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
   const save = useMutation(api.databaseTemplates.save);
@@ -44,6 +109,7 @@ export function TemplateMenu({ database, create, creating }: {
     }
   };
   const [doomed, setDoomed] = useState<Doc<'databaseTemplates'> | null>(null);
+  useImperativeHandle(ref, () => ({ create, manage: () => setManaging(true) }));
   return (
     <>
       <Button size="sm" disabled={creating} onClick={() => create()}>
@@ -54,15 +120,7 @@ export function TemplateMenu({ database, create, creating }: {
           <ChevronDown />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-56">
-          <DropdownMenuItem onClick={() => create('')}>Blank row</DropdownMenuItem>
-          {templates?.map((t) => (
-            <DropdownMenuItem key={t._id} onClick={() => create(t.name)}>
-              {t.name}
-              {database.defaultTemplateId === t._id ? ' · Default' : ''}
-            </DropdownMenuItem>
-          ))}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setManaging(true)}>Manage templates</DropdownMenuItem>
+          <TemplateChoices database={database} actions={{ create, manage: () => setManaging(true) }} />
         </DropdownMenuContent>
       </DropdownMenu>
       <Sheet open={managing} onOpenChange={setManaging}>
@@ -74,6 +132,7 @@ export function TemplateMenu({ database, create, creating }: {
           <div className="p-5 space-y-3">
             <Button
               size="sm"
+              variant="outline"
               onClick={() =>
                 void run(async () => {
                   let name = 'New template';
@@ -82,55 +141,72 @@ export function TemplateMenu({ database, create, creating }: {
                 })
               }
             >
-              + Template
+              <Plus />
+              New template
             </Button>
-            {templates?.map((t, i) => (
-              <div key={t._id} className="flex flex-wrap items-center gap-2 border-b pb-2">
-                <button className="text-left flex-1 text-base" onClick={() => setSelected(t._id)}>
-                  {t.name}
-                </button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    void run(() =>
-                      configure({
-                        databaseId: database._id,
-                        defaultId: database.defaultTemplateId === t._id ? null : t._id,
-                      }),
-                    )
-                  }
-                >
-                  {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={i === 0}
-                  onClick={() =>
-                    void run(() => {
-                      const order = templates.map((t) => t._id);
-                      [order[i - 1], order[i]] = [order[i], order[i - 1]];
-                      return configure({ databaseId: database._id, order });
-                    })
-                  }
-                >
-                  Move up
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    void run(async () => setSelected(await duplicate({ databaseId: database._id, templateId: t._id })))
-                  }
-                >
-                  Duplicate
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
-                  Delete
-                </Button>
-              </div>
-            ))}
+            {templates?.length === 0 && (
+              <p className="text-sm text-muted-foreground">No templates yet. New rows start blank.</p>
+            )}
+            {!!templates?.length && (
+              <Card variant="list" render={<ul />} aria-label="Templates">
+                {templates.map((t, i) => (
+                  <li
+                    key={t._id}
+                    className={cn('flex flex-wrap items-center gap-1 py-1 pr-1 pl-3', selected === t._id && 'bg-muted')}
+                  >
+                    <button
+                      className="min-h-8 flex-1 text-left text-sm font-medium"
+                      aria-current={selected === t._id ? 'true' : undefined}
+                      onClick={() => setSelected(t._id)}
+                    >
+                      {t.name}
+                    </button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void run(() =>
+                          configure({
+                            databaseId: database._id,
+                            defaultId: database.defaultTemplateId === t._id ? null : t._id,
+                          }),
+                        )
+                      }
+                    >
+                      {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={i === 0}
+                      onClick={() =>
+                        void run(() => {
+                          const order = templates.map((t) => t._id);
+                          [order[i - 1], order[i]] = [order[i], order[i - 1]];
+                          return configure({ databaseId: database._id, order });
+                        })
+                      }
+                    >
+                      Move up
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void run(async () =>
+                          setSelected(await duplicate({ databaseId: database._id, templateId: t._id })),
+                        )
+                      }
+                    >
+                      Duplicate
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
+                      Delete
+                    </Button>
+                  </li>
+                ))}
+              </Card>
+            )}
           </div>
           {active && <TemplateContent key={active._id} database={database} template={active} />}
         </SheetContent>
@@ -156,7 +232,10 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
   return (
     <div className="space-y-4 pb-6">
       <div className="px-5 space-y-3">
-        <Input aria-label="Template name" value={name} onChange={(e) => setName(e.target.value)} />
+        <div className="space-y-2">
+          <Label htmlFor="template-name">Template name</Label>
+          <Input id="template-name" value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
         <p className="text-xs text-muted-foreground">
           Text can include @today or @now. Date and person presets can follow the creator.
         </p>
@@ -164,8 +243,8 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           .filter((p) => !automatic(p.type))
           .map((p) => (
             <div key={p.id} className="flex flex-wrap items-center gap-3 min-h-9">
-              <span className="w-28 shrink-0 text-base text-muted-foreground">{p.name}</span>
-              <div className="flex-1 min-w-0 db-selected p-1">
+              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
+              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
                 <Cell
                   property={p}
                   value={values[p.id]}
@@ -194,25 +273,24 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
                 />
               </div>
               {['date', 'person'].includes(p.type) && (
-                <select
+                <OptionSelect
+                  size="sm"
                   aria-label={`Dynamic ${p.name}`}
-                  className="text-xs rounded border bg-background"
+                  className="w-28 min-w-0"
                   value=""
-                  onChange={(e) => {
-                    if (e.target.value)
-                      setValues({ ...values, [p.id]: p.type === 'date' ? { start: e.target.value } : ['@me'] });
+                  onChange={(value) => {
+                    if (value) setValues({ ...values, [p.id]: p.type === 'date' ? { start: value } : ['@me'] });
                   }}
-                >
-                  <option value="">Preset…</option>
-                  {p.type === 'date' ? (
-                    <>
-                      <option value="@today">Today</option>
-                      <option value="@now">Now</option>
-                    </>
-                  ) : (
-                    <option value="@me">Me</option>
-                  )}
-                </select>
+                  options={[
+                    { value: '', label: 'Preset…' },
+                    ...(p.type === 'date'
+                      ? [
+                          { value: '@today', label: 'Today' },
+                          { value: '@now', label: 'Now' },
+                        ]
+                      : [{ value: '@me', label: 'Me' }]),
+                  ]}
+                />
               )}
               {p.type === 'files' && Array.isArray(values[p.id]) && (
                 <Button size="sm" variant="ghost" onClick={() => setValues({ ...values, [p.id]: [] })}>

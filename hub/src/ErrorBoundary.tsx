@@ -1,6 +1,7 @@
 import { Component, ReactNode } from 'react';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
 import { reportClientError } from '@/lib/reportError';
+import { Button } from '@/components/ui/button';
 
 // NOTE: Once you get WorkOS working you can simplify this error boundary
 // or remove it entirely.
@@ -19,9 +20,9 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
           <div className="flex flex-col items-start gap-3">
             <p className="font-medium">{reloading ? 'KRNL OS was updated. Reloading…' : 'KRNL OS was updated.'}</p>
             {!reloading && (
-              <button type="button" className="rounded-md border px-3 py-1.5 text-base" onClick={() => window.location.reload()}>
+              <Button variant="outline" onClick={() => window.location.reload()}>
                 Reload the page
-              </button>
+              </Button>
             )}
           </div>
         ),
@@ -39,14 +40,14 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
   render() {
     if (this.state.error !== null) {
       return (
-        <div className={this.state.chunk ? 'flex min-h-dvh items-center justify-center p-8' : 'bg-danger-bg border border-danger-fg/50 p-8 flex flex-col gap-4 container mx-auto'}>
-          {!this.state.chunk && <h1 className="text-xl font-bold">Caught an error while rendering:</h1>}
+        <div className={this.state.chunk ? 'flex min-h-dvh items-center justify-center p-8' : 'container mx-auto flex flex-col gap-4 rounded-xl bg-danger-bg p-8 text-danger-fg'}>
+          {!this.state.chunk && <h1 className="text-xl font-semibold">Caught an error while rendering:</h1>}
           {this.state.error}
           {!this.state.chunk && (
             // Without a way back, one render error would need a hard reload to clear.
-            <button type="button" className="self-start rounded-md border px-3 py-1.5 text-sm" onClick={() => this.setState({ error: null })}>
+            <Button variant="outline" className="self-start" onClick={() => this.setState({ error: null })}>
               Try again
-            </button>
+            </Button>
           )}
         </div>
       );

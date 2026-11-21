@@ -44,7 +44,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await box.fill('Delayed Update pls change');
     await page.getByRole('button', { name: 'Record' }).click();
     // what changed? has saved it; its answer is held. Switch to Usage Meter and let its log load.
-    await page.getByRole('combobox', { name: 'Product' }).selectOption(b.productId);
+    await page.getByRole('combobox', { name: 'Product' }).click();
+    await page.getByRole('option', { name: 'Usage Meter', exact: true }).click();
     await page.waitForURL((u) => u.searchParams.get('product') === b.productId);
     await settle();
     await box.waitFor();

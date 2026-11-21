@@ -6,15 +6,20 @@ import { toast } from 'sonner';
 import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
 import { plural } from '@/lib/selection';
+import { cn } from '@/lib/utils';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importHeaderLabels, importMapping } from '../../shared/databaseImport';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { OptionSelect } from '@/components/OptionSelect';
+import { typeLabel } from './propertyTypes';
 
 type Parsed = ReturnType<typeof readCsv>;
 type ImportJob = Doc<'databaseImports'>;
@@ -80,11 +85,19 @@ async function watchImport(
   }
 }
 
-function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+function statusBody({
+  job,
+  sending,
+  earlier,
+}: {
+  job?: ImportJob;
+  sending?: { sent: number; total: number };
+  earlier?: boolean;
+}) {
   const progress = (label: string, done: number, total: number) => (
     <div role="status">
-      <progress className="w-full" value={done} max={total} />
-      <p className="text-xs text-muted-foreground">
+      <progress className="db-progress" value={done} max={total} />
+      <p className="mt-1.5 text-xs text-muted-foreground">
         {label} {done.toLocaleString('en-IN')} of {total.toLocaleString('en-IN')}
       </p>
     </div>
@@ -98,20 +111,23 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
   if (job.status === 'writing') return progress('Adding rows:', job.done, job.total);
   if (job.status === 'done')
     return (
-      <p className="text-base" role="status">
+      <p className="text-sm" role="status">
         {earlier ? 'Last import: ' : ''}
         {plural(job.added + job.updated, 'row')} imported
-        {job.updated ? ` (${job.updated.toLocaleString('en-IN')} updated, ${job.added.toLocaleString('en-IN')} new)` : ''}.
+        {job.updated
+          ? ` (${job.updated.toLocaleString('en-IN')} updated, ${job.added.toLocaleString('en-IN')} new)`
+          : ''}
+        .
       </p>
     );
   return (
     <div className="space-y-2" role="alert">
-      <p className="text-base text-destructive">
+      <p className="text-sm text-destructive">
         {earlier ? 'Last import failed. ' : ''}
         {job.message}
       </p>
       {job.errors.length > 0 && (
-        <ul className="text-xs space-y-1 max-h-48 overflow-y-auto rounded border p-2">
+        <Card variant="padded" render={<ul />} className="max-h-48 space-y-1 overflow-y-auto p-3 text-xs">
           {job.errors.map((e) => (
             <li key={`${e.row}-${e.message}`}>
               Row {e.row.toLocaleString('en-IN')}: {e.message}
@@ -122,7 +138,7 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
               and {(job.errorCount - job.errors.length).toLocaleString('en-IN')} more rows
             </li>
           )}
-        </ul>
+        </Card>
       )}
     </div>
   );
@@ -508,26 +524,39 @@ export function ImportExport({
             <SheetDescription>Download this view or the full database.</SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
-            <Button variant="outline" disabled={!!exporting} onClick={() => void exportCsv()}>
-              Export CSV
-            </Button>
-            <p className="text-base text-muted-foreground">Visible properties and matching rows.</p>
-            <Button
-              variant="outline"
-              disabled={!!exporting || (includeRelated && !relatedDatabases)}
-              onClick={() => void exportJson()}
-            >
-              Export JSON
-            </Button>
-            <p className="text-base text-muted-foreground">All rows, views and page content.</p>
-            {database.properties.some((p) => p.type === 'relation') && (
-              <label className="text-base flex gap-2 items-center">
-                <input type="checkbox" checked={includeRelated} onChange={(e) => setIncludeRelated(e.target.checked)} />
-                Include related databases
-              </label>
-            )}
+            <Card variant="list" render={<ul />}>
+              <li className="flex items-center gap-3 p-3">
+                <p className="min-w-0 flex-1 text-sm text-muted-foreground">Visible properties and matching rows.</p>
+                <Button variant="outline" disabled={!!exporting} onClick={() => void exportCsv()}>
+                  Export CSV
+                </Button>
+              </li>
+              <li className="space-y-2 p-3">
+                <div className="flex items-center gap-3">
+                  <p className="min-w-0 flex-1 text-sm text-muted-foreground">All rows, views and page content.</p>
+                  <Button
+                    variant="outline"
+                    disabled={!!exporting || (includeRelated && !relatedDatabases)}
+                    onClick={() => void exportJson()}
+                  >
+                    Export JSON
+                  </Button>
+                </div>
+                {database.properties.some((p) => p.type === 'relation') && (
+                  <label className="flex min-h-8 items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      className="db-check"
+                      checked={includeRelated}
+                      onChange={(e) => setIncludeRelated(e.target.checked)}
+                    />
+                    Include related databases
+                  </label>
+                )}
+              </li>
+            </Card>
             {exporting && (
-              <p className="text-base text-muted-foreground" role="status">
+              <p className="text-sm text-muted-foreground" role="status">
                 Exporting {exporting}…
               </p>
             )}
@@ -562,12 +591,12 @@ export function ImportExport({
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-5 db-controls">
             {source === 'sheet' ? (
               <fieldset disabled={busy || fetching} className="space-y-3">
-                <label className="block text-base">
+                <label className="block space-y-2 text-sm font-medium">
                   Google Sheets link
-                  <input
+                  <Input
                     aria-label="Google Sheets link"
                     type="url"
-                    className="block mt-2 w-full rounded border p-2"
+                    className="font-normal"
                     value={sheetLink}
                     placeholder="https://docs.google.com/spreadsheets/d/…"
                     onChange={(e) => {
@@ -580,53 +609,64 @@ export function ImportExport({
                   />
                 </label>
                 <p className="text-xs text-muted-foreground">Share the sheet with Anyone with the link → Viewer.</p>
-                <Button disabled={!sheetLink.trim()} onClick={() => void fetchSheet(true)}>
+                <Button
+                  variant={tabs.length ? 'outline' : 'default'}
+                  disabled={!sheetLink.trim()}
+                  onClick={() => void fetchSheet(true)}
+                >
                   {fetching ? 'Loading…' : 'Find tabs'}
                 </Button>
                 {tabs.length > 0 && (
                   <>
-                    <label className="flex items-center gap-2 text-base">
+                    <div className="flex items-center gap-2 text-sm font-medium">
                       Tab
-                      <select
+                      <OptionSelect
                         aria-label="Sheet tab"
+                        className="w-56 min-w-0"
+                        size="default"
                         value={tab}
-                        onChange={(e) => {
-                          setTab(e.target.value);
+                        onChange={(value) => {
+                          setTab(value);
                           reset();
                         }}
-                      >
-                        {!tabs.some((t) => t.gid === tab) && <option value={tab}>Linked tab</option>}
-                        {tabs.map((t) => (
-                          <option key={t.gid} value={t.gid}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        options={[
+                          ...(tabs.some((t) => t.gid === tab) ? [] : [{ value: tab, label: 'Linked tab' }]),
+                          ...tabs.map((t) => ({ value: t.gid, label: t.name })),
+                        ]}
+                      />
+                    </div>
                     {sheetNote && (
                       <p className="text-xs text-muted-foreground" role="status">
                         {sheetNote}
                       </p>
                     )}
-                    <Button onClick={() => void fetchSheet(false)}>Load tab</Button>
+                    <Button variant={parsed ? 'outline' : 'default'} onClick={() => void fetchSheet(false)}>
+                      Load tab
+                    </Button>
                   </>
                 )}
               </fieldset>
             ) : (
               // The same drop area as the history import's, in place of the browser's own file control.
               <label
-                className="flex cursor-pointer flex-col items-center gap-2 rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 keyboard-focus-within:ring-2 keyboard-focus-within:ring-ring"
+                className="flex cursor-pointer flex-col items-center gap-3 rounded-xl border border-dashed border-input p-6 text-center text-sm text-muted-foreground has-[:focus-visible]:border-ring has-[:disabled]:cursor-default"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
                   if (!busy && e.dataTransfer.files[0]) void load(e.dataTransfer.files[0]);
                 }}
               >
-                <Upload className="size-7 text-muted-foreground" aria-hidden />
-                <span className="text-base font-medium">
-                  {fileName ? 'Choose another CSV file, or drop it here' : 'Choose a CSV file, or drop it here'}
+                <Upload className="size-5" aria-hidden />
+                <span>
+                  {fileName ? (
+                    <span className="font-medium text-foreground">{fileName}</span>
+                  ) : (
+                    'Choose or drop a CSV file'
+                  )}
                 </span>
-                {fileName && <span className="max-w-full truncate text-xs text-muted-foreground">{fileName}</span>}
+                <span className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'text-foreground')} aria-hidden>
+                  {fileName ? 'Choose another file' : 'Choose file'}
+                </span>
                 <input
                   disabled={busy}
                   type="file"
@@ -644,120 +684,119 @@ export function ImportExport({
             )}
             {parsed && (
               <>
-                <p className="text-base text-muted-foreground">
+                <p className="text-sm text-muted-foreground">
                   {plural(parsed.records.length, 'row')} · {plural(parsed.headers.length, 'column')}
                 </p>
                 <fieldset disabled={busy} className="space-y-3">
-                  {parsed.headers.map((name, i) => {
-                    const property = mapping[i];
-                    const isNew = property && !database.properties.some((p) => p.id === property.id);
-                    return (
-                      <div
-                        className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-base items-center border-b pb-2"
-                        key={i}
-                      >
-                        <span className="truncate" title={name}>
-                          {name}
-                          <small className="block text-muted-foreground truncate">{parsed.records[0]?.[i]}</small>
-                        </span>
-                        <select
-                          aria-label={`Map ${name}`}
-                          value={property?.id ?? ''}
-                          onChange={(e) => {
-                            const existing = database.properties.find((p) => p.id === e.target.value);
-                            const next =
-                              e.target.value === 'new'
-                                ? inferredProperty(
-                                    name,
-                                    parsed.records.map((r) => r[i] ?? ''),
-                                    `p_${crypto.randomUUID().replace(/-/g, '')}`,
-                                  )
-                                : (existing ?? null);
-                            setMapping(mapping.map((p, j) => (j === i ? next : p)));
-                          }}
-                        >
-                          <option value="">Skip</option>
-                          {database.properties
-                            .filter((p) => !automatic(p.type))
-                            .map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name}
-                              </option>
-                            ))}
-                          {isNew && <option value={property.id}>New: {property.name}</option>}
-                          <option value="new">New property</option>
-                        </select>
-                        {isNew ? (
-                          <div className="flex gap-1">
-                            <input
-                              aria-label={`Name for ${name}`}
-                              className="min-w-0 w-1/2 rounded border p-1"
-                              value={property.name}
-                              onChange={(e) =>
-                                setMapping(mapping.map((p, j) => (j === i ? { ...property, name: e.target.value } : p)))
-                              }
-                            />
-                            <select
-                              aria-label={`Type for ${name}`}
-                              className="min-w-0 w-1/2"
-                              value={property.type}
-                              onChange={(e) => {
-                                try {
-                                  const next = csvOptions(
-                                    { ...property, type: e.target.value as Property['type'] },
-                                    parsed.records.map((r) => r[i] ?? ''),
-                                  );
-                                  setMapping(mapping.map((p, j) => (j === i ? next : p)));
-                                } catch (error) {
-                                  setNotice(errorText(error));
-                                }
-                              }}
-                            >
-                              {[
-                                'text',
-                                'number',
-                                'select',
-                                'multi_select',
-                                'status',
-                                'date',
-                                'checkbox',
-                                'url',
-                                'email',
-                                'phone',
-                              ].map((type) => (
-                                <option key={type} value={type}>
-                                  {type.replace(/_/g, ' ')}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : (
-                          <span className="text-muted-foreground">
-                            {property?.type.replace(/_/g, ' ') ?? 'Skipped'}
+                  <Card variant="list">
+                    {parsed.headers.map((name, i) => {
+                      const property = mapping[i];
+                      const isNew = property && !database.properties.some((p) => p.id === property.id);
+                      return (
+                        <div className="grid grid-cols-1 items-center gap-2 p-3 text-sm sm:grid-cols-3" key={i}>
+                          <span className="min-w-0 truncate font-medium" title={name}>
+                            {name}
+                            <span className="block truncate text-xs font-normal text-muted-foreground">
+                              {parsed.records[0]?.[i]}
+                            </span>
                           </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                  <label className="flex gap-2 items-center text-base">
+                          <OptionSelect
+                            aria-label={`Map ${name}`}
+                            className="w-full min-w-0"
+                            size="default"
+                            value={property?.id ?? ''}
+                            onChange={(value) => {
+                              const existing = database.properties.find((p) => p.id === value);
+                              const next =
+                                value === 'new'
+                                  ? inferredProperty(
+                                      name,
+                                      parsed.records.map((r) => r[i] ?? ''),
+                                      `p_${crypto.randomUUID().replace(/-/g, '')}`,
+                                    )
+                                  : (existing ?? null);
+                              setMapping(mapping.map((p, j) => (j === i ? next : p)));
+                            }}
+                            options={[
+                              { value: '', label: 'Skip' },
+                              ...database.properties
+                                .filter((p) => !automatic(p.type))
+                                .map((p) => ({ value: p.id, label: p.name })),
+                              ...(isNew ? [{ value: property.id, label: `New: ${property.name}` }] : []),
+                              { value: 'new', label: 'New property' },
+                            ]}
+                          />
+                          {isNew ? (
+                            <div className="flex min-w-0 gap-1.5">
+                              <Input
+                                aria-label={`Name for ${name}`}
+                                className="w-1/2 min-w-0"
+                                value={property.name}
+                                onChange={(e) =>
+                                  setMapping(
+                                    mapping.map((p, j) => (j === i ? { ...property, name: e.target.value } : p)),
+                                  )
+                                }
+                              />
+                              <OptionSelect
+                                aria-label={`Type for ${name}`}
+                                className="w-1/2 min-w-0"
+                                size="default"
+                                value={property.type}
+                                onChange={(value) => {
+                                  try {
+                                    const next = csvOptions(
+                                      { ...property, type: value as Property['type'] },
+                                      parsed.records.map((r) => r[i] ?? ''),
+                                    );
+                                    setMapping(mapping.map((p, j) => (j === i ? next : p)));
+                                  } catch (error) {
+                                    setNotice(errorText(error));
+                                  }
+                                }}
+                                options={(
+                                  [
+                                    'text',
+                                    'number',
+                                    'select',
+                                    'multi_select',
+                                    'status',
+                                    'date',
+                                    'checkbox',
+                                    'url',
+                                    'email',
+                                    'phone',
+                                  ] as const
+                                ).map((type) => ({ value: type, label: typeLabel(type) }))}
+                              />
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">
+                              {property ? typeLabel(property.type) : 'Skipped'}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </Card>
+                  <div className="flex items-center gap-2 text-sm font-medium">
                     Key column
-                    <select
+                    <OptionSelect
                       aria-label="Import key column"
+                      className="w-56 min-w-0"
+                      size="default"
                       value={keyProperty}
-                      onChange={(e) => setKeyProperty(e.target.value)}
-                    >
-                      <option value="">Add every row</option>
-                      {mapping
-                        .filter((p): p is Property => !!p && !['person', 'multi_select', 'files'].includes(p.type))
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
+                      onChange={setKeyProperty}
+                      options={[
+                        { value: '', label: 'Add every row' },
+                        ...mapping
+                          .filter((p): p is Property => !!p && !['person', 'multi_select', 'files'].includes(p.type))
+                          .map((p) => ({ value: p.id, label: p.name })),
+                      ]}
+                    />
+                  </div>
                 </fieldset>
-                <div className="overflow-hidden rounded-md border">
+                <Card className="overflow-hidden">
                   <Table className="text-xs">
                     <TableHeader>
                       <TableRow>
@@ -778,7 +817,7 @@ export function ImportExport({
                       ))}
                     </TableBody>
                   </Table>
-                </div>
+                </Card>
                 <Button disabled={busy || job?.status === 'done'} onClick={() => void (paused ? resume() : start())}>
                   {busy ? 'Importing…' : paused ? 'Resume import' : 'Import rows'}
                 </Button>
@@ -792,7 +831,7 @@ export function ImportExport({
             />
             {paused && <Button variant="outline" disabled={busy} onClick={() => void cancelPaused()}>Cancel import</Button>}
             {notice && (
-              <p className="text-base text-destructive" role="alert">
+              <p className="text-sm text-destructive" role="alert">
                 {notice}
               </p>
             )}

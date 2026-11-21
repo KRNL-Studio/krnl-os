@@ -1,6 +1,8 @@
 use super::*;
 use crate::functions::agent_api::tests::{Studio, World};
+use crate::functions::agent_dispatch::tests::agent_tool;
 use crate::functions::agent_dispatch::Reply;
+use crate::functions::github_management::tests::post;
 use crate::functions::knowledge::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};
 use crate::functions::{fields, now_ms, prosemirror};
 use crate::rpc::Identity;
@@ -81,6 +83,92 @@ fn error(reply: AppResult<Value>, code: &str, message: &str) {
 }
 fn paragraph(id: &str, text: &str) -> Value {
     json!({ "id": id, "type": "paragraph", "content": [{ "type": "text", "text": text, "styles": {} }] })
+}
+
+async fn document_rpc(app: &std::sync::Arc<crate::App>, kind: &str, path: &str, args: Value) -> Value {
+    let (status, body) =
+        post(app, "/api/rpc", Some(&app.token), json!({ "calls": [{ "kind": kind, "path": path, "args": args }] }))
+            .await;
+    assert_eq!(status, 200, "{path}: {body}");
+    body["results"][0].clone()
+}
+
+async fn document_snapshot(app: &std::sync::Arc<crate::App>, id: &Value) -> Value {
+    let answer = document_rpc(app, "query", "prosemirror:getSnapshot", json!({ "id": id })).await;
+    assert_eq!(answer["status"], "success", "{answer}");
+    answer["value"].clone()
+}
+
+// TS: prosemirror.ts:288,481 and docsNode.ts:25. A typed edit goes to storage via submitSteps,
+// then the agent reads that version. A malformed batch leaves the earlier version intact.
+#[tokio::test]
+async fn public_document_steps_keep_marks_and_null_attributes_across_rollback_and_reopen() {
+    let f = Fx::new("public-yjs-round-trip");
+    let app = &f.w.app;
+    let key = f.w.raw_key("Document writes");
+    let (status, reply) = agent_tool(
+        app,
+        &key,
+        AGENT,
+        "doc_write",
+        json!({ "title": "Notes", "project": f.project, "markdown": "Before typing" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    let id = &reply["result"]["id"];
+    let version = reply["result"]["baseVersion"].as_u64().unwrap();
+    let mention = json!({ "type": "mention", "attrs": { "memberId": f.s.owner, "name": "Rohit" },
+        "marks": [{ "type": "bold" }] });
+    let block = json!({ "type": "blockContainer", "attrs": { "id": "marked-block" }, "content": [{
+        "type": "paragraph", "attrs": { "textAlignment": null }, "content": [mention]
+    }] });
+    let insert = |block| {
+        json!({ "stepType": "replace", "from": 1, "to": 1,
+        "slice": { "content": [block] } })
+        .to_string()
+    };
+    let submit = |version, steps| {
+        document_rpc(
+            app,
+            "mutation",
+            "prosemirror:submitSteps",
+            json!({ "id": id, "version": version, "clientId": "editor", "steps": steps }),
+        )
+    };
+    let got = submit(version, vec![insert(block)]).await;
+    assert_eq!((&got["status"], &got["value"]), (&json!("success"), &json!({ "status": "synced" })), "{got}");
+    let read_args = json!({ "id": id, "format": "blocks" });
+    let (status, before) = agent_tool(app, &key, AGENT, "doc_read", read_args.clone()).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["result"]["baseVersion"], version + 1);
+    assert_eq!(before["result"]["blocks"][0]["id"], "marked-block");
+
+    let saved = document_snapshot(app, id).await;
+    assert_eq!(saved["version"], version + 1, "{saved}");
+    let content: Value = serde_json::from_str(saved["content"].as_str().unwrap()).unwrap();
+    let paragraph = &content["content"][0]["content"][0]["content"][0];
+    assert_eq!(paragraph["attrs"].get("textAlignment"), Some(&Value::Null));
+    assert_eq!(paragraph["content"][0], mention);
+
+    let rejected = submit(
+        version + 1,
+        vec![
+            insert(json!({ "type": "blockContainer", "attrs": { "id": "rolled-back" },
+            "content": [{ "type": "paragraph" }] })),
+            "not a step".to_owned(),
+        ],
+    )
+    .await;
+    assert_eq!(rejected["status"], "error", "{rejected}");
+    assert_eq!(document_snapshot(app, id).await, saved, "the rejected batch left no partial edit");
+    assert_eq!(agent_tool(app, &key, AGENT, "doc_read", read_args.clone()).await, (200, before.clone()));
+
+    let path = app.store.path().to_owned();
+    let who = app.identity.clone();
+    drop(f);
+    let reopened = std::sync::Arc::new(crate::App::new(krnl_store::Store::open(&path, &[5u8; 32]).unwrap(), who, None));
+    assert_eq!(agent_tool(&reopened, &key, AGENT, "doc_read", read_args).await, (200, before));
+    assert_eq!(document_snapshot(&reopened, id).await, saved);
 }
 
 // TS: hub/convex/knowledgeTransport.test.ts:62, all assertions for these two actions and doc_read.

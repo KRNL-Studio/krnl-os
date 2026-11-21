@@ -60,7 +60,7 @@ export function ExportCard({ target, action, resumeNote }: { target: Target; act
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={pct}
-          className="h-2 overflow-hidden rounded-full bg-muted"
+          className="h-1.5 overflow-hidden rounded-full bg-muted"
         >
           <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
         </div>
@@ -137,7 +137,8 @@ export function ExportCard({ target, action, resumeNote }: { target: Target; act
             </Button>
           </>
         ) : (
-          <Button onClick={() => run(true)}>
+          // Two exports share the page, so neither start is the page's one orange button.
+          <Button variant="outline" onClick={() => run(true)}>
             <Download /> {action}
           </Button>
         )}

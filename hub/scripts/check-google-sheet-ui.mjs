@@ -67,6 +67,8 @@ try {
                 csv: `Name,Amount,Email\n${Array.from({ length: 501 }, (_, i) => `Lead ${i},${i},lead${i}@example.com`).join('\n')}`,
               };
         } else if (call.path === 'databases:properties') value = null;
+        // No import of this database left part done.
+        else if (call.path === 'databaseImports:latest') value = null;
         else if (call.path === 'databases:rowsAdd') {
           batches.push(call.args);
           if (call.args.rows.length === 1 && !failed) {
@@ -93,6 +95,11 @@ try {
             : 'text/html',
     });
   });
+  /** The system Select: open it, then choose by the option's name (selectOption works on a native select only). */
+  const choose = async (name, option) => {
+    await page.getByRole('combobox', { name }).click();
+    await page.getByRole('option', { name: option, exact: true }).click();
+  };
   // New-database entry opens the Sheets flow immediately.
   await page.goto('https://atlas.test/sheets?import=sheet');
   await expect(page.getByRole('heading', { name: 'Import from Google Sheets' })).toBeVisible();
@@ -100,12 +107,12 @@ try {
     .getByRole('textbox', { name: 'Google Sheets link' })
     .fill('https://docs.google.com/spreadsheets/d/test_sheet/edit#gid=7');
   await page.getByRole('button', { name: 'Find tabs' }).click();
-  await expect(page.getByRole('combobox', { name: 'Sheet tab' })).toHaveValue('7');
-  await page.getByRole('combobox', { name: 'Sheet tab' }).selectOption('0');
+  await expect(page.getByRole('combobox', { name: 'Sheet tab' })).toHaveText('Leads');
+  await choose('Sheet tab', 'Archive');
   await page.getByRole('button', { name: 'Load tab' }).click();
   await expect(page.getByRole('combobox', { name: 'Map Email' })).toBeVisible();
-  await expect(page.getByRole('combobox', { name: 'Type for Email' })).toHaveValue('email');
-  await page.getByRole('combobox', { name: 'Import key column' }).selectOption('title');
+  await expect(page.getByRole('combobox', { name: 'Type for Email' })).toHaveText('Email');
+  await choose('Import key column', 'Name');
   await page.getByRole('button', { name: 'Import rows', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Completed batches are kept');
   await expect(page.getByRole('progressbar')).toHaveAttribute('value', '500');

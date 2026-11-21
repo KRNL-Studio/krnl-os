@@ -75,7 +75,8 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
   if (phone) await page.getByRole('button', { name: 'Select', exact: true }).click();
   await tick(3);
   await bar.getByRole('button', { name: 'Move', exact: true }).click();
-  await page.getByLabel('Project to move them to').selectOption(ops);
+  await page.getByRole('combobox', { name: 'Project to move them to' }).click();
+  await page.getByRole('option', { name: 'Ops', exact: true }).click();
   await page.getByRole('button', { name: 'Move them' }).click();
   await page.getByText('Moved 1 issue to Ops').waitFor();
   const moved = await issue(3);

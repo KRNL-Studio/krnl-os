@@ -25,7 +25,7 @@
   margin: 0;
   padding: 0;
   font-family: var(--font-display, 'Geist', system-ui, sans-serif);
-  font-size: 28px;
+  font-size: var(--text-2xl);
   line-height: 34px;
   font-weight: 700;
   letter-spacing: -0.03em;
@@ -37,7 +37,7 @@
   color: var(--muted-foreground);
 }
 .record-peek .record-title {
-  font-size: 20px;
+  font-size: var(--text-xl);
   line-height: 28px;
 }
 
@@ -120,7 +120,7 @@
 }
 
 .record-section-title {
-  font-size: 15px;
+  font-size: var(--text-md);
   line-height: 22px;
   font-weight: 600;
   color: var(--foreground);
@@ -165,7 +165,7 @@
   align-items: center;
   gap: 6px;
   height: 24px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--muted-foreground);
   white-space: nowrap;
 }
@@ -180,7 +180,7 @@
   min-height: 24px;
   display: flex;
   align-items: center;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 20px;
   color: var(--foreground);
   overflow-wrap: break-word;
@@ -255,7 +255,7 @@
   min-height: 30px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 500;
   line-height: 18px;
   color: var(--muted-foreground);
@@ -292,6 +292,19 @@
   margin-inline: -48px;
   min-height: 160px;
 }
+/* On a phone the editor keeps 12 pixels each side (index.css), so the notes start where the
+   properties do, in the peek as on the page. */
+@media (max-width: 767px) {
+  .record-peek .record-body {
+    margin-inline: -16px;
+  }
+}
+@media (max-width: 639px) {
+  .record-body,
+  .record-peek .record-body {
+    margin-inline: -12px;
+  }
+}
 
 .record-activity-item {
   display: flex;
@@ -324,7 +337,7 @@
   resize: vertical;
   border: 0;
   background: transparent;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 20px;
   outline: none;
 }
@@ -334,19 +347,6 @@
   gap: 10px;
   align-items: flex-start;
 }
-.record-avatar {
-  display: grid;
-  width: 26px;
-  height: 26px;
-  flex: none;
-  place-items: center;
-  border-radius: 999px;
-  background: var(--muted);
-  color: var(--muted-foreground);
-  font-size: 10px;
-  font-weight: 600;
-}
-
 /* Long text on a row page wraps; the grid's one-line text style does not apply. */
 .db-wrap-text {
   font-size: inherit;
@@ -400,12 +400,41 @@
   }
 }
 
-/* Checkboxes: the accent colour, a 16px box. Used by cells across the database and the record page. */
+/* Checkboxes, drawn as the table's canvas draws them: a hairline box that fills with ink and shows a tick
+   in the page colour when on. The same in both themes, and never the browser's own box. */
 .db-check {
+  appearance: none;
+  display: inline-grid;
+  flex: none;
+  place-content: center;
   width: 16px;
   height: 16px;
-  accent-color: var(--primary);
+  margin: 0;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 4px;
+  background: transparent;
   cursor: pointer;
+}
+.db-check::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  background: var(--background);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.6 3.6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  visibility: hidden;
+}
+.db-check:indeterminate::before {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 6h6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+.db-check:checked,
+.db-check:indeterminate {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.db-check:checked::before,
+.db-check:indeterminate::before {
+  visibility: visible;
 }
 .db-check:disabled {
   cursor: default;
@@ -422,7 +451,7 @@
   padding: 4px 8px;
   border-radius: 6px;
   text-align: left;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 18px;
 }
 .db-option-row:hover,
@@ -465,7 +494,7 @@
   min-width: 0;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink-900);
 }
@@ -479,25 +508,6 @@
   height: 13px;
   flex: none;
   color: var(--ink-500);
-}
-/* The page editor's stylesheet (`.bn-shadcn svg` in @blocknote/shadcn) draws every icon without a size class
-   at its drawn 24px, over the sizes buttons and the rules above give it. A linked view takes those sizes back:
-   the buttons' from their classes, the rest restated here at a weight that beats the editor's rule. */
-.bn-shadcn .db-linked-view svg:not([class*='size-']) {
-  width: revert-layer;
-  height: revert-layer;
-}
-.bn-shadcn .db-linked-view :is(.db-header-icon, .db-search-field > svg, .db-title-actions [data-row-actions] svg) {
-  width: 14px;
-  height: 14px;
-}
-.bn-shadcn .db-linked-view :is(.db-linked-title svg, .db-cell-edit svg) {
-  width: 13px;
-  height: 13px;
-}
-.bn-shadcn .db-linked-view .db-filter-chip button svg {
-  width: 12px;
-  height: 12px;
 }
 .db-linked-tabs {
   display: flex;
@@ -516,7 +526,7 @@
   gap: 6px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--ink-600);
 }
 .db-linked-tab[aria-selected='true'] {
@@ -542,7 +552,7 @@
   padding: 6px 10px;
   border-radius: 8px;
   background: var(--ink-50);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 16px;
   color: var(--ink-700);
 }
@@ -580,11 +590,11 @@
   background: var(--ink-50);
 }
 .db-linked-choice strong {
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
 }
 .db-linked-choice span {
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 16px;
   color: var(--ink-600);
 }
@@ -593,6 +603,6 @@
   padding: 12px 14px;
   border: 1px dashed var(--border);
   border-radius: 12px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--ink-600);
 }

@@ -70,7 +70,10 @@ function serverEnv(port, schema) {
 async function rpc(base, kind, fn, fnArgs = {}, token = 'dev') {
   const res = await fetch(`${base}/api/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    // A fresh connection each time. A journey that blocks the event loop past the server's keep-alive (doc-mentions
+    // runs as-person.mts with execFileSync) left fetch reusing a socket the server had closed: "fetch failed, other
+    // side closed". Retrying instead could run a mutation twice.
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, connection: 'close' },
     body: JSON.stringify({ calls: [{ kind, path: fn, args: fnArgs }] }),
   });
   if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);

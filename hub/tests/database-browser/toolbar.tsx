@@ -11,7 +11,7 @@ import { filePaste } from '../../src/docs/filePaste';
 import { fileId } from '../../src/knowledge/attachments';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import type { ComponentProps } from 'react';
+import type { ComponentProps, CSSProperties } from 'react';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
@@ -78,7 +78,12 @@ createRoot(document.getElementById('root')!).render(
             </DatabaseBlockContext.Provider>
           </ThemeProvider>
         ) : (
-          <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+          // The page's own frame (DatabasePage): from md up a table fills the panel's height and scrolls inside it.
+          <div className="db-page flex min-w-0 flex-col" data-fill="" style={{ '--shell-h': '100dvh' } as CSSProperties}>
+            <div className="db-page-body min-w-0 px-4 pt-6 sm:px-6">
+              <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+            </div>
+          </div>
         )}
       </WorkspaceContext>
     </MemoryRouter>

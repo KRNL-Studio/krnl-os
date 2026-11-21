@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { DateField } from '@/components/DateField';
 import {
   completeCondition,
   kindOf,
@@ -44,6 +45,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { OptionSelect, type SelectOption } from '@/components/OptionSelect';
+import { totalLabel } from './presentation';
 import { plural } from '@/lib/selection';
 import {
   resultType,
@@ -56,7 +59,6 @@ import {
 } from '../../shared/databases';
 
 type Member = { id: string; name: string };
-type Choice = { value: string; label: string };
 
 /** A small menu that looks like a select: the current value on the button, the options in a menu. */
 function ChoiceMenu({
@@ -70,7 +72,7 @@ function ChoiceMenu({
 }: {
   label: string;
   value: string;
-  choices: Choice[];
+  choices: SelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;
@@ -142,7 +144,7 @@ function labelFor(op: Leaf['op'], kind: string): string {
   }
 }
 
-function operatorChoices(property: Property): Choice[] {
+function operatorChoices(property: Property): SelectOption[] {
   const kind = kindOf(property);
   const ops: Leaf['op'][] =
     kind === 'number'
@@ -219,7 +221,7 @@ function MultiChoiceMenu({
 }: {
   label: string;
   value: string[];
-  choices: Choice[];
+  choices: SelectOption[];
   onChange: (value: string[]) => void;
 }) {
   const named = (id: string) => choices.find((c) => c.value === id)?.label ?? id;
@@ -307,6 +309,16 @@ function ConditionRow({
       change(next);
     }
   };
+  // Values apply as they are typed, once they are complete. Nothing waits for blur.
+  const typed = (next: string) => {
+    setText(next);
+    const value = valueFromText(next, property, draft.op);
+    if (value === undefined) {
+      setInvalid(next.trim() !== '');
+      return;
+    }
+    commit({ ...draft, value });
+  };
   const options = ['person', 'created_by', 'edited_by'].includes(property.type)
     ? members
     : (property.settings?.options ?? []);
@@ -381,24 +393,17 @@ function ConditionRow({
             ]}
             onChange={(v) => commit({ ...draft, value: v === 'yes' })}
           />
+        ) : kind === 'date' || kind === 'time' ? (
+          <DateField className="db-rule-input" aria-label="Rule value" aria-invalid={invalid} placeholder="Pick a date" value={text} onChange={typed} />
         ) : (
           <Input
             className="db-rule-input"
             aria-label="Rule value"
             aria-invalid={invalid || undefined}
-            type={kind === 'date' || kind === 'time' ? 'date' : kind === 'number' ? 'number' : 'text'}
-            placeholder={kind === 'number' ? 'Number' : kind === 'text' ? 'Type a value' : undefined}
+            type={kind === 'number' ? 'number' : 'text'}
+            placeholder={kind === 'number' ? 'Number' : 'Type a value'}
             value={text}
-            onChange={(e) => {
-              // Values apply as they are typed, once they are complete. Nothing waits for blur.
-              setText(e.target.value);
-              const value = valueFromText(e.target.value, property, draft.op);
-              if (value === undefined) {
-                setInvalid(e.target.value.trim() !== '');
-                return;
-              }
-              commit({ ...draft, value });
-            }}
+            onChange={(e) => typed(e.target.value)}
           />
         ))}
       <Button variant="ghost" size="icon-sm" aria-label="Remove rule" onClick={remove}>
@@ -929,43 +934,41 @@ export function ViewControls({
                   change={change}
                   editable={editable}
                 />
-                <fieldset disabled={!editable}>
-                  <legend className="mb-2 font-medium">Calculate</legend>
-                  <div className="space-y-2">
-                    {properties.map((p) => (
-                      <div key={p.id} className="flex items-center gap-2">
-                        <span className="flex-1 truncate">{p.name}</span>
-                        <select
-                          aria-label={`Total for ${p.name}`}
-                          value={config.totals?.[p.id] ?? ''}
-                          onChange={(e) => {
-                            const totals = { ...config.totals };
-                            if (e.target.value) totals[p.id] = e.target.value as 'sum';
-                            else delete totals[p.id];
-                            change({ ...config, totals });
-                          }}
-                        >
-                          <option value="">No total</option>
-                          <option value="count">Count</option>
-                          {resultType(p) === 'number' &&
-                            ['sum', 'average', 'min', 'max'].map((v) => (
-                              <option key={v} value={v}>
-                                {v}
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                    ))}
-                  </div>
+                <fieldset disabled={!editable} className="space-y-1">
+                  <legend className="mb-2 text-sm font-medium">Calculate</legend>
+                  {properties.map((p) => (
+                    <div key={p.id} className="flex min-h-9 items-center gap-3 text-sm">
+                      <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                      <OptionSelect
+                        size="sm"
+                        aria-label={`Total for ${p.name}`}
+                        className="w-36"
+                        value={config.totals?.[p.id] ?? ''}
+                        onChange={(value) => {
+                          const totals = { ...config.totals };
+                          if (value) totals[p.id] = value as 'sum';
+                          else delete totals[p.id];
+                          change({ ...config, totals });
+                        }}
+                        options={[
+                          { value: '', label: 'No total' },
+                          { value: 'count', label: 'Count' },
+                          ...(resultType(p) === 'number'
+                            ? ['sum', 'average', 'min', 'max'].map((v) => ({ value: v, label: totalLabel(v) }))
+                            : []),
+                        ]}
+                      />
+                    </div>
+                  ))}
                 </fieldset>
-                <label className="flex gap-2 items-center">
-                  Freeze columns
-                  <input
+                <label className="flex min-h-9 items-center gap-3 text-sm">
+                  <span className="flex-1">Freeze columns</span>
+                  <Input
                     disabled={!editable}
                     type="number"
                     min={0}
                     max={visible.length}
-                    className="w-16 rounded border p-1"
+                    className="h-7 w-20"
                     aria-label="Frozen columns"
                     value={config.frozen ?? 1}
                     onChange={(e) => change({ ...config, frozen: Number(e.target.value) })}
@@ -1099,26 +1102,27 @@ function LayoutSettings({
     choices: { id: string; name: string }[],
     fallback = '',
   ) => (
-    <label className="flex items-center justify-between gap-3 text-base">
-      {label}
-      <select
+    <div className="flex min-h-9 items-center gap-3 text-sm">
+      <span className="flex-1">{label}</span>
+      <OptionSelect
+        size="sm"
         aria-label={label}
+        className="w-40"
         value={String(settings[key] ?? fallback)}
-        onChange={(e) => change({ ...config, settings: { ...settings, [key]: e.target.value || undefined } })}
-      >
-        <option value="">{key === 'swimlane' ? 'None' : key === 'endDateProperty' ? 'Date range' : 'Automatic'}</option>
-        {choices.map((choice) => (
-          <option key={choice.id} value={choice.id}>
-            {choice.name}
-          </option>
-        ))}
-      </select>
-    </label>
+        onChange={(value) => change({ ...config, settings: { ...settings, [key]: value || undefined } })}
+        options={[
+          { value: '', label: key === 'swimlane' ? 'None' : key === 'endDateProperty' ? 'Date range' : 'Automatic' },
+          ...choices.map((choice) => ({ value: choice.id, label: choice.name })),
+        ]}
+      />
+    </div>
   );
   const dates = properties.filter((p) => p.type === 'date');
+  // A table or a list has no layout settings of its own.
+  if (!['board', 'gallery', 'calendar', 'timeline'].includes(type)) return null;
   return (
-    <fieldset disabled={!editable} className="space-y-3">
-      <legend className="font-medium mb-3">Layout · {type[0].toUpperCase() + type.slice(1)}</legend>
+    <fieldset disabled={!editable} className="space-y-1">
+      <legend className="mb-2 text-sm font-medium">Layout · {type[0].toUpperCase() + type.slice(1)}</legend>
       {type === 'board' && (
         <>
           {select(
@@ -1126,9 +1130,10 @@ function LayoutSettings({
             'Swimlanes',
             properties.filter((p) => ['select', 'status', 'person'].includes(p.type) && p.id !== config.groupBy),
           )}
-          <label className="flex items-center gap-2 text-base">
+          <label className="flex min-h-9 items-center gap-2 text-sm">
             <input
               type="checkbox"
+              className="db-check"
               checked={(settings as typeof settings & { showEmptyGroups?: boolean }).showEmptyGroups ?? false}
               onChange={(e) => {
                 const next = { ...settings, showEmptyGroups: e.target.checked };
@@ -1178,9 +1183,10 @@ function LayoutSettings({
             'End date',
             dates.filter((p) => p.id !== (settings.dateProperty ?? dates[0]?.id)),
           )}
-          <label className="flex items-center gap-2 text-base">
+          <label className="flex min-h-9 items-center gap-2 text-sm">
             <input
               type="checkbox"
+              className="db-check"
               checked={settings.timelineTable !== false}
               onChange={(e) => change({ ...config, settings: { ...settings, timelineTable: e.target.checked } })}
             />

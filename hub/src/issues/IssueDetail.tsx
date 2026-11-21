@@ -38,10 +38,12 @@ import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './Iss
 import { IssueTriage } from './IssueTriage';
 import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Card } from '@/components/ui/card';
+import { DateField } from '@/components/DateField';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -114,6 +116,7 @@ function IssueDetailView() {
   const [closing, setClosing] = useState<Status | null>(null);
   const folders = useFolders(projectId);
   const fileItem = useFileItem();
+  const mobile = useIsMobile();
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
 
   useEffect(() => {
@@ -134,7 +137,7 @@ function IssueDetailView() {
     return (
       <>
         <PageHeader title="Not found" />
-        <Empty title="This issue is gone, or you cannot see it" action={<Button variant="outline" render={<Link to={back} />}>Back to issues</Button>} />
+        <Empty title="This issue is gone, or you cannot see it" action={{ label: 'Back to issues', render: <Link to={back} /> }} />
       </>
     );
 
@@ -201,15 +204,8 @@ function IssueDetailView() {
               </>
             )}
             <dt className="text-muted-foreground">Due</dt>
-            <dd className="flex items-center gap-1">
-              <input
-                type="date"
-                value={issue.dueDate ?? ''}
-                disabled={!canEdit}
-                onChange={(e) => void set({ dueDate: e.target.value || null })}
-                className="h-7 min-w-0 max-w-48 rounded-md border border-input bg-background px-2.5 text-base hover:bg-muted"
-                aria-label="Due date"
-              />
+            <dd className="min-w-0">
+              <DateField look="picker" value={issue.dueDate ?? ''} disabled={!canEdit} onChange={(due) => void set({ dueDate: due || null })} placeholder="No due date" aria-label="Due date" />
             </dd>
             <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
             <dd className="flex flex-wrap items-center gap-1">
@@ -246,16 +242,22 @@ function IssueDetailView() {
           <PanelBoundary label="GitHub section"><IssueGitHub issueId={issue._id} /></PanelBoundary>
   </>);
 
+  const notices = (
+    <PanelBoundary label="GitHub banner">
+      <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
+    </PanelBoundary>
+  );
+
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
-        <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
+      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key, whole: true }]}>
+        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" title="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
         <Button variant="ghost" size="sm" aria-label="Copy branch name" title={`Copy branch name: ${branch}`} onClick={() => void copyBranch()}>
           <GitBranch /> <span data-mobile-hide>Copy branch name</span>
         </Button>
         {atLeast(entry.perms.agents, 'edit') && (
           <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
-            <Bot /> <span data-mobile-hide>Hand to an agent</span><span data-mobile-only className="hidden">Agent</span>
+            <Bot /> <span data-mobile-hide>Hand to an agent</span>
           </Button>
         )}
         {canDelete && (
@@ -290,11 +292,11 @@ function IssueDetailView() {
           <X />
         </Button>
       </PageHeader>
-      <PanelBoundary label="GitHub banner">
-        <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
-      </PanelBoundary>
+      {!mobile && notices}
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+        {/* On a phone the notices scroll away with the issue, so they never hold half the screen. */}
+        {mobile && notices}
         <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
           <div className="mx-auto max-w-3xl">
             <label htmlFor="issue-title-edit" className="sr-only">Title</label>

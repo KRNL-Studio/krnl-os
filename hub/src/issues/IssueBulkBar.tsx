@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import type { FunctionArgs, FunctionReturnType } from 'convex/server';
@@ -13,7 +13,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Calendar } from '@/components/DateField';
+import { OptionSelect } from '@/components/OptionSelect';
 import { SelectionBar } from '@/components/SelectionBar';
 import { useWorkspace } from '@/shell/workspace';
 import { useFolders } from '@/folders/model';
@@ -181,6 +182,7 @@ export function IssueBulkBar({
 function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string | null) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [date, setDate] = useState('');
+  const gridId = useId();
   const set = async (due: string | null) => {
     await onSet(due);
     setOpen(false);
@@ -188,9 +190,14 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>Due date</PopoverTrigger>
-      <PopoverContent align="start" className="grid w-64 gap-2 p-2">
-        <Input type="date" aria-label="Due date" value={date} onChange={(e) => setDate(e.target.value)} />
-        <div className="flex gap-1">
+      {/* Focus starts on the day, as in every date field, so the arrow keys move it at once. */}
+      <PopoverContent
+        align="start"
+        className="grid w-auto gap-2 p-2"
+        initialFocus={() => document.getElementById(gridId)?.querySelector<HTMLElement>('[tabindex="0"]') ?? true}
+      >
+        <Calendar id={gridId} value={date} onSelect={setDate} />
+        <div className="flex gap-1 border-t pt-2">
           <Button size="sm" disabled={!date} onClick={() => void set(date)}>
             Set due date
           </Button>
@@ -284,7 +291,7 @@ function MoveTo({
         Move
       </PopoverTrigger>
       <PopoverContent align="start" className="grid w-72 max-w-[calc(100vw-2rem)] gap-2 p-2">
-        <NativeSelect
+        <OptionSelect
           aria-label="Project to move them to"
           value={target}
           onChange={(v) => {
@@ -294,7 +301,7 @@ function MoveTo({
           options={others.map((p) => ({ value: p.project._id, label: p.project.name }))}
         />
         {tree.flat.length > 0 && (
-          <NativeSelect
+          <OptionSelect
             aria-label="Folder"
             value={folder}
             onChange={setFolder}

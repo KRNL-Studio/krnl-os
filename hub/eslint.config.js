@@ -104,6 +104,8 @@ export default defineConfig([
       'atlas/no-smooth-scroll': 'error',
       'atlas/type-scale': 'error',
       'atlas/token-colours': 'error',
+      'atlas/system-select': 'error',
+      'atlas/system-dialog': 'error',
       // window.confirm, alert and prompt block the page and cannot be styled: use confirmAction (src/lib/confirm.ts).
       'no-alert': 'error',
     },
@@ -111,8 +113,10 @@ export default defineConfig([
   // The landing page is its own always-light look with its own palette and display sizes (src/pages/landing/landing.css).
   {
     files: ['src/pages/Landing.tsx', 'src/pages/landing/**/*.{ts,tsx}'],
-    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off' },
+    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off', 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' },
   },
+  // Dev mode's panel runs inside someone else's site, in plain DOM with no React and none of the primitives.
+  { files: ['src/devmode/embed/**/*.ts'], rules: { 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' } },
   // The one place that may say 'smooth': it checks prefers-reduced-motion first.
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.

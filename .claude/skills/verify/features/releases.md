@@ -26,7 +26,8 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   and an id that is not linked opens the first product), the finished-issues region asks `combobox "Capture to"`
   (each row's button reads **Capture LAU-n to <name>**), and a release page's trail reads **<name> releases**.
   **Manage products** opens **Add a product**; its footer unlinks only the product on screen
-  (**Unlink <name>**), revoking only that product's token. One product shows none of this.
+  (**Unlink <name>**), revoking only that product's token, after an `alertdialog "Unlink <name>?"` is answered
+  **Unlink** (Cancel has the focus; Escape keeps the product). One product shows none of this.
 - **The GitHub dialog** (KOB-21): `journeys/github-dialog.mjs` (also `--phone`) gives a project nine
   repositories, in the browser only, and checks the dialog stays on screen, scrolls and Connect can be pressed.
 - **From GitHub** (KOB-44), on the Log tab: `region "From GitHub"` with a summary ("2 of 2 repositories send to

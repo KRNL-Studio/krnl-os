@@ -18,7 +18,8 @@ export type Snapshot = { products: Product[]; entries: Entry[]; releases: Releas
 type Result<T> = { ok: boolean; data?: T; error?: { code: string; message: string } };
 
 export const KIND_LABEL: Record<Kind, string> = { feature: 'New', improvement: 'Improved', fix: 'Fixed', security: 'Security', internal: 'Internal' };
-export const KIND_TONE: Record<Kind, 'review' | 'teal' | 'orange' | 'blocked' | 'info'> = { feature: 'review', improvement: 'teal', fix: 'orange', security: 'blocked', internal: 'info' };
+/** Status tones only: orange is for what waits on you, and teal, orange and pink are for database options. */
+export const KIND_TONE: Record<Kind, 'review' | 'done' | 'neutral' | 'blocked' | 'info'> = { feature: 'review', improvement: 'done', fix: 'neutral', security: 'blocked', internal: 'info' };
 export const KINDS = Object.keys(KIND_LABEL) as Kind[];
 
 /** Who recorded an entry. Entries from before authors were recorded fall back to their source. */

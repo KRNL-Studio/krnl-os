@@ -28,7 +28,8 @@ every list uses (KOB-146). Each goes by its own rule: one that cannot is skipped
   over `databases:create` with rows over `databases:rowsAdd`.
 - **Handles.** Boxes are `Select <title>`. Bars are toolbars "Selected pages and databases", "Selected boards",
   "Selected archived things", "Selected archived projects and channels" and "Selected rows". A table's header box
-  is "Select all loaded rows"; a phone shows rows as cards with a box each. The dialog's field is "Type N to confirm".
+  is "Select all loaded rows"; a phone shows rows as cards with a box each. The confirm is an `alertdialog`; its field
+  is "Type N to confirm".
 - **Proof.** `docs:get` `folderId` and `archived`, and null once deleted; `boards:archived`; `databases:get` `rowCount`.
 
 ## Gotchas

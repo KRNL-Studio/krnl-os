@@ -8,14 +8,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { SelectionDock } from '@/components/SelectionBar';
 import { useChecked, useEscapeClears } from '@/lib/selection';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
@@ -91,8 +84,8 @@ export function Inbox() {
   return (
     <>
       <PageHeader title="Inbox" />
-      <div className="mx-auto w-full max-w-3xl px-3 py-4">
-        <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
+        <div className="animate-rise px-1 pb-5">
           <p className="text-md font-medium">
             {greeting()}, {w.me.name.split(' ')[0]}
           </p>
@@ -174,27 +167,16 @@ export function Inbox() {
           <InboxBar mode={mode} picked={picked} shown={entries.length} onSelectAll={() => all(keys)} onClear={clear} />
         )}
       </div>
-      <Dialog open={confirming} onOpenChange={setConfirming}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Mark all as done?</DialogTitle>
-            <DialogDescription>
-              This moves {plural(current.length)} to Done
-              {current.length >= OPEN_LIMIT ? ` (the newest ${OPEN_LIMIT}; more are waiting behind them)` : ''}. Snoozed
-              items and older questions stay where they are. You can undo it straight after, or move items back
-              from Done.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => setConfirming(false)}>
-              Cancel
-            </Button>
-            <Button type="button" onClick={() => void doneEverything()}>
-              Mark {plural(current.length)} as done
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title="Mark all as done?"
+        description={`This moves ${plural(current.length)} to Done${
+          current.length >= OPEN_LIMIT ? ` (the newest ${OPEN_LIMIT}; more are waiting behind them)` : ''
+        }. Snoozed items and older questions stay where they are. You can undo it straight after, or move items back from Done.`}
+        confirmLabel={`Mark ${plural(current.length)} as done`}
+        onConfirm={doneEverything}
+      />
     </>
   );
 }
@@ -328,8 +310,8 @@ function GetStarted() {
     'group flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/50';
   const icon = 'flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary';
   return (
-    <section className="animate-rise mt-6 rounded-2xl bg-card p-2 shadow-raised" aria-label="Get started">
-      <h3 className="px-3 pt-2 pb-1 font-display text-lg font-bold tracking-[-0.02em]">Get started</h3>
+    <Card render={<section />} className="animate-rise mt-6 p-2" aria-label="Get started">
+      <h2 className="px-3 pt-2 pb-1 text-md font-semibold">Get started</h2>
       <p className="px-3 pb-2 text-base text-muted-foreground">
         A project holds a team's issues, docs, boards and chat. Start with one.
       </p>
@@ -378,6 +360,6 @@ function GetStarted() {
           />
         </Link>
       )}
-    </section>
+    </Card>
   );
 }

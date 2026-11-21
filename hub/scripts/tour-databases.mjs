@@ -289,7 +289,9 @@ try {
       await page.route('**/*', async (route) => {
         const request = route.request();
         const url = new URL(request.url());
-        if (url.origin !== 'http://atlas-tour.test') {
+        // A .localhost name is a secure context, so the app has crypto.randomUUID (every write's id), and Playwright
+        // answers every request here: nothing reaches the network.
+        if (url.origin !== 'http://atlas-tour.localhost') {
           await route.abort();
           return;
         }
@@ -353,7 +355,7 @@ try {
       };
       const show = async (pathname = base) => {
         await collectCaughtErrors();
-        await page.goto(`http://atlas-tour.test${pathname}`);
+        await page.goto(`http://atlas-tour.localhost${pathname}`);
         await page.waitForFunction(() => !!window.tour);
       };
       const settle = async () => {
@@ -516,7 +518,9 @@ try {
       await page.keyboard.press('Escape');
       await actions('Manage view');
       await shot('menu', 'manage-view');
-      await page.getByLabel('Duplicate view visibility', { exact: true }).selectOption('personal');
+      // The system Select: open it, then choose (selectOption works on a native select only).
+      await page.getByLabel('Duplicate view visibility', { exact: true }).click();
+      await page.getByRole('option', { name: 'Personal', exact: true }).click();
       await page.getByRole('button', { name: 'Duplicate view', exact: true }).click();
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       await settle();
@@ -532,6 +536,9 @@ try {
       check('Renamed view appears in the tabs', true);
       await actions('Manage view');
       await page.getByRole('button', { name: 'Delete view', exact: true }).click();
+      // Deleting asks first; while it asks, the page behind it is hidden from the role queries below.
+      await page.getByRole('alertdialog').getByRole('button', { name: 'Delete view', exact: true }).click();
+      await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       await page.getByRole('tab', { name: /My pipeline$/ }).waitFor({ state: 'hidden' });
       check('Deleted personal view is removed', true);
@@ -540,18 +547,35 @@ try {
       await close();
       await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Database actions');
       check('Action sheet dismissal returns focus', true);
-      await page.locator('.db-view-toolbar').getByRole('button', { name: 'Search', exact: true }).click();
-      await page.getByLabel('Search this database', { exact: true }).fill('Aarav');
+      // The toolbar's search is a field that is always shown. Escape empties it, and focus stays in it.
+      const search = page.locator('.db-view-toolbar').getByRole('searchbox', { name: 'Search rows', exact: true });
+      await search.fill('Aarav');
       await shot('table', 'search');
-      await page.getByLabel('Search this database', { exact: true }).press('Escape');
+      await search.press('Escape');
       check(
-        'Search dismissal returns focus',
-        await page.evaluate(() => document.activeElement?.getAttribute('aria-label') === 'Search'),
+        'Escape empties the search and keeps focus there',
+        (await search.inputValue()) === '' &&
+          (await page.evaluate(() => document.activeElement?.getAttribute('aria-label') === 'Search rows')),
       );
       await ready();
       await page.getByRole('treegrid').focus();
       await page.keyboard.press('Enter');
-      await page.getByLabel('Name', { exact: true }).fill('Aarav Shah · Brand refresh');
+      const titleEditor = page.getByLabel('Name', { exact: true });
+      const enterEdits = await titleEditor.waitFor({ timeout: 3000 }).then(
+        () => true,
+        () => false,
+      );
+      check('Enter on the title cell opens its editor', enterEdits);
+      if (!enterEdits) {
+        // Enter ticked the row's box, the first control in the title cell. Untick it and press the editor's button as
+        // the grid's Enter means to, so the rest of the tour still runs.
+        await page.getByRole('checkbox', { name: 'Select Aarav Shah · Brand refresh', exact: true }).uncheck();
+        await page
+          .locator('[data-cell="0:0"] .db-cell-edit, [data-cell="0:0"] button[aria-label^="Edit "]')
+          .first()
+          .evaluate((button) => button.click());
+      }
+      await titleEditor.fill('Aarav Shah · Brand refresh');
       await shot('table', 'editing');
       await page.keyboard.press('Escape');
       await page.getByRole('treegrid').focus();
@@ -579,24 +603,20 @@ try {
       await shot('menu', 'row-actions');
       await page.keyboard.press('Escape');
       for (const state of ['filter', 'sort', 'group', 'settings']) {
-        await page
-          .getByRole('button', {
-            name: state === 'filter' ? 'Filter' : state === 'sort' ? 'Sort' : 'Database actions',
-            exact: true,
-          })
-          .click();
-        if (!['filter', 'sort'].includes(state))
-          await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
-        if (state === 'filter') await page.getByRole('button', { name: 'Add condition', exact: true }).click();
+        // Filter, Sort and Group are the toolbar's own buttons; view settings are under Database actions.
+        const tool = { filter: 'Filter', sort: 'Sort', group: 'Group' }[state] ?? 'Database actions';
+        await page.getByRole('button', { name: tool, exact: true }).click();
+        if (state === 'settings') await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
+        if (state === 'filter') await page.getByRole('button', { name: 'Add rule', exact: true }).click();
         if (state === 'sort') await page.getByRole('button', { name: 'Add sort', exact: true }).click();
         if (state === 'group') await page.getByLabel('Group by', { exact: true }).focus();
         if (state === 'settings')
-          await page.getByRole('checkbox', { name: 'Forecast', exact: true }).scrollIntoViewIfNeeded();
+          await page.getByRole('dialog').getByText('Forecast', { exact: true }).scrollIntoViewIfNeeded();
         await shot('menu', state);
         if (state === 'filter' && device === 'phone')
           check(
             'Phone filter answer uses the full condition width',
-            await page.getByLabel('Filter value', { exact: true }).evaluate((input) => {
+            await page.getByLabel('Rule value', { exact: true }).evaluate((input) => {
               const row = input.parentElement.getBoundingClientRect();
               const value = input.getBoundingClientRect();
               return value.width >= row.width - 2;
@@ -606,7 +626,7 @@ try {
       }
       await page.getByRole('button', { name: 'Database actions', exact: true }).click();
       await page.getByRole('menuitem', { name: 'Properties', exact: true }).click();
-      await page.getByRole('dialog').getByRole('button', { name: 'Status', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Edit Status, Status', exact: true }).click();
       if (process.env.ATLAS_TOUR_ASSERT_LAYOUT === '1')
         assert.deepEqual(
           await page.locator('input[type=color]').evaluateAll((inputs) => inputs.map((input) => input.value)),
@@ -705,15 +725,18 @@ try {
         (await call('query', 'databases:row', { databaseId, rowId: rows.ids[0] })).values.checked === true,
       );
       const unchecked = savedRows();
-      await page.getByRole('checkbox', { name: 'Checked', exact: true }).uncheck();
+      // The box shows the saved value, so it changes once the save is back: click, then wait for it.
+      await page.getByRole('checkbox', { name: 'Checked', exact: true }).click();
       await unchecked;
       await page.getByRole('button', { name: 'Edit Company', exact: true }).click();
       await page.getByLabel('Search related rows').waitFor();
       await shot('relation', 'picker');
       await page.keyboard.press('Escape');
-      await page.getByRole('button', { name: 'Edit Date', exact: true }).click();
+      // This row has no date, so its field is folded under Show N empty. The value and its pencil both read Edit Date.
+      await page.getByRole('button', { name: /^Show \d+ empty$/ }).click();
+      await page.getByRole('button', { name: 'Edit Date', exact: true }).first().click();
       await shot('date', 'editor');
-      await page.getByLabel('Start', { exact: true }).press('Escape');
+      await page.getByRole('button', { name: /^Start: / }).press('Escape');
       await page.locator('.db-date-editor').waitFor({ state: 'hidden' });
       check('Escape closes date editor', !(await page.locator('.db-date-editor').isVisible()));
       check(
@@ -721,11 +744,11 @@ try {
         await page.evaluate(() => document.activeElement?.getAttribute('aria-label') === 'Edit Date'),
       );
       await show(`${base}/rows/${rows.ids[1]}`);
-      await page.getByRole('button', { name: 'Edit Date', exact: true }).click();
-      await page.getByLabel('Start', { exact: true }).fill('2026-10-03');
-      // Native date inputs keep Tab within their segments; focus End to commit Start on blur.
+      await page.getByRole('button', { name: 'Edit Date', exact: true }).first().click();
+      await page.getByRole('button', { name: /^Start: / }).click();
+      await page.getByRole('button', { name: 'Saturday 3 October 2026', exact: true }).click();
       const dateUpdate = savedRows();
-      await page.getByLabel('End', { exact: true }).focus();
+      await page.locator('.db-date-editor').getByRole('button', { name: 'Done', exact: true }).click();
       await dateUpdate;
       await settle();
       const editedDate = (await call('query', 'databases:row', { databaseId, rowId: rows.ids[1] })).values.date;
@@ -742,20 +765,25 @@ try {
       await ready();
       await page.getByRole('button', { name: 'Database actions', exact: true }).click();
       await page.getByRole('menuitem', { name: 'Properties', exact: true }).click();
-      await page.getByRole('dialog').getByRole('button', { name: 'Forecast', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Edit Forecast, Formula', exact: true }).click();
       await page.getByLabel('Formula expression', { exact: true }).fill('prop("Amount") +');
+      // The error is said under the expression; the preview has no rows to show while it stands.
       const formulaPreview = page.getByRole('dialog').locator('[aria-live=polite]');
-      await formulaPreview.locator('.text-destructive').waitFor();
+      await page.getByRole('dialog').getByRole('alert').filter({ hasText: 'Unknown expression' }).waitFor();
       if (process.env.ATLAS_TOUR_ASSERT_LAYOUT === '1') {
         assert.equal(await page.getByLabel('Formula expression', { exact: true }).getAttribute('aria-invalid'), 'true');
         assert(await page.getByLabel('Formula expression', { exact: true }).getAttribute('aria-describedby'));
       }
       await formulaPreview.scrollIntoViewIfNeeded();
       await shot('formula', 'error');
+      await page.getByRole('dialog').getByText('Functions and syntax', { exact: true }).click();
+      await page.getByRole('dialog').getByText('Functions and syntax', { exact: true }).scrollIntoViewIfNeeded();
+      await shot('formula', 'help');
       await close();
       await page.getByRole('button', { name: 'Database actions', exact: true }).click();
       await page.getByRole('menuitem', { name: 'Forms', exact: true }).click();
-      await page.getByLabel('Choose a form', { exact: true }).selectOption(formId);
+      await page.getByLabel('Choose a form', { exact: true }).click();
+      await page.getByRole('option', { name: 'Let’s work together', exact: true }).click();
       await page.getByLabel('Question 1 label', { exact: true }).waitFor();
       await shot('form', 'builder');
       await close();
@@ -778,7 +806,7 @@ try {
       await page.locator('.db-linked-view .db-timeline-bar').first().waitFor();
       await shot('doc', 'linked-views', true);
       await collectCaughtErrors();
-      await page.goto(`http://atlas-tour.test/api/forms/${form.token}`);
+      await page.goto(`http://atlas-tour.localhost/api/forms/${form.token}`);
       await page.getByLabel('Your name').waitFor();
       await shot('form', 'public', true);
       await page.getByLabel('Your name').fill('Nina Das');
@@ -789,7 +817,7 @@ try {
       );
       const answers = await page.locator('form').evaluate((form) => [...new FormData(form).entries()]);
       const invalid = await backend.http(
-        new Request(`http://atlas-tour.test/api/forms/${form.token}`, {
+        new Request(`http://atlas-tour.localhost/api/forms/${form.token}`, {
           method: 'POST',
           body: new URLSearchParams(answers),
         }),

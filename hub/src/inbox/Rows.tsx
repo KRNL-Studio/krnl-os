@@ -23,6 +23,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { SelectCheck } from '@/components/SelectionBar';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -158,7 +159,7 @@ export function Group({ items, tick }: { items: Item[]; tick?: Tick }) {
       />
       <button
         type="button"
-        className="inbox-more flex items-center gap-1 pb-3 pl-14 text-xs font-medium text-muted-foreground hover:text-foreground"
+        className="inbox-more flex items-center gap-1 pb-3 pl-21 text-xs font-medium text-muted-foreground hover:text-foreground"
         aria-expanded={expanded}
         aria-controls={restId}
         onClick={() => setExpanded((e) => !e)}
@@ -227,19 +228,13 @@ function RowBody({
     <div
       className={cn(
         'inbox-row group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40',
-        nested && 'pl-14',
+        // Under the first row's title, past its tick box and avatar.
+        nested && 'pl-21',
         tinted && 'bg-brand/[0.035]',
       )}
     >
       {tick && (
-        <input
-          type="checkbox"
-          className="select-check mt-1.5"
-          aria-label={rowAction('Select', row)}
-          checked={tick.checked}
-          onChange={() => undefined}
-          onClick={(e) => tick.onCheck(e.shiftKey)}
-        />
+        <SelectCheck className="mt-1.5" label={rowAction('Select', row)} checked={tick.checked} onCheck={tick.onCheck} />
       )}
       {actor ? (
         <Avatar name={actor.name} agent={actor.kind === 'agent'} size={nested ? 22 : 28} />

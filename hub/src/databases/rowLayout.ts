@@ -15,8 +15,8 @@ export const CHECK_GUTTER = 30;
 export const CHECK_SIZE = 14;
 export const NAME_COLUMN_WIDTH = 240;
 export const COLUMN_WIDTH = 160;
-/** Option pills inside a cell. */
-export const PILL_HEIGHT = 22;
+/** Option pills and relation chips inside a cell: Badge's height (h-5). */
+export const PILL_HEIGHT = 20;
 
 /** Where a title cell's hover controls sit, in pixels from the cell's left edge. */
 export function titleControls(width: number, menu: boolean) {
@@ -119,6 +119,15 @@ export function rowAt(tops: readonly number[], y: number) {
     } else hi = middle - 1;
   }
   return found;
+}
+
+/**
+ * How tall the row canvas is: the scroller's height under the sticky header, less the totals row when there
+ * is one, and never taller than the rows. The rows' own box sets how far the scroller goes, so the canvas can't
+ * stretch it, and at the end of the scroll the canvas's lower edge is the last row's lower edge.
+ */
+export function canvasHeight(viewport: number, header: number, footer: number, total: number) {
+  return Math.max(0, Math.min(viewport - header - footer, total));
 }
 
 /** The first and one-past-last row that overlap the band from `top` to `top + height`. */

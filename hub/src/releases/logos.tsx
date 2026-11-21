@@ -33,7 +33,8 @@ export function Logo({ name, size = 16, className }: { name: LogoName; size?: nu
   return <svg viewBox={mark.viewBox} width={size} height={size} fill="currentColor" aria-hidden className={className}><path d={mark.path} /></svg>;
 }
 
-type Mark = { bg: string; fg?: string; logo?: LogoName; Icon?: LucideIcon; krnl?: boolean };
+/** A provider's mark on its colour, or KRNL OS's own mark, which is a picture with its ground drawn in. */
+type Mark = { bg: string; fg?: string; logo?: LogoName; Icon?: LucideIcon } | { krnl: true };
 const MARKS: Record<string, Mark> = {
   hosted: { bg: '#ff4a2e', Icon: Newspaper },
   widget: { bg: '#141b2d', Icon: AppWindow },
@@ -51,17 +52,17 @@ const MARKS: Record<string, Mark> = {
   ghost: { bg: LOGOS.ghost.color, logo: 'ghost' },
   contentful: { bg: LOGOS.contentful.color, logo: 'contentful' },
   sanity: { bg: LOGOS.sanity.color, logo: 'sanity' },
-  krnl: { bg: '#1f1f1e', krnl: true },
-  webhook: { bg: '#e9f5fb', fg: '#1d6a8e', Icon: Webhook },
+  krnl: { krnl: true },
+  webhook: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Webhook },
 };
 
 /** Where a release goes: the provider's own mark on its colour, or a plain icon for what changed?'s own surfaces. */
 export function DestinationLogo({ kind, size = 28, className }: { kind: string; size?: number; className?: string }) {
   const mark = MARKS[kind] ?? MARKS.webhook;
-  if (mark.krnl) return <img src="/brand/krnl-os-mark.svg" alt="" width={size} height={size} className={cn('shrink-0', className)} />;
+  if ('krnl' in mark) return <img src="/brand/krnl-os-mark.svg" alt="" width={size} height={size} className={cn('shrink-0', className)} />;
   const inner = Math.round(size * 0.52);
   return (
-    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-[28%]', className)} style={{ width: size, height: size, background: mark.bg, color: mark.fg ?? '#fff' }}>
+    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-[28%] text-white', className)} style={{ width: size, height: size, background: mark.bg, color: mark.fg }}>
       {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} strokeWidth={2.2} /> : null}
     </span>
   );
@@ -80,7 +81,7 @@ export function AuthorMark({ author, size = 24, className }: { author: Author; s
   const logo = authorLogo(author);
   if (!logo) return <Avatar name={author.name} agent={author.type === 'agent'} size={size} className={className} />;
   return (
-    <span aria-hidden title={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-[30%] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.14)]', className)} style={{ width: size, height: size, background: LOGOS[logo].color }}>
+    <span aria-hidden title={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-[30%] text-white ring-1 ring-border ring-inset', className)} style={{ width: size, height: size, background: LOGOS[logo].color }}>
       <Logo name={logo} size={Math.round(size * 0.58)} />
     </span>
   );

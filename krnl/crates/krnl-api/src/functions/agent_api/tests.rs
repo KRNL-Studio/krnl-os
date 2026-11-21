@@ -593,7 +593,7 @@ fn a_first_read_under_a_new_name_makes_the_member_then_reads() {
 }
 
 #[test]
-fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
+fn invalid_keys_and_unknown_actions_answer_with_their_status() {
     let w = World::new("errors");
     let s = w.studio("Atlas");
     let (_, key) = w.key(&s, "Test device");
@@ -607,13 +607,15 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert_eq!((code.as_str(), status), ("bad_request", 400));
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
-    // An action not ported yet says so, while there is one: the ports take them one by one.
-    if let Some(unported) = ACTIONS.into_iter().find(|a| action_of(a).is_none()) {
-        let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", unported, json!({})) else {
-            panic!()
-        };
-        let said = format!("agentApi:{unported} is not in the desktop app yet");
-        assert_eq!((code.as_str(), status, message.as_str()), ("unported", 501, said.as_str()));
+}
+
+#[test]
+fn every_registered_agent_action_is_implemented() {
+    for action in ACTIONS {
+        assert!(
+            matches!(action_of(action), Some(Action::Read(_) | Action::ReadThatWrites(_, _) | Action::Write(_))),
+            "{action} has no implementation"
+        );
     }
 }
 

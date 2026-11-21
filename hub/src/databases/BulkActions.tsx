@@ -6,14 +6,16 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { DateField } from '@/components/DateField';
 import { SelectionBar } from '@/components/SelectionBar';
-import { optionSwatch } from './presentation';
+import { optionSwatch, type CellMember } from './presentation';
+import { Avatar } from '@/shell/Avatar';
 import { PropertyIcon } from './PropertyIcon';
 import { bulkEditable } from './bulk';
 import './record.css';
 import { parseCell, type CellValue, type Property } from '../../shared/databases';
 
-type Member = { id: string; name: string; archived?: boolean; form?: boolean };
+type Member = CellMember;
 
 /** Shown over the table while rows are checked: how many, and what to do with them. */
 export function BulkBar({
@@ -67,7 +69,14 @@ export function BulkBar({
             Archive
           </Button>
           {forever && (
-            <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} aria-haspopup="dialog" onClick={() => setDeleting(true)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-destructive"
+              disabled={busy}
+              aria-haspopup="dialog"
+              onClick={() => setDeleting(true)}
+            >
               <Trash2 />
               Delete forever
             </Button>
@@ -184,7 +193,7 @@ function BulkValue({
     );
   if (['select', 'status', 'multi_select', 'person'].includes(property.type)) {
     const multiple = ['multi_select', 'person'].includes(property.type);
-    const options: { id: string; name: string; color?: string }[] =
+    const options: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
       property.type === 'person' ? members.filter((m) => !m.archived && !m.form) : (property.settings?.options ?? []);
     return (
       <div className="grid">
@@ -204,12 +213,16 @@ function BulkValue({
                   else setPicked(on ? picked.filter((id) => id !== option.id) : [...picked, option.id]);
                 }}
               >
-                <Badge
-                  tone={property.type === 'person' ? 'neutral' : optionSwatch(option.color).tone}
-                  className="max-w-[12rem]"
-                >
-                  <span className="truncate">{option.name}</span>
-                </Badge>
+                {property.type === 'person' ? (
+                  <span className="inline-flex max-w-[12rem] min-w-0 items-center gap-2">
+                    <Avatar name={option.name} url={option.url} agent={option.agent} size={20} />
+                    <span className="truncate">{option.name}</span>
+                  </span>
+                ) : (
+                  <Badge tone={optionSwatch(option.color).tone} className="max-w-[12rem]">
+                    <span className="truncate">{option.name}</span>
+                  </Badge>
+                )}
                 {on && <Check aria-hidden className="ml-auto" />}
               </button>
             );
@@ -218,7 +231,7 @@ function BulkValue({
         </div>
         {clear}
         {multiple && (
-          <div className="flex justify-end border-t border-border/70 p-1.5">
+          <div className="flex justify-end border-t p-1.5">
             <Button size="sm" onClick={() => onDone(picked)}>
               Apply
             </Button>
@@ -243,18 +256,31 @@ function BulkValue({
         apply();
       }}
     >
-      <Input
-        autoFocus
-        aria-label={property.name}
-        aria-invalid={!!problem}
-        type={property.type === 'date' ? 'date' : property.type === 'email' ? 'email' : 'text'}
-        inputMode={property.type === 'number' ? 'decimal' : undefined}
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          setProblem('');
-        }}
-      />
+      {property.type === 'date' ? (
+        <DateField
+          autoFocus
+          aria-label={property.name}
+          aria-invalid={!!problem}
+          value={text}
+          onChange={(next) => {
+            setText(next);
+            setProblem('');
+          }}
+        />
+      ) : (
+        <Input
+          autoFocus
+          aria-label={property.name}
+          aria-invalid={!!problem}
+          type={property.type === 'email' ? 'email' : 'text'}
+          inputMode={property.type === 'number' ? 'decimal' : undefined}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            setProblem('');
+          }}
+        />
+      )}
       {problem && (
         <p role="alert" className="text-xs text-destructive">
           {problem}

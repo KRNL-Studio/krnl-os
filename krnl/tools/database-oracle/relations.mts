@@ -409,7 +409,15 @@ await write('refreshInsertedComputed', [await fresh(b), await rowsOf(b)], async 
 const pack = (docs: Map<string, { tbl: string; doc: any }>) =>
   [...docs.values()].filter((d) => !d.tbl.startsWith('_')).map((d) => ({ table: d.tbl, doc: d.doc }));
 const out = { ranAt, identities: Object.fromEntries((await t.run(async (ctx) => ctx.db.query('users').collect())).map((u: any) => [u._id, u.tokenIdentifier])), documents: pack(start), cases };
-writeFileSync(new URL('../../crates/krnl-api/src/functions/relation_cases.json', import.meta.url), JSON.stringify(out));
+// JSON has no Infinity, NaN or -0, and would write an overflowing rollup as null. They are written the way the
+// backend sends them: { $float: the double's eight bytes, little-endian, in base64 }.
+const asSent = (_key: string, value: unknown) => {
+  if (typeof value !== 'number' || (Number.isFinite(value) && !Object.is(value, -0))) return value;
+  const bytes = Buffer.alloc(8);
+  bytes.writeDoubleLE(value);
+  return { $float: bytes.toString('base64') };
+};
+writeFileSync(new URL('../../crates/krnl-api/src/functions/relation_cases.json', import.meta.url), JSON.stringify(out, asSent));
 console.log(`${cases.length} cases, ${cases.filter((c) => c.error).length} errors`);
 await t.dispose();
 await sql.end();
