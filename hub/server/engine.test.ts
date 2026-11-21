@@ -36,6 +36,29 @@ test('IDs exported from Convex decode to the same tables, and new IDs look the s
   expect(tableNumberOf('not-an-id')).toBeNull();
 });
 
+test('overlapping fixtures keep reading their own schemas', async () => {
+  const first = setup();
+  const owner = await signIn(first, 'First');
+  const user = (await owner.query(api.users.me, {}))!;
+  const second = await signIn(setup(), 'Second');
+  let entered!: () => void;
+  let resume!: () => void;
+  const inside = new Promise<void>((resolve) => { entered = resolve; });
+  const switched = new Promise<void>((resolve) => { resume = resolve; });
+  const read = first.run(async (ctx) => {
+    entered();
+    await switched;
+    return await ctx.db.get('users', user._id);
+  });
+  try {
+    await Promise.race([inside, read]);
+    expect(await second.query(api.users.me, {})).toMatchObject({ name: 'Second' });
+  } finally {
+    resume();
+  }
+  expect(await read).toMatchObject({ _id: user._id, name: 'First' });
+});
+
 test('a query reports the topics it read; a write announces on them, and only them', async () => {
   const { t, ws, general } = await world();
   await t.withIdentity(OWNER).query(api.users.me, {}); // make sure this harness is the active engine
