@@ -150,20 +150,17 @@ pub(super) async fn scope_status(unit: &str) -> String {
 }
 
 // TS: atlas-runner.mjs cleanupGone
-pub(super) async fn cleanup_gone(scope: Option<&str>, group: Option<i32>) -> bool {
-    if let Some(unit) = scope {
-        let state = scope_status(unit).await;
-        if state != "active" {
-            return state == "inactive";
-        }
-        let args = ["--user".into(), "stop".into(), unit.into()];
-        quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
-        return scope_status(unit).await == "inactive";
+pub(super) async fn cleanup_gone(scope: Option<&str>, container: Option<&str>) -> bool {
+    let Some(unit) = scope.filter(|_| container.is_none_or(|kind| kind == "scope")) else {
+        return false;
+    };
+    let state = scope_status(unit).await;
+    if state != "active" {
+        return state == "inactive";
     }
-    match group {
-        Some(group) => group_gone(group).await,
-        None => false,
-    }
+    let args = ["--user".into(), "stop".into(), unit.into()];
+    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
+    scope_status(unit).await == "inactive"
 }
 
 pub(super) struct RunBox {
@@ -230,10 +227,6 @@ impl RunBox {
 
     pub(super) fn scope(&self) -> Option<&str> {
         self.unit.as_deref()
-    }
-
-    pub(super) fn group(&self) -> Option<i32> {
-        (self.unit.is_none() && self.pgid > 0).then_some(self.pgid)
     }
 
     // TS: atlas-runner.mjs boxFor.alive

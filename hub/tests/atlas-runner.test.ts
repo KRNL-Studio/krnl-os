@@ -239,7 +239,7 @@ process.stdout.write('token=' + token.slice(0, 5) + '\\u001b[31m' + token.slice(
   for (const tail of tails) expect(tail).not.toMatch(/atlasrun_the-run-token|atlas_device-key/);
 });
 
-test('a sealed run gets its token, not the device key; a quiet run gets heartbeats; the last report lets go', async () => {
+test('a sealed run gets its token and heartbeats and reports its cleanup outcome', async () => {
   const hub = await fakeHub();
   const { code, log, env } = await runOnce(hub.url, 1200);
   expect(code, log).toBe(0);
@@ -255,7 +255,12 @@ test('a sealed run gets its token, not the device key; a quiet run gets heartbea
   const beats = updates.slice(0, -1);
   expect(beats.length).toBeGreaterThanOrEqual(3);
   for (const b of beats) expect(b.args).toEqual({ id: hub.id, nonce });
-  expect(updates.at(-1)!.args).toEqual({ id: hub.id, nonce, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+  if (scopes) {
+    expect(updates.at(-1)!.args).toEqual({ id: hub.id, nonce, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+  } else {
+    expect(updates.at(-1)!.args).toMatchObject({ id: hub.id, nonce, status: 'done', retain: true });
+    expect(updates.at(-1)!.args.release).toBeUndefined();
+  }
 });
 
 test('a missing launch authorisation holds the run and never starts its command', async () => {
@@ -344,33 +349,30 @@ test('one poll examines a bounded batch of saved launches (KOB-416)', async () =
   expect(hub.calls.filter((c) => c.args.recover === true)).toHaveLength(8);
 });
 
-test.skipIf(process.platform === 'win32')('restart sends a saved release once the old process group is gone (KOB-419)', async () => {
-  const hub = await fakeHub();
-  const env = { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_GRACE_MS: '30000' };
-  const first = startRunner(hub.url, leavesBehind(60_000, false), env);
-  await until(() => reports(hub.calls).length === 1);
-  expect(reports(hub.calls)[0].args.release).toBeUndefined();
-  const pid = leftPid(first.dir);
-  first.p.kill('SIGKILL');
-  expect(await first.closed).toBeNull();
-  expect(alive(pid)).toBe(true);
-  const records = path.join(first.dir, '.agent.json.krnld', 'launches');
-  const [record] = fs.readdirSync(records);
-  expect(fs.statSync(path.join(records, record)).mode & 0o777).toBe(0o600);
-
-  const second = startKit(first, env, true);
-  expect(await second.closed, second.log).toBe(0);
-  expect(reports(hub.calls)).toHaveLength(1);
-  expect(alive(pid)).toBe(true);
-
-  process.kill(pid, 'SIGTERM');
-  await until(() => !alive(pid));
-  const third = startKit(first, env, true);
-  expect(await third.closed, third.log).toBe(0);
-  expect(reports(hub.calls)).toHaveLength(2);
-  expect(reports(hub.calls)[1].args).toMatchObject({ id: hub.id, status: 'done', release: 'atlasrel_the-release' });
-  expect(hub.calls.filter((c) => c.args.launch)).toHaveLength(1);
-  expect(fs.readdirSync(records)).toEqual([]);
+test.skipIf(process.platform !== 'linux')('the Node runner retains a Rust PTY claim with a surviving separate job group (KOB-419)', async () => {
+  const hub = await fakeHub({ ids: [] });
+  const copy = kitCopy(hub.url, () => '');
+  const leader = spawn('/bin/bash', ['-c', "trap '' HUP; set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid"], {
+    cwd: copy.dir, detached: true, stdio: 'ignore',
+  });
+  await new Promise((resolve) => leader.on('close', resolve));
+  const job = pidOf(copy.dir, 'left.pid');
+  expect(alive(job)).toBe(true);
+  expect(() => process.kill(-leader.pid!, 0)).toThrow(/ESRCH/);
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'launches');
+  fs.mkdirSync(path.dirname(dir), { mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const record = path.join(dir, 'rust.nonce.json');
+  fs.writeFileSync(record, JSON.stringify({
+    id: 'rust', nonce: 'nonce', url: hub.url, device: 'testbox', owner: 2_147_483_647, scope: null,
+    container: 'session', cleanup: { group: leader.pid, report: { status: 'done', release: 'test-release' } },
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, true);
+  expect(await runner.closed, runner.log).toBe(0);
+  expect(hub.calls.find((c) => c.args.recover === true)?.args.id).toBe('rust');
+  expect(reports(hub.calls)).toHaveLength(0);
+  expect(alive(job)).toBe(true);
+  expect(fs.existsSync(record)).toBe(true);
 });
 
 test('the scratch sweep only removes old directories this configuration created (KOB-420)', async () => {
@@ -648,18 +650,18 @@ test('without systemd, a held run stays held when its leader was reaped and its 
   expect(reports(hub.calls)).toHaveLength(1);
   expect(reports(hub.calls)[0].args).toMatchObject({ status: 'done' });
   expect(reports(hub.calls)[0].args.release).toBeUndefined();
-  expect(log).toContain('ownership of its process group could not be verified');
+  expect(log).toContain('could not verify that every process stopped');
 });
 
-test('without systemd, a process that leaves the group with setsid is not seen (the documented limit)', async () => {
+test('without systemd, an empty leading group does not release a run (KOB-419)', async () => {
   const hub = await fakeHub();
   const { dir, code, log } = await runChild(hub.url, leavesBehind(60_000, true), { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_GRACE_MS: '300' });
   expect(code, log).toBe(0);
   const pid = leftPid(dir);
-  // It is still going, and the run was let go of with its first report: docs/folders.md says so.
   expect(alive(pid)).toBe(true);
   expect(reports(hub.calls)).toHaveLength(1);
-  expect(reports(hub.calls)[0].args).toMatchObject({ status: 'done', release: 'atlasrel_the-release' });
+  expect(reports(hub.calls)[0].args).toMatchObject({ status: 'done', retain: true });
+  expect(reports(hub.calls)[0].args.release).toBeUndefined();
 });
 
 test.skipIf(process.platform !== 'darwin')('a macOS cancellation holds a run when a detached job can survive (KOB-404)', async () => {

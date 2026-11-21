@@ -377,9 +377,9 @@ async fn a_single_poll_recovers_only_one_batch_of_saved_launch_records() {
 
 // TS: hub/tests/atlas-runner.test.ts:257
 #[tokio::test]
-async fn recovery_sends_a_saved_release_after_confirming_the_group_is_gone() {
+async fn recovery_keeps_a_saved_pty_hold_when_only_the_leading_group_is_gone() {
     let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
-        "run_update" => Answer::Reply(200, json!({ "result": { "status": "done" } })),
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
         "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
         other => panic!("unexpected {other}"),
     })
@@ -391,7 +391,7 @@ async fn recovery_sends_a_saved_release_after_confirming_the_group_is_gone() {
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = folder.join("r1.nonce.json");
     let record = json!({
-        "id": "r1", "nonce": "nonce", "scope": null, "owner": i32::MAX,
+        "id": "r1", "nonce": "nonce", "scope": null, "container": "session", "owner": i32::MAX,
         "url": hub.url, "device": "dev",
         "cleanup": {
             "group": i32::MAX,
@@ -403,10 +403,11 @@ async fn recovery_sends_a_saved_release_after_confirming_the_group_is_gone() {
     assert_eq!(
         hub.args("run_update"),
         [json!({
-            "id": "r1", "nonce": "nonce", "status": "done", "exit": 0, "tail": "work", "release": "held-release",
+            "id": "r1", "nonce": "nonce", "recover": true,
+            "tail": "[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.",
         })]
     );
-    assert!(!file.exists(), "the release was accepted");
+    assert!(file.exists(), "the scope could not be verified");
 }
 
 #[tokio::test]

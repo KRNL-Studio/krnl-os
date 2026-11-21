@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: restart requires a verified process container to release a run
+
+Decided in KOB-419. Both runners tag their process container in the saved launch record.
+The native runner starts PTY sessions. The kit runner starts process groups. Either can
+recover a systemd scope. An empty leading process group cannot establish that an
+uncontained run is gone, so both runners preserve its hold for its owner.
+
 ## 21 Nov 2026: an unverified terminal cleanup stays held
 
 Decided in KOB-404. Stopping a macOS run can signal the leader's group while it still owns

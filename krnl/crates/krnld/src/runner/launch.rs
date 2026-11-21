@@ -753,7 +753,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
             ..report.clone()
         }
     };
-    if entry.processes.scope().is_none() && (killed.is_some() || (cfg!(target_os = "macos") && entry.held)) {
+    if entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
         tokio::join!(
             hub.final_report(&entry.run, &claim, retain(), false),
             boxes::reap(&entry.processes, owner.timing.left_grace)
@@ -776,10 +776,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
             entry.processes.what
         );
         // TS: atlas-runner.mjs launch.end. Save the release before starting cleanup.
-        let cleanup = Cleanup {
-            group: entry.processes.group(),
-            report: Report { release: claim.release.clone(), ..report.clone() },
-        };
+        let cleanup = Cleanup { report: Report { release: claim.release.clone(), ..report.clone() } };
         if hub.remember_launch(&entry.run.id, &entry.nonce, entry.processes.scope(), Some(cleanup)).is_err() {
             let message = "could not keep its pending release; the run stays held";
             tracing::info!("run {}: {message}", entry.run.id);

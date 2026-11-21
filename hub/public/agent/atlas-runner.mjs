@@ -826,20 +826,14 @@ function scopesWork() {
 
 const scopeStatus = async (unit) => (await quietly('systemctl', ['--user', 'is-active', unit])).out;
 
-async function cleanupGone(scope, group) {
-  if (scope) {
-    const state = await scopeStatus(scope);
-    if (state !== 'active') return state === 'inactive';
-    await quietly('systemctl', ['--user', 'stop', scope]);
-    return (await scopeStatus(scope)) === 'inactive';
-  }
-  if (WIN || !Number.isInteger(group) || group <= 0 || group > 2_147_483_647) return false;
-  try {
-    process.kill(-group, 0); // A remembered group is probed only, never signalled.
-    return false;
-  } catch (e) {
-    return e.code === 'ESRCH';
-  }
+async function cleanupGone(scope, container) {
+  // Older records can identify a scope by name. A bare group, including a PTY session's
+  // leading group, cannot prove that everything the run started is gone.
+  if (!scope || (container && container !== 'scope')) return false;
+  const state = await scopeStatus(scope);
+  if (state !== 'active') return state === 'inactive';
+  await quietly('systemctl', ['--user', 'stop', scope]);
+  return (await scopeStatus(scope)) === 'inactive';
 }
 
 /** How a run's processes are started, signalled and found again. `alive()` is true while anything the
@@ -1017,7 +1011,7 @@ async function runnerStillOwns(owner, identity) {
 
 function rememberLaunch(id, nonce, scope, cleanup) {
   const file = path.join(privateStateDir(LAUNCHES, true), launchName(id, nonce));
-  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, ownerIdentity: ownerIdentity ??= ownProcessIdentity(), url: cfg.url, device: cfg.device, cleanup });
+  writePrivateState(file, { id, nonce, scope: scope ?? null, container: scope ? 'scope' : WIN ? 'process' : 'group', owner: process.pid, ownerIdentity: ownerIdentity ??= ownProcessIdentity(), url: cfg.url, device: cfg.device, cleanup });
   return file;
 }
 
@@ -1068,7 +1062,7 @@ async function recoverLaunches() {
       if (await runnerStillOwns(owner, record.ownerIdentity)) continue;
       const { status, exit, tail, session, release } = record.cleanup?.report ?? {};
       if (['done', 'failed', 'cancelled'].includes(status) && typeof release === 'string' && release &&
-        await cleanupGone(scope, record.cleanup.group)) {
+        await cleanupGone(scope, record.container)) {
         const reply = await api('run_update', { id, nonce, status, exit, tail, session, release });
         if (typeof reply?.status === 'string') forgetLaunch(file);
         continue;
@@ -1286,7 +1280,7 @@ async function launch(run, started, claim, pending) {
         say(`run ${run.id}: ${message}`);
         await finalReport({ ...ended, retain: true, tail: out ? `${out}\n[atlas-runner] ${message}` : note(message) }, false);
       };
-      if (!box.unit && !WIN && (entry.killed || (process.platform === 'darwin' && held))) {
+      if (!box.unit && (held || entry.killed)) {
         await Promise.all([unverified(), reap(box)]);
         return;
       }
@@ -1307,7 +1301,6 @@ async function launch(run, started, claim, pending) {
       say(`run ${run.id} left processes going in ${box.what}; letting go of it once they end`);
       try {
         rememberLaunch(run.id, claim.nonce, box.unit, {
-          group: !box.unit && !WIN ? child.pid : null,
           report: { ...ended, release: claim.release },
         });
       } catch {

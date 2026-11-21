@@ -17,6 +17,7 @@ struct Record {
     id: String,
     nonce: String,
     scope: Option<String>,
+    container: Option<String>,
     owner: i32,
     #[serde(rename = "ownerIdentity", skip_serializing_if = "Option::is_none")]
     owner_identity: Option<String>,
@@ -28,7 +29,6 @@ struct Record {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Cleanup {
-    pub group: Option<i32>,
     pub report: Report,
 }
 
@@ -115,6 +115,7 @@ impl Hub {
             id: id.to_owned(),
             nonce: nonce.to_owned(),
             scope: scope.map(str::to_owned),
+            container: Some(if scope.is_some() { "scope" } else { "session" }.to_owned()),
             owner: std::process::id() as i32,
             owner_identity: process_identity(std::process::id() as i32),
             url: self.cfg.url.clone(),
@@ -149,7 +150,7 @@ impl Runner {
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
             let Ok(record) = serde_json::from_slice::<Record>(&bytes) else { continue };
-            let Record { id, nonce, scope, owner, owner_identity, url, device, cleanup } = record;
+            let Record { id, nonce, scope, container, owner, owner_identity, url, device, cleanup } = record;
             if url != self.hub.cfg.url
                 || device != self.hub.cfg.device
                 || entry.file_name() != std::ffi::OsStr::new(&launch_name(&id, &nonce))
@@ -161,11 +162,11 @@ impl Runner {
             if runner_still_owns(owner, owner_identity).await {
                 continue;
             }
-            if let Some(Cleanup { group, mut report }) = cleanup.filter(|cleanup| {
+            if let Some(Cleanup { mut report }) = cleanup.filter(|cleanup| {
                 matches!(cleanup.report.status.as_str(), "done" | "failed" | "cancelled")
                     && cleanup.report.release.as_ref().is_some_and(|release| !release.is_empty())
             }) {
-                if boxes::cleanup_gone(scope.as_deref(), group).await {
+                if boxes::cleanup_gone(scope.as_deref(), container.as_deref()).await {
                     #[derive(Serialize)]
                     struct Recovered<'a> {
                         id: &'a str,
