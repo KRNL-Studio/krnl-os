@@ -28,7 +28,7 @@ use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFo
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at, require_member,
-    sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
+    run_lineage, sealed_run, seen_member, starter_for, unique, workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -77,8 +77,6 @@ fn device_full(label: &str, limit: f64) -> String {
         js_number_text(limit)
     )
 }
-
-const WIDER: &str = "That issue is in a folder more people can see than this run’s. Ask a person to hand it on.";
 
 /* ------------------------------------------------------------------ reading rows */
 
@@ -378,9 +376,8 @@ pub(crate) fn summon(
     }
     let ac = access(ctx, w, by);
     let ours = |d: &Doc| d.get("workspaceId") == by.get("workspaceId");
-    // A hand-off from a run inherits its channel and defaults to its issue. A mention already has a channel.
-    // TS: hub/convex/runs.ts:140-143
-    let parent = if str_of(by, "kind") == "agent" && a.channel_id.is_none() { sealed_run(ctx, by) } else { None };
+    // TS: hub/convex/runs.ts:140-142
+    let parent = if str_of(by, "kind") == "agent" { sealed_run(ctx, by) } else { None };
     let inherited = parent
         .as_ref()
         .and_then(|p| text(p, "issueId"))
@@ -442,22 +439,22 @@ pub(crate) fn summon(
     {
         return Err(fail("forbidden", format!("{agent_name} is not in the folder this is in")));
     }
-    if let Some(about_id) = parent.as_ref().and_then(|p| text(p, "issueId")) {
-        let about = w.get(Table::Issues, about_id)?;
-        let about_folder = folder_of(&about);
-        if about.is_none() || !lets(ctx, w, &folders, about_folder.as_deref(), &agent)? {
-            return Err(fail("forbidden", format!("{agent_name} is not in the folder this run is in")));
+    // TS: hub/convex/runs.ts:158
+    if let Some(parent) = &parent {
+        let Some(chain) = run_lineage(w, parent)? else { return Err(fail("not_found", "No such run")) };
+        for from in &chain {
+            let issue_id = text(from, "issueId");
+            let channel_id = text(from, "channelId");
+            let about = get(w, Table::Issues, issue_id)?;
+            let place = get(w, Table::Channels, channel_id)?;
+            if (issue_id.is_some() && about.is_none())
+                || (channel_id.is_some() && place.is_none())
+                || !lets(ctx, w, &folders, folder_of(&about).as_deref(), &agent)?
+                || !lets(ctx, w, &folders, folder_of(&place).as_deref(), &agent)?
+            {
+                return Err(fail("forbidden", format!("{agent_name} is not in the folder this run is in")));
+            }
         }
-        if issue.is_some() && widens(&folders, about_folder.as_deref(), issue_folder.as_deref()) {
-            return Err(fail("forbidden", WIDER));
-        }
-    }
-    if parent.is_some()
-        && asked.is_some()
-        && issue.is_some()
-        && widens(&folders, asked_folder.as_deref(), issue_folder.as_deref())
-    {
-        return Err(fail("forbidden", WIDER));
     }
     let project_id =
         a.project_id.clone().or_else(|| issue.as_ref().and_then(|i| given(i, "projectId")).and_then(as_string));
@@ -1027,6 +1024,9 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// Where a run reports when it ends: where it was asked, if that is no wider than its issue
 /// (folders.ts `reportChannel`). TS: hub/convex/folders.ts:304
 fn report_channel(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<String>> {
+    if text(run, "parentRunId").is_some() {
+        return Ok(None);
+    }
     let issue = get(r, Table::Issues, text(run, "issueId"))?;
     let asked = get(r, Table::Channels, text(run, "channelId"))?;
     // TS: `asked ? asked.projectId : ...`, so a channel in no project names none, whatever the issue's is.
@@ -1631,6 +1631,98 @@ mod tests {
         )
         .unwrap();
         assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+    }
+
+    // TS: hub/convex/handoffs.test.ts:363
+    #[test]
+    fn a_chat_hand_off_carries_its_issue_and_legacy_children_keep_parent_access() {
+        let x = World::new("chat-hand-off");
+        let issue = x.issue(None);
+        let channel = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "general" }));
+        let parent = x.run(json!({ "issueId": issue }));
+        let a = SummonArgs { channel_id: Some(channel.clone()), ..x.ask(&x.other, "Go ahead") };
+        let child = x.summon(&x.agent, a, Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["parentRunId"], parent);
+        x.patch(Table::Runs, &child, json!({ "issueId": null }));
+        x.mutate(
+            &x.rohit,
+            crate::functions::members::set_access,
+            json!({ "memberId": x.person, "perms": { "chat": "view", "issues": "none", "docs": "edit", "boards": "edit", "agents": "edit" } }),
+        )
+        .unwrap();
+        assert!(x.list(&x.rohit).iter().any(|row| row["run"]["_id"] == child));
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+        let row = x.row(Table::Runs, &child);
+        x.write(&x.rohit, |ctx, w| finish(ctx, w, &row, "done", None, Some("Private output"))).unwrap();
+        assert!(x.rows(Table::Messages, "channelId", &channel).is_empty());
+        assert_eq!(x.row(Table::Runs, &child)["tail"], "Private output");
+    }
+
+    // TS: hub/convex/handoffs.test.ts:382
+    #[test]
+    fn a_hand_off_can_keep_an_open_issue_and_its_restricted_channel() {
+        let x = World::new("combined-audience");
+        let folder = x.restricted("Private", &[&x.agent, &x.other]);
+        let channel = x.put(
+            Table::Channels,
+            json!({ "workspaceId": x.ws, "projectId": x.project, "folderId": folder, "name": "private" }),
+        );
+        let issue = x.issue(None);
+        let parent = x.run(json!({ "issueId": issue, "channelId": channel }));
+        let child = x.summon(&x.agent, x.ask(&x.other, "Take over"), Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["channelId"], channel);
+        assert_eq!(row["parentRunId"], parent);
+    }
+
+    // TS: hub/convex/handoffs.test.ts:397
+    #[test]
+    fn a_hand_off_to_another_project_keeps_the_source_project_restriction() {
+        let x = World::new("cross-project-handoff");
+        let source = x.issue(None);
+        let other = x.put(
+            Table::Projects,
+            json!({
+                "workspaceId": x.ws, "name": "Another", "key": "AN", "status": "active"
+            }),
+        );
+        let destination = x.put(
+            Table::Issues,
+            json!({
+                "workspaceId": x.ws, "projectId": other, "number": 1, "title": "Follow-up work", "status": "todo"
+            }),
+        );
+        let parent = x.run(json!({ "issueId": source }));
+        let a = SummonArgs { issue_id: Some(destination.clone()), ..x.ask(&x.other, "Take over") };
+        let child = x.summon(&x.agent, a, Some(&parent)).unwrap().unwrap();
+        assert_eq!(x.row(Table::Runs, &child)["issueId"], destination);
+        let grant = |member: &str, project: Option<&str>, perms: Value| {
+            x.mutate(
+                &x.rohit,
+                crate::functions::members::set_access,
+                match project {
+                    Some(project) => json!({ "memberId": member, "projectId": project, "perms": perms }),
+                    None => json!({ "memberId": member, "perms": perms }),
+                },
+            )
+            .unwrap()
+        };
+        grant(&x.person, None, Value::Null);
+        grant(&x.person, Some(&other), json!(Perms::ALL_EDIT));
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+        grant(&x.other, None, Value::Null);
+        grant(&x.other, Some(&other), json!(Perms::ALL_EDIT));
+        x.write(&x.rohit, |ctx, w| {
+            let agent = w.get(Table::Members, &x.other)?.unwrap();
+            let run = w.get(Table::Runs, &child)?.unwrap();
+            let folders = access(ctx, w, &agent).folders()?;
+            assert!(!crate::functions::agent_api::still_visible(ctx, w, &run, &agent, &folders)?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

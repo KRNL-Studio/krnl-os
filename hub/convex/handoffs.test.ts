@@ -359,3 +359,60 @@ test('claim fails a still-queued run when its asker is gone', async () => {
   expect(await runner.call('run_claim', { id: left.run, device: 'mac', runner: 'r1', hold: true, levels: true })).toEqual({ won: false, status: 'failed' });
   expect(await runOf(left.run)).toMatchObject({ status: 'failed', tail: askerLeft });
 });
+
+test('a chat hand-off inherits the issue and legacy children still require access to the parent', async () => {
+  const w = await world();
+  const { owner, sam, ws, res, ids, http, lastRun, t } = w;
+  const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'Private work' });
+  const parent = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'Work on it', issueId: issue.id });
+  const { token } = await w.claim(parent);
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, perms: { chat: 'view', issues: 'none', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect(await http(token, 'post', { project: 'ResumeGuru', text: '@cursor@mac go ahead' })).toMatchObject({ status: 200 });
+  const child = (await lastRun(ids.scout))!;
+  expect(child).toMatchObject({ parentRunId: parent, issueId: issue.id });
+  await t.run((ctx) => ctx.db.patch('runs', child._id, { issueId: undefined }));
+  expect((await owner.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).toContain(child._id);
+  expect((await sam.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).not.toContain(child._id);
+  await w.claim(child._id);
+  await w.runner.call('run_update', { id: child._id, status: 'done', tail: 'Private output' });
+  const chat = await sam.query(api.messages.list, { channelId: w.general, paginationOpts: { numItems: 30, cursor: null } });
+  expect(chat.page.some(({ message }) => message.body.includes('Private output'))).toBe(false);
+});
+
+test('a hand-off can keep an open issue and its restricted channel', async () => {
+  const w = await world();
+  const { owner, ws, res, ids, runOf, http, t } = w;
+  const folder = await owner.mutation(api.folders.create, { projectId: res, name: 'Private' });
+  await owner.mutation(api.folders.setAccess, { folderId: folder, members: [ids.lead, ids.scout] });
+  const channelId = await owner.mutation(api.channels.create, { workspaceId: ws, projectId: res, folderId: folder, name: 'private' });
+  const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'Open issue' });
+  const parent = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'Work on it', issueId: issue.id });
+  await t.run((ctx) => ctx.db.patch('runs', parent, { channelId }));
+  const { token } = await w.claim(parent);
+  const reply = await http(token, 'summon', { to: 'cursor@mac', prompt: 'Take over' });
+  expect(reply).toMatchObject({ status: 200 });
+  expect(await runOf(reply.result.run)).toMatchObject({ issueId: issue.id, channelId, parentRunId: parent });
+});
+
+test('a hand-off to another project still requires access to the original project', async () => {
+  const w = await world();
+  const { owner, sam, ws, res, ids, http, as } = w;
+  const other = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Another project' });
+  const source = await owner.mutation(api.issues.create, { projectId: res, title: 'Original work' });
+  const destination = await owner.mutation(api.issues.create, { projectId: other, title: 'Follow-up work' });
+  const perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } as const;
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, perms: null });
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, projectId: other, perms });
+  const parent = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'Work on it', issueId: source.id });
+  const { token } = await w.claim(parent);
+  const handed = await http(token, 'summon', { to: 'cursor@mac', issue: destination.id, prompt: 'Take over' });
+  expect(handed.status).toBe(200);
+  const id = handed.result.run;
+  expect(await w.runOf(id)).toMatchObject({ issueId: destination.id, parentRunId: parent });
+  expect((await sam.query(api.runs.list, { workspaceId: ws })).some((r) => r.run._id === id)).toBe(false);
+  await owner.mutation(api.members.setAccess, { memberId: ids.scout, perms: null });
+  await owner.mutation(api.members.setAccess, { memberId: ids.scout, projectId: other, perms });
+  const polled = await as('gemini@mac').call('runner_poll', { device: 'mac', agents: ['cursor@mac'], sealed: true, levels: true });
+  expect(polled.runs.map((r: { id: string }) => r.id)).not.toContain(id);
+  expect((await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run._id === id)?.run.status).toBe('failed');
+});

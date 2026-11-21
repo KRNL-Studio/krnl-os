@@ -614,6 +614,12 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  are in (a run asked for from a channel names no project of its own), its sources open to them, and its issue
      *  and channel theirs to see. The browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
+      const chain = await runLineage(ctx, run);
+      if (!chain) return false;
+      for (const part of chain) if (!(await a.runSourceVisible(part))) return false;
+      return true;
+    },
+    runSourceVisible: async (run: Doc<'runs'>) => {
       if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false; // settles most
       const [issue, channel] = [await source(run, 'issue'), await source(run, 'channel')];
       if (issue && !(await a.can(issue, 'issues', 'view'))) return false; // its prompt quotes the issue (kob-513)
@@ -681,4 +687,16 @@ export async function clearGrants(ctx: MutationCtx, memberId: Id<'members'>) {
     if (!rows.length) return;
     for (const g of rows) await ctx.db.delete('grants', g._id);
   }
+}
+
+/** A hand-off carries the access restrictions of every run it came from, including older rows. */
+export async function runLineage(ctx: Ctx, run: Doc<'runs'>) {
+  const chain = [run];
+  while (run.parentRunId) {
+    const parent = await ctx.db.get('runs', run.parentRunId);
+    if (!parent || parent.workspaceId !== run.workspaceId || chain.length === 4) return null;
+    chain.push(parent);
+    run = parent;
+  }
+  return chain;
 }

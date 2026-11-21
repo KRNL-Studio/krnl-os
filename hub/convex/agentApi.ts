@@ -12,7 +12,7 @@ import { internalMutation, internalQuery } from './_generated/server';
 import { internal } from './_generated/api';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
+import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runLineage, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
 import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
@@ -1020,13 +1020,22 @@ type Spot = { place: Place; feature?: Feature };
 /** What a run is about: its issue, its channel, and its project when neither is in it. Null when its
  *  issue or channel is gone. */
 async function spotsOf(ctx: QueryCtx, run: Doc<'runs'>): Promise<Spot[] | null> {
-  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
-  const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
-  if ((run.issueId && !issue) || (run.channelId && !channel)) return null;
+  const chain = await runLineage(ctx, run);
+  if (!chain) return null;
   const out: Spot[] = [];
-  if (issue) out.push({ place: { projectId: issue.projectId, folderId: issue.folderId }, feature: 'issues' });
-  if (channel) out.push({ place: { projectId: channel.projectId, folderId: channel.folderId }, feature: 'chat' });
-  if (run.projectId && !out.some((x) => x.place.projectId === run.projectId)) out.push({ place: { projectId: run.projectId } });
+  for (const from of chain) {
+    const issue = from.issueId ? await ctx.db.get('issues', from.issueId) : null;
+    const channel = from.channelId ? await ctx.db.get('channels', from.channelId) : null;
+    if ((from.issueId && !issue) || (from.channelId && !channel)) return null;
+    if (issue) out.push({ place: issue, feature: 'issues' });
+    if (channel) out.push({ place: channel, feature: 'chat' });
+    const projects = new Set([from.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
+    if (from !== run) {
+      for (const projectId of projects.size ? projects : [undefined]) out.push({ place: { projectId }, feature: 'agents' });
+    } else if (from.projectId && issue?.projectId !== from.projectId && channel?.projectId !== from.projectId) {
+      out.push({ place: { projectId: from.projectId } });
+    }
+  }
   return out;
 }
 

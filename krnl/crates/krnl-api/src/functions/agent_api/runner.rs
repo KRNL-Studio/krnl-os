@@ -11,7 +11,8 @@ use super::reads::{try_map, Take};
 use super::{shown_to, Verified};
 use crate::access::{
     device_for, folders_of, foreign_run, foreign_starters, heard_at, held_run, held_runs, in_workspace, key_agents,
-    owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ, STALE_OWNER_RUN_MS, STALE_RUN_MS,
+    owner_runs, run_lineage, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ, STALE_OWNER_RUN_MS,
+    STALE_RUN_MS,
 };
 use crate::functions::agent_dispatch::sha256_hex;
 use crate::functions::agent_hooks::on_issue_of_another;
@@ -43,29 +44,44 @@ struct Spot {
     feature: Option<Feature>,
 }
 
-// TS: hub/convex/agentApi.ts:1020
+// TS: hub/convex/agentApi.ts:1023
 fn spots_of(r: &Read, run: &Doc) -> AppResult<Option<Vec<Spot>>> {
-    let issue = get(r, Table::Issues, text(run, "issueId"))?;
-    let channel = get(r, Table::Channels, text(run, "channelId"))?;
-    if (truthy(run.get("issueId")) && issue.is_none()) || (truthy(run.get("channelId")) && channel.is_none()) {
-        return Ok(None);
-    }
+    let Some(chain) = run_lineage(r, run)? else { return Ok(None) };
     let mut out = Vec::new();
-    if let Some(issue) = issue {
-        out.push(Spot { place: Place::of(&issue), feature: Some(Feature::Issues) });
-    }
-    if let Some(channel) = channel {
-        out.push(Spot { place: Place::of(&channel), feature: Some(Feature::Chat) });
-    }
-    if let Some(project) = text(run, "projectId") {
-        if !out.iter().any(|s| s.place.project_id.as_deref() == Some(project)) {
-            out.push(Spot { place: Place::project(Some(project)), feature: None });
+    for (i, from) in chain.iter().enumerate() {
+        let issue = get(r, Table::Issues, text(from, "issueId"))?;
+        let channel = get(r, Table::Channels, text(from, "channelId"))?;
+        if (truthy(from.get("issueId")) && issue.is_none()) || (truthy(from.get("channelId")) && channel.is_none()) {
+            return Ok(None);
+        }
+        if let Some(issue) = &issue {
+            out.push(Spot { place: Place::of(issue), feature: Some(Feature::Issues) });
+        }
+        if let Some(channel) = &channel {
+            out.push(Spot { place: Place::of(channel), feature: Some(Feature::Chat) });
+        }
+        let project = text(from, "projectId");
+        let issue_project = issue.as_ref().and_then(|source| text(source, "projectId"));
+        let channel_project = channel.as_ref().and_then(|source| text(source, "projectId"));
+        if i > 0 {
+            let mut projects = Vec::new();
+            for id in [project, issue_project, channel_project].into_iter().flatten() {
+                if !projects.contains(&Some(id)) {
+                    projects.push(Some(id));
+                }
+            }
+            if projects.is_empty() {
+                projects.push(None);
+            }
+            out.extend(projects.into_iter().map(|p| Spot { place: Place::project(p), feature: Some(Feature::Agents) }));
+        } else if project.is_some() && project != issue_project && project != channel_project {
+            out.push(Spot { place: Place::project(project), feature: None });
         }
     }
     Ok(Some(out))
 }
 
-// TS: hub/convex/agentApi.ts:1032
+// TS: hub/convex/agentApi.ts:1044
 fn all_see(r: &Read, folders: &Folders, people: &[Option<Doc>], spots: &[Spot]) -> AppResult<bool> {
     for person in people {
         for spot in spots {
@@ -78,7 +94,7 @@ fn all_see(r: &Read, folders: &Folders, people: &[Option<Doc>], spots: &[Spot]) 
     Ok(true)
 }
 
-// TS: hub/convex/agentApi.ts:1040
+// TS: hub/convex/agentApi.ts:1052
 pub(crate) fn still_visible(ctx: &Ctx, r: &Read, run: &Doc, agent: &Doc, folders: &Folders) -> AppResult<bool> {
     let spots = spots_of(r, run)?;
     let device = device_for(ctx, r, agent)?;

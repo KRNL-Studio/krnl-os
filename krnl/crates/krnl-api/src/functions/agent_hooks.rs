@@ -243,7 +243,9 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         &SummonArgs {
             agent_id: id(agent).to_owned(),
             prompt,
-            project_id: project_id.clone(),
+            project_id: project_id
+                .clone()
+                .filter(|_| a.issue_id.is_some() || crate::access::sealed_run(ctx, by).is_none()),
             issue_id: a.issue_id.map(str::to_owned),
             channel_id: channel_id.map(str::to_owned),
             thread_id: a.root_id.map(str::to_owned),

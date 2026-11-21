@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -137,9 +137,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   if (agent.archivedAt) fail('forbidden', `${agent.name} is archived. Restore it on the Agents page to start a run.`);
-  // A hand-off with summon from a run carries words only that run has seen, so it stays inside the run: the agent it goes to must be let into
-  // its folders, and the new run is in its channel, about its issue unless it names one (kob-519), and not about an issue more people can see.
-  const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null; // a mention is already in a channel
+  // A hand-off carries every source in its chain. Any channel supplied by a mention is an additional source.
+  const parent = by.kind === 'agent' ? sealedRun(ctx, by) : null;
   if (!a.issueId && parent?.issueId) a = { ...a, issueId: parent.issueId };
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
@@ -155,12 +154,16 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (a.projectId && a.channelId && asked?.projectId && asked.projectId !== a.projectId) fail('bad_request', 'That channel is not in that project');
   const folders = await reach(ctx, by).folders();
   if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
-  if (parent?.issueId) {
-    const about = await ctx.db.get('issues', parent.issueId);
-    if (!about || !(await lets(ctx, folders, about.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this run is in`);
-    if (issue && widens(folders, about.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
+  if (parent) {
+    const chain = await runLineage(ctx, parent);
+    if (!chain) fail('not_found', 'No such run');
+    for (const from of chain) {
+      const about = from.issueId ? await ctx.db.get('issues', from.issueId) : null;
+      const where = from.channelId ? await ctx.db.get('channels', from.channelId) : null;
+      if ((from.issueId && !about) || (from.channelId && !where) || !(await lets(ctx, folders, about?.folderId, agent)) || !(await lets(ctx, folders, where?.folderId, agent)))
+        fail('forbidden', `${agent.name} is not in the folder this run is in`);
+    }
   }
-  if (parent && asked && issue && widens(folders, asked.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;

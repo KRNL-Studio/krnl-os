@@ -1,6 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, atLeast, foldersOf, lets, permsFor } from './access';
+import { access, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
@@ -123,7 +123,7 @@ export async function onAgentAddressed(
   const join = queued && joined !== undefined && joined.length <= JOINED_MAX ? { run: queued, prompt: joined } : undefined;
   if (!prompt) return;
   // It waits for the run before it in this conversation: the one waiting, or the one running.
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session }, join);
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId: !a.issueId && sealedRun(ctx, a.by) ? undefined : projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session }, join);
   if (join && result === join.run._id) return await heard(result, 'It was added to the run waiting to start.');
   if (typeof result === 'string' && a.batch) await cover(ctx, result, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
