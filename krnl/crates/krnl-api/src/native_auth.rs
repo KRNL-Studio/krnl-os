@@ -278,7 +278,7 @@ fn require_recent_with(
     Err(reauth())
 }
 
-fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
+pub(crate) fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
     crate::json_answer(status, json!({ "error": { "code": code, "message": message } }))
 }
 
