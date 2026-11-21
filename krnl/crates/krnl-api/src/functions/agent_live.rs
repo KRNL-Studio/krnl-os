@@ -22,7 +22,9 @@ use super::js::{js_slice, truthy};
 use super::session_route::may_push;
 use super::{now_ms, str_of};
 use super::{Functions, Run};
-use crate::access::{access, in_workspace, key_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
+use crate::access::{
+    access, in_workspace, key_agents, named_runner_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE,
+};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -50,31 +52,39 @@ struct RunnerWatchArgs {
     agent: String,
     #[allow(dead_code, reason = "runnerWork ignores it today too (`_device`)")]
     device: String,
+    #[serde(default, deserialize_with = "optional")]
+    agents: Option<Vec<String>>,
 }
 
 /// Work waiting for this device: queued runs for its agents, its runs someone cancelled, and when
 /// someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the runner then
 /// calls runner_poll to fetch and claim them. TS: agentLive.ts:37 runnerWatch
 fn runner_watch(_: &Ctx, r: &Read, a: Value) -> Reply {
-    let RunnerWatchArgs { token, agent, .. } = args(a)?;
+    let RunnerWatchArgs { token, agent, agents, .. } = args(a)?;
     // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
     let (key, me) = live_agent(r, &token, &agent, true)?;
-    runner_work(r, &key, &me)
+    runner_work(r, &key, &me, agents.as_deref())
 }
 
 /// What runnerWatch returns. TS: agentLive.ts:51 runnerWork
-pub(crate) fn runner_work(r: &Read, key: &Doc, me: &Doc) -> Reply {
+pub(crate) fn runner_work(r: &Read, key: &Doc, me: &Doc, names: Option<&[String]>) -> Reply {
     let viewer = viewer_for(me);
-    // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
-    let agents = key_agents(r, str_of(key, "_id"), str_of(me, "workspaceId"))?
-        .filter(|m| !truthy(m.get("archivedAt")))
-        .visible_take(&viewer, &in_workspace, 200);
+    let agents = if let Some(names) = names {
+        watched_agents(r, key, &viewer, names)?
+    } else {
+        key_agents(r, str_of(key, "_id"), str_of(me, "workspaceId"))?
+            .filter(|m| !truthy(m.get("archivedAt")))
+            .visible_take(&viewer, &in_workspace, 200)
+            .into_iter()
+            .map(Visible::into_inner)
+            .collect()
+    };
     // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
     let now = now_ms();
     let mut queued = Vec::new();
     for agent in agents {
         let range = Index::get(Table::Runs, "by_agentId_and_status")?
-            .eq("agentId", agent.get()["_id"].clone())
+            .eq("agentId", agent["_id"].clone())
             .eq("status", "queued");
         let rows = r
             .walk(&range, Order::Asc, None)?
@@ -105,6 +115,20 @@ pub(crate) fn runner_work(r: &Read, key: &Doc, me: &Doc) -> Reply {
             json!({ "queued": queued, "cancelled": cancelled, "update": update })
         },
     ))
+}
+
+// TS: agentLive.ts:127 watchedAgents
+fn watched_agents(r: &Read, key: &Doc, viewer: &Viewer, names: &[String]) -> AppResult<Vec<Doc>> {
+    let mut agents = Vec::new();
+    for name in names.iter().take(20) {
+        let (_, host) = existing_agent(r, str_of(key, "tokenHash"), name, true)?;
+        if let Some(host) = host.filter(|host| !truthy(host.get("archivedAt"))) {
+            let named = named_runner_agents(r, key, &host, viewer)?;
+            agents.push(host);
+            agents.extend(named.into_iter().map(Visible::into_inner));
+        }
+    }
+    Ok(agents)
 }
 
 #[derive(Deserialize)]

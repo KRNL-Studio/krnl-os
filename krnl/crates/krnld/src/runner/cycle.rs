@@ -260,8 +260,10 @@ impl Runner {
     /// krnld's updates.
     fn watch(self: &Arc<Self>, live: &super::Live) {
         let me = Arc::downgrade(self);
-        let args =
-            serde_json::json!({ "token": self.hub.cfg.key, "agent": self.hub.speaker, "device": self.hub.cfg.device });
+        let args = serde_json::json!({
+            "token": self.hub.cfg.key, "agent": self.hub.speaker, "device": self.hub.cfg.device,
+            "agents": self.hub.agents(),
+        });
         let on_update = move |value: serde_json::Value| {
             let Some(me) = me.upgrade() else { return };
             let Ok(r) = serde_json::from_value::<Watched>(value) else { return };

@@ -446,3 +446,61 @@ fn runner_watch_takes_twenty_queued_runs_an_agent_and_fifty_cancelled_and_leaves
     assert_eq!(queued_ids(&watch), queued);
     assert_eq!(watch["cancelled"], json!(cancelled[..50]));
 }
+
+// TS: hub/convex/kit.test.ts:70
+#[test]
+fn the_runner_watch_and_poll_take_named_agents_per_configured_host() {
+    let w = World::new("watch-named-per-host");
+    let s = w.studio("KRNL");
+    let (key_id, hash) = w.key(&s, "ROG");
+    let token = w.raw_key("ROG");
+    let poll =
+        |agents: &[&str]| w.ok(&hash, "claude-code@rog", "runner_poll", json!({ "device": "rog", "agents": agents }));
+    poll(&["claude-code@rog", "codex@rog", "cursor@rog"]);
+    let first = w.member(&s, "claude-code@rog");
+    let second = w.member(&s, "codex@rog");
+    let extra = w.member(&s, "cursor@rog");
+    let included = w
+        .app
+        .store
+        .write(|w| {
+            let named = |name: &str, host: &str| {
+                w.insert(
+                    Table::Members,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "kind": "agent", "name": name, "role": "member",
+                        "agent": { "runtime": "local", "hostId": host, "keyId": key_id, "createdBy": s.owner },
+                    })),
+                )
+            };
+            let queued = |agent: &str| {
+                w.insert(
+                    Table::Runs,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "agentId": agent, "requestedBy": s.owner, "status": "queued",
+                        "prompt": "Hello", "expiresAt": now_ms() + 60_000.0,
+                    })),
+                )
+            };
+            let first_run = queued(&named("First on Claude", &first)?)?;
+            for i in 1..200 {
+                named(&format!("Claude {i}"), &first)?;
+            }
+            queued(&named("Past the per-host cap", &first)?)?;
+            let second_run = queued(&named("First on Codex", &second)?)?;
+            queued(&named("First on an unconfigured host", &extra)?)?;
+            Ok([first_run, second_run])
+        })
+        .unwrap();
+    let names = ["claude-code@rog", "codex@rog"];
+    let watched = live(
+        &w,
+        "agentLive:runnerWatch",
+        json!({
+            "token": token, "agent": "claude-code@rog", "device": "rog", "agents": names,
+        }),
+    )
+    .unwrap();
+    assert_eq!(ids(&watched["queued"]), included);
+    assert_eq!(ids(&poll(&names)["runs"]), included);
+}

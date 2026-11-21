@@ -1527,7 +1527,7 @@ async function loop() {
       if (link) {
         link.watch(
           'agentLive:runnerWatch',
-          { token: cfg.key, agent: SPEAKER, device: cfg.device },
+          { token: cfg.key, agent: SPEAKER, device: cfg.device, agents: Object.keys(MINE) },
           (r) => {
             const now = Date.now();
             if (r.queued.some((q) => q.expiresAt > now && !active.has(q.id)) || r.cancelled.some((id) => active.has(id))) wake?.();

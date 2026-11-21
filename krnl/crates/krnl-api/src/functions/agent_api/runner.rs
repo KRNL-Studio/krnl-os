@@ -10,8 +10,9 @@ use super::caller::{agent_for, key_id_of, set_status, Status};
 use super::reads::{try_map, Take};
 use super::{shown_to, Verified};
 use crate::access::{
-    device_for, folders_of, foreign_run, foreign_starters, heard_at, held_run, held_runs, in_workspace, key_agents,
-    owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ, STALE_OWNER_RUN_MS, STALE_RUN_MS,
+    device_for, folders_of, foreign_run, foreign_starters, heard_at, held_run, held_runs, in_workspace,
+    named_runner_agents, owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ,
+    STALE_OWNER_RUN_MS, STALE_RUN_MS,
 };
 use crate::functions::agent_dispatch::sha256_hex;
 use crate::functions::agent_hooks::on_issue_of_another;
@@ -308,11 +309,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         if truthy(host.get("archivedAt")) {
             continue;
         }
-        let named = key_agents(w, id(&key), str_of(me, "workspaceId"))?
-            .filter(|m| {
-                m.get("agent").and_then(|a| a.get("hostId")) == host.get("_id") && !m.contains_key("archivedAt")
-            })
-            .visible_take(&viewer, &in_workspace, 200);
+        let named = named_runner_agents(w, &key, &host, &viewer)?;
         for agent in std::iter::once(host.clone()).chain(named.into_iter().map(Visible::into_inner)) {
             let running =
                 Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", id(&agent)).eq("status", "running");
