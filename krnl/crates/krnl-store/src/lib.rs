@@ -22,6 +22,7 @@ mod ops;
 mod schema;
 mod search;
 pub mod sign_in;
+pub mod sync_seed;
 pub mod track;
 
 use std::cell::RefCell;
@@ -628,7 +629,7 @@ const SYNC_CAPTURE_MIGRATION: schema::Migration = schema::Migration {
           );",
 };
 
-const SYNC_MIGRATIONS: &[&schema::Migration] = &[&SYNC_CAPTURE_MIGRATION];
+const SYNC_MIGRATIONS: &[&schema::Migration] = &[&SYNC_CAPTURE_MIGRATION, &sync_seed::MIGRATION];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {

@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 baseline pages resume against one signed manifest
+
+Decided for KOB-435, KOB-509 and KOB-510. The signed baseline pin covers the canonical JSON
+manifest, its typed workspace, the full import digest and plan when present, and the ordered
+SHA-256 page commitments. The sync host supplies SHA-256 and verifies the signed pin. Each
+versioned page has up to 512 rows in typed-row order. An imported row carries the pinned
+import origin. A legacy row carries the manifest digest as its creation origin.
+
+The source reads normalized live columns and cells, including explicit null, and carries
+known deletions as baseline tombstones. The caller supplies the allowed fields and verified
+import provenance. The source records its legacy-log head in the same snapshot and checks
+it before applying pages or enabling capture. A changed source requires a fresh verified
+seed. Applying a page commits its contributions, materialized rows and next-page cursor
+together. The replica requires the complete manifest and its live workspace before activation.
+Original history remains available for native audit and sign-in adoption.
+
 ## 21 Nov 2026: native v2 capture and apply commit with the app rows
 
 Decided for KOB-398, KOB-447 and KOB-509. Capture starts when a profile binds an enrolled
