@@ -410,8 +410,8 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       // `receipts` tells the client it may resend a write with an opId after a lost response.
       const response = json({ results, receipts: true });
       const setup = results.slice().reverse().find((r, i) => identity && calls[results.length - 1 - i]?.path === 'github:connectUrl' && r.status === 'success' && 'value' in r && typeof r.value === 'string');
-      if (setup && 'value' in setup && typeof setup.value === 'string') {
-        const cookie = githubSetupCookie(setup.value, url.protocol === 'https:');
+      if (setup && typeof identity?.sessionId === 'string' && identity.sessionId && 'value' in setup && typeof setup.value === 'string') {
+        const cookie = githubSetupCookie(setup.value, { user: identity.subject, sid: identity.sessionId }, url.protocol === 'https:');
         if (cookie) response.headers.append('set-cookie', cookie);
       }
       return response;

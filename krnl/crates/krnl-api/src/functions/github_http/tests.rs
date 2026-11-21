@@ -12,10 +12,10 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use tower::ServiceExt;
 
-use super::{router, SETUP_COOKIE, SETUP_PATH, WEBHOOK_PATH};
+use super::{router, SETUP_PATH, WEBHOOK_PATH};
 use crate::functions::agent_api::tests::message;
 use crate::functions::github::tests::{pr, ENV, G, INSTALLATION, PR};
-use crate::functions::github_lib::{read_state, setup_cookie_value};
+use crate::functions::github_lib::read_state;
 use crate::functions::now_ms;
 use crate::outbound::{Response, Routes};
 use crate::storage::encode_component;
@@ -84,8 +84,15 @@ fn get(app: &Arc<App>, uri: &str) -> Answer {
 
 /// GitHub sending the person back from installing. TS: github.test.ts:497-498 (setupAt)
 fn setup_at(app: &Arc<App>, id: i64, state: &str) -> Answer {
-    let cookie = format!("{SETUP_COOKIE}={}", setup_cookie_value(SECRET, state));
+    let cookie = cookie_for_state(app, state);
     setup_in_browser(app, id, state, &cookie)
+}
+
+fn cookie_for_state(app: &App, state: &str) -> String {
+    let url = format!("https://github.com/setup?state={}", encode_component(state, false));
+    super::setup_cookie(app, &url)
+        .and_then(|header| header.to_str().ok()?.split(';').next().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn setup_in_browser(app: &Arc<App>, id: i64, state: &str, cookie: &str) -> Answer {
@@ -376,7 +383,7 @@ fn the_setup_page_fails_on_a_bad_installation_or_code_and_reads_past_the_first_h
         let req = HttpRequest::builder()
             .method("GET")
             .uri(format!("{SETUP_PATH}?{query}&state={state_q}"))
-            .header("Cookie", format!("{SETUP_COOKIE}={}", setup_cookie_value(SECRET, &state)))
+            .header("Cookie", cookie_for_state(&g.w.app, &state))
             .body(Body::empty())
             .unwrap();
         let answer = fetch(&g.w.app, req);
@@ -418,4 +425,35 @@ fn the_setup_page_fails_on_a_bad_installation_or_code_and_reads_past_the_first_h
     assert_eq!(pages.seen()[1].header_value("authorization"), Some("Bearer user-token"));
     let saved = g.w.first(Table::GithubInstallations, &[]).unwrap();
     assert_eq!((&saved["account"], &saved["accountType"]), (&json!("77"), &json!("User")));
+}
+
+// TS: hub/server/handler.test.ts:577 GitHub setup uses the cookie from RPC and refuses it after sign-out or account switch
+#[test]
+fn github_setup_refuses_the_rpc_cookie_after_the_native_sign_in_ends() {
+    let g = G::new("github-setup-session");
+    let app = &g.w.app;
+    app.outbound.set_env(&ENV);
+    let (url, proof) = start_setup(&g, &g.project);
+    let state = state_of(&url);
+    let routes = github(&g, json!([{ "id": INSTALLATION }]));
+    let ok = setup_in_browser(app, INSTALLATION, &state, &proof);
+    assert!(ok.location.unwrap().ends_with("github=connected"));
+
+    let user = app
+        .store
+        .write(|w| {
+            let binding =
+                w.first(Table::DeviceSignIns, &[("tokenIdentifier", json!(app.identity.token_identifier))])?.unwrap();
+            w.delete(Table::DeviceSignIns, binding["_id"].as_str().unwrap())?;
+            Ok(binding["userId"].as_str().unwrap().to_owned())
+        })
+        .unwrap();
+    assert_eq!(setup_in_browser(app, INSTALLATION, &state, &proof).location.as_deref(), Some("/"));
+    app.store
+        .write(|w| {
+            krnl_store::sign_in::bind(w, &app.identity.token_identifier, &user, krnl_store::sign_in::Via::Ensure)
+        })
+        .unwrap();
+    assert_eq!(setup_in_browser(app, INSTALLATION, &state, &proof).location.as_deref(), Some("/"));
+    assert_eq!(routes.keys().len(), 2);
 }

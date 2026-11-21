@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: GitHub setup follows the native sign-in (KOB-187)
+
+Hosted checks the browser's active WorkOS session. The core uses the running app's launch
+token and local sign-in binding to constrain the browser proof. Restarting the app or replacing
+the binding invalidates the proof. The callback checks the binding again when it saves the
+installation.
+
 ## 21 Nov 2026: device pairing stays on the desktop loopback listener (KOB-478)
 
 The desktop binds to `127.0.0.1` and accepts only its own loopback Host header

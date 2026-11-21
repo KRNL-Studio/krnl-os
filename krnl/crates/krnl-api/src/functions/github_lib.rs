@@ -144,18 +144,18 @@ pub fn read_state(secret: &str, raw: Option<&str>, now: f64) -> Option<State> {
 }
 
 // TS: hub/convex/lib/github.ts:67-80 (browserProof, verifySetupCookie)
-fn browser_proof(secret: &str, state: &str) -> Hmac<Sha256> {
-    hmac(secret.as_bytes(), format!("krnl-github-browser:{state}").as_bytes())
+fn browser_proof(secret: &str, state: &str, session: &str) -> Hmac<Sha256> {
+    hmac(secret.as_bytes(), format!("krnl-github-browser:{session}:{state}").as_bytes())
 }
 
-pub(super) fn setup_cookie_value(secret: &str, state: &str) -> String {
-    hex::encode(browser_proof(secret, state).finalize().into_bytes())
+pub(super) fn setup_cookie_value(secret: &str, state: &str, session: &str) -> String {
+    hex::encode(browser_proof(secret, state, session).finalize().into_bytes())
 }
 
-pub(super) fn verify_setup_cookie(secret: &str, state: &str, cookie: &str) -> bool {
+pub(super) fn verify_setup_cookie(secret: &str, state: &str, session: &str, cookie: &str) -> bool {
     cookie.len() == 64
         && cookie.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && browser_proof(secret, state).verify_slice(&hex::decode(cookie).expect("checked hex")).is_ok()
+        && browser_proof(secret, state, session).verify_slice(&hex::decode(cookie).expect("checked hex")).is_ok()
 }
 
 /// `Buffer.from(text, 'base64url')`, as Node decodes it (its fallback decoder, `base64_decode` in
