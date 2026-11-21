@@ -445,16 +445,18 @@ fn request_id_of(headers: &HeaderMap) -> String {
     good("x-request-id").or_else(|| good("x-vercel-id")).unwrap_or_else(storage::new_path)
 }
 
-// TS: hub/server/handler.ts:200-210. Every answer the handler gives names its request. The handler
-// is sent `/api/*` and `/.well-known/*` (hub/vercel.json, hub/server/vite.ts:24), so only those do.
-async fn request_id(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
-        return next.run(req).await;
-    }
-    let id = request_id_of(req.headers());
+fn api_path(path: &str) -> bool {
+    path.starts_with("/api/") || path.starts_with("/.well-known/")
+}
+
+// TS: hub/server/handler.ts:200-210. Include refusals before the request reaches its effective route.
+async fn request_id(mut req: Request, next: Next) -> Response {
+    let path = EffectivePath::of(req.uri());
+    let api = [req.uri().path(), path.route.as_str(), path.url.path()].into_iter().any(api_path);
+    let id = api.then(|| request_id_of(req.headers()));
+    req.extensions_mut().insert(path);
     let mut res = next.run(req).await;
-    if let Ok(id) = HeaderValue::from_str(&id) {
+    if let Some(id) = id.and_then(|id| HeaderValue::from_str(&id).ok()) {
         res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
     }
     res
@@ -464,26 +466,41 @@ fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
 }
 
-fn is_pair_path(path: &str) -> bool {
-    path.trim_end_matches('/') == "/api/pair"
+fn needs_normalized_path(path: &str) -> bool {
+    is_mcp_path(path) || matches!(path.trim_end_matches('/'), "/api/pair" | "/api/health")
 }
 
-// TS: hub/server/handler.ts:244-250,307. The parsed pathname or the rewrite selects the route.
-// Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
+// TS: hub/server/handler.ts:244-250,307. The rewrite selects the route; URL.pathname is
+// normalized separately for handlers that inspect the request URI.
+#[derive(Clone)]
+struct EffectivePath {
+    url: url::Url,
+    route: String,
+}
+
+impl EffectivePath {
+    fn of(uri: &Uri) -> Self {
+        let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
+        url.set_path(uri.path());
+        let rewritten = uri.query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "__path")
+                .filter(|(_, path)| !path.is_empty())
+                .map(|(_, path)| {
+                    let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
+                    format!("{prefix}{path}")
+                })
+        });
+        let route = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/').to_owned();
+        Self { url, route }
+    }
+}
+
 async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let EffectivePath { mut url, route } =
+        req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
     let raw = req.uri().path();
-    let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
-    url.set_path(raw);
-    let rewritten = req.uri().query().and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "__path")
-            .filter(|(_, path)| !path.is_empty())
-            .map(|(_, path)| {
-                let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
-                format!("{prefix}{path}")
-            })
-    });
-    let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    let path = route.as_str();
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
     if req.method() == Method::HEAD {
@@ -506,7 +523,7 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
         }
     }
     let mcp = is_mcp_path(path);
-    if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
+    if ![path, raw, url.path()].into_iter().any(needs_normalized_path) {
         return next.run(req).await;
     }
 
@@ -529,6 +546,19 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
     next.run(req).await
 }
 
+// TS: hub/server/handler.ts health. The native liveness check has no hosted cron credential.
+async fn health(req: Request) -> Response {
+    let deep = req
+        .uri()
+        .query()
+        .and_then(|query| url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "deep"))
+        .is_some_and(|(_, value)| value == "1");
+    if deep {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })).into_response()
+}
+
 pub fn router(app: Arc<App>) -> Router {
     let routes = Router::new()
         .route("/api/rpc", post(rpc))
@@ -540,7 +570,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
-        .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
+        .route("/api/health", get(health))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -728,6 +758,45 @@ mod tests {
         // The UI's own files are not the handler's, so they carry none.
         assert_eq!(request_id_in(&head_of(&app, "/", "").await), None);
         assert_eq!(request_id_in(&head_of(&app, "/assets/missing.js", "").await), None);
+    }
+
+    #[tokio::test]
+    async fn rewritten_routes_and_early_responses_name_the_request() {
+        use tower::ServiceExt;
+        let app = Arc::new(app("rewritten-request-id"));
+        let routes = router(app);
+        for (method, target, host, status) in [
+            (Method::POST, "/rewritten?__path=mcp%2Ftoken", "localhost:0", None),
+            (Method::HEAD, "/rewritten?__path=mcp%2Ftoken", "localhost:0", Some(405)),
+            (Method::HEAD, "/rewritten?__path=missing-asset", "localhost:0", Some(404)),
+            (Method::GET, "/rewritten?__path=pair", "foreign.test", Some(403)),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(target)
+                .header(header::HOST, host)
+                .header("x-request-id", "effective-route-test")
+                .body(Body::empty())
+                .unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            if let Some(status) = status {
+                assert_eq!(res.status(), status, "{target}");
+            }
+            assert_eq!(res.headers()["x-request-id"], "effective-route-test");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_deep_health_is_forbidden() {
+        use tower::ServiceExt;
+        let routes = router(Arc::new(app("deep-health")));
+        for path in ["/api/health?deep=1", "/rewritten?__path=health&deep=1"] {
+            let req = Request::builder().uri(path).header(header::HOST, "localhost:0").body(Body::empty()).unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({ "error": "forbidden" }));
+        }
     }
 
     // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
