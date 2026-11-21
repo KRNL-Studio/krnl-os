@@ -696,7 +696,7 @@ fn import_copies_a_default_template_with_a_configured_linked_database() {
     assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
 }
 
-// TS: hub/convex/databaseImports.ts:131. A failed import keeps the rows it added in its batch, and
+// TS: hub/convex/databaseImports.ts:147. A failed import keeps the rows it added in its batch, and
 // databases:undo with that batch takes them back where nothing changed them since.
 #[test]
 fn a_failed_import_is_undone_by_its_batch_and_later_edits_stay() {
@@ -730,30 +730,65 @@ fn a_failed_import_is_undone_by_its_batch_and_later_edits_stay() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "Keep later edit"));
 }
 
-// TS: hub/server/engine/runtime.ts:100 (storedJson). The hosted store keeps the chunk without U+0000,
-// so a key sent as "a\0b" finds the row whose key is "ab".
-#[test]
-fn a_key_sent_with_nul_updates_the_row_without_it() {
-    let mut t = ImportWorld::new();
-    t.db = t.w.ok(&t.w.owner,"databases:create",json!({"workspaceId":t.w.ws,"name":"Text keys","properties":[{"id":"title","name":"Name","type":"title"},{"id":"key","name":"Key","type":"text"}]})).as_str().unwrap().to_owned();
-    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"rows":[{"title":"Existing","key":"ab"}]}));
-    let mut a = t.start_args(1);
-    a["columns"] = json!(["title", "key"]);
-    a["keyProperty"] = json!("key");
-    let id = t.call("start", a).as_str().unwrap().to_owned();
-    t.upload(&id, 0, json!([["Updated", "a\u{0}b"]]));
-    t.call("run", json!({"importId":id}));
-    t.work(&id);
-    let job = t.job(&id);
-    assert_eq!(job["status"], "done");
-    assert_eq!((job["updated"].clone(), job["added"].clone()), (json!(1), json!(0)));
-    let rows = t.rows();
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0]["values"]["title"].clone(), rows[0]["values"]["key"].clone()), (json!("Updated"), json!("ab")));
+fn legacy_chunk(t: &ImportWorld, import_id: &str, records: Value) {
+    t.w.app
+        .store
+        .write(|w| {
+            let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", import_id);
+            let chunk = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop().unwrap();
+            w.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), fields(json!({"records":records})))?;
+            Ok(())
+        })
+        .unwrap();
 }
 
-// TS: hub/convex/databaseImports.ts:208-217 count the records as sent; hub/server/engine/runtime.ts:100
-// (storedJson) then keeps them without U+0000, so people and text are matched and written without it.
+// TS: hub/convex/databaseImports.test.ts:204
+#[test]
+fn a_fresh_or_legacy_chunk_cannot_alias_a_key_or_person() {
+    let t = ImportWorld::new();
+    let member = t.w.add_agent("Known");
+    t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"rows":[{"title":"Original","email":"old@example.com"}]}),
+    );
+    for (property, raw, clean) in [
+        ("email", "old\u{0}@example.com".to_owned(), "old@example.com"),
+        ("person", "Kn\u{0}own".to_owned(), "Known"),
+        ("person", format!("{member}\u{0}"), member.as_str()),
+    ] {
+        for legacy in [false, true] {
+            let mut a = t.start_args(1);
+            a["columns"] = json!(["title", property]);
+            if property == "email" {
+                a["keyProperty"] = json!(property);
+            } else {
+                let database = t.w.app.store.read(|r| r.get(Table::Databases, &t.db)).unwrap().unwrap();
+                if !database.get("properties").unwrap().as_array().unwrap().iter().any(|p| p["id"] == property) {
+                    a["newProperties"] = json!([{"id":property,"name":"Person","type":"person"}]);
+                }
+            }
+            let id = t.call("start", a).as_str().unwrap().to_owned();
+            t.upload(&id, 0, json!([["Replacement", raw]]));
+            if legacy {
+                legacy_chunk(&t, &id, json!([["Replacement", clean]]));
+            }
+            t.call("run", json!({"importId":id}));
+            t.work(&id);
+            let job = t.job(&id);
+            assert_eq!(job["status"], "failed");
+            assert_eq!(job["added"], 0);
+            assert_eq!(job["updated"], 0);
+            let message = job["errors"][0]["message"].as_str().unwrap();
+            assert!(message.contains(if legacy { "Start the import again" } else { "null character" }), "{message}");
+            assert_eq!(t.rows().len(), 1);
+            assert_eq!(t.rows()[0]["values"]["title"], "Original");
+        }
+    }
+}
+
+// TS: hub/convex/databaseImports.ts:224-234. Count cells as sent. Free text still loses null
+// characters when it is parsed, while clean person references still resolve by name and ID.
 #[test]
 fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
     let t = ImportWorld::new();
@@ -773,11 +808,7 @@ fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
         json!({"importId":id,"offset":0,"records":[["\u{0}".repeat(2_000_001)]]}),
         "These rows are too large to send together",
     );
-    t.upload(
-        &id,
-        0,
-        json!([["By name\u{0}", "Kn\u{0}own", "a\u{0}b"], ["By ID", format!("{}\u{0}", member), "clean"]]),
-    );
+    t.upload(&id, 0, json!([["By name\u{0}", "Known", "a\u{0}b"], ["By ID", member, "clean"]]));
     assert_eq!(
         t.call("addChunk", json!({"importId":id,"offset":0,"records":[["\u{0}".repeat(2_000_001)]]})),
         json!({"received":2})
@@ -791,7 +822,7 @@ fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "By name" && r["values"]["notes"] == "ab"));
 }
 
-// TS: hub/convex/databaseImports.ts:171 propertiesFor prunes template presets; a stored template without
+// TS: hub/convex/databaseImports.ts:187 propertiesFor prunes template presets; a stored template without
 // values must not panic, and a later refusal in start rolls the new property and the prune back.
 #[test]
 fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
@@ -892,7 +923,7 @@ fn a_property_made_automatic_after_checking_stops_writing() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:294-312. process refuses a departed member before it looks for the
+// TS: hub/convex/databaseImports.ts:311-329. process refuses a departed member before it looks for the
 // chunk, and a lost chunk after that.
 #[test]
 fn process_refuses_a_departed_member_before_a_lost_chunk() {
@@ -915,7 +946,7 @@ fn process_refuses_a_departed_member_before_a_lost_chunk() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:151-154, :249-251 and :53. start needs a member with edit access;
+// TS: hub/convex/databaseImports.ts:167-170, :249-251 and :53. start needs a member with edit access;
 // latest, and get through mineFor, need a member.
 #[test]
 fn start_and_latest_refuse_outsiders_and_viewers() {

@@ -8,7 +8,7 @@ import { databaseProperty } from './schema';
 import { addFor, databaseFor, propertiesFor } from './databases';
 import { validateCell, validateValues } from './lib/databaseValues';
 import { resolveRelations } from './lib/databaseRelations';
-import { automatic, type Property, type Values } from '../shared/databases';
+import { automatic, stableSerialize, type Property, type Values } from '../shared/databases';
 import { csvValues } from '../shared/databaseCsv';
 
 /**
@@ -69,12 +69,28 @@ async function rowFor(
   members: { id: string; name: string }[],
   record: string[],
   key: Property | undefined,
+  legacy: boolean,
 ): Promise<{ values: Values } | { error: string }> {
   let values: Values;
   try {
-    values = csvValues(record, mapping, members);
+    values = csvValues(record.map((cell) => cell.split('\0').join('')), mapping, members);
   } catch (error) {
     return { error: messageOf(error) };
+  }
+  for (const [i, property] of mapping.entries()) {
+    if (!property || (property.id !== key?.id && property.type !== 'person')) continue;
+    const cell = record[i] ?? '';
+    // Older chunks lost null characters on write, so their matching input cannot be verified.
+    if (legacy && (property.id === key?.id || cell.trim()))
+      return { error: `${property.name}: Start the import again to verify the original value.` };
+    if (!cell.includes('\0')) continue;
+    try {
+      const original = csvValues([cell], [property], members)[property.id];
+      if (stableSerialize(original) === stableSerialize(values[property.id])) continue;
+    } catch {
+      // The original cannot name the target that the cleaned value names.
+    }
+    return { error: `${property.name}: A null character changes the imported value.` };
   }
   for (const [id, value] of Object.entries(values)) {
     const property = properties.find((p) => p.id === id);
@@ -215,7 +231,8 @@ export const addChunk = mutation({
       for (const cell of record) chars += cell.length;
     }
     if (chars > CHUNK_CHARS) fail('bad_request', 'These rows are too large to send together');
-    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records: a.records });
+    // A JSON string keeps the original null characters escaped through the store's text cleanup.
+    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records: JSON.stringify(a.records) });
     const received = job.received + a.records.length;
     await ctx.db.patch('databaseImports', job._id, { received });
     return { received };
@@ -312,10 +329,12 @@ export const process = internalMutation({
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
     const members = await membersOf(ctx, me.workspaceId);
-    const done = job.done + chunk.records.length;
+    const records = typeof chunk.records === 'string' ? (JSON.parse(chunk.records) as string[][]) : chunk.records;
+    const legacy = typeof chunk.records !== 'string';
+    const done = job.done + records.length;
     const rows = [];
-    for (const [i, record] of chunk.records.entries())
-      rows.push({ number: job.done + i + 2, ...(await rowFor(ctx, me, properties, mapping, members, record, key)) });
+    for (const [i, record] of records.entries())
+      rows.push({ number: job.done + i + 2, ...(await rowFor(ctx, me, properties, mapping, members, record, key, legacy)) });
 
     if (job.status === 'checking') {
       const bad = rows.flatMap((r) => ('error' in r ? [{ row: r.number, message: r.error }] : []));
