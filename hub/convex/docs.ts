@@ -12,6 +12,7 @@ import { takeVisible } from './lib/scan';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
 import { withoutDerivedLinkProps } from './lib/document';
+import { projectDocSuccessor } from './knowledge';
 
 // Storage may omit derived Markdown; the public revision API still guarantees it.
 const revisionSnapshot = v.object({ ...schema.doc('docRevisions').fields, markdown: v.string() });
@@ -137,7 +138,7 @@ export const get = query({
     if (!atLeast(p.docs, 'view')) return null;
     // Linked database names are per reader and never stored, but a page written before that may hold them.
     const stored = doc.blocks ? { ...doc, blocks: withoutDerivedLinkProps(doc.blocks as unknown[]) } : doc;
-    return { doc: stored, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
+    return { doc: await projectDocSuccessor(ctx, me, stored, ac), canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
   },
 });
 

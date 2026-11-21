@@ -218,17 +218,18 @@ fn mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
-// TS: hub/convex/docs.ts:127 get
+// TS: hub/convex/docs.ts:128 get
 fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DocIdArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let Some(doc) = r.get(Table::Docs, &a.doc_id)? else { return Ok(Visible::empty()) };
+    let Some(mut doc) = r.get(Table::Docs, &a.doc_id)? else { return Ok(Visible::empty()) };
     let Some(me) = member_of(ctx, r, str_of(&doc, "workspaceId"))? else { return Ok(Visible::empty()) };
     let ac = access(ctx, r, &me);
     let p = ac.at(&ac.doc_place(&doc, None)?)?;
     if p.docs < Level::View {
         return Ok(Visible::empty());
     }
+    super::knowledge::project_doc_successor(r, &ac, &me, &mut doc)?;
     let Some(doc) = check(&viewer_for(&me), doc, &in_workspace) else { return Ok(Visible::empty()) };
     Ok(doc.map(|mut doc| {
         if let Some(blocks) = doc.get("blocks").and_then(Value::as_array) {

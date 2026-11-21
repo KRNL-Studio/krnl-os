@@ -643,3 +643,45 @@ fn agent_moves_need_a_parent_or_null_and_answer_where_the_page_went() {
     let top = a.write(agent::doc_move, json!({ "id": child, "parentId": null })).unwrap();
     assert_eq!(top, json!({ "ok": true, "docId": child, "parentId": null }));
 }
+
+// TS: hub/convex/knowledge.test.ts:1275
+#[test]
+fn person_document_reads_and_export_keep_content_and_hide_an_inaccessible_successor() {
+    let l = library("hidden-successor-reads");
+    let doc = l.imported("visible-predecessor", json!({ "markdown": "A visible plan" }))["docId"].clone();
+    let successor = l.imported("private-successor", json!({ "folderId": l.folder }))["docId"].clone();
+    l.metadata(json!({ "docId": doc, "supersededBy": successor })).unwrap();
+    let get = l.w.ok(&l.sam.0, "docs:get", json!({ "docId": doc }));
+    let details = l.details(&l.sam.0, &doc);
+    let page = l.w.ok(
+        &l.sam.0,
+        "knowledge:page",
+        json!({
+            "workspaceId": l.w.ws, "projectId": l.project, "paginationOpts": { "numItems": 10, "cursor": null }
+        }),
+    );
+    let archive = l.export(&l.sam.0, &doc).unwrap();
+    let listed = page["page"].as_array().unwrap().iter().find(|row| row["_id"] == doc).unwrap();
+    assert_eq!(l.details(&l.w.owner, &doc)["doc"]["supersededBy"], successor);
+    assert!(get["doc"]["blocks"].is_array());
+    assert_eq!(details["successor"], Value::Null);
+    assert!(archive["markdown"].as_str().unwrap().contains("A visible plan"));
+    for row in [&get["doc"], &details["doc"], listed, &archive["doc"]] {
+        assert!(row.get("supersededBy").is_none());
+    }
+}
+
+// TS: hub/convex/knowledge.test.ts:1304
+#[test]
+fn superseding_an_approved_page_treats_its_hidden_saved_successor_as_absent() {
+    let l = library("hidden-saved-successor");
+    let doc = l.imported("approved-predecessor", json!({}))["docId"].clone();
+    let successor = l.imported("inaccessible-successor", json!({ "folderId": l.folder }))["docId"].clone();
+    l.metadata(json!({ "docId": doc, "supersededBy": successor, "status": "in_review" })).unwrap();
+    l.metadata(json!({ "docId": doc, "status": "approved", "expectedRevision": l.revision_of(&doc) })).unwrap();
+    says(
+        l.w.call(&l.sam.0, "knowledge:updateMetadata", json!({ "docId": doc, "status": "superseded" })),
+        "Choose a successor document",
+    );
+    assert_eq!(l.details(&l.w.owner, &doc)["doc"]["supersededBy"], successor);
+}

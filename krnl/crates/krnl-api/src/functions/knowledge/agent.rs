@@ -201,7 +201,7 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
     try_map(result, |mut v| {
         // TS: hub/convex/knowledge.ts:1247 agentPageFor
         for doc in v["page"].as_array_mut().into_iter().flatten() {
-            project_agent_doc(r, &ac, me, doc)?;
+            project_agent_doc(doc);
         }
         let documents: Vec<Value> = v["page"]
             .as_array()
@@ -383,35 +383,27 @@ pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible
     let doc = doc_for(ctx, r, me, a, false)?;
     let result =
         details_for(ctx, r, me, id(doc.get()))?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
-    let ac = access(ctx, r, me);
-    // TS: hub/convex/knowledge.ts:1253 projectAgentDetails
-    try_map(result, |mut v| {
+    // TS: hub/convex/knowledge.ts:1267 projectAgentDetails
+    Ok(result.map(|mut v| {
         for field in ["doc", "parent", "successor"] {
-            project_agent_doc(r, &ac, me, &mut v[field])?;
+            project_agent_doc(&mut v[field]);
         }
         for field in ["children", "links", "backlinks"] {
             for doc in v[field].as_array_mut().into_iter().flatten() {
-                project_agent_doc(r, &ac, me, doc)?;
+                project_agent_doc(doc);
             }
         }
-        Ok(v)
-    })
+        v
+    }))
 }
 
-/// Agent metadata includes a successor ID only after checking access. TS: hub/convex/knowledge.ts:1238
-fn project_agent_doc(r: &Read, ac: &Access, me: &Doc, doc: &mut Value) -> AppResult<()> {
-    let Some(doc) = doc.as_object_mut() else { return Ok(()) };
-    let successor = match doc.get("supersededBy").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-        Some(id) => super::visible(r, ac, me, id)?,
-        None => None,
-    };
-    doc.remove("markdown");
-    doc.remove("blocks");
-    doc.remove("searchTail");
-    if successor.is_none() {
-        doc.remove("supersededBy");
+/// Agent metadata keeps the page content out too. TS: hub/convex/knowledge.ts:1257.
+fn project_agent_doc(doc: &mut Value) {
+    if let Some(doc) = doc.as_object_mut() {
+        doc.remove("markdown");
+        doc.remove("blocks");
+        doc.remove("searchTail");
     }
-    Ok(())
 }
 
 /// `Number.isSafeInteger(v) && v >= min` for an untyped argument.

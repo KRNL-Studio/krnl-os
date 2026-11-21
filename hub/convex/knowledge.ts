@@ -250,7 +250,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
           names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
         const { markdown, blocks: _blocks, ...metadata } = doc;
         page.push({
-          ...metadata,
+          ...(await projectDocSuccessor(ctx, me, metadata, ac)),
           docType: doc.docType ?? 'note',
           status: doc.status ?? 'draft',
           shownStatus: shownStatus(doc, Date.now()),
@@ -698,7 +698,7 @@ async function relations(ctx: Ctx, me: Doc<'members'>, ids: Id<'docs'>[], ac: Ac
   const out: DocReference[] = [];
   for (const id of new Set(ids)) {
     const doc = await visible(ctx, me, id, ac);
-    if (doc && !doc.archived) out.push(reference(doc)!);
+    if (doc && !doc.archived) out.push(reference(await projectDocSuccessor(ctx, me, doc, ac))!);
   }
   return out;
 }
@@ -727,10 +727,10 @@ export async function detailsFor(ctx: Ctx, me: Doc<'members'>, args: { docId: Id
   const outgoingComplete = forward.length <= MAX_RELATIONS;
   const backlinksComplete = backward.length <= MAX_RELATIONS;
   return {
-    doc,
+    doc: await projectDocSuccessor(ctx, me, doc, ac),
     canEdit: atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit'),
-    parent: reference(doc.parentId ? await visible(ctx, me, doc.parentId, ac) : null),
-    successor: reference(doc.supersededBy ? await visible(ctx, me, doc.supersededBy, ac) : null),
+    parent: await projectedReference(ctx, me, doc.parentId, ac),
+    successor: await projectedReference(ctx, me, doc.supersededBy, ac),
     children: await relations(
       ctx,
       me,
@@ -796,9 +796,10 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     if (args.sourceUrl && args.sourceUrl.length > 4000) fail('bad_request', 'Source URL is too long');
     patch.sourceUrl = args.sourceUrl ?? undefined;
   }
-  const successorId = args.supersededBy === undefined ? doc.supersededBy : (args.supersededBy ?? undefined);
+  let successorId = args.supersededBy === undefined ? doc.supersededBy : (args.supersededBy ?? undefined);
+  const successor = successorId && (args.supersededBy !== undefined || args.status === 'superseded') ? await visibleSuccessor(ctx, me, successorId, access(ctx, me)) : null;
+  if (args.supersededBy === undefined && args.status === 'superseded' && !successor) successorId = undefined;
   if (successorId && (args.supersededBy !== undefined || args.status === 'superseded')) {
-    const successor = await visible(ctx, me, successorId);
     if (successorId === doc._id || !successor || successor.archived) fail('bad_request', 'Invalid successor document');
     const seen = new Set<string>([doc._id]);
     let node: Doc<'docs'> | null = successor;
@@ -1066,7 +1067,7 @@ async function exportForCaller(
   const live = await ctx.runAction(internal.docsNode.readDocument, { ...args, ...caller });
   const metadata = await ctx.runQuery(internal.knowledge.exportMetadata, { ...args, ...caller });
   return {
-    doc: { ...live.doc, markdown: live.markdown, blocks: live.blocks },
+    doc: { ...live.doc, supersededBy: metadata.doc.supersededBy, markdown: live.markdown, blocks: live.blocks },
     markdown: live.markdown,
     blocks: live.blocks,
     revision: live.revision,
@@ -1232,35 +1233,47 @@ export const importDocument = action({
   handler: async (ctx, a): Promise<ImportResult> => importForCaller(ctx, a, {}),
 });
 
+async function visibleSuccessor(ctx: Ctx, me: Doc<'members'>, id: Id<'docs'>, ac: Access) {
+  const doc = await ctx.db.get('docs', id);
+  return doc && doc.workspaceId === me.workspaceId && (await ac.can(await ac.listPlace(doc), 'docs', 'view')) ? doc : null;
+}
+
+/** Keep the page's content and metadata, but name its successor only when the caller can see it. */
+export async function projectDocSuccessor<T extends { supersededBy?: Id<'docs'> }>(ctx: Ctx, me: Doc<'members'>, doc: T, ac: Access) {
+  if (!doc.supersededBy || (await visibleSuccessor(ctx, me, doc.supersededBy, ac))) return doc;
+  const shown = { ...doc };
+  delete shown.supersededBy;
+  return shown;
+}
+
+async function projectedReference(ctx: Ctx, me: Doc<'members'>, id: Id<'docs'> | undefined, ac: Access) {
+  const doc = id ? await visibleSuccessor(ctx, me, id, ac) : null;
+  return doc ? reference(await projectDocSuccessor(ctx, me, doc, ac)) : null;
+}
+
 type AgentDocFields = Partial<Pick<Doc<'docs'>, 'markdown' | 'blocks' | 'searchTail' | 'supersededBy'>>;
 
-/** Agent metadata includes a successor ID only after checking access to that successor. */
-function agentDocProjection(ctx: Ctx, me: Doc<'members'>) {
-  const ac = access(ctx, me);
-  return async <T extends AgentDocFields>(doc: T) => {
-    const { markdown: _markdown, blocks: _blocks, searchTail: _tail, supersededBy, ...metadata } = doc;
-    const successor = supersededBy ? await visible(ctx, me, supersededBy, ac) : null;
-    return successor ? { ...metadata, supersededBy: successor._id } : metadata;
-  };
+/** Agent metadata is already projected by pageFor and detailsFor. Keep its content out too. */
+function agentDocProjection<T extends AgentDocFields>(doc: T) {
+  const { markdown: _markdown, blocks: _blocks, searchTail: _tail, ...metadata } = doc;
+  return metadata;
 }
 
 export async function agentPageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
   const result = await pageFor(ctx, me, args);
-  const project = agentDocProjection(ctx, me);
-  return { ...result, page: await Promise.all(result.page.map((doc) => project(doc))) };
+  return { ...result, page: result.page.map(agentDocProjection) };
 }
 
-export async function projectAgentDetails(ctx: Ctx, me: Doc<'members'>, result: NonNullable<Awaited<ReturnType<typeof detailsFor>>>) {
-  const project = agentDocProjection(ctx, me);
-  const ref = (doc: DocReference | null) => doc ? project(doc) : null;
-  const refs = (docs: DocReference[]) => Promise.all(docs.map((doc) => project(doc)));
+export function projectAgentDetails(result: NonNullable<Awaited<ReturnType<typeof detailsFor>>>) {
+  const ref = (doc: DocReference | null) => doc ? agentDocProjection(doc) : null;
+  const refs = (docs: DocReference[]) => docs.map(agentDocProjection);
   return {
     ...result,
-    doc: await project(result.doc),
-    parent: await ref(result.parent),
-    successor: await ref(result.successor),
-    children: await refs(result.children),
-    links: await refs(result.links),
-    backlinks: await refs(result.backlinks),
+    doc: agentDocProjection(result.doc),
+    parent: ref(result.parent),
+    successor: ref(result.successor),
+    children: refs(result.children),
+    links: refs(result.links),
+    backlinks: refs(result.backlinks),
   };
 }

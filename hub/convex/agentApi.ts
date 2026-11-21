@@ -1281,7 +1281,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!result) fail('not_found', 'No such document');
     // Project metadata for the page and its visible references.
     // The agent reads the page content through doc_read.
-    return await projectAgentDetails(ctx, me, result);
+    return projectAgentDetails(result);
   },
 
   async doc_metadata(ctx, me, a) {

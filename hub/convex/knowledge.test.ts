@@ -1271,3 +1271,41 @@ test('formatting inside a word does not split it: its runs read as one word, and
   ]);
   expect(text.split('\n')).toEqual(['download', 'download', 'Up', 'load']);
 });
+
+test('person reads and a knowledge export keep document content while hiding an inaccessible successor', async () => {
+  const { t, owner, sam, ws, project, folder, importDoc } = await world();
+  const { docId } = await importDoc('visible-predecessor', { markdown: 'A visible plan' });
+  const { docId: successor } = await importDoc('private-successor', { folderId: folder });
+  await owner.mutation(api.knowledge.updateMetadata, { docId, supersededBy: successor });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Export test' });
+  const tokenHash = await sha256(key);
+  const agent = 'successor-reader';
+  await t.mutation(internal.agentApi.call, { tokenHash, agent, action: 'checkin', args: {} });
+  const agentId = (await owner.query(api.members.list, { workspaceId: ws })).find(({ member }) => member.name === agent)!.member._id;
+  const exportDocs = async () => (await t.action(internal.knowledgeTransport.call, { tokenHash, agent, action: 'knowledge_export', args: { project, limit: 10 } })) as { documents: { id: string; markdown: string; supersededBy?: string }[] };
+  await owner.mutation(api.folders.setAccess, { folderId: folder, members: [agentId] });
+  expect((await exportDocs()).documents.find((doc) => doc.id === docId)?.supersededBy).toBe(successor);
+  await owner.mutation(api.folders.setAccess, { folderId: folder, members: [] });
+  const exported = await exportDocs();
+  const page = await sam.query(api.knowledge.page, { workspaceId: ws, projectId: project, paginationOpts: { numItems: 10, cursor: null } });
+  const get = await sam.query(api.docs.get, { docId });
+  const details = await sam.query(api.knowledge.details, { docId });
+  expect((await owner.query(api.docs.get, { docId }))!.doc.supersededBy).toBe(successor);
+  expect(get!.doc.blocks).toBeDefined();
+  expect(details!.successor).toBeNull();
+  const archive = exported.documents.find((d: { id: string }) => d.id === docId);
+  expect(archive?.markdown).toContain('A visible plan');
+  for (const doc of [get!.doc, details!.doc, page.page.find((d: { _id: string }) => d._id === docId), archive]) {
+    expect.soft(doc).toBeDefined();
+    expect.soft(doc).not.toHaveProperty('supersededBy');
+  }
+});
+
+test('marking an approved document superseded treats a hidden saved successor as absent', async () => {
+  const { t, owner, sam, folder, importDoc } = await world();
+  const { docId } = await importDoc('approved-predecessor');
+  const { docId: successor } = await importDoc('inaccessible-successor', { folderId: folder });
+  await t.run((ctx) => ctx.db.patch('docs', docId, { status: 'approved', supersededBy: successor }));
+  await expect(sam.mutation(api.knowledge.updateMetadata, { docId, status: 'superseded' })).rejects.toThrow('Choose a successor document');
+  expect((await owner.query(api.docs.get, { docId }))!.doc.supersededBy).toBe(successor);
+});
