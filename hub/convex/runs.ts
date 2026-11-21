@@ -302,10 +302,35 @@ export const checkQueued = internalMutation({
   handler: async (ctx, { runId, requeuedAt }) => {
     const run = await ctx.db.get('runs', runId);
     if (!run || run.status !== 'queued' || run.requeuedAt !== requeuedAt) return null;
+    await checkQueuedRun(ctx, run, Date.now());
+    return null;
+  },
+});
+
+async function checkQueuedRun(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
+  const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
+  if (why) await failQueued(ctx, run, why);
+  else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, {
+    runId: run._id, requeuedAt: run.requeuedAt,
+  });
+}
+
+/** Older runners cleared deviceKeyId and left no check. Give each such queued run one current check. */
+export const repairLegacyQueue = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const { rows } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', undefined).eq('status', 'queued')),
+      100,
+      (run) => run.requeuedAt === undefined,
+    );
     const now = Date.now();
-    const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
-    if (why) await failQueued(ctx, run, why);
-    else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, { runId, requeuedAt });
+    for (const run of rows) {
+      // Each repair invalidates any old check that happens still to be pending.
+      await ctx.db.patch('runs', run._id, { requeuedAt: now });
+      await checkQueuedRun(ctx, { ...run, requeuedAt: now }, now);
+    }
     return null;
   },
 });

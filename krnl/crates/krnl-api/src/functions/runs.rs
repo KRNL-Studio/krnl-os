@@ -45,7 +45,10 @@ pub const FUNCTIONS: Functions = &[
 
 /// `checkQueued`, which the scheduler runs. `queue` is internal too, and only `start` runs it, as its
 /// caller, so it is a function here rather than a job.
-pub const JOBS: Jobs = &[("runs:checkQueued", Job::Mutation(check_queued))];
+pub const JOBS: Jobs = &[
+    ("runs:checkQueued", Job::Mutation(check_queued)),
+    ("runs:repairLegacyQueue", Job::Mutation(repair_legacy_queue)),
+];
 
 pub(crate) const TAIL_MAX: usize = 4000;
 
@@ -727,22 +730,43 @@ fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     else {
         return Ok(Value::Null);
     };
-    let now = now_ms();
+    check_queued_run(app, w, &run, now_ms(), requeued_at)?;
+    Ok(Value::Null)
+}
+
+// TS: hub/convex/runs.ts:310 (checkQueuedRun).
+fn check_queued_run(app: &App, w: &Write, run: &Doc, now: f64, requeued_at: Option<f64>) -> AppResult<()> {
     let expires = run.get("expiresAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
-    let why = match device_gone(w, &run, now)? {
+    let why = match device_gone(w, run, now)? {
         Some(why) => Some(why),
         None => (expires <= now).then_some(EXPIRED),
     };
     match why {
         // A scheduled job runs as nobody; tellLeft reads access as the run's requester.
-        Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, &run, why)?,
+        Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, run, why)?,
         None => {
-            let mut next = json!({ "runId": run_id });
+            let mut next = json!({ "runId": id(run) });
             if let Some(at) = requeued_at {
                 next["requeuedAt"] = js_number(at);
             }
             run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", next)?;
         }
+    }
+    Ok(())
+}
+
+// TS: hub/convex/runs.ts:319 (repairLegacyQueue).
+fn repair_legacy_queue(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    super::args::no_args(a)?;
+    let range = index(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", Value::Null).eq("status", "queued");
+    let walk = w.walk(&range, Order::Asc, None)?.filter(|run| !run.contains_key("requeuedAt"));
+    let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let queued = walk.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, 100);
+    let now = now_ms();
+    for run in queued {
+        let run = run.into_inner();
+        w.patch(Table::Runs, id(&run), fields(json!({ "requeuedAt": js_number(now) })))?;
+        check_queued_run(app, w, &run, now, Some(now))?;
     }
     Ok(Value::Null)
 }
@@ -1856,6 +1880,32 @@ mod tests {
         assert!(x.jobs().is_empty());
         let told: Vec<Value> = x.inbox(&x.owner).iter().map(|n| n["title"].clone()).collect();
         assert_eq!(told, [json!("codex@rog did not start"), json!("codex@rog did not start")]);
+    }
+
+    // TS: hub/convex/agentRuns.test.ts:245 (queue maintenance checks a legacy requeue).
+    #[test]
+    fn maintenance_checks_a_legacy_requeue_and_rearms_a_live_device_once() {
+        let x = World::new("repair-legacy-queue");
+        let run = x.run(json!({ "status": "running" }));
+        x.app.store.write(|w| Ok(check_queued(&x.app, w, json!({ "runId": run }))?)).unwrap();
+        assert!(x.jobs().is_empty());
+        x.patch(Table::Runs, &run, json!({ "status": "queued", "deviceKeyId": null }));
+        x.patch(Table::AgentStatus, &x.status, json!({ "lastSeen": now_ms() - 2.0 * QUEUE_CHECK_MS }));
+        let repair = || x.app.store.write(|w| Ok(repair_legacy_queue(&x.app, w, json!({}))?)).unwrap();
+        repair();
+        assert_eq!(x.row(Table::Runs, &run)["tail"], SILENT);
+        assert_eq!(x.inbox(&x.owner).len(), 1);
+
+        x.patch(Table::AgentStatus, &x.status, json!({ "lastSeen": now_ms() }));
+        let live = x.run(json!({}));
+        x.patch(Table::Runs, &live, json!({ "deviceKeyId": null }));
+        repair();
+        repair();
+        let row = x.row(Table::Runs, &live);
+        assert_eq!(row["status"], "queued");
+        let jobs = x.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["args"][0], json!({ "runId": live, "requeuedAt": row["requeuedAt"] }));
     }
 
     /// An issue of Vale numbered `number`, assigned to `assignee`.

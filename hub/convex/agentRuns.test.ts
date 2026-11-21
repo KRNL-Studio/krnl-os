@@ -241,3 +241,19 @@ test('8. thread returns the newest replies of a long thread', async () => {
   expect(texts.at(-1)).toBe('reply 229');
   expect(texts[1]).toBe('reply 30');
 });
+
+test('queue maintenance checks a legacy requeue whose original job already ran', async () => {
+  const w = await world();
+  const runId = await w.owner.action(api.runs.start, { agentId: w.ids.lead, prompt: 'Legacy' });
+  await w.t.run((ctx) => ctx.db.patch('runs', runId, { status: 'running' }));
+  await w.t.mutation(internal.runs.checkQueued, { runId });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('runs', runId, { status: 'queued', deviceKeyId: undefined });
+    const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', w.ids.lead)).unique();
+    await ctx.db.patch('agentStatus', status!._id, { lastSeen: Date.now() - 60 * 60_000 });
+  });
+
+  await w.t.mutation(internal.runs.repairLegacyQueue, {});
+  expect(await w.runOf(runId)).toMatchObject({ status: 'failed', tail: expect.stringContaining('has not been heard from') });
+  expect((await w.inbox()).map((entry) => entry.n.title)).toContain('claude-code@mac did not start');
+});

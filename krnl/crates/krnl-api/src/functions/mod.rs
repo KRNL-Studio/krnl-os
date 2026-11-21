@@ -310,6 +310,7 @@ const MODULE_JOBS: &[Jobs] = &[
 /// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
 pub const PERIODIC: &[&str] = &[
     "files:sweep",
+    "runs:repairLegacyQueue",
     "releaseFeeds:sweep",
     "clientErrors:digest",
     "issueAging:digest",
