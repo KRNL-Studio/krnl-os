@@ -6437,7 +6437,7 @@
   },
   {
    "name": "doc_metadata",
-   "description": "Update document type, tags, source URL or review workflow. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.",
+   "description": "Update document type, tags, source URL or review workflow. When changing tags, read doc_details first and send its doc.metadataVersion (0 if absent) as expectedMetadataVersion. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.",
    "action": "doc_metadata",
    "aliases": [
     "atlas_doc_metadata"
@@ -6497,6 +6497,10 @@
      "expectedRevision": {
       "type": "number"
      },
+     "expectedMetadataVersion": {
+      "type": "integer",
+      "minimum": 0
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -6517,6 +6521,7 @@
     "reviewDueAt",
     "supersededBy",
     "expectedRevision",
+    "expectedMetadataVersion",
     "agent"
    ]
   },

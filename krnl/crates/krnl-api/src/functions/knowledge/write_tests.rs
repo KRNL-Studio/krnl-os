@@ -563,6 +563,31 @@ impl Writer {
     }
 }
 
+// TS: hub/convex/knowledgeReview.test.ts:34 (agent tag edits check the metadata version).
+#[test]
+fn an_agent_cannot_replace_tags_using_a_stale_metadata_version() {
+    let a = writer("knowledge-agent-metadata-version");
+    let doc = a.import("agent-page", "Agent manual");
+    let get = || a.read(agent::doc_details, json!({ "id": doc })).unwrap();
+    let version = get()["doc"]["metadataVersion"].as_u64().unwrap_or(0);
+    let set = |tag| {
+        a.write(
+            agent::doc_metadata,
+            json!({
+                "id": doc, "tags": [tag], "expectedMetadataVersion": version,
+            }),
+        )
+    };
+    set("first").unwrap();
+    assert_eq!(
+        set("stale").unwrap_err(),
+        "These details changed since you opened them; review the current details before saving",
+    );
+    let details = get();
+    assert_eq!(details["doc"]["tags"], json!(["first"]));
+    assert_eq!(details["doc"]["metadataVersion"], version + 1);
+}
+
 // TS: hub/convex/knowledge.test.ts:349, its doc_revisions and doc_metadata parts. The search,
 // fetch and docs_page parts are in search_tests.rs.
 #[test]

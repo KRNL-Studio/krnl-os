@@ -1279,6 +1279,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const { updateMetadataFor } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     if (a.expectedRevision !== undefined && (typeof a.expectedRevision !== 'number' || !Number.isSafeInteger(a.expectedRevision) || a.expectedRevision < 0)) fail('bad_request', 'Invalid expectedRevision');
+    if (a.expectedMetadataVersion !== undefined && (typeof a.expectedMetadataVersion !== 'number' || !Number.isSafeInteger(a.expectedMetadataVersion) || a.expectedMetadataVersion < 0)) fail('bad_request', 'Invalid metadata version');
     if (a.tags !== undefined && (!Array.isArray(a.tags) || !a.tags.every((tag) => typeof tag === 'string'))) fail('bad_request', 'tags must be an array of text');
     if (a.reviewDueAt !== undefined && a.reviewDueAt !== null && (typeof a.reviewDueAt !== 'number' || !Number.isFinite(a.reviewDueAt))) fail('bad_request', 'Invalid reviewDueAt');
     if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
@@ -1290,7 +1291,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       supersededBy = (await docFor(ctx, me, ctx.db.normalizeId('docs', next) ? { id: next } : { id: next, project: a.project }))._id;
     }
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
-      expectedRevision: a.expectedRevision,
+      expectedRevision: a.expectedRevision, expectedMetadataVersion: a.expectedMetadataVersion,
       status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
       reviewDueAt: a.reviewDueAt, sourceUrl: a.sourceUrl, supersededBy });
     return { ok: true, docId: doc._id };

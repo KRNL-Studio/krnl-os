@@ -456,6 +456,11 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
         Some(v) if whole_at_least(v, 0.0) => v.as_f64(),
         Some(_) => return Err(bad("Invalid expectedRevision")),
     };
+    let expected_metadata_version = match a.get("expectedMetadataVersion") {
+        None => None,
+        Some(v) if whole_at_least(v, 0.0) => v.as_f64(),
+        Some(_) => return Err(bad("Invalid metadata version")),
+    };
     let tags = match a.get("tags") {
         None => None,
         Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
@@ -496,12 +501,12 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
             doc_id: id(doc.get()).to_owned(),
             doc_type,
             expected_revision,
+            expected_metadata_version,
             status,
             tags,
             review_due_at,
             source_url,
             superseded_by,
-            ..Default::default()
         },
     )?;
     Ok(doc.map(|d| json!({ "ok": true, "docId": d["_id"] })))
