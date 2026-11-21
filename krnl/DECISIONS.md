@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: device pairing stays on the desktop loopback listener (KOB-478)
+
+The desktop binds to `127.0.0.1` and accepts only its own loopback Host header
+(`krnl-api/src/lib.rs`, `bind` and `local_only`). Its `/api/pair` route serves callers on the
+same machine. Hosted pairing serves its public origin. Keeping the desktop listener local
+preserves the trust boundary of the app's other routes. Remote device pairing needs a transport
+that expressly exposes pairing without exposing the rest of the desktop API.
+
 ## 21 Nov 2026: desktop health checks the local store (m-routes-leftovers)
 
 TypeScript checks Postgres and the core checks the local store. Both report the database status,
