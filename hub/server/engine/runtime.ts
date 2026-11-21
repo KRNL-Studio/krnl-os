@@ -36,6 +36,7 @@ export type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, neve
 
 /** Whose upload this is, which workspace and board it may be put on. Recorded with the file. */
 export type UploadGrant = { target: string; owner: string; workspace: string };
+type Rollback = () => void | Promise<void>;
 
 /** The file operations that touch bytes. Implemented in server/files.ts over server/blobs.ts. */
 export type Storage = {
@@ -43,8 +44,8 @@ export type Storage = {
   publicUrl(path: string, storageId?: string, context?: StorageContext): string;
   /** Inside the caller's transaction: the bytes go when the metadata row does. */
   remove(db: Tx, file: StoredFile): Promise<void>;
-  /** Inside the caller's transaction: copy the bytes to a new object in `workspaceId`. */
-  copy(db: Tx, file: StoredFile, workspaceId: string): Promise<{ path: string; store: StoreName; key: string }>;
+  /** Inside the caller's transaction: copy bytes into `workspaceId`, in input order. */
+  copy(db: Tx, files: StoredFile[], workspaceId: string, onRollback?: (cleanup: Rollback) => void): Promise<{ path: string; store: StoreName; key: string }[]>;
 };
 
 /** The verified caller follows file links so access can be checked again at download time. */
@@ -142,6 +143,7 @@ type Exec = {
   nextStream: number;
   writes: Map<string, Set<string>>;
   jobs: string[];
+  rollback?: Rollback[];
   paginated: number;
 };
 
@@ -1138,8 +1140,9 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
   if (parent?.tx && parent.kind === 'mutation') {
     const tx = dbOf(parent) as TransactionSql<Record<string, never>>;
     const gate: Gate = { open: true, parent: parent.gate };
-    return await tx.savepoint(async (sp) => {
-      const e = exec(root, 'mutation', component, sp, gate);
+    let e: Exec | undefined;
+    const value = await tx.savepoint(async (sp) => {
+      e = exec(root, 'mutation', component, sp, gate);
       const v = await invoke(e).catch((err: unknown) => {
         gate.open = false; // before the savepoint rolls back: nothing more from this call may write
         throw err as Error;
@@ -1147,13 +1150,17 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       for (const [s, ts] of e.writes) for (const t of ts) addTo(parent.writes, s, t);
       parent.jobs.push(...e.jobs);
       return v;
-    }).finally(() => {
-      gate.open = false;
+    }).finally(() => { gate.open = false; }).catch(async (error: unknown) => {
+      await rollback(e);
+      throw error;
     });
+    adoptRollback(parent, e);
+    return value;
   }
   for (let attempt = 1; ; attempt++) {
     let e: Exec | null = null;
     let replayed: [string, string[]][] | null = null;
+    let committing = false;
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
     try {
@@ -1186,14 +1193,14 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
             [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
           );
         }
+        committing = true;
         return v;
-      }).finally(() => {
-        gate.open = false;
-      });
+      }).finally(() => { gate.open = false; });
       // A replay changes nothing, but the caller's views of what the first run wrote still refresh.
       for (const [s, ts] of (replayed ?? []) as [string, string[]][]) for (const t of ts) addTo(root.writes, s, t);
       const done = e as Exec | null;
       if (done) {
+        done.rollback = undefined;
         await announce(done.tx);
         // Evidence for docs/contention.md: how often mutations collide in production.
         if (attempt >= 4) console.warn(`[engine] mutation in ${component || 'app'} committed after ${attempt} attempts`);
@@ -1202,7 +1209,10 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       }
       return value;
     } catch (err) {
-      if (isConflict(err) || isConflict(root.conflict)) {
+      const conflict = isConflict(err);
+      // When the commit outcome is unknown, the durable upload intent lets the sweep check later.
+      if (!committing || conflict) await rollback(e);
+      if (conflict || isConflict(root.conflict)) {
         conflicts.set(component || 'app', (conflicts.get(component || 'app') ?? 0) + 1);
         if (attempt < MAX_ATTEMPTS) {
           // Exponential backoff with full jitter, so writers to the same rows spread out.
@@ -1600,14 +1610,7 @@ export async function recordUpload(meta: UploadRecord): Promise<string> {
 
 /** Copy a stored file's bytes for a new owner in `target`'s workspace (template attachments). */
 export async function copyStoredFile(storageId: string, target: { workspaceId: string; owner: string }): Promise<string> {
-  const e = current();
-  const row = await readRow(e, storageId);
-  if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
-  const source = storedFileOf({ ...(row.doc as Record<string, any>) });
-  const s = cfg().storage;
-  if (!s) throw new Error('File storage is not configured');
-  const copied = await s.copy(dbOf(e), source, target.workspaceId);
-  return recordUpload({ ...copied, workspaceId: target.workspaceId, owner: target.owner, size: source.size, sha256: source.sha256, contentType: source.contentType });
+  return (await copyStoredFiles([storageId], target))[0];
 }
 
 /** Up to `limit` stored files recorded against a workspace, by the `storage_by_workspace` index. For
@@ -1668,4 +1671,33 @@ export async function clearDatabaseComputed(databaseId: string, propertyIds: str
   const tx = needTx(e);
   if (!propertyIds.length || propertyIds.length > 100) return;
   await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}
+
+async function rollback(e: Exec | null | undefined) {
+  for (const cleanup of e?.rollback ?? []) {
+    try { await cleanup(); } catch (error) { console.error('[engine] mutation rollback cleanup failed', error); }
+  }
+}
+
+function adoptRollback(parent: Exec, child: Exec | undefined) {
+  if (child?.rollback) (parent.rollback ??= []).push(...child.rollback);
+}
+
+/** Copy a batch of stored files in the current mutation, keeping the input order. */
+export async function copyStoredFiles(storageIds: string[], target: { workspaceId: string; owner: string }): Promise<string[]> {
+  const e = current();
+  const sources: StoredFile[] = [];
+  for (const id of storageIds) {
+    const row = await readRow(e, id);
+    if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+    sources.push(storedFileOf({ ...(row.doc as Record<string, any>) }));
+  }
+  const s = cfg().storage;
+  if (!s) throw new Error('File storage is not configured');
+  const copies = await s.copy(needTx(e), sources, target.workspaceId, (cleanup) => (e.rollback ??= []).push(cleanup));
+  const ids: string[] = [];
+  for (const [index, source] of sources.entries()) {
+    ids.push(await recordUpload({ ...copies[index], ...target, size: source.size, sha256: source.sha256, contentType: source.contentType }));
+  }
+  return ids;
 }

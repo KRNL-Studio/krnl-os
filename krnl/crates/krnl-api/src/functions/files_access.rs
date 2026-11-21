@@ -6,7 +6,7 @@
 //! `claims_of` reads every media table: a page's, a board's and an issue's.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
@@ -32,6 +32,7 @@ pub const FUNCTIONS: Functions = &[
     ("filesAccess:detach", Run::Mutation(detach)),
     ("filesAccess:attach", Run::Mutation(attach)),
     ("filesAccess:copy", Run::Mutation(copy)),
+    ("filesAccess:copyBatch", Run::Mutation(copy_batch)),
 ];
 
 /// What `ctx.storage.getMetadata` leaves out: a file with no type of its own is sent as this.
@@ -643,23 +644,71 @@ fn copy(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DocFileArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
-    let (_, me) = upload_target(ctx, w, &doc_id, None)?;
-    let source = read_file_for(ctx, w, &me, &storage_id)?.into_inner();
-    let claims = claims_of(w, &storage_id)?;
-    if claims.doc_media.first().is_some_and(|claim| str_of(claim, "docId") == doc_id) {
-        return Ok(json!(storage_id));
+    let copied = copy_attachments(ctx, w, &doc_id, &[storage_id])?;
+    Ok(json!(copied[0]))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CopyBatchArgs {
+    doc_id: String,
+    storage_ids: Vec<String>,
+}
+
+/// TS: hub/convex/filesAccess.ts:283 copyBatch
+fn copy_batch(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let CopyBatchArgs { doc_id, storage_ids } = args(a)?;
+    id_arg(&doc_id, Table::Docs, "docId")?;
+    for storage_id in &storage_ids {
+        id_arg(storage_id, Table::Storage, "storageIds")?;
     }
-    let storage_id = storage::copy_stored_file(
+    const MAX_PASTED_FILES: usize = 20; // TS: hub/shared/fileCopy.ts:1
+    if storage_ids.is_empty() || storage_ids.len() > MAX_PASTED_FILES {
+        return Err(fail("bad_request", format!("Paste between 1 and {MAX_PASTED_FILES} attachments at a time")));
+    }
+    Ok(json!(copy_attachments(ctx, w, &doc_id, &storage_ids)?))
+}
+
+/// TS: hub/convex/filesAccess.ts:291 copyAttachments
+fn copy_attachments(ctx: &Ctx, w: &Write, doc_id: &str, storage_ids: &[String]) -> AppResult<Vec<String>> {
+    let (_, me) = upload_target(ctx, w, doc_id, None)?;
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+    for storage_id in storage_ids.iter().filter(|id| seen.insert(*id)) {
+        let source = read_file_for(ctx, w, &me, storage_id)?.into_inner();
+        let claims = claims_of(w, storage_id)?;
+        if claims.doc_media.first().is_some_and(|claim| str_of(claim, "docId") == doc_id) {
+            continue;
+        }
+        if source["size"].as_f64().unwrap_or(f64::NAN) > ATTACH_MAX_BYTES {
+            return Err(fail("bad_request", "No valid recent upload"));
+        }
+        sources.push((storage_id.as_str(), source));
+    }
+    if sources.is_empty() {
+        return Ok(storage_ids.to_vec());
+    }
+    let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", doc_id);
+    let existing = take_rows(w.walk(&range, Order::Asc, None)?, 500);
+    if existing.len() + sources.len() > 500 {
+        return Err(fail("bad_request", "Document has too many attachments"));
+    }
+    let ids: Vec<_> = sources.iter().map(|(id, _)| *id).collect();
+    let copied = storage::copy_stored_files(
         w,
         ctx.app,
-        &storage_id,
+        &ids,
         str_of(&me, "workspaceId"),
         str_of(&me, "_id"),
         storage::Limits::default(),
     )
     .map_err(crate::rpc::app_error)?;
-    attach_file(ctx, w, &me, &doc_id, &storage_id, source["name"].as_str().unwrap_or_default())?;
-    Ok(json!(storage_id))
+    let mut copies = HashMap::new();
+    for ((source_id, source), storage_id) in sources.into_iter().zip(copied) {
+        attach_file(ctx, w, &me, doc_id, &storage_id, source["name"].as_str().unwrap_or_default())?;
+        copies.insert(source_id, storage_id);
+    }
+    Ok(storage_ids.iter().map(|id| copies.get(id.as_str()).unwrap_or(id).clone()).collect())
 }
 
 #[cfg(test)]

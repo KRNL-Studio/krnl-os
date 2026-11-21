@@ -20,7 +20,7 @@ const link = schema.text('link', [schema.mark('link', { href: source })]);
 const slice = new Slice(Fragment.fromArray([image, link]), 0, 0);
 const fileId = (url: string) => /^atlas:\/\/file\/(.+)$/.exec(url)?.[1];
 
-function editor(copy: (id: string) => Promise<string>, report: (error: unknown) => void) {
+function editor(copy: (ids: string[]) => Promise<string[]>, report: (error: unknown) => void) {
   const doc = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('Before after')])]);
   const view = new EditorView(null, {
     state: EditorState.create({ doc, selection: TextSelection.create(doc, 8), plugins: [filePaste(fileId, copy, report)] }),
@@ -30,7 +30,7 @@ function editor(copy: (id: string) => Promise<string>, report: (error: unknown) 
 }
 
 test('pasting rewrites images and links to one destination copy at the mapped insertion point', async () => {
-  const { promise, resolve } = Promise.withResolvers<string>();
+  const { promise, resolve } = Promise.withResolvers<string[]>();
   const copy = vi.fn(() => promise);
   const report = vi.fn();
   const { view, paste } = editor(copy, report);
@@ -40,13 +40,13 @@ test('pasting rewrites images and links to one destination copy at the mapped in
     expect(view.state.doc.textContent).toBe('Before after');
     const typed = view.state.tr.insertText('Start: ', 1, 1);
     view.dispatch(typed.setSelection(TextSelection.create(typed.doc, 1)));
-    resolve('destination');
+    resolve(['destination']);
     await vi.waitFor(() => expect(view.state.doc.textContent).toBe('Start: Before linkafter'));
     const paragraph = view.state.doc.firstChild!;
     expect(paragraph.child(1).attrs.url).toBe('atlas://file/destination');
     expect(paragraph.child(2).marks[0].attrs.href).toBe('atlas://file/destination');
     expect(view.state.selection.from).toBe(1);
-    expect(copy).toHaveBeenCalledExactlyOnceWith('source');
+    expect(copy).toHaveBeenCalledExactlyOnceWith(['source']);
     expect(report).not.toHaveBeenCalled();
   } finally {
     view.destroy();
@@ -62,6 +62,22 @@ test('a refused copy leaves the original file URL out of the saved document', as
     await vi.waitFor(() => expect(report).toHaveBeenCalledWith(error));
     expect(view.state.doc.textContent).toBe('Before after');
     expect(view.state.doc.firstChild!.childCount).toBe(1);
+  } finally {
+    view.destroy();
+  }
+});
+
+test('a multi-image paste sends one request, and a refused batch inserts nothing', async () => {
+  const error = new Error('Document has too many attachments');
+  const copy = vi.fn(() => Promise.reject(error));
+  const report = vi.fn();
+  const { view, paste } = editor(copy, report);
+  const second = schema.node('image', { url: 'atlas://file/second' });
+  try {
+    expect(paste(new Slice(Fragment.fromArray([image, link, second]), 0, 0))).toBe(true);
+    await vi.waitFor(() => expect(report).toHaveBeenCalledExactlyOnceWith(error));
+    expect(copy).toHaveBeenCalledExactlyOnceWith(['source', 'second']);
+    expect(view.state.doc.textContent).toBe('Before after');
   } finally {
     view.destroy();
   }

@@ -318,12 +318,12 @@ pub fn mint_upload_url(app: &App, grant: &UploadGrant) -> String {
     upload_url(app, grant)
 }
 
-// TS: hub/server/engine/runtime.ts:1591
+// TS: hub/server/engine/runtime.ts:1602
 pub fn record_upload(w: &Write, meta: &UploadRecord) -> Result<String> {
     w.insert(Table::Storage, serde_json::to_value(meta)?.as_object().expect("upload record is an object").clone())
 }
 
-// TS: hub/server/files.ts:116 (randomUUID)
+// TS: hub/server/files.ts:84 (randomUUID)
 pub(crate) fn new_path() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -333,21 +333,20 @@ pub(crate) fn new_path() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-// TS: hub/server/files.ts:76; hub/server/blobs.ts:130
-fn copy(w: &Write, app: &App, key: &str, workspace_id: &str, size: u64, limits: Limits) -> Result<String> {
-    reserve_storage(w, app, workspace_id, size, "", limits)?;
+// TS: hub/server/files.ts:90; hub/server/blobs.ts:130
+fn copy(w: &Write, key: &str) -> Result<String> {
     let path = new_path();
     if w.conn().execute(
         "insert into fileChunks (id, n, bytes) select ?1, n, bytes from fileChunks where id = ?2",
         params![path, key],
     )? == 0
     {
-        return Err(AppError::app("not_found", "That file is no longer stored").into());
+        return Err(missing_copy_source().into());
     }
     Ok(path)
 }
 
-// TS: hub/server/engine/runtime.ts:1602
+// TS: hub/server/engine/runtime.ts:1612
 pub fn copy_stored_file(
     w: &Write,
     app: &App,
@@ -356,31 +355,69 @@ pub fn copy_stored_file(
     owner: &str,
     limits: Limits,
 ) -> Result<String> {
-    let Some(row) = w.get(Table::Storage, storage_id)? else { bail!("No such template attachment") };
-    let key = row
-        .get("key")
-        .and_then(Value::as_str)
-        .or_else(|| row.get("path").and_then(Value::as_str))
-        .unwrap_or("undefined");
-    let size = row.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let path = copy(w, app, key, workspace_id, size, limits)?;
-    record_upload(
-        w,
-        &UploadRecord {
-            key: path.clone(),
-            path,
-            store: "postgres".into(),
-            workspace_id: workspace_id.into(),
-            owner: owner.into(),
-            size,
-            sha256: row.get("sha256").and_then(Value::as_str).unwrap_or_default().into(),
-            content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
-            grant: None,
-        },
-    )
+    Ok(copy_stored_files(w, app, &[storage_id], workspace_id, owner, limits)?.remove(0))
 }
 
-// TS: hub/server/engine/runtime.ts:1613
+// TS: hub/server/engine/runtime.ts:1687 copyStoredFiles; hub/server/files.ts:74 copy
+pub(crate) fn copy_stored_files(
+    w: &Write,
+    app: &App,
+    storage_ids: &[&str],
+    workspace_id: &str,
+    owner: &str,
+    limits: Limits,
+) -> Result<Vec<String>> {
+    let mut sources = Vec::new();
+    for id in storage_ids {
+        let Some(row) = w.get(Table::Storage, id)? else { bail!("No such template attachment") };
+        sources.push(row);
+    }
+    let key = |row: &krnl_store::Doc| {
+        row.get("key")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("path").and_then(Value::as_str))
+            .unwrap_or("undefined")
+            .to_owned()
+    };
+    let size = |row: &krnl_store::Doc| row.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let total = sources.iter().map(size).fold(0_u64, u64::saturating_add);
+    reserve_storage(w, app, workspace_id, total, "", limits)?;
+    for row in &sources {
+        let has_bytes: bool =
+            w.conn().query_row("select exists(select 1 from fileChunks where id = ?1)", [key(row)], |r| r.get(0))?;
+        if !has_bytes {
+            return Err(missing_copy_source().into());
+        }
+    }
+    let paths = sources.iter().map(|row| copy(w, &key(row))).collect::<Result<Vec<_>>>()?;
+    paths
+        .into_iter()
+        .zip(sources)
+        .map(|(path, row)| {
+            record_upload(
+                w,
+                &UploadRecord {
+                    key: path.clone(),
+                    path,
+                    store: "postgres".into(),
+                    workspace_id: workspace_id.into(),
+                    owner: owner.into(),
+                    size: size(&row),
+                    sha256: row.get("sha256").and_then(Value::as_str).unwrap_or_default().into(),
+                    content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
+                    grant: None,
+                },
+            )
+        })
+        .collect()
+}
+
+// TS: hub/server/files.ts:297 missingCopySource
+fn missing_copy_source() -> AppError {
+    AppError::app("not_found", "That file is no longer stored")
+}
+
+// TS: hub/server/engine/runtime.ts:1619
 pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<StoredFileSize>> {
     let mut stmt = r.conn().prepare_cached("select id, coalesce(doc ->> '$.size', 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 order by id limit ?2")?;
     let rows = stmt

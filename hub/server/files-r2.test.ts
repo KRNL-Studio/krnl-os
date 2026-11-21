@@ -5,8 +5,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
-import { configure, newRoot, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
+import { configure, newRoot, runMutation, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
+import { newId } from './engine/ids';
 import { createBlobs, r2ConfigFromEnv, blobsFromEnv, ceilingFromEnv, noteBlob, storedFileOf, STORAGE_CEILING_BYTES, STORAGE_FULL, type Blobs, type Db } from './blobs';
 import { fileStorage, byteRange, handleAttachment, handleUpload, serveFile, sweepFiles, ATTACHMENT_CHUNK_BYTES, ORPHAN_AFTER_MS } from './files';
 import { migrateFilesToR2, purgePostgres } from './files-migrate';
@@ -96,6 +97,85 @@ const download = (url: string, range?: string) => serveFile(sql, schema, pathOf(
 /** Age a file's metadata past the orphan window. */
 const age = (storageId: string) => sql.unsafe(`update ${schema}.documents set creation_time = $2 where id = $1`, [storageId, Date.now() - ORPHAN_AFTER_MS - 60_000]);
 const sweep = () => sweepFiles(sql, schema, blobs);
+
+const copyTo = (docId: Id<'docs'>, args: Record<string, unknown>, batch = false) =>
+  runMutation(newRoot(owner), { component: '', udfPath: batch ? 'filesAccess:copyBatch' : 'filesAccess:copy' }, { docId, ...args });
+const destination = () => edit(ctx => ctx.db.insert('docs', {
+  workspaceId: ws, title: 'Destination', markdown: '', createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false,
+})) as Promise<Id<'docs'>>;
+const seedAttachments = (to: Id<'docs'>, count: number) => edit(async ctx => {
+  for (let i = 0; i < count; i++) await ctx.db.insert('docMedia', {
+    docId: to, workspaceId: ws, storageId: newId(540), createdBy: ownerId, name: 'Existing', size: 1, contentType: 'image/png',
+  });
+  return null;
+});
+
+test('paste checks the source size and destination capacity before sending any object writes', async () => {
+  useBlobs(300 * MB);
+  const file = await attach(Buffer.from('image'));
+  const to = await destination();
+  const writes = fake.requests.PUT;
+  const intents = () => count(`select count(*) from ${schema}.file_blobs`);
+  const before = await intents();
+  await sql.unsafe(`update ${schema}.documents set doc = doc || '{"size":104857601}' where id = $1`, [file.storageId]);
+  await expect(copyTo(to, { storageId: file.storageId })).rejects.toMatchObject({ data: { code: 'bad_request', message: 'No valid recent upload' } });
+  expect(fake.requests.PUT).toBe(writes);
+  await sql.unsafe(`update ${schema}.documents set doc = doc || '{"size":5}' where id = $1`, [file.storageId]);
+  await seedAttachments(to, 500);
+  await expect(copyTo(to, { storageId: file.storageId })).rejects.toMatchObject({ data: { code: 'bad_request', message: 'Document has too many attachments' } });
+  expect(fake.requests.PUT).toBe(writes);
+  expect(await intents()).toBe(before);
+});
+
+test('a paste of two images into one remaining slot leaves attachments and bytes untouched', async () => {
+  const first = await attach(Buffer.from('first'));
+  const second = await attach(Buffer.from('second'));
+  const to = await destination();
+  await seedAttachments(to, 499);
+  const writes = fake.requests.PUT;
+  const storageIds = [first.storageId, second.storageId];
+  await expect(copyTo(to, { storageIds }, true)).rejects.toMatchObject({ data: { code: 'bad_request', message: 'Document has too many attachments' } });
+  expect(fake.requests.PUT).toBe(writes);
+  await expect(copyTo(to, { storageIds: Array<string>(21).fill(first.storageId) }, true)).rejects.toMatchObject({ data: { code: 'bad_request' } });
+  const [copied] = await copyTo(to, { storageIds: [first.storageId] }, true);
+  expect(copied).not.toBe(first.storageId);
+  expect(fake.requests.PUT).toBe(writes + 1);
+});
+
+test('a batch checks all source bytes before the first copy and returns copies in input order', async () => {
+  const first = await attach(Buffer.from('first'));
+  const second = await attach(Buffer.from('second'));
+  const to = await destination();
+  const { key } = await storeDoc(second.storageId);
+  const object = fake.objects.get(key)!;
+  fake.objects.delete(key);
+  const writes = fake.requests.PUT;
+  const storageIds = [first.storageId, second.storageId, first.storageId];
+  await expect(copyTo(to, { storageIds }, true)).rejects.toMatchObject({ data: { code: 'not_found', message: 'That file is no longer stored' } });
+  expect(fake.requests.PUT).toBe(writes);
+  fake.objects.set(key, object);
+  const [one, two, again] = await copyTo(to, { storageIds }, true);
+  expect(one).toBe(again);
+  expect(fake.objects.get((await storeDoc(one)).key)?.body.toString()).toBe('first');
+  expect(fake.objects.get((await storeDoc(two)).key)?.body.toString()).toBe('second');
+  expect(fake.requests.PUT).toBe(writes + 2);
+});
+
+test('a rolled back copy releases the ceiling and removes its R2 object before a retry', async () => {
+  useBlobs(1000, true, { ceilingBytes: 10 });
+  const file = await attach(Buffer.from('image'));
+  const to = await destination();
+  const writes = fake.requests.PUT;
+  const { copyStoredFile } = await import('./engine/runtime');
+  await expect(edit(async () => {
+    await copyStoredFile(file.storageId, { workspaceId: ws, owner: ownerId });
+    throw new Error('abort after copying');
+  })).rejects.toThrow('abort after copying');
+  expect(fake.requests.PUT).toBe(writes + 1);
+  expect(fake.objects.size).toBe(1);
+  await expect(copyTo(to, { storageId: file.storageId })).resolves.not.toBe(file.storageId);
+  expect(fake.objects.size).toBe(2);
+});
 
 test('chunked uploads go to R2 under the workspace key, and downloads stream back with Range', async () => {
   const bytes = Buffer.from('abcdefghijklmnopqrstuvwxyz');
@@ -207,7 +287,7 @@ test('the storage ceiling refuses uploads from every workspace once all of them 
   const stored = await storeDoc(firstId);
 
   // A copy is an upload too.
-  await expect(fileStorage(sql, schema, secret, blobs).copy(sql, storedFileOf(stored), String(other))).rejects.toMatchObject({ data: { code: 'storage_full' } });
+  await expect(fileStorage(sql, schema, secret, blobs).copy(sql, [storedFileOf(stored)], String(other))).rejects.toMatchObject({ data: { code: 'storage_full' } });
 
   // Deleting a file frees its bytes for everyone.
   await edit(async (ctx) => { await ctx.storage.delete(firstId); return null; });
@@ -415,11 +495,11 @@ test('a copy (template attachments) lands in the target workspace, across stores
   const storage = fileStorage(sql, schema, secret, useBlobs(10 * MB));
   // Postgres bytes into R2: read from the files table, written to a new R2 object.
   const source = { path: legacyDoc.path, store: 'postgres' as const, key: legacyDoc.path, workspaceId: String(ws), size: legacyDoc.size, sha256: legacyDoc.sha256, contentType: legacyDoc.contentType };
-  const crossed = await sql.begin((tx) => storage.copy(tx, source, String(ws)));
+  const [crossed] = await sql.begin((tx) => storage.copy(tx, [source], String(ws)));
   expect(crossed.store).toBe('r2');
   expect(fake.objects.get(crossed.key)?.body.toString()).toBe('template picture');
   // R2 into R2: a server-side copy, with no bytes through this process.
-  const again = await sql.begin((tx) => storage.copy(tx, { ...source, path: crossed.path, store: 'r2', key: crossed.key }, String(ws)));
+  const [again] = await sql.begin((tx) => storage.copy(tx, [{ ...source, path: crossed.path, store: 'r2', key: crossed.key }], String(ws)));
   expect(fake.objects.get(again.key)?.body.toString()).toBe('template picture');
   expect(again.key).not.toBe(crossed.key);
 });

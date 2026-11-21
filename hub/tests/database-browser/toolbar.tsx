@@ -45,7 +45,7 @@ const editor = doc ? BlockNoteEditor.create({
     key: 'documentFilePaste',
     prosemirrorPlugins: [filePaste(
       fileId,
-      (storageId) => client.mutation(api.filesAccess.copy, { docId: 'doc' as Id<'docs'>, storageId: storageId as Id<'_storage'> }),
+      (storageIds) => client.mutation(api.filesAccess.copyBatch, { docId: 'doc' as Id<'docs'>, storageIds: storageIds as Id<'_storage'>[] }),
       (error) => { throw error; },
     )],
   })] : [],

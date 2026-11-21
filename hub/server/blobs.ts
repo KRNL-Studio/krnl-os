@@ -35,7 +35,7 @@ export type BlobDriver = {
   copy(db: Tx, from: string, to: string, info: BlobInfo): Promise<void>;
   /** Stream an inclusive byte range. */
   open(key: string, size: number, range: { start: number; end: number }): Promise<ReadableStream<Uint8Array>>;
-  head(key: string): Promise<{ size: number; sha256: string | null } | null>;
+  head(key: string, db?: Tx): Promise<{ size: number; sha256: string | null } | null>;
   /** Remove bytes outside any transaction. The engine uses `noteBlob` so removal commits with its metadata. */
   remove(key: string): Promise<void>;
 };
@@ -48,7 +48,7 @@ export type Blobs = {
   readonly ceilingBytes: number;
   driver(store: StoreName): BlobDriver;
   /** Refuse `bytes` more when every workspace together would then be over the ceiling. */
-  reserveCeiling(db: Tx, schema: string, bytes: number): Promise<void>;
+  reserveCeiling(db: Tx, schema: string, bytes: number): Promise<() => void>;
 };
 
 /** What the engine keeps about one stored file. Missing `store`/`key` mean the legacy Postgres layout. */
@@ -145,8 +145,8 @@ function postgresDriver(sql: Db, schema: string): BlobDriver {
         },
       });
     },
-    async head(key) {
-      const rows = (await sql.unsafe(`select size from ${schema}.files where id = $1`, [key])) as unknown as { size: number }[];
+    async head(key, db = sql) {
+      const rows = (await db.unsafe(`select size from ${schema}.files where id = $1`, [key])) as unknown as { size: number }[];
       return rows[0] ? { size: Number(rows[0].size), sha256: null } : null;
     },
     async remove(key) {
@@ -222,11 +222,15 @@ export function createBlobs(sql: Db, schema: string, r2: S3Config | null, option
     },
     async reserveCeiling(db, schemaName, bytes) {
       if (!total || Date.now() - total.readAt >= ttl) {
+        const previous = total;
         const [row] = (await db.unsafe(`select coalesce(sum((doc->>'size')::bigint), 0)::bigint as stored from ${schemaName}.documents where tbl = '_storage'`)) as unknown as { stored: string }[];
-        total = { bytes: Number(row.stored), readAt: Date.now() };
+        if (total === previous) total = { bytes: Number(row.stored), readAt: Date.now() };
       }
+      if (!total) throw new Error('Storage ceiling could not be read');
       if (total.bytes + bytes > ceilingBytes) throw new ConvexError({ code: 'storage_full', message: STORAGE_FULL });
-      total.bytes += bytes;
+      const reservation = total;
+      reservation.bytes += bytes;
+      return () => { reservation.bytes -= bytes; };
     },
   };
 }
@@ -263,9 +267,9 @@ export async function reserveQuota(db: Tx, schema: string, workspaceId: string, 
  * A chunked upload (`exceptUpload`) reserved both when it started, so finishing it is only checked
  * against the quota, which skips its own reservation.
  */
-export async function reserveStorage(db: Tx, schema: string, blobs: Blobs, workspaceId: string, bytes: number, exceptUpload = ''): Promise<void> {
+export async function reserveStorage(db: Tx, schema: string, blobs: Blobs, workspaceId: string, bytes: number, exceptUpload = '') {
   await reserveQuota(db, schema, workspaceId, bytes, blobs.quotaBytes, exceptUpload);
-  if (!exceptUpload) await blobs.reserveCeiling(db, schema, bytes);
+  if (!exceptUpload) return blobs.reserveCeiling(db, schema, bytes);
 }
 
 /**

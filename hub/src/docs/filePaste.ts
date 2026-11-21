@@ -1,10 +1,11 @@
 import { Fragment, Slice } from '@tiptap/pm/model';
 import { Plugin, PluginKey, type SelectionBookmark } from '@tiptap/pm/state';
+import { MAX_PASTED_FILES, TOO_MANY_PASTED_FILES } from '../../shared/fileCopy';
 
 /** Copy each private file before its URL can enter the page's collaborative document. */
 export function filePaste(
   fileId: (url: string) => string | undefined,
-  copy: (id: string) => Promise<string>,
+  copy: (ids: string[]) => Promise<string[]>,
   report: (error: unknown) => void,
 ) {
   const key = new PluginKey<Map<symbol, SelectionBookmark>>('documentFilePaste');
@@ -35,10 +36,15 @@ export function filePaste(
           }
         });
         if (!ids.size) return false;
+        if (ids.size > MAX_PASTED_FILES) {
+          report(new Error(TOO_MANY_PASTED_FILES));
+          return true;
+        }
+        const storageIds = [...ids];
         const token = Symbol();
         const selected = view.state.selection.content();
         view.dispatch(view.state.tr.setMeta(key, { token, bookmark: view.state.selection.getBookmark() }));
-        void Promise.all([...ids].map(async (id) => [id, await copy(id)] as const)).then((entries) => {
+        void copy(storageIds).then((copiedIds) => {
           if (view.isDestroyed) return;
           const bookmark = key.getState(view.state)?.get(token);
           if (!bookmark) return;
@@ -47,7 +53,7 @@ export function filePaste(
             view.dispatch(tr);
             return;
           }
-          const copies = new Map(entries);
+          const copies = new Map(storageIds.map((id, index) => [id, copiedIds[index]]));
           const urlFor = (url: unknown) => {
             const id = idOf(url);
             const copied = id && copies.get(id);

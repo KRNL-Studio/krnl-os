@@ -1020,3 +1020,86 @@ async fn copying_a_pasted_attachment_checks_both_pages_and_gives_the_destination
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, b"private binary attachment");
 }
+
+fn seed_attachments(f: &Files, count: usize) {
+    f.app()
+        .store
+        .write(|w| {
+            for _ in 0..count {
+                w.insert(
+                    Table::DocMedia,
+                    fields(json!({ "docId": f.other_doc, "workspaceId": f.w.ws,
+                        "storageId": krnl_core::id::new_id(Table::Storage), "createdBy": f.w.me,
+                        "name": "Existing", "size": 1, "contentType": "image/png" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: hub/server/files-r2.test.ts:113
+#[test]
+fn paste_checks_size_and_capacity_before_accessing_bytes() {
+    let f = files("copy-preflight");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let copy = || f.w.call(&f.w.owner, "filesAccess:copy", json!({ "docId": f.other_doc, "storageId": id }));
+    f.app()
+        .store
+        .write(|w| {
+            let meta = w.get(Table::Storage, id)?.unwrap();
+            w.conn().execute("delete from fileChunks where id = ?1", [str_of(&meta, "path")])?;
+            w.patch(Table::Storage, id, fields(json!({ "size": storage::ATTACHMENT_MAX_BYTES + 1 })))
+        })
+        .unwrap();
+    assert_eq!(copy().unwrap_err().to_string(), "No valid recent upload");
+    seed_attachments(&f, 500);
+    f.app().store.write(|w| w.patch(Table::Storage, id, fields(json!({ "size": file["size"] })))).unwrap();
+    assert_eq!(copy().unwrap_err().to_string(), "Document has too many attachments");
+}
+
+// TS: hub/server/files-r2.test.ts:130
+#[test]
+fn a_paste_that_needs_two_slots_leaves_the_last_slot_available() {
+    let f = files("copy-batch-capacity");
+    let first = f.uploaded(&f.w.owner)["storageId"].clone();
+    let second = f.uploaded(&f.w.owner)["storageId"].clone();
+    seed_attachments(&f, 499);
+    let copy = |ids| f.w.call(&f.w.owner, "filesAccess:copyBatch", json!({ "docId": f.other_doc, "storageIds": ids }));
+    assert_eq!(copy(vec![first.clone(), second]).unwrap_err().to_string(), "Document has too many attachments");
+    assert_eq!(copy(vec![first.clone(); 21]).unwrap_err().to_string(), "Paste between 1 and 20 attachments at a time");
+    let copied = copy(vec![first.clone()]).unwrap();
+    assert_eq!(copied.as_array().unwrap().len(), 1);
+    assert_ne!(copied[0], first);
+}
+
+// TS: hub/server/handler-r2.test.ts:83
+#[tokio::test]
+async fn a_readable_claim_with_missing_bytes_returns_the_same_rpc_error_as_r2() {
+    let f = files("copy-missing-bytes");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.app()
+        .store
+        .write(|w| {
+            let meta = w.get(Table::Storage, id)?.unwrap();
+            w.conn().execute("delete from fileChunks where id = ?1", [str_of(&meta, "path")])?;
+            Ok(())
+        })
+        .unwrap();
+    let body = json!({ "calls": [
+        { "kind": "mutation", "path": "filesAccess:copy", "args": { "docId": f.other_doc, "storageId": id } },
+        { "kind": "mutation", "path": "filesAccess:copyBatch", "args": { "docId": f.other_doc, "storageIds": [id] } },
+    ] });
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", f.app().token).parse().unwrap());
+    let response = crate::rpc(State(f.app().clone()), None, headers, body.to_string().into()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let error = json!({ "status": "error",
+        "errorMessage": r#"{"code":"not_found","message":"That file is no longer stored"}"#,
+        "errorData": { "code": "not_found", "message": "That file is no longer stored" } });
+    assert_eq!(value, json!({ "results": [error, error], "receipts": true }));
+}

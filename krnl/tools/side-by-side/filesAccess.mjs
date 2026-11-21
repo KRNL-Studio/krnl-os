@@ -24,6 +24,7 @@ const read = (file) => q('filesAccess:read', () => ({ storageId: file }));
 const attach = (doc) => m('filesAccess:attach', (s) => ({ docId: doc(s), storageId: NO_FILE, name: 'Plan.pdf' }));
 const detach = (doc) => m('filesAccess:detach', (s) => ({ docId: doc(s), storageId: NO_FILE }));
 const copy = (doc) => m('filesAccess:copy', (s) => ({ docId: doc(s), storageId: NO_FILE }));
+const copyBatch = (ids) => ann(m('filesAccess:copyBatch', (s) => ({ docId: s.open, storageIds: ids })));
 
 /** The owner's own pages: an open one, one in a folder only they may enter, and an archived one. */
 function owner() {
@@ -51,6 +52,9 @@ function owner() {
     ann(attach(() => NO_DOC)),
     ann(copy((s) => s.open)),
     ann(copy((s) => s.old)),
+    copyBatch([]),
+    copyBatch(Array(21).fill(NO_FILE)),
+    copyBatch([NO_FILE]),
     // A write may name a file no page holds, by link or by image, and an id of another table.
     ann(step('action', 'docs:write', (s) => ({ docId: s.open, mode: 'append',
       markdown: `![Plan](atlas://file/${NO_FILE}) and https://x/api/storage/p?storageId=${NO_DOC}` }))),

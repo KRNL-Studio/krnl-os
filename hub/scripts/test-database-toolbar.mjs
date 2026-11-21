@@ -65,7 +65,7 @@ async function openToolbar(t, width, layout = '') {
             value = { batchId: 'add', ids: ['row-121'] };
           }
           if (name === 'databases:row' && added) value = row(121);
-          if (name === 'filesAccess:copy') value = 'destination';
+          if (name === 'filesAccess:copyBatch') value = ['destination'];
           return { status: 'success', value };
         });
       return route.fulfill({ json: { results } });

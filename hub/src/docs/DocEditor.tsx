@@ -60,12 +60,12 @@ export function DocEditor({
   const [open, setOpen] = useState(false);
   const failed = useRef(false);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
-  const copy = useMutation(api.filesAccess.copy);
+  const copy = useMutation(api.filesAccess.copyBatch);
   const paste = useMemo(() => createExtension({
     key: 'documentFilePaste',
     prosemirrorPlugins: [filePaste(
       fileId,
-      (storageId) => copy({ docId, storageId: storageId as Id<'_storage'> }),
+      (storageIds) => copy({ docId, storageIds: storageIds as Id<'_storage'>[] }),
       (error) => toast.error(errorText(error)),
     )],
   }), [copy, docId]);

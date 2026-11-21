@@ -1,5 +1,4 @@
-// Every download follows an attachment's current document/board ACL. A storage ID
-// alone never grants access; credential hashes are accepted only by internal calls.
+// Downloads follow the attachment's current ACL. Only internal calls accept credential hashes.
 import { takeVisible } from './lib/scan';
 import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
@@ -10,7 +9,8 @@ import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
-import { copyStoredFile } from '../server/engine/runtime';
+import { copyStoredFiles } from '../server/engine/runtime';
+import { MAX_PASTED_FILES, TOO_MANY_PASTED_FILES } from '../shared/fileCopy';
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
 export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
@@ -277,13 +277,36 @@ export const attach = mutation({
 /** Pasting a file into another page gives the new page its own attachment. */
 export const copy = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage') }, returns: v.id('_storage'),
+  handler: async (ctx, a) => (await copyAttachments(ctx, a.docId, [a.storageId]))[0],
+});
+
+export const copyBatch = mutation({
+  args: { docId: v.id('docs'), storageIds: v.array(v.id('_storage')) }, returns: v.array(v.id('_storage')),
   handler: async (ctx, a) => {
-    const { me } = await uploadTarget(ctx, a.docId);
-    const source = await readFileFor(ctx, me, a);
-    const claims = await claimsOf(ctx, a.storageId);
-    if (claims.docMedia[0]?.docId === a.docId) return a.storageId;
-    const storageId = (await copyStoredFile(a.storageId, { workspaceId: me.workspaceId, owner: me._id })) as Id<'_storage'>;
-    await attachFile(ctx, me, { docId: a.docId, storageId, name: source.name });
-    return storageId;
+    if (!a.storageIds.length || a.storageIds.length > MAX_PASTED_FILES) fail('bad_request', TOO_MANY_PASTED_FILES);
+    return copyAttachments(ctx, a.docId, a.storageIds);
   },
 });
+
+async function copyAttachments(ctx: MutationCtx, docId: Id<'docs'>, storageIds: Id<'_storage'>[]) {
+  const { me } = await uploadTarget(ctx, docId);
+  const sources: { storageId: Id<'_storage'>; name: string }[] = [];
+  for (const storageId of new Set(storageIds)) {
+    const source = await readFileFor(ctx, me, { storageId });
+    const claims = await claimsOf(ctx, storageId);
+    if (claims.docMedia[0]?.docId === docId) continue;
+    if (source.size > 100 * 1024 * 1024) fail('bad_request', 'No valid recent upload');
+    sources.push(source);
+  }
+  if (!sources.length) return storageIds;
+  const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', docId)).take(500);
+  if (existing.length + sources.length > 500) fail('bad_request', 'Document has too many attachments');
+  const copies = new Map<Id<'_storage'>, Id<'_storage'>>();
+  const copied = await copyStoredFiles(sources.map(source => source.storageId), { workspaceId: me.workspaceId, owner: me._id });
+  for (const [index, source] of sources.entries()) {
+    const storageId = copied[index] as Id<'_storage'>;
+    await attachFile(ctx, me, { docId, storageId, name: source.name });
+    copies.set(source.storageId, storageId);
+  }
+  return storageIds.map(storageId => copies.get(storageId) ?? storageId);
+}
