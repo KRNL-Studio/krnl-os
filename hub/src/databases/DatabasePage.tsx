@@ -652,7 +652,7 @@ export function DatabaseView({
     };
     run.then(clear, clear);
     void run.then(
-      (r) => setLastBatch(r.batchId),
+      (r) => { if (r.changed) setLastBatch(r.batchId); },
       (e) => toast.error(errorText(e)),
     );
   };
@@ -713,6 +713,7 @@ export function DatabaseView({
     hidden: HiddenRows,
   ) => {
     const batchId = crypto.randomUUID();
+    let changed = false;
     const seen = new Set(rows.map((r) => r._id));
     // A hidden row is one inside a collapsed group or subtree. Context-only ancestors are never written.
     const writable = (row: DatabaseRow) =>
@@ -735,11 +736,17 @@ export function DatabaseView({
         }
         const selectedRows = available.splice(0, chunk.length);
         const edits = selectedRows.map((row, j) => ({ rowId: row._id as Id<'databaseRows'>, values: chunk[j] }));
-        if (edits.length) await update({ databaseId, edits, batchId });
+        if (edits.length) {
+          const result = await update({ databaseId, edits, batchId });
+          changed ||= result.changed;
+        }
         const fresh = chunk.slice(selectedRows.length);
-        if (fresh.length) await add({ databaseId, rows: fresh, batchId });
+        if (fresh.length) {
+          await add({ databaseId, rows: fresh, batchId });
+          changed = true;
+        }
       }
-      setLastBatch(batchId);
+      if (changed) setLastBatch(batchId);
     } catch (e) {
       toast.error(errorText(e));
     }
@@ -759,20 +766,23 @@ export function DatabaseView({
   // Bulk actions on checked rows: one batch, so Undo reverts the whole action.
   const bulkWrite = async (rows: DatabaseRow[], change: BulkEdit, done: string) => {
     const batchId = crypto.randomUUID();
+    let changed = false;
     try {
       for (const edits of bulkBatches(
         rows.map((r) => r._id as Id<'databaseRows'>),
         change,
-      ))
-        await update({ databaseId, batchId, edits });
+      )) {
+        const result = await update({ databaseId, batchId, edits });
+        changed ||= result.changed;
+      }
     } catch (e) {
       toast.error(errorText(e));
       throw e;
     } finally {
-      setLastBatch(batchId);
+      if (changed) setLastBatch(batchId);
     }
     toast.success(done, {
-      action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) },
+      ...(changed ? { action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) } } : {}),
     });
   };
   const rowCount = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'row' : 'rows'}`;

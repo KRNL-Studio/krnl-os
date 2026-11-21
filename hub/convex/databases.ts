@@ -624,7 +624,7 @@ export const rowsUpdate = mutation({
     ),
     batchId: v.optional(v.string()),
   },
-  returns: v.any(),
+  returns: v.object({ batchId: v.string(), changed: v.boolean() }),
   handler: async (ctx, a) => {
     const { me } = await signed(ctx, a.databaseId, 'edit');
     if (a.edits.length > 500) fail('bad_request', 'Update at most 500 rows');
@@ -641,7 +641,7 @@ export const rowsUpdate = mutation({
         edit.archived,
         edit.archiveChildren,
       );
-    return { batchId };
+    return { batchId, changed: await batchRecorded(ctx, a.databaseId, batchId) };
   },
 });
 /**
@@ -1406,3 +1406,12 @@ export const open = query({
     };
   },
 });
+
+async function batchRecorded(ctx: MutationCtx, databaseId: Id<'databases'>, batchId: string) {
+  const changes = ctx.db.query('databaseChanges')
+    .withIndex('by_undoDatabaseId_and_batchId', q => q.eq('undoDatabaseId', databaseId).eq('batchId', batchId));
+  for await (const change of changes) {
+    if (!change.pending && !change.derived && !change.undo && change.undoneBy === undefined) return true;
+  }
+  return false;
+}

@@ -45,9 +45,14 @@ async function openToolbar(t, width, layout = '') {
   const table = layout.startsWith('table');
   const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: layout === 'agents' });
   t.after(() => page.close());
-  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? 'Untitled' : `Row ${i}` } });
+  const undo = layout.includes('&undo');
+  let firstTitle = 'Row 1';
+  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: {
+    title: i === 121 ? 'Untitled' : i === 1 ? firstTitle : `Row ${i}`,
+    ...(undo && i === 1 ? { notes: 'Already set' } : {}),
+  } });
   let added = false;
-  const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+  const rows = () => table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
     : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
     : [];
   await page.route('**/*', async (route) => {
@@ -56,17 +61,30 @@ async function openToolbar(t, width, layout = '') {
       const results = route
         .request()
         .postDataJSON()
-        .calls.map(({ path: name }) => {
+        .calls.map(({ path: name, args }) => {
           let value = null;
           if (name === 'databases:view')
-            value = { rows, total: table ? 120 + Number(added) : 1, cursor: table ? 'more' : null, groups: [], aggregates: {} };
+            value = { rows: rows(), total: table ? 120 + Number(added) : 1, cursor: table && !undo ? 'more' : null, groups: [], aggregates: {} };
           if (name === 'databases:rowsAdd') {
             added = true;
             value = { batchId: 'add', ids: ['row-121'] };
           }
           if (name === 'databases:row' && added) value = row(121);
+          if (undo && name === 'databases:row' && args.rowId === 'row-1') value = row(1);
+          if (undo && name === 'databases:rowsUpdate') {
+            const title = args.edits[0].values.title;
+            const changed = typeof title === 'string' && title !== firstTitle;
+            if (changed) firstTitle = title;
+            value = { batchId: changed ? 'rename' : 'unchanged', changed };
+          }
+          if (undo && name === 'databases:undo') {
+            const changed = args.batchId === 'rename';
+            if (changed) firstTitle = 'Row 1';
+            value = { cursor: null, restored: Number(changed), conflicts: 0 };
+          }
           if (name === 'filesAccess:copyBatch') value = ['destination'];
-          return { status: 'success', value };
+          const changes = undo ? [{ topic: 'test', tables: ['databaseRows'] }] : undefined;
+          return { status: 'success', value, deps: changes, writes: changes };
         });
       return route.fulfill({ json: { results } });
     }
@@ -152,6 +170,33 @@ for (const [width, layout] of [[390, 'table'], [1100, 'table&hidden']]) {
     await expect(title).toHaveValue('Named record');
   });
 }
+
+test('toolbar Undo reverts a peek rename after an unchanged property edit', async (t) => {
+  const page = await openToolbar(t, 1100, 'table&undo');
+  const grid = page.getByRole('treegrid');
+  const peek = page.getByRole('dialog', { name: 'Row page' });
+  const title = peek.getByRole('textbox', { name: 'Row name' });
+  const openFirst = async () => {
+    await grid.focus();
+    await grid.getByRole('button', { name: 'Open', exact: true }).click();
+  };
+  const update = () => page.waitForResponse(response => response.url().endsWith('/api/rpc') &&
+    response.request().postDataJSON().calls.some(call => call.path === 'databases:rowsUpdate'));
+  await openFirst();
+  await expect(title).toHaveValue('Row 1');
+  await title.fill('Renamed in peek');
+  await Promise.all([update(), title.press('Enter')]);
+  await peek.getByRole('button', { name: 'Edit Notes' }).click();
+  const notes = peek.getByRole('textbox', { name: 'Notes' });
+  await expect(notes).toHaveValue('Already set');
+  await Promise.all([update(), notes.press('Enter')]);
+  await expect(title).toHaveValue('Renamed in peek');
+  await peek.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Database actions' }).click();
+  await page.getByRole('menuitem', { name: 'Undo last change' }).click();
+  await openFirst();
+  await expect(title).toHaveValue('Row 1');
+});
 
 test('one click opens the picker in an unfocused database block', async (t) => {
   const page = await openToolbar(t, 1100, 'doc');

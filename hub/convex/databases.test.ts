@@ -32,6 +32,18 @@ async function fixture() {
   const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads', properties });
   return { t, owner, workspaceId, databaseId };
 }
+test('an unchanged property save records no batch and a real rename remains reversible', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids: [rowId] } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Before', text: 'Already set' }] });
+  const rename = await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId, values: { title: 'After' } }] });
+  const unchanged = await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId, values: { text: 'Already set' } }] });
+  expect(rename.changed).toBe(true);
+  expect(unchanged.changed).toBe(false);
+  const undo = await owner.mutation(api.databases.undo, { databaseId, batchId: rename.batchId, undoId: 'undo-rename' });
+  expect(undo.restored).toBe(1);
+  expect((await owner.query(api.databases.row, { databaseId, rowId }))?.values.title).toBe('Before');
+});
+
 test('typed rows, nested filters, numeric sorts, groups, aggregates, search and keysets', async () => {
   const { owner, databaseId } = await fixture();
   await owner.mutation(api.databases.rowsAdd, {

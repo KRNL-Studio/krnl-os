@@ -207,6 +207,7 @@ function pages() {
     on('m', 'databases:ensurePage', (s) => ({ rowId: s.acme })),
     q('docs:get', (s) => ({ docId: s.acmePage })),
     on('m', 'databases:rowsUpdate', (s) => ({ batchId: 'rename-1', edits: [{ rowId: s.acme, values: { title: 'Acme Ltd' } }] })),
+    on('m', 'databases:rowsUpdate', (s) => ({ batchId: 'rename-unchanged', edits: [{ rowId: s.acme, values: { title: 'Acme Ltd' } }] })),
     q('docs:get', (s) => ({ docId: s.acmePage })),
     on('m', 'databases:ensurePage', () => ({ rowId: NO_ROW })),
     on('m', 'databases:appendFiles', (s) => ({ rowId: s.acme, propertyId: 'title', storageIds: ['x'] })),

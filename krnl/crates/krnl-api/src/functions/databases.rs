@@ -1172,7 +1172,16 @@ fn rows_update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         let how = RowEdit { order: edit.order, archived: edit.archived, archive_children: edit.archive_children };
         update_for(ctx, w, &me, &database, &edit.row_id, &edit.values, &batch_id, how)?;
     }
-    Ok(json!({ "batchId": batch_id }))
+    // TS: hub/convex/databases.ts:1410 batchRecorded
+    let range = Index::get(Table::DatabaseChanges, "by_undoDatabaseId_and_batchId")?
+        .eq("undoDatabaseId", json!(database_id))
+        .eq("batchId", json!(batch_id));
+    let changed = first(w, &range, Order::Asc, |change| {
+        ["pending", "derived", "undo"].iter().all(|flag| change.get(*flag) != Some(&Value::Bool(true)))
+            && !change.contains_key("undoneBy")
+    })?
+    .is_some();
+    Ok(json!({ "batchId": batch_id, "changed": changed }))
 }
 
 #[derive(Deserialize)]

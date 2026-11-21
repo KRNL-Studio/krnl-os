@@ -132,6 +132,19 @@ fn find<'a>(history: &'a [Value], property: &str) -> &'a Value {
     history.iter().find(|c| c["propertyId"] == property).unwrap_or_else(|| panic!("no {property} change"))
 }
 
+// TS: hub/convex/databases.test.ts:35
+#[test]
+fn an_unchanged_property_save_records_no_batch_and_the_rename_remains_reversible() {
+    let d = fixture("undo-rename");
+    let row_id = &ids(&d.add(json!([{ "title": "Before", "text": "Already set" }])))[0];
+    let rename = d.update(json!([{ "rowId": row_id, "values": { "title": "After" } }]));
+    let unchanged = d.update(json!([{ "rowId": row_id, "values": { "text": "Already set" } }]));
+    assert_eq!(rename["changed"], true);
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(d.undo(&rename["batchId"], "undo-rename")["restored"], 1);
+    assert_eq!(d.row(row_id)["values"]["title"], "Before");
+}
+
 #[test]
 fn typed_rows_nested_filters_numeric_sorts_groups_aggregates_search_and_keysets() {
     let d = fixture("typed-rows");

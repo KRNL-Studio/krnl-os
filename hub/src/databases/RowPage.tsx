@@ -185,8 +185,8 @@ export function RowContent({
     const send = async () => {
       const values = build();
       if (!values) return;
-      const { batchId } = await update({ databaseId, edits: [{ rowId, values }] });
-      remember(batchId);
+      const { batchId, changed } = await update({ databaseId, edits: [{ rowId, values }] });
+      if (changed) remember(batchId);
     };
     const job = pending.current === 0 ? send() : queue.current.then(send);
     pending.current += 1;

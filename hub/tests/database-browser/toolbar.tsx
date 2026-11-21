@@ -29,7 +29,7 @@ const database = {
   rowCount: table ? 120 : 1,
   properties: [
     { id: 'title', name: 'Name', type: 'title' },
-    ...(hidden ? [{ id: 'notes', name: 'Notes', type: 'text' }] : []),
+    ...(hidden || params.has('undo') ? [{ id: 'notes', name: 'Notes', type: 'text' }] : []),
     ...(list ? ['City', 'Contact', 'Venue', 'Notes'].map((name) => ({ id: name.toLowerCase(), name, type: 'text' })) : []),
   ],
 } as DatabaseData['database'];
