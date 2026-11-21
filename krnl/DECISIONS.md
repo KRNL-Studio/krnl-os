@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: imported keys and incomplete work stay inert
+
+`krnl-import` keeps API key rows aside because an export leaves out the token hash and hint.
+A key made on the hosted app cannot authenticate against the core from this data.
+
+An unfinished run stays kept because its claim, resume and execution state cannot be
+recreated. Ended runs import as history. A scheduled function supplied by a legacy file stays
+kept because workspace exports exclude scheduler state and the function may already have run.
+Keeping these records neither restores an authority nor schedules new work.
+
 ## 21 Nov 2026: hierarchy edits include kept database descendants
 
 Before changing a row's parent, order or archive state, the core moves in its verified
