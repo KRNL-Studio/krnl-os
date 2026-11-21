@@ -443,6 +443,9 @@ async fn agent_route(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         return api_error(400, "bad_request", "session must be { cli: \"claude\" or \"codex\", id, cwd? }");
     };
     let args = b.get("args").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
+    if !krnl_mcp::valid_argument_fields(&args) {
+        return api_error(400, "bad_request", krnl_mcp::INVALID_ARGUMENT_FIELD);
+    }
     // http.ts hands the arguments on through ctx.runAction, which sorts their keys.
     let arg_keys = args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
     let call = Owned {
@@ -933,6 +936,24 @@ mod tests {
             .unwrap();
         let (parts, body) = crate::router(app.clone()).oneshot(req).await.unwrap().into_parts();
         (parts, axum::body::to_bytes(body, 1 << 20).await.unwrap())
+    }
+
+    // TS: hub/convex/agentApi.test.ts:23 (invalid argument field names).
+    #[tokio::test]
+    async fn invalid_argument_fields_answer_a_client_error_before_dispatch() {
+        let w = World::new("invalid-agent-argument-fields");
+        for field in ["é".to_owned(), "$reserved".to_owned(), "a".repeat(1025), "a\u{001f}".to_owned()] {
+            let body = json!({ "agent": "codex@test", "action": "done", "args": { "ids": [{ (field): "text" }] } });
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer invalid"));
+            let out = agent_route(State(w.app.clone()), headers, Bytes::from(body.to_string())).await;
+            assert_eq!(out.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(out.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({ "error": { "code": "bad_request", "message": krnl_mcp::INVALID_ARGUMENT_FIELD } })
+            );
+        }
     }
 
     // TS: hub/server/handler.ts:244-250 trims every trailing slash before hub/server/mcp.ts:165-174.

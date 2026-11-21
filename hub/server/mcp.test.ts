@@ -69,6 +69,13 @@ function modern(method: string, params: Record<string, unknown> = {}, version = 
 }
 afterEach(() => vi.unstubAllEnvs());
 
+test('MCP refuses invalid field names inside tool arguments before calling the tool', async () => {
+  const deps = fixture();
+  const response = await handleMcp(post(legacy('tools/call', { name: 'doc_read', arguments: { nested: { $reserved: true } } })), deps);
+  expect(await response!.json()).toMatchObject({ error: { code: -32602, message: 'Argument field names must use printable ASCII, contain at most 1,024 characters and never start with $.' } });
+  expect(deps.call).not.toHaveBeenCalled();
+});
+
 test('discovery uses the canonical issuer and protected resource metadata', async () => {
   const deps = fixture();
   const resource = await handleMcp(

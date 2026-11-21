@@ -164,6 +164,27 @@ fn modern(method: &str, params: Value) -> Request<Body> {
     modern_at(method, params, MCP_VERSION)
 }
 
+// TS: hub/server/mcp.test.ts:72 (invalid field names inside tool arguments).
+#[tokio::test]
+async fn invalid_nested_argument_field_names_are_refused_before_the_tool() {
+    let fake = Fake::new();
+    let out = run(
+        post(
+            legacy(
+                "tools/call",
+                json!({
+                    "name": "doc_read", "arguments": { "nested": { "$reserved": true } },
+                }),
+            ),
+            &[],
+        ),
+        &fake,
+    )
+    .await;
+    assert_eq!(out.json()["error"], json!({ "code": -32602, "message": INVALID_ARGUMENT_FIELD }));
+    assert!(fake.calls().is_empty());
+}
+
 fn get(uri: &str) -> Request<Body> {
     Request::builder().uri(uri).body(Body::empty()).unwrap()
 }

@@ -8,6 +8,7 @@ import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields } from '../shared/agentArgs';
 import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
 
 const http = httpRouter();
@@ -66,6 +67,7 @@ http.route({
     const session = sessionOf(b.session);
     if (session === false)
       return json({ error: { code: 'bad_request', message: 'session must be { cli: "claude" or "codex", id, cwd? }' } }, 400);
+    if (!validArgumentFields(b.args)) return json({ error: { code: 'bad_request', message: INVALID_ARGUMENT_FIELD } }, 400);
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {

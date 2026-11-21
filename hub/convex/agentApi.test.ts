@@ -20,6 +20,16 @@ test('agent refusals use action argument order, including numeric keys in quoted
   expect(await call('done', '{"ids":[{"10":1,"2":2,"a":3}]}')).toBe('No such inbox item: {"2":2,"10":1,"a":3}');
 });
 
+test.each(['é', '$reserved', 'a'.repeat(1025), 'a\u001f'])('invalid argument field names answer a client error', async (field) => {
+  const t = setup();
+  const response = await t.fetch('/api/agent', {
+    method: 'POST', headers: { authorization: 'Bearer invalid', 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'codex@test', action: 'done', args: { ids: [{ [field]: 'text' }] } }),
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: { code: 'bad_request', message: 'Argument field names must use printable ASCII, contain at most 1,024 characters and never start with $.' } });
+});
+
 test('an agent key creates its member, and revocation stops later calls', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');

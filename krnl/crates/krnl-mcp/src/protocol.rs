@@ -17,6 +17,29 @@ use crate::order::keys_in_order;
 pub const MCP_VERSION: &str = "2026-07-28";
 pub const MCP_VERSIONS: [&str; 4] = [MCP_VERSION, "2025-11-25", "2025-06-18", "2025-03-26"];
 
+// TS: hub/shared/agentArgs.ts:4.
+pub const INVALID_ARGUMENT_FIELD: &str =
+    "Argument field names must use printable ASCII, contain at most 1,024 characters and never start with $.";
+
+pub fn valid_argument_fields(args: &Value) -> bool {
+    let mut remaining = vec![args];
+    while let Some(value) = remaining.pop() {
+        match value {
+            Value::Array(items) => remaining.extend(items),
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    if key.len() > 1024 || key.starts_with('$') || !key.bytes().all(|b| (32..=126).contains(&b)) {
+                        return false;
+                    }
+                    remaining.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn server_info() -> Value {
     json!({ "name": "krnl-os", "title": "KRNL OS", "version": "1.0.0" })
 }
@@ -761,6 +784,9 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
         Some(Value::Object(a)) => a.clone(),
         Some(_) => return Some(err(-32602, "Arguments must be an object", 200, None)),
     };
+    if arguments.is_some_and(|args| !valid_argument_fields(args)) {
+        return Some(err(-32602, INVALID_ARGUMENT_FIELD, 200, None));
+    }
     // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
     let order =
         keys_in_order(raw.as_bytes(), &["params", "arguments"]).unwrap_or_else(|| args.keys().cloned().collect());

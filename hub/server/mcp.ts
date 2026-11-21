@@ -1,4 +1,5 @@
 import { unknownArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields } from '../shared/agentArgs';
 
 export { validRedirect } from './mcpConfig';
 
@@ -391,6 +392,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   if (!tool) return err(-32602, 'Unknown or unavailable tool');
   const args = params.arguments ?? {};
   if (!object(args)) return err(-32602, 'Arguments must be an object');
+  if (!validArgumentFields(args)) return err(-32602, INVALID_ARGUMENT_FIELD);
   // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
   const unknown = unknownArguments(tool, args);
   if (unknown.length) return ok({ isError: true, content: [{ type: 'text', text: unknownArgumentsError(tool, unknown) }] });
