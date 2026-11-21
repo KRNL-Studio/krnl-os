@@ -4,6 +4,7 @@
 //! (`search_text`, `search_labels`, `search_items`).
 
 use super::{Migration, Schema};
+use crate::search::search_ranking;
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -62,6 +63,13 @@ pub(super) static SCHEMA: Schema = Schema {
     Migration {
         name: "history/004-search-items",
         sql: search!("historyItems", "search_items", "text"),
+    }, Migration {
+        name: "history/005-rank-vectors",
+        sql: concat!(
+            search_ranking!("historyMessages", "search_text", "text", "userId", "project", "source"),
+            search_ranking!("historySessions", "search_labels", "searchText", "userId", "project", "kind", "outcome", "topic"),
+            search_ranking!("historyItems", "search_items", "text", "userId", "type", "project"),
+        ),
     }],
     indexes: &[
         Index::new(Table::HistorySessions, "by_userId_and_source_and_sourceId", &["userId", "source", "sourceId"]),

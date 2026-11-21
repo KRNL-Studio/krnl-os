@@ -5,6 +5,7 @@
 //! content as ProseMirror snapshots and steps in the prosemirror-sync component).
 
 use super::{Migration, Schema};
+use crate::search::search_ranking;
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -56,6 +57,13 @@ pub(super) static SCHEMA: Schema = Schema {
             search!("docs", "search_markdown", "markdown"),
             search!("docs", "search_tail", "searchTail"),
             search!("docs", "search_title", "title"),
+        ),
+    }, Migration {
+        name: "docs/003-rank-vectors",
+        sql: concat!(
+            search_ranking!("docs", "search_markdown", "markdown", "workspaceId"),
+            search_ranking!("docs", "search_tail", "searchTail", "workspaceId"),
+            search_ranking!("docs", "search_title", "title", "workspaceId"),
         ),
     }],
     indexes: &[

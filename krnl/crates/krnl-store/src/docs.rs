@@ -233,8 +233,8 @@ pub struct Tracked<'r, 'c> {
 pub(crate) enum Rows<'r, 'c> {
     Scan(Scan<'r, 'c>),
     Index(IndexScan<'r, 'c>),
-    /// A search's rows, all found before the first is given (search.rs).
-    Search(std::vec::IntoIter<Doc>),
+    /// Ranked ids. Read a document only when the walk reaches it (search.rs).
+    Search(std::vec::IntoIter<crate::search::Hit>),
 }
 
 impl<'r, 'c> Tracked<'r, 'c> {
@@ -267,7 +267,7 @@ impl Iterator for Tracked<'_, '_> {
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
-            Rows::Search(s) => s.next().map(Ok),
+            Rows::Search(s) => s.next().map(|hit| self.read.search_row(self.table, hit)),
         };
         match next? {
             Ok(d) => {
