@@ -1,6 +1,6 @@
 //! Public form HTTP controller. TS: hub/convex/databaseFormHttp.ts.
 //! The existing loopback listener and Host/person/HEAD boundaries still apply. Every form helper
-//! runs as nobody; token lookup and the current publisher's access decide what is available.
+//! runs as nobody; this profile's token lookup and the current publisher's access decide what is available.
 //! Addresses come from the socket (`pair::client_address`), so on this loopback listener every caller
 //! shares one `formPage` and one `formIP` bucket. A tunnel that serves these pages to others must give
 //! the controller the address its clients connect from.

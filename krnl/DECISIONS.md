@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a form's public link belongs to its publishing device
+
+Decided in the v0.2 sync plan (m-sync-form-token). Native stores the token and its hash in
+`databaseFormPublications` in the encrypted profile database. The form row carries its definition,
+publisher and enabled state. An authorized list adds the local token, and the public endpoint uses the
+local hash index. Publication and its local secret commit together. Disabling keeps the local token
+for re-enabling, and deleting the form removes it. A non-secret publication ID makes the previous
+link stop serving once it sees that another device has republished the form.
+
+The migration moves existing token pairs and removes their fields from both rows and the outbound
+operation log. A profile without a usable pair can publish again to create a local link. Already
+sealed prototype batches follow the v2 reseed requirement.
+
 ## 21 Nov 2026: legacy sync changes with U+0000 keys
 
 Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade

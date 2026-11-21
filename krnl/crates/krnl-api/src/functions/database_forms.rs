@@ -10,6 +10,7 @@
 
 use krnl_core::access::check;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
@@ -29,7 +30,6 @@ use super::devmode::lib::number_in;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::keys::{caller_key, sha256};
 use super::notify::{notify, Notice};
-use super::prosemirror::unique_row;
 use super::{fields, str_of, Functions, Run};
 use crate::access::{access, in_workspace, require_member, viewer_for, Feature, Level, Place};
 use crate::rpc::{Ctx, Reply};
@@ -88,6 +88,20 @@ pub(crate) fn list_forms_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &str) -
     forms_of(r, database_id)
 }
 
+fn publication_of(form: &Doc) -> &str {
+    form.get("publicationId").and_then(Value::as_str).unwrap_or_else(|| str_of(form, "_id"))
+}
+
+fn local_token(r: &Read, form: &Doc) -> anyhow::Result<Option<String>> {
+    Ok(r.conn()
+        .query_row(
+            "select token from databaseFormPublications where formId = ?1 and publicationId = ?2",
+            params![str_of(form, "_id"), publication_of(form)],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DatabaseArgs {
@@ -100,13 +114,15 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &a.database_id, false)?;
     // Today's answers each row whole. The token's hash is the link's lookup key, so it stays in the core.
-    let rows: Vec<Doc> = list_forms_for(ctx, r, &me, &a.database_id)?
-        .into_iter()
-        .map(|mut f| {
-            f.remove("tokenHash");
-            f
-        })
-        .collect();
+    let mut rows = list_forms_for(ctx, r, &me, &a.database_id)?;
+    for form in &mut rows {
+        form.remove("token");
+        form.remove("tokenHash");
+        if let Some(token) = local_token(r, form)? {
+            form.insert("token".into(), json!(token));
+        }
+        form.remove("publicationId");
+    }
     check(&viewer_for(&me), fields(database), &in_workspace)
         .map(|d| d.map(|_| json!(rows)))
         .ok_or_else(|| fail("not_found", "No such database"))
@@ -284,15 +300,24 @@ fn publish(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let forms = list_forms_for(ctx, w, &me, &a.database_id)?;
     let form = forms.iter().find(|f| str_of(f, "_id") == a.form_id).ok_or_else(no_form)?;
-    let token = match form.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-        Some(token) if a.regenerate != Some(true) => token.to_owned(),
-        _ => format!("{}{}", random_uuid().replace('-', ""), random_uuid().replace('-', "")),
-    };
-    w.patch(
-        Table::DatabaseForms,
-        &a.form_id,
-        fields(json!({ "enabled": a.enabled, "tokenHash": sha256(&token), "token": token, "publishedBy": me["_id"] })),
-    )?;
+    let current = local_token(w, form)?;
+    let changed = (a.enabled || current.is_some() || form.get("publishedBy").is_none())
+        && (current.is_none() || a.regenerate == Some(true));
+    let mut patch = fields(json!({ "enabled": a.enabled, "publishedBy": me["_id"] }));
+    if changed {
+        let publication_id = random_uuid();
+        let token = format!("{}{}", random_uuid().replace('-', ""), random_uuid().replace('-', ""));
+        w.conn()
+            .execute(
+                "insert into databaseFormPublications values (?1, ?2, ?3, ?4)
+                 on conflict(formId) do update set publicationId = excluded.publicationId,
+                    token = excluded.token, tokenHash = excluded.tokenHash",
+                params![a.form_id, publication_id, token, sha256(&token)],
+            )
+            .map_err(anyhow::Error::from)?;
+        patch.insert("publicationId".into(), json!(publication_id));
+    }
+    w.patch(Table::DatabaseForms, &a.form_id, patch)?;
     Ok(Value::Null)
 }
 
@@ -362,8 +387,20 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
     if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9')) {
         return Ok(None);
     }
-    let range = Index::get(Table::DatabaseForms, "by_tokenHash")?.eq("tokenHash", sha256(token));
-    let Some(form) = unique_row(r, &range)? else { return Ok(None) };
+    let publication: Option<(String, String)> = r
+        .conn()
+        .query_row(
+            "select formId, publicationId from databaseFormPublications where tokenHash = ?1 and token = ?2
+             group by tokenHash having count(*) = 1",
+            params![sha256(token), token],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let Some((form_id, publication_id)) = publication else { return Ok(None) };
+    let Some(form) = r.get(Table::DatabaseForms, &form_id)?.filter(|row| publication_of(row) == publication_id) else {
+        return Ok(None);
+    };
     let Some(published_by) = form.get("publishedBy").and_then(Value::as_str).filter(|_| truthy(form.get("enabled")))
     else {
         return Ok(None);
@@ -586,3 +623,85 @@ fn watching(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn local_publication_survives_restart_but_shared_operations_do_not_serve_it() {
+    use crate::functions::world::World;
+    use crate::App;
+    use krnl_store::Store;
+    use std::sync::Arc;
+
+    let mut home = World::new("form-publication");
+    let database = home.ok(
+        &home.owner,
+        "databases:create",
+        json!({
+            "workspaceId":home.ws,"name":"Survey","properties":[{"id":"title","name":"Title","type":"title"}]
+        }),
+    );
+    let form = home.ok(
+        &home.owner,
+        "databaseForms:save",
+        json!({
+            "databaseId":database,"name":"Survey","fields":[
+                {"propertyId":"title","label":"Title","help":"","required":true}
+            ],"defaults":{},"thankYou":"Thank you"
+        }),
+    );
+    let publish = |home: &World, enabled, regenerate| {
+        home.ok(
+            &home.owner,
+            "databaseForms:publish",
+            json!({
+                "databaseId":database,"formId":form,"enabled":enabled,"regenerate":regenerate
+            }),
+        );
+    };
+    let form_token = |home: &World| {
+        home.ok(&home.owner, "databaseForms:list", json!({"databaseId":database}))[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let home_owner = home.owner.clone();
+    let available = |app: &App, token: &str| {
+        let ctx = Ctx::new(app, &home_owner);
+        app.store.read(|r| Ok(!public_form(&ctx, r, token)?.is_null())).unwrap()
+    };
+    publish(&home, true, false);
+    let original = form_token(&home);
+    let (ops, _) = home.app.store.ops_since(0, 10_000).unwrap();
+    assert!(ops
+        .iter()
+        .filter(|op| op.table == Table::DatabaseForms.number())
+        .all(|op| { !matches!(op.field.as_str(), "token" | "tokenHash") }));
+    let peer = World::new("form-publication-peer");
+    peer.app.store.write(|w| w.apply(&ops)).unwrap();
+    let peer_form = peer.app.store.read(|r| r.get(Table::DatabaseForms, form.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(peer_form["enabled"], true);
+    assert!(!available(&peer.app, &original));
+
+    let path = home.app.store.path().to_owned();
+    let World { app, owner, ws, general, me } = home;
+    drop(app);
+    home = World {
+        app: Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None)),
+        owner,
+        ws,
+        general,
+        me,
+    };
+    assert_eq!(form_token(&home), original);
+    assert!(available(&home.app, &original));
+    publish(&home, true, true);
+    let replacement = form_token(&home);
+    assert_ne!(original, replacement);
+    assert!(!available(&home.app, &original));
+    assert!(available(&home.app, &replacement));
+    publish(&home, false, false);
+    assert_eq!(form_token(&home), replacement);
+    assert!(!available(&home.app, &replacement));
+    home.patch(Table::DatabaseForms, form.as_str().unwrap(), json!({"enabled":true,"publicationId":"peer"}));
+    assert!(!available(&home.app, &replacement));
+}
