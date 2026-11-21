@@ -583,6 +583,10 @@ fn an_agent_cannot_replace_tags_using_a_stale_metadata_version() {
         set("stale").unwrap_err(),
         "These details changed since you opened them; review the current details before saving",
     );
+    assert_eq!(
+        a.write(agent::doc_metadata, json!({ "id": doc, "tags": ["versionless"] })).unwrap_err(),
+        "expectedMetadataVersion is required when replacing tags",
+    );
     let details = get();
     assert_eq!(details["doc"]["tags"], json!(["first"]));
     assert_eq!(details["doc"]["metadataVersion"], version + 1);
@@ -613,7 +617,12 @@ fn agent_revisions_and_metadata_wrappers_alias_their_cursor_and_validate_untyped
     ] {
         assert!(a.write(agent::doc_metadata, args).unwrap_err().contains(text), "{text}");
     }
-    let saved = a.write(agent::doc_metadata, json!({ "id": doc, "tags": ["agent"], "status": "in_review" })).unwrap();
+    let saved = a
+        .write(
+            agent::doc_metadata,
+            json!({ "id": doc, "tags": ["agent"], "status": "in_review", "expectedMetadataVersion": 0 }),
+        )
+        .unwrap();
     assert_eq!(saved, json!({ "ok": true, "docId": doc }));
     // An agent cannot approve, even of the revision it read (TS: knowledge.test.ts:828). Moving to
     // review recorded revision 2.

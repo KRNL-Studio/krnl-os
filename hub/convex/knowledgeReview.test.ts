@@ -47,6 +47,9 @@ test('agent tag edits check the metadata version returned by doc_details', async
   expect(await http('doc_metadata', { id: docId, tags: ['stale'], expectedMetadataVersion })).toMatchObject({
     status: 409, error: { code: 'conflict', message: 'These details changed since you opened them; review the current details before saving' },
   });
+  expect(await http('doc_metadata', { id: docId, tags: ['versionless'] })).toMatchObject({
+    status: 400, error: { code: 'bad_request', message: 'expectedMetadataVersion is required when replacing tags' },
+  });
   expect(await doc(docId)).toMatchObject({ tags: ['first'], metadataVersion: expectedMetadataVersion + 1 });
 });
 

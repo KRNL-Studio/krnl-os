@@ -6437,7 +6437,7 @@
   },
   {
    "name": "doc_metadata",
-   "description": "Update document type, tags, source URL or review workflow. When changing tags, read doc_details first and send its doc.metadataVersion (0 if absent) as expectedMetadataVersion. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.",
+   "description": "Update document type, tags, source URL or review workflow. Replacing tags requires expectedMetadataVersion from doc_details (use 0 if absent). A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.",
    "action": "doc_metadata",
    "aliases": [
     "atlas_doc_metadata"

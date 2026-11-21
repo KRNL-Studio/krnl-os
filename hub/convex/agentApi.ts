@@ -1296,6 +1296,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.expectedRevision !== undefined && (typeof a.expectedRevision !== 'number' || !Number.isSafeInteger(a.expectedRevision) || a.expectedRevision < 0)) fail('bad_request', 'Invalid expectedRevision');
     if (a.expectedMetadataVersion !== undefined && (typeof a.expectedMetadataVersion !== 'number' || !Number.isSafeInteger(a.expectedMetadataVersion) || a.expectedMetadataVersion < 0)) fail('bad_request', 'Invalid metadata version');
     if (a.tags !== undefined && (!Array.isArray(a.tags) || !a.tags.every((tag) => typeof tag === 'string'))) fail('bad_request', 'tags must be an array of text');
+    if (a.tags !== undefined && a.expectedMetadataVersion === undefined) fail('bad_request', 'expectedMetadataVersion is required when replacing tags');
     if (a.reviewDueAt !== undefined && a.reviewDueAt !== null && (typeof a.reviewDueAt !== 'number' || !Number.isFinite(a.reviewDueAt))) fail('bad_request', 'Invalid reviewDueAt');
     if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
     let supersededBy: Id<'docs'> | null | undefined;

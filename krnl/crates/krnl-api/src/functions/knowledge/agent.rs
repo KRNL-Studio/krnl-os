@@ -460,6 +460,9 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
         }
         Some(_) => return Err(bad("tags must be an array of text")),
     };
+    if tags.is_some() && expected_metadata_version.is_none() {
+        return Err(bad("expectedMetadataVersion is required when replacing tags"));
+    }
     let review_due_at = match a.get("reviewDueAt") {
         None => None,
         Some(Value::Null) => Some(None),

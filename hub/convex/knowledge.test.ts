@@ -452,7 +452,10 @@ test('remote OAuth tools use current human grants, scoped allowlists and no appr
   await expect(remoteCall('doc_metadata', { id: doc.docId, tags: ['remote'] }, readHash)).rejects.toThrow(
     'write scope',
   );
-  await remoteCall('doc_metadata', { id: doc.docId, tags: ['remote'], status: 'in_review' });
+  const original = await remoteRead('doc_details', { id: doc.docId });
+  await remoteCall('doc_metadata', {
+    id: doc.docId, tags: ['remote'], status: 'in_review', expectedMetadataVersion: original.doc.metadataVersion ?? 0,
+  });
   await expect(remoteCall('doc_metadata', { id: doc.docId, status: 'approved' })).rejects.toThrow(
     'A person must approve knowledge in KRNL OS',
   );
