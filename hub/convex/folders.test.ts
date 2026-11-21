@@ -3,7 +3,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
-import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
+import { depsOf, pathOf, runQuery } from '../server/engine/runtime';
 
 /** Rohit owns the workspace; Priya and Sam are members; an agent checks in with a full key. */
 async function world() {
@@ -294,12 +294,11 @@ test('restricting a folder, or filing into one, wakes the live views that showed
   const folder = await owner.mutation(api.folders.create, { projectId: res, name: 'Ops' });
   const channel = await priya.mutation(api.channels.create, { workspaceId: ws, projectId: res, folderId: folder, name: 'ops' });
   const issue = await priya.mutation(api.issues.create, { projectId: res, title: 'Rota' });
-  await sam.query(api.users.me, {});
-  const SAM = { tokenIdentifier: 'test|Sam', subject: 'Sam', issuer: 'test' };
   const wakes = async (ref: Parameters<typeof pathOf>[0], args: Record<string, unknown>, write: () => Promise<unknown>) => {
-    const root = newRoot(SAM);
-    await runQuery(root, pathOf(ref), args);
-    const deps = await depsOf(root);
+    const deps = await sam.withEngine(async (root) => {
+      await runQuery(root, pathOf(ref), args);
+      return depsOf(root);
+    });
     t.notices.length = 0;
     await write();
     return t.notices.some((n) => deps.some((d) => d.topic === n.topic && d.tables.some((x) => n.tables.includes(x))));

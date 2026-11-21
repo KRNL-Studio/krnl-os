@@ -8,7 +8,6 @@ import type { TestConvex } from 'convex-test';
 import type schema from '../convex/schema';
 import postgres from 'postgres';
 import {
-  configure,
   newRoot,
   pathOf,
   runAction,
@@ -16,6 +15,8 @@ import {
   runInlineMutation,
   runMutation,
   runQuery,
+  withEngineConfig,
+  type EngineConfig,
   type Identity,
   type Root,
 } from './engine/runtime';
@@ -25,14 +26,17 @@ import { appModules, moduleLoaders } from './modules';
 
 const URL_ = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 let sql: postgres.Sql<Record<string, never>> | null = null;
-const pending = new Set<Promise<unknown>>();
 
 export type Notice = { topic: string; tables: string[] };
 
-export type Harness = TestConvex<typeof schema> & {
+type ConvexHarness = TestConvex<typeof schema>;
+export type Harness = Omit<ConvexHarness, 'withIdentity' | 'withRequestMetadata' | 'registerComponent'> & {
   notices: Notice[];
   schema: string;
   dispose: () => Promise<void>;
+  /** Run low-level engine helpers on this fixture with a tracked request root. */
+  withEngine: <T>(run: (root: Root) => T | Promise<T>) => Promise<T>;
+  withIdentity: (identity: Parameters<ConvexHarness['withIdentity']>[0]) => Harness;
   /** The same harness as seen from one network address (ctx.client.ip), for per-client limits. */
   withClient: (ip: string | null) => Harness;
 };
@@ -41,88 +45,82 @@ export function pgTest(): Harness {
   const db = (sql ??= postgres(URL_, { max: 6, onnotice: () => {}, prepare: false }));
   const schema = `t_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const notices: Notice[] = [];
+  const active = new Set<Promise<unknown>>();
+  const pending = new Set<Promise<unknown>>();
+  const backgroundErrors: unknown[] = [];
+  const config: EngineConfig = {
+    sql: db,
+    modules: moduleLoaders(),
+    topicSecret: 'test-secret',
+    schema,
+    storage: fileStorage(db, schema, 'test-secret'),
+    notify: async (_tx, topic, tables) => {
+      notices.push({ topic, tables });
+    },
+  };
   const ready = (async () => {
     await db.unsafe(ddl(schema));
   })();
-  const activate = async () => {
+  const finish = async () => {
+    while (pending.size) await Promise.allSettled([...pending]);
+  };
+  const dispose = async () => {
     await ready;
-    configure({
-      sql: db,
-      modules: moduleLoaders(),
-      topicSecret: 'test-secret',
-      schema,
-      storage: fileStorage(db, schema, 'test-secret'),
-      notify: async (_tx, topic, tables) => {
-        notices.push({ topic, tables });
-      },
-    });
+    while (active.size || pending.size) await Promise.allSettled([...active, ...pending]);
+    await db.unsafe(`drop schema if exists ${schema} cascade`);
+    if (backgroundErrors.length) throw new AggregateError(backgroundErrors, 'Scheduled jobs failed outside their handlers');
   };
-  const track = async <T>(root: Root, run: () => Promise<T>): Promise<T> => {
-    try {
-      return await run();
-    } finally {
-      for (const p of root.background) {
-        pending.add(p);
-        void p.finally(() => pending.delete(p));
+
+  const harness = (identity: Identity | null, client?: { ip: string | null }): Harness => {
+    const withEngine: Harness['withEngine'] = async (run) => {
+      const root = newRoot(identity, client);
+      const operation = ready.then(() => withEngineConfig(config, () => run(root)));
+      active.add(operation);
+      try {
+        return await operation;
+      } finally {
+        for (const job of root.background) {
+          pending.add(job);
+          void job.then(
+            () => pending.delete(job),
+            (error: unknown) => {
+              pending.delete(job);
+              backgroundErrors.push(error);
+            },
+          );
+        }
+        active.delete(operation);
       }
-    }
+    };
+    return {
+      notices,
+      schema,
+      dispose,
+      withEngine,
+      withIdentity: (id: Partial<Identity>) =>
+        harness(
+          {
+            issuer: 'test',
+            subject: id.subject ?? 'someone',
+            ...id,
+            tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}`,
+          },
+          client,
+        ),
+      withClient: (ip: string | null) => harness(identity, { ip }),
+      query: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runQuery(root, pathOf(ref), args)),
+      mutation: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runMutation(root, pathOf(ref), args)),
+      action: (ref: any, args: Record<string, any> = {}) => withEngine((root) => runAction(root, pathOf(ref), args)),
+      run: (fn: (ctx: any) => any) => withEngine((root) => runInlineMutation(root, fn)),
+      fetch: (path: string, init?: RequestInit) => withEngine(async (root) => {
+        const router = ((await appModules.http()) as any).default;
+        const found = router.lookup(path.split('?')[0], init?.method ?? 'GET');
+        if (!found) return new Response('Not found', { status: 404 });
+        return runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init));
+      }),
+      finishInProgressScheduledFunctions: finish,
+      finishAllScheduledFunctions: finish,
+    };
   };
-  const harness = (identity: Identity | null, client?: { ip: string | null }): any => ({
-    notices,
-    schema,
-    dispose: async () => {
-      await ready;
-      while (pending.size) await Promise.allSettled([...pending]);
-      await db.unsafe(`drop schema if exists ${schema} cascade`);
-    },
-    withIdentity: (id: Partial<Identity> & { subject?: string }) =>
-      harness(
-        {
-          issuer: 'test',
-          subject: id.subject ?? 'someone',
-          ...id,
-          tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}`,
-        },
-        client,
-      ),
-    /** The same harness as seen from one network address (ctx.client.ip), for per-client limits. */
-    withClient: (ip: string | null) => harness(identity, { ip }),
-    query: async (ref: any, args: Record<string, any> = {}) => {
-      await activate();
-      const root = newRoot(identity, client);
-      return track(root, () => runQuery(root, pathOf(ref), args));
-    },
-    mutation: async (ref: any, args: Record<string, any> = {}) => {
-      await activate();
-      const root = newRoot(identity, client);
-      return track(root, () => runMutation(root, pathOf(ref), args));
-    },
-    action: async (ref: any, args: Record<string, any> = {}) => {
-      await activate();
-      const root = newRoot(identity, client);
-      return track(root, () => runAction(root, pathOf(ref), args));
-    },
-    run: async (fn: (ctx: any) => any) => {
-      await activate();
-      const root = newRoot(identity, client);
-      return track(root, () => runInlineMutation(root, fn));
-    },
-    fetch: async (path: string, init?: RequestInit) => {
-      await activate();
-      const router = ((await appModules.http()) as any).default;
-      const found = router.lookup(path.split('?')[0], init?.method ?? 'GET');
-      if (!found) return new Response('Not found', { status: 404 });
-      const root = newRoot(identity, client);
-      return track(root, () =>
-        runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init)),
-      );
-    },
-    finishInProgressScheduledFunctions: async () => {
-      while (pending.size) await Promise.allSettled([...pending]);
-    },
-    finishAllScheduledFunctions: async () => {
-      while (pending.size) await Promise.allSettled([...pending]);
-    },
-  });
-  return harness(null) as Harness;
+  return harness(null);
 }

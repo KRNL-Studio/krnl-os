@@ -59,14 +59,36 @@ test('overlapping fixtures keep reading their own schemas', async () => {
   expect(await read).toMatchObject({ _id: user._id, name: 'First' });
 });
 
+test('draining one fixture does not wait for another fixture’s jobs', async () => {
+  const first = setup();
+  const second = setup();
+  const job = Promise.withResolvers<void>();
+  await first.withIdentity(OWNER).withEngine((root) => { root.background.push(job.promise); });
+  let firstDrained = false;
+  let secondDrained = false;
+  const drainingFirst = first.finishInProgressScheduledFunctions().then(() => { firstDrained = true; });
+  const drainingSecond = second.finishInProgressScheduledFunctions().then(() => { secondDrained = true; });
+  try {
+    await expect.poll(() => secondDrained).toBe(true);
+    expect(firstDrained).toBe(false);
+  } finally {
+    job.resolve();
+    await Promise.all([drainingFirst, drainingSecond]);
+  }
+});
+
 test('a query reports the topics it read; a write announces on them, and only them', async () => {
   const { t, ws, general } = await world();
-  await t.withIdentity(OWNER).query(api.users.me, {}); // make sure this harness is the active engine
-  const root = newRoot(OWNER);
-  await runQuery(root, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
-  const deps = await depsOf(root);
-  const wsTopic = topicFor(`ws:${ws}`, `w${ws}`);
-  const channelTopic = topicFor(`id:${general}`, `w${ws}`);
+  const { deps, wsTopic, channelTopic, globalTopic, otherTopic } = await t.withIdentity(OWNER).withEngine(async (root) => {
+    await runQuery(root, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
+    return {
+      deps: await depsOf(root),
+      wsTopic: topicFor(`ws:${ws}`, `w${ws}`),
+      channelTopic: topicFor(`id:${general}`, `w${ws}`),
+      globalTopic: topicFor('global', 'g'),
+      otherTopic: topicFor('ws:someone-else', 'wsomeone-else'),
+    };
+  });
   // The channel's messages are read on the channel's own topic; its membership on the workspace's.
   expect(deps.find((d) => d.topic === channelTopic)?.tables).toContain('messages');
   expect(deps.find((d) => d.topic === wsTopic)?.tables ?? []).not.toContain('messages');
@@ -75,15 +97,16 @@ test('a query reports the topics it read; a write announces on them, and only th
   expect(t.notices.find((n) => n.topic === channelTopic)?.tables).toContain('messages');
   expect(t.notices.find((n) => n.topic === wsTopic)?.tables).toContain('messages');
   // The global topic, open to everyone signed in, hears nothing of a write in a workspace.
-  expect(t.notices.some((n) => n.topic === topicFor('global', 'g'))).toBe(false);
+  expect(t.notices.some((n) => n.topic === globalTopic)).toBe(false);
   // Nothing is announced for another workspace.
-  expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else', 'wsomeone-else'))).toBe(false);
+  expect(t.notices.some((n) => n.topic === otherTopic)).toBe(false);
   // A post in another channel leaves this channel's readers alone.
   const other = await t.withIdentity(OWNER).mutation(api.channels.create, { workspaceId: ws, name: 'design' });
+  const otherChannelTopic = await t.withEngine(() => topicFor(`id:${other}`, `w${ws}`));
   t.notices.length = 0;
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: other, body: 'elsewhere' });
   expect(t.notices.some((n) => n.topic === channelTopic && n.tables.includes('messages'))).toBe(false);
-  expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`, `w${ws}`))?.tables).toContain('messages');
+  expect(t.notices.find((n) => n.topic === otherChannelTopic)?.tables).toContain('messages');
 });
 
 test('a read that finds nothing under a user’s own document listens on that user’s topic, not the global one', async () => {
@@ -92,11 +115,12 @@ test('a read that finds nothing under a user’s own document listens on that us
   const sessionId = await t.run(async (ctx) =>
     ctx.db.insert('historySessions', { userId, source: 'claude', sourceId: 's1', title: 'Empty', project: 'atlas', startedAt: 1, endedAt: 1, messageCount: 0 }),
   );
-  const root = newRoot(OWNER);
-  await runQuery(root, pathOf(api.history.messages), { sessionId, from: 0 });
-  const deps = await depsOf(root);
-  expect(deps.find((d) => d.topic === topicFor('global', 'g'))).toBeUndefined();
-  expect(deps.find((d) => d.topic === topicFor(`u:${userId}`, `u${userId}`))?.tables).toEqual(expect.arrayContaining(['historyItems', 'historyMessages']));
+  await t.withIdentity(OWNER).withEngine(async (root) => {
+    await runQuery(root, pathOf(api.history.messages), { sessionId, from: 0 });
+    const deps = await depsOf(root);
+    expect(deps.find((d) => d.topic === topicFor('global', 'g'))).toBeUndefined();
+    expect(deps.find((d) => d.topic === topicFor(`u:${userId}`, `u${userId}`))?.tables).toEqual(expect.arrayContaining(['historyItems', 'historyMessages']));
+  });
 });
 
 test('topics are handed out only to members of the workspace they belong to', async () => {
@@ -104,29 +128,31 @@ test('topics are handed out only to members of the workspace they belong to', as
   const docId = await owner.mutation(api.docs.create, { workspaceId: ws, title: 'Private plan' });
   await signIn(t, 'Outsider');
   const OUTSIDER = { tokenIdentifier: 'test|Outsider', subject: 'Outsider', issuer: 'test' };
-  const wsTopic = topicFor(`ws:${ws}`, `w${ws}`);
-  const channelTopic = topicFor(`id:${general}`, `w${ws}`);
+  await t.withEngine(async () => {
+    const wsTopic = topicFor(`ws:${ws}`, `w${ws}`);
+    const channelTopic = topicFor(`id:${general}`, `w${ws}`);
 
-  const asOwner = newRoot(OWNER);
-  await runQuery(asOwner, pathOf(api.docs.get), { docId });
-  await runQuery(asOwner, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } });
-  const ownerTopics = (await authorizedDepsOf(asOwner)).map((d) => d.topic);
-  expect(ownerTopics).toContain(wsTopic);
-  expect(ownerTopics).toContain(channelTopic);
+    const asOwner = newRoot(OWNER);
+    await runQuery(asOwner, pathOf(api.docs.get), { docId });
+    await runQuery(asOwner, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } });
+    const ownerTopics = (await authorizedDepsOf(asOwner)).map((d) => d.topic);
+    expect(ownerTopics).toContain(wsTopic);
+    expect(ownerTopics).toContain(channelTopic);
 
-  // The outsider's reads still touch the workspace and the channel, but learn neither topic.
-  const asOutsider = newRoot(OUTSIDER);
-  expect(await runQuery(asOutsider, pathOf(api.docs.get), { docId })).toBeNull();
-  await runQuery(asOutsider, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } }).catch(() => null);
-  expect((await depsOf(asOutsider)).map((d) => d.topic)).toContain(wsTopic);
-  const outsiderTopics = (await authorizedDepsOf(asOutsider)).map((d) => d.topic);
-  expect(outsiderTopics).not.toContain(wsTopic);
-  expect(outsiderTopics).not.toContain(channelTopic);
+    // The outsider's reads still touch the workspace and the channel, but learn neither topic.
+    const asOutsider = newRoot(OUTSIDER);
+    expect(await runQuery(asOutsider, pathOf(api.docs.get), { docId })).toBeNull();
+    await runQuery(asOutsider, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } }).catch(() => null);
+    expect((await depsOf(asOutsider)).map((d) => d.topic)).toContain(wsTopic);
+    const outsiderTopics = (await authorizedDepsOf(asOutsider)).map((d) => d.topic);
+    expect(outsiderTopics).not.toContain(wsTopic);
+    expect(outsiderTopics).not.toContain(channelTopic);
 
-  // Signed out: nothing.
-  const anonymous = newRoot(null);
-  await runQuery(anonymous, pathOf(api.docs.get), { docId });
-  expect(await authorizedDepsOf(anonymous)).toEqual([]);
+    // Signed out: nothing.
+    const anonymous = newRoot(null);
+    await runQuery(anonymous, pathOf(api.docs.get), { docId });
+    expect(await authorizedDepsOf(anonymous)).toEqual([]);
+  });
 });
 
 test('pages cover every message once, and a pinned page keeps its end as new ones arrive', async () => {

@@ -5,7 +5,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { convexToJson, jsonToConvex } from 'convex/values';
 import { api } from '../convex/_generated/api';
 import { ConvexReactClient, nameOf } from '../src/backend/client';
-import { depsOf, newRoot, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
+import { depsOf, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
 import { setup, signIn } from './setup';
 
 // Each channel's status listener, so a test decides when a subscription becomes live.
@@ -42,7 +42,6 @@ async function world({ receipts = false } = {}) {
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'ROG Coordination' });
-  const identity = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
   const requests: string[] = [];
   // The server, as /api/rpc runs it: every call in its own root.
   const serve = async (_url: unknown, init: any) => {
@@ -50,11 +49,12 @@ async function world({ receipts = false } = {}) {
     const results = [];
     for (const call of calls) {
       requests.push(call.path);
-      const root = newRoot(identity);
-      const args = jsonToConvex(call.args) as Record<string, any>;
-      const receipt = receipts && call.opId ? { owner: identity.tokenIdentifier, opId: call.opId as string } : undefined;
-      const value = call.kind === 'query' ? await runQuery(root, pathOf(call.path), args) : await runMutation(root, pathOf(call.path), args, undefined, receipt);
-      results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
+      await owner.withEngine(async (root) => {
+        const args = jsonToConvex(call.args) as Record<string, any>;
+        const receipt = receipts && call.opId ? { owner: root.identity!.tokenIdentifier, opId: call.opId as string } : undefined;
+        const value = call.kind === 'query' ? await runQuery(root, pathOf(call.path), args) : await runMutation(root, pathOf(call.path), args, undefined, receipt);
+        results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
+      });
     }
     return Response.json(receipts ? { results, receipts: true } : { results });
   };

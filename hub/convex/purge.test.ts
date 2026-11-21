@@ -134,7 +134,7 @@ async function world() {
         `insert into ${schema}.files (id, content, content_type, size) values ($1, $2, 'image/png', $3)`,
         [key, Buffer.from(bytes), bytes.length],
       );
-    const id = await recordUpload({
+    const id = await t.withEngine(() => recordUpload({
       path,
       store,
       key,
@@ -143,7 +143,7 @@ async function world() {
       size: bytes.length,
       sha256: createHash('sha256').update(bytes).digest('base64'),
       contentType: 'image/png',
-    });
+    }));
     files.set(id, { store, key });
     tag(id, tags);
     return id as Id<'_storage'>;
@@ -1307,7 +1307,7 @@ describe('the walk', () => {
         `insert into ${t.schema}.files (id, content, content_type, size) values ($1, 'x', 'image/png', 1)`,
         [key],
       );
-      const storageId = await recordUpload({
+      const storageId = await t.withEngine(() => recordUpload({
         path: key,
         store: 'postgres',
         key,
@@ -1316,7 +1316,7 @@ describe('the walk', () => {
         size: 1,
         sha256: 'x',
         contentType: 'image/png',
-      });
+      }));
       await t.run((ctx) =>
         ctx.db.insert('docMedia', {
           workspaceId,

@@ -372,7 +372,7 @@ test('attachment mapping requires exclusive ownership by the current target and 
   const target = await restore({ document: source, mode: 'copy', phase: 'content', ...scope });
   expect((await read(target.documentId)).doc.archived).toBe(false);
   const other = await create('Other page');
-  const storageId = await recordUpload({ path: 'restored-image', store: 'postgres', key: 'restored-image', workspaceId, owner: 'unused-owner', size: 3, contentType: 'image/png', sha256: 'abc' });
+  const storageId = await t.withEngine(() => recordUpload({ path: 'restored-image', store: 'postgres', key: 'restored-image', workspaceId, owner: 'unused-owner', size: 3, contentType: 'image/png', sha256: 'abc' }));
   const member = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member
     ._id;
   const mediaId = await t.run((ctx) =>

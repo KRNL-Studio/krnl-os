@@ -45,7 +45,7 @@ async function world() {
   const shot = (owner: Id<'members'>, contentType = 'image/png', target: string = siteId) => {
     const path = `test-${Math.random().toString(36).slice(2)}`;
     const bytes = `fake ${contentType} ${path}`;
-    return recordUpload({ path, store: 'postgres', key: path, workspaceId: ws, owner, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType, grant: { target, owner, workspace: ws } });
+    return t.withEngine(() => recordUpload({ path, store: 'postgres', key: path, workspaceId: ws, owner, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType, grant: { target, owner, workspace: ws } }));
   };
   return { t, owner, ws, res, priya, sam, client, ids, siteId, call, shot };
 }

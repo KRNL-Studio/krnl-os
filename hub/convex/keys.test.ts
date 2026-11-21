@@ -57,10 +57,9 @@ test('pairing is also held to a global ceiling across addresses', async () => {
 test('globally refused addresses create no buckets and expired rows are removed in batches', async () => {
   frozenClock();
   const t = setup();
-  const { newRoot, runStorageMutation } = await import('../server/engine/runtime');
+  const { runStorageMutation } = await import('../server/engine/runtime');
   const guess = { code: 'ZZZZZZZZZZZZZZ', device: 'attacker', found: [] };
-  await t.run(async () => {});
-  const buckets = (seed = false) => runStorageMutation(newRoot(null), async (_ctx, tx) => {
+  const buckets = (seed = false) => t.withEngine((root) => runStorageMutation(root, async (_ctx, tx) => {
     if (seed) await tx.unsafe(`insert into ${t.schema}.documents (id, tbl, creation_time, doc)
       select 'old-pairing-' || i, 'rateLimiter/rateLimits', 1,
         jsonb_build_object('name','redeemPairing','key','old-' || i,'shard',0,'value',0,'ts',0)
@@ -68,7 +67,7 @@ test('globally refused addresses create no buckets and expired rows are removed 
     const [row] = await tx.unsafe(`select count(*)::int as n from ${t.schema}.documents
       where tbl = 'rateLimiter/rateLimits' and doc->>'name' = 'redeemPairing'`);
     return row.n;
-  });
+  }));
   await buckets(true);
   const attempt = (i: number) => t.withClient(`198.51.100.${i}`).mutation(internal.keys.redeemPairing, guess);
   expect(await attempt(0)).toMatchObject({ error: expect.stringContaining('expired') });

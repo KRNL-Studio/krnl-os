@@ -816,11 +816,12 @@ test('the purge sweep recovers a hidden database and fences duplicate logs and s
     return { older, earlier, current, stale, failed };
   });
   await t.run((ctx) => ctx.scheduler.cancel(failed));
-  const { newRoot, pathOf, runMutation } = await import('../server/engine/runtime');
+  const { pathOf, runMutation } = await import('../server/engine/runtime');
   for (const [deletionId, scheduledFunctionId] of [[older, earlier], [current, stale]] as const) {
-    const predecessor = newRoot(null);
-    predecessor.scheduledFunctionId = scheduledFunctionId;
-    expect(await runMutation(predecessor, pathOf(internal.deletions.step), { deletionId }))
+    expect(await t.withEngine((predecessor) => {
+      predecessor.scheduledFunctionId = scheduledFunctionId;
+      return runMutation(predecessor, pathOf(internal.deletions.step), { deletionId });
+    }))
       .toMatchObject({ removed: { rows: 0, files: 0, bytes: 0 } });
   }
   expect(await gone('databases', database)).toBe(false);

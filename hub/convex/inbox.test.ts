@@ -306,11 +306,11 @@ test('the scheduled wake ends the snooze for the item, so an open page hears abo
   const row = (id: Id<'notifications'>) => w.t.run((ctx) => ctx.db.get('notifications', id));
 
   // Not due yet: nothing changes.
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect((await row(first))!.snoozedUntil).toBe(until);
 
   vi.setSystemTime(until + 1);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   const woken = (await row(first))!;
   expect(woken.snoozedUntil).toBeUndefined();
   expect(woken.returnedAt).toBe(until);

@@ -67,28 +67,24 @@ export type EngineConfig = {
 };
 
 let config: EngineConfig | null = null;
-/** The notify that reaches listeners. */
-let deliver: NonNullable<EngineConfig['notify']> = defaultNotify;
-/** Notices waiting for their transaction to commit, by transaction. */
-const queued = new WeakMap<object, [string, string[]][]>();
+const engineScope = new AsyncLocalStorage<EngineConfig>();
+
 export function configure(c: EngineConfig) {
-  deliver = c.notify ?? defaultNotify;
-  // A mutation hands over its notices inside its transaction (mutate). They are only queued there
-  // and sent once it has committed (announce): a retried attempt sends nothing, the transaction
-  // writes nothing to Realtime, and a failed notice cannot undo a change already made.
-  config = {
-    ...c,
-    notify: async (tx, topic, tables) => {
-      let list = queued.get(tx);
-      if (!list) queued.set(tx, (list = []));
-      list.push([topic, tables]);
-    },
-  };
+  config = c;
   installGlobal();
 }
+
+/** Start a fixture request without inheriting an outer request's transaction. Nested calls and jobs
+ *  inherit the fixture configuration. */
+export function withEngineConfig<T>(c: EngineConfig, run: () => T): T {
+  installGlobal();
+  return engineScope.run(c, () => als.exit(run));
+}
+
 const cfg = () => {
-  if (!config) throw new Error('Engine not configured');
-  return config;
+  const active = engineScope.getStore() ?? config;
+  if (!active) throw new Error('Engine not configured');
+  return active;
 };
 /** The Postgres schema the engine is configured with. */
 export const engineSchema = () => cfg().schema ?? 'atlas';
@@ -461,17 +457,16 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   await tx.unsafe(`select atlas_private.announce_private($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
-/** Send the notices a mutation queued in its transaction (see configure), now that it has
+/** Send the notices a mutation collected in its transaction, now that it has
  *  committed. A notice that fails is logged: the change itself has already been made.
  *  Sending one is a write (realtime.send inserts into realtime.messages), so it begins `read write` like every other
  *  write: on a pooled connection left read only, realtime.send only warns, and every notice was lost unseen. */
-async function announce(tx: Tx | null) {
-  const notices = tx && queued.get(tx);
-  if (!notices) return;
-  queued.delete(tx);
+async function announce(notices: { topic: string; tables: string[] }[]) {
+  if (!notices.length) return;
+  const deliver = cfg().notify ?? defaultNotify;
   try {
     await transact(WRITE, async (out) => {
-      for (const [topic, tables] of notices) await deliver(out, topic, tables);
+      for (const { topic, tables } of notices) await deliver(out, topic, tables);
     });
   } catch (err) {
     console.error('[engine] change notices failed after commit', err);
@@ -1161,6 +1156,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
   for (let attempt = 1; ; attempt++) {
     let e: Exec | null = null;
     let replayed: [string, string[]][] | null = null;
+    let notices: Awaited<ReturnType<typeof topicsOf>> = [];
     let committing = false;
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
@@ -1183,8 +1179,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
-        const notify = cfg().notify ?? defaultNotify;
-        for (const { topic, tables } of await topicsOf(e.writes, tx, root.topicHomes)) await notify(tx, topic, tables);
+        notices = await topicsOf(e.writes, tx, root.topicHomes);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
           // A copy of this write that commits first makes Postgres fail this insert with a conflict
@@ -1202,7 +1197,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       const done = e as Exec | null;
       if (done) {
         done.rollback = undefined;
-        await announce(done.tx);
+        await announce(notices);
         // Evidence for docs/contention.md: how often mutations collide in production.
         if (attempt >= 4) console.warn(`[engine] mutation in ${component || 'app'} committed after ${attempt} attempts`);
         for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);
