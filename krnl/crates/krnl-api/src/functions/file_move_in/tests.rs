@@ -592,8 +592,8 @@ fn a_board_image_added_again_after_the_import_is_dropped_as_add_media_drops_it()
     assert!(fx.files[1..].iter().all(|file| stored(&fx, file).is_some()));
 }
 
-#[tokio::test]
-async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
+#[test]
+fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     let fx = fixture();
     let file = &fx.files[1];
     let second = new_id(Table::IssueMedia);
@@ -613,9 +613,10 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     for _ in 0..5 {
         crate::scheduler::run_due(&fx.w.app, now_ms() + 60_000.0).unwrap();
     }
-    assert!(!here(Table::IssueMedia, &second) && stored(&fx, file).is_some());
-    let read = fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file}));
-    assert_eq!(get(&fx.w.app, read["url"].as_str().unwrap(), None).await, (StatusCode::OK, fx.bytes[1].clone()));
+    assert!(!here(Table::IssueMedia, &second) && here(Table::DocMedia, first));
+    // TS: filesAccess.ts and lib/purge.ts. Losing a claim cannot grant read access.
+    assert_eq!(stored(&fx, file).unwrap()["ambiguousClaims"], true);
+    assert!(fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file})).is_null());
 
     // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:272). The
     // exported claim was taken off the page in the list before; here it is shown in the list again.
