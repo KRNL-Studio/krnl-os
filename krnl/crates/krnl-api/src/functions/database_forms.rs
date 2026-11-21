@@ -99,11 +99,14 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &a.database_id, false)?;
+    let hidden =
+        super::database_relations::restricted_relations(ctx, r, &me, super::database_computed::properties(&database))?;
     // Today's answers each row whole. The token's hash is the link's lookup key, so it stays in the core.
     let rows: Vec<Doc> = list_forms_for(ctx, r, &me, &a.database_id)?
         .into_iter()
         .map(|mut f| {
             f.remove("tokenHash");
+            super::database_relations::redact_relation_values(&mut f, "defaults", &hidden);
             f
         })
         .collect();

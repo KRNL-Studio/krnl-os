@@ -1132,8 +1132,36 @@ fn revoked_target_access_shows_a_count_picker_fails_closed_and_foreign_ids_roll_
     w.patch(Table::Databases, &l.b, json!({ "projectId": project, "folderId": folder }));
     let row = w.ok(&guest, "databases:row", json!({ "databaseId": l.d.db, "rowId": source }));
     assert_eq!(row["relations"]["company"], json!({ "rows": [], "hidden": 2, "available": false }));
+    assert!(row["values"].get("company").is_none());
+    let view = w.ok(
+        &guest,
+        "databases:view",
+        json!({"databaseId": l.d.db, "request":{"sorts":[{"propertyId":"company","direction":"asc"}]}}),
+    );
+    assert_eq!(view["rows"][0]["relations"]["company"], row["relations"]["company"]);
+    let history = w.ok(&guest, "databases:history", json!({"databaseId":l.d.db,"rowId":source}));
+    let archive = w.ok(&guest, "databaseExport:archivePage", json!({"databaseId":l.d.db}));
+    for id in &l.targets {
+        let id = id.as_str().unwrap();
+        assert!(!view.to_string().contains(id));
+        assert!(!history.to_string().contains(id));
+        assert!(!archive.to_string().contains(id));
+    }
+    let db = w.ok(&guest, "databases:get", json!({"databaseId":l.d.db}));
+    let company = db["database"]["properties"].as_array().unwrap().iter().find(|p| p["id"] == "company").unwrap();
+    assert_eq!(company["name"], "Restricted relation");
+    assert_eq!(l.d.row(&source)["values"]["company"], json!(l.targets));
     w.refused(&guest, "databaseRelations:pick", json!({ "databaseId": l.b }));
     l.d.refused("databases:rowsAdd", json!({ "rows": [{ "title": "Invalid", "company": [source] }] }));
+    let paired = l.paired();
+    w.patch(Table::Databases, &l.b, json!({ "projectId": null, "folderId": null }));
+    w.patch(Table::Databases, &l.d.db, json!({ "projectId": project, "folderId": folder }));
+    let reciprocal = w.ok(&guest, "databases:get", json!({"databaseId":l.b}));
+    let property = reciprocal["database"]["properties"].as_array().unwrap().iter().find(|p| p["id"] == paired).unwrap();
+    assert_eq!(property["name"], "Restricted relation");
+    let paired_row = w.ok(&guest, "databases:row", json!({"databaseId":l.b,"rowId":l.targets[0]}));
+    assert_eq!(paired_row["relations"][paired], json!({"rows":[],"hidden":1,"available":false}));
+    assert!(!paired_row.to_string().contains(source.as_str().unwrap()));
 }
 
 #[test]

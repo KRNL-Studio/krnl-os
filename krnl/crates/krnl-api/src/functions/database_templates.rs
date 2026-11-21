@@ -296,7 +296,12 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &a.database_id, false)?;
-    let rows = list_templates_for(ctx, r, &me, &a.database_id)?;
+    let hidden =
+        super::database_relations::restricted_relations(ctx, r, &me, super::database_computed::properties(&database))?;
+    let mut rows = list_templates_for(ctx, r, &me, &a.database_id)?;
+    for row in &mut rows {
+        super::database_relations::redact_relation_values(row, "values", &hidden);
+    }
     check(&viewer_for(&me), fields(database), &in_workspace)
         .map(|d| d.map(|_| json!(rows)))
         .ok_or_else(|| AppError::app("not_found", "No such database"))

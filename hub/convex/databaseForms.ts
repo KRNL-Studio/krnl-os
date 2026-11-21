@@ -43,7 +43,12 @@ export async function listFormsFor(ctx: QueryCtx | MutationCtx, me: Doc<'members
 export const list = query({
   args: { databaseId: v.id('databases') },
   returns: v.any(),
-  handler: async (ctx, a) => listFormsFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const { restrictedRelations, visibleRelationValues } = await import('./lib/databaseRelations');
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    return (await listFormsFor(ctx, me, a.databaseId)).map((f) => ({ ...f, defaults: visibleRelationValues(f.defaults, hidden) }));
+  },
 });
 export const save = mutation({
   args: {

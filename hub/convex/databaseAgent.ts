@@ -26,7 +26,7 @@ import {
   appendFilesFor,
 } from './databases';
 import { computedReferences, prepareLocalComputed } from './lib/databaseComputed';
-import { resolveRelations } from './lib/databaseRelations';
+import { relationProperties, resolveRelations, restrictedRelations, visibleRelationQuery, visibleRelationValues } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
 import { databaseDescendants, databaseRowsFor } from '../server/engine/runtime';
 import {
@@ -46,6 +46,10 @@ import { markdownToBlocks } from './lib/blocknote';
 import { commitPreparedDocument, liveDocument, settleEdits } from './prosemirror';
 
 type Ctx = QueryCtx | MutationCtx;
+async function currentProperties(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>) {
+  const { properties } = (await ctx.db.get('databases', id))!;
+  return relationProperties(properties, await restrictedRelations(ctx, me, properties));
+}
 type Args = Record<string, unknown>;
 const text = (value: unknown, label: string) =>
   typeof value === 'string' && value.length <= 200 ? value : fail('bad_request', `${label} must be text`);
@@ -525,13 +529,14 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
     const { listTemplatesFor } = await import('./databaseTemplates');
+    const hidden = await restrictedRelations(ctx, me, database.properties);
     const named = (id: string) => database.properties.find((p) => p.id === id)?.name ?? id;
     return (await listTemplatesFor(ctx, me, database._id)).map((t) => ({
       id: t._id,
       name: t.name,
       default: database.defaultTemplateId === t._id,
       pageId: t.pageId,
-      presets: Object.fromEntries(Object.entries((t.values ?? {}) as Values).map(([id, value]) => [named(id), value])),
+      presets: Object.fromEntries(Object.entries(visibleRelationValues((t.values ?? {}) as Values, hidden)).map(([id, value]) => [named(id), value])),
     }));
   }
   if (['db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action)) {
@@ -572,7 +577,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_forms') {
     const { listFormsFor } = await import('./databaseForms');
-    return (await listFormsFor(ctx, me, database._id)).map((f) => formShown(database, f));
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    return (await listFormsFor(ctx, me, database._id)).map((f) => formShown(database, { ...f, defaults: visibleRelationValues(f.defaults, hidden) }));
   }
   if (action === 'db_form_save' || action === 'db_form_delete') {
     const forms = await import('./databaseForms');
@@ -615,15 +621,17 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_schema') {
     const views = await viewsOf(ctx, database._id);
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    const properties = relationProperties(database.properties, hidden);
     return {
       id: database._id,
       name: database.name,
-      properties: database.properties,
+      properties,
       rowCount: database.rowCount,
-      views: views.filter((view) => visibleView(view, me)).map(viewShown),
+      views: views.filter((view) => visibleView(view, me)).map((view) => viewShown({ ...view, config: visibleRelationQuery(view.config, hidden) })),
       // A type change part way through: db_property_convert carries it on, or db_property_convert_cancel stops it.
       conversion: database.conversion && {
-        property: database.properties.find((p) => p.id === database.conversion!.propertyId)?.name,
+        property: properties.find((p) => p.id === database.conversion!.propertyId)?.name,
         type: database.conversion.target.type,
         batch_id: database.conversion.batchId,
         cursor: database.conversion.cursor,
@@ -631,7 +639,9 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   if (action === 'db_query') {
-    const request = requestFor(database.properties, a, members);
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    const properties = relationProperties(database.properties, hidden);
+    const request = visibleRelationQuery(requestFor(properties, a, members), hidden);
     // A formula or rollup is filtered, sorted, grouped or totalled on in SQL, so its values are stored first, as
     // the app's prepareView does. That writes, so it runs only when asked for, on the write path.
     if (a.prepare !== undefined && yesNo(a.prepare, 'prepare')) await prepareLocalComputed(ctx, me, database, request);
@@ -653,27 +663,27 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       ...result,
       aggregates: Object.fromEntries(
         Object.entries(result.aggregates).map(([id, value]) => [
-          database.properties.find((p) => p.id === id)!.name,
+          properties.find((p) => p.id === id)!.name,
           value,
         ]),
       ),
       // Groups read like the rows do: an option by its label, never its id (o2).
       groups: result.groups.map((group) => ({
         ...group,
-        value: shown(database.properties.find((p) => p.id === request.groupBy), group.value),
+        value: shown(properties.find((p) => p.id === request.groupBy), group.value),
       })),
       rows: result.rows.map((row) => ({
         id: row._id,
-        values: Object.fromEntries(database.properties.map((p: Property) => [p.name, shown(p, row.values[p.id])])),
+        values: Object.fromEntries(properties.filter((p) => !hidden.has(p.id)).map((p: Property) => [p.name, shown(p, row.values[p.id])])),
         relations: Object.fromEntries(
           Object.entries(row.relations ?? {}).map(([id, value]) => [
-            database.properties.find((p) => p.id === id)!.name,
+            properties.find((p) => p.id === id)!.name,
             value,
           ]),
         ),
         errors: Object.fromEntries(
           Object.entries(row.computedErrors ?? {}).map(([id, value]) => [
-            database.properties.find((p) => p.id === id)!.name,
+            properties.find((p) => p.id === id)!.name,
             value,
           ]),
         ),
@@ -820,7 +830,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       } else next = all.map((p) => (p.id === target.id ? changedProperty(p, a) : p));
     }
     await propertiesFor(ctx, me, database._id, next);
-    return (await ctx.db.get('databases', database._id))!.properties;
+    return currentProperties(ctx, me, database._id);
   }
   if (action === 'db_properties_update') {
     // Every change is read against the properties as they are now, and saved in one step: two can swap names, which
@@ -836,12 +846,12 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       next.set(target.id, changedProperty(target, change));
     }
     await propertiesFor(ctx, me, database._id, all.map((p) => next.get(p.id)!));
-    return (await ctx.db.get('databases', database._id))!.properties;
+    return currentProperties(ctx, me, database._id);
   }
   if (action === 'db_property_add') {
     const property = propertyInput(a.property);
     await propertiesFor(ctx, me, database._id, [...database.properties, property]);
-    return (await ctx.db.get('databases', database._id))!.properties.find((p) => p.id === property.id)!;
+    return (await currentProperties(ctx, me, database._id)).find((p) => p.id === property.id)!;
   }
   if (action === 'db_row_page') {
     const rowId = ctx.db.normalizeId('databaseRows', text(a.row, 'Row'));

@@ -49,6 +49,7 @@ import {
   relationRows,
   removeRelations,
   resolveRelationFilters,
+  relationProperties, restrictedRelations, visibleRelationQuery,
 } from './lib/databaseRelations';
 import {
   computeRows,
@@ -104,7 +105,8 @@ export async function listFor(ctx: Ctx, me: Doc<'members'>, projectId?: Id<'proj
     .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId))
     .take(1000);
   const out = [];
-  for (const database of rows) if (!database.archived && (await ac.can(database, 'docs', 'view'))) out.push(database);
+  for (const database of rows) if (!database.archived && (await ac.can(database, 'docs', 'view')))
+    out.push({ ...database, properties: relationProperties(database.properties, await restrictedRelations(ctx, me, database.properties)) });
   return out;
 }
 export const list = query({
@@ -173,10 +175,11 @@ export const get = query({
     const { me, database } = await signed(ctx, a.databaseId);
     const perms = await access(ctx, me).at(database);
     const views = await viewsOf(ctx, a.databaseId);
+    const hidden = await restrictedRelations(ctx, me, database.properties);
     return {
-      database,
+      database: { ...database, properties: relationProperties(database.properties, hidden) },
       memberId: me._id,
-      views: views.filter((view) => visibleView(view, me)).sort((a, b) => a.order - b.order),
+      views: views.filter((view) => visibleView(view, me)).sort((a, b) => a.order - b.order).map((view) => ({ ...view, config: visibleRelationQuery(view.config, hidden) })),
       canEdit: atLeast(perms.docs, 'edit'),
       canComment: atLeast(perms.docs, 'comment'),
     };
@@ -185,6 +188,7 @@ export const get = query({
 export async function queryFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'databases'>, request: ViewRequest) {
   const database = await databaseFor(ctx, me, databaseId);
   validateConfig(database.properties, request);
+  request = visibleRelationQuery(request, await restrictedRelations(ctx, me, database.properties));
   if (request.filters)
     request = { ...request, filters: await resolveRelationFilters(ctx, me, database.properties, request.filters) };
   await assertComputedVisible(ctx, me, database, computedReferences(database.properties, request));
@@ -839,6 +843,13 @@ export async function propertiesFor(
   properties: Property[],
 ) {
   const database = await databaseFor(ctx, me, databaseId, 'edit');
+  const hidden = await restrictedRelations(ctx, me, database.properties);
+  const shown = relationProperties(database.properties, hidden);
+  properties = properties.map((p) => {
+    const old = hidden.has(p.id) && database.properties.find((prop) => prop.id === p.id);
+    if (!old || p.type !== 'relation' || p.settings?.relation?.databaseId !== '') return p;
+    return { ...p, name: p.name === shown.find((prop) => prop.id === p.id)?.name ? old.name : p.name, settings: { ...p.settings, relation: old.settings?.relation } };
+  });
   validateProperties(properties, database.properties);
   if (
     database.properties.some((p) => p.type === 'title' && !properties.some((n) => n.id === p.id && n.type === 'title'))
@@ -1090,7 +1101,8 @@ export const history = query({
   args: { databaseId: v.id('databases'), rowId: v.id('databaseRows'), cursor: v.optional(v.string()) },
   returns: v.any(),
   handler: async (ctx, a) => {
-    await signed(ctx, a.databaseId);
+    const { me, database } = await signed(ctx, a.databaseId);
+    const hidden = await restrictedRelations(ctx, me, database.properties);
     const row = await ctx.db.get('databaseRows', a.rowId);
     if (!row || row.databaseId !== a.databaseId) fail('not_found', 'No such row');
     const page = await ctx.db
@@ -1130,6 +1142,7 @@ export const history = query({
       page: await Promise.all(
         page.page.map(async (c) => ({
           ...c,
+          ...(hidden.has(c.propertyId) ? { before: null, after: null } : {}),
           author: (await ctx.db.get('members', c.by))?.name ?? 'Someone',
           batchRows: Math.max(1, batches.get(c.batchId)?.rows ?? 1),
           batchMore: batches.get(c.batchId)?.more ?? false,

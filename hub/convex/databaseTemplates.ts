@@ -161,7 +161,12 @@ async function signed(ctx: Ctx, databaseId: Id<'databases'>, edit = false) {
 export const list = query({
   args: { databaseId: v.id('databases') },
   returns: v.any(),
-  handler: async (ctx, a) => listTemplatesFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const { restrictedRelations, visibleRelationValues } = await import('./lib/databaseRelations');
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    return (await listTemplatesFor(ctx, me, a.databaseId)).map((t) => ({ ...t, values: visibleRelationValues(t.values, hidden) }));
+  },
 });
 export const save = mutation({
   args: {

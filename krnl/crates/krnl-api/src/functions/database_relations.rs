@@ -2,7 +2,7 @@
 //! the edges that find a row's incoming links, and the labels a page shows. Called once the database's ACL is
 //! checked. TS: hub/convex/lib/databaseRelations.ts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Read, Write};
@@ -22,7 +22,7 @@ use super::database_values::{clean_config, validate_properties};
 use super::databases::database_for;
 use super::js::{js_number, js_slice, truthy};
 use super::{now_ms, str_of, Functions, Run};
-use crate::access::{access, in_workspace, require_member, viewer_for, Level};
+use crate::access::{access, in_workspace, live_project, require_member, viewer_for, Level};
 use crate::rpc::{Ctx, Reply};
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_store::Order;
@@ -56,11 +56,89 @@ fn target_for(ctx: &Ctx, r: &Read, me: &Doc, p: &Value, edit: bool) -> AppResult
         Some(t)
             if !truthy(t.get("archived"))
                 && field(&t, "workspaceId") == me.get("workspaceId").unwrap_or(&Value::Null)
+                && match t.get("projectId").and_then(Value::as_str) {
+                    Some(id) => live_project(r, id)?.is_some(),
+                    None => true,
+                }
                 && can(&a, &t, if edit { Level::Edit } else { Level::View })? =>
         {
             Ok(t)
         }
         _ => Err(fail("forbidden", "Relation database unavailable")),
+    }
+}
+
+// TS: hub/convex/lib/databaseRelations.ts:27-60 (restrictedRelations, relationProperties, visibleRelationQuery)
+pub(super) fn restricted_relations(ctx: &Ctx, r: &Read, me: &Doc, properties: &[Value]) -> AppResult<HashSet<String>> {
+    let mut hidden = HashSet::new();
+    for p in properties.iter().filter(|p| field(p, "type") == "relation") {
+        if swallow(target_for(ctx, r, me, p, false))?.is_err() {
+            hidden.insert(js_string(Some(field(p, "id"))));
+        }
+    }
+    Ok(hidden)
+}
+
+pub(super) fn relation_properties(properties: &[Value], hidden: &HashSet<String>) -> Vec<Value> {
+    let names: HashSet<_> = properties
+        .iter()
+        .filter(|p| !hidden.contains(field(p, "id").as_str().unwrap_or_default()))
+        .filter_map(|p| field(p, "name").as_str())
+        .map(str::to_lowercase)
+        .collect();
+    let mut number = 1;
+    properties
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            if hidden.contains(field(&p, "id").as_str().unwrap_or_default()) {
+                let name = loop {
+                    let name = if number == 1 {
+                        "Restricted relation".into()
+                    } else {
+                        format!("Restricted relation {number}")
+                    };
+                    number += 1;
+                    if !names.contains(&name.to_lowercase()) {
+                        break name;
+                    }
+                };
+                p["name"] = json!(name);
+                p["settings"]["relation"] = json!({"databaseId":""});
+            }
+            p
+        })
+        .collect()
+}
+
+pub(super) fn visible_relation_query(mut config: Value, hidden: &HashSet<String>) -> Value {
+    if hidden.is_empty() {
+        return config;
+    }
+    fn hidden_filter(mut f: Value, hidden: &HashSet<String>) -> Option<Value> {
+        if let Some(children) = f.get_mut("filters").and_then(Value::as_array_mut) {
+            *children = std::mem::take(children).into_iter().filter_map(|child| hidden_filter(child, hidden)).collect();
+            return (!children.is_empty()).then_some(f);
+        }
+        (!hidden.contains(field(&f, "propertyId").as_str().unwrap_or_default())).then_some(f)
+    }
+    if let Some(out) = config.as_object_mut() {
+        if let Some(filtered) = out.remove("filters").and_then(|f| hidden_filter(f, hidden)) {
+            out.insert("filters".into(), filtered);
+        }
+        if let Some(sorts) = out.get_mut("sorts").and_then(Value::as_array_mut) {
+            sorts.retain(|s| !hidden.contains(field(s, "propertyId").as_str().unwrap_or_default()));
+        }
+        if out.get("groupBy").and_then(Value::as_str).is_some_and(|id| hidden.contains(id)) {
+            out.remove("groupBy");
+        }
+    }
+    config
+}
+
+pub(super) fn redact_relation_values(doc: &mut Doc, field: &str, hidden: &HashSet<String>) {
+    if let Some(values) = doc.get_mut(field).and_then(Value::as_object_mut) {
+        values.retain(|id, _| !hidden.contains(id));
     }
 }
 
@@ -567,6 +645,12 @@ pub fn relation_rows(ctx: &Ctx, r: &Read, me: &Doc, database: &Value, rows: &mut
                 *relations = Value::Object(Map::new());
             }
             relations.as_object_mut().unwrap().insert(pid.clone(), label);
+            if target.is_none() {
+                if let Some(values) = row.get_mut("values").and_then(Value::as_object_mut) {
+                    values.remove(&pid);
+                }
+                row.insert("searchText".into(), json!(""));
+            }
         }
     }
     Ok(())
@@ -716,14 +800,17 @@ fn targets(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     for target in candidates.visible_take(&viewer, &in_workspace, 1000) {
         let t = target.get();
         if !truthy(t.get("archived")) && can(&ac, &Value::Object(t.clone()), Level::View)? {
+            let props = list(t.get("properties"));
+            let props = relation_properties(props, &restricted_relations(ctx, r, &me, props)?);
             out.push(target.map(|t| {
                 // A field the database lacks is left out, as JSON leaves out undefined.
                 let mut o = Map::new();
-                for (to, from) in [("id", "_id"), ("name", "name"), ("properties", "properties")] {
+                for (to, from) in [("id", "_id"), ("name", "name")] {
                     if let Some(v) = t.get(from) {
                         o.insert(to.into(), v.clone());
                     }
                 }
+                o.insert("properties".into(), json!(props));
                 Value::Object(o)
             }));
         }

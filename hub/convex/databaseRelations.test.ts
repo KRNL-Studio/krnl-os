@@ -20,7 +20,7 @@ async function fixture(self = false) {
     ],
   });
   const db = (await owner.query(api.databases.get, { databaseId: a })).database;
-  const paired = db.properties.find((p: any) => p.id === 'company')!.settings!.relation.pairedPropertyId;
+  const paired = db.properties.find((p) => p.id === 'company')!.settings!.relation!.pairedPropertyId!;
   return { t, owner, workspaceId, a, b, targets: targets.ids, paired };
 }
 test('deleting a two-way relation also cleans the other database views that used its reciprocal property', async () => {
@@ -102,8 +102,8 @@ test('self relations and undo of creation keep both sides in step', async () => 
   await owner.mutation(api.databases.undo, { databaseId: a, batchId: source.batchId, undoId: 'undo-created' });
   expect((await owner.query(api.databases.row, { databaseId: a, rowId: targets[0] }))!.values[paired]).toEqual([]);
 });
-test('revoked target access shows a count, picker fails closed, and foreign ids roll back', async () => {
-  const { t, owner, workspaceId, a, b, targets } = await fixture();
+test('revoked target access shows only a generic relation and count, with no row IDs', async () => {
+  const { t, owner, workspaceId, a, b, paired, targets } = await fixture();
   const source = await owner.mutation(api.databases.rowsAdd, {
     databaseId: a,
     rows: [{ title: 'Lead', company: targets }],
@@ -119,10 +119,32 @@ test('revoked target access shows a count, picker fails closed, and foreign ids 
   });
   const row = await guest.query(api.databases.row, { databaseId: a, rowId: source.ids[0] });
   expect(row!.relations!.company).toEqual({ rows: [], hidden: 2, available: false });
+  expect(row!.values.company).toBeUndefined();
+  const guestView = await guest.query(api.databases.view, { databaseId: a, request: { sorts: [{ propertyId: 'company', direction: 'asc' }] } });
+  expect(guestView.rows[0].relations!.company).toEqual(row!.relations!.company);
+  for (const id of targets) expect(JSON.stringify(guestView)).not.toContain(id);
+  const history = await guest.query(api.databases.history, { databaseId: a, rowId: source.ids[0] });
+  for (const id of targets) expect(JSON.stringify(history)).not.toContain(id);
+  const archive = await guest.query(api.databaseExport.archivePage, { databaseId: a });
+  for (const id of targets) expect(JSON.stringify(archive)).not.toContain(id);
+  const schema = await guest.query(api.databases.get, { databaseId: a });
+  expect(schema.database.properties.find((p) => p.id === 'company')!.name).toBe('Restricted relation');
+  const own = await owner.query(api.databases.row, { databaseId: a, rowId: source.ids[0] });
+  expect(own!.values.company).toEqual(targets);
+  expect(own!.relations!.company.rows.map((r) => r.id)).toEqual(targets);
   await expect(guest.query(api.databaseRelations.pick, { databaseId: b })).rejects.toThrow();
   await expect(
     owner.mutation(api.databases.rowsAdd, { databaseId: a, rows: [{ title: 'Invalid', company: [source.ids[0]] }] }),
   ).rejects.toThrow();
+  await t.run(async (ctx) => {
+    await ctx.db.patch('databases', b, { projectId: undefined, folderId: undefined });
+    await ctx.db.patch('databases', a, { projectId, folderId });
+  });
+  const reciprocal = await guest.query(api.databases.get, { databaseId: b });
+  expect(reciprocal.database.properties.find((p) => p.id === paired)!.name).toBe('Restricted relation');
+  const pairedRow = (await guest.query(api.databases.row, { databaseId: b, rowId: targets[0] }))!;
+  expect(pairedRow.relations![paired]).toEqual({ rows: [], hidden: 1, available: false });
+  expect(JSON.stringify(pairedRow)).not.toContain(source.ids[0]);
 });
 
 test('one-way incoming links clean and restore across databases, and Phase 1 history remains undoable', async () => {

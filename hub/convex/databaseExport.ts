@@ -6,6 +6,7 @@ import { computed } from '../shared/databases';
 import { databaseFor, viewsOf, visibleView } from './databases';
 import { liveDocument } from './prosemirror';
 import { documentBlocks, documentMarkdown } from './lib/document';
+import { relationProperties, restrictedRelations, visibleRelationQuery } from './lib/databaseRelations';
 
 const ARCHIVE_PAGE = 100;
 
@@ -22,6 +23,7 @@ export const archivePage = query({
     if (!db) fail('not_found', 'No such database');
     const me = await requireMember(ctx, db.workspaceId);
     const database = await databaseFor(ctx, me, a.databaseId);
+    const hidden = await restrictedRelations(ctx, me, database.properties);
     if (database.conversion) fail('conflict', 'Finish the property conversion before exporting');
     const after = a.cursor === undefined ? null : Number(a.cursor);
     if (after !== null && !Number.isFinite(after)) fail('bad_request', 'This export cursor is not valid. Start the export again.');
@@ -55,7 +57,7 @@ export const archivePage = query({
         ...row,
         values: Object.fromEntries(
           Object.entries(row.values).filter(([id]) =>
-            database.properties.some((p) => p.id === id && !computed(p.type)),
+            !hidden.has(id) && database.properties.some((p) => p.id === id && !computed(p.type)),
           ),
         ),
         computedErrors: undefined,
@@ -78,8 +80,8 @@ export const archivePage = query({
     const first = a.cursor === undefined;
     const views = first ? await viewsOf(ctx, a.databaseId) : undefined;
     return {
-      database: first ? database : undefined,
-      views: views?.filter((view) => visibleView(view, me)),
+      database: first ? { ...database, properties: relationProperties(database.properties, hidden) } : undefined,
+      views: views?.filter((view) => visibleView(view, me)).map((view) => ({ ...view, config: visibleRelationQuery(view.config, hidden) })),
       rows,
       cursor: found.length > ARCHIVE_PAGE ? String(page[page.length - 1].sequence) : null,
     };

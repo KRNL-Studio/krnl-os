@@ -1,10 +1,10 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, fail } from './access';
+import { access, fail, liveProject } from './access';
 import { computedRelations, refreshComputed, syncStoredComputed, validateComputed } from './databaseComputed';
 import { cleanConfig, validateProperties } from './databaseValues';
 import { databaseRowsFor } from '../../server/engine/runtime';
-import { JOIN_MAX, joinKnown, type DatabaseRow, type Property, type Values } from '../../shared/databases';
+import { JOIN_MAX, joinKnown, type DatabaseRow, type Filter, type Property, type Values, type ViewConfig } from '../../shared/databases';
 
 type Ctx = MutationCtx | QueryCtx;
 const ids = (value: unknown): string[] => (Array.isArray(value) ? value : []);
@@ -15,10 +15,49 @@ async function targetFor(ctx: Ctx, me: Doc<'members'>, p: Property, edit = false
     !target ||
     target.archived ||
     target.workspaceId !== me.workspaceId ||
+    (target.projectId && !(await liveProject(ctx, target.projectId))) ||
     !(await access(ctx, me).can(target, 'docs', edit ? 'edit' : 'view'))
   )
     fail('forbidden', 'Relation database unavailable');
   return target;
+}
+
+const RESTRICTED_RELATION = 'Restricted relation';
+
+export async function restrictedRelations(ctx: Ctx, me: Doc<'members'>, properties: Property[]) {
+  const hidden = new Set<string>();
+  for (const p of properties) if (p.type === 'relation') {
+    try { await targetFor(ctx, me, p); } catch { hidden.add(p.id); }
+  }
+  return hidden;
+}
+
+export function relationProperties(properties: Property[], hidden: Set<string>) {
+  const names = new Set(properties.filter((p) => !hidden.has(p.id)).map((p) => p.name.toLowerCase()));
+  let number = 1;
+  return properties.map((p) => {
+    if (!hidden.has(p.id)) return p;
+    let name: string;
+    do { name = number === 1 ? RESTRICTED_RELATION : `${RESTRICTED_RELATION} ${number}`; number++; }
+    while (names.has(name.toLowerCase()));
+    return { ...p, name, settings: { ...p.settings, relation: { databaseId: '' } } };
+  });
+}
+
+export function visibleRelationQuery<T extends ViewConfig>(config: T, hidden: Set<string>): T {
+  if (!hidden.size) return config;
+  const filter = (f: Filter): Filter | undefined => {
+    if ('propertyId' in f) return hidden.has(f.propertyId) ? undefined : f;
+    const filters = f.filters.map(filter).filter((child): child is Filter => !!child);
+    return filters.length ? { ...f, filters } : undefined;
+  };
+  return { ...config, ...(config.filters ? { filters: filter(config.filters) } : {}),
+    ...(config.sorts ? { sorts: config.sorts.filter((s) => !hidden.has(s.propertyId)) } : {}),
+    ...(config.groupBy && hidden.has(config.groupBy) ? { groupBy: undefined } : {}) };
+}
+
+export function visibleRelationValues<T extends Record<string, unknown>>(values: T, hidden: Set<string>): T {
+  return hidden.size ? Object.fromEntries(Object.entries(values).filter(([id]) => !hidden.has(id))) as T : values;
 }
 
 export async function resolveRelations(
@@ -303,6 +342,7 @@ export async function relationRows(ctx: Ctx, me: Doc<'members'>, database: Doc<'
         ...row.relations,
         [p.id]: { rows: linked, hidden: refs.length - linked.length, available: !!target },
       };
+      if (!target) { delete row.values[p.id]; row.searchText = ''; }
     }
   }
   return rows;

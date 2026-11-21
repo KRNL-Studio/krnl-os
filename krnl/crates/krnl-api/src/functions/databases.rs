@@ -23,8 +23,9 @@ use super::database_computed::{
 };
 use super::database_query::database_view;
 use super::database_relations::{
-    clear_incoming, prepare_relations, preset_relations, random_uuid, relation_rows, remove_relations,
-    resolve_relation_filters, resolve_relations, sync_relations,
+    clear_incoming, prepare_relations, preset_relations, random_uuid, relation_properties, relation_rows,
+    remove_relations, resolve_relation_filters, resolve_relations, restricted_relations, sync_relations,
+    visible_relation_query,
 };
 use super::database_runtime::{
     archive_created_rows, database_option_usage, database_rows_for, finish_property_conversion, replace_documents,
@@ -211,7 +212,12 @@ pub(crate) fn list_for(ctx: &Ctx, r: &Read, me: &Doc, project_id: Option<&str>) 
     let mut out = Vec::new();
     for database in rows {
         if !truthy(database.get().get("archived")) && ac.can(&Place::of(database.get()), Feature::Docs, Level::View)? {
-            out.push(database);
+            let props = list(database.get().get("properties"));
+            let props = relation_properties(props, &restricted_relations(ctx, r, me, props)?);
+            out.push(database.map(|mut doc| {
+                doc.insert("properties".into(), json!(props));
+                doc
+            }));
         }
     }
     Ok(out)
@@ -374,9 +380,17 @@ fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
     let perms = access(ctx, r, &me).at(&place_of(&database))?;
-    let views = visible_views(r, &database_id, &me)?;
+    let props = properties(&database);
+    let hidden = restricted_relations(ctx, r, &me, props)?;
+    let visible_database = with(&database, "properties", json!(relation_properties(props, &hidden)));
+    let mut views = visible_views(r, &database_id, &me)?;
+    for view in &mut views {
+        if let Some(config) = view.get_mut("config") {
+            *config = visible_relation_query(config.take(), &hidden);
+        }
+    }
     let reply = json!({
-        "database": database,
+        "database": visible_database,
         "memberId": me["_id"],
         "views": views,
         "canEdit": perms.get(Feature::Docs) >= Level::Edit,
@@ -390,7 +404,7 @@ pub(crate) fn query_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &str, reques
     let database = Value::Object(database_for(ctx, r, me, database_id, Level::View)?);
     let props = field(&database, "properties").clone();
     validate_config(&props, &request)?;
-    let mut request = request;
+    let mut request = visible_relation_query(request, &restricted_relations(ctx, r, me, properties(&database))?);
     if truthy(request.get("filters")) {
         let filters = resolve_relation_filters(ctx, r, me, properties(&database), &request["filters"])?;
         request = with(&request, "filters", filters);
@@ -1460,9 +1474,34 @@ fn option_usage(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /// Saves a database's properties: their names, settings, order, new ones and removed ones, but not a change of
 /// type, which converts through `convert_property`. TS: databases.ts:835 propertiesFor
-pub(crate) fn properties_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, properties: Value) -> AppResult<()> {
+pub(crate) fn properties_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    database_id: &str,
+    mut properties: Value,
+) -> AppResult<()> {
     let database = Value::Object(database_for(ctx, w, me, database_id, Level::Edit)?);
     let before = super::database_computed::properties(&database).to_vec();
+    let hidden = restricted_relations(ctx, w, me, &before)?;
+    if let Some(next) = properties.as_array_mut() {
+        let shown = relation_properties(&before, &hidden);
+        for p in next {
+            let id = field(p, "id").as_str().unwrap_or_default();
+            if !hidden.contains(id)
+                || field(p, "type") != "relation"
+                || p.pointer("/settings/relation/databaseId") != Some(&json!(""))
+            {
+                continue;
+            }
+            if let Some(old) = before.iter().find(|prop| prop["id"] == id) {
+                if shown.iter().find(|prop| prop["id"] == id).is_some_and(|prop| prop["name"] == p["name"]) {
+                    p["name"] = old["name"].clone();
+                }
+                p["settings"]["relation"] = old["settings"]["relation"].clone();
+            }
+        }
+    }
     validate_properties(&properties, Some(field(&database, "properties")))?;
     let next = list(Some(&properties)).to_vec();
     let kept = |p: &Value, same_type: bool| {
@@ -1894,6 +1933,7 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&database_id, Table::Databases, "databaseId")?;
     id_arg(&row_id, Table::DatabaseRows, "rowId")?;
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
+    let hidden = restricted_relations(ctx, r, &me, properties(&database))?;
     let found = r.get(Table::DatabaseRows, &row_id)?;
     if found.is_none_or(|row| str_of(&row, "databaseId") != database_id) {
         return Err(fail("not_found", "No such row"));
@@ -1946,6 +1986,10 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         };
         let (rows, more) = batches.get(str_of(&c, "batchId")).copied().unwrap_or((1, false));
         let mut c = c;
+        if hidden.contains(str_of(&c, "propertyId")) {
+            c.insert("before".into(), Value::Null);
+            c.insert("after".into(), Value::Null);
+        }
         c.insert("author".into(), author.filter(|a| !a.is_null()).unwrap_or_else(|| json!("Someone")));
         c.insert("batchRows".into(), json!(rows.max(1)));
         c.insert("batchMore".into(), json!(more));
