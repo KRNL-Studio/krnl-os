@@ -258,7 +258,7 @@ test.each(['active', 'inactive'] as const)('other deletes and archives update %s
   await client.close();
 });
 
-test('database edits patch only the announced row, including filter membership and totals', async () => {
+test('private database notices refresh filter membership and totals without a reload', async () => {
   const { t, owner, workspaceId, client, requests } = await world();
   const databaseId = await owner.mutation(api.databases.create, {
     workspaceId,
@@ -292,22 +292,25 @@ test('database edits patch only the announced row, including filter membership a
   const queriesBefore = requests.filter((p) => p === name).length;
   t.notices.length = 0;
   await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount: 10 } }] });
+  const tables = t.notices.flatMap((notice) => notice.tables);
+  expect(tables).toContain('databaseRows');
+  expect(tables.some((table) => table.startsWith('databaseRow:'))).toBe(false);
   for (const notice of t.notices) broadcasts.get(notice.topic)?.({ payload: { tables: notice.tables } });
   await expect.poll(() => current()?.rows[0]?.values.amount).toBe(10);
   expect(current().rows).toHaveLength(2);
   expect(current().aggregates.amount).toBe(17);
-  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore);
-  expect(requests).toContain('databases:changedRows');
+  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore + 1);
   await client.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[1], values: { amount: 1 } }] });
   expect(current().rows).toHaveLength(1);
   expect(current().total).toBe(1);
   expect(current().aggregates.amount).toBe(10);
-  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore);
+  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore + 2);
+  expect(requests).not.toContain('databases:changedRows');
   off();
   await client.close();
 });
 
-test('live imports preserve paging without refetching views or waking a different database', async () => {
+test('live imports preserve paging and refetch only views in the changed database', async () => {
   const { owner, workspaceId, client, requests } = await world();
   const a = await owner.mutation(api.databases.create, { workspaceId, name: 'A' });
   const b = await owner.mutation(api.databases.create, { workspaceId, name: 'B' });
@@ -324,6 +327,7 @@ test('live imports preserve paging without refetching views or waking a differen
     databaseId: a,
     rows: Array.from({ length: 101 }, (_, i) => ({ title: `Lead ${i}` })),
   });
+  expect(requests.filter((p) => p === name)).toHaveLength(before + 1);
   expect(current().rows).toHaveLength(100);
   expect(current().cursor).toBeTruthy();
   const next = await client.query(api.databases.view, { databaseId: a, request: { cursor: current().cursor } });
@@ -333,7 +337,7 @@ test('live imports preserve paging without refetching views or waking a differen
   await client.close();
 });
 
-test('nested live pages retain parent context beyond the match limit and remove orphan context without refetching', async () => {
+test('nested live pages retain parent context beyond the match limit and remove orphan context on refresh', async () => {
   const { owner, workspaceId, client, requests } = await world();
   const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Nested live' });
   const { ids } = await owner.mutation(api.databases.rowsAdd, {
@@ -366,7 +370,7 @@ test('nested live pages retain parent context beyond the match limit and remove 
   });
   expect(current().rows).toHaveLength(0);
   expect(current().total).toBe(0);
-  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  expect(requests.filter((p) => p === name)).toHaveLength(before + 3);
   off();
   await client.close();
 });
@@ -388,12 +392,12 @@ test('nested live parent expansion controls refresh when children are added or d
   expect(current().rows[0].hasChildren).toBe(true);
   await client.mutation(api.databaseSubitems.setParent, { databaseId, rowId: child.ids[0], parentId: null });
   expect(current().rows[0].hasChildren).toBe(false);
-  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  expect(requests.filter((p) => p === name)).toHaveLength(before + 2);
   off();
   await client.close();
 });
 
-test('linked initial pages and their primed row subscriptions receive row patches without opening the embed again', async () => {
+test('private row notices refresh linked initial pages and their primed row subscriptions', async () => {
   const { t, owner, workspaceId, client, requests } = await world();
   const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Linked live' });
   const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Before' }] });
@@ -420,9 +424,9 @@ test('linked initial pages and their primed row subscriptions receive row patche
   });
   for (const notice of t.notices) broadcasts.get(notice.topic)?.({ payload: { tables: notice.tables } });
   await expect.poll(() => rows()?.rows[0]?.values.title).toBe('After');
-  expect(source().initial.rows[0].values.title).toBe('After');
-  expect(requests.filter((p) => p === sourceName)).toHaveLength(before);
-  expect(requests.filter((p) => p === name)).toHaveLength(0);
+  await expect.poll(() => source().initial.rows[0].values.title).toBe('After');
+  expect(requests.filter((p) => p === sourceName)).toHaveLength(before + 1);
+  expect(requests.filter((p) => p === name)).toHaveLength(1);
   offRows();
   offSource();
   await client.close();
@@ -475,7 +479,7 @@ test('linked-only live nested pages refresh descendants when a computed root key
   expect(rows()[0].contextOnly).toBe(true);
   expect(rows()[0].values.score).toBe(10);
   expect(rows()[1].nestedKeys[0]).toBe(10);
-  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  expect(requests.filter((p) => p === name)).toHaveLength(before + 1);
   off();
   await client.close();
 });
