@@ -4,6 +4,17 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native document commits check exact bases and report missing dependencies
+
+Decided for KOB-390 and KOB-452. The shared native read includes the exact update-set
+token and the prepared editor commit checks it inside the write transaction. Existing
+shared write and restore actions pass a profile-local numeric handle in `baseVersion`.
+The handle is bound to the full digest in the encrypted profile. An unguarded append
+uses an internal handle from its own read. A native editor read or submit with incomplete
+Yjs history returns `waiting` so the client keeps its draft until the dependency arrives.
+Standalone
+document calls continue to use their numeric revision and version guards.
+
 ## 21 Nov 2026: native kept promotion follows eligible history
 
 Decided for KOB-398, KOB-447 and KOB-509. A cut can remove the only creation that made

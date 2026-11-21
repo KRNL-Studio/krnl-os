@@ -114,12 +114,17 @@ impl<'a> NativeHistory<'a> {
         Ok(Self { doc_id, rows, keys, token })
     }
 
-    pub fn live(&self) -> AppResult<Option<Live>> {
+    /// A partial update set can exist before Yjs receives the missing dependencies.
+    pub fn ready(&self) -> AppResult<Option<Live>> {
         if self.rows.is_empty() {
             Ok(None)
         } else {
-            load(self.doc_id, &self.rows).map(Some)
+            load_if_complete(self.doc_id, &self.rows)
         }
+    }
+
+    pub fn has_updates(&self) -> bool {
+        !self.rows.is_empty()
     }
 
     fn add_link(&self, row: &mut Doc, request_id: Option<&str>) {
@@ -268,6 +273,10 @@ pub(crate) fn first_version(r: &Read, doc_id: &str) -> AppResult<Option<i64>> {
 }
 
 fn load(doc_id: &str, rows: &[Doc]) -> AppResult<Live> {
+    load_if_complete(doc_id, rows)?.ok_or_else(|| AppError::app("conflict", "Document is being initialized; try again"))
+}
+
+fn load_if_complete(doc_id: &str, rows: &[Doc]) -> AppResult<Option<Live>> {
     let engine = base64::engine::general_purpose::STANDARD;
     let mut updates = Vec::with_capacity(rows.len());
     let mut version = 0i64;
@@ -284,7 +293,7 @@ fn load(doc_id: &str, rows: &[Doc]) -> AppResult<Live> {
     // does not have, and a write on it would drop that row's change. Until the missing row comes,
     // the page is not ready, as today's is before its first snapshot.
     if !ydoc.complete() {
-        return Err(AppError::app("conflict", "Document is being initialized; try again"));
+        return Ok(None);
     }
     let read = ydoc.read();
     // TS: prosemirror.ts:79 checkDocument(transform.doc). A RangeError there is a server error.
@@ -293,7 +302,7 @@ fn load(doc_id: &str, rows: &[Doc]) -> AppResult<Live> {
         Err(CheckError::App(e)) => return Err(e),
         Err(CheckError::Pm(e)) => return Err(AppError::Internal(anyhow::Error::new(e))),
     };
-    Ok(Live { doc, version, ydoc, mapping: read.mapping })
+    Ok(Some(Live { doc, version, ydoc, mapping: read.mapping }))
 }
 
 /// TS: prosemirror.ts:222 STEP_RETENTION_MS. Accepted steps are kept this long after the snapshot

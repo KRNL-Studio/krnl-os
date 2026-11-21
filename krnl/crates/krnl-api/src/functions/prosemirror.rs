@@ -153,13 +153,65 @@ pub(crate) fn live_document(r: &Read, doc_id: &str) -> AppResult<Live> {
 pub(crate) struct DocumentResult {
     pub revision: i64,
     pub base_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_token: Option<String>,
     pub markdown: String,
     pub blocks: Vec<Value>,
 }
 
 // TS: hub/convex/prosemirror.ts:92 resultFor
 fn result_for(doc: &Node, revision: i64, base_version: i64) -> AppResult<DocumentResult> {
-    Ok(DocumentResult { revision, base_version, markdown: document_markdown(doc)?, blocks: document_blocks(doc)? })
+    Ok(DocumentResult {
+        revision,
+        base_version,
+        base_token: None,
+        markdown: document_markdown(doc)?,
+        blocks: document_blocks(doc)?,
+    })
+}
+
+/// The older action argument only carries a number. A shared read issues a profile-local
+/// handle for the exact digest so the same read/write/restore path can carry it through.
+fn shared_write_base(w: &Write, doc: &Doc) -> AppResult<Option<(String, i64)>> {
+    use krnl_store::rusqlite::OptionalExtension;
+
+    if !doc_content::shared_workspace(w, str_of(doc, "workspaceId"))? {
+        return Ok(None);
+    }
+    let token = NativeHistory::read(w, str_of(doc, "_id"))?.token;
+    let key = format!("native_doc_write_base_v1:{token}");
+    let handle = (|| -> anyhow::Result<i64> {
+        let existing = w
+            .conn()
+            .query_row("select cast(value as integer) from meta where key = ?1", [&key], |r| r.get(0))
+            .optional()?;
+        if let Some(handle) = existing {
+            return Ok(handle);
+        }
+        const COUNTER: &str = "native_doc_write_base_v1_next";
+        const MAX_SAFE: i64 = (1 << 53) - 1;
+        // Begin beyond any practical step count. Different profiles allocate independently.
+        let first = (1i64 << 51) + (rand::random::<i64>() & ((1i64 << 50) - 1));
+        let next: i64 = w.conn().query_row(
+            "insert into meta (key, value) values (?1, ?2)
+             on conflict (key) do update set value = cast(meta.value as integer) + 1
+             returning cast(value as integer)",
+            (COUNTER, first),
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(next <= MAX_SAFE, "native document base handles exhausted");
+        w.conn().execute("insert into meta (key, value) values (?1, ?2)", (&key, next))?;
+        Ok(next)
+    })()?;
+    Ok(Some((token, handle)))
+}
+
+fn is_append(doc: &Node, steps: &[String]) -> bool {
+    let [step] = steps else { return false };
+    let Some(group) = doc.first_child() else { return false };
+    let end = 1 + group.content.size();
+    serde_json::from_str::<Value>(step)
+        .is_ok_and(|step| step["stepType"] == "replace" && step["from"] == json!(end) && step["to"] == json!(end))
 }
 
 #[derive(Default)]
@@ -292,7 +344,11 @@ pub(crate) fn record_document(
     }
     w.patch(Table::Docs, doc_id, patch)?;
     if kind != RevisionKind::Status {
-        super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?;
+        if doc_content::shared_workspace(w, str_of(&row, "workspaceId"))? {
+            w.project_locally(|w| Ok(super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?))?;
+        } else {
+            super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?;
+        }
     }
     Ok(revision)
 }
@@ -657,7 +713,13 @@ pub(crate) fn authorize_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Va
         allowed.doc
     };
     let live = live_document(w, &a.doc_id)?;
-    let mut result = serde_json::to_value(result_for(&live.doc, revision_of(&doc).unwrap_or(0), live.version)?)?;
+    let mut document = result_for(&live.doc, revision_of(&doc).unwrap_or(0), live.version)?;
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        document.base_token = Some(token);
+        // The action's internal read supplies a base only for a true unguarded append.
+        document.base_version = if a.edit == Some(true) { -handle } else { handle };
+    }
+    let mut result = serde_json::to_value(document)?;
     result["doc"] = Value::Object(doc);
     result["content"] = json!(live.doc.to_json_string());
     Ok(result)
@@ -672,6 +734,8 @@ struct CommitArgs {
     #[serde(default, deserialize_with = "optional")]
     expected_revision: Option<f64>,
     base_version: f64,
+    #[serde(default, deserialize_with = "optional")]
+    base_token: Option<String>,
     steps: Vec<String>,
     content: String,
     #[serde(default, deserialize_with = "optional")]
@@ -690,8 +754,25 @@ pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value
     settle_edits(ctx, w, &a.doc_id)?;
     let doc = w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
     let live = live_document(w, &a.doc_id)?;
-    expect_current(revision_of(&doc), live.version, a.expected_revision, Some(a.base_version))?;
-    Ok(serde_json::to_value(accept_steps(
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        let exact = match a.base_token.as_deref() {
+            Some(expected) => expected == token,
+            None => {
+                a.base_version == handle as f64
+                    || (a.expected_revision.is_none()
+                        && a.kind.is_none()
+                        && a.base_version == -handle as f64
+                        && is_append(&live.doc, &a.steps))
+            }
+        };
+        if !exact {
+            return Err(AppError::app("conflict", "Document changed; read it again before editing"));
+        }
+        expect_current(revision_of(&doc), live.version, a.expected_revision, None)?;
+    } else {
+        expect_current(revision_of(&doc), live.version, a.expected_revision, Some(a.base_version))?;
+    }
+    let mut written = accept_steps(
         ctx,
         w,
         &doc,
@@ -702,7 +783,12 @@ pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value
         Some(&a.content),
         &json!("agent"),
         RecordOptions { kind: a.kind.map(|_| RevisionKind::Restore), restored_from: a.restored_from },
-    )?)?)
+    )?;
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        written.base_token = Some(token);
+        written.base_version = handle;
+    }
+    Ok(serde_json::to_value(written)?)
 }
 
 // TS: hub/convex/prosemirror.ts:551 initialize
@@ -964,7 +1050,10 @@ fn native_read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 fn native_changes(history: &NativeHistory, base: Option<&str>) -> AppResult<Value> {
-    let live = history.live()?;
+    let live = history.ready()?;
+    if live.is_none() && history.has_updates() {
+        return Ok(native_waiting(history));
+    }
     if let (Some(live), Some(base)) = (&live, base) {
         if let Some((steps, client_ids)) = history.continuation(base) {
             return Ok(json!({
@@ -975,6 +1064,10 @@ fn native_changes(history: &NativeHistory, base: Option<&str>) -> AppResult<Valu
     }
     let (content, version) = live.map_or((None, 0), |live| (Some(live.doc.to_json_string()), live.version));
     Ok(json!({ "kind": "snapshot", "baseToken": history.token, "version": version, "content": content }))
+}
+
+fn native_waiting(history: &NativeHistory) -> Value {
+    json!({ "kind": "waiting", "baseToken": history.token })
 }
 
 #[derive(Deserialize)]
@@ -1007,7 +1100,9 @@ fn native_submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if a.base_token != history.token {
         return native_changes(&history, Some(&a.base_token));
     }
-    let live = history.live()?.ok_or_else(|| AppError::app("conflict", "Document is being initialized; try again"))?;
+    let Some(live) = history.ready()? else {
+        return Ok(native_waiting(&history));
+    };
     let group = StepGroup { steps: &a.steps, client_id: &a.client_id, request_id: Some(&a.request_id) };
     accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
     let current = NativeHistory::read(w, &a.id)?;
