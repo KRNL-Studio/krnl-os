@@ -26,6 +26,7 @@ const HEARTBEAT: Duration = Duration::from_secs(25);
 /// TS: `backoff = 1000`, and at most a minute between tries to reconnect.
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A pass is renewed once it has less than this left. TS: `pass.expiresAt - Date.now() > 120_000`
 const RENEW_BEFORE_MS: f64 = 120_000.0;
 
@@ -288,6 +289,38 @@ impl Watch {
     }
 }
 
+// TS: hub/public/agent/atlas-live.mjs:119 (join, retryJoin, onmessage).
+#[derive(Default)]
+struct Topic {
+    watches: usize,
+    pending: Option<u64>,
+    deadline: Option<Instant>,
+    failures: u32,
+}
+
+impl Topic {
+    fn failed(&mut self, now: Instant) {
+        self.pending = None;
+        let backoff = (RECONNECT_FIRST * 2u32.pow(self.failures.min(6))).min(RECONNECT_MAX);
+        self.deadline = Some(now + backoff);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn acknowledged(&mut self, reply_ref: Option<u64>, ok: bool, now: Instant) -> bool {
+        if self.pending.is_none() || self.pending != reply_ref {
+            return false;
+        }
+        if !ok {
+            self.failed(now);
+            return false;
+        }
+        self.pending = None;
+        self.deadline = None;
+        self.failures = 0;
+        true
+    }
+}
+
 /// The connection's task: the socket, the topics joined, and the watches.
 struct Connection {
     /// Whether the socket is open, for `Live::is_open`.
@@ -299,8 +332,7 @@ struct Connection {
     pass: Option<Pass>,
     say: mpsc::UnboundedSender<Say>,
     watches: Vec<Watch>,
-    /// topic -> number of watches on it
-    topics: HashMap<String, usize>,
+    topics: HashMap<String, Topic>,
     ws: Option<Socket>,
     r#ref: u64,
     backoff: Duration,
@@ -325,6 +357,7 @@ impl Connection {
         loop {
             let retry_at = self.watches.iter().filter_map(|w| w.retry_at).min();
             let reconnect_at = self.reconnect_at.filter(|_| self.ws.is_none());
+            let join_at = self.topics.values().filter_map(|topic| topic.deadline).min();
             tokio::select! {
                 said = heard.recv() => match said {
                     Some(Say::Watch { name, args, on_update, on_error }) => {
@@ -346,6 +379,9 @@ impl Connection {
                     if self.connect().await {
                         heartbeat.reset();
                     }
+                }
+                _ = sleep_until(join_at), if join_at.is_some() && self.ws.is_some() => {
+                    self.retry_joins().await;
                 }
                 _ = sleep_until(retry_at), if retry_at.is_some() => {
                     let now = Instant::now();
@@ -394,6 +430,10 @@ impl Connection {
         }
         self.open.store(false, Ordering::Relaxed);
         self.ws = None;
+        for topic in self.topics.values_mut() {
+            topic.pending = None;
+            topic.deadline = None;
+        }
         self.reconnect_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
     }
@@ -410,17 +450,47 @@ impl Connection {
 
     /// TS: join
     async fn join(&mut self, topic: &str) {
+        let sent = self.r#ref + 1;
         let token = self.pass.as_ref().map(|p| p.token.clone());
         let msg = json!({
             "topic": format!("realtime:{topic}"),
             "event": "phx_join",
-            "join_ref": (self.r#ref + 1).to_string(),
+            "join_ref": sent.to_string(),
             "payload": {
                 "config": { "broadcast": { "self": false }, "presence": { "key": "" }, "private": true },
                 "access_token": token,
             },
         });
         self.send(msg).await;
+        if self.ws.is_some() {
+            if let Some(state) = self.topics.get_mut(topic) {
+                state.pending = Some(sent);
+                state.deadline = Some(Instant::now() + JOIN_TIMEOUT);
+            }
+        }
+    }
+
+    /// TS: hub/public/agent/atlas-live.mjs:130 (retryJoin). One renewed pass serves every topic due to retry on this wake.
+    async fn retry_joins(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (topic, state) in &mut self.topics {
+            if state.deadline.is_none_or(|at| at > now) {
+                continue;
+            }
+            if state.pending.is_some() {
+                state.failed(now);
+            } else {
+                state.deadline = None;
+                due.push(topic.clone());
+            }
+        }
+        if !due.is_empty() {
+            self.renew(true).await;
+            for topic in due {
+                self.join(&topic).await;
+            }
+        }
     }
 
     /// TS: renew. A renewed pass goes to every channel, as Supabase's own client does. A failure
@@ -446,11 +516,18 @@ impl Connection {
     /// TS: onmessage. A change notice on a topic a watch read, naming a table it read there.
     fn on_frame(&mut self, text: &str) {
         let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+        let full = m["topic"].as_str().unwrap_or_default();
+        let topic = full.strip_prefix("realtime:").unwrap_or(full);
+        if m["event"] == "phx_reply" {
+            if let Some(state) = self.topics.get_mut(topic) {
+                let reply_ref = m["ref"].as_str().and_then(|r| r.parse().ok());
+                state.acknowledged(reply_ref, m["payload"]["status"] == "ok", Instant::now());
+            }
+            return;
+        }
         if m["event"] != "broadcast" || m["payload"]["event"] != "changed" {
             return;
         }
-        let full = m["topic"].as_str().unwrap_or_default();
-        let topic = full.strip_prefix("realtime:").unwrap_or(full);
         let tables: Vec<String> = m["payload"]["payload"]["tables"]
             .as_array()
             .map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect())
@@ -515,18 +592,20 @@ impl Connection {
     /// TS: track. Joins a topic when a first watch reads it and leaves it when the last stops.
     async fn track(&mut self, deps: &[Dep], add: bool) {
         for d in deps {
-            let n = self.topics.get(&d.topic).copied().unwrap_or(0);
+            let n = self.topics.get(&d.topic).map_or(0, |state| state.watches);
             if !add && n <= 1 {
                 self.topics.remove(&d.topic);
                 self.send(json!({ "topic": format!("realtime:{}", d.topic), "event": "phx_leave", "payload": {} }))
                     .await;
             } else if add {
                 if n == 0 {
+                    self.topics.insert(d.topic.clone(), Topic { watches: 1, ..Topic::default() });
                     self.join(&d.topic).await;
+                } else if let Some(state) = self.topics.get_mut(&d.topic) {
+                    state.watches += 1;
                 }
-                self.topics.insert(d.topic.clone(), n + 1);
-            } else {
-                self.topics.insert(d.topic.clone(), n - 1);
+            } else if let Some(state) = self.topics.get_mut(&d.topic) {
+                state.watches -= 1;
             }
         }
     }
@@ -554,6 +633,29 @@ async fn sleep_until(at: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TS: hub/tests/atlas-live.test.ts:106 (a refused join retries with a fresh pass).
+    #[test]
+    fn refused_joins_back_off_and_only_the_pending_acknowledgement_counts() {
+        let now = Instant::now();
+        let mut topic = Topic { watches: 1, pending: Some(4), ..Topic::default() };
+        assert!(!topic.acknowledged(Some(3), true, now));
+        assert_eq!(topic.pending, Some(4));
+        assert!(!topic.acknowledged(Some(4), false, now));
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(1)));
+        assert_eq!(topic.pending, None);
+        topic.pending = Some(5);
+        assert!(!topic.acknowledged(Some(5), false, now));
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(2)));
+        for _ in 0..10 {
+            topic.failed(now);
+        }
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(60)));
+        topic.pending = Some(6);
+        assert!(topic.acknowledged(Some(6), true, now));
+        assert_eq!(topic.deadline, None);
+        assert_eq!(topic.failures, 0);
+    }
 
     #[test]
     fn a_key_is_encoded_as_encode_uri_component_encodes_it() {

@@ -1,6 +1,21 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+function fakeSocket() {
+  const sent: any[] = [];
+  const sockets: Socket[] = [];
+  class Socket {
+    readyState = 0;
+    onopen?: () => Promise<void>;
+    onmessage?: (frame: { data: string }) => void;
+    constructor() { sockets.push(this); }
+    send(raw: string) { sent.push(JSON.parse(raw)); }
+    close() {}
+  }
+  vi.stubGlobal('WebSocket', Socket);
+  return { sent, socket: () => sockets[0] };
+}
 
 // A watch whose first query fails has no topics to hear, so nothing would wake it: it must ask again (AG-16).
 test('a live watch whose first query fails asks again', async () => {
@@ -31,19 +46,7 @@ test('a live watch whose first query fails asks again', async () => {
 
 // Channels are private: the device joins with a pass from Atlas, and without one it polls.
 test('a live connection joins private channels with its pass, and polls without one', async () => {
-  const sent: any[] = [];
-  let socket: any = null;
-  vi.stubGlobal('WebSocket', class {
-    readyState = 0;
-    onopen: (() => unknown) | null = null;
-    constructor() {
-      socket = this;
-    }
-    send(raw: string) {
-      sent.push(JSON.parse(raw));
-    }
-    close() {}
-  });
+  const { sent, socket } = fakeSocket();
   let passes = true;
   const asked: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -58,8 +61,8 @@ test('a live connection joins private channels with its pass, and polls without 
   const link = await live({ url: 'http://hub.test', key: 'atlas_device_key' }, () => {});
   expect(asked).toEqual(['Bearer atlas_device_key']);
   await new Promise((resolve) => link!.watch('agentLive:runnerWatch', {}, resolve, () => {}));
-  socket.readyState = 1;
-  await socket.onopen();
+  socket().readyState = 1;
+  await socket().onopen!();
   const join = sent.find((m) => m.event === 'phx_join');
   expect(join.topic).toBe('realtime:atlas-wW1-abc');
   expect(join.payload.config.private).toBe(true);
@@ -98,6 +101,64 @@ test('a pass is not sent in the clear to another host', async () => {
   // The pass was never asked for, so it could not be sent.
   expect(asked).toEqual(['/api/config']);
   expect(said).toEqual(["this KRNL OS server's live updates are not over https; polling instead"]);
+});
+
+test('a refused join retries with a fresh pass while watched and stops when unwatched', async () => {
+  vi.useFakeTimers();
+  const { sent, socket } = fakeSocket();
+  let passes = 0;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (String(url).endsWith('/api/config')) return Response.json({ realtime: { url: 'https://rt.test', key: 'k' } });
+    if (String(url).endsWith('/api/realtime-token')) return Response.json({ pass: { token: `pass-${++passes}`, expiresAt: Date.now() + 600_000 } });
+    return Response.json({ results: [{ status: 'success', value: 1, deps: [{ topic: 'atlas-wW1-abc', tables: ['runs'] }] }] });
+  });
+  const { live } = await import('../public/agent/atlas-live.mjs');
+  const link = (await live({ url: 'https://hub.test', key: 'k' }, () => {}))!;
+  let stop: () => void;
+  await new Promise((resolve) => { stop = link.watch('agentLive:runnerWatch', {}, resolve); });
+  socket().readyState = 1;
+  await socket().onopen!();
+  const joins = () => sent.filter((m) => m.event === 'phx_join');
+  const refuse = (join: { topic: string; ref: string }) => socket().onmessage!({ data: JSON.stringify({
+    event: 'phx_reply', topic: join.topic, ref: join.ref, payload: { status: 'error' },
+  }) });
+  refuse(joins()[0]);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(joins()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(joins()).toHaveLength(2);
+  expect(joins()[1].payload.access_token).toBe('pass-2');
+  refuse(joins()[1]);
+  stop!();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(joins()).toHaveLength(2);
+  link.close();
+});
+
+test('a watch added while the opening socket renews its pass joins once with the renewed pass', async () => {
+  const { sent, socket } = fakeSocket();
+  let passes = 0;
+  let renew: (response: Response) => void;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (String(url).endsWith('/api/config')) return Response.json({ realtime: { url: 'https://rt.test', key: 'k' } });
+    if (String(url).endsWith('/api/realtime-token')) {
+      if (++passes === 1) return Response.json({ pass: { token: 'old', expiresAt: Date.now() + 60_000 } });
+      return new Promise<Response>((resolve) => { renew = resolve; });
+    }
+    return Response.json({ results: [{ status: 'success', value: 1, deps: [{ topic: 'atlas-wW1-abc', tables: ['runs'] }] }] });
+  });
+  const { live } = await import('../public/agent/atlas-live.mjs');
+  const link = (await live({ url: 'https://hub.test', key: 'k' }, () => {}))!;
+  try {
+    socket().readyState = 1;
+    const opening = socket().onopen!();
+    await new Promise((resolve) => link.watch('agentLive:runnerWatch', {}, resolve));
+    renew!(Response.json({ pass: { token: 'renewed', expiresAt: Date.now() + 600_000 } }));
+    await opening;
+    expect(sent.filter((m) => m.event === 'phx_join').map((m) => m.payload.access_token)).toEqual(['renewed']);
+  } finally {
+    link.close();
+  }
 });
 
 test('no call follows a redirect', async () => {
