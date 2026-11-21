@@ -111,6 +111,23 @@ test('refused or throttled calls leave the session heartbeat alone', async () =>
   expect((await w.rows())[0].lastSeenAt).toBe(old);
 });
 
+test('another session’s open notices cannot consume the session push budget', async () => {
+  const w = await world();
+  for (const id of [A, B]) await w.http({ action: 'checkin', session: { cli: 'claude', id } });
+  const sessions = await w.rows();
+  const mine = sessions.find((s) => s.cliSessionId === A);
+  const sibling = sessions.find((s) => s.cliSessionId === B);
+  const since = Date.now() - 1000;
+  const expected = await w.t.run(async (ctx) => {
+    const notice = { workspaceId: w.ws, recipientId: mine.agentId, actorId: mine.ownerId, kind: 'mention' as const, title: 'An inbox item' };
+    for (let i = 0; i < 501; i++) await ctx.db.insert('notifications', { ...notice, sessionId: sibling._id });
+    await ctx.db.insert('notifications', { ...notice, sessionId: mine._id, doneAt: Date.now() });
+    return await ctx.db.insert('notifications', { ...notice, sessionId: mine._id });
+  });
+  const pushed = await w.t.query(api.agentLive.sessionPush, { token: w.key, agent: 'claude-code@rog', session: A, since });
+  expect(pushed.map((n) => n.id)).toEqual([expected]);
+});
+
 test('only the device owner is shown its sessions', async () => {
   const w = await world();
   await w.http({ action: 'checkin', session: { cli: 'claude', id: A, cwd: 'atlas' } });

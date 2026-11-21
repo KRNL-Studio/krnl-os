@@ -220,6 +220,38 @@ fn previews(pushed: &Value) -> Vec<&str> {
     pushed.as_array().unwrap().iter().map(|n| n["preview"].as_str().unwrap()).collect()
 }
 
+// TS: hub/convex/liveSessions.test.ts:114 (another session's open notices cannot consume the push budget).
+#[test]
+fn a_different_session_cannot_consume_the_push_budget() {
+    let p = Push::new();
+    let session = |id| p.w.id_of(Table::LiveSessions, &[("agentId", json!(p.agent)), ("cliSessionId", json!(id))]);
+    let mine = session(A);
+    let sibling = session(B);
+    let since = now_ms() - 1000.0;
+    let notice = |session_id: &str| {
+        json!({
+            "workspaceId": p.s.ws, "recipientId": p.agent, "actorId": p.s.owner,
+            "kind": "mention", "title": "An inbox item", "sessionId": session_id,
+        })
+    };
+    let expected =
+        p.w.app
+            .store
+            .write(|w| {
+                for _ in 0..501 {
+                    w.insert(Table::Notifications, crate::functions::fields(notice(&sibling)))?;
+                }
+                let mut done = notice(&mine);
+                done["doneAt"] = json!(now_ms());
+                w.insert(Table::Notifications, crate::functions::fields(done))?;
+                w.insert(Table::Notifications, crate::functions::fields(notice(&mine)))
+            })
+            .unwrap();
+    let found = p.pushed(A, since);
+    assert_eq!(ids(&found), [expected]);
+    assert_eq!(p.pushed(A, found[0]["at"].as_f64().unwrap()), json!([]));
+}
+
 // TS: sessionPush.test.ts:48
 #[test]
 fn the_owners_message_is_pushed_only_into_its_named_session_and_a_shared_mention_pushes_nowhere() {

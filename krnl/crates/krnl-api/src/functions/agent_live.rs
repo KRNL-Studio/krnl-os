@@ -18,12 +18,13 @@ use serde_json::{json, Value};
 use super::agent_api::{existing_agent, feed_messages, still_visible, Feed, Take};
 use super::agent_dispatch::sha256_hex;
 use super::args::{args, optional};
-use super::js::{js_slice, truthy};
+use super::js::{js_number, js_slice, truthy};
+use super::live_sessions::by_cli_session;
 use super::run_policy::moved_run_refusal;
 use super::session_route::may_push;
 use super::{now_ms, str_of};
 use super::{Functions, Run};
-use crate::access::{access, folders_of, in_workspace, key_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
+use crate::access::{access, folders_of, in_workspace, key_agents, viewer_for, WORKSPACE_KEY_NO_DEVICE};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -156,21 +157,17 @@ const PUSH_PREVIEW: usize = 200;
 fn session_push(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let SessionPushArgs { token, agent, session, since } = args(a)?;
     let (key, me) = live_agent(r, &token, &agent, false)?;
-    let session = unique(r, Table::LiveSessions, &[("agentId", me["_id"].clone()), ("cliSessionId", json!(session))])?;
+    let session = by_cli_session(r, me["_id"].clone(), &session)?;
     let Some(session) = session else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
     let ac = access(ctx, r, &me);
-    let range = Index::get(Table::Notifications, "by_recipientId_and_doneAt")?
+    let range = Index::get(Table::Notifications, "by_recipientId_and_sessionId_and_doneAt")?
         .eq("recipientId", me["_id"].clone())
-        .eq("doneAt", Value::Null);
-    // The store cannot bound `_creationTime` in a range. In ascending order this skips exactly what
-    // `.gt('_creationTime', since)` leaves out, before the budget counts any rows.
-    let walk = r
-        .walk(&range, Order::Asc, None)?
-        .filter(|n| n.get("_creationTime").and_then(Value::as_f64).is_some_and(|at| at > since));
+        .eq("sessionId", session["_id"].clone())
+        .eq("doneAt", Value::Null)
+        .gt("_creationTime", js_number(since));
+    let walk = r.walk(&range, Order::Asc, None)?;
     let rows = take_visible(walk, &viewer_for(&me), 20, 500, |n| {
-        Ok(n.get("sessionId") == session.get("_id")
-            && ac.sees_notice(n)?
-            && may_push(r, &key, n.get("actorId").and_then(Value::as_str))?)
+        Ok(ac.sees_notice(n)? && may_push(r, &key, n.get("actorId").and_then(Value::as_str))?)
     })?;
     let out = rows
         .into_iter()

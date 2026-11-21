@@ -14,6 +14,16 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index notifications_by_recipientId_and_doneAt on notifications",
             " (ix_recipientId_t, ix_recipientId_v, ix_doneAt_t, ix_doneAt_v, created, id)",
         ),
+    }, Migration {
+        name: "inbox/002-session-push",
+        sql: concat!(
+            key!("notifications", "sessionId"),
+            "create index notifications_by_recipientId_and_sessionId_and_doneAt on notifications",
+            " (ix_recipientId_t, ix_recipientId_v, ix_sessionId_t, ix_sessionId_v, ix_doneAt_t, ix_doneAt_v, created, id)",
+        ),
     }],
-    indexes: &[Index::new(Table::Notifications, "by_recipientId_and_doneAt", &["recipientId", "doneAt"])],
+    indexes: &[
+        Index::new(Table::Notifications, "by_recipientId_and_doneAt", &["recipientId", "doneAt"]),
+        Index::new(Table::Notifications, "by_recipientId_and_sessionId_and_doneAt", &["recipientId", "sessionId", "doneAt"]),
+    ],
 };

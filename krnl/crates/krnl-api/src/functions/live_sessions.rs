@@ -13,8 +13,9 @@ use super::agent_api::{agent_for, HEARTBEAT_MS};
 use super::agent_dispatch::Session;
 use super::args::{args, id_arg};
 use super::js::{js_number, js_number_text, js_slice, truthy};
+use super::prosemirror::unique_row;
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::{access, in_workspace, member_of, take, unique, viewer_for, Access, Feature, Level, Place};
+use crate::access::{access, in_workspace, member_of, take, viewer_for, Access, Feature, Level, Place};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[("liveSessions:mine", Run::Query(mine))];
@@ -51,6 +52,14 @@ fn handle_for(r: &Read, agent_id: &str, id: &str) -> AppResult<String> {
     Ok(chars)
 }
 
+// TS: hub/convex/liveSessions.ts:39 (sessionSeen), hub/convex/agentLive.ts:100 (sessionPush).
+pub(crate) fn by_cli_session(r: &Read, agent_id: Value, cli_id: &str) -> AppResult<Option<Doc>> {
+    let range = Index::get(Table::LiveSessions, "by_agentId_and_cliSessionId")?
+        .eq("agentId", agent_id)
+        .eq("cliSessionId", cli_id);
+    unique_row(r, &range)
+}
+
 /// Note that a session of this agent called. A write at most every HEARTBEAT_MS, unless its folder changed.
 /// TS: liveSessions.ts:46 sessionSeen
 pub(crate) fn session_seen(w: &Write, me: &Doc, key: &Doc, session: &Session) -> AppResult<String> {
@@ -59,7 +68,7 @@ pub(crate) fn session_seen(w: &Write, me: &Doc, key: &Doc, session: &Session) ->
     }
     let now = now_ms();
     let cwd = folder_name(session.cwd.as_deref());
-    let row = unique(w, Table::LiveSessions, &[("agentId", me["_id"].clone()), ("cliSessionId", json!(session.id))])?;
+    let row = by_cli_session(w, me["_id"].clone(), &session.id)?;
     if let Some(row) = row {
         if now - row.get("lastSeenAt").and_then(Value::as_f64).unwrap_or(f64::NAN) < HEARTBEAT_MS
             && cwd.as_deref().is_none_or(|cwd| row.get("cwd").and_then(Value::as_str) == Some(cwd))

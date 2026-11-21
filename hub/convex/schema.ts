@@ -1593,6 +1593,7 @@ export default defineSchema({
     returnedAt: v.optional(v.number()),
   })
     .index('by_recipientId_and_doneAt', ['recipientId', 'doneAt'])
+    .index('by_recipientId_and_sessionId_and_doneAt', ['recipientId', 'sessionId', 'doneAt'])
     // One index for each thing an item points at, so deleting it finds the items about it (lib/purge.ts).
     .index('by_messageId', ['messageId'])
     .index('by_issueId', ['issueId'])

@@ -135,7 +135,12 @@ impl IndexRange {
     }
 
     fn bound(mut self, field: &str, value: Value, lower: bool, inclusive: bool) -> IndexRange {
-        if !self.expect(field) {
+        if field == "_creationTime" && self.eq.len() == self.index.fields.len() {
+            if value.as_f64().is_none() {
+                self.fail("the _creationTime bound must be a number".into());
+                return self;
+            }
+        } else if !self.expect(field) {
             return self;
         }
         let taken = if lower { self.lower.is_some() } else { self.upper.is_some() };
@@ -374,13 +379,15 @@ impl<'c> Read<'c> {
             })
             .collect();
         let mut bounds = Vec::new();
-        if let Some(f) = rest.first() {
-            let [t, c] = columns(f);
-            for (bound, inclusive_op, op) in [(&range.lower, ">=", ">"), (&range.upper, "<=", "<")] {
-                let Some((value, inclusive)) = bound else { continue };
-                let op = if *inclusive { inclusive_op } else { op };
+        for (bound, inclusive_op, op) in [(&range.lower, ">=", ">"), (&range.upper, "<=", "<")] {
+            let Some((value, inclusive)) = bound else { continue };
+            let op = if *inclusive { inclusive_op } else { op };
+            if let Some(f) = rest.first() {
+                let [t, c] = columns(f);
                 let (kind, v) = arg_key(value);
                 bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
+            } else if let Some(at) = value.as_f64() {
+                bounds.push((format!("created {op} ?"), vec![Sql::Real(at)]));
             }
         }
         let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
