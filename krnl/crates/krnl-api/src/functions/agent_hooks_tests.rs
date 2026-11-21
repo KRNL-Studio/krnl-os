@@ -282,6 +282,35 @@ fn issue_assignments_are_gated_and_leave_a_readable_refusal() {
     assert!(told, "{items}");
 }
 
+// kob-492: everyone in the channel reads the refusal there, so it names no issue. The asker's own notice still does.
+// TS: hub/convex/runLimits.test.ts:228
+#[test]
+fn an_assignments_refusal_in_the_channel_names_no_issue_and_only_the_askers_notice_does() {
+    let x = Runs::new("hooks-refused-issue-quiet");
+    let (manmeet, _) = x.join("manmeet");
+    let project = x.w.ui("projects:create", json!({ "workspaceId": x.s.ws, "name": "Website" }));
+    let issue =
+        x.w.ui_as(
+            &manmeet,
+            "issues:create",
+            json!({ "projectId": project, "title": "Write the brief", "assigneeId": x.lead }),
+        )
+        .unwrap();
+    let said: Vec<Doc> = x.w.app.store.read(|r| every(r, Table::Messages, "workspaceId", json!(x.s.ws))).unwrap();
+    let note = said
+        .iter()
+        .find(|m| m["kind"] == "system" && m["body"].as_str().is_some_and(|b| b.starts_with("Run not started: ")));
+    let note = note.expect("a refusal in the channel");
+    assert!(note.get("issueId").is_none(), "{note:?}");
+    let items = x.w.ui_as(&manmeet, "inbox:list", json!({ "workspaceId": x.s.ws })).unwrap();
+    let told = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["n"]["issueId"] == issue["id"] && i["n"]["messageId"] == note["_id"]);
+    assert!(told, "{items}");
+}
+
 // TS: hub/convex/messages.ts:227 (addressAgents) and lib/agentHooks.ts:38
 #[test]
 fn an_agents_own_result_and_mentions_of_itself_start_no_run() {

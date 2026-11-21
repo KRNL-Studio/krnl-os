@@ -132,11 +132,11 @@ export async function onAgentAddressed(
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
     const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));
-    // A trusted system reply needs no posting grant on the target agent. The
-    // person's original message has already passed the channel's access check.
+    // A trusted system reply can go to the channel where the original message passed the access check.
+    // Only the asker's private notice links to the issue.
     const messageId = channelId ? await ctx.db.insert('messages', {
       workspaceId: a.by.workspaceId, authorId: a.agent._id, mentions: [],
-      channelId, parentId: a.rootId, kind: 'system', issueId: a.issueId,
+      channelId, parentId: a.rootId, kind: 'system',
       body: `Run not started: ${result.error.message}`,
     }) : undefined;
     if (a.rootId && messageId) {

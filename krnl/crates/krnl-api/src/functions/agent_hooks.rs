@@ -278,8 +278,8 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             channel_within(ctx, w, workspace_id, project_id.as_deref(), &[folder], None)?
         }
     };
-    // A trusted system reply needs no posting grant on the target agent. The person's original message has already
-    // passed the channel's access check.
+    // A trusted system reply can go to the channel where the original message passed the access check.
+    // Only the asker's private notice links to the issue. TS: hub/convex/lib/agentHooks.ts:135-140
     let message_id = match &channel_id {
         Some(channel_id) => {
             let mut doc = fields(json!({
@@ -288,9 +288,6 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             }));
             if let Some(root_id) = a.root_id {
                 doc.insert("parentId".into(), json!(root_id));
-            }
-            if let Some(issue_id) = a.issue_id {
-                doc.insert("issueId".into(), json!(issue_id));
             }
             Some(w.insert(Table::Messages, doc)?)
         }

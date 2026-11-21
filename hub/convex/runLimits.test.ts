@@ -224,6 +224,19 @@ test('issue assignments are gated and leave a readable refusal', async () => {
   expect(notices.some((n) => n.n.issueId === issue.id && n.n.preview?.includes('Ask Rohit'))).toBe(true);
 });
 
+// kob-492: everyone in the channel reads the refusal there, so it names no issue. The asker's own notice still does.
+test("an assignment's refusal in the channel names no issue, and only the asker's notice does", async () => {
+  const { t, owner, person, ws, agentId } = await world();
+  const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Website' });
+  const issue = await person.mutation(api.issues.create, { projectId, title: 'Write the brief', assigneeId: agentId });
+  const said = await t.run(async (ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', ws)).take(100));
+  const note = said.find((m) => m.kind === 'system' && m.body.startsWith('Run not started: '))!;
+  expect(note).toBeDefined();
+  expect(note.issueId).toBeUndefined();
+  const notices = await person.query(api.inbox.list, { workspaceId: ws });
+  expect(notices.some((n) => n.n.issueId === issue.id && n.n.messageId === note._id)).toBe(true);
+});
+
 test('non-owners see only their own device quota, and revoked devices are unavailable', async () => {
   const { owner, person, ws, keyId, start, allow } = await world();
   await allow();
