@@ -18,7 +18,7 @@ use super::github_lib::{
     issue_keys, pull_keys, split_prefix, CheckSuite, Commit, Digest, Pull, PullKeys, Push, Release, RepoRef,
     WebhookText,
 };
-use super::github_store::{drop_repo, take};
+use super::github_store::{drop_repo, standalone_write, take, workspace_installation};
 use super::issues::{add_activity_by, move_from_github, By, GitHubCause};
 use super::js::{js_number, js_number_text, truthy};
 use super::project_keys::{had_key, projects_with_key, workspace_projects};
@@ -141,11 +141,13 @@ impl Connected {
 
 /// The projects a repository is connected to, through this installation. Keeps their names current.
 // TS: github.ts:890-913 (connected)
-fn connected(w: &Write, installation_id: f64, repo: &RepoRef) -> AppResult<Vec<Connected>> {
+fn connected(w: &Write, workspace: Option<&str>, installation_id: f64, repo: &RepoRef) -> AppResult<Vec<Connected>> {
     // A project being deleted is passed over while walking, so it never takes the place of one still here (KOB-35).
     let range = Index::get(Table::GithubRepos, "by_repoId")?.eq("repoId", js_number(repo.id));
     let (rows, _) = take_kept(w, &range, 50, |r| {
-        Ok(number(r, "installationId") == Some(installation_id) && live_project(w, str_of(r, "projectId"))?.is_some())
+        Ok(in_workspace(r, workspace)
+            && number(r, "installationId") == Some(installation_id)
+            && live_project(w, str_of(r, "projectId"))?.is_some_and(|p| in_workspace(&p, workspace)))
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -198,12 +200,12 @@ fn named<'p>(w: &Write, places: &'p [Connected], texts: &[Option<&str>]) -> AppR
 /// A pull request in a repository the App can see but no project is connected to (KOB-128). Merging it moves nothing,
 /// so each project with an issue it names says so, with Connect. One row per project and repository: the latest one.
 // TS: github.ts:944-984 (strayPull)
-fn stray_pull(w: &Write, d: &Pull) -> AppResult<()> {
+fn stray_pull(w: &Write, workspace: Option<&str>, d: &Pull) -> AppResult<()> {
     let keys = issue_keys(&[Some(d.branch.as_str()), Some(d.title.as_str()), Some(d.body.as_str())]);
     if keys.is_empty() {
         return Ok(());
     }
-    let inst = unique(w, Table::GithubInstallations, &[("installationId", js_number(d.installation_id))])?;
+    let inst = installation(w, workspace, d.installation_id)?;
     let Some(inst) = inst.filter(|i| !truthy(i.get("suspended"))) else { return Ok(()) };
     let projects = workspace_projects(w, str_of(&inst, "workspaceId"))?;
     let mut seen: HashSet<String> = HashSet::new();
@@ -211,7 +213,10 @@ fn stray_pull(w: &Write, d: &Pull) -> AppResult<()> {
         for named in projects_with_key(w, &projects, &k.key)? {
             let Some(issue) = issue_at(w, str_of(named, "_id"), k.number)? else { continue };
             // An issue that has moved (KOB-52) is in the project it is in now.
-            let Some(project) = live_project(w, str_of(&issue, "projectId"))? else { continue };
+            let Some(project) = live_project(w, str_of(&issue, "projectId"))?.filter(|p| in_workspace(p, workspace))
+            else {
+                continue;
+            };
             let project_id = str_of(&project, "_id");
             if !seen.insert(project_id.to_owned()) {
                 continue;
@@ -250,10 +255,10 @@ struct Target<'p> {
 }
 
 // TS: github.ts:986-1108 (onPull)
-fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
-    let places = connected(w, d.installation_id, &d.repo)?;
+fn on_pull(w: &Write, workspace: Option<&str>, d: &Pull) -> AppResult<()> {
+    let places = connected(w, workspace, d.installation_id, &d.repo)?;
     if places.is_empty() {
-        return stray_pull(w, d);
+        return stray_pull(w, workspace, d);
     }
     // `new Map(places.map(...))`: of two connections of one project, the later one.
     let by_project = |project_id: &str| places.iter().rev().find(|p| p.project_id() == project_id);
@@ -409,8 +414,8 @@ fn on_pull(w: &Write, d: &Pull) -> AppResult<()> {
 }
 
 // TS: github.ts:1112-1145 (onPush)
-fn on_push(w: &Write, d: &Push) -> AppResult<()> {
-    let places = connected(w, d.installation_id, &d.repo)?;
+fn on_push(w: &Write, workspace: Option<&str>, d: &Push) -> AppResult<()> {
+    let places = connected(w, workspace, d.installation_id, &d.repo)?;
     if places.is_empty() {
         return Ok(());
     }
@@ -422,8 +427,12 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
         let range = Index::get(Table::GithubLinks, "by_repoId_and_sha")?
             .eq("repoId", js_number(d.repo.id))
             .eq("sha", json!(c.sha));
-        let mut had: HashSet<String> =
-            take(w, &range, Order::Asc, 100)?.iter().map(|l| str_of(l, "issueId").to_owned()).collect();
+        let links = if workspace.is_some() {
+            take_kept(w, &range, 100, |row| Ok(in_workspace(row, workspace)))?.0
+        } else {
+            take(w, &range, Order::Asc, 100)?
+        };
+        let mut had: HashSet<String> = links.iter().map(|l| str_of(l, "issueId").to_owned()).collect();
         for (issue, _) in &found {
             let issue_id = str_of(issue, "_id");
             if !had.insert(issue_id.to_owned()) {
@@ -451,11 +460,14 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
 }
 
 // TS: github.ts:1149-1215 (onRelease)
-fn on_release(w: &Write, d: &Release) -> AppResult<()> {
-    let places = connected(w, d.installation_id, &d.repo)?;
+fn on_release(w: &Write, workspace: Option<&str>, d: &Release) -> AppResult<()> {
+    let places = connected(w, workspace, d.installation_id, &d.repo)?;
     // A project being deleted takes nothing more (KOB-35): its entries go with it.
     let range = Index::get(Table::ChangelogEntries, "by_releaseId")?.eq("releaseId", js_number(d.id));
-    let (entries, _) = take_kept(w, &range, 50, |e| Ok(live_project(w, str_of(e, "projectId"))?.is_some()))?;
+    let (entries, _) = take_kept(w, &range, 50, |e| {
+        Ok(in_workspace(e, workspace)
+            && live_project(w, str_of(e, "projectId"))?.is_some_and(|p| in_workspace(&p, workspace)))
+    })?;
     if d.action == "deleted" {
         for e in &entries {
             w.delete(Table::ChangelogEntries, str_of(e, "_id"))?;
@@ -514,8 +526,8 @@ fn on_release(w: &Write, d: &Release) -> AppResult<()> {
 }
 
 // TS: github.ts:1217-1243 (onChecks)
-fn on_checks(w: &Write, d: &CheckSuite) -> AppResult<()> {
-    let places = connected(w, d.installation_id, &d.repo)?;
+fn on_checks(w: &Write, workspace: Option<&str>, d: &CheckSuite) -> AppResult<()> {
+    let places = connected(w, workspace, d.installation_id, &d.repo)?;
     if places.is_empty() {
         return Ok(());
     }
@@ -549,8 +561,8 @@ fn on_checks(w: &Write, d: &CheckSuite) -> AppResult<()> {
 }
 
 // TS: github.ts:1245-1261 (onInstallation)
-fn on_installation(w: &Write, installation_id: f64, action: &str) -> AppResult<()> {
-    let inst = unique(w, Table::GithubInstallations, &[("installationId", js_number(installation_id))])?;
+fn on_installation(w: &Write, workspace: Option<&str>, installation_id: f64, action: &str) -> AppResult<()> {
+    let inst = installation(w, workspace, installation_id)?;
     let Some(inst) = inst else { return Ok(()) };
     if action != "deleted" {
         let suspended = fields(json!({ "suspended": action == "suspend" }));
@@ -558,7 +570,12 @@ fn on_installation(w: &Write, installation_id: f64, action: &str) -> AppResult<(
         return Ok(());
     }
     let range = Index::get(Table::GithubRepos, "by_installationId")?.eq("installationId", js_number(installation_id));
-    for r in take(w, &range, Order::Asc, 500)? {
+    let repos = if workspace.is_some() {
+        take_kept(w, &range, usize::MAX, |r| Ok(in_workspace(r, workspace)))?.0
+    } else {
+        take(w, &range, Order::Asc, 500)?
+    };
+    for r in repos {
         drop_repo(w, str_of(&r, "_id"))?;
     }
     w.delete(Table::GithubInstallations, str_of(&inst, "_id"))?;
@@ -566,10 +583,13 @@ fn on_installation(w: &Write, installation_id: f64, action: &str) -> AppResult<(
 }
 
 // TS: github.ts:1263-1272 (onReposRemoved)
-fn on_repos_removed(w: &Write, installation_id: f64, removed: &[f64]) -> AppResult<()> {
+fn on_repos_removed(w: &Write, workspace: Option<&str>, installation_id: f64, removed: &[f64]) -> AppResult<()> {
     for &repo_id in removed {
         let range = Index::get(Table::GithubRepos, "by_repoId")?.eq("repoId", js_number(repo_id));
-        let (rows, _) = take_kept(w, &range, 100, |r| Ok(number(r, "installationId") == Some(installation_id)))?;
+        let limit = if workspace.is_some() { usize::MAX } else { 100 };
+        let (rows, _) = take_kept(w, &range, limit, |r| {
+            Ok(in_workspace(r, workspace) && number(r, "installationId") == Some(installation_id))
+        })?;
         for r in rows {
             drop_repo(w, str_of(&r, "_id"))?;
         }
@@ -581,29 +601,82 @@ fn on_repos_removed(w: &Write, installation_id: f64, removed: &[f64]) -> AppResu
 /// delivery seen before does nothing.
 // TS: github.ts:1274-1306 (ingest)
 pub(crate) fn ingest(w: &Write, delivery: &str, d: &Digest) -> AppResult<()> {
-    let seen = Index::get(Table::GithubDeliveries, "by_deliveryId")?.eq("deliveryId", delivery);
+    standalone_write(w)?;
+    ingest_in(w, None, delivery, d)
+}
+
+fn in_workspace(row: &Doc, workspace: Option<&str>) -> bool {
+    workspace.is_none_or(|workspace| str_of(row, "workspaceId") == workspace)
+}
+
+fn installation(w: &Write, workspace: Option<&str>, id: f64) -> AppResult<Option<Doc>> {
+    match workspace {
+        Some(ws) => workspace_installation(w, ws, id),
+        None => unique(w, Table::GithubInstallations, &[("installationId", js_number(id))]),
+    }
+}
+
+/// Host-only R1 Control effect. The host verifies the caller is the connecting person's
+/// token holder under current policy, and binds the verified workspace and digest to the request.
+/// Pull/push capture for release sending is handled by the workspace-scoped R6 producer.
+#[allow(dead_code, reason = "registered by the H2 authority host")]
+pub(crate) fn ingest_authoritative(w: &Write, workspace: &str, delivery: &str, digest: &Digest) -> AppResult<()> {
+    let installation_id = match digest {
+        Digest::Pull(p) => p.installation_id,
+        Digest::Push(p) => p.installation_id,
+        Digest::Release(r) => r.installation_id,
+        Digest::Checks(c) => c.installation_id,
+        Digest::Installation { installation_id, .. } | Digest::Repos { installation_id, .. } => *installation_id,
+    };
+    let Some(installation) = workspace_installation(w, workspace, installation_id)? else { return Ok(()) };
+    if truthy(installation.get("suspended")) && !matches!(digest, Digest::Installation { .. }) {
+        return Ok(());
+    }
+    ingest_in(w, Some(workspace), delivery, digest)
+}
+
+fn ingest_in(w: &Write, workspace: Option<&str>, delivery: &str, d: &Digest) -> AppResult<()> {
+    let seen = match workspace {
+        Some(ws) => Index::get(Table::GithubDeliveries, "by_workspaceId_and_deliveryId")?
+            .eq("workspaceId", ws)
+            .eq("deliveryId", delivery),
+        None => Index::get(Table::GithubDeliveries, "by_deliveryId")?.eq("deliveryId", delivery),
+    };
     if !take(w, &seen, Order::Asc, 1)?.is_empty() {
         return Ok(());
     }
     let now = now_ms();
-    w.insert(Table::GithubDeliveries, stored(fields(json!({ "deliveryId": delivery, "at": js_number(now) })))?)?;
+    let mut receipt = fields(json!({ "deliveryId": delivery, "at": js_number(now) }));
+    if let Some(ws) = workspace {
+        receipt.insert("workspaceId".into(), json!(ws));
+    }
+    w.insert(Table::GithubDeliveries, stored(receipt)?)?;
     let old = Index::get(Table::GithubDeliveries, "by_at")?.all().lt("at", js_number(now - WEEK));
-    for o in take(w, &old, Order::Asc, FORGOTTEN)? {
+    let expired = if workspace.is_some() {
+        take_kept(w, &old, FORGOTTEN, |row| Ok(in_workspace(row, workspace)))?.0
+    } else {
+        take(w, &old, Order::Asc, FORGOTTEN)?
+    };
+    for o in expired {
         w.delete(Table::GithubDeliveries, str_of(&o, "_id"))?;
     }
 
     match d {
         Digest::Pull(p) => {
-            forward_to_releases(w, &pull_sent(p))?;
-            on_pull(w, p)
+            if workspace.is_none() {
+                forward_to_releases(w, &pull_sent(p))?;
+            }
+            on_pull(w, workspace, p)
         }
         Digest::Push(p) => {
-            forward_to_releases(w, &push_sent(p))?;
-            on_push(w, p)
+            if workspace.is_none() {
+                forward_to_releases(w, &push_sent(p))?;
+            }
+            on_push(w, workspace, p)
         }
-        Digest::Release(r) => on_release(w, r),
-        Digest::Checks(c) => on_checks(w, c),
-        Digest::Installation { installation_id, action } => on_installation(w, *installation_id, action),
-        Digest::Repos { installation_id, removed } => on_repos_removed(w, *installation_id, removed),
+        Digest::Release(r) => on_release(w, workspace, r),
+        Digest::Checks(c) => on_checks(w, workspace, c),
+        Digest::Installation { installation_id, action } => on_installation(w, workspace, *installation_id, action),
+        Digest::Repos { installation_id, removed } => on_repos_removed(w, workspace, *installation_id, removed),
     }
 }
