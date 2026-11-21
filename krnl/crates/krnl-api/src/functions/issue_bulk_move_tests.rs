@@ -469,3 +469,29 @@ fn an_old_key_still_names_its_projects_issues_and_a_moved_issues_old_key_still_f
     assert_eq!(kept["key"], "VLE");
     assert!(m.w.first(Table::RetiredKeys, &[("projectId", json!(m.vale)), ("key", json!("VAL"))]).is_none());
 }
+
+// TS: hub/convex/claims.test.ts:240 (a cross-project move cannot drop another session's live claim).
+#[test]
+fn moving_projects_cannot_drop_someone_elses_live_claim() {
+    let m = Moves::new("move-live-claim");
+    let issue = m.file("Held issue");
+    let key = m.key(&issue);
+    let (_, other_key) = m.w.key(&m.s, "Other device");
+    let other = "codex@other";
+    m.w.ok(&other_key, other, "issue_update", json!({ "id": key, "claim": true }));
+    let folder = m.folder(&m.ops, "Team", &[&m.s.owner, &m.lead]);
+
+    let reply = m.agent("issue_move", json!({ "ids": [key], "project": "Ops", "folder": "Team" }));
+    assert_eq!(reply["moved"], json!([]));
+    assert!(reply["skipped"][0]["reason"].as_str().unwrap().contains("holds this issue"));
+    let held = m.issue(&issue);
+    assert_eq!(held["projectId"], m.vale);
+    assert_eq!(held["claim"]["memberId"], m.w.member(&m.s, other));
+
+    let moved = m.move_(json!({ "issueIds": [issue], "projectId": m.ops, "folderId": folder }));
+    assert_eq!(moved["moved"].as_array().unwrap().len(), 1);
+    let moved = m.issue(&issue);
+    assert_eq!(moved["projectId"], m.ops);
+    assert!(!moved.contains_key("assigneeId"));
+    assert!(!moved.contains_key("claim"));
+}

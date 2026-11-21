@@ -1919,7 +1919,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project')))!;
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     const { found, skipped, keyOf } = await issuesNamed(ctx, me, a, MOVE_MAX);
-    const r = found.length ? await moveManyFor(ctx, me, { issueIds: found.map((i) => i._id), project, folderId: folder?._id }) : { moved: [], skipped: [] };
+    const r = found.length ? await moveManyFor(ctx, me, { issueIds: found.map((i) => i._id), project, folderId: folder?._id }, { runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined }) : { moved: [], skipped: [] };
     return {
       moved: r.moved.map((m) => ({ from: keyOf.get(m.issueId), to: m.key })),
       skipped: [...skipped, ...r.skipped.map((x) => ({ issue: keyOf.get(x.issueId), reason: x.reason }))],

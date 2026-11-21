@@ -237,8 +237,8 @@ pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Ve
 }
 
 /// Move issues to another project, into a folder of it or none. Their old keys keep working (KOB-148).
-// TS: hub/convex/agentApi.ts:1908 (issue_move)
-pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+// TS: hub/convex/agentApi.ts:1918 (issue_move)
+pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     let project = project_for(ctx, r, me, Some(need(a, "project")?))?.expect("a project named is found or refused");
     let folder = folder_for(&access(ctx, r, me), Some(&project), str(a, "folder", 200)?)?;
@@ -247,7 +247,7 @@ pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
         Moves { moved: Vec::new(), skipped: Vec::new() }
     } else {
         let ids: Vec<String> = named.found.iter().map(|i| id(i).to_owned()).collect();
-        move_many_for(ctx, w, me, &ids, &project, folder.as_ref().map(id))?
+        move_many_for(ctx, w, me, &ids, &project, folder.as_ref().map(id), verified)?
     };
     let key = |issue_id: &str| named.key_of.get(issue_id).map_or(Value::Null, |k| json!(k));
     let mut skipped = named.skipped.clone();

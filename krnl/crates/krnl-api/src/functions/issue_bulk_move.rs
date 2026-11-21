@@ -11,8 +11,9 @@ use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::agent_api::names::decide;
+use super::agent_api::{names::decide, Verified};
 use super::args::{args, id_arg, optional};
+use super::claims::assert_may_move;
 use super::github_store::take;
 use super::issue_bulk::{ids_of, reason, Skip};
 use super::issues::{add_activity, assert_may_leave_family, leave_family, next_rank, valid_assignee};
@@ -157,6 +158,11 @@ fn movable(
     Ok(issue)
 }
 
+struct PlannedMove {
+    issue: Doc,
+    unassigned: Option<String>,
+}
+
 /// Moves one issue to `folder_id` in `project_id`, once `movable` has said it may go. It takes the project's next
 /// number, and its old key keeps finding it. Its activity, description history and files go with it, and so do its
 /// GitHub links where that project is connected to their repository (`repo_ids`). An assignee who cannot see it there
@@ -166,11 +172,12 @@ fn move_issue(
     ctx: &Ctx,
     w: &Write,
     me: &Doc,
-    issue: &Doc,
+    plan: &PlannedMove,
     project_id: &str,
     folder_id: Option<&str>,
     repo_ids: &[f64],
 ) -> AppResult<String> {
+    let PlannedMove { issue, unassigned } = plan;
     let project = w.get(Table::Projects, project_id)?.expect("the project a move goes to is there");
     let from = w.get(Table::Projects, str_of(issue, "projectId"))?.expect("the project an issue is in is there");
     let number = project.get("nextIssueNumber").and_then(Value::as_f64).unwrap_or(0.0);
@@ -178,16 +185,7 @@ fn move_issue(
     let current = w.get(Table::Issues, id(issue))?.expect("the moving issue still exists");
     leave_family(ctx, w, &current, me, &format!("moved to {}", str_of(&project, "name")))?;
     w.patch(Table::Projects, id(&project), fields(json!({ "nextIssueNumber": js_number(number + 1.0) })))?;
-    let mut assignee_id = issue.get("assigneeId").and_then(Value::as_str).map(str::to_owned);
-    let mut unassigned = None;
-    if let Some(a) = assignee_id.clone() {
-        if let Err(e) = valid_assignee(ctx, w, &project, folder_id, Some(&a)) {
-            reason(e)?;
-            let name = w.get(Table::Members, &a)?.map(|m| str_of(&m, "name").to_owned());
-            unassigned = Some(name.unwrap_or_else(|| "its assignee".into()));
-            assignee_id = None;
-        }
-    }
+    let assignee_id = if unassigned.is_none() { issue.get("assigneeId").and_then(Value::as_str) } else { None };
     let old_number = issue.get("number").cloned().unwrap_or(Value::Null);
     let old_number_text = number_text(&old_number);
     w.insert(
@@ -202,17 +200,17 @@ fn move_issue(
     )?;
     let key = format!("{}-{}", str_of(&project, "key"), number_text(&js_number(number)));
     let rank = next_rank(w, id(&project), str_of(issue, "status"))?;
-    w.patch(
-        Table::Issues,
-        id(issue),
-        fields(json!({
-            "projectId": id(&project),
-            "number": js_number(number),
-            "folderId": folder_id,
-            "rank": js_number(rank),
-            "assigneeId": assignee_id,
-        })),
-    )?;
+    let mut patch = fields(json!({
+        "projectId": id(&project),
+        "number": js_number(number),
+        "folderId": folder_id,
+        "rank": js_number(rank),
+        "assigneeId": assignee_id,
+    }));
+    if unassigned.is_some() {
+        patch.insert("claim".into(), Value::Null);
+    }
+    w.patch(Table::Issues, id(issue), patch)?;
     // A pull request's link goes with it where the new project is connected to that repository (`repo_ids`), so its
     // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
     // (github.ts). `move_many_for` has counted them.
@@ -281,7 +279,7 @@ fn move_(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("not_found", "No such project"));
     };
     let me = require_member(ctx, w, str_of(&project, "workspaceId"))?;
-    let moved = move_many_for(ctx, w, &me, &a.issue_ids, &project, a.folder_id.as_deref())?;
+    let moved = move_many_for(ctx, w, &me, &a.issue_ids, &project, a.folder_id.as_deref(), &Verified::default())?;
     Ok(moved.to_json())
 }
 
@@ -305,7 +303,7 @@ impl Moves {
     }
 }
 
-// TS: hub/convex/issueBulk.ts:568 (moveManyFor)
+// TS: hub/convex/issueBulk.ts:560 (moveManyFor)
 pub(crate) fn move_many_for(
     ctx: &Ctx,
     w: &Write,
@@ -313,6 +311,7 @@ pub(crate) fn move_many_for(
     issue_ids: &[String],
     project: &Doc,
     folder_id: Option<&str>,
+    caller: &Verified,
 ) -> AppResult<Moves> {
     let project_id = id(project);
     if str_of(project, "status") == "archived" {
@@ -343,8 +342,22 @@ pub(crate) fn move_many_for(
     let mut going = Vec::new();
     let mut skipped = Vec::new();
     for issue_id in &ids {
-        match movable(ctx, w, me, issue_id, project, folder_id, &mut audience) {
-            Ok(issue) => going.push(issue),
+        let plan = movable(ctx, w, me, issue_id, project, folder_id, &mut audience).and_then(|issue| {
+            let mut unassigned = None;
+            if let Some(assignee) = issue.get("assigneeId").and_then(Value::as_str) {
+                if let Err(e) = valid_assignee(ctx, w, project, folder_id, Some(assignee)) {
+                    reason(e)?;
+                    if let Some(claim) = issue.get("claim") {
+                        assert_may_move(w, me, claim, caller.run.as_deref(), caller.session.as_deref())?;
+                    }
+                    let name = w.get(Table::Members, assignee)?;
+                    unassigned = Some(name.as_ref().map_or("its assignee", |m| str_of(m, "name")).to_owned());
+                }
+            }
+            Ok(PlannedMove { issue, unassigned })
+        });
+        match plan {
+            Ok(plan) => going.push(plan),
             Err(e) => skipped.push(Skip { issue_id: issue_id.clone(), reason: reason(e)? }),
         }
     }
@@ -352,7 +365,7 @@ pub(crate) fn move_many_for(
     // Only links to a repository the project is connected to go; the rest stay and count for nothing.
     // TS: hub/convex/issueBulk.ts:593-602
     let mut links = 0;
-    for issue in &going {
+    for PlannedMove { issue, .. } in &going {
         for repo_id in &repo_ids {
             links += take(w, &links_of(id(issue), *repo_id)?, Order::Asc, LINKS_MOVED + 1 - links)?.len();
             if links > LINKS_MOVED {
@@ -364,8 +377,9 @@ pub(crate) fn move_many_for(
         }
     }
     let mut moved = Vec::new();
-    for issue in &going {
-        match move_issue(ctx, w, me, issue, project_id, folder_id, &repo_ids) {
+    for plan in &going {
+        let issue = &plan.issue;
+        match move_issue(ctx, w, me, plan, project_id, folder_id, &repo_ids) {
             Ok(key) => moved.push(Moved { issue_id: id(issue).to_owned(), key }),
             Err(e) => skipped.push(Skip { issue_id: id(issue).to_owned(), reason: reason(e)? }),
         }

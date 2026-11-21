@@ -22,6 +22,7 @@ import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
 import { assertMayLeaveFamily, leaveFamily } from './lib/subIssues';
+import { assertMayMoveClaimed } from './lib/claims';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
@@ -495,7 +496,7 @@ async function movable(
 async function moveIssue(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  issue: Doc<'issues'>,
+  { issue, unassigned }: { issue: Doc<'issues'>; unassigned?: string },
   projectId: Id<'projects'>,
   folderId: Id<'folders'> | undefined,
   repos: Doc<'githubRepos'>[],
@@ -506,17 +507,6 @@ async function moveIssue(
   // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
   await leaveFamily(ctx, (await ctx.db.get('issues', issue._id))!, me, `moved to ${project.name}`);
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
-  let assigneeId = issue.assigneeId;
-  let unassigned: string | undefined;
-  if (assigneeId) {
-    try {
-      await validAssignee(ctx, project, folderId, assigneeId);
-    } catch (e) {
-      reason(e);
-      unassigned = (await ctx.db.get('members', assigneeId))?.name ?? 'its assignee';
-      assigneeId = undefined;
-    }
-  }
   await ctx.db.insert('issueMoves', {
     workspaceId: issue.workspaceId,
     projectId: from._id,
@@ -530,7 +520,8 @@ async function moveIssue(
     number,
     folderId,
     rank: await nextRank(ctx, project._id, issue.status),
-    assigneeId,
+    assigneeId: unassigned === undefined ? issue.assigneeId : undefined,
+    ...(unassigned !== undefined ? { claim: undefined } : {}),
   });
   // A pull request's link goes with it where the new project is connected to that repository (`repos`), so its
   // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
@@ -566,7 +557,7 @@ export const move = mutation({
   },
 });
 
-export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, project, folderId }: { issueIds: Id<'issues'>[]; project: Doc<'projects'>; folderId?: Id<'folders'> }) {
+export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, project, folderId }: { issueIds: Id<'issues'>[]; project: Doc<'projects'>; folderId?: Id<'folders'> }, caller: Pick<UpdateIssueArgs, 'runId' | 'sessionId'> = {}) {
   const projectId = project._id;
   if (project.status === 'archived')
     fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
@@ -580,11 +571,22 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
     .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
     .take(100);
   // What may go is decided first, so an issue that stays (held by the Work queue, say) counts for nothing below.
-  const going: Doc<'issues'>[] = [];
+  const going: { issue: Doc<'issues'>; unassigned?: string }[] = [];
   const skipped: Skip[] = [];
   for (const issueId of ids) {
     try {
-      going.push(await movable(ctx, me, issueId, project, folderId, audience));
+      const issue = await movable(ctx, me, issueId, project, folderId, audience);
+      let unassigned: string | undefined;
+      if (issue.assigneeId) {
+        try {
+          await validAssignee(ctx, project, folderId, issue.assigneeId);
+        } catch (e) {
+          reason(e);
+          if (issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, caller.runId, caller.sessionId);
+          unassigned = (await ctx.db.get('members', issue.assigneeId))?.name ?? 'its assignee';
+        }
+      }
+      going.push({ issue, unassigned });
     } catch (e) {
       skipped.push({ issueId, reason: reason(e) });
     }
@@ -592,7 +594,7 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
   // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
   // Only links to a repository the project is connected to go; the rest stay and count for nothing.
   let links = 0;
-  for (const issue of going)
+  for (const { issue } of going)
     for (const repoId of new Set(repos.map((r) => r.repoId))) {
       const rows = await ctx.db
         .query('githubLinks')
@@ -603,11 +605,11 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
         fail('bad_request', `These issues have more than ${LINKS_MOVED} GitHub links between them. Move fewer at once.`);
     }
   const moved: { issueId: Id<'issues'>; key: string }[] = [];
-  for (const issue of going) {
+  for (const plan of going) {
     try {
-      moved.push({ issueId: issue._id, key: await moveIssue(ctx, me, issue, projectId, folderId, repos) });
+      moved.push({ issueId: plan.issue._id, key: await moveIssue(ctx, me, plan, projectId, folderId, repos) });
     } catch (e) {
-      skipped.push({ issueId: issue._id, reason: reason(e) });
+      skipped.push({ issueId: plan.issue._id, reason: reason(e) });
     }
   }
   return { moved, skipped };

@@ -236,3 +236,25 @@ test('a claim made by a run lasts while its runner reports on it, and lapses whe
   expect((await w.read())!.claim!.lapsesAt).toBeLessThanOrEqual(Date.now());
   await w.claude('issue_update', { id: w.id, claim: true });
 });
+
+test('a cross-project move cannot drop another session’s live claim', async () => {
+  const w = await world();
+  await w.claude('issue_update', { id: w.id, claim: true });
+  await w.codex('checkin');
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  const mover = members.find(({ member }) => member.name === 'codex@rog')!.member._id;
+  const owner = members.find(({ member }) => member.role === 'owner')!.member._id;
+  const projectId = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Destination' });
+  const folderId = await w.owner.mutation(api.folders.create, { projectId, name: 'Team' });
+  await w.owner.mutation(api.folders.setAccess, { folderId, members: [owner, mover] });
+
+  expect(await w.codex('issue_move', { ids: [w.id], project: 'Destination', folder: 'Team' })).toEqual({
+    moved: [],
+    skipped: [{ issue: w.id, reason: expect.stringContaining('holds this issue') }],
+  });
+  expect((await w.read())!.claim).toMatchObject({ by: 'claude-code@rog' });
+  expect((await w.owner.mutation(api.issueBulk.move, { issueIds: [w.issueId], projectId, folderId })).moved).toHaveLength(1);
+  expect((await w.read())!.issue).toMatchObject({ projectId, folderId });
+  expect((await w.read())!.issue.assigneeId).toBeUndefined();
+  expect((await w.read())!.claim).toBeUndefined();
+});
