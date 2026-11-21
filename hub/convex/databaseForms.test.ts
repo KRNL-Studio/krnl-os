@@ -823,3 +823,31 @@ test('the bot trap does not need the check, and a half-set pair of keys takes no
   expect(calls).toHaveLength(0);
   expect(await count()).toBe(0);
 });
+
+test('a question named after the Turnstile response field saves its answer separately', async () => {
+  const { t, owner, databaseId, formId, form, publish, post } = await fixture();
+  const propertyId = 'cf-turnstile-response';
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...(await owner.query(api.databases.get, { databaseId })).database.properties,
+      { id: propertyId, name: 'Notes', type: 'text' }],
+  });
+  await owner.mutation(api.databaseForms.save, {
+    databaseId, formId, name: 'Contact us', defaults: {}, thankYou: 'Thanks',
+    fields: [...(await form()).fields, { propertyId, label: 'Notes', required: true, help: '' }],
+  });
+  const token = await publish();
+  const html = await (await t.fetch(`/api/forms/${token}`)).text();
+  const name = html.match(/<textarea[^>]* name="([^"]+)"/)?.[1];
+  expect(name).toBeTruthy();
+  const body = new URLSearchParams({ title: 'Plain', email: 'ok@example.com', [name!]: 'Without proof' });
+  expect((await post(token, body.toString(), '192.0.2.1', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect(name).not.toBe(propertyId);
+  const calls = withTurnstile();
+  body.set(name!, 'With proof');
+  body.set(propertyId, 'proof-1');
+  expect((await post(token, body.toString(), '192.0.2.2', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect(calls.map((call) => call.body.get('response'))).toEqual(['proof-1']);
+  const { rows } = await owner.query(api.databases.view, { databaseId, request: {} });
+  expect(rows.map((row) => row.values[propertyId])).toEqual(['Without proof', 'With proof']);
+});

@@ -25,6 +25,8 @@ export const FORM_DAILY_DEFAULT = 500;
 export const FORM_DAILY_MAX = 10_000;
 /** Longest text answer the form accepts. At nine encoded bytes per character a full answer still fits FORM_BODY_LIMIT. */
 export const FORM_TEXT_LIMIT = 20_000;
+/** The dot keeps question names separate from property IDs and form controls. */
+export const FORM_ANSWER_PREFIX = 'answer.';
 export type FormFeedback = { answers: Record<string, unknown>; errors: Record<string, string>; notice?: string };
 const escape = (value: string) =>
   value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -62,7 +64,7 @@ export function formHtml(
         const value = answerText(raw);
         const selected = (Array.isArray(raw) ? raw : [raw]).map(answerText);
         const describedBy = [f.help ? `${id}-help` : '', error ? `${id}-error` : ''].filter(Boolean).join(' ');
-        const attrs = `id="${id}" name="${escape(f.propertyId)}"${f.required ? ' required' : ''}${error ? ' aria-invalid="true"' : ''}${describedBy ? ` aria-describedby="${describedBy}"` : ''}`;
+        const attrs = `id="${id}" name="${FORM_ANSWER_PREFIX}${escape(f.propertyId)}"${f.required ? ' required' : ''}${error ? ' aria-invalid="true"' : ''}${describedBy ? ` aria-describedby="${describedBy}"` : ''}`;
         const options = (f.options ?? [])
           .map(
             (o) =>

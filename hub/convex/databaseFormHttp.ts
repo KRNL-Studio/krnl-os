@@ -1,12 +1,7 @@
 import { httpAction, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
-import {
-  FORM_BODY_LIMIT,
-  TURNSTILE_ORIGIN,
-  formHtml,
-  type FormFeedback,
-  type PublicForm,
-} from '../shared/databaseFormHtml';
+import { FORM_ANSWER_PREFIX, FORM_BODY_LIMIT, TURNSTILE_ORIGIN, formHtml } from '../shared/databaseFormHtml';
+import type { FormFeedback, PublicForm } from '../shared/databaseFormHtml';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
 import { TURNSTILE_FIELD, challenge, verdict, type Challenge } from './lib/turnstile';
 
@@ -157,6 +152,11 @@ export const page = httpAction(async (ctx, req) => {
   delete values._atlas_contact;
   const proof = values[TURNSTILE_FIELD];
   delete values[TURNSTILE_FIELD];
+  const entries = Object.entries(values).map(([key, value]) => [
+    key.startsWith(FORM_ANSWER_PREFIX) ? key.slice(FORM_ANSWER_PREFIX.length) : key, value,
+  ] as const);
+  values = Object.fromEntries(entries);
+  if (Object.keys(values).length !== entries.length) return rerender(ctx, token, 400, notice({}, UNREADABLE), setup);
   if (setup && (typeof proof !== 'string' || !proof))
     return rerender(ctx, token, 400, notice(values, 'Complete the check, then submit again.'), setup);
   const allowed = await ctx.runMutation(internal.databaseForms.attempt, { token });

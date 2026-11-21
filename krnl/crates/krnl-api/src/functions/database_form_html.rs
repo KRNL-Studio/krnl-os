@@ -6,6 +6,8 @@ use super::js::truthy;
 pub(super) const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
 pub(super) const FORM_BODY_LIMIT: usize = 256 * 1024;
 const FORM_TEXT_LIMIT: usize = 20_000;
+// TS: hub/shared/databaseFormHtml.ts:29.
+pub(super) const FORM_ANSWER_PREFIX: &str = "answer.";
 
 pub(super) struct Feedback {
     pub answers: Map<String, Value>,
@@ -27,7 +29,7 @@ fn escape(value: &str) -> String {
         .collect()
 }
 
-// TS: hub/shared/databaseFormHtml.ts:34 answerText. Maps own JSON keys, without prototype lookups.
+// TS: hub/shared/databaseFormHtml.ts:35 answerText. Maps own JSON keys, without prototype lookups.
 fn answer_text(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
@@ -43,7 +45,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-// TS: hub/shared/databaseFormHtml.ts:47 formHtml.
+// TS: hub/shared/databaseFormHtml.ts:46 formHtml.
 pub(super) fn form_html(
     form: Option<&Value>,
     token: &str,
@@ -83,7 +85,7 @@ pub(super) fn form_html(
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" ");
-                let mut attrs = format!("id=\"{id}\" name=\"{}\"", escape(property_id));
+                let mut attrs = format!("id=\"{id}\" name=\"{FORM_ANSWER_PREFIX}{}\"", escape(property_id));
                 if truthy(f.get("required")) {
                     attrs.push_str(" required");
                 }
