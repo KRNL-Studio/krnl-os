@@ -22,7 +22,7 @@ what's true?, and the page says so. The backend is `hub/convex/whatsTrue.ts`; th
   and the index error in red when there is one); `region "Health by tier"` (published, stale and overdue per tier);
   `region "May no longer be true"` (each record's title, tier, status, a line per reason, when it opened, the KRNL OS
   issue key as a link, and `link "Review <doc> in what's true?"`); `region "Due for review in the next 30 days"`. Both
-  lists have an empty state. **Unlink docs** sits at the foot for owners and admins and asks first (`dialog "Unlink
+  lists have an empty state. **Unlink docs** sits at the foot for owners and admins and asks first (`alertdialog "Unlink
   <name>?"`); an unlink that could not revoke the token leaves a warning bar with **Dismiss**.
 - **what's true? refuses or cannot be reached**: `what's true? did not answer` with the server's message and **Try
   again**. A refresh that fails after a good read keeps the old figures under "This may be out of date."

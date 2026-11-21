@@ -2,6 +2,7 @@ import * as React from 'react';
 import { AlertDialog as AlertDialogPrimitive } from '@base-ui/react/alert-dialog';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
+import { scrimClass } from '@/components/ui/dialog';
 
 /**
  * A question that must be answered before anything else: delete, remove, disconnect, release.
@@ -17,7 +18,7 @@ function AlertDialogContent({ className, children, ...props }: AlertDialogPrimit
     <AlertDialogPrimitive.Portal>
       <AlertDialogPrimitive.Backdrop
         data-slot="dialog-overlay"
-        className="fixed inset-0 isolate z-50 bg-black/25 duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 dark:bg-black/55"
+        className={cn(scrimClass, 'duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0')}
       />
       <AlertDialogPrimitive.Popup
         data-slot="dialog-content"
@@ -43,7 +44,7 @@ function AlertDialogFooter({ className, ...props }: React.ComponentProps<'div'>)
     <div
       data-slot="dialog-footer"
       className={cn(
-        '-mx-5 -mb-5 flex flex-col-reverse gap-2 rounded-b-2xl border-t bg-raised px-5 py-3.5 sm:flex-row sm:justify-end',
+        'sticky -bottom-5 z-10 -mx-5 -mb-5 flex flex-col-reverse gap-2 rounded-b-2xl border-t bg-raised px-5 py-3.5 sm:flex-row sm:justify-end',
         className,
       )}
       {...props}

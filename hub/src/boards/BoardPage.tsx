@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
@@ -541,11 +542,7 @@ function BoardPage() {
         <PageHeader title="Not found" />
         <Empty
           title="This board is gone, or you cannot see it"
-          action={
-            <Button variant="outline" render={<Link to={base} />}>
-              Back to boards
-            </Button>
-          }
+          action={{ label: 'Back to boards', render: <Link to={base} /> }}
         />
       </>
     );
@@ -751,30 +748,21 @@ function BoardPage() {
   );
 }
 
-/** Who is on the board now, you first, each named for a screen reader and on hover. Shown once someone else is. */
+/**
+ * Who is on the board now, you first, each named for a screen reader and on hover. Shown once someone else is. Each
+ * is their avatar, as on every other screen; the strong colours are for their pointer and its name on the canvas.
+ */
 function BoardPeople({ people, max }: { people: BoardPerson[]; max: number }) {
   if (people.length < 2) return null;
   const shown = people.slice(0, max);
   const more = people.length - shown.length;
-  const initials = (name: string) =>
-    name
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((w) => w[0].toUpperCase())
-      .join('') || '?';
   return (
     <ul aria-label="On this board" className="mr-1 flex items-center -space-x-1.5">
       {shown.map((p) => {
         const label = p.me ? `${p.name} (you)` : p.name;
         return (
-          <li
-            key={p.memberId}
-            title={label}
-            className="grid size-7 place-items-center rounded-full border-2 border-background text-2xs font-semibold text-white"
-            style={{ background: p.colour }}
-          >
-            <span aria-hidden>{initials(p.name)}</span>
+          <li key={p.memberId} title={label} className="flex rounded-full border-2 border-background">
+            <Avatar name={p.name} size={24} />
             <span className="sr-only">{label}</span>
           </li>
         );

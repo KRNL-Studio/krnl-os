@@ -10,7 +10,7 @@ export const screens = [
  ['chat-channels', `${w}/chat/c_general`, async page => { const switcher=page.getByRole('button',{name:/switch channel/});if(await switcher.isVisible())await switcher.click(); }],
  ['chat-channel-dialog', `${w}/chat/c_general`, async page => { const switcher=page.getByRole('button',{name:/switch channel/});if(await switcher.isVisible()){await switcher.click();await page.getByRole('button',{name:'New channel'}).click();}else await page.getByRole('button', { name: 'Channel', exact: true }).click(); }],
  ['project', p], ['project-chat', `${p}/chat/c_vale`], ['long-channel', `${w}/chat/c_design`], ['issues', `${p}/issues`],
- ['issues-board', `${p}/issues`, async page => { const view=page.getByRole('combobox',{name:'Issue view'});if(await view.isVisible())await view.selectOption('board');else await page.getByRole('button', { name: 'Board', exact: true }).click(); }], ['issue', `${p}/issues/i30`],
+ ['issues-board', `${p}/issues`, async page => { const view=page.getByRole('combobox',{name:'Issue view'});if(await view.isVisible()){await view.click();await page.getByRole('option',{name:'Board',exact:true}).click();}else await page.getByRole('button', { name: 'Board', exact: true }).click(); }], ['issue', `${p}/issues/i30`],
  ['issue-new', `${p}/issues`, async page => { await page.getByRole('button', { name: /New issue/ }).click(); }],
  ['issue-agent', `${p}/issues/i30`, async page => { await page.getByRole('button', { name: /Hand to an agent/ }).click(); }],
  ['issue-properties', `${p}/issues/i30`, async page => { const properties=page.getByRole('button', { name: 'Issue properties', exact: true }); if (await properties.isVisible()) await properties.click(); await page.getByRole('button', { name: /Status:/ }).last().click(); }],

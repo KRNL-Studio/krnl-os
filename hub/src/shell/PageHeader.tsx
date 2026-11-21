@@ -28,7 +28,7 @@ export function PageHeader({
   const items: Crumb[] = trail?.length ? trail : [{ label: title }];
   const top = items.length === 1;
   return (
-    <header className="atlas-header sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2 border-b border-border/70 bg-background/85 px-3 backdrop-blur-xl backdrop-saturate-150 md:px-4">
+    <header className="atlas-header sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2 border-b border-border/70 bg-background px-3 md:px-4">
       {top && (
         <>
           <SidebarTrigger className="md:hidden" aria-label="Open navigation" />
@@ -48,17 +48,28 @@ export function PageHeader({
   );
 }
 
-export function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
+/** A button under an empty state. It is an outline button unless `main` asks for the screen's one orange move. */
+export type EmptyAction = Omit<React.ComponentProps<typeof Button>, 'variant' | 'size' | 'children'> & {
+  label: React.ReactNode;
+  /** Only when nothing else on the screen is the main move: most screens already have it in the header. */
+  main?: boolean;
+};
+
+export function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: EmptyAction | (EmptyAction | false | null | undefined)[] | false | null }) {
+  const actions = (Array.isArray(action) ? action : [action]).filter((a): a is EmptyAction => !!a);
   return (
     <div className="animate-rise mx-auto flex max-w-sm flex-col items-center px-4 py-20 text-center">
-      <span aria-hidden className="relative mb-6 h-12 w-16">
-        <i className="absolute top-1 left-0 size-9 -rotate-12 rounded-xl bg-room-chat/20 ring-1 ring-room-chat/25" />
-        <i className="absolute top-0 left-4 size-10 rounded-xl bg-card shadow-raised" />
-        <i className="absolute top-2 left-8 size-9 rotate-12 rounded-xl bg-room-boards/25 ring-1 ring-room-boards/30" />
-      </span>
-      <p className="font-display text-lg font-bold tracking-[-0.02em]">{title}</p>
+      <p className="text-lg font-semibold tracking-[-0.02em]">{title}</p>
       {children && <p className="mt-1.5 text-sm text-muted-foreground">{children}</p>}
-      {action && <div className="mt-5">{action}</div>}
+      {actions.length > 0 && (
+        <div className="mt-5 flex flex-wrap justify-center gap-2">
+          {actions.map(({ label, main, ...props }, i) => (
+            <Button key={i} variant={main ? 'default' : 'outline'} {...props}>
+              {label}
+            </Button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -220,9 +220,9 @@ body.readonly #find { top: 44px; }
   content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
   background: var(--background); transition: transform var(--t-fast) var(--ease);
 }
-.switch[aria-checked="true"] { background: var(--primary-fill); }
+/* On is ink, as the app's Switch: orange is kept for what waits on you. */
+.switch[aria-checked="true"] { background: var(--foreground); }
 .switch[aria-checked="true"]::after { transform: translateX(14px); }
-:root.dark .switch[aria-checked="true"]::after { background: var(--primary-foreground); }
 :root.dark .switch[aria-checked="false"]::after { background: var(--foreground); }
 .field > .switch { margin-left: auto; }
 

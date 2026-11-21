@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { errorText } from '@/lib/errors';
@@ -85,7 +86,7 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
         {data.repos.length === 0 ? (
           <p className="text-sm text-muted-foreground">None connected yet.</p>
         ) : (
-          <ul className="divide-y rounded-lg border">
+          <Card render={<ul />} variant="list">
             {data.repos.map((r) => (
               <ConnectedRepo
                 key={r._id}
@@ -94,7 +95,7 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
                 onDisconnect={(from) => setDisconnect({ repo: r, from, open: true })}
               />
             ))}
-          </ul>
+          </Card>
         )}
       </section>
       {data.canManage && (
@@ -264,7 +265,7 @@ function AddRepo({ projectId }: { projectId: Id<'projects'> }) {
           Every repository KRNL OS can see is connected. Give it more on GitHub.
         </p>
       ) : (
-        <ul className="max-h-56 overflow-y-auto rounded-lg border">
+        <Card render={<ul />} variant="list" className="max-h-56 overflow-y-auto">
           {choices.map((r) => (
             <li key={`${r.installationId}-${r.repoId}`} className="flex items-center gap-2 px-3 py-1.5 text-sm">
               {r.private && <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private" />}
@@ -290,7 +291,7 @@ function AddRepo({ projectId }: { projectId: Id<'projects'> }) {
               </Button>
             </li>
           ))}
-        </ul>
+        </Card>
       )}
     </section>
   );

@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Markdown } from '@/chat/Markdown';
 import { StatusIcon } from '@/issues/meta';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { cn } from '@/lib/utils';
 import { homeCrumb } from '@/shell/crumbs';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { GitHubDialog } from './GitHubDialog';
@@ -59,7 +60,8 @@ export function ChangelogPage() {
           </Button>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
+      {/* With nothing to list, the empty state sits where every top-level empty state does, under the header. */}
+      <div className={cn('mx-auto w-full max-w-3xl px-4 sm:px-6', !repos.length && !entries.results.length ? 'pb-6' : 'py-6')}>
         {repos.length > 0 && (
           <p className="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>Releases from</span>
@@ -82,13 +84,7 @@ export function ChangelogPage() {
           ) : (
             <Empty
               title={repos.length ? 'No releases yet' : 'No repository connected'}
-              action={
-                canManage && !repos.length ? (
-                  <Button size="sm" onClick={() => setManage(true)}>
-                    <GitBranch /> Connect GitHub
-                  </Button>
-                ) : undefined
-              }
+              action={canManage && !repos.length && { label: <><GitBranch /> Connect GitHub</>, main: true, 'aria-haspopup': 'dialog', onClick: () => setManage(true) }}
             >
               {repos.length
                 ? 'Publish a release on GitHub and it shows up here, with the issues it finished.'
@@ -103,7 +99,7 @@ export function ChangelogPage() {
               <li key={e._id} className="animate-rise">
                 <article aria-labelledby={`release-${e._id}`}>
                   <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <h2 id={`release-${e._id}`} className="font-display text-lg font-bold tracking-[-0.02em]">
+                    <h2 id={`release-${e._id}`} className="text-lg font-semibold">
                       {e.name}
                     </h2>
                     {e.name !== e.tag && <span className="font-mono text-xs text-muted-foreground">{e.tag}</span>}
@@ -140,7 +136,11 @@ export function ChangelogPage() {
                   )}
                   {e.notes.trim() && (
                     <Card variant="padded" className="mt-3">
-                      <Markdown body={e.notes} className="text-sm" />
+                      {/* The notes' own headings are body size and semibold, a step below the release's name. */}
+                      <Markdown
+                        body={e.notes}
+                        className="text-sm [&_h1]:text-[1em]! [&_h2]:text-[1em]! [&_h3]:text-[1em]!"
+                      />
                     </Card>
                   )}
                 </article>

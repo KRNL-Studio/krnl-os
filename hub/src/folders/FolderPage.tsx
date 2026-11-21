@@ -6,6 +6,8 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
@@ -22,10 +24,10 @@ import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 
-const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; tone: string; route: string }[] = [
-  { kind: 'channel', label: 'Channels', icon: Hash, tone: 'text-room-chat', route: 'chat' },
-  { kind: 'issue', label: 'Issues', icon: CircleDot, tone: 'text-room-issues', route: 'issues' },
-  { kind: 'board', label: 'Boards', icon: Waypoints, tone: 'text-room-boards', route: 'boards' },
+const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; route: string }[] = [
+  { kind: 'channel', label: 'Channels', icon: Hash, route: 'chat' },
+  { kind: 'issue', label: 'Issues', icon: CircleDot, route: 'issues' },
+  { kind: 'board', label: 'Boards', icon: Waypoints, route: 'boards' },
 ];
 const FEATURE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'docs' } as const;
 
@@ -121,18 +123,18 @@ export function FolderPage() {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-48">
               {canOrganise && <DropdownMenuItem onClick={() => setMaking('folder')}><FolderPlus /> Folder</DropdownMenuItem>}
-              {can.chat && <DropdownMenuItem onClick={() => setMaking('channel')}><Hash className="text-room-chat" /> Channel</DropdownMenuItem>}
-              {can.issues && <DropdownMenuItem onClick={() => setMaking('issue')}><CircleDot className="text-room-issues" /> Issue</DropdownMenuItem>}
-              {can.docs && <DropdownMenuItem onClick={() => void newThing('doc')}><FileText className="text-room-docs" /> Page</DropdownMenuItem>}
-              {can.docs && <DropdownMenuItem onClick={() => void newThing('database')}><Database className="text-room-docs" /> Database</DropdownMenuItem>}
-              {can.boards && <DropdownMenuItem onClick={() => void newThing('board')}><Waypoints className="text-room-boards" /> Board</DropdownMenuItem>}
+              {can.chat && <DropdownMenuItem onClick={() => setMaking('channel')}><Hash /> Channel</DropdownMenuItem>}
+              {can.issues && <DropdownMenuItem onClick={() => setMaking('issue')}><CircleDot /> Issue</DropdownMenuItem>}
+              {can.docs && <DropdownMenuItem onClick={() => void newThing('doc')}><FileText /> Page</DropdownMenuItem>}
+              {can.docs && <DropdownMenuItem onClick={() => void newThing('database')}><Database /> Database</DropdownMenuItem>}
+              {can.boards && <DropdownMenuItem onClick={() => void newThing('board')}><Waypoints /> Board</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>
         )}
         <FolderMenu folder={folder} className="size-8 hover:bg-muted aria-expanded:bg-muted" onDeleted={() => navigate(folder.parentId ? `${base}/f/${folder.parentId}` : base, { replace: true })} />
       </PageHeader>
 
-      <div className="folder-page animate-rise mx-auto w-full max-w-4xl space-y-6 px-3 py-5 sm:px-4" data-selecting={checked.size ? '' : undefined}>
+      <div className="folder-page animate-rise mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6" data-selecting={checked.size ? '' : undefined}>
         {folder.restrictedTo && (
           <p className="flex items-center gap-2 text-base text-muted-foreground">
             <FolderLock own className="size-3.5" /> Only the people chosen for this folder, and owners and admins, can see it and everything in it.
@@ -141,7 +143,7 @@ export function FolderPage() {
         {subfolders.length > 0 && (
           <section aria-label="Folders">
             <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Folders</h2>
-            <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+            <Card variant="list" render={<ul />}>
               {subfolders.map((f) => (
                 <li key={f._id}>
                   <Link to={`${base}/f/${f._id}`} {...dragProps({ kind: 'folder', id: f._id, projectId: f.projectId }, canOrganise)} className="folder-page-row flex min-h-11 items-center gap-3 px-4 py-2.5 text-base hover:bg-muted/50">
@@ -152,7 +154,7 @@ export function FolderPage() {
                   </Link>
                 </li>
               ))}
-            </ul>
+            </Card>
           </section>
         )}
         {pagesAndDatabases.length > 0 && (
@@ -160,7 +162,7 @@ export function FolderPage() {
             <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">
               Pages and databases <span className="font-normal">{pagesAndDatabases.length}</span>
             </h2>
-            <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+            <Card variant="list" render={<ul />}>
               {pagesAndDatabases.map((i) => {
                 const isDatabase = i.kind === 'database';
                 return (
@@ -174,7 +176,7 @@ export function FolderPage() {
                       {i.icon ? (
                         <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{i.icon}</span>
                       ) : isDatabase ? (
-                        <Database className="size-4 shrink-0 text-room-docs" aria-hidden />
+                        <Database className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                       ) : (
                         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                       )}
@@ -183,7 +185,9 @@ export function FolderPage() {
                         <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                           {isDatabase ? (
                             <>
-                              <span className="rounded-sm border px-1.5 py-px">Database</span>
+                              <Badge tone="neutral" variant="outline">
+                                Database
+                              </Badge>
                               <span>{plural(i.rowCount ?? 0, 'row')}</span>
                             </>
                           ) : (
@@ -202,29 +206,29 @@ export function FolderPage() {
                   </li>
                 );
               })}
-            </ul>
+            </Card>
           </section>
         )}
-        {KINDS.map(({ kind, label, icon: Icon, tone, route }) => {
+        {KINDS.map(({ kind, label, icon: Icon, route }) => {
           const rows = items.filter((i) => i.kind === kind);
           if (!rows.length) return null;
           const editable = can[FEATURE[kind]];
           return (
             <section key={kind} aria-label={label}>
               <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">{label} <span className="font-normal">{rows.length}</span></h2>
-              <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+              <Card variant="list" render={<ul />}>
                 {rows.map((i) => (
                   <li key={i.id} className="flex min-h-11 items-center gap-2 pr-2" data-select-row>
                     {kind === 'board' && can.boards && tick({ kind: 'board', id: i.id, name: i.title })}
                     <Link to={`${base}/${route}/${i.id}`} {...dragProps({ kind, id: i.id, projectId: projectId! }, editable)} className="folder-page-row flex min-w-0 flex-1 items-center gap-3 self-stretch px-4 py-2.5 text-base hover:bg-muted/50">
-                      {kind === 'issue' && i.status ? <StatusIcon status={i.status as Status} /> : kind === 'doc' && i.icon ? <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{i.icon}</span> : <Icon className={`size-4 shrink-0 ${tone}`} aria-hidden />}
+                      {kind === 'issue' && i.status ? <StatusIcon status={i.status as Status} /> : kind === 'doc' && i.icon ? <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{i.icon}</span> : <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />}
                       {i.key && <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">{i.key}</span>}
                       <span className="min-w-0 flex-1 truncate">{i.title}</span>
                     </Link>
                     {editable && <FolderPicker compact row={i.title} projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(kind, i.id, to)} />}
                   </li>
                 ))}
-              </ul>
+              </Card>
             </section>
           );
         })}

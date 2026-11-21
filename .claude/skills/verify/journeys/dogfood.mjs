@@ -118,7 +118,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     await page.getByRole('button', { name: 'Hand to an agent', exact: true }).click();
     const runDialog = page.getByRole('dialog', { name: 'Start a run', exact: true });
-    await runDialog.getByLabel('Agent', { exact: true }).selectOption(named.member._id);
+    await runDialog.getByRole('combobox', { name: 'Agent', exact: true }).click();
+    await page.getByRole('option', { name: new RegExp(`^${name}( \\(|$)`) }).click();
     const prompt = `Read ${created.key}. Synthetic dogfood ${stamp}.`;
     await runDialog.getByLabel('What should it do?', { exact: true }).fill(prompt);
     await runDialog.getByRole('button', { name: 'Start', exact: true }).click();

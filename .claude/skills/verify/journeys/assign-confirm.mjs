@@ -23,10 +23,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   };
 
   const credential = await rpc('mutation', 'keys:create', { workspaceId, label: `Assign confirm ${stamp}` });
-  const agent = async (action, args = {}, as = host) => {
+  let inboxKey;
+  const agent = async (action, args = {}, as = host, key = credential.key) => {
     const response = await fetch(url('/api/agent'), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${credential.key}` },
+      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${key}` },
       body: JSON.stringify({ agent: as, action, args }),
     });
     const body = await response.json();
@@ -197,8 +198,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     if (isPhone) await page.keyboard.press('Escape');
 
     // An agent with no runner only finds the issue in its inbox, as a person would, so it is given it at once.
+    // A key made by hand speaks as its first name only (KOB-13), so this agent has a key of its own.
     const inbox = `inbox${stamp}@no-runner`;
-    await agent('checkin', {}, inbox);
+    inboxKey = await rpc('mutation', 'keys:create', { workspaceId, label: `Assign confirm inbox ${stamp}` });
+    await agent('checkin', {}, inbox, inboxKey.key);
     const inboxId = (await rpc('query', 'members:list', { workspaceId })).find((m) => m.member.name === inbox).member._id;
     const g = await newIssue(`Assign confirm G ${stamp}`);
     await page.goto(url(`${state.routes.issues}/${g.id}`));
@@ -225,5 +228,6 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await site.getByRole('button', { name: 'Cancel', exact: true }).click();
   } finally {
     await rpc('mutation', 'keys:revoke', { keyId: credential.id });
+    if (inboxKey) await rpc('mutation', 'keys:revoke', { keyId: inboxKey.id });
   }
 };

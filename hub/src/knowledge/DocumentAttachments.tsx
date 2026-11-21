@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { readableError } from './document';
 import { uploadDocumentAttachment, useDocumentAttachments } from './attachments';
@@ -55,7 +56,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
         ) : currentFiles === null ? (
           <p className="text-xs text-muted-foreground">Attachments are unavailable.</p>
         ) : currentFiles.length ? (
-          <ul className="divide-y rounded-lg border">
+          <Card variant="list" render={<ul />}>
             {currentFiles.map((file) => (
               <li key={file.storageId} className="flex min-w-0 flex-wrap items-center gap-2 px-3 py-2.5">
                 <span className="min-w-0 flex-1">
@@ -100,7 +101,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                 )}
               </li>
             ))}
-          </ul>
+          </Card>
         ) : (
           <p className="text-xs text-muted-foreground">No attachments yet.</p>
         )}
@@ -155,7 +156,12 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
             <p className="break-words text-xs">
               Uploading {filename} ({progress}%)
             </p>
-            <progress className="mt-1 h-2 w-full" value={progress} max={100} aria-label={`Uploading ${filename}`} />
+            <progress
+              className="mt-1 h-1.5 w-full appearance-none overflow-hidden rounded-full bg-muted [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-primary"
+              value={progress}
+              max={100}
+              aria-label={`Uploading ${filename}`}
+            />
           </div>
         )}
         {notice && (

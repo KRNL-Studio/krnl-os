@@ -213,7 +213,8 @@ test('at phone width list properties show names and can scroll sideways', async 
   await expect(properties.getByText('Notes', { exact: true })).not.toBeInViewport({ ratio: 1 });
   await properties.hover();
   await page.mouse.wheel(400, 0);
-  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 1 });
+  // Not 1: the scroller's edge can fall a fraction of a pixel inside the last name.
+  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 0.99 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
 
@@ -222,7 +223,8 @@ test('both device run limit checkboxes extend their tap targets past the visible
   await page.locator('details > summary').click();
   await expect(page.locator('details')).toHaveAttribute('open', '');
   for (const name of ['Priya on Studio', 'Priya can message your running sessions on Studio']) {
-    const checkbox = page.locator(`[data-slot="checkbox"][aria-label="${name}"]`);
+    // The label names the box (DeviceRunLimits), so it is found by that name.
+    const checkbox = page.getByRole('checkbox', { name, exact: true });
     await checkbox.scrollIntoViewIfNeeded();
     const target = await checkbox.evaluate((element) => {
       const rect = element.getBoundingClientRect();

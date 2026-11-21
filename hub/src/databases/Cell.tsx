@@ -4,7 +4,16 @@ import { Markdown } from '@/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
-import { presentValue, optionSwatch, relativeDate, dateInputValue, dateFromInput } from './presentation';
+import { DateField } from '@/components/DateField';
+import { Avatar } from '@/shell/Avatar';
+import {
+  presentValue,
+  optionSwatch,
+  relativeDate,
+  dateInputValue,
+  dateFromInput,
+  type CellMember,
+} from './presentation';
 import { RelationCell } from './RelationCell';
 import {
   automatic,
@@ -16,10 +25,9 @@ import {
   type Property,
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
+import { cn } from '@/lib/utils';
 
-/** `archived` members, and a database form's identity (`form`), name the values they are already in, and are
- *  offered only there, to be taken out. */
-type Member = { id: string; name: string; archived?: boolean; form?: boolean };
+type Member = CellMember;
 type DateValue = Extract<CellValue, { start: string }>;
 
 export const Cell = memo(function Cell({
@@ -196,11 +204,14 @@ function OptionCell({
   const selected = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
   const [picked, setPicked] = useState<string[]>(selected);
   // An archived agent or a form is offered only where it is chosen already, so it can be taken out but not put in.
-  const options: { id: string; name: string; color?: string }[] =
+  const options: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
     property.type === 'person'
-      ? members.filter((m) => !(m.archived || m.form) || selected.includes(m.id) || picked.includes(m.id)).map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
+      ? members
+          .filter((m) => !(m.archived || m.form) || selected.includes(m.id) || picked.includes(m.id))
+          .map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
       : (property.settings?.options ?? []);
-  const named: { id: string; name: string; color?: string }[] = property.type === 'person' ? members : options;
+  const named: { id: string; name: string; color?: string; agent?: boolean; url?: string }[] =
+    property.type === 'person' ? members : options;
   const change = (next: string[]) => {
     setPicked(next);
     commit(multiple ? next : (next[0] ?? null));
@@ -215,15 +226,25 @@ function OptionCell({
   };
   const pills = selected.map((id) => {
     const option = named.find((o) => o.id === id);
+    // People are named with their avatar, as everywhere else in the app; options are coloured pills.
+    if (property.type === 'person')
+      return (
+        <span key={id} className="inline-flex max-w-full min-w-0 items-center gap-1.5">
+          <Avatar name={option?.name ?? 'Member'} url={option?.url} agent={option?.agent} size={18} />
+          <span className={wrap ? 'min-w-0' : 'truncate'}>{option?.name ?? 'Member'}</span>
+        </span>
+      );
     const swatch = optionSwatch(option?.color);
     return (
       <Badge key={id} tone={swatch.tone} className={wrap ? 'max-w-full whitespace-normal' : 'max-w-full'}>
-        <span className="truncate">{option?.name ?? (property.type === 'person' ? 'Member' : 'Unknown option')}</span>
+        <span className="truncate">{option?.name ?? 'Unknown option'}</span>
       </Badge>
     );
   });
   const display = (
-    <span className="flex min-w-0 flex-wrap items-center gap-1">
+    <span
+      className={cn('flex min-w-0 flex-wrap items-center', property.type === 'person' ? 'gap-x-3 gap-y-1' : 'gap-1')}
+    >
       {pills.length ? pills : <span className="text-muted-foreground">Empty</span>}
     </span>
   );
@@ -280,16 +301,23 @@ function OptionCell({
                 className="db-option-row"
                 onClick={() => select(option.id)}
               >
-                <Badge tone={property.type === 'person' ? 'neutral' : swatch.tone} className="max-w-[12rem]">
-                  <span className="truncate">{option.name}</span>
-                </Badge>
+                {property.type === 'person' ? (
+                  <span className="inline-flex max-w-[12rem] min-w-0 items-center gap-2">
+                    <Avatar name={option.name} url={option.url} agent={option.agent} size={20} />
+                    <span className="truncate">{option.name}</span>
+                  </span>
+                ) : (
+                  <Badge tone={swatch.tone} className="max-w-[12rem]">
+                    <span className="truncate">{option.name}</span>
+                  </Badge>
+                )}
                 {on && <Check aria-hidden className="ml-auto" />}
               </button>
             );
           })}
         </div>
         {multiple && (
-          <div className="flex justify-end border-t border-border/70 p-1.5">
+          <div className="flex justify-end border-t p-1.5">
             <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>
               Done
             </Button>
@@ -452,7 +480,7 @@ function TextCell({
         href={href}
         target={property.type === 'url' ? '_blank' : undefined}
         rel="noreferrer"
-        className={`text-primary ${wrap ? 'break-all' : 'truncate'}`}
+        className={`text-primary ${wrap ? 'break-all' : 'block truncate'}`}
       >
         {text}
       </a>
@@ -460,7 +488,7 @@ function TextCell({
   else body = <span className={valueClass(wrap, !text)}>{text || 'Empty'}</span>;
   return (
     <div
-      className="flex min-w-0 items-start gap-1"
+      className={cn('flex min-w-0 gap-1', wrap ? 'items-start' : 'items-center')}
       onDoubleClick={begin}
       // On a row page a click on the value starts editing, as in a form; links and buttons keep their own click.
       onClick={
@@ -538,7 +566,6 @@ function DateCell({
   };
   const text = presentValue(value, property);
   const shown = property.settings?.relative && current ? relativeDate(current.start) : text;
-  const inputType = withTime ? 'datetime-local' : 'date';
   return (
     <Popover
       open={open}
@@ -576,31 +603,31 @@ function DateCell({
           <input type="checkbox" className="db-check" checked={withTime} onChange={(e) => flip(e.target.checked)} />
           Include time
         </label>
-        <label className="grid gap-1 text-sm">
+        <div className="grid gap-1 text-sm">
           <span className="text-muted-foreground">Start</span>
-          <input
+          <DateField
             autoFocus
-            type={inputType}
-            className="db-cell-input"
+            withTime={withTime}
+            aria-label="Start"
             value={start}
-            onChange={(e) => {
-              setStart(e.target.value);
+            onChange={(next) => {
+              setStart(next);
               setProblem('');
             }}
           />
-        </label>
-        <label className="grid gap-1 text-sm">
+        </div>
+        <div className="grid gap-1 text-sm">
           <span className="text-muted-foreground">End (optional)</span>
-          <input
-            type={inputType}
-            className="db-cell-input"
+          <DateField
+            withTime={withTime}
+            aria-label="End"
             value={end}
-            onChange={(e) => {
-              setEnd(e.target.value);
+            onChange={(next) => {
+              setEnd(next);
               setProblem('');
             }}
           />
-        </label>
+        </div>
         <label className="grid gap-1 text-sm">
           <span className="text-muted-foreground">Time zone</span>
           <input

@@ -12,9 +12,11 @@ import { Button } from '@/components/ui/button';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { SheetClose } from '@/components/ui/sheet';
 import { PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
+import { firstLine } from '@/chat/mentionText';
 import { DocumentAttachments } from '@/knowledge/DocumentAttachments';
 import { RevisionHistory } from '@/knowledge/DocumentDetails';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
@@ -23,7 +25,17 @@ import { Cell } from './Cell';
 import { RowMenu } from './Subitems';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PropertyIcon } from './PropertyIcon';
-import { formatStamp, isPinned, leadProperty, presentValue, recordBlock, undoLabel, withPin } from './presentation';
+import {
+  cellMembers,
+  type CellMember,
+  formatStamp,
+  isPinned,
+  leadProperty,
+  presentValue,
+  recordBlock,
+  undoLabel,
+  withPin,
+} from './presentation';
 import { useLastDatabaseChange } from './lastChange';
 import { requestForView } from '../../shared/databaseViewRequest';
 import {
@@ -38,7 +50,6 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 import { glideIntoView } from '@/lib/motion';
-import { cellMembers } from '@/lib/members';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -239,11 +250,7 @@ export function RowContent({
       editable={editable}
       members={names}
       commit={commitValue(p.id)}
-      open={
-        p.type === 'files'
-          ? () => glideIntoView(document.getElementById(`attachments-${rowId}`))
-          : undefined
-      }
+      open={p.type === 'files' ? () => glideIntoView(document.getElementById(`attachments-${rowId}`)) : undefined}
       upload={p.type === 'files' && pageId ? uploadFiles(p) : undefined}
     />
   );
@@ -368,7 +375,7 @@ export function RowContent({
               <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
             </div>
           )}
-          <CommentBox data={data} rowId={rowId} compact />
+          <CommentBox data={data} rowId={rowId} members={names} compact />
         </div>
       </div>
     );
@@ -406,10 +413,10 @@ export function RowContent({
               <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
             </div>
           )}
-          <CommentBox data={data} rowId={rowId} />
+          <CommentBox data={data} rowId={rowId} members={names} />
           <Activity data={data} rowId={rowId} />
           {pageId && (
-            <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
+            <div className="flex flex-wrap items-center gap-2 border-t pt-4">
               <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
                 <History />
                 {revisions ? 'Hide page revisions' : 'Page revisions'}
@@ -721,7 +728,17 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
   );
 }
 
-function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id<'databaseRows'>; compact?: boolean }) {
+function CommentBox({
+  data,
+  rowId,
+  members,
+  compact = false,
+}: {
+  data: RowData;
+  rowId: Id<'databaseRows'>;
+  members: CellMember[];
+  compact?: boolean;
+}) {
   const [body, setBody] = useState('');
   const [cursor, setCursor] = useState<string>();
   const [previous, setPrevious] = useState<(string | undefined)[]>([]);
@@ -729,6 +746,8 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
   const comments = useQuery(api.databasePages.comments, { ...args, cursor });
   const add = useMutation(api.databasePages.comment);
   const remove = useMutation(api.databasePages.removeComment);
+  // Removing asks first, as deleting a chat message does: it goes for everyone.
+  const [removing, setRemoving] = useState<{ id: Id<'databaseComments'>; line: string; open: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const heading = `record-comments-${rowId}`;
   return (
@@ -784,33 +803,41 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
           _id: Id<'databaseComments'>;
           body: string;
           author: string;
+          by: string;
           _creationTime: number;
           canRemove: boolean;
-        }) => (
-          <article className="record-comment" key={c._id}>
-            <span className="record-avatar" aria-hidden>
-              {c.author.slice(0, 2).toUpperCase()}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">
-                {c.author}
-                <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
-              </p>
-              <div className="text-md leading-6">
-                <Markdown body={c.body} />
+        }) => {
+          // The author is found by id, so two members with one name keep their own picture.
+          const who = members.find((m) => m.id === c.by);
+          return (
+            <article className="record-comment" key={c._id}>
+              <Avatar name={c.author} url={who?.url} agent={who?.agent} size={24} />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">
+                  {c.author}
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
+                </p>
+                <div className="text-sm leading-5">
+                  <Markdown body={c.body} />
+                </div>
+                {c.canRemove && (
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    className="mt-1 text-xs text-muted-foreground hover:text-destructive"
+                    onClick={(e) => {
+                      // Safari does not focus a tapped button, and the question returns the focus to it.
+                      e.currentTarget.focus({ preventScroll: true });
+                      setRemoving({ id: c._id, line: firstLine(c.body), open: true });
+                    }}
+                  >
+                    Remove comment
+                  </button>
+                )}
               </div>
-              {c.canRemove && (
-                <button
-                  type="button"
-                  className="mt-1 text-xs text-muted-foreground hover:text-destructive"
-                  onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
-                >
-                  Remove comment
-                </button>
-              )}
-            </div>
-          </article>
-        ),
+            </article>
+          );
+        },
       )}
       {(previous.length > 0 || (comments && !comments.isDone)) && (
         <div className="flex gap-2">
@@ -840,6 +867,20 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={!!removing?.open}
+        onOpenChange={(open) => !open && setRemoving((r) => r && { ...r, open: false })}
+        title="Remove this comment?"
+        description={
+          <>
+            {removing?.line && <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">“{removing.line}”</span>}
+            It goes for everyone, and this can’t be undone.
+          </>
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() => removing && remove({ commentId: removing.id })}
+      />
     </section>
   );
 }

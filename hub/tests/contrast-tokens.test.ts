@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { coloursOf } from '../src/boards/useBoardPresence';
+import { TONE_TOKENS } from '../src/databases/presentation';
 
 /*
  * The colour tokens in src/index.css, measured. Every text colour must reach 4.5:1 on the grounds it is
@@ -111,6 +113,11 @@ const pairs: Pair[] = [
   ['foreground', 'raised', TEXT],
   // The main button and the unread badge: white on the orange fill.
   ['primary-foreground', 'primary-fill', TEXT],
+  // A disabled button of any variant, or a disabled select: muted text on the muted fill, never orange and never
+  // faded, on a page, on a dialog footer and in a dialog (a faded select was 3.36:1 in the Hand to an agent dialog).
+  ['muted-foreground', 'background', TEXT, [['muted', 1]]],
+  ['muted-foreground', 'raised', TEXT, [['muted', 1]]],
+  ['muted-foreground', 'popover', TEXT, [['muted', 1]]],
   // Checked boxes, radios and switches: ink fill, the tick or thumb in the page colour. BlockNote's file panel
   // button fills with --primary and index.css gives its label the page colour too (.bn-button.bg-primary).
   ['background', 'foreground', TEXT],
@@ -123,11 +130,22 @@ const pairs: Pair[] = [
     [`${n}-fg`, `${n}-bg`, TEXT],
     [`${n}-fg`, 'background', TEXT],
   ]),
+  // History's search marks the matched words: page text on the warning tint.
+  ['foreground', 'warning-bg', TEXT],
   // The destructive button (Delete, Disconnect, Remove, Leave) on a dialog footer or a menu, hovered.
   ['danger-fg', 'raised', TEXT, [['danger-bg', 0.8]]],
   ['danger-fg', 'popover', TEXT, [['danger-bg', 0.8]]],
+  // A ghost destructive action in a row of a card (Delete forever, Remove), at rest and hovered.
+  ['destructive', 'card', TEXT],
+  ['destructive', 'card', TEXT, [['muted', 1]]],
+  // A ticked row in a card or table (Settings members, keys, archive): its quiet facts on the selection fill, and a
+  // key row's red Revoke there.
+  ['muted-foreground', 'card', TEXT, [['accent', 1]]],
+  ['destructive', 'card', TEXT, [['accent', 1]]],
   ...['backlog', 'todo', 'progress', 'review', 'done', 'blocked', 'info'].map((n): Pair => [`status-${n}-fg`, `status-${n}-bg`, TEXT]),
   ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
+  // An option's colour swatch (PropertyEditor) is its tone's ink: a graphic, 3:1 on the popover it is picked in.
+  ...Object.values(TONE_TOKENS).map(([, ink]): Pair => [ink.slice(2), 'popover', LINE]),
   // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.
   ...SURFACES.map((s): Pair => ['ring', s, LINE]),
   ...SURFACES.map((s): Pair => ['destructive', s, LINE]),
@@ -172,6 +190,31 @@ describe.each(['light', 'dark'] as const)('identity tints, %s mode', (theme) => 
       if (r < TEXT) failing.push(`${h}: ${r.toFixed(2)}`);
     }
     expect(failing).toEqual([]);
+  });
+});
+
+// People's pointers on a board (src/boards/useBoardPresence.ts) carry their name in white and a white edge, the same
+// in both themes, on whichever colour they get.
+describe('people on a board', () => {
+  it('white reaches 4.5:1 on every colour a person can get', () => {
+    const colours = [...coloursOf(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']).values()];
+    const failing = colours.filter((c) => {
+      const [l, ch, h] = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(c)!.slice(1).map(Number);
+      return 1.05 / (oklchLuminance([l, ch, h]) + 0.05) < TEXT;
+    });
+    expect(new Set(colours).size).toBe(8);
+    expect(failing).toEqual([]);
+  });
+});
+
+// The calendar's picked day (src/components/DateField.tsx) is an ink fill, and focus lands on it when the field has a
+// value. A ring drawn on the fill measured 1.8:1 in light and 1.5:1 in dark, so it stands 2px off the day on the
+// popover, as a selected colour swatch's does (PropertyEditor), and is measured there.
+describe('the calendar focus ring', () => {
+  it.each(['light', 'dark'] as const)('stands off the picked day, on the popover, at 3:1 or more (%s)', (theme) => {
+    expect(ratio(theme, 'ring', 'popover')).toBeGreaterThanOrEqual(LINE);
+    const day = readFileSync(new URL('../src/components/DateField.tsx', import.meta.url), 'utf8');
+    expect(day).toMatch(/focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover/);
   });
 });
 

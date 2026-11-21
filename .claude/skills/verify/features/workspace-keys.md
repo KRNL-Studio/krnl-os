@@ -14,7 +14,8 @@ reach anything.
   Read and write) and "Expires after" (7, 30 or 90 days, or 1 year). "Make key" shows the key once, in the
   textbox "The new key", with Copy. Done closes it, and the key is not on the page again.
 - `list` each key shows its name and last four characters, "Read only in Launch", "Expires on <day>" (or
-  "Expired on", or "Revoked"), and when it was last used. Revoke stops it at once.
+  "Expired on", or "Revoked"), and when it was last used. Revoke asks first ("Revoke <name>?", an alert dialog),
+  then stops it at once.
 - `member` in Members & access the agent's row says "Workspace key · read only in Launch". Its Access dialog says
   what the key decides, with no grant editor, because grants do nothing for it.
 
@@ -31,7 +32,7 @@ Preconditions: `doctor` is healthy.
   read-only key for Launch through the dialog, reads it from "The new key", and calls `/api/agent` with it:
   check-in answers as the key's agent whatever name is sent, `projects` lists Launch only, `issues` reads, and
   `issue_add` comes back 403 with `level: this workspace API key is read-only`. It checks Members & access, then
-  revokes the key and sees the next call come back 401.
+  revokes the key (confirming in the alert dialog) and sees the next call come back 401.
 
 ## Gotchas
 

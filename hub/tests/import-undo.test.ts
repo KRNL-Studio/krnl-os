@@ -8,7 +8,8 @@ import type { Doc, Id } from '../convex/_generated/dataModel';
 const dom = await vi.hoisted(async () => {
   const { Window } = await import('happy-dom');
   const window = new Window({ url: 'http://localhost' });
-  Object.assign(globalThis, { window, document: window.document });
+  // The column mapping is the system Select, which asks what kind of element it stands on.
+  Object.assign(globalThis, { window, document: window.document, Element: window.Element, HTMLElement: window.HTMLElement });
   return window;
 });
 
@@ -28,6 +29,7 @@ vi.mock('../src/knowledge/templates', () => ({ downloadFile: vi.fn() }));
 vi.mock('../src/components/ui/button', () => ({
   Button: ({ children, disabled, onClick }: ComponentProps<'button'>) =>
     createElement('button', { disabled, onClick }, children),
+  buttonVariants: () => '',
 }));
 vi.mock('../src/components/ui/sheet', () => {
   const part = (tag: string) => ({ children }: { children?: ReactNode }) => createElement(tag, null, children);

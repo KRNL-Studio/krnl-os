@@ -20,13 +20,15 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Card } from '@/components/ui/card';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
@@ -145,22 +147,14 @@ function NotLinked({
     <Empty
       title="Keep your product docs true"
       action={
-        canManage && (
-          <div className="flex flex-wrap justify-center gap-2">
-            {provisioning && (
-              <Button aria-haspopup="dialog" onClick={openEnable}>
-                <FileCheck2 aria-hidden /> Enable docs
-              </Button>
-            )}
-            <Button variant={provisioning ? 'outline' : 'default'} aria-haspopup="dialog" onClick={openToken}>
-              <KeyRound aria-hidden /> Link with a token
-            </Button>
-          </div>
-        )
+        canManage && [
+          !!provisioning && { label: <><FileCheck2 aria-hidden /> Enable docs</>, main: true, 'aria-haspopup': 'dialog', onClick: openEnable },
+          { label: <><KeyRound aria-hidden /> Link with a token</>, main: !provisioning, 'aria-haspopup': 'dialog', onClick: openToken },
+        ]
       }
     >
       what's true? finds docs that may no longer be true after a merge and opens{' '}
-      <code className="font-mono text-xs">docs</code> issues here. People approve the fixes in what's true?.
+      <code className="font-mono text-xs">docs</code> issues here. People approve the fixes in what's true? itself.
       {!canManage && (
         <span className="mt-3 block">
           {managers.length
@@ -189,7 +183,7 @@ function useOverview(projectId: Id<'projects'>) {
       const overview = await read({ projectId });
       if (mine === generation.current) setState({ overview, error: '', reading: false });
     } catch (e) {
-      const error = e instanceof ConvexError ? errorText(e) : "Could not reach what's true?. Try again in a moment.";
+      const error = e instanceof ConvexError ? errorText(e) : "Could not reach what's true? just now. Try again in a moment.";
       if (mine === generation.current) setState((was) => ({ overview: was.overview, error, reading: false }));
     }
   }, [read, projectId]);
@@ -227,7 +221,7 @@ function LinkedDocs({
   const appUrl = webHref(product?.appUrl ?? linked.appUrl);
   return (
     <div className="animate-rise mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6">
-      <section aria-label="Linked product" className="rounded-xl border border-border bg-card p-4">
+      <Card render={<section />} variant="padded" aria-label="Linked product">
         <div className="flex flex-wrap items-start gap-3">
           <div className="min-w-0 flex-1">
             <h2 className="font-display text-lg font-bold tracking-[-0.02em] break-words">
@@ -271,7 +265,7 @@ function LinkedDocs({
             what's true? could not read the docs: {product.indexError}
           </p>
         )}
-      </section>
+      </Card>
 
       {error && overview && (
         <div
@@ -294,11 +288,7 @@ function LinkedDocs({
       ) : error ? (
         <Empty
           title="what's true? did not answer"
-          action={
-            <Button variant="outline" disabled={reading} onClick={() => void reload()}>
-              <RotateCcw aria-hidden /> Try again
-            </Button>
-          }
+          action={{ label: <><RotateCcw aria-hidden /> Try again</>, disabled: reading, onClick: () => void reload() }}
         >
           {error}
         </Empty>
@@ -308,8 +298,8 @@ function LinkedDocs({
         </p>
       )}
 
-      <footer className="space-y-4 border-t border-border/70 pt-4 text-sm text-muted-foreground">
-        <p>Approving fixes and answering legal questions happen only in what's true?.</p>
+      <footer className="space-y-4 border-t border-border pt-4 text-sm text-muted-foreground">
+        <p>Approving fixes and answering legal questions happen only in what's true? itself.</p>
         {canManage && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <p className="min-w-0 flex-1 text-xs">Unlinking stops new docs issues here. Issues already opened stay.</p>
@@ -375,7 +365,14 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-const quiet = 'rounded-xl border border-dashed border-border px-4 py-5 text-center text-sm text-muted-foreground';
+/** Nothing to list: a quiet line in the card the list would have filled. */
+function Quiet({ children }: { children: React.ReactNode }) {
+  return (
+    <Card render={<p />} className="px-4 py-5 text-center text-sm text-muted-foreground">
+      {children}
+    </Card>
+  );
+}
 
 function Tiers({ tiers }: { tiers: Overview['tiers'] }) {
   return (
@@ -383,7 +380,7 @@ function Tiers({ tiers }: { tiers: Overview['tiers'] }) {
       {tiers.length ? (
         <ul className="grid grid-cols-2 gap-2 md:grid-cols-4">
           {tiers.map((t) => (
-            <li key={t.tier} className="rounded-xl border border-border bg-card px-3 py-2.5">
+            <Card key={t.tier} render={<li />} className="px-3 py-2.5">
               <p className="text-xs font-medium text-muted-foreground">{tierLabel(t.tier)}</p>
               <p className="mt-1 font-display text-2xl leading-none font-bold tabular-nums">
                 {t.published}
@@ -397,13 +394,11 @@ function Tiers({ tiers }: { tiers: Overview['tiers'] }) {
                   {t.overdue} overdue
                 </span>
               </p>
-            </li>
+            </Card>
           ))}
         </ul>
       ) : (
-        <p className={quiet}>
-          No published docs yet. They show here once what's true? has read them from the repository.
-        </p>
+        <Quiet>No published docs yet. They show here once what's true? has read them from the repository.</Quiet>
       )}
     </Section>
   );
@@ -429,11 +424,11 @@ function Stale({ records }: { records: StaleRecord[] }) {
   return (
     <Section title="May no longer be true" count={records.length}>
       {records.length ? (
-        <ol className="overflow-hidden rounded-xl border border-border bg-card">
+        <Card variant="list" render={<ol />}>
           {records.map((r) => (
-            <li key={r.id} className="border-b border-border/60 px-4 py-3 last:border-b-0">
+            <li key={r.id} className="px-4 py-3">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <p className="min-w-0 flex-1 basis-48 font-semibold break-words">{r.docTitle}</p>
+                <p className="min-w-0 flex-1 basis-48 text-base font-medium break-words">{r.docTitle}</p>
                 <Badge variant="outline">{tierLabel(r.tier)}</Badge>
                 <Badge tone={statusTone(r.status)}>{statusLabel(r.status)}</Badge>
               </div>
@@ -469,11 +464,9 @@ function Stale({ records }: { records: StaleRecord[] }) {
               </p>
             </li>
           ))}
-        </ol>
+        </Card>
       ) : (
-        <p className={quiet}>
-          No doc is stale. When a merge may make one untrue, it shows here and a docs issue opens.
-        </p>
+        <Quiet>No doc is stale. When a merge may make one untrue, it shows here and a docs issue opens.</Quiet>
       )}
     </Section>
   );
@@ -484,28 +477,25 @@ function Due({ docs }: { docs: DueDoc[] }) {
   return (
     <Section title="Due for review in the next 30 days" count={docs.length}>
       {docs.length ? (
-        <ul className="overflow-hidden rounded-xl border border-border bg-card">
+        <Card variant="list" render={<ul />}>
           {docs.map((d) => {
             const late = d.due < now;
             return (
-              <li
-                key={d.docId}
-                className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/60 px-4 py-2.5 last:border-b-0"
-              >
+              <li key={d.docId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
                 <span className="min-w-0 flex-1 basis-48">
                   {webHref(d.url) ? (
                     <a
                       href={webHref(d.url)}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex max-w-full items-center gap-1 font-medium hover:underline"
+                      className="inline-flex max-w-full items-center gap-1 text-base font-medium hover:underline"
                     >
                       <span className="truncate">{d.title}</span>
                       <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                       <span className="sr-only"> (review in what's true?)</span>
                     </a>
                   ) : (
-                    <span className="font-medium">{d.title}</span>
+                    <span className="text-base font-medium">{d.title}</span>
                   )}
                 </span>
                 <Badge variant="outline">{tierLabel(d.tier)}</Badge>
@@ -522,9 +512,9 @@ function Due({ docs }: { docs: DueDoc[] }) {
               </li>
             );
           })}
-        </ul>
+        </Card>
       ) : (
-        <p className={quiet}>Nothing is due for review in the next 30 days.</p>
+        <Quiet>Nothing is due for review in the next 30 days.</Quiet>
       )}
     </Section>
   );
@@ -555,29 +545,27 @@ function UnlinkDialog({
     }
   }
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && done(null)}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>Unlink {name}?</DialogTitle>
-          <DialogDescription>
+    <AlertDialog open onOpenChange={(open) => !open && !busy && done(null)}>
+      <AlertDialogContent aria-busy={busy || undefined}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Unlink {name}?</AlertDialogTitle>
+          <AlertDialogDescription>
             what's true? stops opening docs issues in this project, and KRNL OS revokes the project's token where it
             can. Issues already opened stay.
-          </DialogDescription>
-        </DialogHeader>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         )}
-        <DialogFooter>
-          <Button variant="ghost" disabled={busy} onClick={() => done(null)}>
-            Cancel
-          </Button>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy} />
           <Button variant="destructive" disabled={busy} onClick={() => void confirm()}>
             {busy ? 'Unlinking…' : 'Unlink docs'}
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

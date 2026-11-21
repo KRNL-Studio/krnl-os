@@ -1,4 +1,6 @@
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link } from 'react-router';
@@ -38,16 +40,19 @@ export function RelationCell({
       {!!relations?.hidden && <span className="shrink-0 text-muted-foreground">{relations.hidden} restricted</span>}
       {((editable && relations?.available !== false) || (relations?.rows.length ?? 0) > 0) && (
         <Popover open={editing} onOpenChange={setEditing}>
-          <PopoverTrigger className="shrink-0" aria-label={`${editable ? 'Edit' : 'Show'} ${property.name}`}>
+          <PopoverTrigger
+            className="shrink-0 rounded-sm px-1 text-muted-foreground hover:text-foreground"
+            aria-label={`${editable ? 'Edit' : 'Show'} ${property.name}`}
+          >
             {(relations?.rows.length ?? 0) > 3 ? `+${relations!.rows.length - 3} more` : editable ? '+' : '…'}
           </PopoverTrigger>
           <PopoverContent
             align="start"
-            className="w-72 max-w-[calc(100vw-2rem)]"
+            className="w-72 max-w-[calc(100vw-2rem)] gap-2 p-2"
             onKeyDown={(e) => e.stopPropagation()}
           >
             {!!relations?.rows.length && (
-              <div className="mb-2 flex max-h-40 flex-wrap gap-1 overflow-auto">
+              <div className="flex max-h-40 flex-wrap gap-1 overflow-auto">
                 {relations.rows.map((row) => (
                   <Link className="db-option max-w-full truncate" title={row.title} key={row.id} to={row.href}>
                     {row.title}
@@ -57,9 +62,8 @@ export function RelationCell({
             )}
             {editable ? (
               <>
-                <input
+                <Input
                   autoFocus
-                  className="db-cell-input"
                   placeholder="Search rows"
                   aria-label="Search related rows"
                   value={search}
@@ -70,23 +74,39 @@ export function RelationCell({
                 />
                 <div className="max-h-60 overflow-auto">
                   {page?.rows.map((row: { id: string; title: string }) => (
-                    <label className="flex gap-2 items-center rounded px-2 py-1 hover:bg-muted" key={row.id}>
+                    <label
+                      className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-sm hover:bg-muted"
+                      key={row.id}
+                    >
                       <input
                         type="checkbox"
+                        className="db-check"
                         checked={links.includes(row.id)}
                         onChange={(e) =>
                           commit(e.target.checked ? [...links, row.id] : links.filter((id) => id !== row.id))
                         }
                       />
-                      {row.title}
+                      <span className="min-w-0 truncate">{row.title}</span>
                     </label>
                   ))}
                 </div>
-                {page?.cursor && <button onClick={() => setCursor(page.cursor!)}>Next rows</button>}
-                {cursor && <button onClick={() => setCursor(undefined)}>First rows</button>}
               </>
             ) : null}
-            <button onClick={() => setEditing(false)}>Done</button>
+            <div className="flex items-center gap-1 border-t pt-2">
+              {editable && cursor && (
+                <Button size="sm" variant="ghost" onClick={() => setCursor(undefined)}>
+                  First rows
+                </Button>
+              )}
+              {editable && page?.cursor && (
+                <Button size="sm" variant="ghost" onClick={() => setCursor(page.cursor!)}>
+                  Next rows
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" className="ml-auto" onClick={() => setEditing(false)}>
+                Done
+              </Button>
+            </div>
           </PopoverContent>
         </Popover>
       )}

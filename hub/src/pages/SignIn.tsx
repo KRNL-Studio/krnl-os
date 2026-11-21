@@ -12,9 +12,8 @@ import { savePendingCode } from '@/lib/pending';
 import { cn } from '@/lib/utils';
 import { composing } from '@/lib/keys';
 import { SSO_RESUME_PATH } from '../../shared/sso';
-import { AuthFrame } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 import { Loading } from '@/shell/Loading';
-import { Logo } from '@/shell/Logo';
 
 /** Seconds before another code can be sent to the same address. */
 const RESEND_AFTER = 30;
@@ -110,19 +109,15 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
 
   return (
     <AuthFrame className="text-center">
-      <Logo className="mx-auto size-11 drop-shadow-[0_8px_24px_var(--glow)]" />
       {sentTo === null ? (
         <>
-          <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
-            {again ? 'Sign in again to confirm' : joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}
-          </h1>
-          <p className="mt-2 text-base text-balance text-muted-foreground">
+          <AuthHeading title={again ? 'Sign in again to confirm' : joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}>
             {again
               ? 'Deleting needs a sign-in from the last 10 minutes. Afterwards you go back to where you were.'
               : joining
                 ? 'Someone invited you. Sign in and you go straight in.'
                 : 'Chat, issues, docs and boards for you, your team and your agents, in one place.'}
-          </p>
+          </AuthHeading>
           <div className="mt-7 grid gap-2">
             <a
               href={provider('google')}
@@ -186,13 +181,10 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
         </>
       ) : (
         <>
-          <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
-            Check your email
-          </h1>
-          <p className="mt-2 text-base text-balance text-muted-foreground">
+          <AuthHeading title="Check your email">
             We sent a 6-digit code to <span className="font-medium text-foreground">{sentTo}</span>. It works for 10
             minutes.
-          </p>
+          </AuthHeading>
           <form
             className="mt-7 flex flex-col items-center gap-4"
             onSubmit={(e) => {

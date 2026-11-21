@@ -10,6 +10,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
 import { postBye } from '../backend/farewell';
+import { HUES } from '../lib/identity';
 
 const BEAT_MS = 15_000;
 const GONE_MS = 40_000;
@@ -19,8 +20,10 @@ const POINTER_MS = 80;
 /** Tells this page apart from the same person's other tabs. */
 const TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
-/** Colours for people on a board, each readable under white initials and none the canvas's own selection purple. */
-const COLOURS = ['#c2410c', '#0b6bcb', '#1f7a4d', '#b4237a', '#0e7490', '#a16207', '#b91c1c', '#4d7c0f'];
+/** Colours for people's pointers on a board: the identity hues (src/lib/identity.ts) dark enough for the white name
+ *  on a pointer and its white edge (4.5:1 or more on each), in both themes, and never the orange kept for what waits
+ *  on you. The list of who is here shows their avatars instead. */
+const COLOURS = HUES.map((h) => `oklch(0.48 0.13 ${h})`);
 const hashOf = (memberId: string) => {
   let h = 0;
   for (const ch of memberId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -41,7 +44,7 @@ export function coloursOf(memberIds: Iterable<string>) {
   return out;
 }
 
-export type BoardPerson = { memberId: string; name: string; colour: string; me: boolean };
+export type BoardPerson = { memberId: string; name: string; me: boolean };
 /** Someone else's page on the board: where its pointer is on the board (null when off it) and its selected card. */
 export type BoardActivity = {
   tab: string;
@@ -91,7 +94,7 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
       [...heard.values()].map(({ tab, memberId: id, name, x, y, card }) => ({
         tab,
         name,
-        colour: colours.get(id) ?? '#666',
+        colour: colours.get(id) ?? COLOURS[0],
         x,
         y,
         card,
@@ -99,12 +102,12 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
     const publish = () => {
       if (!live) return;
       colours = coloursOf([memberId, ...[...heard.values()].map((h) => h.memberId)]);
-      const list: BoardPerson[] = [{ memberId, name, colour: colours.get(memberId)!, me: true }];
+      const list: BoardPerson[] = [{ memberId, name, me: true }];
       const seen = new Set<string>([memberId]);
       for (const h of [...heard.values()].sort((a, b) => a.name.localeCompare(b.name))) {
         if (seen.has(h.memberId)) continue;
         seen.add(h.memberId);
-        list.push({ memberId: h.memberId, name: h.name, colour: colours.get(h.memberId)!, me: false });
+        list.push({ memberId: h.memberId, name: h.name, me: false });
       }
       setHeardPeople(list);
       report.current(others());
@@ -213,12 +216,7 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
 
   // You first, then everyone else by name.
   const people = useMemo(
-    () =>
-      heardPeople.length
-        ? heardPeople
-        : memberId && name
-          ? [{ memberId, name, colour: coloursOf([memberId]).get(memberId)!, me: true }]
-          : [],
+    () => (heardPeople.length ? heardPeople : memberId && name ? [{ memberId, name, me: true }] : []),
     [memberId, name, heardPeople],
   );
   const send = useCallback((a: Partial<Activity>) => tell.current(a), []);

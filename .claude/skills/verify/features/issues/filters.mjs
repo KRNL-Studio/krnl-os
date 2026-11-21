@@ -108,7 +108,8 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
 
     // 2. The address holds the view: open an issue, go Back, then reload.
     const combinedAddress = page.url();
-    await issues.getByRole('button', { name: 'Fix sitemap' }).click();
+    // Exactly: the row's priority, status and assignee buttons name the issue too.
+    await issues.getByRole('button', { name: 'Fix sitemap', exact: true }).click();
     await page.waitForURL(/\/issues\/[^?]+$/);
     await settle();
     await page.goBack();
@@ -126,7 +127,7 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
     await menu(/^Label/, /^seo\b/);
     await waitTitles(['Old redirects'], 'Done filtered by seo');
     check(same(await serverTitles({ labels: ['seo'], statuses: ['done'] }), ['Old redirects']), 'the server finds the done seo issue');
-    check(await issues.getByRole('region', { name: 'Done', exact: true }).getByRole('button', { name: 'Old redirects' }).isVisible(), 'the Done group is open');
+    check(await issues.getByRole('region', { name: 'Done', exact: true }).getByRole('button', { name: 'Old redirects', exact: true }).isVisible(), 'the Done group is open');
     await shot('filters-1c-done');
     await bar.getByRole('button', { name: /^Clear/ }).click();
     await waitTitles(everything, 'Clear again');
@@ -213,8 +214,11 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
     await shot('filters-phone-3-filtered');
     // Sort, from the sheet.
     await openSheet();
-    await sheet.getByLabel('Sort by').selectOption({ label: 'Title' });
-    await sheet.getByLabel('Sort order').selectOption({ label: 'Z to A' });
+    // The system Select: open it, then pick the option.
+    await sheet.getByRole('combobox', { name: 'Sort by' }).click();
+    await page.getByRole('option', { name: 'Title', exact: true }).click();
+    await sheet.getByRole('combobox', { name: 'Sort order' }).click();
+    await page.getByRole('option', { name: 'Z to A', exact: true }).click();
     check(query().get('sort') === 'title' && query().get('dir') === 'desc', `sort in the address: ${query()}`);
     await closeSheet();
   }

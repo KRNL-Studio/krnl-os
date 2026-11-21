@@ -17,7 +17,7 @@ const palette: [BadgeTone, [number, number, number]][] = [
   ['pink', [0xec, 0x48, 0x99]],
 ];
 
-export function hexRgb(color: string | undefined): [number, number, number] | null {
+function hexRgb(color: string | undefined): [number, number, number] | null {
   const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec((color ?? '').trim());
   if (!match) return null;
   const hex = match[1].length === 3 ? [...match[1]].map((c) => c + c).join('') : match[1];
@@ -39,9 +39,4 @@ export function optionTone(color: string | undefined): BadgeTone {
     }
   }
   return best;
-}
-
-/** The option's own colour for canvas painting; a non-hex colour falls back to the neutral ink. */
-export function optionHex(color: string | undefined): string {
-  return hexRgb(color) ? (color as string).trim() : '#8a8496';
 }

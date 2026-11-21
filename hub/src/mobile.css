@@ -8,25 +8,32 @@
 .scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
-  button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
-  [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
-    min-height: 44px;
-    min-width: 44px;
+  /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,
+     so a control that sets its own (a list's min-w-0 title, a field's min-w-40) keeps it on a phone too. The touch
+     sizes stay for every control that sets none. */
+  @layer base {
+    /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
+    button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
+    [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
+      min-height: 44px;
+      min-width: 44px;
+    }
+    input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
+    textarea { min-width: 0; }
   }
   [data-slot='button']::before { content: none !important; }
   input:not([type='checkbox'], [type='radio']), textarea:not(.font-display), select, [contenteditable='true'] {
     font-size: 16px !important;
   }
-  input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
-  textarea { min-width: 0; }
-  input[type='date'] { width: 160px; max-width: 100%; }
-  label:has(> input[type='date']) { min-height: 44px; }
   [contenteditable='true'] { overflow-wrap: anywhere; }
   input[type='checkbox'], input[type='radio'] { width: 20px; height: 20px; }
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
   /* A list row's tick box has no label around it, so the box itself is the target. */
-  input.select-check { width: 24px; height: 24px; }
+  [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
+  /* A row that cannot be ticked keeps the box's room, so its avatar lines up with the rest (SelectCheckSpace). */
+  .select-check-space { width: 24px; }
+  /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
+  .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
 
@@ -90,10 +97,11 @@
     overscroll-behavior: contain;
     overflow-wrap: anywhere;
   }
-  [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
+  /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
-  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; }
+  [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
   /* The search sheet fills most of the screen, so it does not jump as results change. */
   [data-slot='dialog-content']:has(> [data-slot='command']) {
     display: flex;
@@ -107,9 +115,11 @@
   [data-slot='command-input-wrapper'] { padding: 10px 56px 8px 12px; }
   [data-slot='command-input-wrapper'] [data-slot='input-group'] { height: 44px !important; }
   [data-slot='command-list'] { flex: 1; max-height: none; }
+  /* No taller than the room over or under its button either (--available-height), or a popover that flips above
+     (a date field's calendar) runs off the top of the screen. */
   [data-slot='dropdown-menu-content'], [data-slot='popover-content'], [data-slot='select-content'] {
     max-width: calc(100vw - 16px);
-    max-height: min(60vh, calc(var(--visual-h, 100dvh) - 80px));
+    max-height: min(60vh, calc(var(--visual-h, 100dvh) - 80px), var(--available-height, 100dvh));
     overflow-y: auto;
   }
   [data-slot='sheet-content'] {
@@ -167,7 +177,8 @@
   .issue-filters input { width: 100%; }
   /* The search, one Filter button (the filters live in its sheet) and the view switch share a row. */
   .issue-filters > .issue-filter-button { flex: 0 0 auto; }
-  .issue-filters > .phone-issue-view { flex: 0 0 86px; }
+  /* As wide as the view it names, so "Work queue" is never cut short. */
+  .issue-filters > .phone-issue-view { flex: 0 0 auto; }
   .issue-filters > span.text-muted-foreground { display: none; }
   [data-header-actions] > .folder-filter { max-width: 132px; }
   .issue-filter-sheet .folder-filter { width: 100%; }
@@ -203,21 +214,29 @@
   .inbox-meta { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .inbox-meta svg { display: inline; vertical-align: -2px; }
   .inbox-preview { display: none; }
-  /* A group's toggle and its other items line up with the titles above them. */
-  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 48px; }
-  .inbox-nested .inbox-row { padding-left: 48px; }
+  /* A group's toggle and its other items line up with the titles above them:
+     the row's 12px edge, the 24px tick box, the 28px avatar and two 8px gaps. */
+  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 80px; }
+  .inbox-nested .inbox-row { padding-left: 80px; }
   .doc-library-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
   .doc-library-excerpt { display: none; }
   .doc-library-row .mt-1 { margin-top: 2px; }
   .board-library { display: block; overflow: hidden; border-radius: 12px; background: var(--card); box-shadow: var(--shadow-raised); }
   .board-library > li + li { border-top: 1px solid var(--border); }
-  .board-library-row { display: grid; min-height: 72px; grid-template-columns: minmax(0, 1fr) 56px; grid-template-rows: auto auto; align-content: center; gap: 2px 8px; border-radius: 0; padding: 8px 12px; box-shadow: none; transform: none; }
-  .board-library-preview { grid-column: 2; grid-row: 1 / 3; align-self: center; width: 56px; height: 48px; margin: 0; }
+  .board-library-row { display: grid; min-height: 72px; grid-template-columns: minmax(0, 1fr) 56px; grid-template-rows: auto auto auto; align-content: center; gap: 2px 8px; border-radius: 0; padding: 8px 12px; box-shadow: none; transform: none; }
+  /* Beside every line (the title, the facts and a folder when it shows), so it is always level with the row's middle. */
+  .board-library-preview { grid-column: 2; grid-row: 1 / 4; align-self: center; width: 56px; height: 48px; margin: 0; }
   .board-library-title { grid-column: 1; grid-row: 1; padding: 0; }
   .board-library-meta { grid-column: 1; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
-  /* A row with a tick box keeps room for it on the left, the box centred on the row (KOB-146). */
-  .doc-select, .board-select { top: 50%; left: 14px; translate: 0 -50%; }
-  li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 40px; }
+  /* A row with a tick box keeps room for it on the left (KOB-146), with the row's 8px gap between it and what follows.
+     A page's box and icon share one line, a one-line row's middle (32px), so both stay by the title on a taller row
+     and on a page with child pages under it. A board row holds nothing nested, so its box is centred on the row,
+     level with the preview. */
+  .doc-select, .board-select { left: 12px; translate: 0 -50%; }
+  .doc-select { top: 32px; }
+  .board-select { top: 50%; }
+  .doc-library-row > :first-child { align-self: flex-start; height: 48px; margin-top: 0; align-items: center; }
+  li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 44px; }
   .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
   .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }
   .search-result-title { grid-column: 2; grid-row: 1; }
@@ -227,9 +246,6 @@
   .member-list-role { display: none; }
   .member-role-inline { display: inline; }
   .history-list-row { min-height: 64px; display: flex; align-items: center; padding-block: 8px; }
-  .device-list-row { min-height: 64px; flex-wrap: nowrap; gap: 8px; padding-block: 8px; }
-  .device-list-row > span > span:first-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 18px; overflow-wrap: anywhere; }
-  .device-list-row > span > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
 
   .bn-container, .bn-block-group, .bn-block-outer, .bn-block, .bn-block-content { min-width: 0; max-width: 100%; }
   .bn-container .bn-editor { padding-inline: 12px; }

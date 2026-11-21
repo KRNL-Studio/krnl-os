@@ -81,11 +81,7 @@ function ProjectNotFound({ going = false }: { going?: boolean }) {
       <PageHeader trail={[{ label: w.workspace.name, to: inbox }, { label: going ? 'Being deleted' : 'Project not found' }]} />
       <Empty
         title={going ? 'This project is being deleted for good' : 'This project is not here'}
-        action={
-          <Button variant="outline" size="sm" render={<Link to={inbox} />}>
-            Go to inbox
-          </Button>
-        }
+        action={{ label: 'Go to inbox', render: <Link to={inbox} /> }}
       >
         {going
           ? 'Everything in it goes with it, so it no longer opens. Pick another project from the sidebar.'
@@ -121,9 +117,9 @@ function Overview() {
           </Button>
         )}
       </PageHeader>
-      <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
         <div className="flex items-center gap-3.5">
-          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white" style={{ background: project.color }} aria-hidden>
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-lg text-lg font-semibold text-white" style={{ background: project.color }} aria-hidden>
             {project.name[0]}
           </span>
           <div className="min-w-0">
@@ -389,7 +385,7 @@ function PeopleRoom({ people }: { people: Person[] }) {
     </Button>
   ) : undefined;
   return (
-    <div id="project-people" className="mt-3 grid scroll-mt-16 gap-3">
+    <div id="project-people" className="grid scroll-mt-16 gap-6">
       <PeopleSection id="people" icon={Users} label="People" rows={humans} liveWord="online" defaultOpen action={manage} />
       {agents.length > 0 && <PeopleSection id="agents" icon={Bot} label="Agents" rows={agents} liveWord="live" defaultOpen={false} />}
     </div>
@@ -439,29 +435,28 @@ function PeopleSection({
   };
   const listId = `project-${id}-list`;
   return (
-    <section className={`project-${id} flex min-w-0 flex-col rounded-2xl bg-card shadow-raised`} aria-label={label}>
-      <div className="flex h-12 shrink-0 items-center gap-1 pr-3">
+    // A container, so the header's summary follows the card's width: the overview often puts it in a narrow column.
+    <Card render={<section />} className={`project-${id} @container flex min-w-0 flex-col`} aria-label={label}>
+      <div className="flex h-10 shrink-0 items-center gap-1 pr-2">
         <button
           type="button"
           onClick={toggle}
           aria-expanded={open}
           aria-controls={listId}
-          className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-2xl pl-4 text-left transition-colors hover:bg-muted/40"
+          className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-xl pl-4 text-left text-sm transition-colors hover:bg-muted/60"
         >
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-            <Icon className="size-4" aria-hidden />
-          </span>
-          <span className="font-medium tracking-tight">{label}</span>
-          <span className="min-w-0 truncate text-base text-muted-foreground">
-            <span className="hidden sm:inline">
+          <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="font-semibold tracking-tight">{label}</span>
+          <span className="min-w-0 truncate text-xs text-muted-foreground">
+            <span className="hidden @md:inline">
               {live.length} {liveWord} · {rows.length} with access
             </span>
-            <span className="sm:hidden">
+            <span className="@md:hidden">
               {live.length} of {rows.length} {liveWord}
             </span>
           </span>
           {!open && live.length > 0 && (
-            <span className="hidden shrink-0 sm:flex" aria-hidden>
+            <span className="hidden shrink-0 @md:flex" aria-hidden>
               {live.slice(0, 6).map((p) => (
                 <span key={p.id} className="-ml-1.5 rounded-full ring-2 ring-card first:ml-1">
                   <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={20} />
@@ -492,7 +487,7 @@ function PeopleSection({
           )}
         </div>
       )}
-    </section>
+    </Card>
   );
 }
 
@@ -556,27 +551,28 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
   };
   return (
     <section className="project-folders" aria-label="Folders">
-      <div className="mb-2 flex items-center gap-2 px-1">
-        <h3 className="text-base font-medium">Folders</h3>
+      {/* Inset like a card's header, so "Folders" lines up with "Activity" above it, and "New folder" with "All knowledge". */}
+      <div className="mb-2 flex h-7 items-center gap-2 px-4">
+        <h2 className="text-sm font-semibold tracking-tight">Folders</h2>
         {canOrganise && (
-          <Button variant="ghost" size="xs" className="ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
+          <Button variant="ghost" size="xs" className="-mr-2 ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <FolderPlus /> New folder
           </Button>
         )}
       </div>
       {!top.length ? (
-        <p className="px-1 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
+        <p className="px-4 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
       ) : (
         <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {top.map((f) => (
             <li key={f._id}>
-              <Link to={`${base}/f/${f._id}`} className="project-folder flex min-h-14 items-center gap-3 rounded-xl border border-border/70 bg-card px-3 py-2.5 transition-colors hover:bg-muted/50">
+              <Card render={<Link to={`${base}/f/${f._id}`} />} className="project-folder flex min-h-14 items-center gap-3 px-3 py-2.5 transition-colors hover:bg-muted">
                 <FolderIcon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 text-base font-medium"><span className="truncate">{f.name}</span>{f.restrictedTo && <FolderLock own />}</span>
                   <span className="block truncate text-xs text-muted-foreground">{contents === undefined ? '…' : summary(f._id)}</span>
                 </span>
-              </Link>
+              </Card>
             </li>
           ))}
         </ul>

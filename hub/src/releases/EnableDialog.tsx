@@ -11,9 +11,9 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
-import { LinkPanel } from './LinkPanel';
+import { LinkPanel, UnlinkQuestion } from './LinkPanel';
 import { changelogAddress, productLabel, validAddress, type LinkedProduct } from './model';
 
 type Choice = { id: string; name: string; products: { id: string; name: string; slug: string; linkedElsewhere: boolean }[] };
@@ -66,6 +66,7 @@ export function EnableDialog({
   const [addressTyped, setAddressTyped] = useState(false);
   const [productId, setProductId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [error, setError] = useState<{ message: string; suggestion?: string } | null>(null);
   const started = useRef(false);
 
@@ -125,7 +126,7 @@ export function EnableDialog({
   const picker = choices && choices.length > 1 && (
     <div className="space-y-1.5">
       <Label htmlFor="enable-workspace">what changed? workspace</Label>
-      <NativeSelect
+      <OptionSelect
         id="enable-workspace"
         className="w-full"
         value={workspaceId}
@@ -253,7 +254,7 @@ export function EnableDialog({
         )}
 
         <DialogFooter>
-          {current && <Button variant="outline" className="sm:mr-auto" disabled={busy} onClick={() => void remove()}>Unlink {productLabel(current)}</Button>}
+          {current && <Button variant="outline" className="sm:mr-auto" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
           <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
           {mode === 'new' && (
             <Button disabled={busy || !choices || !workspaceId || !addressOk || !nameOk} onClick={() => void run({ slug: address, name: name.trim() })}>{busy ? 'Enabling…' : adding ? 'Add' : 'Enable'}</Button>
@@ -262,6 +263,8 @@ export function EnableDialog({
             <Button disabled={busy || !choices || !workspaceId || !productId} onClick={() => void run({ productId })}>{busy ? 'Saving…' : 'Use this product'}</Button>
           )}
         </DialogFooter>
+        {/* Nested in this dialog, so Escape closes only the question. It draws nothing here: it opens over the dialog. */}
+        {current && <UnlinkQuestion product={current} open={asking} onOpenChange={setAsking} onConfirm={remove} />}
       </DialogContent>
     </Dialog>
   );
