@@ -15,14 +15,16 @@ use krnl_identity::{DeviceId, Hash32};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use super::{NOT_TAKEN, ROUND, TAKEN};
+use super::{CONFIRM, NOT_TAKEN, ROUND, TAKEN};
 use crate::store::{
-    SyncDb, V2Chunk, V2Cursor, V2Head, V2HistoryRoute, V2Stream, V2_FRAME_BYTES, V2_PEER_STAGING_BYTES, V2_ROUND_BYTES,
-    V2_ROUND_ITEMS,
+    SyncDb, V2Chunk, V2Cursor, V2Head, V2HistoryRoute, V2Stream, V2_CORE_STAGING_BYTES, V2_FRAME_BYTES,
+    V2_PEER_STAGING_BYTES, V2_ROUND_BYTES, V2_ROUND_ITEMS,
 };
 
 const FORMAT: u8 = 2;
 const PART_BYTES: usize = V2_FRAME_BYTES - 128;
+const DONE_BYTES: usize = 6;
+const STAGE_RESERVATIONS: usize = V2_CORE_STAGING_BYTES / V2_PEER_STAGING_BYTES;
 // The stage charges bytes plus per-part overhead. Normal senders finish one logical item
 // before starting another and use full SQL parts except at the end of the item.
 pub const MAX_LOGICAL_ITEM: usize = V2_PEER_STAGING_BYTES - 64 * 1024;
@@ -153,6 +155,13 @@ pub enum AdmissionKind {
 }
 
 impl AdmissionKind {
+    fn deadline(self) -> std::time::Duration {
+        match self {
+            Self::Join => ROUND,
+            Self::Pair => CONFIRM + 3 * ROUND,
+        }
+    }
+
     pub(super) fn alpn(self) -> &'static [u8] {
         match self {
             Self::Join => super::JOIN_V2_ALPN,
@@ -172,7 +181,7 @@ pub trait V2Admission: Send + Sync + 'static {
 
 #[derive(Serialize, Deserialize)]
 enum Packet {
-    Open(PageRequest),
+    Open { request: PageRequest, staged: Option<Resume> },
     Data { route: u16, item: PageItem },
     Ack(u16),
     End(Continuation),
@@ -211,6 +220,7 @@ impl Channel {
     async fn write(&mut self, packet: Packet) -> Result<()> {
         let body = postcard::to_stdvec(&(FORMAT, &packet))?;
         let size = self.check_length(body.len())?;
+        ensure_admission_terminator(&packet, self.bytes - size)?;
         self.charge_item(&packet)?;
         self.bytes -= size;
         self.send.write_all(&(body.len() as u32).to_be_bytes()).await?;
@@ -228,6 +238,7 @@ impl Channel {
         ensure!(buf[0] == FORMAT, "unsupported v2 frame format");
         let (packet, trailing): (Packet, _) = postcard::take_from_bytes(&buf[1..])?;
         ensure!(trailing.is_empty(), "trailing bytes in v2 frame");
+        ensure_admission_terminator(&packet, self.bytes)?;
         self.charge_item(&packet)?;
         Ok(packet)
     }
@@ -236,6 +247,14 @@ impl Channel {
         // Reserve room for this item's ACK plus End and Done.
         self.items > 0 && self.bytes >= V2_FRAME_BYTES + 128
     }
+}
+
+fn ensure_admission_terminator(packet: &Packet, remaining: usize) -> Result<()> {
+    ensure!(
+        !matches!(packet, Packet::Admission(_)) || remaining >= DONE_BYTES,
+        "v2 admission has no bytes left for its terminator"
+    );
+    Ok(())
 }
 
 /// An authenticated join or pair exchange. Every message is bounded and charged to the round.
@@ -259,6 +278,7 @@ pub(super) struct Transport {
     pub(super) host: Arc<dyn V2Host>,
     pub(super) local: DeviceId,
     pub(super) slots: Arc<RoundSlots>,
+    pub(super) staging_gate: Mutex<()>,
 }
 
 impl Transport {
@@ -288,10 +308,31 @@ impl Transport {
         Ok(peer)
     }
 
-    fn next(&self, remote: EndpointId, target: &Target) -> Result<Option<PageItem>> {
+    fn next(
+        &self,
+        remote: EndpointId,
+        target: &Target,
+        staged: Option<&Resume>,
+        continuation: Option<V2Cursor>,
+    ) -> Result<Option<PageItem>> {
         let peer = self.authorize(remote, Direction::Send, target)?;
         let chunk = match target {
-            Target::History(route) => self.db.v2_chunk(route, self.db.v2_peer_cursor(peer, route)?, PART_BYTES)?,
+            Target::History(route) => {
+                let cursor = continuation.unwrap_or(self.db.v2_peer_cursor(peer, route)?);
+                if continuation.is_none() && cursor.offset != 0 {
+                    let item = self
+                        .db
+                        .v2_chunk(route, V2Cursor { offset: 1, ..cursor }, 1)?
+                        .context("missing partial history item")?;
+                    let offset = staged
+                        .filter(|staged| staged.matches(target, &item))
+                        .map_or(0, |staged| staged.next)
+                        .min(cursor.offset);
+                    self.db.v2_chunk_by_hash(route, item.hash, offset, PART_BYTES)?
+                } else {
+                    self.db.v2_chunk(route, cursor, PART_BYTES)?
+                }
+            }
             Target::Proof { stream, hash, offset } => {
                 self.db.v2_chunk_by_hash(&V2HistoryRoute::Batch(stream.clone()), *hash, *offset, PART_BYTES)?
             }
@@ -323,41 +364,89 @@ impl Transport {
 
     fn receive(&self, remote: EndpointId, target: &Target, item: &PageItem) -> Result<()> {
         let peer = self.authorize(remote, Direction::Receive, target)?;
-        if let PageItem::Chunk(chunk) = item {
-            let proof = matches!(target, Target::Proof { .. }).then(|| proof_stage_key(peer, chunk.hash));
-            if !self.host.committed(peer, target, chunk.hash)? {
-                self.db.stage_v2_chunk(peer, chunk)?;
-                let offset = chunk.continuation().offset;
-                if offset != 0 {
-                    if let Some(key) = proof {
-                        self.db.kv_set(&key, &(offset as u64).to_be_bytes())?;
-                    }
-                    return Ok(());
-                }
-                self.host.commit(peer, target, item, &self.db)?;
+        let PageItem::Chunk(chunk) = item else {
+            return self.host.commit(peer, target, item, &self.db);
+        };
+        let _gate = self.staging_gate.lock().unwrap();
+        let mut stages = self.stages()?;
+        if self.host.committed(peer, target, chunk.hash)? {
+            if stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
+                self.discard_stage(&mut stages, peer)?;
             }
-            self.db.clear_v2_staged(peer, chunk.hash)?;
-            if let Some(key) = proof {
-                self.db.kv_delete(&key)?;
+            return Ok(());
+        }
+        if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
+            ensure!(chunk.offset == 0, "v2 transfer has no staged prefix");
+            self.discard_stage(&mut stages, peer)?;
+            if stages.len() == STAGE_RESERVATIONS {
+                let active = self.slots.active.lock().unwrap().iter().copied().collect::<Vec<_>>();
+                let active =
+                    active.into_iter().filter_map(|endpoint| self.host.member(endpoint).ok()).collect::<BTreeSet<_>>();
+                let abandoned = stages
+                    .iter()
+                    .map(|(owner, _)| *owner)
+                    .find(|owner| !active.contains(owner))
+                    .context("all v2 staging reservations are active")?;
+                self.discard_stage(&mut stages, abandoned)?;
             }
+            // Save the identity first. After a crash the transfer can safely restart at zero
+            // or repeat the last part, and reclamation can still find its encrypted bytes.
+            stages.push((peer, Resume::new(target, chunk)));
+            self.save_stages(&stages)?;
+        }
+        self.db.stage_v2_chunk(peer, chunk)?;
+        let next = chunk.continuation().offset;
+        if next != 0 {
+            let index = stages.iter().position(|(owner, _)| *owner == peer).context("missing v2 stage")?;
+            let mut entry = stages.remove(index);
+            entry.1.next = entry.1.next.max(next);
+            stages.push(entry);
+            self.save_stages(&stages)?;
         } else {
             self.host.commit(peer, target, item, &self.db)?;
+            self.discard_stage(&mut stages, peer)?;
         }
         Ok(())
     }
 
-    fn resume_proofs(&self, remote: EndpointId, mut request: PageRequest) -> Result<PageRequest> {
+    fn stages(&self) -> Result<Vec<(DeviceId, Resume)>> {
+        self.db
+            .kv_get(STAGES)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn save_stages(&self, stages: &[(DeviceId, Resume)]) -> Result<()> {
+        self.db.kv_set(STAGES, &serde_json::to_vec(stages)?)
+    }
+
+    fn discard_stage(&self, stages: &mut Vec<(DeviceId, Resume)>, peer: DeviceId) -> Result<()> {
+        if let Some(index) = stages.iter().position(|(owner, _)| *owner == peer) {
+            self.db.clear_v2_staged(peer, stages[index].1.hash)?;
+            stages.remove(index);
+            self.save_stages(stages)?;
+        }
+        Ok(())
+    }
+
+    fn request_resume(&self, remote: EndpointId, mut request: PageRequest) -> Result<(PageRequest, Option<Resume>)> {
         let peer = self.host.member(remote)?;
+        let _gate = self.staging_gate.lock().unwrap();
+        let staged = self.stages()?.into_iter().find(|(owner, _)| *owner == peer).map(|(_, stage)| stage);
+        let staged = match staged {
+            Some(stage) if self.db.v2_staged_chunk(peer, stage.hash, 0)?.is_some() => Some(stage),
+            _ => None,
+        };
         for target in &mut request.targets {
-            if let Target::Proof { hash, offset, .. } = target {
-                if let Some(bytes) = self.db.kv_get(&proof_stage_key(peer, *hash))? {
-                    let stored = usize::try_from(u64::from_be_bytes(bytes.as_slice().try_into()?))?;
-                    *offset = (*offset).max(stored);
-                }
+            if let Target::Proof { stream, hash, offset } = target {
+                *offset = staged
+                    .as_ref()
+                    .filter(|stage| stage.route == ResumeRoute::Proof(stream.clone()) && stage.hash == *hash)
+                    .map_or(0, |stage| stage.next);
             }
         }
         request.validate()?;
-        Ok(request)
+        Ok((request, staged))
     }
 
     async fn serve(self: &Arc<Self>, conn: &Connection, lease: &Arc<RoundLease>) -> Result<()> {
@@ -370,10 +459,11 @@ impl Transport {
         .await?;
         let (send, recv) = conn.accept_bi().await?;
         let mut channel = Channel::new(send, recv);
-        let Packet::Open(request) = channel.read().await? else { bail!("expected v2 page request") };
+        let Packet::Open { request, staged } = channel.read().await? else { bail!("expected v2 page request") };
         request.validate()?;
         let PageRequest { mut targets, start_at } = request;
         let mut exhausted = vec![false; targets.len()];
+        let mut cursors = vec![None; targets.len()];
         let mut active = targets.len();
         let mut index = usize::from(start_at);
         let mut committed = 0;
@@ -381,9 +471,14 @@ impl Transport {
             if !exhausted[index] {
                 let target = targets[index].clone();
                 let requested = target.clone();
-                if let Some(item) = self.blocking(Some(lease), move |t| t.next(remote, &requested)).await? {
+                let cursor = cursors[index];
+                let resume = staged.clone();
+                if let Some(item) =
+                    self.blocking(Some(lease), move |t| t.next(remote, &requested, resume.as_ref(), cursor)).await?
+                {
                     item.against(&target)?;
                     let progress = progress(&mut targets[index], &item);
+                    cursors[index] = progress.cursor;
                     channel.write(Packet::Data { route: index as u16, item }).await?;
                     ensure!(matches!(channel.read().await?, Packet::Ack(n) if n == committed), "invalid v2 commit ACK");
                     self.blocking(Some(lease), move |t| t.ack(remote, &target, progress.cursor)).await?;
@@ -415,18 +510,20 @@ impl Transport {
     ) -> Result<Continuation> {
         request.validate()?;
         let remote = conn.remote_id();
-        let request = self.blocking(Some(lease), move |t| t.resume_proofs(remote, request)).await?;
+        let (request, staged) = self.blocking(Some(lease), move |t| t.request_resume(remote, request)).await?;
         let (send, recv) = conn.open_bi().await?;
         let mut channel = Channel::new(send, recv);
         let mut targets = request.targets.clone();
-        channel.write(Packet::Open(request)).await?;
+        channel.write(Packet::Open { request, staged }).await?;
         let mut committed = 0;
+        let mut partial: Option<(u16, Hash32, V2Cursor)> = None;
         loop {
             match channel.read().await? {
                 Packet::Data { route, item } => {
                     let target = targets.get_mut(usize::from(route)).context("v2 item names an unrequested route")?;
                     item.against(target)?;
                     let requested = target.clone();
+                    receive_progress(&mut partial, route, &item)?;
                     progress(target, &item);
                     self.blocking(Some(lease), move |t| t.receive(remote, &requested, &item)).await?;
                     channel.write(Packet::Ack(committed)).await?;
@@ -456,8 +553,54 @@ impl Transport {
     }
 }
 
-fn proof_stage_key(peer: DeviceId, hash: Hash32) -> String {
-    format!("proof-stage/2/{}/{}", hex::encode(peer.0 .0), hex::encode(hash.0))
+const STAGES: &str = "transport-stage-index/2";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum ResumeRoute {
+    History(V2HistoryRoute),
+    Proof(V2Stream),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Resume {
+    route: ResumeRoute,
+    position: i64,
+    hash: Hash32,
+    next: usize,
+}
+
+impl Resume {
+    fn new(target: &Target, chunk: &V2Chunk) -> Self {
+        let route = match target {
+            Target::History(route) => ResumeRoute::History(route.clone()),
+            Target::Proof { stream, .. } => ResumeRoute::Proof(stream.clone()),
+            Target::Inventory { .. } => unreachable!("inventory has no fragments"),
+        };
+        Self { route, position: chunk.position, hash: chunk.hash, next: 0 }
+    }
+
+    fn matches(&self, target: &Target, chunk: &V2Chunk) -> bool {
+        let other = Self::new(target, chunk);
+        self.route == other.route && self.position == other.position && self.hash == other.hash
+    }
+}
+
+fn receive_progress(partial: &mut Option<(u16, Hash32, V2Cursor)>, route: u16, item: &PageItem) -> Result<()> {
+    if let Some((held_route, hash, cursor)) = *partial {
+        ensure!(
+            matches!(item, PageItem::Chunk(chunk)
+            if held_route == route && chunk.hash == hash && chunk.position == cursor.position && chunk.offset == cursor.offset),
+            "incomplete v2 item was interleaved"
+        );
+    }
+    *partial = match item {
+        PageItem::Chunk(chunk) if chunk.continuation().offset != 0 => {
+            ensure!(chunk.bytes.len() == PART_BYTES, "short nonfinal v2 fragment");
+            Some((route, chunk.hash, chunk.continuation()))
+        }
+        _ => None,
+    };
+    Ok(())
 }
 
 struct Progress {
@@ -541,7 +684,8 @@ impl std::fmt::Debug for Handler {
 
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let result = timeout(ROUND, self.serve(&conn)).await;
+        let deadline = self.admission.as_ref().map_or(ROUND, |(kind, _)| kind.deadline());
+        let result = timeout(deadline, self.serve(&conn)).await;
         let code = match result {
             Ok(Ok(())) => TAKEN,
             Ok(Err(error)) => {
@@ -565,7 +709,7 @@ pub async fn admission_round<T>(
     exchange: impl for<'a> FnOnce(&'a mut AdmissionChannel) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 ) -> Result<T> {
     let _lease = slots.start(peer.id)?;
-    timeout(ROUND, async {
+    timeout(kind.deadline(), async {
         let conn = endpoint.connect(peer, kind.alpn()).await?;
         let (send, recv) = conn.open_bi().await?;
         let mut channel = AdmissionChannel(Channel::new(send, recv));
@@ -609,5 +753,105 @@ mod tests {
         assert!(chunk(MAX_LOGICAL_ITEM, usize::MAX).against(&target).is_err());
         assert!(PageItem::Oversized { position: 1, hash, total: MAX_LOGICAL_ITEM + 1 }.against(&target).is_ok());
         assert!(PageItem::Oversized { position: 1, hash, total: V2_PEER_STAGING_BYTES + 1 }.against(&target).is_err());
+    }
+
+    #[test]
+    fn admission_reserves_the_exact_done_frame_at_the_round_boundary() {
+        let size = |packet: &Packet| postcard::to_stdvec(&(FORMAT, packet)).unwrap().len() + 4;
+        assert_eq!(size(&Packet::Done), DONE_BYTES);
+        let mut remaining = V2_ROUND_BYTES;
+        for _ in 0..32 {
+            let max = Packet::Admission(vec![0; PART_BYTES]);
+            remaining -= size(&max);
+            ensure_admission_terminator(&max, remaining).unwrap();
+        }
+        let accepted = Packet::Admission(vec![0; 3794]);
+        assert_eq!(remaining - size(&accepted), DONE_BYTES);
+        ensure_admission_terminator(&accepted, remaining - size(&accepted)).unwrap();
+        let overflow = Packet::Admission(vec![0; 3799]);
+        assert_eq!(remaining - size(&overflow), 1);
+        assert!(ensure_admission_terminator(&overflow, remaining - size(&overflow)).is_err());
+    }
+
+    #[test]
+    fn pairing_allows_human_confirmation_while_join_keeps_the_round_budget() {
+        assert_eq!(AdmissionKind::Join.deadline(), ROUND);
+        assert_eq!(AdmissionKind::Pair.deadline(), CONFIRM + 3 * ROUND);
+        assert!(AdmissionKind::Pair.deadline() > std::time::Duration::from_secs(45));
+    }
+
+    #[test]
+    fn receiver_will_not_interleave_incomplete_items() {
+        let mut partial = None;
+        let first = V2Chunk {
+            position: 1,
+            hash: Hash32([4; 32]),
+            offset: 0,
+            total: PART_BYTES + 1,
+            bytes: vec![0; PART_BYTES],
+        };
+        receive_progress(&mut partial, 0, &PageItem::Chunk(first.clone())).unwrap();
+        let last = V2Chunk { offset: PART_BYTES, bytes: vec![1], ..first };
+        assert!(receive_progress(&mut partial, 1, &PageItem::Chunk(last.clone())).is_err());
+        assert!(receive_progress(&mut partial, 0, &PageItem::Chunk(V2Chunk { hash: Hash32([9; 32]), ..last.clone() }))
+            .is_err());
+        receive_progress(&mut partial, 0, &PageItem::Chunk(last)).unwrap();
+        assert!(partial.is_none());
+    }
+
+    #[test]
+    fn a_fifth_peer_reclaims_an_abandoned_full_item_reservation_after_reopen() {
+        struct Host;
+        impl V2Host for Host {
+            fn ready(&self) -> Result<()> {
+                Ok(())
+            }
+            fn member(&self, endpoint: EndpointId) -> Result<DeviceId> {
+                Ok(DeviceId(krnl_identity::crypto::SignPub(*endpoint.as_bytes())))
+            }
+            fn authorize(&self, _: DeviceId, _: Direction, _: &Target) -> Result<()> {
+                Ok(())
+            }
+            fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
+                Ok(false)
+            }
+            fn commit(&self, _: DeviceId, _: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
+                Ok(())
+            }
+        }
+        let path = std::env::temp_dir()
+            .join(format!("krnl-staging-reclaim-{}", hex::encode(*krnl_identity::crypto::random32())));
+        std::fs::create_dir(&path).unwrap();
+        let open = || Transport {
+            db: Arc::new(SyncDb::open(&path.join("sync.db"), &[8; 32]).unwrap()),
+            host: Arc::new(Host),
+            local: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+            slots: Arc::default(),
+            staging_gate: Mutex::new(()),
+        };
+        let route = Target::History(V2HistoryRoute::Control);
+        let hash = Hash32([5; 32]);
+        let bytes = || vec![7; PART_BYTES];
+        let first =
+            || PageItem::Chunk(V2Chunk { position: 1, hash, offset: 0, total: MAX_LOGICAL_ITEM, bytes: bytes() });
+        let peers = std::array::from_fn::<_, 5, _>(|i| SecretKey::from_bytes(&[(i + 1) as u8; 32]).public());
+        let transport = open();
+        for &peer in &peers[..4] {
+            transport.receive(peer, &route, &first()).unwrap();
+        }
+        drop(transport);
+        let transport = open();
+        let _active = transport.slots.start(peers[0]).unwrap();
+        transport.receive(peers[4], &route, &first()).unwrap();
+        let first_peer = transport.host.member(peers[0]).unwrap();
+        let abandoned = transport.host.member(peers[1]).unwrap();
+        assert!(transport.db.v2_staged_chunk(first_peer, hash, 0).unwrap().is_some());
+        assert!(transport.db.v2_staged_chunk(abandoned, hash, 0).unwrap().is_none());
+        let request = PageRequest { targets: vec![route.clone()], start_at: 0 };
+        assert!(transport.request_resume(peers[1], request).unwrap().1.is_none());
+        transport.receive(peers[1], &route, &first()).unwrap();
+        assert!(transport.db.v2_staged_chunk(abandoned, hash, 0).unwrap().is_some());
+        drop(transport);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

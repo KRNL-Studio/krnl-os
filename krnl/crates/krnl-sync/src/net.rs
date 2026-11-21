@@ -377,7 +377,13 @@ impl V2Node {
         host: Arc<dyn V2Host>,
         admission: Arc<dyn V2Admission>,
     ) -> Result<Self> {
-        let transport = Arc::new(Transport { db, host, local: device.id(), slots: Arc::<RoundSlots>::default() });
+        let transport = Arc::new(Transport {
+            db,
+            host,
+            local: device.id(),
+            slots: Arc::<RoundSlots>::default(),
+            staging_gate: std::sync::Mutex::new(()),
+        });
         transport.blocking(None, |transport| transport.host.ready()).await?;
         let endpoint = endpoint_builder(&net)?
             .secret_key(SecretKey::from_bytes(&device.endpoint_seed()))

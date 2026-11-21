@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 pulls resume only from receiver-confirmed staging
+
+Decided for KOB-462. The v2 open frame carries the receiver's exact partial history route or
+proof identity, item hash, position and next offset. A sender can restart an uncommitted item
+from zero after reclamation and still use its monotonic durable ACK cursor for committed items.
+The pre-release open frame with a bare page request is superseded.
+
+The encrypted transport stage index reserves one full logical item per peer and four in total.
+A different transfer replaces the peer's prior reservation. A fifth peer reclaims the oldest
+inactive reservation. The receiver enforces contiguous full-sized nonfinal fragments within a round.
+Admission reserves space for the final frame. Pairing allows the same ten-minute confirmation
+window and three thirty-second transport windows as the existing native pairing server.
+
 ## 21 Nov 2026: verified onboarding can resume enrollment and adopt an exact import
 
 Decided for KOB-446 and KOB-510. The encrypted onboarding journal retains the verified signed
