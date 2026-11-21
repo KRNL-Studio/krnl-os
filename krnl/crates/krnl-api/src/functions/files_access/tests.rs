@@ -396,7 +396,7 @@ async fn attachment_bytes_cannot_cross_workspaces_or_be_rebound_to_another_docum
     assert_eq!(got.json(), json!({ "error": "No access to that workspace", "code": "forbidden" }));
 }
 
-// TS: files.test.ts:155
+// TS: hub/server/files.test.ts, "an editor can remove an attachment" and "only an app file URL claims an escaped storage id".
 #[tokio::test]
 async fn an_editor_can_remove_an_attachment_the_page_no_longer_shows_and_its_bytes_go_with_it() {
     let f = files("detach");
@@ -408,10 +408,12 @@ async fn an_editor_can_remove_an_attachment_the_page_no_longer_shows_and_its_byt
     // The page still shows the file: removing it would break the page.
     f.w.patch(Table::Docs, &f.doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
     assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
-    let block = json!([{ "type": "file", "props": { "url": format!("https://x/api/storage/p?storageId={id}") } }]);
-    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "No file here now", "blocks": block }));
+    let block = |url: &str| json!([{ "type": "file", "props": { "url": url } }]);
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "No file here now", "blocks": block(url_of(&file)) }));
     assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
-    f.w.patch(Table::Docs, &f.doc, json!({ "blocks": [] }));
+    // An outside URL with the same path and query is not a reference to this file.
+    let foreign = format!("https://example.com/api/storage/p?storageId={id}");
+    f.w.patch(Table::Docs, &f.doc, json!({ "blocks": block(&foreign) }));
     assert_eq!(refused(detach(&f.outsider, &f.doc)), "No access to that workspace");
     assert_eq!(refused(detach(&f.w.owner, &f.other_doc)), "That file is not attached to this page");
     assert_eq!(detach(&f.w.owner, &f.doc).unwrap(), Value::Null);
