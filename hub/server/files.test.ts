@@ -628,3 +628,45 @@ test.each([false, true])('folder deletion preserves a retained file audience (re
     expect(await ctx.db.get('docs', otherDocId)).not.toBeNull();
   });
 });
+
+test('workspace purge never grants access to an ambiguous file as a claim disappears', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.insert('docMedia', {
+      docId: foreignDocId, workspaceId: foreignWs, storageId: file.storageId,
+      createdBy: outsiderId, name: file.name, size: file.size, contentType: file.contentType,
+    });
+  });
+  const read = () => query(outsider, 'filesAccess:read', { storageId: file.storageId });
+  expect(await read()).toBeNull();
+  const root = newRoot(owner);
+  const first = await runStorageMutation(root, ctx => purge(ctx, { kind: 'workspace', id: ws }, { budget: { left: 2 } }));
+  expect(first.done).toBe(false);
+  await Promise.all(root.background);
+  expect(await read()).toBeNull();
+  await edit(outsider, async ctx => {
+    expect(await ctx.db.system.get('_storage', file.storageId)).toBeNull();
+    expect(await ctx.db.get('docs', foreignDocId)).not.toBeNull();
+  });
+});
+
+test('workspace purge preserves an archived board’s independent claim but only restoration gives access', async () => {
+  const { file } = await uploaded();
+  const boardId = await edit(owner, async (ctx: MutationCtx) => {
+    const board = await ctx.db.insert('boards', { workspaceId: foreignWs, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: outsiderId, updatedBy: outsiderId, updatedAt: Date.now(), archived: true });
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', file.storageId)).unique();
+    await ctx.db.delete('docMedia', claim!._id);
+    await ctx.db.insert('boardMedia', { boardId: board, storageId: file.storageId, name: 'image.png' });
+    return board;
+  });
+  const read = () => query(outsider, 'filesAccess:read', { storageId: file.storageId });
+  expect(await read()).toBeNull();
+  await edit(owner, ctx => purge(ctx, { kind: 'workspace', id: ws }));
+  expect(await read()).toBeNull();
+  await edit(outsider, async ctx => {
+    expect(await ctx.db.system.get('_storage', file.storageId)).toMatchObject({ workspaceId: foreignWs });
+    await ctx.db.patch('boards', boardId, { archived: false });
+  });
+  const kept = await read();
+  expect((await download(kept.url)).status).toBe(200);
+});

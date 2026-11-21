@@ -1239,3 +1239,78 @@ async fn folder_deletion_preserves_a_retained_file_audience_until_its_project_en
             .unwrap();
     }
 }
+
+// TS: hub/server/files.test.ts workspace purge never grants access to an ambiguous file.
+#[test]
+fn workspace_purge_never_grants_access_to_an_ambiguous_file() {
+    use crate::functions::purge::{purge_within, Options, Root, RootKind};
+
+    let f = files("purge-ambiguous-file");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.w.put(
+        Table::DocMedia,
+        json!({
+            "docId": f.foreign_doc, "workspaceId": f.foreign_ws, "storageId": id,
+            "createdBy": f.outsider_id, "name": file["name"], "size": file["size"], "contentType": file["contentType"],
+        }),
+    );
+    let root = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    let mut deletion_id = None;
+    let mut done = false;
+    let mut saw_one = false;
+    for _ in 0..30 {
+        assert!(f.read(&f.outsider, id).is_null());
+        let p = f
+            .app()
+            .store
+            .write(|w| {
+                Ok(purge_within(w, &root, Options { by: None, deletion_id: deletion_id.clone() }, Some(&mut 2))?)
+            })
+            .unwrap();
+        saw_one |=
+            f.app().store.read(|r| Ok(claims_of(r, id)?.count == 1 && r.get(Table::Storage, id)?.is_some())).unwrap();
+        if p.done {
+            done = true;
+            break;
+        }
+        deletion_id = Some(p.deletion_id);
+    }
+    assert!(done && saw_one);
+    assert!(f.read(&f.outsider, id).is_null());
+    assert!(f.app().store.read(|r| r.get(Table::Storage, id)).unwrap().is_none());
+}
+
+// TS: hub/server/files.test.ts workspace purge preserves an archived board's independent claim.
+#[tokio::test]
+async fn workspace_purge_preserves_an_archived_boards_independent_claim() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    let f = files("purge-archived-board-file");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let board = f.w.put(
+        Table::Boards,
+        json!({
+            "workspaceId":f.foreign_ws, "name":"Board", "board":"{}", "archived":true,
+            "createdBy":f.outsider_id, "updatedBy":f.outsider_id,
+        }),
+    );
+    f.app()
+        .store
+        .write(|w| {
+            w.delete(Table::DocMedia, str_of(&claims_of(w, id)?.doc_media[0], "_id"))?;
+            w.insert(Table::BoardMedia, fields(json!({ "boardId":board, "storageId":id, "name":"image.png" })))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.read(&f.outsider, id).is_null());
+    let root = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    assert!(f.app().store.write(|w| Ok(purge(w, &root, Options::default())?)).unwrap().done);
+    assert!(f.read(&f.outsider, id).is_null());
+    let stored = f.app().store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+    assert_eq!(stored["workspaceId"], f.foreign_ws);
+    f.w.patch(Table::Boards, &board, json!({ "archived": false }));
+    let kept = f.read(&f.outsider, id);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+}

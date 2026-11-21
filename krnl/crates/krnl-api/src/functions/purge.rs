@@ -877,6 +877,16 @@ fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
 
 /// TS: lib/purge.ts:620 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
+    // TS: hub/convex/lib/purge.ts removeRow. Keep ambiguous claims blocked across batches.
+    for field in entry(table).map_or(&[][..], |e| e.files) {
+        if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            if claims_of(w, id)?.count > 1
+                && w.get(Table::Storage, id)?.is_some_and(|row| !storage::ambiguous_claims(&row))
+            {
+                w.patch(Table::Storage, id, fields(json!({ "ambiguousClaims": true })))?;
+            }
+        }
+    }
     w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
     if table == Table::Docs {
@@ -999,6 +1009,9 @@ fn kept_claim(r: &Read, file: &str) -> AppResult<bool> {
 
 /// The workspace of an independently kept claim that survives this workspace's purge.
 fn surviving_file_workspace(r: &Read, file: &str, leaving: &str) -> AppResult<Option<String>> {
+    if r.get(Table::Storage, file)?.is_some_and(|row| storage::ambiguous_claims(&row)) {
+        return Ok(None);
+    }
     if let Some(workspace) = claimed_file_workspace(r, file)? {
         if workspace != leaving && r.get(Table::Workspaces, &workspace)?.is_some() {
             return Ok(Some(workspace));

@@ -155,6 +155,9 @@ fn attachment_for(
     if claims.count != 1 {
         return Ok(None);
     }
+    if r.get(Table::Storage, storage_id)?.is_none_or(|row| storage::ambiguous_claims(&row)) {
+        return Ok(None);
+    }
     let member_in = |workspace_id: &str| -> AppResult<Option<Doc>> {
         let me = match member {
             Some(m) => m.clone(),
@@ -881,7 +884,7 @@ pub(crate) fn claimed_file_workspace(r: &Read, storage_id: &str) -> AppResult<Op
         );
     }
     let Some(board) = r.get(Table::Boards, str_of(&claims.board_media[0], "boardId"))? else { return Ok(None) };
-    Ok((!archived(&board)).then(|| str_of(&board, "workspaceId").to_owned()))
+    Ok(Some(str_of(&board, "workspaceId").to_owned()))
 }
 
 #[cfg(test)]

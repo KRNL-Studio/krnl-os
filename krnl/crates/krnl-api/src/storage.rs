@@ -19,7 +19,7 @@ use krnl_core::id::is_id_of;
 use krnl_core::{AppError, Table};
 use krnl_store::{
     rusqlite::{params, OptionalExtension},
-    Read, Write,
+    Doc, Read, Write,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -260,9 +260,13 @@ pub fn storage_generate_upload_url() -> Result<String> {
     bail!("Upload links need an owner, a target and a workspace")
 }
 
+pub(crate) fn ambiguous_claims(row: &Doc) -> bool {
+    row.get("ambiguousClaims").and_then(Value::as_bool) == Some(true)
+}
+
 // TS: hub/server/engine/runtime.ts:1508
 pub fn get_url(app: &App, r: &Read, storage_id: &str, context: Option<&StorageContext>) -> Result<Option<String>> {
-    let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
+    let Some(row) = r.get(Table::Storage, storage_id)?.filter(|row| !ambiguous_claims(row)) else { return Ok(None) };
     Ok(Some(public_url(app, row.get("path").and_then(Value::as_str).unwrap_or("undefined"), Some(storage_id), context)))
 }
 
@@ -363,7 +367,9 @@ pub fn copy_stored_file(
     owner: &str,
     limits: Limits,
 ) -> Result<String> {
-    let Some(row) = w.get(Table::Storage, storage_id)? else { bail!("No such template attachment") };
+    let Some(row) = w.get(Table::Storage, storage_id)?.filter(|row| !ambiguous_claims(row)) else {
+        bail!("No such template attachment")
+    };
     let key = row
         .get("key")
         .and_then(Value::as_str)

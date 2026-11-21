@@ -2,7 +2,7 @@ import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { moveStoredFileWorkspace, storedFilesIn } from '../../server/engine/runtime';
+import { blockAmbiguousFile, moveStoredFileWorkspace, storedFilesIn } from '../../server/engine/runtime';
 import { claimedFileWorkspace, retainPageFile } from '../filesAccess';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
@@ -621,6 +621,11 @@ async function dropFile(ctx: MutationCtx, storageId: Id<'_storage'>, counts: Cou
 }
 
 async function removeRow(ctx: MutationCtx, table: TableNames, row: Row, counts: Counts) {
+  // Removing one claim must not authorise any of the others, even between purge batches.
+  for (const field of cascade[table].files ?? []) {
+    const id = row[field] as Id<'_storage'> | undefined;
+    if (id && (await claimsOf(ctx, id)).count > 1) await blockAmbiguousFile(id);
+  }
   await loose(ctx).delete(table, row._id);
   counts.rows++;
   // The text a page is being edited into is kept by the editor component, apart from the page row.

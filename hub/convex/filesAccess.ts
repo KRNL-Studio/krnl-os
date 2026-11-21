@@ -50,6 +50,8 @@ async function attachmentFor(ctx: Ctx, storageId: Id<'_storage'>, member?: Doc<'
   const { docMedia: docs, boardMedia: boards, issueMedia: issues, count } = await claimsOf(ctx, storageId);
   // Ambiguous historical claims fail closed rather than widening a private file's audience.
   if (count !== 1) return null;
+  const stored = await ctx.db.system.get('_storage', storageId) as { ambiguousClaims?: boolean } | null;
+  if (!stored || stored.ambiguousClaims) return null;
   if (issues.length) {
     const a = issues[0]; const issue = await ctx.db.get('issues', a.issueId);
     if (!issue || issue.workspaceId !== a.workspaceId) return null;
@@ -385,6 +387,8 @@ async function existingPageUse(ctx: MutationCtx, doc: Doc<'docs'>, storageId: Id
 export async function claimedFileWorkspace(ctx: MutationCtx, storageId: Id<'_storage'>) {
   const claims = await claimsOf(ctx, storageId);
   if (claims.count !== 1) return null;
+  const stored = await ctx.db.system.get('_storage', storageId) as { ambiguousClaims?: boolean } | null;
+  if (stored?.ambiguousClaims) return null;
   const [page] = claims.docMedia;
   if (page) {
     const doc = await ctx.db.get('docs', page.docId);
@@ -396,5 +400,5 @@ export async function claimedFileWorkspace(ctx: MutationCtx, storageId: Id<'_sto
     return issue?.workspaceId === shot.workspaceId ? issue.workspaceId : null;
   }
   const board = await ctx.db.get('boards', claims.boardMedia[0].boardId);
-  return board && !board.archived ? board.workspaceId : null;
+  return board?.workspaceId ?? null;
 }

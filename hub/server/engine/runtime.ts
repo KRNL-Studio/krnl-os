@@ -1515,7 +1515,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/storageGetUrl': {
       const row = await readRow(e, a.storageId);
       const s = cfg().storage;
-      if (!row || row.tbl !== '_storage' || !s) return out(null);
+      if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true || !s) return out(null);
       return out(s.publicUrl(String((row.doc as any).path), a.storageId, {
         identity: e.root.identity,
         credential: e.root.credential,
@@ -1609,7 +1609,7 @@ export async function recordUpload(meta: UploadRecord): Promise<string> {
 export async function copyStoredFile(storageId: string, target: { workspaceId: string; owner: string }): Promise<string> {
   const e = current();
   const row = await readRow(e, storageId);
-  if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+  if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true) throw new Error('No such template attachment');
   const source = storedFileOf({ ...(row.doc as Record<string, any>) });
   const s = cfg().storage;
   if (!s) throw new Error('File storage is not configured');
@@ -1632,6 +1632,11 @@ export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx)
 }
 
 export { makeFunctionReference };
+
+/** Remember that the file was inaccessible before one of its claims was removed. */
+export async function blockAmbiguousFile(storageId: string): Promise<void> {
+  await dbOf(current()).unsafe(`update ${D()} set doc = doc || '{"ambiguousClaims":true}'::jsonb where id = $1 and tbl = '_storage' and not doc @> '{"ambiguousClaims":true}'::jsonb`, [storageId]);
+}
 
 /** Move storage accounting for an already claimed file and discard the old upload authority. */
 export async function moveStoredFileWorkspace(storageId: string, workspaceId: string): Promise<void> {
