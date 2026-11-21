@@ -22,6 +22,7 @@ mod ops;
 mod schema;
 mod search;
 pub mod sign_in;
+pub mod sync_authority_store;
 pub mod sync_rebuild;
 pub mod sync_seed;
 pub mod track;
@@ -642,8 +643,13 @@ const SYNC_PROJECTION_MIGRATION: schema::Migration = schema::Migration {
           ) without rowid;",
 };
 
-const SYNC_MIGRATIONS: &[&schema::Migration] =
-    &[&SYNC_CAPTURE_MIGRATION, &sync_seed::MIGRATION, &sync_rebuild::MIGRATION, &SYNC_PROJECTION_MIGRATION];
+const SYNC_MIGRATIONS: &[&schema::Migration] = &[
+    &SYNC_CAPTURE_MIGRATION,
+    &sync_seed::MIGRATION,
+    &sync_rebuild::MIGRATION,
+    &SYNC_PROJECTION_MIGRATION,
+    &sync_authority_store::MIGRATION,
+];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {

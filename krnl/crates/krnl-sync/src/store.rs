@@ -9,14 +9,256 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use krnl_core::sync_types::Scope as V2Scope;
 use krnl_identity::{DeviceId, Hash32, SignedEntry};
-use krnl_store::rusqlite::{self, params, OptionalExtension};
+use krnl_store::rusqlite::{self, params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::keys::{ScopeKey, SignedKeyRecord};
 use crate::scope::Scope;
 use crate::seal::{Batch, BatchHeader};
+
+pub const V2_FRAME_BYTES: usize = 256 * 1024;
+pub const V2_ROUND_BYTES: usize = 8 * 1024 * 1024;
+pub const V2_ROUND_ITEMS: usize = 512;
+pub const V2_PEER_STAGING_BYTES: usize = 64 * 1024 * 1024;
+pub const V2_CORE_STAGING_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Stream {
+    pub scope: V2Scope,
+    pub author: DeviceId,
+}
+
+/// A branch link whose signed header was independently verified by the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Link {
+    pub sequence: u64,
+    pub hash: Hash32,
+    pub previous: Option<Hash32>,
+}
+
+impl V2Link {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=i64::MAX as u64).contains(&self.sequence)
+                && (self.sequence == 1) == self.previous.is_none()
+                && self.hash != Hash32([0; 32])
+                && self.previous != Some(Hash32([0; 32])),
+            "invalid v2 history link"
+        );
+        Ok(())
+    }
+}
+
+/// A newly sealed item accompanying an outbound journal scan.
+pub struct V2OutboundBatch<'a> {
+    pub stream: &'a V2Stream,
+    pub link: V2Link,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V2HistoryRoute {
+    Control,
+    Key(V2Scope, DeviceId),
+    Batch(V2Stream),
+    Blob(V2Scope),
+}
+
+impl V2HistoryRoute {
+    fn encoded(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Control => {}
+            Self::Key(scope, _) | Self::Blob(scope) | Self::Batch(V2Stream { scope, .. }) => scope.validate()?,
+        }
+        Ok(serde_json::to_vec(self)?)
+    }
+}
+
+/// This route-local cursor has offset zero after a complete item. A positive offset resumes
+/// the item at this exact position. Newly inserted items always get a greater position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Cursor {
+    pub position: i64,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Chunk {
+    pub position: i64,
+    pub hash: Hash32,
+    pub offset: usize,
+    pub total: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl V2Chunk {
+    pub fn continuation(&self) -> V2Cursor {
+        let end = self.offset + self.bytes.len();
+        V2Cursor { position: self.position, offset: if end < self.total { end } else { 0 } }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V2Head {
+    pub sequence: u64,
+    pub hash: Option<Hash32>,
+}
+
+impl V2Head {
+    pub fn checked(sequence: u64, hash: Option<Hash32>) -> Result<Self> {
+        ensure!(
+            sequence <= i64::MAX as u64 && (sequence == 0) == hash.is_none() && hash != Some(Hash32([0; 32])),
+            "invalid v2 stream head"
+        );
+        Ok(Self { sequence, hash })
+    }
+
+    pub fn from_cut(sequence: u64, hash: Hash32) -> Result<Self> {
+        Self::checked(sequence, (hash != Hash32([0; 32])).then_some(hash))
+    }
+
+    pub fn proof_id(self) -> Hash32 {
+        let mut bytes = [0; 40];
+        bytes[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.hash.unwrap_or(Hash32([0; 32])).0);
+        Hash32::of(&bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V2CutVerdict {
+    OnBranch,
+    Outside,
+    Waiting(V2Head),
+}
+
+#[derive(Clone, Debug)]
+pub struct V2InventoryItem {
+    pub position: i64,
+    pub stream: V2Stream,
+    pub head: V2Head,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2ProofProgress {
+    pub anchor: V2Head,
+    /// The next exact node to prove while walking backward. Empty means complete.
+    pub next: V2Head,
+}
+
+const V2_STORE_SCHEMA: &str = "
+    create table if not exists v2_history (
+        position integer primary key autoincrement, route blob not null, hash blob not null,
+        seq integer not null, prev blob, bytes integer not null,
+        unique (route, hash)
+    );
+    create table if not exists v2_history_payload (
+        position integer not null, part integer not null, body blob not null,
+        primary key (position, part)
+    ) without rowid;
+    create index if not exists v2_history_position on v2_history(route, position);
+    create index if not exists v2_history_seq on v2_history(route, seq, hash);
+    create table if not exists v2_streams (
+        position integer primary key autoincrement, route blob not null unique, scope blob not null,
+        seq integer not null default 0, hash blob, fork integer
+    );
+    create index if not exists v2_stream_scope on v2_streams(scope, position);
+    create table if not exists v2_peer_cursor (
+        peer blob not null, route blob not null, position integer not null, offset integer not null,
+        primary key (peer, route)
+    ) without rowid;
+    create table if not exists v2_outbound_cursor (
+        singleton integer primary key check (singleton = 1), position integer not null
+    );
+    insert or ignore into v2_outbound_cursor values (1, 0);
+    create table if not exists v2_stage (
+        peer blob not null, hash blob not null, offset integer not null, total integer not null,
+        body blob not null, primary key (peer, hash, offset)
+    ) without rowid;
+    create table if not exists v2_stage_usage (
+        peer blob primary key, bytes integer not null
+    ) without rowid;
+    create table if not exists v2_stage_total (
+        singleton integer primary key check (singleton = 1), bytes integer not null
+    );
+    insert or ignore into v2_stage_total values (1, 0);
+    create table if not exists v2_proofs (
+        route blob not null, control blob not null, anchor_seq integer not null, anchor_hash blob,
+        next_seq integer not null, next_hash blob, primary key (route, control)
+    ) without rowid;
+    create table if not exists v2_proved (
+        route blob not null, control blob not null, seq integer not null, hash blob not null,
+        primary key (route, control, seq)
+    ) without rowid;
+";
+
+fn v2_hash(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Hash32> {
+    let bytes: [u8; 32] = row.get(column)?;
+    Ok(Hash32(bytes))
+}
+
+fn v2_optional_hash(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Hash32>> {
+    let bytes: Option<[u8; 32]> = row.get(column)?;
+    Ok(bytes.map(Hash32))
+}
+
+fn v2_head(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<V2Head> {
+    Ok(V2Head { sequence: row.get(first)?, hash: v2_optional_hash(row, first + 1)? })
+}
+
+fn v2_link(conn: &rusqlite::Connection, route: &[u8], hash: Hash32) -> Result<Option<V2Link>> {
+    Ok(conn
+        .query_row("select seq, prev from v2_history where route = ? and hash = ?", params![route, hash.0], |r| {
+            Ok(V2Link { sequence: r.get(0)?, hash, previous: v2_optional_hash(r, 1)? })
+        })
+        .optional()?)
+}
+
+fn v2_accepted(conn: &rusqlite::Connection, route: &[u8]) -> Result<V2Head> {
+    Ok(conn
+        .query_row("select seq, hash from v2_streams where route = ?", [route], |r| v2_head(r, 0))
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn v2_proof(conn: &rusqlite::Connection, route: &[u8], control: Hash32) -> Result<Option<V2ProofProgress>> {
+    Ok(conn
+        .query_row(
+            "select anchor_seq, anchor_hash, next_seq, next_hash from v2_proofs where route = ? and control = ?",
+            params![route, control.0],
+            |r| Ok(V2ProofProgress { anchor: v2_head(r, 0)?, next: v2_head(r, 2)? }),
+        )
+        .optional()?)
+}
+
+// One physical payload part is bounded even when SQLite loads the whole cell for substr().
+const V2_STORED_PART: usize = V2_FRAME_BYTES - 128;
+
+fn v2_payload_chunk(
+    db: &rusqlite::Connection,
+    position: i64,
+    hash: Hash32,
+    total: usize,
+    offset: usize,
+    limit: usize,
+) -> Result<V2Chunk> {
+    ensure!(offset < total, "invalid v2 payload offset");
+    let bytes = db.query_row(
+        "select substr(body, ?3 + 1, ?4) from v2_history_payload where position = ?1 and part = ?2",
+        params![position, offset / V2_STORED_PART, offset % V2_STORED_PART, limit],
+        |r| r.get(0),
+    )?;
+    Ok(V2Chunk { position, hash, offset, total, bytes })
+}
 
 /// The log, keys, batches and settings this device keeps for sync.
 pub struct SyncDb {
@@ -44,6 +286,7 @@ impl SyncDb {
              create table if not exists refused (hash blob primary key, why text not null);",
         )
         .context("opening the sync database")?;
+        db.execute_batch(V2_STORE_SCHEMA).context("opening native v2 sync history")?;
         Ok(SyncDb { db: Mutex::new(db) })
     }
 
@@ -250,6 +493,492 @@ impl SyncDb {
     }
 }
 
+impl SyncDb {
+    /// Retain signed payloads unchanged. A competing verified batch is kept as evidence.
+    pub fn keep_v2_history(
+        &self,
+        route: &V2HistoryRoute,
+        hash: Hash32,
+        body: &[u8],
+        link: Option<V2Link>,
+    ) -> Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = Self::put_v2_history(&tx, route, hash, body, link)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn v2_outbound_cursor(&self) -> Result<u64> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("select position from v2_outbound_cursor where singleton = 1", [], |r| r.get(0))?)
+    }
+
+    /// Publish all batches for a local scan and its exact continuation together. A racing or
+    /// retried scan with a stale cursor publishes no competing envelopes.
+    pub fn keep_v2_outbound(&self, expected: u64, next: u64, batches: &[V2OutboundBatch<'_>]) -> Result<bool> {
+        ensure!(next > expected && next <= i64::MAX as u64, "invalid v2 outbound cursor");
+        ensure!(
+            batches.len() <= V2_ROUND_ITEMS
+                && batches
+                    .iter()
+                    .try_fold(0usize, |total, batch| total.checked_add(batch.bytes.len()))
+                    .is_some_and(|total| total <= V2_PEER_STAGING_BYTES),
+            "v2 outbound scan exceeds its item or byte limit"
+        );
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "update v2_outbound_cursor set position = ?2 where singleton = 1 and position = ?1",
+            params![expected, next],
+        )? > 0;
+        if !updated {
+            return Ok(false);
+        }
+        for batch in batches {
+            Self::put_v2_history(
+                &tx,
+                &V2HistoryRoute::Batch(batch.stream.clone()),
+                batch.link.hash,
+                batch.bytes,
+                Some(batch.link),
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn put_v2_history(
+        tx: &rusqlite::Transaction<'_>,
+        route: &V2HistoryRoute,
+        hash: Hash32,
+        body: &[u8],
+        link: Option<V2Link>,
+    ) -> Result<bool> {
+        ensure!(!body.is_empty() && body.len() <= V2_PEER_STAGING_BYTES, "invalid v2 history item size");
+        ensure!(matches!(route, V2HistoryRoute::Batch(_)) == link.is_some(), "missing or unexpected batch link");
+        let scope =
+            if let V2HistoryRoute::Batch(stream) = route { Some(serde_json::to_vec(&stream.scope)?) } else { None };
+        let key = route.encoded()?;
+        if let Some(link) = link {
+            link.validate()?;
+            ensure!(link.hash == hash, "history hash disagrees with the batch link");
+        }
+        let seq = link.map_or(0, |link| link.sequence);
+        let prev = link.and_then(|link| link.previous).map(|hash| hash.0);
+        let inserted = tx.execute(
+            "insert into v2_history (route, hash, seq, prev, bytes) values (?1, ?2, ?3, ?4, ?5)
+             on conflict (route, hash) do nothing",
+            params![key, hash.0, seq, prev, body.len()],
+        )? > 0;
+        let position = if inserted {
+            tx.last_insert_rowid()
+        } else {
+            tx.query_row(
+                "select position from v2_history
+                 where route = ?1 and hash = ?2 and seq = ?3 and prev is ?4 and bytes = ?5",
+                params![key, hash.0, seq, prev, body.len()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("v2 history hash identifies different metadata")?
+        };
+        if inserted {
+            let mut parts = tx.prepare_cached("insert into v2_history_payload values (?1, ?2, ?3)")?;
+            for (part, bytes) in body.chunks(V2_STORED_PART).enumerate() {
+                parts.execute(params![position, part, bytes])?;
+            }
+        } else {
+            let mut parts =
+                tx.prepare_cached("select body = ?3 from v2_history_payload where position = ?1 and part = ?2")?;
+            for (part, bytes) in body.chunks(V2_STORED_PART).enumerate() {
+                ensure!(
+                    parts.query_row(params![position, part, bytes], |r| r.get::<_, bool>(0))?,
+                    "v2 history hash identifies different payload bytes"
+                );
+            }
+        }
+        if let Some(scope) = scope.filter(|_| inserted) {
+            tx.execute(
+                "insert into v2_streams (route, scope) values (?1, ?2) on conflict (route) do nothing",
+                params![key, scope],
+            )?;
+            let competing: bool = tx.query_row(
+                "select exists (select 1 from v2_history where route = ?1 and seq = ?2 and hash <> ?3)",
+                params![key, seq, hash.0],
+                |r| r.get(0),
+            )?;
+            if competing {
+                tx.execute(
+                    "update v2_streams set fork = min(coalesce(fork, ?2), ?2) where route = ?1",
+                    params![key, seq],
+                )?;
+            }
+        }
+        Ok(inserted)
+    }
+
+    pub fn v2_branch_link(&self, stream: &V2Stream, hash: Hash32) -> Result<Option<V2Link>> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        v2_link(&self.db.lock().unwrap(), &key, hash)
+    }
+
+    pub fn v2_first_fork(&self, stream: &V2Stream) -> Result<Option<u64>> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("select fork from v2_streams where route = ?", [&key], |r| r.get::<_, Option<u64>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn v2_unique_link_at(&self, stream: &V2Stream, sequence: u64) -> Result<Option<V2Link>> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let db = self.db.lock().unwrap();
+        let mut statement =
+            db.prepare_cached("select hash, prev from v2_history where route = ?1 and seq = ?2 order by hash limit 2")?;
+        let mut rows = statement.query(params![key, sequence])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let link = V2Link { sequence, hash: v2_hash(row, 0)?, previous: v2_optional_hash(row, 1)? };
+        ensure!(rows.next()?.is_none(), "v2 history has multiple links at this sequence");
+        Ok(Some(link))
+    }
+
+    pub fn v2_accepted_head(&self, stream: &V2Stream) -> Result<V2Head> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        v2_accepted(&self.db.lock().unwrap(), &key)
+    }
+
+    /// The caller has committed the app-store receipt. Retrying the same head is harmless.
+    /// A rewound or changed branch is published only after repair, via `replace_v2_head`.
+    pub fn accept_v2_head(&self, stream: &V2Stream, link: V2Link) -> Result<bool> {
+        link.validate()?;
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let before = V2Head::checked(link.sequence - 1, link.previous)?;
+        let after = V2Head::checked(link.sequence, Some(link.hash))?;
+        ensure!(v2_link(&self.db.lock().unwrap(), &key, link.hash)? == Some(link), "batch link is not retained");
+        self.replace_v2_head_at(&key, before, after, true)
+    }
+
+    /// Publish the accepted head after the corresponding app-store row repair is durable.
+    pub fn replace_v2_head(&self, stream: &V2Stream, before: V2Head, after: V2Head) -> Result<bool> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        self.replace_v2_head_at(&key, before, after, false)
+    }
+
+    fn replace_v2_head_at(&self, key: &[u8], before: V2Head, after: V2Head, check_fork: bool) -> Result<bool> {
+        V2Head::checked(before.sequence, before.hash)?;
+        V2Head::checked(after.sequence, after.hash)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = v2_accepted(&tx, key)?;
+        if check_fork {
+            let fork: Option<u64> = tx.query_row("select fork from v2_streams where route = ?", [key], |r| r.get(0))?;
+            ensure!(fork.is_none_or(|fork| after.sequence < fork), "v2 stream has an unresolved fork");
+        }
+        if current == after || current != before {
+            return Ok(false);
+        }
+        if let Some(hash) = after.hash {
+            ensure!(
+                v2_link(&tx, key, hash)?.is_some_and(|link| link.sequence == after.sequence),
+                "head is not retained"
+            );
+        }
+        tx.execute(
+            "update v2_streams set seq = ?2, hash = ?3 where route = ?1",
+            params![key, after.sequence, after.hash.map(|hash| hash.0)],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetch an exact signed branch item for a cut proof without walking unrelated history.
+    pub fn v2_chunk_by_hash(
+        &self,
+        route: &V2HistoryRoute,
+        hash: Hash32,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<V2Chunk>> {
+        ensure!((1..=V2_FRAME_BYTES).contains(&limit), "invalid v2 fragment limit");
+        let key = route.encoded()?;
+        let db = self.db.lock().unwrap();
+        let item = db
+            .query_row(
+                "select position, bytes from v2_history where route = ?1 and hash = ?2",
+                params![key, hash.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        item.map(|(position, total)| v2_payload_chunk(&db, position, hash, total, offset, limit)).transpose()
+    }
+
+    /// Read only the next bounded fragment on an already authorized history route.
+    pub fn v2_chunk(&self, route: &V2HistoryRoute, cursor: V2Cursor, limit: usize) -> Result<Option<V2Chunk>> {
+        ensure!((1..=V2_FRAME_BYTES).contains(&limit) && cursor.position >= 0, "invalid v2 page request");
+        let key = route.encoded()?;
+        let db = self.db.lock().unwrap();
+        let sql = if cursor.offset == 0 {
+            "select position, hash, bytes from v2_history where route = ?1 and position > ?2 order by position limit 1"
+        } else {
+            "select position, hash, bytes from v2_history where route = ?1 and position = ?2"
+        };
+        let item = db
+            .query_row(sql, params![key, cursor.position], |row| Ok((row.get(0)?, v2_hash(row, 1)?, row.get(2)?)))
+            .optional()?;
+        ensure!(cursor.offset == 0 || item.is_some(), "invalid partial v2 history cursor");
+        item.map(|(position, hash, total)| v2_payload_chunk(&db, position, hash, total, cursor.offset, limit))
+            .transpose()
+    }
+
+    pub fn v2_has_history(&self, route: &V2HistoryRoute, cursor: V2Cursor) -> Result<bool> {
+        if cursor.offset > 0 {
+            return Ok(true);
+        }
+        let key = route.encoded()?;
+        Ok(self.db.lock().unwrap().query_row(
+            "select exists (select 1 from v2_history where route = ?1 and position > ?2)",
+            params![key, cursor.position],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Pages accepted stream inventory for one readable scope, using the stream's stable first
+    /// insertion position. Callers choose which scopes the peer may enumerate.
+    pub fn v2_inventory(&self, scope: &V2Scope, after: i64, limit: usize) -> Result<Vec<V2InventoryItem>> {
+        ensure!((1..=V2_ROUND_ITEMS).contains(&limit) && after >= 0, "invalid v2 inventory request");
+        scope.validate()?;
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare_cached(
+            "select position, route, seq, hash from v2_streams where scope = ?1 and position > ?2
+             order by position limit ?3",
+        )?;
+        let rows = stmt.query_map(params![serde_json::to_vec(scope)?, after, limit], |r| {
+            Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?, v2_head(r, 2)?))
+        })?;
+        rows.map(|item| {
+            let (position, route, head) = item?;
+            let V2HistoryRoute::Batch(stream) = serde_json::from_slice(&route)? else {
+                return Err(anyhow!("unreadable v2 stream inventory"));
+            };
+            Ok(V2InventoryItem { position, stream, head })
+        })
+        .collect()
+    }
+
+    pub fn v2_peer_cursor(&self, peer: DeviceId, route: &V2HistoryRoute) -> Result<V2Cursor> {
+        let key = route.encoded()?;
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select position, offset from v2_peer_cursor where peer = ?1 and route = ?2",
+                params![peer.0 .0, key],
+                |r| Ok(V2Cursor { position: r.get(0)?, offset: r.get(1)? }),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Acknowledge replay-safe progress only after the receiver durably staged or accepted it.
+    /// A stale ACK cannot rewind a sender's progress.
+    pub fn ack_v2_cursor(&self, peer: DeviceId, route: &V2HistoryRoute, cursor: V2Cursor) -> Result<bool> {
+        ensure!(cursor.position > 0 && cursor.offset <= V2_PEER_STAGING_BYTES, "invalid v2 cursor");
+        let key = route.encoded()?;
+        let offset = if cursor.offset == 0 { (V2_PEER_STAGING_BYTES + 1) as i64 } else { cursor.offset as i64 };
+        Ok(self.db.lock().unwrap().execute(
+            "insert into v2_peer_cursor (peer, route, position, offset) values (?1, ?2, ?3, ?4)
+             on conflict (peer, route) do update set position = excluded.position, offset = excluded.offset
+             where excluded.position > v2_peer_cursor.position
+                or (excluded.position = v2_peer_cursor.position
+                    and v2_peer_cursor.offset <> 0 and ?5 > v2_peer_cursor.offset)",
+            params![peer.0 .0, key, cursor.position, cursor.offset, offset],
+        )? > 0)
+    }
+
+    /// Stage a transport fragment in SQLCipher. A durable duplicate does not charge quota twice.
+    pub fn stage_v2_chunk(&self, peer: DeviceId, chunk: &V2Chunk) -> Result<bool> {
+        let end = chunk.offset.checked_add(chunk.bytes.len()).context("v2 fragment offset overflow")?;
+        ensure!(
+            !chunk.bytes.is_empty()
+                && chunk.bytes.len() <= V2_FRAME_BYTES
+                && end <= chunk.total
+                && chunk.total <= V2_PEER_STAGING_BYTES,
+            "invalid v2 fragment size"
+        );
+        let peer = peer.0 .0;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let duplicate: Option<bool> = tx
+            .query_row(
+                "select total = ?4 and body = ?5 from v2_stage where peer = ?1 and hash = ?2 and offset = ?3",
+                params![peer, chunk.hash.0, chunk.offset, chunk.total, chunk.bytes],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(equal) = duplicate {
+            ensure!(equal, "v2 fragment conflicts with staged bytes");
+            return Ok(false);
+        }
+        let preceding = tx.query_row(
+            "select offset + length(body), total from v2_stage where peer = ?1 and hash = ?2 order by offset desc limit 1",
+            params![peer, chunk.hash.0], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+        ).optional()?;
+        ensure!(
+            preceding.map_or(chunk.offset == 0, |seen| seen == (chunk.offset, chunk.total)),
+            "v2 fragment does not continue the staged item"
+        );
+        let charge = chunk.bytes.len() + V2_STAGE_OVERHEAD;
+        let used: usize = tx
+            .query_row("select bytes from v2_stage_usage where peer = ?1", [peer], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
+        let total: usize = tx.query_row("select bytes from v2_stage_total where singleton = 1", [], |r| r.get(0))?;
+        ensure!(
+            used + charge <= V2_PEER_STAGING_BYTES && total + charge <= V2_CORE_STAGING_BYTES,
+            "v2 staging quota exceeded"
+        );
+        tx.execute(
+            "insert into v2_stage (peer, hash, offset, total, body) values (?1, ?2, ?3, ?4, ?5)",
+            params![peer, chunk.hash.0, chunk.offset, chunk.total, chunk.bytes],
+        )?;
+        tx.execute(
+            "insert into v2_stage_usage (peer, bytes) values (?1, ?2)
+             on conflict (peer) do update set bytes = bytes + excluded.bytes",
+            params![peer, charge],
+        )?;
+        tx.execute("update v2_stage_total set bytes = bytes + ?1 where singleton = 1", [charge])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn v2_staged_chunk(&self, peer: DeviceId, hash: Hash32, offset: usize) -> Result<Option<V2Chunk>> {
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select total, body from v2_stage where peer = ?1 and hash = ?2 and offset = ?3",
+                params![peer.0 .0, hash.0, offset],
+                |r| Ok(V2Chunk { position: 0, hash, offset, total: r.get(0)?, bytes: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    /// Free finished staging only after processing is durable. An idempotent retry frees zero.
+    pub fn clear_v2_staged(&self, peer: DeviceId, hash: Hash32) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let charge: usize = tx.query_row(
+            "select coalesce(sum(length(body) + ?3), 0) from v2_stage where peer = ?1 and hash = ?2",
+            params![peer.0 .0, hash.0, V2_STAGE_OVERHEAD],
+            |r| r.get(0),
+        )?;
+        tx.execute("delete from v2_stage where peer = ?1 and hash = ?2", params![peer.0 .0, hash.0])?;
+        tx.execute("update v2_stage_total set bytes = bytes - ?1 where singleton = 1", [charge])?;
+        tx.execute("update v2_stage_usage set bytes = bytes - ?2 where peer = ?1", params![peer.0 .0, charge])?;
+        tx.execute("delete from v2_stage_usage where peer = ?1 and bytes = 0", [peer.0 .0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Start or resume proof for this exact signed control or removal. Other cuts keep separate
+    /// progress so replay that voids or restores a control can safely pick its own proof.
+    pub fn begin_v2_proof(&self, stream: &V2Stream, control: Hash32, anchor: V2Head) -> Result<V2ProofProgress> {
+        V2Head::checked(anchor.sequence, anchor.hash)?;
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "insert into v2_proofs values (?1, ?2, ?3, ?4, ?3, ?4)
+             on conflict (route, control) do nothing",
+            params![key, control.0, anchor.sequence, anchor.hash.map(|hash| hash.0)],
+        )?;
+        let progress = v2_proof(&db, &key, control)?.context("missing v2 proof after insertion")?;
+        ensure!(progress.anchor == anchor, "signed cut changed its anchor");
+        Ok(progress)
+    }
+
+    /// Atomically retain a verified backward segment and advance its durable continuation.
+    pub fn commit_v2_proof_page(
+        &self,
+        stream: &V2Stream,
+        control: Hash32,
+        expected: V2Head,
+        nodes: &[V2Link],
+    ) -> Result<V2ProofProgress> {
+        ensure!((1..=V2_ROUND_ITEMS).contains(&nodes.len()), "invalid v2 proof page size");
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut progress = v2_proof(&tx, &key, control)?.context("proof was not started")?;
+        if progress.next != expected {
+            return Ok(progress);
+        }
+        for node in nodes {
+            node.validate()?;
+            ensure!(
+                progress.next == V2Head::checked(node.sequence, Some(node.hash))?,
+                "proof is off the signed branch"
+            );
+            ensure!(v2_link(&tx, &key, node.hash)? == Some(*node), "proof node is not retained or verified");
+            tx.execute(
+                "insert into v2_proved values (?1, ?2, ?3, ?4)",
+                params![key, control.0, node.sequence, node.hash.0],
+            )?;
+            progress.next = V2Head::checked(node.sequence - 1, node.previous)?;
+        }
+        tx.execute(
+            "update v2_proofs set next_seq = ?3, next_hash = ?4 where route = ?1 and control = ?2",
+            params![key, control.0, progress.next.sequence, progress.next.hash.map(|hash| hash.0)],
+        )?;
+        tx.commit()?;
+        Ok(progress)
+    }
+
+    pub fn v2_cut_verdict(&self, stream: &V2Stream, anchor: V2Head, link: V2Link) -> Result<V2CutVerdict> {
+        if link.sequence > anchor.sequence || (link.sequence == anchor.sequence && anchor.hash != Some(link.hash)) {
+            return Ok(V2CutVerdict::Outside);
+        }
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let control = anchor.proof_id();
+        let db = self.db.lock().unwrap();
+        let Some(proof) = v2_proof(&db, &key, control)? else {
+            return Ok(V2CutVerdict::Waiting(anchor));
+        };
+        if proof.next.hash.is_some() {
+            return Ok(V2CutVerdict::Waiting(proof.next));
+        }
+        let hash = db
+            .query_row(
+                "select hash from v2_proved where route = ?1 and control = ?2 and seq = ?3",
+                params![key, control.0, link.sequence],
+                |r| v2_hash(r, 0),
+            )
+            .optional()?;
+        Ok(if hash == Some(link.hash) { V2CutVerdict::OnBranch } else { V2CutVerdict::Outside })
+    }
+
+    pub fn v2_proved_hash(&self, stream: &V2Stream, control: Hash32, seq: u64) -> Result<Option<Hash32>> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select hash from v2_proved where route = ?1 and control = ?2 and seq = ?3",
+                params![key, control.0, seq],
+                |r| v2_hash(r, 0),
+            )
+            .optional()?)
+    }
+}
+
+const V2_STAGE_OVERHEAD: usize = 128;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +1180,135 @@ mod tests {
         db.mark_applied(&batch.hash()).unwrap();
         assert!(db.unapplied().unwrap().is_empty());
         assert_eq!(db.batch_at(header.scope, &header.author, 1).unwrap(), Some(batch.hash()));
+    }
+
+    mod v2_tests {
+        use super::*;
+        use krnl_core::sync_types::{Feature, Place, TypedRowId};
+        use krnl_core::{new_id, Table};
+        use krnl_identity::SignPub;
+
+        fn peer(id: u8) -> DeviceId {
+            DeviceId(SignPub([id; 32]))
+        }
+
+        fn stream() -> V2Stream {
+            V2Stream {
+                scope: V2Scope {
+                    workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                    place: Place::Workspace,
+                    feature: Feature::Issues,
+                    epoch: 1,
+                },
+                author: peer(1),
+            }
+        }
+
+        #[test]
+        fn staged_fragments_are_durable_and_cannot_be_replaced_after_restart() {
+            let dir = TestDir::new();
+            let path = dir.0.join("v2-stage.db");
+            let key = [9; 32];
+            let db = SyncDb::open(&path, &key).unwrap();
+            let first = V2Chunk { position: 3, hash: Hash32([5; 32]), offset: 0, total: 5, bytes: vec![1, 2] };
+            assert!(db.stage_v2_chunk(peer(1), &first).unwrap());
+            assert!(!db.stage_v2_chunk(peer(1), &first).unwrap());
+            let route = V2HistoryRoute::Control;
+            assert!(db.ack_v2_cursor(peer(1), &route, first.continuation()).unwrap());
+            drop(db);
+            let db = SyncDb::open(&path, &key).unwrap();
+            assert_eq!(db.v2_peer_cursor(peer(1), &route).unwrap(), V2Cursor { position: 3, offset: 2 });
+            let earlier = V2Cursor { position: 2, offset: 0 };
+            assert!(!db.ack_v2_cursor(peer(1), &route, earlier).unwrap());
+            assert_eq!(db.v2_staged_chunk(peer(1), first.hash, 0).unwrap().unwrap().bytes, [1, 2]);
+            let mut conflict = first.clone();
+            conflict.bytes[1] = 9;
+            assert!(db.stage_v2_chunk(peer(1), &conflict).is_err());
+            let second = V2Chunk { offset: 2, bytes: vec![3, 4, 5], ..first };
+            assert!(db.stage_v2_chunk(peer(1), &second).unwrap());
+            assert!(db.ack_v2_cursor(peer(1), &route, second.continuation()).unwrap());
+            assert!(!db.ack_v2_cursor(peer(1), &route, V2Cursor { position: 3, offset: 2 }).unwrap());
+            db.clear_v2_staged(peer(1), second.hash).unwrap();
+            db.clear_v2_staged(peer(1), second.hash).unwrap();
+            assert!(db.v2_staged_chunk(peer(1), second.hash, 0).unwrap().is_none());
+            assert_eq!(
+                db.db
+                    .lock()
+                    .unwrap()
+                    .query_row("select bytes from v2_stage_total", [], |r| r.get::<_, usize>(0))
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[test]
+        fn staging_checks_peer_core_frame_and_gap_limits_before_persisting() {
+            let db = SyncDb::open(Path::new(":memory:"), &[1; 32]).unwrap();
+            let mut fragment = V2Chunk { position: 1, hash: Hash32([1; 32]), offset: 0, total: 4, bytes: vec![2; 4] };
+            // Seed the committed quota accounting at its boundary so no large fixture is needed.
+            {
+                let conn = db.db.lock().unwrap();
+                conn.execute(
+                    "insert into v2_stage_usage values (?1, ?2)",
+                    params![peer(1).0 .0, V2_PEER_STAGING_BYTES - V2_STAGE_OVERHEAD - 3],
+                )
+                .unwrap();
+                conn.execute("update v2_stage_total set bytes = ?1", [V2_CORE_STAGING_BYTES - V2_STAGE_OVERHEAD - 3])
+                    .unwrap();
+            }
+            assert!(db.stage_v2_chunk(peer(1), &fragment).is_err());
+            assert!(db.stage_v2_chunk(peer(2), &fragment).is_err());
+            assert!(db.v2_staged_chunk(peer(2), fragment.hash, 0).unwrap().is_none());
+            fragment.offset = 1;
+            fragment.total = 5;
+            assert!(db.stage_v2_chunk(peer(3), &fragment).is_err());
+            fragment.offset = 0;
+            fragment.bytes = vec![0; V2_FRAME_BYTES + 1];
+            fragment.total = fragment.bytes.len();
+            assert!(db.stage_v2_chunk(peer(3), &fragment).is_err());
+        }
+
+        #[test]
+        fn outbound_cursor_and_every_sealed_item_commit_or_rollback_together() {
+            let db = SyncDb::open(Path::new(":memory:"), &[1; 32]).unwrap();
+            let stream = stream();
+            let a = V2Link { sequence: 1, hash: Hash32([1; 32]), previous: None };
+            let b = V2Link { sequence: 2, hash: Hash32([2; 32]), previous: Some(a.hash) };
+            let mut batches = [
+                V2OutboundBatch { stream: &stream, link: a, bytes: &[1] },
+                V2OutboundBatch { stream: &stream, link: b, bytes: &[] },
+            ];
+            assert!(db.keep_v2_outbound(0, 4, &batches).is_err());
+            assert_eq!(db.v2_outbound_cursor().unwrap(), 0);
+            assert!(db.v2_branch_link(&stream, a.hash).unwrap().is_none());
+
+            batches[1].bytes = &[2];
+            assert!(db.keep_v2_outbound(0, 4, &batches).unwrap());
+            assert_eq!(db.v2_outbound_cursor().unwrap(), 4);
+            assert_eq!(db.v2_branch_link(&stream, a.hash).unwrap(), Some(a));
+            assert_eq!(db.v2_branch_link(&stream, b.hash).unwrap(), Some(b));
+            assert!(!db.keep_v2_outbound(0, 4, &batches).unwrap());
+        }
+
+        #[test]
+        fn accepted_head_requires_the_exact_durable_link_and_detects_forks() {
+            let db = SyncDb::open(Path::new(":memory:"), &[1; 32]).unwrap();
+            let stream = stream();
+            let route = V2HistoryRoute::Batch(stream.clone());
+            let a = V2Link { sequence: 1, hash: Hash32([1; 32]), previous: None };
+            let b = V2Link { sequence: 2, hash: Hash32([2; 32]), previous: Some(a.hash) };
+            let c = V2Link { sequence: 2, hash: Hash32([3; 32]), previous: Some(a.hash) };
+            db.keep_v2_history(&route, a.hash, &[1], Some(a)).unwrap();
+            assert!(db.accept_v2_head(&stream, a).unwrap());
+            assert!(!db.accept_v2_head(&stream, a).unwrap());
+            db.keep_v2_history(&route, b.hash, &[2], Some(b)).unwrap();
+            assert!(db.accept_v2_head(&stream, V2Link { hash: b.hash, previous: Some(Hash32([4; 32])), ..b }).is_err());
+            assert!(db.accept_v2_head(&stream, b).unwrap());
+            db.keep_v2_history(&route, c.hash, &[3], Some(c)).unwrap();
+            assert_eq!(db.v2_first_fork(&stream).unwrap(), Some(2));
+            assert!(db.accept_v2_head(&stream, c).is_err());
+            assert_eq!(db.v2_accepted_head(&stream).unwrap(), V2Head { sequence: 2, hash: Some(b.hash) });
+            assert!(db.keep_v2_history(&route, c.hash, &[8], Some(c)).is_err());
+        }
     }
 }

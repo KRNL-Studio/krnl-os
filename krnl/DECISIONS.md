@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native protocol and baseline use the same values marker and pin
+
+Decided for KOB-435 and KOB-510. V2 export, batch verification and row admission accept
+`values_present` once per database-row mutation as a boolean set. This marker does not
+affect routing. Onboarding checks the installed baseline's workspace and full import origin
+against signed controls before it activates capture and binds sign-in.
+
 ## 21 Nov 2026: the shared native editor saves drafts in the encrypted profile
 
 Decided for KOB-390 and KOB-452. Pending steps, the exact base and draft content, and an
@@ -150,6 +157,138 @@ removing exactly one group. Forks, unknown predecessors and paths outside retain
 return the merged snapshot. Native submissions compare the token in the write transaction.
 A retry with the original 128-bit request ID and payload returns its accepted base token
 while its update remains admitted. Standalone editor calls keep their numeric contract.
+
+## 21 Nov 2026: native v2 transport acknowledges durable framed progress
+
+Decided for KOB-462. Native v2 uses separate `krnl/sync/2`, `krnl/join/2`, and
+`krnl/pair/2` ALPNs. Each frame uses a four-byte big-endian length, a checked format byte,
+and a postcard record. A pull is one direction. It interleaves authorized history, inventory
+and exact-hash proof requests and ends with an explicit continuation. The sender advances
+its history cursor after the receiver acknowledges encrypted staging or a durable commit.
+Exact commit receipts cover a final ACK lost after application. Exact-hash proof fragments
+also keep their next byte offset in an encrypted `proof-stage/2` setting after staging.
+
+Frame and bidirectional round ceilings are 256 KiB and 8 MiB. A round carries up to 512
+data records. One endpoint lease per peer and four per core also cover admission connections.
+An in-flight blocking commit keeps its lease through cancellation. Staging uses the sync
+database's 64 MiB per-peer and 256 MiB per-core limits. A logical item is capped at 64 MiB
+less 64 KiB to leave space for fragment overhead. A larger item receives an explicit refusal
+that can be acknowledged. A partial item finishes before the turn advances, which bounds
+staged work across routes. The attachment route has a handler seam for A13.
+
+## 21 Nov 2026: native onboarding binds sign-in after the baseline and user row arrive
+
+Decided for KOB-446 and KOB-510. Native join, pairing and recovery share a version-2
+welcome carrying workspace genesis and row, signed person and row, the baseline commitment,
+and explicit null or the full import digest and plan. The welcome is checked against the
+combined retained and incoming signed graph. A local import must prove the same digest and
+plan. A retained removal, conflicting signed policy or explicit local sign-in conflict blocks
+activation.
+
+The SQLCipher sync setting `onboarding/2` pins these fields before retaining the log. A
+second phase records that the onboarding log is complete. The complete baseline and
+eligible live workspace and user rows are prerequisites for activating capture and binding
+the local sign-in in a single app-store transaction. A restart can retry either stage. The
+host holds the profile lock for journal and log changes and gates shared writes on active
+onboarding.
+
+## 21 Nov 2026: native authority commands commit fences and receipts together
+
+Decided for KOB-385, KOB-386, KOB-448 and the shared integration races. The opt-in
+`sync/004-authority-ledger-v2` migration stores authority epochs by signed workspace
+genesis, resource generations by semantic key, and committed receipts by 128-bit request ID.
+The request binds the current epoch, authenticated claimant and canonical SHA-256 intent.
+The authority commits the fence transition, app rows and reply in one SQLCipher transaction.
+
+Redeeming a reservation grants a launch only on the first committed start. A retry returns
+the receipt for recovery. A started reservation stays fenced until the host has confirmed a
+stop or a definitive outcome. Drain refuses new claims and short controlled writes, and lets
+existing reservations settle. Retirement fixes one successor and requires every held resource
+to finish. The host signs the enrolled successor only after this transaction commits. The
+signed-principal and normal API authorization checks run through the host in the same app
+snapshot, and standalone mutations keep their existing entry points.
+
+## 21 Nov 2026: scoped key wraps bind readers and policy epochs
+
+Decided for KOB-445 and KOB-450. V2 uses one canonical JSON signed HPKE record per recipient.
+Signatures and associated data carry v2 purpose labels. The wrap binds the workspace, place,
+feature, epoch, key ID, epoch's founding policy, issuer and recipient. New readers can get the
+history for their current grant. Forwarding and opening both check the current live reader.
+
+A membership loss that could have exposed the current epoch blocks new use until a signed
+policy advances it. The founding authority derives a stable key from its device key, the
+signed policy and full scope, so concurrent retries agree. A successor may rewrap retained
+history. It advances the epoch to publish a new key under its own device root. Competing
+retained key IDs block key selection until the epoch advances.
+
+## 21 Nov 2026: v2 batches authenticate the frontier before decryption
+
+Decided for KOB-435, KOB-445, KOB-449 and KOB-450. V2 batches use canonical JSON headers and
+row-mutation payloads. The signature and batch hash cover a v2 domain prefix and postcard
+length-delimited header and ciphertext. The exact header is AES-GCM associated data. A fresh
+random salt in it changes the derived per-batch key on every seal.
+
+Verification checks the signed author's edit grant and device clock at the named frontier
+and the active cut proofs and rotation gate from current replay. The key ID binds the full
+scope. Decryption accepts only typed v2 fields, origin-compatible baselines and portable
+data. The authority can supply a newly bound user's initial row for onboarding. Row admission
+checks the signed user binding and independently resolves placement before app apply.
+
+## 21 Nov 2026: revocation cuts prove the retained branch backward
+
+Decided for KOB-447 and KOB-462. A signed cut names the exact retained head. Proof progress
+walks from it toward sequence one, requiring the expected hash and sequence at each step.
+Proofs are indexed by stream and a BLAKE3 hash of the little-endian sequence followed by the
+32-byte head. Retained proofs remain available when membership replay voids a cut.
+
+An uncut stream freezes at the first competing sequence. Incomplete proofs keep the cut
+blocked. If both membership and scope controls pin a stream, their common verified prefix
+bounds replay. The repair transaction publishes the replacement accepted head after it has
+rebuilt the affected app rows and dependencies.
+
+## 21 Nov 2026: native sync history has indexed, durable pages
+
+Decided for KOB-447 and KOB-462. The encrypted sync database keeps v2 signed history under
+its own tables. Route keys distinguish controls, per-recipient keys, batch streams and blobs.
+Retained payloads use bounded parts. A continuation is a monotonic route position and byte
+offset, with offset zero marking a complete item. Competing batch hashes at one stream
+sequence are retained separately. An accepted head advances by exact predecessor after the
+app-store receipt. Local outbox inserts and the outbound journal cursor commit together.
+
+All item classes share a round budget of 8 MiB and 512 items, with frames up to 256 KiB.
+Encrypted staging charges fragment bytes plus fixed overhead in the same transaction, capped
+at 64 MiB per peer and 256 MiB per core. The round gate allows one active round per peer and
+four per core. Proof progress and verified hashes survive restart apart from the app receipt.
+
+## 21 Nov 2026: v2 routes rows by admitted placement
+
+Decided for KOB-445, m-sync-relations and the form and product credential items. The native
+v2 matrix routes descendants through typed parents and uses the closest signed restricted
+folder, otherwise the project or workspace. It resolves both images against the pinned workspace,
+authorized scope policy and admitted history. Unknown required parents wait. A cross-audience
+move uses a fresh creation and a separate deletion. An optional target can use a placeholder
+when its audience is independently established.
+
+V2 streams encode `krnl/sync/2:` followed by compact JSON of the typed scope. Membership,
+grants and folder audiences come from signed controls. The data stream filters local
+projections, ephemeral state, sign-in, form tokens and product credentials. Storage metadata
+uses the separately authorized attachment manifest path. Legacy sync keeps its v1 table map.
+
+## 21 Nov 2026: v2 bootstrap and controls extend the signed membership graph
+
+Decided for KOB-445, KOB-446, KOB-450 and KOB-510. Existing membership entries keep their
+v1 postcard bytes, signatures and genesis hash. Native controls use format 2 with a separate
+postcard body inside the existing envelope. The founding device pins the app workspace, full import
+origin, baseline hash and protocol floor. Each subsequent control names the exact preceding
+control and is signed by its pinned authority. Valid competing successors block shared actions
+at their common predecessor.
+
+Principal bindings are unique in both directions. Grants attach to the membership admission
+that authorized them. A loss of scope rights advances the scope epoch. Each signed cut pins
+the exact retained sequence and hash, with zero/zero denoting an empty prefix. Authority
+starts at epoch one, and each handoff must be signed by the retiring device and name an
+enrolled successor at the next epoch. The authority ledger enforces its local drain and
+retirement before signing. The reader blocks activation on an unsupported required format.
 
 ## 21 Nov 2026: native v2 repair records effective batch eligibility
 

@@ -165,11 +165,11 @@ fn candidates<'a>(
     )
 }
 
-fn last_agreed(
-    edits: &Edits,
+fn last_agreed<'a>(
+    edits: &'a Edits,
     ancestors: &Ancestry,
     field: MetadataField,
-    mut frontier: Vec<&Candidate>,
+    mut frontier: Vec<&'a Candidate>,
 ) -> Option<MetadataChange> {
     while has_conflict(&frontier) {
         let common = common_past(&frontier, ancestors);

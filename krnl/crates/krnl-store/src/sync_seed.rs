@@ -289,6 +289,20 @@ impl Read<'_> {
         Ok(self.installed_baseline_v2()?.map(|state| state.progress))
     }
 
+    /// Verify that the installed manifest and signed policy describe the same workspace and import.
+    pub fn baseline_matches_policy_v2(
+        &self,
+        manifest_id: [u8; 32],
+        workspace: &TypedRowId,
+        origin: Option<&ImportOrigin>,
+    ) -> Result<bool> {
+        Ok(self.installed_baseline_v2()?.is_some_and(|baseline| {
+            baseline.progress.manifest_id == manifest_id
+                && &baseline.manifest.workspace == workspace
+                && baseline.manifest.import.as_ref() == origin
+        }))
+    }
+
     fn installed_baseline_v2(&self) -> Result<Option<InstalledBaseline>> {
         if !self.has_v2_migration(&MIGRATION)? {
             return Ok(None);
