@@ -79,6 +79,37 @@ impl Fixture {
         self.ui("databases:rowsUpdate", json!({"edits":edits}))
     }
 }
+
+#[test]
+fn moving_and_archiving_a_row_includes_its_kept_sub_item() {
+    let f = Fixture::simple("Kept sub-items");
+    let rows = f.add(json!([{"title": "New parent"}, {"title": "Root"}]));
+    let (new_parent, root) = (&rows["ids"][0], &rows["ids"][1]);
+    let kept = krnl_core::new_id(Table::DatabaseRows);
+    let body = json!({
+        "workspaceId": f.w.ws, "databaseId": f.db, "parentId": root, "ancestors": [root],
+        "hierarchyOrder": [1, 2], "order": 2, "values": { "title": "Kept" }, "archived": false,
+    });
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+            "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'databaseRows', 1.0, ?2, ?3)",
+            krnl_store::rusqlite::params![kept, body.to_string(), f.w.ws],
+        )?;
+            w.patch(Table::Databases, &f.db, fields(json!({ "rowCount": 3 })))?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.parent(root, new_parent);
+    let stored = || f.w.app.store.read(|r| r.get(Table::DatabaseRows, &kept)).unwrap().unwrap();
+    assert_eq!(stored()["ancestors"], json!([new_parent, root]));
+    f.edit(json!([{ "rowId": root, "values": {}, "archived": true, "archiveChildren": true }]));
+    assert_eq!(stored()["archived"], json!(true));
+    assert_eq!(f.count(), 1.0);
+}
+
 fn row_ids(page: &Value) -> Vec<Value> {
     page["rows"].as_array().unwrap().iter().map(|r| r["_id"].clone()).collect()
 }

@@ -286,7 +286,7 @@ fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64
 /// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
 /// already. An edge moves in only while its row's cell still names the row it points at, as an edge is
 /// kept only for a cell that does; one that does not is stale, and goes.
-fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
+pub(super) fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
     if table_number_of(id) != Some(table.number()) {
         tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
         return Ok(false);

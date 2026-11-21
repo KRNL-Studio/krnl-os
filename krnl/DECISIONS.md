@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: hierarchy edits include kept database descendants
+
+Before changing a row's parent, order or archive state, the core moves in its verified
+descendants from the same database and workspace. They then use the existing depth, archive
+and relation rules. A legacy row whose ownership cannot be verified stays kept. The hosted
+backend already has these rows in its database tables.
+
 ## 21 Nov 2026: deletion follows kept row ownership and file claims
 
 The hosted backend walks live rows. The core also checks kept sub-items and their incoming edges
