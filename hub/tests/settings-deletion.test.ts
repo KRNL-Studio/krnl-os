@@ -28,7 +28,7 @@ const dom = await vi.hoisted(async () => {
 });
 
 const REAUTH = 'Sign in again to confirm. Deleting needs a sign-in from the last 10 minutes.';
-const AT = Date.UTC(2026, 11, 4);
+const AT = Date.now() + 86_400_000;
 
 const ui = vi.hoisted(() => {
   type Workspace = { name: string; _id: string; deletion?: { at: number } };
@@ -36,7 +36,7 @@ const ui = vi.hoisted(() => {
   let workspace: Workspace = { name: 'KRNL', _id: 'ws1' };
   return {
     calls: {} as Record<string, ReturnType<typeof vi.fn>>,
-    preview: null as unknown,
+    preview: { email: '', blockers: [], alone: [], deletion: null },
     reauthenticate: undefined as undefined | ReturnType<typeof vi.fn>,
     toast: vi.fn(),
     workspace: () => workspace,
@@ -366,4 +366,12 @@ test.each([
   await press('Cancel deletion');
   expect(button('Delete workspace')).toBeDefined();
   expect(dialog()).toBeNull();
+});
+
+test('workspace settings hide cancellation once the deadline has passed', async () => {
+  ui.setWorkspace({ ...ui.workspace(), deletion: { at: Date.now() - 1 } });
+  root.render(createElement(DeleteWorkspace));
+  await settle();
+  expect(button('Cancel deletion')).toBeUndefined();
+  expect(host.textContent).toContain('The cancellation period has ended.');
 });

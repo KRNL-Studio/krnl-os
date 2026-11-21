@@ -25,6 +25,7 @@ import { composing } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
+import { useDeletionGrace } from '../lib/useDeletionGrace';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -64,14 +65,15 @@ export function DeleteWorkspace() {
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
   const { name, _id: workspaceId, deletion } = w.workspace;
+  const canCancel = useDeletionGrace(deletion?.at);
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
       <Section
         title="Delete workspace"
-        desc={`${name} will be deleted on ${deletionDay(deletion.at)}. Until then it is read-only, and any owner can cancel.`}
+        desc={`${name} will be deleted on ${deletionDay(deletion.at)}. ${canCancel ? 'Until then it is read-only, and any owner can cancel.' : 'The cancellation period has ended.'}`}
       >
-        <CancelWorkspaceDeletion />
+        {canCancel && <CancelWorkspaceDeletion />}
       </Section>
     );
   return (
