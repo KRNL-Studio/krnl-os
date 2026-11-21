@@ -31,7 +31,88 @@ pub const FUNCTIONS: Functions = &[
     ("filesAccess:list", Run::Query(list)),
     ("filesAccess:detach", Run::Mutation(detach)),
     ("filesAccess:attach", Run::Mutation(attach)),
+    ("filesAccess:listRetainedOrphans", Run::Query(list_retained_orphans)),
+    ("filesAccess:purgeRetainedOrphan", Run::Mutation(purge_retained_orphan)),
 ];
+
+fn retained_file_owner(ctx: &Ctx, r: &Read, workspace: &str) -> AppResult<Doc> {
+    id_arg(workspace, Table::Workspaces, "workspaceId")?;
+    let member = file_member(ctx, r, workspace, None, true)?;
+    if str_of(&member, "role") != "owner" || str_of(&member, "kind") != "human" {
+        return Err(forbidden("Only the workspace owner can manage retained files"));
+    }
+    if !super::doc_content::shared_workspace(r, workspace)? {
+        return Err(fail("not_found", "No shared workspace"));
+    }
+    Ok(member)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetainedFileList {
+    workspace_id: String,
+    #[serde(default, deserialize_with = "super::args::optional")]
+    after: Option<String>,
+}
+
+fn list_retained_orphans(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    const LIMIT: usize = 50;
+    let a: RetainedFileList = args(a)?;
+    let member = retained_file_owner(ctx, r, &a.workspace_id)?;
+    if let Some(after) = &a.after {
+        id_arg(after, Table::Storage, "after")?;
+    }
+    let (mut files, next) = (|| -> anyhow::Result<_> {
+        let sql = format!(
+            "select d.id, d.doc -> '$.size' from _storage d
+             where d.doc ->> '$.workspaceId' = ?1 and d.id > ?2 and {}
+             order by d.id limit ?3",
+            super::file_sweep::unclaimed()
+        );
+        let mut query = r.conn().prepare(&sql)?;
+        let files = query
+            .query_map((&a.workspace_id, a.after.as_deref().unwrap_or(""), LIMIT + 1), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+        let next = (files.len() > LIMIT).then(|| files[LIMIT - 1].0.clone());
+        Ok((files, next))
+    })()?;
+    files.truncate(LIMIT);
+    let files = files
+        .into_iter()
+        .map(
+            |(id, size)| json!({"storageId":id,"size":size.and_then(|size| serde_json::from_str::<Value>(&size).ok())}),
+        )
+        .collect::<Vec<_>>();
+    let allowed = check(&viewer_for(&member), member.clone(), &in_workspace)
+        .ok_or_else(|| forbidden("No access to that workspace"))?;
+    Ok(allowed.map(|_| json!({"files":files,"next":next})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetainedFilePurge {
+    workspace_id: String,
+    storage_id: String,
+}
+
+fn purge_retained_orphan(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: RetainedFilePurge = args(a)?;
+    id_arg(&a.storage_id, Table::Storage, "storageId")?;
+    retained_file_owner(ctx, w, &a.workspace_id)?;
+    let sql = format!(
+        "select exists(select 1 from _storage d where d.id = ?1 and d.doc ->> '$.workspaceId' = ?2 and {})",
+        super::file_sweep::unclaimed()
+    );
+    let eligible: bool =
+        w.conn().query_row(&sql, (&a.storage_id, &a.workspace_id), |row| row.get(0)).map_err(anyhow::Error::from)?;
+    if !eligible {
+        return Err(fail("not_found", "No retained orphan with that ID"));
+    }
+    storage::delete(w, &a.storage_id)?;
+    Ok(json!({"purged":true}))
+}
 
 /// What `ctx.storage.getMetadata` leaves out: a file with no type of its own is sent as this.
 const OCTET_STREAM: &str = "application/octet-stream";

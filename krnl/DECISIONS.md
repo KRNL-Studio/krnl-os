@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: workspace owners can purge retained native file orphans
+
+Decided for m-sweep-sync-claim. `filesAccess:listRetainedOrphans` lists unclaimed metadata
+in the enrolled workspace for its human owner. `filesAccess:purgeRetainedOrphan` checks
+the owner, workspace and all live and kept claims again in the same transaction as deleting
+the metadata and bytes. Quota follows the metadata removal. Automatic sweep retains shared
+orphans.
+
 ## 21 Nov 2026: document metadata replay preserves the last valid common value
 
 Decided for KOB-465. Concurrent resolutions can have a common frontier that still contains

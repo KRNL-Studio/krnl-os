@@ -21,25 +21,31 @@ const BATCH: i64 = 50;
 const NONCE_KEPT_MS: f64 = 2.0 * 60.0 * 60_000.0;
 
 /// TS: hub/server/files.ts:236 unclaimed. On a device, also check kept claims, local arrival and bytes.
-fn eligible() -> String {
-    let unclaimed = MEDIA_TABLES
+pub(super) fn unclaimed() -> String {
+    let live = MEDIA_TABLES
         .map(|t| format!("not exists (select 1 from {t} m where m.ix_storageId_t = 4 and m.ix_storageId_v = d.id)"))
         .join(" and ");
     let [a, b, c] = MEDIA_TABLES;
     format!(
-        "d.local_arrival < ?1 and {unclaimed}
+        "{live} and not exists (
+             select 1 from importedRows m where m.tbl in ('{a}', '{b}', '{c}')
+             and {} = d.id and json_type(case when json_valid(m.doc) then m.doc end, '$.storageId') = 'text'
+         )",
+        kept_field("storageId")
+    )
+}
+
+fn eligible() -> String {
+    format!(
+        "d.local_arrival < ?1 and {}
          and (?3 is null or (
              json_type(d.doc, '$.workspaceId') = 'text' and d.doc ->> '$.workspaceId' != ?3
          ))
-         and not exists (
-             select 1 from importedRows m where m.tbl in ('{a}', '{b}', '{c}')
-             and {} = d.id and json_type(case when json_valid(m.doc) then m.doc end, '$.storageId') = 'text'
-         )
          and exists (
              select 1 from fileChunks f where f.n = 0
              and f.id = coalesce(d.doc ->> '$.key', d.doc ->> '$.path')
          )",
-        kept_field("storageId")
+        unclaimed()
     )
 }
 

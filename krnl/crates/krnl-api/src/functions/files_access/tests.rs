@@ -1116,3 +1116,53 @@ async fn offline_attachment_survives_peer_detach_sweep_and_restart() {
     assert_eq!(remove("Other doc").unwrap()["done"], true);
     assert!(b.app().store.read(|r| r.get(Table::Storage, &id)).unwrap().is_none());
 }
+
+#[test]
+fn shared_detached_orphans_can_be_found_and_purged_by_the_owner_after_restart() {
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use krnl_core::sync_types::TypedRowId;
+
+    let mut f = files("shared-orphan-purge");
+    let bytes = b"retained bytes";
+    let id = f.stored(bytes, "application/pdf");
+    let key = f.path_of(&id);
+    f.app()
+        .store
+        .write(|w| {
+            activate_shared_baseline(
+                w,
+                &f.w.ws,
+                None,
+                [TypedRowId::new(Table::Docs, f.doc.clone())?, TypedRowId::new(Table::Storage, id.clone())?],
+                [5; 32],
+            )
+        })
+        .unwrap();
+    let workspace = json!({"workspaceId": f.w.ws});
+    let target = json!({"workspaceId": f.w.ws, "storageId": id});
+    f.w.ok(&f.w.owner, "filesAccess:attach", json!({"docId":f.doc,"storageId":id,"name":"private.pdf"}));
+    assert_eq!(f.w.ok(&f.w.owner, "filesAccess:listRetainedOrphans", workspace.clone())["files"], json!([]));
+    assert!(f.w.call(&f.w.owner, "filesAccess:purgeRetainedOrphan", target.clone()).is_err());
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({"docId":f.doc,"storageId":id}));
+    let path = f.app().store.path().to_owned();
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), f.w.owner.clone(), None));
+    crate::scheduler::run_periodic(f.app());
+    assert_eq!(
+        f.w.ok(&f.w.owner, "filesAccess:listRetainedOrphans", workspace.clone())["files"],
+        json!([{"storageId":id,"size":bytes.len()}])
+    );
+    assert!(f.w.call(&f.viewer, "filesAccess:purgeRetainedOrphan", target.clone()).is_err());
+    assert!(f.app().store.write(|w| storage::reserve_quota(w, &f.w.ws, 1, bytes.len() as u64, "")).is_err());
+    assert_eq!(f.w.ok(&f.w.owner, "filesAccess:purgeRetainedOrphan", target)["purged"], true);
+    f.app()
+        .store
+        .write(|w| {
+            assert!(w.get(Table::Storage, &id)?.is_none());
+            assert!(!w
+                .conn()
+                .query_row("select exists(select 1 from fileChunks where id = ?1)", [&key], |r| r.get::<_, bool>(0))?);
+            storage::reserve_quota(w, &f.w.ws, bytes.len() as u64, bytes.len() as u64, "")
+        })
+        .unwrap();
+}
