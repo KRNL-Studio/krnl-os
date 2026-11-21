@@ -294,6 +294,23 @@ export function answerOf(result, name, path) {
       if (typeof out.value[key] === 'number' && Number.isFinite(out.value[key])) out.value[key] = '<time>';
     }
   }
+  if (path === 'agentLive:feed' && result.status === 'success' && Array.isArray(result.value)) {
+    for (const [i, item] of result.value.entries()) {
+      if (item == null || !Object.hasOwn(item, 'at')) continue;
+      const { at } = item;
+      const ms = typeof at === 'string' ? Date.parse(at) : NaN;
+      // Both engines return toISOString() here. Keep malformed values, including numeric ones,
+      // even though the general normaliser handles numeric at fields in other response shapes.
+      out.value[i].at = Number.isFinite(ms) && new Date(ms).toISOString() === at ? '<time>' : at;
+    }
+  }
+  if (path === 'runs:list' && result.status === 'success' && Array.isArray(out.value)) {
+    for (const row of out.value) {
+      for (const key of ['order', 'endedAt']) {
+        if (Number.isFinite(row?.run?.[key])) row.run[key] = '<time>';
+      }
+    }
+  }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
   // workspaces:get sorts the sidebar's folders by `order` alone (workspaces.ts:41), so two projects'
   // folders with the same order stay in their projects' raw id order, random in today's backend. Those
