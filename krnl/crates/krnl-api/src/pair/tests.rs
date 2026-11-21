@@ -96,6 +96,21 @@ async fn the_route_checks_its_request_as_today() {
     assert!(message(&body).starts_with("That code is used or expired."));
 }
 
+// KOB-477. The native pairing route's body and JSON limits are recorded in DECISIONS.md.
+#[tokio::test]
+async fn pairing_caps_the_body_and_refuses_unpaired_surrogates() {
+    let w = World::new("pair-native-body");
+    let body = format!(r#"{{"code":"ABCD","device":"rog","padding":"{}"}}"#, "a".repeat(2 * 1024 * 1024));
+    let req = Request::post("/api/pair")
+        .header("host", "127.0.0.1:0")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(crate::router(w.app.clone()).oneshot(req).await.unwrap().status(), 413);
+    let (status, body) = post(&w.app, r#"{"code":"ABCD","device":"rog","extra":"\uD800"}"#).await;
+    assert_eq!((status, message(&body)), (400, "Body must be JSON"));
+}
+
 // TS: handler.test.ts:375: a pairing flood is charged to the address it comes from, so another
 // address is not locked out.
 #[tokio::test]

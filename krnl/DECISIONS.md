@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native pairing caps the body and requires Unicode JSON
+
+KOB-477 keeps the core's two MiB request limit and refusal of unpaired UTF-16 surrogate
+escapes (`krnl/crates/krnl-api/src/pair.rs:86-96`). The pairing client submits a short code,
+a device name and compact capability information. Oversized requests receive 413 and an
+unpaired escape receives 400. The hosted handler's JavaScript JSON reader accepts both
+inputs before its pairing validation (`hub/convex/http.ts:168-185`).
+
 ## 21 Nov 2026: issue export Markdown includes kept activity
 
 Native issue Markdown uses the same merged activity scan as the native table export.
