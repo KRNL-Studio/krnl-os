@@ -331,12 +331,15 @@ test('a claim with no nonce, from a runner from before nonces, is won once as be
   expect(row!.claimNonceHash).toBeUndefined();
 });
 
-test('a claim the runner never reported on goes back to the queue after 30 minutes, even a foreign one whose release secret was lost (AG-8)', async () => {
+test('a claim without launch authorisation goes back to the queue after 30 minutes, including its foreign hold', async () => {
   const { t, as, scout, priya } = await movable();
   const t0 = Date.now();
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
   const foreign = await priya.action(api.runs.start, { agentId: scout, prompt: 'Priya asks' });
-  expect(await claim(as, foreign, 'nonce-lost')).toMatchObject({ won: true, release: expect.any(String) });
+  const claimWith = (nonce: string) => as('claude-code@macbook', 'run_claim', {
+    id: foreign, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce, authorize: true,
+  });
+  expect(await claimWith('nonce-lost')).toMatchObject({ won: true, release: expect.any(String) });
   // Twenty-nine minutes of silence is not enough: the runner may still be starting it.
   spy.mockReturnValue(t0 + 29 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
@@ -347,7 +350,10 @@ test('a claim the runner never reported on goes back to the queue after 30 minut
   const back = await t.run((ctx) => ctx.db.get('runs', foreign));
   expect(back).toMatchObject({ status: 'queued' });
   for (const k of ['heldOn', 'deviceKeyId', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
-  expect(await claim(as, foreign, 'nonce-again')).toMatchObject({ won: true });
+  expect(await claimWith('nonce-again')).toMatchObject({ won: true });
+  await expect(as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-lost', launch: true })).rejects.toThrow(/No such run/);
+  await expect(as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-lost', status: 'failed' })).rejects.toThrow(/No such run/);
+  expect(await as('claude-code@macbook', 'run_update', { id: foreign, nonce: 'nonce-again', launch: true })).toEqual({ launched: true });
 });
 
 test('a claim the runner has reported on is never released by the sweep (AG-8)', async () => {
@@ -372,9 +378,33 @@ test('a cancelled claim the runner never started is ended after 30 minutes, not 
   const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'Cancelled before it started' });
   const t0 = Date.now();
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
-  expect(await claim(as, runId, 'nonce-cancel')).toMatchObject({ won: true });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce: 'nonce-cancel', authorize: true })).toMatchObject({ won: true });
   await owner.mutation(api.runs.cancel, { runId });
+  expect(await as('claude-code@macbook', 'run_update', { id: runId, nonce: 'nonce-cancel', launch: true })).toEqual({ launched: false });
   spy.mockReturnValue(t0 + 31 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
+});
+
+
+test('an authorised run and a legacy claim are held through silence on the device (KOB-403)', async () => {
+  const { t, as, scout, priya, keyOf } = await movable();
+  const t0 = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+  const authorized = await priya.action(api.runs.start, { agentId: scout, prompt: 'Authorised run' });
+  const legacy = await priya.action(api.runs.start, { agentId: scout, prompt: 'Legacy claim' });
+  const args = { id: authorized, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce: 'nonce-intent', authorize: true };
+  expect(await as('claude-code@macbook', 'run_claim', args)).toMatchObject({ won: true });
+  expect(await as('claude-code@macbook', 'run_update', { id: authorized, nonce: args.nonce, launch: true })).toEqual({ launched: true });
+  expect(await as('claude-code@macbook', 'run_update', { id: authorized, nonce: args.nonce, launch: true })).toEqual({ launched: false });
+  expect(await as('claude-code@macbook', 'run_claim', args)).toEqual({ won: false, status: 'running' });
+  // A legacy record could have been written before this backend was deployed.
+  const deviceKeyId = keyOf('MacBook');
+  await t.run((ctx) => ctx.db.patch('runs', legacy, {
+    status: 'running', unstarted: true, startedAt: t0, deviceKeyId, heldOn: deviceKeyId, foreignHold: true,
+  }));
+  spy.mockReturnValue(t0 + 31 * 60_000);
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  expect(await t.run((ctx) => ctx.db.get('runs', authorized))).toMatchObject({ status: 'running', launchState: 'authorized', heldOn: expect.anything() });
+  expect(await t.run((ctx) => ctx.db.get('runs', legacy))).toMatchObject({ status: 'running', heldOn: expect.anything() });
 });

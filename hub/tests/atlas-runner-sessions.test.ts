@@ -45,7 +45,8 @@ async function fakeHub(agent: string, resume?: { sessionId: string; cwd?: string
       else if (b.action === 'run_claim') {
         claimed = true;
         result = { won: true, token: 'atlasrun_the-run-token', level: 'edit' };
-      } else if (b.action === 'run_update') result = { status: 'running', ...(acted === undefined ? {} : { acted }) };
+      } else if (b.action === 'run_update' && b.args?.launch === true) result = { launched: true };
+      else if (b.action === 'run_update') result = { status: 'running', ...(acted === undefined ? {} : { acted }) };
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
     });

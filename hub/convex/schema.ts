@@ -1360,9 +1360,7 @@ export default defineSchema({
     // The CLI session it continues: a conversation's (lib/sessions.ts), with the folder it was made in, or an
     // interactive session that has ended (KOB-15), whose folder the runner reads from the CLI's own files.
     resume: v.optional(v.object({ sessionId: v.string(), cwd: v.optional(v.string()), live: v.optional(v.id('liveSessions')) })),
-    // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
-    // can read this as `acted` on run_update.
-    actedAt: v.optional(v.number()),
+    actedAt: v.optional(v.number()), // when the run's token first changed something in Atlas
     // How far the run reaches on its device, fixed when it is claimed (lib/runPolicy.ts runLevelOf).
     level: v.optional(runLevel),
     status: runStatus,
@@ -1373,7 +1371,9 @@ export default defineSchema({
     tokenHash: v.optional(v.string()), // sha-256 of the run's own token, handed to its process instead of the device key
     releaseHash: v.optional(v.string()), // sha-256 of the secret only the runner holds: its last report lets go of the run
     claimNonceHash: v.optional(v.string()), // sha-256 of the nonce the runner sent with its claim: the same nonce, sent again, gets the same win back (agentApi.ts run_claim)
-    unstarted: v.optional(v.boolean()), // claimed, and the runner has not reported on it yet; released to queued (or ended, if cancelled) once STALE_RUN_MS passes with none (agentApi.ts releaseUnstarted)
+    unstarted: v.optional(v.boolean()), // the claim nonce can still recover a lost answer
+    // A missing value is a legacy claim whose process may have started. Only pending claims can be swept.
+    launchState: v.optional(v.union(v.literal('pending'), v.literal('authorized'))),
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
     heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
     foreignHold: v.optional(v.boolean()), // stored at claim: indexes every new foreign hold, even if its quota starter owns the target

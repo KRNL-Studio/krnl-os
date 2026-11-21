@@ -1,9 +1,9 @@
 //! Claims (TS: atlas-runner.mjs claims). A claim's answer can be lost after the hub has won the
 //! run for us. So each claim is sent with a nonce that is written to claims.json first, and when
 //! the answer is lost the same nonce is sent again: the hub returns the same win with a fresh
-//! token, and the run starts once, from the answer that arrives. Only one claim is in flight at a
-//! time, so the file holds at most one. A runner that dies in between leaves the run to the hub's
-//! sweep (releaseUnstarted in convex/agentApi.ts): nothing had started, so nothing is lost by that.
+//! token. The runner asks for launch authorisation before starting the command. If it dies before
+//! authorisation, the hub's sweep can put the run back in the queue. Only one claim is in flight
+//! at a time, so the file holds at most one.
 
 use std::fs;
 use std::io;
@@ -89,12 +89,19 @@ impl Runner {
             hold: bool,
             levels: bool,
             nonce: &'a str,
+            authorize: bool,
         }
         let nonce = random_uuid();
         self.remember_claim(id, &nonce)?;
-        // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
-        let args =
-            Args { id, device: &self.hub.cfg.device, runner: &self.runner_id, hold: true, levels: true, nonce: &nonce };
+        let args = Args {
+            id,
+            device: &self.hub.cfg.device,
+            runner: &self.runner_id,
+            hold: true,
+            levels: true,
+            nonce: &nonce,
+            authorize: true,
+        };
         let mut tries = 1;
         let answer = loop {
             match self.hub.api("run_claim", &args).await {
@@ -109,6 +116,8 @@ impl Runner {
         };
         // TS: `finally { forgetClaim() }`, whose own failure is the one thrown.
         forget_claim(&self.claims_path)?;
-        Ok(serde_json::from_value(answer?)?)
+        let mut claim: Claim = serde_json::from_value(answer?)?;
+        claim.nonce = Some(nonce);
+        Ok(claim)
     }
 }

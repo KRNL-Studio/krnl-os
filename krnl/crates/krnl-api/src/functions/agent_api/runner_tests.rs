@@ -479,6 +479,52 @@ fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() 
     assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
 }
 
+// TS: hub/convex/agents.test.ts:334,389
+#[test]
+fn only_unapproved_launches_are_swept_and_an_old_nonce_cannot_launch_or_end_the_new_claim() {
+    let f = Sealed::new("runner-launch-authorisation");
+    let started = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "first" }));
+    let pending = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "second" }));
+    let legacy = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "legacy" }));
+    let claim = |id: &str, nonce: &str| {
+        f.runner(
+            "run_claim",
+            json!({
+                "id": id, "nonce": nonce, "device": "mac", "runner": "r1", "hold": true, "levels": true,
+                "authorize": true,
+            }),
+        )
+    };
+    let grant = |id: &str, nonce: &str| json!({ "id": id, "nonce": nonce, "launch": true });
+    assert_eq!(claim(&started, "first")["won"], true);
+    assert_eq!(f.runner("run_update", grant(&started, "first")), json!({ "launched": true }));
+    assert_eq!(f.runner("run_update", grant(&started, "first")), json!({ "launched": false }));
+    assert_eq!(claim(&started, "first"), json!({ "won": false, "status": "running" }));
+    assert_eq!(claim(&pending, "pending")["won"], true);
+    f.claim(&legacy);
+    // Simulate 31 minutes without a report or a service restart losing any live presence.
+    f.w.app
+        .store
+        .write(|w| {
+            for id in [&started, &pending, &legacy] {
+                w.patch(Table::Runs, id, fields(json!({ "startedAt": now_ms() - 31.0 * 60_000.0 })))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.runner("runner_poll", json!({ "device": "mac", "agents": [RUNNER, CODEX] }));
+    assert_eq!(f.run_of(&started)["status"], "running");
+    assert_eq!(f.run_of(&started)["launchState"], "authorized");
+    assert_eq!(f.run_of(&started)["heldOn"], f.key_id);
+    assert_eq!(f.run_of(&legacy)["status"], "running");
+    assert_eq!(f.run_of(&pending)["status"], "queued");
+    assert_eq!(claim(&pending, "new")["won"], true);
+    for args in [grant(&pending, "pending"), json!({ "id": pending, "nonce": "pending", "status": "failed" })] {
+        refusal(f.w.call(&f.hash, RUNNER, "run_update", args), "not_found", Some("No such run"));
+    }
+    assert_eq!(f.runner("run_update", grant(&pending, "new")), json!({ "launched": true }));
+}
+
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
 // what it says is recorded against it.
 #[test]

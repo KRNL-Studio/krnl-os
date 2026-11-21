@@ -197,7 +197,8 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
         let range =
             Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", id(key)).eq("status", status);
         let query = w.walk(&range, Order::Asc, None)?.filter(|run| {
-            run.get("unstarted") == Some(&Value::Bool(true))
+            text(run, "launchState") == Some("pending")
+                && run.get("unstarted") == Some(&Value::Bool(true))
                 && !run.contains_key("endedAt")
                 && !run.contains_key("actedAt")
                 && run.get("startedAt").is_none_or(|at| at.as_f64().is_some_and(|at| at <= cutoff))
@@ -208,7 +209,8 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
             &viewer,
             RUNS_READ,
             &|_: &Viewer, run: &Doc| {
-                run.get("unstarted") == Some(&Value::Bool(true))
+                text(run, "launchState") == Some("pending")
+                    && run.get("unstarted") == Some(&Value::Bool(true))
                     && !truthy(run.get("endedAt"))
                     && !truthy(run.get("actedAt"))
                     && given(run, "startedAt").and_then(Value::as_f64).unwrap_or(0.0) <= cutoff
@@ -226,7 +228,7 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
                     "status": "queued", "device": null, "claimedBy": null, "startedAt": null,
                     "heartbeatAt": null, "deviceKeyId": null, "heldOn": null, "foreignHold": null,
                     "unstarted": null, "tokenHash": null, "releaseHash": null, "claimNonceHash": null,
-                    "releasedAt": null,
+                    "releasedAt": null, "launchState": null,
                 })
             };
             w.patch(Table::Runs, id(run.get()), fields(patch))?;
@@ -428,12 +430,17 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         return Err(fail("not_found", "No such run"));
     }
     let nonce = str(a, "nonce", 200)?;
+    let authorize = a.get("authorize") == Some(&Value::Bool(true));
+    if authorize && nonce.is_none() {
+        return Err(fail("bad_request", "Launch authorisation requires a claim nonce"));
+    }
     let nonce_hash = nonce.map(sha256_hex);
     let (viewer, _) = shown_to(me)?;
     let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
-    // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
+    // A lost answer can be reissued only until launch authorisation or a legacy runner's report.
     if str_of(&run, "status") == "running"
         && run.get("unstarted") == Some(&Value::Bool(true))
+        && (text(&run, "launchState") == Some("pending")) == authorize
         && nonce_hash.is_some()
         && run.get("claimNonceHash").and_then(Value::as_str) == nonce_hash.as_deref()
         && run.get("deviceKeyId") == key_id_of(me)
@@ -502,6 +509,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         "heldOn": if foreign_run(&run, &key) { key.get("_id") } else { None },
         "foreignHold": foreign_run(&run, &key), "waiting": null, "tokenHash": sha256_hex(&token),
         "unstarted": true, "claimNonceHash": nonce_hash, "level": level,
+        "launchState": authorize.then_some("pending"),
     }));
     if let Some(release) = &release {
         patch.insert("releaseHash".into(), json!(sha256_hex(release)));
@@ -538,15 +546,38 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
     {
         return Err(fail("not_found", "No such run"));
     }
+    let now = now_ms();
+    let nonce = str(a, "nonce", 200)?;
+    if (run.contains_key("launchState") || nonce.is_some())
+        && (run.get("deviceKeyId") != key_id_of(me)
+            || nonce.is_none_or(|n| Some(sha256_hex(n).as_str()) != text(&run, "claimNonceHash")))
+    {
+        return Err(fail("not_found", "No such run"));
+    }
+    let (viewer, _) = shown_to(me)?;
+    let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
+    if a.get("launch") == Some(&Value::Bool(true)) {
+        let launched = text(&run, "launchState") == Some("pending")
+            && str_of(&run, "status") == "running"
+            && !truthy(run.get("endedAt"))
+            && run.get("unstarted") == Some(&Value::Bool(true));
+        if launched {
+            w.patch(
+                Table::Runs,
+                id(&run),
+                fields(json!({
+                    "launchState": "authorized", "unstarted": null, "heartbeatAt": js_number(now),
+                })),
+            )?;
+        }
+        return Ok(shown.map(|_| json!({ "launched": launched })));
+    }
     let tail = clip(a, "tail", TAIL_MAX * 2)?.map(|s| js_slice_end(s, TAIL_MAX));
     let status = str(a, "status", 20)?;
-    let now = now_ms();
     let release = str(a, "release", 200)?;
     let releases = !truthy(run.get("releasedAt"))
         && (!truthy(run.get("releaseHash"))
             || release.is_some_and(|s| Some(sha256_hex(s).as_str()) == text(&run, "releaseHash")));
-    let (viewer, _) = shown_to(me)?;
-    let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
     if let Some(status @ ("done" | "failed" | "cancelled")) = status {
         if truthy(run.get("endedAt")) {
             if releases && truthy(run.get("releaseHash")) {
@@ -567,8 +598,8 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
     let beat = held_run(&run)
         && (!truthy(run.get("heartbeatAt"))
             || now - run.get("heartbeatAt").and_then(Value::as_f64).unwrap_or(f64::NAN) > 60_000.0);
-    let started = run.get("unstarted") == Some(&Value::Bool(true));
-    if tail.is_some() || beat || started {
+    let legacy_started = !run.contains_key("launchState") && run.get("unstarted") == Some(&Value::Bool(true));
+    if tail.is_some() || beat || legacy_started {
         let mut patch = Doc::new();
         if let Some(tail) = tail {
             patch.insert("tail".into(), json!(tail));
@@ -576,7 +607,7 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
         if beat {
             patch.insert("heartbeatAt".into(), js_number(now));
         }
-        if started {
+        if legacy_started {
             patch.insert("unstarted".into(), Value::Null);
         }
         w.patch(Table::Runs, id(&run), patch)?;

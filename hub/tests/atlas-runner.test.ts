@@ -45,10 +45,10 @@ type Call = { auth: string; agent?: string; action: string; args: Record<string,
 
 /** A hub that hands out its runs one at a time, each until it is claimed, and answers a claim as a
  *  sealing hub does for someone else's run (or, with `owner`, for the device owner's own: no release
- *  secret; with `old`, as a hub from before sealed runs). A claim with a nonce wins once: the same nonce
+ *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, onClaim = (_c: Call) => {} } = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, loseLaunch = false, onClaim = (_c: Call) => {} } = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -77,9 +77,15 @@ async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()
           return;
         }
         // The fake agent has a command line of its own, which only an edit run may use (KOB-11).
-        result = !won ? { won: false, status: 'running' } : old ? { won: true, level: 'edit' } : owner ? { won: true, token: 'atlasrun_the-run-token', level: 'edit' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release', level: 'edit' };
+        result = !won ? { won: false, status: 'running' } : old || noToken ? { won: true, level: 'edit' } : owner ? { won: true, token: 'atlasrun_the-run-token', level: 'edit' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release', level: 'edit' };
       }
-      else if (b.action === 'run_update') result = { status: 'running' };
+      else if (b.action === 'run_update') {
+        if (b.args?.launch === true && loseLaunch) {
+          req.socket.destroy(); // authorisation was committed; the runner has no answer
+          return;
+        }
+        result = b.args?.launch === true && !old ? { launched: true } : { status: 'running' };
+      }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
     });
@@ -197,12 +203,29 @@ test('a sealed run gets its token, not the device key; a quiet run gets heartbea
   // Everything the runner itself sends goes with the device key.
   expect(hub.calls.every((c) => c.auth === `Bearer ${DEVICE_KEY}`)).toBe(true);
   expect(hub.calls.find((c) => c.action === 'run_claim')!.args).toMatchObject({ id: hub.id, device: 'testbox', hold: true });
-  const updates = hub.calls.filter((c) => c.action === 'run_update');
+  const { nonce } = hub.calls.find((c) => c.action === 'run_claim')!.args;
+  expect(hub.calls.find((c) => c.action === 'run_update')!.args).toEqual({ id: hub.id, nonce, launch: true });
+  const updates = hub.calls.filter((c) => c.action === 'run_update' && !c.args.launch);
   // The child printed nothing, so every update but the last is a bare heartbeat, several of them.
   const beats = updates.slice(0, -1);
   expect(beats.length).toBeGreaterThanOrEqual(3);
-  for (const b of beats) expect(b.args).toEqual({ id: hub.id });
-  expect(updates.at(-1)!.args).toEqual({ id: hub.id, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+  for (const b of beats) expect(b.args).toEqual({ id: hub.id, nonce });
+  expect(updates.at(-1)!.args).toEqual({ id: hub.id, nonce, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+});
+
+test('a missing launch authorisation holds the run and never starts its command', async () => {
+  for (const options of [{ loseLaunch: true }, { old: true }]) {
+    const hub = await fakeHub(options);
+    const { dir, code, log } = await runChild(hub.url, (dir) =>
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(path.join(dir, 'started'))}, 'yes');`,
+    );
+    expect(code, log).toBe(0);
+    expect(fs.existsSync(path.join(dir, 'started'))).toBe(false);
+    expect(log).toContain('launch authorisation was not confirmed');
+    expect(hub.calls.filter((c) => c.action === 'run_update').map((c) => c.args)).toEqual([
+      { id: hub.id, nonce: hub.calls.find((c) => c.action === 'run_claim')!.args.nonce, launch: true },
+    ]);
+  }
 });
 
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {
@@ -232,13 +255,13 @@ setTimeout(() => process.exit(0), 300);
   expect(fs.existsSync(path.join(r.dir, 'claims.json'))).toBe(false);
 });
 
-test('from a hub that issues no token, the child keeps the device key, and the kit works as before', async () => {
-  const hub = await fakeHub({ old: true });
+test('if an authorising hub issues no token the child keeps the device key', async () => {
+  const hub = await fakeHub({ noToken: true });
   const { code, log, env } = await runOnce(hub.url, 300);
   expect(code, log).toBe(0);
   expect(env).toMatchObject({ key: DEVICE_KEY, token: null, run: hub.id });
   const last = hub.calls.filter((c) => c.action === 'run_update').at(-1)!;
-  expect(last.args).toEqual({ id: hub.id, status: 'done', exit: 0, tail: '' });
+  expect(last.args).toMatchObject({ id: hub.id, status: 'done', exit: 0, tail: '' });
 });
 
 test("the MCP server in a run speaks with the run's token, never the key on disk, and offers no history", async () => {
@@ -375,7 +398,8 @@ for (const mode of modes) {
     expect(Date.now() - t0).toBeLessThan(15_000);
     const left = pidOf(dir, `${id}.left`);
     // One report, the end, with no release secret: nothing was held.
-    expect(reports(hub.calls).map((c) => c.args)).toEqual([{ id, status: 'done', exit: 0, tail: '' }]);
+    const { nonce } = hub.calls.find((c) => c.action === 'run_claim')!.args;
+    expect(reports(hub.calls).map((c) => c.args)).toEqual([{ id, nonce, status: 'done', exit: 0, tail: '' }]);
     expect(log).toContain('they keep running');
     expect(log).not.toContain('stopping what is left');
     // The runner is gone; what the run started is not (the test stops it).

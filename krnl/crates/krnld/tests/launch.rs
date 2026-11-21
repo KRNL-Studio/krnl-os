@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 include!("common/hub.rs");
 
 const KEY: &str = "atlas_test_launch_0123456789abcdef";
+const NONCE: &str = "test-claim-nonce";
 const SESSION_ID: &str = "12345678-1234-1234-1234-123456789abc";
 static ENV: Mutex<()> = Mutex::new(());
 
@@ -66,6 +67,7 @@ impl Drop for Settings {
 
 struct Options {
     scopes: bool,
+    lose_launch: bool,
     timeout_minutes: f64,
     preset: Option<Preset>,
     env: Vec<(&'static str, &'static str)>,
@@ -73,7 +75,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { scopes: false, timeout_minutes: 60.0, preset: None, env: Vec::new() }
+        Self { scopes: false, lose_launch: false, timeout_minutes: 60.0, preset: None, env: Vec::new() }
     }
 }
 
@@ -104,7 +106,17 @@ impl Rig {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&code).unwrap();
         let settings = Settings::new(&home, &options.env);
-        let fake = FakeHub::start(answer).await;
+        let fake = FakeHub::start(move |body, n| {
+            if body["args"]["launch"] == true {
+                return if options.lose_launch {
+                    Answer::Drop
+                } else {
+                    Answer::Reply(200, json!({ "result": { "launched": true } }))
+                };
+            }
+            answer(body, n.saturating_sub(usize::from(body["action"] == "run_update")))
+        })
+        .await;
         let mut cmd = vec!["/bin/sh".into(), "-c".into(), script.into(), "krnld-test-agent".into()];
         if prompt_arg {
             cmd.push("{prompt}".into());
@@ -188,7 +200,7 @@ fn answer(body: &Value, _: usize) -> Answer {
 }
 
 fn claim() -> Claim {
-    Claim { won: true, level: Some("edit".into()), ..Claim::default() }
+    Claim { won: true, level: Some("edit".into()), nonce: Some(NONCE.into()), ..Claim::default() }
 }
 
 async fn eventually(done: impl Fn() -> bool) {
@@ -217,7 +229,10 @@ async fn successful_and_failed_exit_codes_keep_output_and_session_metadata() {
             Rig::new(&format!("printf '\\033[31mhello\\033[0m'; exit {exit}"), true, Options::default(), answer).await;
         let run = r.run("prompt");
         ended(r.start(&run, claim()).await).await;
-        assert_eq!(r.reports(), [json!({ "id": run.id, "status": status, "exit": exit, "tail": "hello" })]);
+        assert_eq!(
+            r.reports(),
+            [json!({ "id": run.id, "nonce": NONCE, "status": status, "exit": exit, "tail": "hello" })]
+        );
         let views = r.daemon.list();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].kind, Kind::Shell);
@@ -239,7 +254,7 @@ async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
         assert_eq!(
             r.reports(),
             [
-                json!({ "id": run.id, "status": "failed", "tail": format!("hello\n[atlas-runner] killed by SIG{signal}") })
+                json!({ "id": run.id, "nonce": NONCE, "status": "failed", "tail": format!("hello\n[atlas-runner] killed by SIG{signal}") })
             ]
         );
         assert_eq!(r.daemon.list()[0].exit.as_ref().unwrap().signal_number, Some(number));
@@ -306,7 +321,7 @@ async fn a_token_removes_an_inherited_device_key_and_a_legacy_claim_gets_the_con
 }
 
 #[tokio::test]
-async fn a_named_agent_and_an_older_claim_use_the_device_preset_in_its_own_chat_folder() {
+async fn a_named_agent_with_no_claim_level_uses_the_device_preset_in_its_own_chat_folder() {
     let r = Rig::new(
         "printf '%s|%s|%s' \"$ATLAS_AGENT\" \"$ATLAS_RUN_LEVEL\" \"$PWD\"",
         true,
@@ -317,7 +332,7 @@ async fn a_named_agent_and_an_older_claim_use_the_device_preset_in_its_own_chat_
     let mut run = r.run("p");
     run.agent = "scout".into();
     run.via = Some("agent@dev".into());
-    ended(r.start(&run, Claim::default()).await).await;
+    ended(r.start(&run, Claim { level: None, ..claim() }).await).await;
     assert_eq!(r.reports()[0]["tail"], format!("scout|chat|{}", r.root.join(format!("kit/runs/{}", run.id)).display()));
     assert_eq!(r.daemon.list()[0].kind, Kind::Claude);
 }
@@ -457,7 +472,11 @@ async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
     ended(r.start(&run, claim()).await).await;
     assert!(seen.load(Ordering::SeqCst));
     assert_eq!(r.reports()[0]["status"], "cancelled");
-    assert!(r.fake.args("run_update").iter().any(|a| a.get("tail").is_none() && a.get("status").is_none()));
+    assert!(r
+        .fake
+        .args("run_update")
+        .iter()
+        .any(|a| a.get("tail").is_none() && a.get("status").is_none() && a.get("launch").is_none()));
 }
 
 #[tokio::test]
@@ -663,6 +682,18 @@ async fn invalid_folders_are_refused_at_the_same_stage_with_the_typescript_words
     }
 }
 
+// TS: hub/tests/atlas-runner.test.ts:216
+#[tokio::test]
+async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
+    let r = Rig::new("touch started", true, Options { lose_launch: true, ..Options::default() }, answer).await;
+    let run = r.run("p");
+    let error = r.launcher.launch(r.hub.clone(), run.clone(), claim()).await.err().expect("the run is held");
+    assert_eq!(error.to_string(), "launch authorisation was not confirmed");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("started").exists());
+    assert_eq!(r.fake.args("run_update"), [json!({ "id": run.id, "nonce": NONCE, "launch": true })]);
+}
+
 #[tokio::test]
 async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
     let dropped = Arc::new(AtomicBool::new(false));
@@ -715,7 +746,7 @@ async fn a_failed_resume_ends_after_one_command() {
         assert_eq!(r.daemon.list().len(), 1);
         assert_eq!(
             r.reports(),
-            [json!({ "id": run.id, "status": "failed", "exit": 3, "tail": output,
+            [json!({ "id": run.id, "nonce": NONCE, "status": "failed", "exit": 3, "tail": output,
                 "session": { "id": SESSION_ID, "cwd": r.code } })]
         );
     }

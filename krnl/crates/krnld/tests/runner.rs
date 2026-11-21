@@ -269,6 +269,8 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     assert_eq!(uuid::Uuid::parse_str(nonce).unwrap().get_version_num(), 4);
     assert_eq!(asked[0]["id"], "r1");
     assert_eq!(asked[0]["device"], "dev");
+    assert_eq!(asked[0]["authorize"], true);
+    assert_eq!(claim.nonce.as_deref(), Some(nonce));
     assert_eq!((&asked[0]["hold"], &asked[0]["levels"]), (&json!(true), &json!(true)));
     let (file, mode) = seen.lock().unwrap().clone().unwrap();
     assert_eq!((&file["id"], &file["nonce"], mode), (&json!("r1"), &json!(nonce), 0o600));
@@ -357,7 +359,7 @@ async fn a_run_that_cannot_start_is_reported_failed_and_let_go_of() {
     runner.cycle().await.unwrap();
     eventually("the run is reported", || !hub.args("run_update").is_empty()).await;
     let expected = json!({
-        "id": "r9", "status": "failed",
+        "id": "r9", "nonce": hub.args("run_claim")[0]["nonce"], "status": "failed",
         "tail": "[atlas-runner] atlas-runner.mjs launch is not ported to krnld yet", "release": "atlasrel_s",
     });
     assert_eq!(hub.args("run_update"), [expected]);
@@ -404,7 +406,12 @@ async fn once_and_the_hold_on_krnld_last_until_a_refused_runs_report_has_gone() 
     // The first report was lost and sent again (after 2 s) before the loop ended.
     let reports = hub.args("run_update");
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[1], json!({ "id": "r1", "status": "failed", "tail": "[atlas-runner] no room" }));
+    assert_eq!(
+        reports[1],
+        json!({
+            "id": "r1", "nonce": hub.args("run_claim")[0]["nonce"], "status": "failed", "tail": "[atlas-runner] no room",
+        })
+    );
     assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
 }
 

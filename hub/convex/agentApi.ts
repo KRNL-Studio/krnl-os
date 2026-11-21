@@ -1111,21 +1111,21 @@ async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
   if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
-/** A claim the runner never reported on (no run_update since it was won: its answer was lost, or the child never
- *  started) holds its device, and for someone else's run its hold, with nothing running. After STALE_RUN_MS with no
- *  word, a queued run goes back to the queue, unclaimed, whoever its starter is and whether or not its release
- *  secret was lost. A cancelled one is ended, since its owner asked for that. A run whose own token acted in Atlas
- *  did start, so it is left alone. Only this device's runs are read, a bounded batch each poll. */
+/**
+ * Only claims still awaiting launch authorisation can be released. An authorised claim
+ * or one from a legacy runner may already have executed, even without a report or write.
+ * A cancelled pending claim ends, and a running pending claim returns to the queue.
+ * Only this device's runs are read, a bounded batch each poll. */
 async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
   const now = Date.now();
   const cutoff = now - STALE_RUN_MS;
   for (const status of ['running', 'cancelled'] as const) {
     const { rows } = await takeVisible(
       ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', status))
-        .filter((q) => q.and(q.eq(q.field('unstarted'), true), q.eq(q.field('endedAt'), undefined), q.eq(q.field('actedAt'), undefined), q.lte(q.field('startedAt'), cutoff))),
+        .filter((q) => q.and(q.eq(q.field('launchState'), 'pending'), q.eq(q.field('unstarted'), true), q.eq(q.field('endedAt'), undefined), q.eq(q.field('actedAt'), undefined), q.lte(q.field('startedAt'), cutoff))),
       RUNS_READ,
       // Checked again on the row: a report may have landed since the query.
-      (run) => run.unstarted === true && !run.endedAt && !run.actedAt && (run.startedAt ?? 0) <= cutoff,
+      (run) => run.launchState === 'pending' && run.unstarted === true && !run.endedAt && !run.actedAt && (run.startedAt ?? 0) <= cutoff,
     );
     for (const run of rows) {
       if (status === 'cancelled') {
@@ -1133,7 +1133,7 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
       } else {
         await ctx.db.patch('runs', run._id, {
           status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, deviceKeyId: undefined,
-          heldOn: undefined, foreignHold: undefined, unstarted: undefined, tokenHash: undefined, releaseHash: undefined, claimNonceHash: undefined, releasedAt: undefined,
+          heldOn: undefined, foreignHold: undefined, unstarted: undefined, launchState: undefined, tokenHash: undefined, releaseHash: undefined, claimNonceHash: undefined, releasedAt: undefined,
         });
       }
     }
@@ -2909,13 +2909,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
-    // A runner whose answer to a claim was lost asks again with the same nonce. This device already won the run with
-    // it, so the same win comes back with a fresh token (and release secret). The lost ones were never handed out, and
-    // the new ones replace the old, which stop working at once. Nothing else is re-checked: the run is already theirs.
-    // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
+    // A lost answer can be reissued with new secrets only until the runner has its launch
+    // authorisation (or a legacy runner has reported). The original secrets stop working.
     const nonce = str(a, 'nonce', 200);
+    const authorize = a.authorize === true;
+    if (authorize && !nonce) fail('bad_request', 'Launch authorisation requires a claim nonce');
     const nonceHash = nonce ? await sha256(nonce) : undefined;
-    if (run.status === 'running' && run.unstarted === true && nonceHash && run.claimNonceHash === nonceHash && run.deviceKeyId === me.agent?.keyId && (!run.foreignHold || a.hold === true)) {
+    if (run.status === 'running' && run.unstarted === true && (run.launchState === 'pending') === authorize && nonceHash && run.claimNonceHash === nonceHash && run.deviceKeyId === me.agent?.keyId && (!run.foreignHold || a.hold === true)) {
       return await reissueClaim(ctx, run, a.hold === true);
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
@@ -2973,7 +2973,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await ctx.db.patch('runs', run._id, {
       status: 'running', device, claimedBy: clip(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
-      unstarted: true, claimNonceHash: nonceHash, level,
+      unstarted: true, claimNonceHash: nonceHash, level, launchState: authorize ? 'pending' : undefined,
     });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
     return { won: true, token, level, ...(release ? { release } : {}) };
@@ -2985,13 +2985,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId || (run.status !== 'running' && run.status !== 'cancelled' && !run.endedAt)) fail('not_found', 'No such run');
+    const now = Date.now();
+    const nonce = str(a, 'nonce', 200);
+    if ((run.launchState !== undefined || nonce) && (run.deviceKeyId !== me.agent?.keyId || !nonce || await sha256(nonce) !== run.claimNonceHash)) fail('not_found', 'No such run');
+    if (a.launch === true) {
+      const launched = run.launchState === 'pending' && run.status === 'running' && !run.endedAt && run.unstarted === true;
+      if (launched) await ctx.db.patch('runs', run._id, { launchState: 'authorized', unstarted: undefined, heartbeatAt: now });
+      return { launched };
+    }
     const tail = clip(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
     const status = str(a, 'status', 20);
-    const now = Date.now();
-    // The runner lets go of the run with the secret only it holds, once everything the run started is
-    // gone (it may report the end first, and let go later). A report without it (the run's own process
-    // can read the device key) ends the run, but the device stays held to it until the runner or the
-    // device's owner lets go (lib/access.ts heldRun). Silence never lets go.
     const release = str(a, 'release', 200);
     const releases = !run.releasedAt && (!run.releaseHash || (!!release && (await sha256(release)) === run.releaseHash));
     if (status === 'done' || status === 'failed' || status === 'cancelled') {
@@ -3001,17 +3004,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       }
       if (releases) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
       const final = run.status === 'cancelled' ? 'cancelled' : status;
-      // The CLI session the run used, for the next run in its conversation (lib/sessions.ts).
       await keepSession(ctx, run, a.session);
       await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);
       await setStatus(ctx, agent!, { doing: 'idle' });
       return { status: final };
     }
-    // The runner's updates keep a running run's token working (lib/access.ts liveRun); one write a minute at most.
     const beat = heldRun(run) && (!run.heartbeatAt || now - run.heartbeatAt > 60_000);
-    // Any report from the runner says the run started, so it is no longer a claim that releaseUnstarted may take back.
-    const started = run.unstarted === true;
-    if (tail !== undefined || beat || started) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}), ...(started ? { unstarted: undefined } : {}) });
+    const legacyStarted = run.launchState === undefined && run.unstarted === true;
+    if (tail !== undefined || beat || legacyStarted) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}), ...(legacyStarted ? { unstarted: undefined } : {}) });
     return { status: run.status, acted: !!run.actedAt };
   },
 

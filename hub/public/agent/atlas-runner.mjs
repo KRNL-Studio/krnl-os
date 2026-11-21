@@ -84,7 +84,8 @@
  * Claims are retried safely: each claim carries a nonce, kept in claims.json beside the config until
  * the claim is answered. If the answer is lost (no response, a dropped connection, a server error),
  * the claim is sent again with the same nonce and the hub returns the same win with a fresh token and
- * release secret; the child launches once. A hub from before nonces ignores the nonce and answers as before.
+ * release secret. Before spawning, the runner needs a one-time launch authorisation from the hub.
+ * If no authorisation comes back, the runner leaves the claim held and logs why.
  *
  * Conversations: a run the hub hands over with `resume` continues that CLI
  * session (claude --resume, codex exec resume) in the directory it was made
@@ -853,7 +854,7 @@ async function report(runId, args) {
 async function launch(run, started = () => {}, claim = {}) {
   // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
   const held = !!claim.release;
-  const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && held ? { release: claim.release } : {}) });
+  const finalReport = (args, letGo = true) => report(run.id, { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) });
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   // How far it reaches: a claim that does not say edit (a hub from before levels) is chat.
@@ -875,6 +876,18 @@ async function launch(run, started = () => {}, claim = {}) {
     delete env.ATLAS_KEY;
   } else env.ATLAS_KEY = cfg.key;
   const box = boxFor(run, p);
+  // Only this reply lets this claim execute. A missing reply can mean the hub committed the
+  // authorisation. Another request could already have won it, so leave the claim held.
+  const permit = await api('run_update', { id: run.id, nonce: claim.nonce, launch: true }).catch(() => null);
+  if (permit?.launched !== true) {
+    started();
+    say(`run ${run.id} held: launch authorisation was not confirmed`);
+    return;
+  }
+  if (stopping) {
+    started();
+    return finalReport({ status: 'failed', tail: '[atlas-runner] runner stopped' });
+  }
   let child;
   try {
     child = spawn(box.file, box.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
@@ -905,7 +918,7 @@ async function launch(run, started = () => {}, claim = {}) {
     if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
     if (fresh) entry.lastTail = tail;
     entry.lastSent = Date.now();
-    api('run_update', fresh ? { id: run.id, tail } : { id: run.id })
+    api('run_update', { id: run.id, nonce: claim.nonce, ...(fresh ? { tail } : {}) })
       // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
       // the cycle's list of cancellations missed it.
       .then((reply) => {
@@ -1054,7 +1067,8 @@ async function claimRun(id) {
     for (let tries = 1; ; tries++) {
       try {
         // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
-        return await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, levels: true, nonce });
+        const claim = await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, levels: true, nonce, authorize: true });
+        return { ...claim, nonce };
       } catch (e) {
         const refused = e.status && e.status < 500 && e.status !== 429;
         if (refused || tries >= CLAIM_TRIES) throw e;

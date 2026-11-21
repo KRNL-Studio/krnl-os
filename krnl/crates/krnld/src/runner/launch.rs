@@ -93,7 +93,13 @@ pub struct Report {
     pub session: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("launch authorisation was not confirmed")]
+struct LaunchHeld;
 
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
@@ -131,6 +137,7 @@ impl Hub {
     /// the release secret, unless `let_go` is false. It is kept on disk until it has been
     /// answered, and a runner that stops before then sends it when it next starts (outbox.rs).
     pub async fn final_report(&self, run: &Run, claim: &Claim, mut args: Report, let_go: bool) -> Option<Value> {
+        args.nonce.clone_from(&claim.nonce);
         let held = claim.release.as_deref().is_some_and(|r| !r.is_empty());
         if let_go && held {
             args.release.clone_from(&claim.release);
@@ -140,6 +147,10 @@ impl Hub {
 
     /// TS: what launch reports when it cannot start a run (`run X refused`).
     pub(super) async fn refused(&self, run: &Run, claim: &Claim, e: &anyhow::Error) {
+        if e.is::<LaunchHeld>() {
+            tracing::info!("run {} held: {e}", run.id);
+            return;
+        }
         tracing::info!("run {} refused: {e:#}", run.id);
         let args = Report { status: "failed".into(), tail: format!("[atlas-runner] {e:#}"), ..Report::default() };
         self.final_report(run, claim, args, true).await;
@@ -232,6 +243,7 @@ struct Entry {
     held: bool,
     session: Mutex<resume::Session>,
     started: f64,
+    nonce: String,
     owner: Weak<LaunchState>,
     /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
     /// not read back from the session's log, so a full disk cannot keep it out of the report.
@@ -412,6 +424,12 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
             tap: Some(tap),
             keep_open: true,
         };
+        // TS: atlas-runner.mjs launch. Only a one-time authorisation lets this claim spawn.
+        let nonce = claim.nonce.as_deref().ok_or(LaunchHeld)?;
+        let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
+        if !permit.is_ok_and(|answer| answer["launched"] == true) {
+            return Err(LaunchHeld.into());
+        }
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
         // Once shutdown begins, refuse any run that has yet to start.
@@ -430,6 +448,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
             held,
             session: Mutex::new(prepared.session),
             started,
+            nonce: nonce.to_owned(),
             owner: Arc::downgrade(&owner),
             ring,
             secrets: claim.token.iter().cloned().chain([hub.cfg.key.clone()]).collect(),
@@ -499,9 +518,9 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         }
         state.last_sent = now_ms();
         let args = if fresh {
-            serde_json::json!({ "id": entry.run.id, "tail": tail })
+            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce, "tail": tail })
         } else {
-            serde_json::json!({ "id": entry.run.id })
+            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce })
         };
         let (hub, entry) = (hub.clone(), entry.clone());
         let task = tokio::spawn(async move {
@@ -678,7 +697,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         exit.map_or_else(String::new, |c| format!(" (exit {c})")),
         ((now_ms() - entry.started) / 1000.0).round()
     );
-    let report = Report { status: status.into(), exit, tail: out, session: kept, release: None };
+    let report = Report { status: status.into(), exit, tail: out, session: kept, ..Report::default() };
     if !entry.processes.alive().await {
         hub.final_report(&entry.run, &claim, report, true).await;
     } else if !entry.held && killed.is_none() {

@@ -89,6 +89,8 @@ pub struct Claim {
     pub level: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(skip)]
+    pub nonce: Option<String>,
 }
 
 /// TS: POLL_MS, IDLE_POLL_MS and CLAIM_RETRY_MS, with their environment overrides.
