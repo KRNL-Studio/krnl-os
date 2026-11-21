@@ -279,6 +279,38 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     assert_eq!(std::fs::read_dir(device.claims().parent().unwrap()).unwrap().count(), 0);
 }
 
+// TS: hub/tests/atlas-runner.test.ts:231
+#[tokio::test]
+async fn a_launch_record_left_by_a_dead_runner_is_reported_before_the_first_poll() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("r1.nonce.json");
+    let record = json!({
+        "id": "r1", "nonce": "nonce", "scope": null, "owner": i32::MAX,
+        "url": hub.url, "device": "dev",
+    });
+    std::fs::write(&file, record.to_string()).unwrap();
+    runner.run_loop().await.unwrap();
+    assert_eq!(
+        hub.args("run_update"),
+        [json!({
+            "id": "r1", "nonce": "nonce", "recover": true,
+            "tail": "[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.",
+        })]
+    );
+    assert_eq!(hub.calls.lock().unwrap()[0].body["action"], "run_update");
+    assert!(file.exists(), "the attempted run is still held");
+}
+
 #[tokio::test]
 async fn a_refused_claim_is_not_asked_again() {
     let hub = FakeHub::start(|_, _| {

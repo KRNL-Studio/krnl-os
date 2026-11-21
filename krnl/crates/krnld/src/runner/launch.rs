@@ -142,7 +142,11 @@ impl Hub {
         if let_go && held {
             args.release.clone_from(&claim.release);
         }
-        self.send_final(&run.id, &args).await
+        let answer = self.send_final(&run.id, &args).await;
+        if let Some(nonce) = claim.nonce.as_deref().filter(|_| let_go && answer.is_some()) {
+            self.forget_launch(&run.id, nonce);
+        }
+        answer
     }
 
     /// TS: what launch reports when it cannot start a run (`run X refused`).
@@ -302,7 +306,7 @@ fn terminate(entry: &Arc<Entry>, why: Stop) {
 // TS: atlas-runner.mjs terminate.kill
 fn kill(entry: &Entry, signal: Signal, done: bool) {
     entry.processes.signal(signal);
-    if !done && entry.processes.scoped() {
+    if !done && entry.processes.scope().is_some() {
         let _ = entry.child.signal(signal);
     }
 }
@@ -426,6 +430,8 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         };
         // TS: atlas-runner.mjs launch. Only a one-time authorisation lets this claim spawn.
         let nonce = claim.nonce.as_deref().ok_or(LaunchHeld)?;
+        hub.remember_launch(&run.id, nonce, processes.scope())
+            .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
         let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
         if !permit.is_ok_and(|answer| answer["launched"] == true) {
             return Err(LaunchHeld.into());

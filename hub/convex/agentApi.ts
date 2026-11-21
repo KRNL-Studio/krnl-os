@@ -2994,6 +2994,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return { launched };
     }
     const tail = clip(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
+    if (a.recover === true) return await recoverRun(ctx, run, tail);
     const status = str(a, 'status', 20);
     const release = str(a, 'release', 200);
     const releases = !run.releasedAt && (!run.releaseHash || (!!release && (await sha256(release)) === run.releaseHash));
@@ -3232,4 +3233,13 @@ async function prepareDoc(ctx: Ctx, me: Doc<'members'>, a: Args) {
     const docId = await createDoc(ctx, me, { projectId: project?._id, folderId: folder?._id, title: str(a, 'title', 200) ?? ref, markdown: str(a, 'markdown', 500_000) ?? '' });
     return { docId, created: true };
   }
+}
+
+// A startup report is advisory. It never refreshes the old token, ends the run or releases a hold.
+async function recoverRun(ctx: Ctx, run: Doc<'runs'>, tail?: string) {
+  const held = run.launchState === 'authorized' && !run.releasedAt;
+  if (held && !run.endedAt && tail && !run.tail?.endsWith(tail)) {
+    await ctx.db.patch('runs', run._id, { tail: [run.tail, tail].filter(Boolean).join('\n').slice(-TAIL_MAX) });
+  }
+  return { held };
 }

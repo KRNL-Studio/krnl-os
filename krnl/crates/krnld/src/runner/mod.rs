@@ -33,6 +33,7 @@ mod cwd;
 mod cycle;
 mod js;
 mod launch;
+mod launches;
 mod live;
 mod outbox;
 mod plan;
@@ -248,7 +249,7 @@ impl Runner {
 
 /// Where the runner keeps its own state for one config: `.<config's name>.krnld/` beside it, so
 /// two configs in one folder (one for each of two hubs) keep theirs apart, and no file can be
-/// both the config and the runner's state. It holds `claims.json`, `scratch.json` and `reports/`.
+/// both the config and the runner's state. It holds claims, scratch records, reports and launches.
 fn state_path(cfg: &Config) -> PathBuf {
     let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = cfg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

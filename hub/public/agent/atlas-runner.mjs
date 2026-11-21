@@ -764,11 +764,12 @@ function scopesWork() {
  *  run started may still be going, and true when that cannot be told (so the run is not let go of). */
 function boxFor(run, p) {
   if (scopesWork()) {
-    const unit = `atlas-run-${String(run.id).replace(/[^A-Za-z0-9_-]/g, '_')}.scope`;
+    const unit = `atlas-run-${scratchName(run.id)}.scope`;
     return {
       file: 'systemd-run',
       args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`, '--', p.file, ...p.args],
       opts: {},
+      unit,
       what: unit,
       alive: async () => !['inactive', 'failed'].includes((await quietly('systemctl', ['--user', 'is-active', unit])).out),
       signal: (sig) => {
@@ -843,6 +844,106 @@ let starting = 0; // runs being claimed or started that are not in `active` yet
 let reporting = 0; // how runs ended, still being sent
 let stopping = false;
 
+// A launch record belongs to one configuration and one claim. It is durable before the command
+// can start. Only a known scope can be inspected after restart; a bare PID is never proof.
+const LAUNCH_STATE = path.join(path.dirname(CONFIG_PATH), `.${path.basename(CONFIG_PATH)}.krnld`);
+const LAUNCHES = path.join(LAUNCH_STATE, 'launches');
+const launchName = (id, nonce) => `${scratchName(id)}.${scratchName(nonce)}.json`;
+
+function syncDir(dir) {
+  if (WIN) return;
+  const fd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function privateLaunchDir(make) {
+  for (const dir of [LAUNCH_STATE, LAUNCHES]) {
+    if (make) {
+      try {
+        fs.mkdirSync(dir, { mode: 0o700 });
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    }
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || (!WIN && (st.uid !== process.geteuid() || st.mode & 0o077))) throw new Error('launch records need a private directory');
+    if (make) syncDir(path.dirname(dir));
+  }
+  return LAUNCHES;
+}
+
+function writePrivateState(file, value) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    syncDir(path.dirname(file));
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function rememberLaunch(id, nonce, scope) {
+  const file = path.join(privateLaunchDir(true), launchName(id, nonce));
+  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, url: cfg.url, device: cfg.device });
+  return file;
+}
+
+function forgetLaunch(file) {
+  if (!file) return;
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    say('could not remove a completed launch record');
+  }
+}
+
+async function recoverLaunches() {
+  let dirs;
+  try {
+    dirs = fs.readdirSync(privateLaunchDir(false), { withFileTypes: true });
+  } catch (e) {
+    if (e.code !== 'ENOENT') say('could not read launch records; unresolved runs remain held');
+    return;
+  }
+  for (const entry of dirs) {
+    if (stopping) return;
+    if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
+    const file = path.join(LAUNCHES, entry.name);
+    try {
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { id, nonce, owner, scope } = record;
+      if (record.url !== cfg.url || record.device !== cfg.device || typeof id !== 'string' || typeof nonce !== 'string' ||
+        launchName(id, nonce) !== entry.name || !Number.isSafeInteger(owner) || owner <= 0 ||
+        (scope !== null && scope !== `atlas-run-${scratchName(id)}.scope`)) continue;
+      try {
+        process.kill(owner, 0);
+        continue; // Another runner could still own the record.
+      } catch (e) {
+        if (e.code !== 'ESRCH') continue;
+      }
+      const liveScope = scope && (await quietly('systemctl', ['--user', 'is-active', scope])).out === 'active';
+      const reason = liveScope ? 'runner restarted while its scope is still active' : 'runner restarted; its processes could not be accounted for';
+      const result = await api('run_update', { id, nonce, recover: true, tail: `[atlas-runner] ${reason}. The run is held.` });
+      if (result?.held === false) forgetLaunch(file);
+      else say(`run ${id}: ${reason}. The run is held.`);
+    } catch (e) {
+      if (e.status === 404) forgetLaunch(file);
+      else say('a launch record could not be reconciled; the run stays held');
+    }
+  }
+}
+
 async function report(runId, args) {
   reporting++;
   try {
@@ -868,7 +969,12 @@ async function report(runId, args) {
 async function launch(run, started = () => {}, claim = {}) {
   // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
   const held = !!claim.release;
-  const finalReport = (args, letGo = true) => report(run.id, { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) });
+  let launchFile;
+  const finalReport = async (args, letGo = true) => {
+    const answer = await report(run.id, { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) });
+    if (answer && letGo) forgetLaunch(launchFile);
+    return answer;
+  };
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   // How far it reaches: a claim that does not say edit (a hub from before levels) is chat.
@@ -890,6 +996,12 @@ async function launch(run, started = () => {}, claim = {}) {
     delete env.ATLAS_KEY;
   } else env.ATLAS_KEY = cfg.key;
   const box = boxFor(run, p);
+  try {
+    launchFile = rememberLaunch(run.id, claim.nonce, box.unit);
+  } catch {
+    started();
+    return finalReport({ status: 'failed', tail: '[atlas-runner] could not keep its launch record' });
+  }
   // Only this reply lets this claim execute. A missing reply can mean the hub committed the
   // authorisation. Another request could already have won it, so leave the claim held.
   const permit = await api('run_update', { id: run.id, nonce: claim.nonce, launch: true }).catch(() => null);
@@ -1054,15 +1166,7 @@ const CLAIM_TRIES = 4;
 const CLAIM_RETRY_MS = Number(process.env.ATLAS_RUNNER_RETRY_MS) || 1000;
 
 function rememberClaim(id, nonce) {
-  const tmp = `${CLAIMS_PATH}.tmp`;
-  const fd = fs.openSync(tmp, 'w', 0o600);
-  try {
-    fs.writeSync(fd, JSON.stringify({ id, nonce, at: Date.now() }));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, CLAIMS_PATH);
+  writePrivateState(CLAIMS_PATH, { id, nonce, at: Date.now() });
 }
 const forgetClaim = () => fs.rmSync(CLAIMS_PATH, { force: true });
 
@@ -1256,7 +1360,7 @@ async function loop() {
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
     if (ONCE) {
-      while (active.size) await new Promise((r) => setTimeout(r, 500));
+      while (starting || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
       return;
     }
     // After the first successful cycle (which makes sure this device's agent exists), go live.
@@ -1338,4 +1442,5 @@ sweepScratch();
 if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
+await recoverLaunches();
 await loop();

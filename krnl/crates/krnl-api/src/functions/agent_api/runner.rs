@@ -573,6 +573,18 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
         return Ok(shown.map(|_| json!({ "launched": launched })));
     }
     let tail = clip(a, "tail", TAIL_MAX * 2)?.map(|s| js_slice_end(s, TAIL_MAX));
+    if a.get("recover") == Some(&Value::Bool(true)) {
+        // TS: hub/convex/agentApi.ts:3239
+        let held = text(&run, "launchState") == Some("authorized") && !truthy(run.get("releasedAt"));
+        if let Some(tail) = tail.filter(|tail| held && !truthy(run.get("endedAt")) && !tail.is_empty()) {
+            let previous = text(&run, "tail").unwrap_or_default();
+            if !previous.ends_with(tail) {
+                let joined = if previous.is_empty() { tail.to_owned() } else { format!("{previous}\n{tail}") };
+                w.patch(Table::Runs, id(&run), fields(json!({ "tail": js_slice_end(&joined, TAIL_MAX) })))?;
+            }
+        }
+        return Ok(shown.map(|_| json!({ "held": held })));
+    }
     let status = str(a, "status", 20)?;
     let release = str(a, "release", 200)?;
     let releases = !truthy(run.get("releasedAt"))

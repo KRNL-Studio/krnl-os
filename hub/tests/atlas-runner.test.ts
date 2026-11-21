@@ -84,7 +84,7 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
           req.socket.destroy(); // authorisation was committed; the runner has no answer
           return;
         }
-        result = b.args?.launch === true && !old ? { launched: true } : { status: 'running' };
+        result = b.args?.launch === true && !old ? { launched: true } : b.args?.recover === true ? { held: true } : { status: 'running' };
       }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
@@ -123,12 +123,14 @@ const RUNNER_ENV = { ATLAS_KEY: DEVICE_KEY, ATLAS_RUNNER_TAIL_MS: '40', ATLAS_RU
 
 /** Start the kit's runner against `url` (with `once`, for one cycle), with an agent whose code is `source(dir)`. */
 function startRunner(url: string, source: (dir: string) => string, env: Record<string, string> = {}, once = true) {
-  const { dir, config, runner } = kitCopy(url, source);
+  return startKit(kitCopy(url, source), env, once);
+}
+function startKit({ dir, config, runner }: ReturnType<typeof kitCopy>, env: Record<string, string>, once: boolean) {
   const p = spawn(process.execPath, [runner, ...(once ? ['--once'] : []), '--config', config], {
     env: { ...process.env, HOME: dir, ...RUNNER_ENV, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const out = { dir, p, log: '', closed: new Promise<number | null>((r) => p.on('close', r)) };
+  const out = { dir, config, runner, p, log: '', closed: new Promise<number | null>((r) => p.on('close', r)) };
   p.stdout.on('data', (b) => (out.log += b));
   p.stderr.on('data', (b) => (out.log += b));
   return out;
@@ -226,6 +228,30 @@ test('a missing launch authorisation holds the run and never starts its command'
       { id: hub.id, nonce: hub.calls.find((c) => c.action === 'run_claim')!.args.nonce, launch: true },
     ]);
   }
+});
+
+test.skipIf(process.platform === 'win32')('restart reports a surviving attempt without starting it again (KOB-416)', async () => {
+  const hub = await fakeHub();
+  const env = { ATLAS_RUNNER_SCOPE: '0' };
+  const first = startRunner(hub.url, (dir) => `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'starts.log'))}, 'started\\n');
+fs.writeFileSync(${JSON.stringify(path.join(dir, 'agent.pid'))}, String(process.pid));
+setTimeout(() => {}, 60000);`, env);
+  await until(() => fs.existsSync(path.join(first.dir, 'agent.pid')));
+  const pid = pidOf(first.dir, 'agent.pid');
+  first.p.kill('SIGKILL');
+  expect(await first.closed).toBeNull();
+  expect(alive(pid)).toBe(true);
+
+  const second = startKit(first, env, true);
+  expect(await second.closed, second.log).toBe(0);
+  const nonce = hub.calls.find((c) => c.action === 'run_claim')!.args.nonce;
+  expect(hub.calls.find((c) => c.args.recover === true)?.args).toEqual({
+    id: hub.id, nonce, recover: true, tail: '[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.',
+  });
+  expect(fs.readFileSync(path.join(first.dir, 'starts.log'), 'utf8')).toBe('started\n');
+  expect(hub.calls.filter((c) => c.args.launch)).toHaveLength(1);
+  expect(reports(hub.calls)).toEqual([]);
 });
 
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {

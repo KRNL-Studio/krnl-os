@@ -189,6 +189,7 @@ impl Runner {
         let mut backoff = Duration::ZERO;
         self.sweep(true);
         self.resend_reports().await;
+        self.recover_launches().await;
         let mut swept = tokio::time::Instant::now();
         // TS: link, the live connection, once there is one. Asked for again after each cycle that
         // reached the hub while there is none.

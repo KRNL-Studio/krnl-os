@@ -1,0 +1,132 @@
+//! The claim and its process container, recorded before a command can start.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::boxes;
+use super::cwd::scratch_name;
+use super::{state_dir, write_private, Config, Hub, Runner};
+
+#[derive(Deserialize, Serialize)]
+struct Record {
+    id: String,
+    nonce: String,
+    scope: Option<String>,
+    owner: i32,
+    url: String,
+    device: String,
+}
+
+fn launch_name(id: &str, nonce: &str) -> String {
+    format!("{}.{}.json", scratch_name(id), scratch_name(nonce))
+}
+
+fn launch_dir(cfg: &Config, make: bool) -> Option<PathBuf> {
+    let state = state_dir(cfg, make)?;
+    let dir = state.join("launches");
+    if make {
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    let st = fs::symlink_metadata(&dir).ok()?;
+    // SAFETY: geteuid(2) takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !st.is_dir() || st.uid() != me || st.mode() & 0o077 != 0 {
+        return None;
+    }
+    if make {
+        let parent = state.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::File::open(parent).ok()?.sync_all().ok()?;
+        fs::File::open(state).ok()?.sync_all().ok()?;
+    }
+    Some(dir)
+}
+
+fn forget(file: &Path) {
+    if fs::remove_file(file).is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+        tracing::info!("could not remove a completed launch record");
+    }
+}
+
+impl Hub {
+    // TS: atlas-runner.mjs rememberLaunch
+    pub(super) fn remember_launch(&self, id: &str, nonce: &str, scope: Option<&str>) -> io::Result<()> {
+        let dir =
+            launch_dir(&self.cfg, true).ok_or_else(|| io::Error::other("launch records need a private directory"))?;
+        let file = dir.join(launch_name(id, nonce));
+        let record = Record {
+            id: id.to_owned(),
+            nonce: nonce.to_owned(),
+            scope: scope.map(str::to_owned),
+            owner: std::process::id() as i32,
+            url: self.cfg.url.clone(),
+            device: self.cfg.device.clone(),
+        };
+        write_private(&file, &serde_json::to_vec(&record)?)?;
+        fs::File::open(dir)?.sync_all()
+    }
+
+    pub(super) fn forget_launch(&self, id: &str, nonce: &str) {
+        if let Some(dir) = launch_dir(&self.cfg, false) {
+            forget(&dir.join(launch_name(id, nonce)));
+        }
+    }
+}
+
+impl Runner {
+    // TS: atlas-runner.mjs recoverLaunches
+    pub(super) async fn recover_launches(&self) {
+        let Some(dir) = launch_dir(&self.hub.cfg, false) else { return };
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if self.stopping() {
+                return;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else { continue };
+            let Ok(record) = serde_json::from_slice::<Record>(&bytes) else { continue };
+            let Record { id, nonce, scope, owner, url, device } = record;
+            if url != self.hub.cfg.url
+                || device != self.hub.cfg.device
+                || entry.file_name() != std::ffi::OsStr::new(&launch_name(&id, &nonce))
+                || owner <= 0
+                || scope.as_deref().is_some_and(|scope| scope != format!("atlas-run-{}.scope", scratch_name(&id)))
+            {
+                continue;
+            }
+            // SAFETY: signal 0 only probes the recorded runner. A possibly reused pid means we
+            // leave the record for the runner that might still own it.
+            if unsafe { libc::kill(owner, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                continue;
+            }
+            let live_scope = match scope.as_deref() {
+                Some(scope) if cfg!(target_os = "linux") => boxes::scope_active(scope).await,
+                _ => false,
+            };
+            let reason = if live_scope {
+                "runner restarted while its scope is still active"
+            } else {
+                "runner restarted; its processes could not be accounted for"
+            };
+            let args = json!({
+                "id": id, "nonce": nonce, "recover": true, "tail": format!("[atlas-runner] {reason}. The run is held."),
+            });
+            match self.hub.api("run_update", &args).await {
+                Ok(answer) if answer["held"] == false => forget(&entry.path()),
+                Ok(_) => tracing::info!("run {id}: {reason}. The run is held."),
+                Err(e) if e.status == Some(404) => forget(&entry.path()),
+                Err(_) => tracing::info!("a launch record could not be reconciled; the run stays held"),
+            }
+        }
+    }
+}

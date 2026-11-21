@@ -408,3 +408,24 @@ test('an authorised run and a legacy claim are held through silence on the devic
   expect(await t.run((ctx) => ctx.db.get('runs', authorized))).toMatchObject({ status: 'running', launchState: 'authorized', heldOn: expect.anything() });
   expect(await t.run((ctx) => ctx.db.get('runs', legacy))).toMatchObject({ status: 'running', heldOn: expect.anything() });
 });
+
+
+test('a restart can report an authorised hold without overwriting the run tail or releasing it (KOB-416)', async () => {
+  const { t, as, scout, priya } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Recover this run' });
+  const invoke = (action: string, args: object = {}) => as('claude-code@macbook', action, { id, nonce: 'recovery', ...args });
+  const claim = await invoke('run_claim', { device: 'macbook', runner: 'r1', hold: true, levels: true, authorize: true }) as { release: string };
+  expect(claim.release).toEqual(expect.any(String));
+  const notice = 'The runner restarted while work may still be active.';
+  expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: false });
+  expect(await invoke('run_update', { launch: true })).toEqual({ launched: true });
+  await invoke('run_update', { tail: 'work so far' });
+  for (let i = 0; i < 2; i++) expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: true });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({
+    status: 'running', tail: `work so far
+${notice}`, heldOn: expect.anything(),
+  });
+  await invoke('run_update', { status: 'done', release: claim.release, tail: 'all done' });
+  expect(await invoke('run_update', { recover: true, tail: notice })).toEqual({ held: false });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'done', tail: 'all done' });
+});

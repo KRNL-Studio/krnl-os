@@ -525,6 +525,41 @@ fn only_unapproved_launches_are_swept_and_an_old_nonce_cannot_launch_or_end_the_
     assert_eq!(f.runner("run_update", grant(&pending, "new")), json!({ "launched": true }));
 }
 
+// TS: hub/convex/agents.test.ts:413
+#[test]
+fn launch_recovery_reports_a_hold_without_releasing_it_or_overwriting_a_final_tail() {
+    let f = Sealed::new("runner-recovery");
+    let id = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "recover" }));
+    let claim = f.runner(
+        "run_claim",
+        json!({
+            "id": id, "nonce": "recovery", "device": "mac", "runner": "r1", "hold": true,
+            "levels": true, "authorize": true,
+        }),
+    );
+    let notice = "The runner restarted while work may still be active.";
+    let recover = || f.runner("run_update", json!({ "id": id, "nonce": "recovery", "recover": true, "tail": notice }));
+    assert_eq!(recover(), json!({ "held": false }));
+    assert_eq!(
+        f.runner("run_update", json!({ "id": id, "nonce": "recovery", "launch": true })),
+        json!({ "launched": true })
+    );
+    f.runner("run_update", json!({ "id": id, "nonce": "recovery", "tail": "work so far" }));
+    assert_eq!(recover(), json!({ "held": true }));
+    assert_eq!(recover(), json!({ "held": true }));
+    let row = f.run_of(&id);
+    assert_eq!(row["tail"], format!("work so far\n{notice}"));
+    assert_eq!(row["heldOn"], f.key_id);
+    f.runner(
+        "run_update",
+        json!({
+            "id": id, "nonce": "recovery", "status": "done", "tail": "all done", "release": claim["release"],
+        }),
+    );
+    assert_eq!(recover(), json!({ "held": false }));
+    assert_eq!(f.run_of(&id)["tail"], "all done");
+}
+
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
 // what it says is recorded against it.
 #[test]

@@ -139,6 +139,12 @@ pub fn scopes_work() -> bool {
     })
 }
 
+// TS: atlas-runner.mjs recoverLaunches
+pub(super) async fn scope_active(unit: &str) -> bool {
+    let args = ["--user".into(), "is-active".into(), unit.into()];
+    quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await.out == "active"
+}
+
 pub(super) struct RunBox {
     pub file: String,
     pub args: Vec<String>,
@@ -195,8 +201,8 @@ impl RunBox {
         self.leader = Some(leader);
     }
 
-    pub(super) fn scoped(&self) -> bool {
-        self.unit.is_some()
+    pub(super) fn scope(&self) -> Option<&str> {
+        self.unit.as_deref()
     }
 
     // TS: atlas-runner.mjs boxFor.alive
