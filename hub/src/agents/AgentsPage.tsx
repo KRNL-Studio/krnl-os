@@ -253,7 +253,7 @@ export function AgentsPage() {
                   ?.filter((p) => !devices.some((d) => d.keyId === p.keyId))
                   .map((policy) => (
                     <li key={policy.keyId}>
-                      <p className="px-3 py-2.5 text-base font-medium">{policy.label}</p>
+                      <p className="px-3 py-2.5 text-base font-medium">{policy.label}{policy.revoked && ' · Disconnected'}</p>
                       <DeviceRunLimits device={policy} members={members ?? []} />
                     </li>
                   ))}

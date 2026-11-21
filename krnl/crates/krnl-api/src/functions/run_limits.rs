@@ -184,10 +184,13 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let Some(d) = &sees else { return Ok(true) };
         any_row(key_agents(r, str_of(key, "_id"), &workspace_id)?, |agent| d.sees(ctx, r, agent))
     };
-    // Revoked keys, and keys whose owner has gone, are passed over without using up the 200.
+    // Only the owner sees a disconnected key, and only while a run still holds it.
     let owners: RefCell<HashMap<String, Doc>> = RefCell::default();
+    let disconnected: RefCell<HashMap<String, Value>> = RefCell::default();
     let range = index(Table::ApiKeys, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
-    let live = r.walk(&range, Order::Asc, None)?.filter(|k| k.get("revoked") == Some(&Value::Bool(false)));
+    let live = r
+        .walk(&range, Order::Asc, None)?
+        .filter(|k| k.get("revoked") == Some(&Value::Bool(false)) || k.get("createdBy") == me.get("_id"));
     let keep = |key: &Doc| -> AppResult<bool> {
         let Some(owner) = r.get(Table::Members, str_of(key, "createdBy"))? else { return Ok(false) };
         if truthy(owner.get("removed"))
@@ -196,7 +199,16 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         {
             return Ok(false);
         }
-        if !hosts_seen(key)? {
+        if truthy(key.get("revoked")) {
+            if owner.get("_id") != me.get("_id") {
+                return Ok(false);
+            }
+            let held = held_on(r, key)?;
+            if held["runs"].as_array().is_none_or(Vec::is_empty) {
+                return Ok(false);
+            }
+            disconnected.borrow_mut().insert(str_of(key, "_id").to_owned(), held);
+        } else if !hosts_seen(key)? {
             return Ok(false);
         }
         owners.borrow_mut().insert(str_of(key, "_id").to_owned(), owner);
@@ -204,11 +216,24 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     };
     let (keys, _) = ask_page(live, &viewer, keep, 200)?;
     let owners = owners.into_inner();
+    let mut disconnected = disconnected.into_inner();
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let k = key.get();
         let owner = owners.get(str_of(k, "_id")).expect("every key kept has its owner");
         let own = str_of(owner, "_id") == str_of(me, "_id");
+        if let Some(held) = disconnected.remove(str_of(k, "_id")) {
+            let mut access = device_access(r, k, owner, me)?.to_value();
+            access["allowed"] = json!(false);
+            access["reason"] = json!("This device was disconnected.");
+            out.push(key.map(|k| {
+                json!({
+                    "keyId": k["_id"], "label": k["label"], "ownerId": owner["_id"], "ownerName": owner["name"],
+                    "access": access, "usage": [], "revoked": true, "held": held,
+                })
+            }));
+            continue;
+        }
         let mut usage = Vec::new();
         if own {
             let mut ids = vec![str_of(owner, "_id")];

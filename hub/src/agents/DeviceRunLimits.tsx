@@ -32,6 +32,7 @@ function usageText(a: Device['access']) {
 
 export function DeviceRunLimits({ device, members }: { device: Device; members: Member[] }) {
   const w = useWorkspace();
+  if (device.revoked) return <HeldRuns device={device} />;
   if (!device.settings) {
     return <div className="px-3 pb-3 text-xs text-muted-foreground">
       <p>Owned by {device.ownerName} · {usageText(device.access)} in the last 24 hours</p>

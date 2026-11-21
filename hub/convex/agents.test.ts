@@ -476,3 +476,26 @@ test('an unverified owner cleanup ends the run but holds it for signed-in releas
   await owner.mutation(api.runs.release, { runId: id });
   expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
 });
+
+test('an old claim remains visible for signed-in release after revocation and re-pairing (KOB-434)', async () => {
+  const { t, as, scout, owner, priya, workspaceId, keyOf } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Hold across pairing' });
+  const nonce = 'old-device-claim';
+  const first = await claim(as, id, nonce);
+  expect(await as('claude-code@macbook', 'run_update', { id, nonce, launch: true })).toEqual({ launched: true });
+  const keyId = keyOf('MacBook');
+  await owner.mutation(api.keys.revoke, { keyId });
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'MacBook' });
+  const replacement = await t.mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] });
+  if (!replacement.ok) throw new Error(replacement.error);
+  const args = { id, nonce, status: 'done', release: first.release };
+  await expect(t.mutation(internal.agentApi.call, {
+    tokenHash: await sha256(replacement.key), agent: 'claude-code@macbook', action: 'run_update', args,
+  })).rejects.toThrow(/No such run/);
+  const device = (await owner.query(api.runLimits.devices, { workspaceId })).find((row) => row.keyId === keyId);
+  expect(device).toMatchObject({ revoked: true, held: { runs: [{ runId: id, foreign: true }] } });
+  expect((await priya.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+  await owner.mutation(api.runs.release, { runId: id });
+  expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+  expect((await owner.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+});

@@ -865,3 +865,52 @@ fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() 
     f.w.ui("runs:release", json!({ "runId": id }));
     assert!(f.run_of(&id)["releasedAt"].is_number());
 }
+
+// TS: hub/convex/agents.test.ts:480
+#[test]
+fn a_repaired_device_owner_can_release_the_revoked_keys_hold() {
+    let f = Sealed::new("revoked-key-hold");
+    let id = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Hold across pairing" }));
+    let nonce = "old-device-claim";
+    let claimed =
+        f.runner("run_claim", json!({ "id": id, "device": "mac", "nonce": nonce, "hold": true, "levels": true }));
+    assert_eq!(claimed["won"], true);
+    assert_eq!(f.runner("run_update", json!({ "id": id, "nonce": nonce, "launch": true }))["launched"], true);
+    f.w.ui("keys:revoke", json!({ "keyId": f.key_id }));
+    let pairing = f.w.ui("keys:startPairing", json!({ "workspaceId": f.s.ws, "label": "MacBook" }));
+    let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+    let ctx = Ctx::new(&f.w.app, &nobody);
+    let replacement =
+        f.w.app
+            .store
+            .write(|w| {
+                Ok(crate::functions::keys::redeem_pairing(
+                    &ctx,
+                    w,
+                    None,
+                    json!({ "code": pairing["code"], "device": "mac", "found": [] }),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(replacement["ok"], true);
+    refusal(
+        f.raw(
+            replacement["key"].as_str().unwrap(),
+            "run_update",
+            json!({ "id": id, "nonce": nonce, "status": "done", "release": claimed["release"] }),
+            Some(RUNNER),
+        ),
+        "not_found",
+        Some("No such run"),
+    );
+    let args = json!({ "workspaceId": f.s.ws });
+    let devices = f.w.ui("runLimits:devices", args.clone());
+    let old = devices.as_array().unwrap().iter().find(|d| d["keyId"] == f.key_id).unwrap();
+    assert_eq!(old["revoked"], true);
+    assert_eq!(old["held"]["runs"][0]["runId"], id);
+    let for_sam = f.w.ui_as(&f.sam, "runLimits:devices", args.clone()).unwrap();
+    assert!(!for_sam.as_array().unwrap().iter().any(|d| d["keyId"] == f.key_id));
+    f.w.ui("runs:release", json!({ "runId": id }));
+    assert!(f.run_of(&id)["releasedAt"].is_number());
+    assert!(!f.w.ui("runLimits:devices", args).as_array().unwrap().iter().any(|d| d["keyId"] == f.key_id));
+}
