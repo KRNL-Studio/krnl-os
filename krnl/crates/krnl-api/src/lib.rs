@@ -198,6 +198,48 @@ fn json_answer(status: StatusCode, body: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+// TS: hub/server/handler.ts:225 (health). The core checks its own store.
+async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
+    let deep = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "deep")
+        .is_some_and(|(_, value)| value == "1");
+    if deep {
+        let secret = app.outbound.env("CRON_SECRET").filter(|s| !s.is_empty());
+        if secret
+            .as_deref()
+            .zip(bearer(req.headers()))
+            .is_none_or(|(want, got)| !bool::from(subtle::ConstantTimeEq::ct_eq(want.as_bytes(), got.as_bytes())))
+        {
+            return json_answer(StatusCode::FORBIDDEN, json!({"error":"forbidden"}));
+        }
+    }
+    let commit = app
+        .outbound
+        .env("VERCEL_GIT_COMMIT_SHA")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .or_else(|| option_env!("KRNL_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+    let started = std::time::Instant::now();
+    let check = tokio::task::spawn_blocking(move || {
+        app.store.read(|r| Ok(r.conn().query_row("select 1", [], |row| row.get::<_, i64>(0))?))
+    });
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(3), check).await, Ok(Ok(Ok(1)))) {
+        tracing::error!("[health] database check failed");
+        return json_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"database":"unreachable","commit":commit}),
+        );
+    }
+    let mut value = json!({"ok":true,"database":"ok","ms":started.elapsed().as_millis(),"commit":commit});
+    if deep {
+        value["config"] = json!([]);
+    }
+    if SERVES_TEST_PEOPLE {
+        value["people"] = json!(true);
+    }
+    json_answer(StatusCode::OK, value)
+}
+
 /// A request naming a person this build cannot answer as.
 fn no_such_person() -> Response {
     let why = if SERVES_TEST_PEOPLE { "x-krnl-person takes 1 to 20 lower-case letters" } else { ONE_PERSON };
@@ -231,6 +273,14 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
     }
     let Some(caller) = caller(&app, &headers) else { return no_such_person() };
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
+    let setup_calls: Vec<_> = body["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .enumerate()
+        .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
+        .collect();
     // Its own task, so a window that closes mid-write still has the write announced to the others.
     let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
         Ok(a) => a,
@@ -282,14 +332,6 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let found = tokio::task::spawn_blocking(move || {
         a.store.read(|r| {
             let access = match &who {
-    let setup_calls: Vec<_> = body["calls"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(64)
-        .enumerate()
-        .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
-        .collect();
                 Who::Person(person) => rpc::topic_access(&rpc::Ctx::new(&a, person), r),
                 Who::Key(key) => rpc::agent_topic_access(r, key),
             };
@@ -397,8 +439,8 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
-/// shell for every other path, as client-side routes.
+/// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
+/// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     if req.extensions().get::<FromNormalizedApiPath>().is_some() {
         return no_route();
@@ -414,9 +456,13 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
         && rel.split('/').all(|seg| !seg.starts_with('.'))
         && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
     let file = root.join(rel);
+    // TS: hub/vercel.json:25-26,54 and hub/server/vite.ts:72-83. Built assets and the released dev mode
+    // overlays never change, so they are cached for a year, and one that is missing is a 404: the app
+    // shell in its place would be cached as the script.
+    let pinned = rel.starts_with("assets/") || rel.starts_with("devmode/v/");
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
-        (file, rel.starts_with("assets/"))
-    } else if rel.starts_with("assets/") {
+        (file, pinned)
+    } else if pinned {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
     } else {
         (root.join("index.html"), false)
@@ -460,6 +506,34 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
 // A normalized API request gets the API's fallback when no route matches.
 #[derive(Clone)]
 struct FromNormalizedApiPath;
+
+// TS: hub/server/requestLog.ts:10-18. The caller's own id when it looks like one, else Vercel's, else
+// a new one. `Headers.get` joins a repeated header with ", ", which never looks like one.
+fn request_id_of(headers: &HeaderMap) -> String {
+    let good = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        let looks_like_one = (8..=100).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+        (values.next().is_none() && looks_like_one).then(|| value.to_owned())
+    };
+    good("x-request-id").or_else(|| good("x-vercel-id")).unwrap_or_else(storage::new_path)
+}
+
+// TS: hub/server/handler.ts:200-210. Every answer the handler gives names its request. The handler
+// is sent `/api/*` and `/.well-known/*` (hub/vercel.json, hub/server/vite.ts:24), so only those do.
+async fn request_id(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
+        return next.run(req).await;
+    }
+    let id = request_id_of(req.headers());
+    let mut res = next.run(req).await;
+    if let Ok(id) = HeaderValue::from_str(&id) {
+        res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
+    }
+    res
+}
 
 fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
@@ -541,7 +615,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
-        .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
+        .route("/api/health", axum::routing::any(health))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -559,6 +633,7 @@ pub fn router(app: Arc<App>) -> Router {
         .fallback_service(routes)
         .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
         .layer(middleware::from_fn_with_state(app, local_only))
+        .layer(middleware::from_fn(request_id))
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
@@ -580,6 +655,7 @@ pub fn serve_on(
 ) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let port = listener.local_addr()?.port();
     app.port.set(port).ok();
+    functions::database_move_in::finish_before_serving(&app)?;
     scheduler::start(&app);
     let router = router(app);
     let task = tokio::spawn(async move {
@@ -672,13 +748,118 @@ mod tests {
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
-    functions::database_move_in::finish_before_serving(&app)?;
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
         (out[9..12].parse().unwrap(), body)
     }
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
+    }
+
+    /// The answer's head for a GET of `path` with `extra` header lines.
+    async fn head_of(served: &Served, path: &str, extra: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            served.port, served.app.token
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", served.port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split_once("\r\n\r\n").map(|(head, _)| head.to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    fn request_id_in(head: &str) -> Option<&str> {
+        head.lines().find_map(|line| line.strip_prefix("x-request-id: "))
+    }
+
+    // TS: hub/server/requestLog.ts:10-18, handler.ts:200-210.
+    #[tokio::test]
+    async fn an_api_answer_names_its_request() {
+        let app = served("routes-request-id").await;
+        // The caller's own id, when it looks like one.
+        let head = head_of(&app, "/api/health", "X-Request-Id: abc.DEF_12:3-4\r\n").await;
+        assert_eq!(request_id_in(&head), Some("abc.def_12:3-4"));
+        // Else Vercel's.
+        let head =
+            head_of(&app, "/api/health", "X-Request-Id: short\r\nX-Vercel-Id: bom1::abcd-1700000000000-1234\r\n").await;
+        assert_eq!(request_id_in(&head), Some("bom1::abcd-1700000000000-1234"));
+        // Else a new one: too short, a character outside the set, over 100, or sent twice.
+        let long = "a".repeat(101);
+        for extra in [
+            String::new(),
+            "X-Request-Id: 1234567\r\n".to_owned(),
+            "X-Request-Id: has a space in it\r\n".to_owned(),
+            format!("X-Request-Id: {long}\r\n"),
+            "X-Request-Id: abcdefgh1\r\nX-Request-Id: abcdefgh2\r\n".to_owned(),
+        ] {
+            let head = head_of(&app, "/api/health", &extra).await;
+            let id = request_id_in(&head).unwrap_or_else(|| panic!("no id for {extra:?}: {head}"));
+            assert_eq!(id.len(), 36, "{extra:?}");
+            assert_eq!(id.as_bytes()[14], b'4', "{extra:?}");
+        }
+        // A refusal names its request too, and so does a path under /.well-known.
+        assert!(request_id_in(&head_of(&app, "/api/no-such-route", "").await).is_some());
+        assert!(request_id_in(&head_of(&app, "/.well-known/oauth-authorization-server", "").await).is_some());
+        // The UI's own files are not the handler's, so they carry none.
+        assert_eq!(request_id_in(&head_of(&app, "/", "").await), None);
+        assert_eq!(request_id_in(&head_of(&app, "/assets/missing.js", "").await), None);
+    }
+
+    // TS: hub/server/vite.ts:72-83. Versioned overlays have the same file policy as assets.
+    #[tokio::test]
+    async fn a_missing_devmode_overlay_returns_a_plain_uncached_404() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let mut app = app("routes-overlay");
+        let ui = std::env::temp_dir().join(format!("krnl-caller-{}-routes-overlay", std::process::id()));
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        app.ui = Some(ui);
+        let router = router(Arc::new(app));
+        let req = Request::builder()
+            .uri("/devmode/v/never-built/overlay.js")
+            .header("host", "127.0.0.1:0")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), "Not found");
+    }
+
+    // TS: hub/server/handler-platform.test.ts:105,164 (health and the deep check).
+    #[tokio::test]
+    async fn health_reports_store_reachability_and_requires_the_cron_secret_for_deep_checks() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let app = Arc::new(app("routes-health"));
+        app.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("VERCEL_GIT_COMMIT_SHA", "test-commit")]);
+        let router = router(app);
+        let ask = |query: &str, auth: &str| {
+            let request = Request::builder()
+                .uri(format!("/api/health{query}"))
+                .header("host", "127.0.0.1:0")
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let res = router.oneshot(request).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let (status, value) = ask("", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["database"], "ok");
+        assert!(value["ms"].is_u64());
+        assert_eq!(value["commit"], "test-commit");
+        assert_eq!(ask("?deep=1", "").await, (StatusCode::FORBIDDEN, json!({"error":"forbidden"})));
+        assert_eq!(ask("?deep=1", "Bearer test-cron").await.1["config"], json!([]));
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.

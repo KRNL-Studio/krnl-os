@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: desktop health checks the local store (m-routes-leftovers)
+
+TypeScript checks Postgres and the core checks the local store. Both report the database status,
+timing on success and the commit if known. A cron-authorized `?deep=1` also checks hosted
+configuration on TypeScript. On the core that check returns an empty configuration list because
+the hosted services are absent. Builds with test identities still report `people: true` for the
+side-by-side runner (`krnl/tools/side-by-side/run.mjs:316`).
+
 ## 21 Nov 2026: native OS proof supports the 64-bit release targets (m-os-proof-32bit)
 
 The desktop releases support 64-bit Linux and macOS. The native clock conversion
@@ -157,15 +165,6 @@ for upload cleanup, the file sweep, job cleanup, the release feed sweep, digests
 `krnl/crates/krnl-api/src/functions/mod.rs:311-320`). This keeps local jobs running from the desktop
 process without a hosted cron request. The hosted pass also purges RPC rate-limit rows and write
 receipts.
-
-## 21 Nov 2026: desktop health reports local liveness
-
-TypeScript checks Postgres reachability and reports the deployed commit and database timing on
-success. A cron-authorized `?deep=1` also checks hosted configuration
-(`hub/server/handler.ts:220-241,438`). The local `GET /api/health` returns `{ok: true, people: …}` for
-any query string (`krnl/crates/krnl-api/src/lib.rs:511`). It is a liveness check for the loopback
-server and reports whether the running build serves test identities. The desktop opens its local
-store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
 
 ## 21 Nov 2026: desktop GitHub needs Device Flow and polling
 
