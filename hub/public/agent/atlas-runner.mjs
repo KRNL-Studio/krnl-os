@@ -1100,16 +1100,32 @@ function forgetReport(kept) {
   }
 }
 
+let reportEntries = null;
+let replayingReports = null;
+
+function replayAfterPoll() {
+  if (replayingReports || stopping) return;
+  replayingReports = resendReports()
+    .catch(() => say('could not read unsent reports'))
+    .finally(() => { replayingReports = null; });
+}
+
 async function resendReports() {
-  let files;
-  try {
-    files = fs.readdirSync(privateStateDir(REPORTS, false), { withFileTypes: true });
-  } catch (e) {
-    if (e.code !== 'ENOENT') say('could not read unsent reports');
-    return;
+  if (!reportEntries) {
+    try {
+      reportEntries = fs.opendirSync(privateStateDir(REPORTS, false));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      return;
+    }
   }
-  for (const entry of files.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (stopping) return;
+  for (let examined = 0; examined < RECOVERY_BATCH && !stopping; examined++) {
+    const entry = reportEntries.readSync();
+    if (!entry) {
+      reportEntries.closeSync();
+      reportEntries = null;
+      break;
+    }
     if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
     const file = path.join(REPORTS, entry.name);
     let text, kept;
@@ -1123,8 +1139,17 @@ async function resendReports() {
     if (kept?.url !== cfg.url || kept.device !== cfg.device ||
       typeof kept.id !== 'string' || `${scratchName(kept.id)}.json` !== entry.name ||
       typeof kept.report?.nonce !== 'string' || !kept.report.nonce) continue;
-    say(`sending run ${kept.id}'s last report, left unsent when the runner last stopped`);
-    await report(kept.id, kept.report, { file, text });
+    if (active.has(kept.id) || starting.has(kept.id)) continue;
+    try {
+      await api('run_update', { ...kept.report, id: kept.id });
+      forgetReport({ file, text });
+    } catch (e) {
+      if (e.status === 401) return;
+      if (e.status && e.status < 500 && e.status !== 429) {
+        say(`could not replay the last report of run ${kept.id}: ${e.message}`);
+        forgetReport({ file, text });
+      }
+    }
   }
 }
 
@@ -1367,6 +1392,7 @@ async function cycle() {
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
   recoverAfterPoll();
+  replayAfterPoll();
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
@@ -1619,8 +1645,9 @@ async function loop() {
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
     if (ONCE) {
-      await recovering;
+      await Promise.all([recovering, replayingReports]);
       launchEntries?.closeSync();
+      reportEntries?.closeSync();
       while (starting.size || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
       return;
     }
@@ -1704,6 +1731,5 @@ sweepScratch();
 if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
-await resendReports();
 if (KIT_ON && savedRequest < 0) void checkKit('resuming Update pressed in KRNL OS', 'pressed');
 await loop();

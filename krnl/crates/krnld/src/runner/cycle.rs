@@ -210,7 +210,8 @@ impl Runner {
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
         self.sweep(true);
-        self.resend_reports().await;
+        let mut replay = tokio::task::JoinSet::new();
+        let mut report_entries = None;
         let mut recovery = tokio::task::JoinSet::new();
         let mut launch_entries = None;
         let mut swept = tokio::time::Instant::now();
@@ -228,6 +229,14 @@ impl Runner {
             match self.cycle().await {
                 Ok(()) => {
                     backoff = Duration::ZERO;
+                    if let Some(result) = replay.try_join_next() {
+                        report_entries = result.unwrap_or_default();
+                    }
+                    if replay.is_empty() {
+                        let me = self.clone();
+                        let entries = report_entries.take();
+                        replay.spawn(async move { me.resend_reports(entries).await });
+                    }
                     if let Some(result) = recovery.try_join_next() {
                         launch_entries = result.unwrap_or_default();
                     }
@@ -246,7 +255,7 @@ impl Runner {
                 }
             }
             if self.once {
-                let _ = recovery.join_next().await;
+                let _ = tokio::join!(recovery.join_next(), replay.join_next());
                 // TS: `while (active.size)`, and node then stays up until the runs it was still
                 // starting have ended and every report has gone.
                 while self.busy() > 0 {

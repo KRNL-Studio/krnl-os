@@ -683,9 +683,9 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
         json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped",
             "release": "release-secret", "nonce": "original-attempt" })
     );
-    // Sent before the runner asks for runs: an old report never ends a new attempt of its run.
+    // Polling and replay are independent. The report still addresses its original nonce.
     let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
-    assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
+    assert_eq!(order[1..3], [json!("runner_poll"), json!("run_update")]);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
     for left in ["notes.json", "r2.json", "r3.json", "r4.json"] {
         assert!(reports.join(left).exists(), "{left}");
@@ -694,4 +694,39 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let again = device.runner_once(Arc::new(Unported), true);
     again.run_loop().await.unwrap();
     assert_eq!(hub.args("run_update").len(), 2);
+}
+
+// TS: hub/tests/atlas-runner.test.ts, durable Update with an unsent report (KOB-480).
+#[tokio::test]
+async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
+    let hub = FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(503, json!({ "error": { "message": "Reports are down" } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": n + 2 } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(75);
+    let reports = device.claims().parent().unwrap().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    let kept = reports.join("old.json");
+    let record = json!({ "url": hub.url, "device": "dev", "id": "old",
+        "report": { "nonce": "original", "status": "failed", "tail": "old report" } });
+    std::fs::write(&kept, record.to_string()).unwrap();
+    let request = device.dir.join("update-request");
+    std::fs::write(&request, "-1").unwrap();
+    runner.set_updates(Arc::new(krnld::update::Updates::new(&device.dir, false)));
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("a later poll and report retry happen", || {
+        hub.args("run_update").len() >= 2
+            && std::fs::read_to_string(&request).is_ok_and(|text| text.parse::<i32>().is_ok_and(|at| at <= -3))
+    })
+    .await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    assert!(kept.exists());
 }

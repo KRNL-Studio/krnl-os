@@ -16,7 +16,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,26 +105,32 @@ impl Hub {
 }
 
 impl Runner {
-    /// Sends the final reports a runner that stopped left unanswered under this config, each
-    /// until the hub answers it or says no, before the loop asks for runs: a run whose report
-    /// never came may be handed out again once the hub's sweep takes it back, and its old report
-    /// must not end the new attempt. Returns early once the runner is stopped; what is left
-    /// stays on disk for the next start.
-    pub(super) async fn resend_reports(&self) {
-        let Some(dir) = outbox(&self.hub.cfg, false) else { return };
-        let Ok(entries) = fs::read_dir(&dir) else { return };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                name.strip_suffix(".json").is_some_and(|stem| our_name(stem) && !stem.ends_with(".stdin"))
-            })
-            .collect();
-        paths.sort();
-        for path in paths {
+    /// One bounded pass for a successful poll. A temporary failure leaves the report for
+    /// a later poll, and the update check and new polls can run while a report is in flight.
+    pub(super) async fn resend_reports(&self, entries: Option<fs::ReadDir>) -> Option<fs::ReadDir> {
+        let mut entries = entries.or_else(|| fs::read_dir(outbox(&self.hub.cfg, false)?).ok())?;
+        for _ in 0..8 {
+            if self.stopping() {
+                return None;
+            }
+            let Ok(entry) = entries.next()? else { continue };
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if !name.strip_suffix(".json").is_some_and(|stem| our_name(stem) && !stem.ends_with(".stdin")) {
+                continue;
+            }
             let Ok(text) = fs::read(&path) else { continue };
             let kept = match serde_json::from_slice::<Kept<serde_json::Map<String, Value>>>(&text) {
-                Ok(kept) if kept.url == self.hub.cfg.url && kept.device == self.hub.cfg.device => kept,
+                Ok(kept)
+                    if kept.url == self.hub.cfg.url
+                        && kept.device == self.hub.cfg.device
+                        && name == format!("{}.json", scratch_name(&kept.id)) =>
+                {
+                    kept
+                }
                 Ok(_) => continue,
                 Err(e) => {
                     tracing::info!("{} is not a report this runner can send ({e}); leaving it", path.display());
@@ -138,20 +143,24 @@ impl Runner {
                 tracing::info!("run {}'s unsent report has no claim nonce; leaving it", kept.id);
                 continue;
             }
-            tracing::info!("sending run {}'s last report, left unsent when the runner last stopped", kept.id);
-            let send = self.hub.send_report(&kept.id, &kept.report);
-            tokio::pin!(send);
-            let answer = loop {
-                tokio::select! {
-                    answer = &mut send => break answer,
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => if self.stopping() { return },
+            {
+                let state = self.lock();
+                if state.active.contains_key(&kept.id) || state.starting.contains_key(&kept.id) {
+                    continue;
                 }
-            };
-            if answer.as_ref().is_err_and(key_rejected) {
-                // The loop that follows stops on the same answer.
-                return;
             }
-            forget(&path, &text);
+            let mut args = kept.report;
+            args.insert("id".into(), Value::String(kept.id.clone()));
+            match self.hub.api("run_update", &args).await {
+                Ok(_) => forget(&path, &text),
+                Err(e) if key_rejected(&e) => return None,
+                Err(e) if e.status.is_some_and(|status| status < 500 && status != 429) => {
+                    tracing::info!("could not replay the last report of run {}: {e}", kept.id);
+                    forget(&path, &text);
+                }
+                Err(_) => {}
+            }
         }
+        Some(entries)
     }
 }

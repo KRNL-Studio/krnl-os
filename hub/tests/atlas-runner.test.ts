@@ -547,6 +547,34 @@ test.skipIf(process.platform === 'win32')('a restart picks up a durable Update p
   }
 });
 
+test.skipIf(process.platform === 'win32')('a saved Update press runs while an unsent report keeps failing (KOB-480)', async () => {
+  const hub = await fakeHub({ ids: [], dropReports: 1000 });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `export async function checkForUpdate() {
+    fs.writeFileSync(KIT_DIR + '/checked', '');
+    return { available: false, current: '1' };
+  }`);
+  const request = path.join(copy.dir, 'kit-request');
+  fs.writeFileSync(request, '-1', { mode: 0o600 });
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'reports');
+  fs.mkdirSync(path.dirname(dir), { mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const saved = path.join(dir, 'old.json');
+  fs.writeFileSync(saved, JSON.stringify({ id: 'old', url: hub.url, device: 'testbox',
+    report: { nonce: 'original', status: 'failed', tail: 'old report' },
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => fs.readFileSync(request, 'utf8') === '1' && reports(hub.calls).length >= 2, 5000);
+    expect(fs.existsSync(path.join(copy.dir, 'checked'))).toBe(true);
+    expect(fs.existsSync(saved)).toBe(true);
+    expect(hub.calls.filter((c) => c.action === 'runner_poll').length).toBeGreaterThanOrEqual(2);
+  } finally {
+    runner.p.kill('SIGKILL');
+    await runner.closed;
+  }
+});
+
 test('an Update press is retried after its request file can be written (KOB-481)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });
