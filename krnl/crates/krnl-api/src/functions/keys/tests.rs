@@ -111,7 +111,7 @@ impl World {
 
     fn redeem(&self, ip: &str, code: &str, device: &str, now: f64) -> Value {
         let a = json!({ "code": code, "device": device, "found": [] });
-        self.write(|ctx, w| redeem_at(ctx, w, Some(ip), a, now)).unwrap()
+        self.write(|_, w| redeem_at(w, Some(ip), a, now)).unwrap()
     }
 
     fn pairing(&self, id: &str) -> Value {
@@ -221,7 +221,7 @@ fn a_code_makes_the_devices_key_once() {
         (0..12).map(|i| json!({ "name": format!("tool{i}"), "ready": i % 2 == 0, "note": "on PATH" })).collect();
     let mut tried = json!({ "code": format!("  {}\n", code.to_lowercase()), "device": "m".repeat(70), "found": found });
     tried["found"][0].as_object_mut().unwrap().remove("note");
-    let r = w.write(|ctx, wr| redeem_at(ctx, wr, None, tried.clone(), now)).unwrap();
+    let r = w.write(|_, wr| redeem_at(wr, None, tried.clone(), now)).unwrap();
     let key = r["key"].as_str().unwrap().to_owned();
     assert_eq!(r, json!({ "ok": true, "key": key, "workspace": "Studio", "label": "MacBook", "invited": false }));
     let p = w.row(Table::Pairings, &id);
@@ -239,7 +239,7 @@ fn a_code_makes_the_devices_key_once() {
     assert_eq!(state["found"], p["found"]);
 
     // Used once, it is used.
-    let again = w.write(|ctx, wr| redeem_at(ctx, wr, None, tried, now)).unwrap();
+    let again = w.write(|_, wr| redeem_at(wr, None, tried, now)).unwrap();
     assert_eq!(again, json!({ "ok": false, "error": USED_OR_EXPIRED }));
 
     // Past its fifteen minutes, it is expired.
@@ -390,4 +390,43 @@ fn two_keys_with_one_hash_are_an_error_not_a_choice() {
     assert!(matches!(w.key_for("atlas_mac"), Err(AppError::Internal(_))));
     assert!(matches!(w.read(|r| read_only(r, &sha256("atlas_mac"))), Err(AppError::Internal(_))));
     assert!(matches!(w.read(|r| agent_key(r, &sha256("atlas_mac"))), Err(AppError::Internal(_))));
+}
+
+#[test]
+fn pairing_limits_survive_process_restart() {
+    const DB: &str = "KRNL_TEST_PAIR_LIMIT_DB";
+    const AT: &str = "KRNL_TEST_PAIR_LIMIT_AT";
+    const IP: &str = "198.51.100.9";
+    const OTHER_IP: &str = "203.0.113.20";
+    if let Some(path) = std::env::var_os(DB) {
+        let now = std::env::var(AT).unwrap().parse::<f64>().unwrap();
+        let store = Store::open(std::path::Path::new(&path), &[6u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
+        let w = World { app: App::new(store, me, None), ws: String::new(), owner: String::new() };
+        assert_eq!(w.redeem(OTHER_IP, BAD_CODE, "other", now)["error"], TOO_MANY_TRIES);
+        // The global bucket now has a token, but the original address has yet to refill.
+        assert_eq!(w.redeem(IP, BAD_CODE, "first", now + 400.0)["error"], TOO_MANY_TRIES);
+        assert_eq!(w.redeem(OTHER_IP, BAD_CODE, "other", now + 400.0)["error"], USED_OR_EXPIRED);
+        assert_eq!(w.redeem(IP, BAD_CODE, "first", now + 3_000.0)["error"], USED_OR_EXPIRED);
+        return;
+    }
+    let w = World::new("pairing-restart");
+    let now = now_ms();
+    for _ in 0..20 {
+        assert_eq!(w.redeem(IP, BAD_CODE, "first", now)["error"], USED_OR_EXPIRED);
+    }
+    for i in 0..180 {
+        assert_eq!(w.redeem(&format!("10.1.0.{i}"), BAD_CODE, "other", now)["error"], USED_OR_EXPIRED);
+    }
+    let path = w.app.store.path().to_owned();
+    drop(w);
+    let test = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(DB, path)
+        .env(AT, now.to_string())
+        .args(["--exact", &format!("{test}::pairing_limits_survive_process_restart")])
+        .output()
+        .unwrap();
+    let result = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && result.contains("1 passed"), "{result}");
 }

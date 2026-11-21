@@ -15,7 +15,6 @@ use serde_json::{json, Map, Value};
 
 use crate::functions::js::{js_len, js_slice};
 use crate::functions::keys::redeem_pairing;
-use crate::rpc::{Ctx, Identity};
 use crate::App;
 
 pub(crate) fn router() -> Router<Arc<App>> {
@@ -108,11 +107,8 @@ async fn pair(
     let ran = tokio::task::spawn_blocking({
         let app = app.clone();
         move || {
-            let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
-            let ctx = Ctx::new(&app, &nobody);
-            let (r, writes) = app
-                .store
-                .write_tracked(|w| redeem_pairing(&ctx, w, ip.as_deref(), args).map_err(anyhow::Error::from))?;
+            let (r, writes) =
+                app.store.write_tracked(|w| redeem_pairing(w, ip.as_deref(), args).map_err(anyhow::Error::from))?;
             // The setup page watches keys:pairing to show the device arriving.
             crate::scheduler::announce(&app, &writes);
             Ok::<_, anyhow::Error>(r)

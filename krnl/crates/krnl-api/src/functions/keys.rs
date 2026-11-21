@@ -5,14 +5,13 @@
 //! A key is shown once, when it is made, and only its SHA-256 is stored (`tokenHash`), with its last
 //! four characters as a hint. A pairing code is stored the same way (`codeHash`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use krnl_core::access::{check, Membership, Role, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -107,34 +106,27 @@ struct Bucket {
 const REDEEM_PAIRING: Bucket = Bucket { name: "redeemPairing", rate: 20.0, period: MINUTE, capacity: 20.0 };
 const REDEEM_PAIRING_ALL: Bucket = Bucket { name: "redeemPairingAll", rate: 200.0, period: MINUTE, capacity: 200.0 };
 
-/// What each bucket held when an attempt last took from it, and when, by database, bucket and key.
-/// Today's backend keeps these in the limiter's own table, which this store does not have, so here
-/// they last as long as the process. A bucket left alone until it is full is the same as none.
-#[derive(Clone, Copy)]
-struct Held {
-    value: f64,
-    ts: f64,
-    full_at: f64,
-}
-
-type Buckets = BTreeMap<(PathBuf, &'static str, String), Held>;
-
-static BUCKETS: Mutex<Buckets> = Mutex::new(BTreeMap::new());
-
 /// Takes one token, if there is one. A refused attempt takes nothing, as the limiter only writes the
-/// bucket when it allows.
-fn limit(db: &Path, b: &Bucket, key: &str, now: f64) -> bool {
-    let mut buckets = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
-    buckets.retain(|_, h| h.full_at > now);
-    let at = (db.to_owned(), b.name, key.to_owned());
-    let held = buckets.get(&at).copied().unwrap_or(Held { value: b.capacity, ts: now, full_at: now });
+/// bucket when it allows. The device's encrypted store keeps the buckets between launches.
+fn limit(w: &Write, b: &Bucket, key: &str, now: f64) -> anyhow::Result<bool> {
+    let (held, ts) = w
+        .conn()
+        .prepare_cached("select value, ts from pairing_limits where name = ?1 and caller = ?2")?
+        .query_row([b.name, key], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)))
+        .optional()?
+        .unwrap_or((b.capacity, now));
     let rate = b.rate / b.period;
-    let value = (held.value + (now - held.ts) * rate).min(b.capacity) - 1.0;
+    let value = (held + (now - ts) * rate).min(b.capacity) - 1.0;
     if value < 0.0 {
-        return false;
+        return Ok(false);
     }
-    buckets.insert(at, Held { value, ts: now, full_at: now + (b.capacity - value) / rate });
-    true
+    w.conn()
+        .prepare_cached(
+            "insert into pairing_limits (name, caller, value, ts, full_at) values (?1, ?2, ?3, ?4, ?5)
+         on conflict (name, caller) do update set value = excluded.value, ts = excluded.ts, full_at = excluded.full_at",
+        )?
+        .execute(params![b.name, key, value, now, now + (b.capacity - value) / rate])?;
+    Ok(true)
 }
 
 fn forbidden(message: &str) -> AppError {
@@ -290,16 +282,20 @@ struct RedeemArgs {
 /// The device side of pairing, which POST /api/pair calls with the caller's network address. Its
 /// arguments are `{ code, device, found }`, and it answers `{ ok: true, key, workspace, label,
 /// invited }` or `{ ok: false, error }`. TS: keys.ts:95
-pub(crate) fn redeem_pairing(ctx: &Ctx, w: &Write, client_ip: Option<&str>, a: Value) -> AppResult<Value> {
-    redeem_at(ctx, w, client_ip, a, now_ms())
+pub(crate) fn redeem_pairing(w: &Write, client_ip: Option<&str>, a: Value) -> AppResult<Value> {
+    redeem_at(w, client_ip, a, now_ms())
 }
 
 /// `redeem_pairing` at the time `now`, which today's backend reads once per call.
-fn redeem_at(ctx: &Ctx, w: &Write, client_ip: Option<&str>, a: Value, now: f64) -> AppResult<Value> {
+fn redeem_at(w: &Write, client_ip: Option<&str>, a: Value, now: f64) -> AppResult<Value> {
     let RedeemArgs { code, device, found } = args(a)?;
     // Returned, not thrown, so the rate-limit count sticks.
-    let db = ctx.app.store.path();
-    if !limit(db, &REDEEM_PAIRING, &caller_key(client_ip), now) || !limit(db, &REDEEM_PAIRING_ALL, "", now) {
+    // A bucket that has filled up is equivalent to a new bucket.
+    w.conn()
+        .prepare_cached("delete from pairing_limits where full_at <= ?1")
+        .and_then(|mut stmt| stmt.execute([now]))
+        .map_err(anyhow::Error::from)?;
+    if !limit(w, &REDEEM_PAIRING, &caller_key(client_ip), now)? || !limit(w, &REDEEM_PAIRING_ALL, "", now)? {
         return Ok(json!({ "ok": false, "error": TOO_MANY_TRIES }));
     }
     let code_hash = sha256(&js_trim(&code).to_uppercase());
