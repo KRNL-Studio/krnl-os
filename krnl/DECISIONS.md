@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: relation settings compare by key and value (KOB-430)
+
+Keep the core's sorted JSON maps. Reordering keys in a relation setting preserves its target,
+direction and paired property. The core accepts the reorder and emits no schema change for it
+(`database_relations.rs`, `prepare_relations`, and `krnl-store/src/track.rs`).
+The hosted write checks compare JSON text, so a reorder can be refused as a relation target change
+or counted as a schema change (`hub/convex/lib/databaseRelations.ts:115` and
+`hub/server/engine/runtime.ts:285`). Changing an actual relation setting still requires removing
+and recreating the relation.
+
 ## 21 Nov 2026: unusual database view requests keep the desktop evaluator's limits (KOB-409)
 
 Keep the following differences for requests and stored rows the hub client does not produce.
