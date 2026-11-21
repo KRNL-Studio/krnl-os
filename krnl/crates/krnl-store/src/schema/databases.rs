@@ -146,11 +146,18 @@ mod tests {
             let c = connect(&path, &key).unwrap();
             c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
             c.pragma_update(None, "user_version", crate::NAMED).unwrap();
-            for migration in migrations().filter(|m| m.name != "databases/003-local-clock-refresh") {
+            for migration in migrations()
+                .filter(|m| !matches!(m.name, "databases/003-local-clock-refresh" | "databases/004-clock-row-cursor"))
+            {
                 c.execute_batch(migration.sql).unwrap();
                 c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
             }
             c.execute("insert into databases values ('db',1,?1)", [json!({"timeRefreshAt":11}).to_string()]).unwrap();
+            c.execute(
+                "insert into databases values ('without_job',1,?1)",
+                [json!({"timeRefreshAt":17,"storedComputed":["clock"]}).to_string()],
+            )
+            .unwrap();
             for (id, due, after) in [("old", 9, 3), ("latest", 11, 27), ("dup", 11, 4), ("stale", 13, 9)] {
                 let job = json!({"name":"databases:refreshTimeFormulas",
                     "state":{"kind":"pending"}, "scheduledTime":due,
@@ -174,6 +181,12 @@ mod tests {
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?)),
                     )?;
                     assert_eq!(marker, (1, 11.0, 27.0));
+                    let recovered = c.query_row(
+                        "select generation,due,after from databaseRefreshLocal where databaseId = 'without_job'",
+                        [],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, Option<f64>>(2)?)),
+                    )?;
+                    assert_eq!(recovered, (1, 17.0, None));
                     let job: String = c.query_row(
                         "select doc from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
                         [],

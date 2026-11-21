@@ -1955,8 +1955,12 @@ fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         return Ok(Value::Null);
     }
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(a.database_id));
-    // A timestamp-only continuation might have stopped partway through a tie.
-    // With an empty row key the walk replays that tie before moving past it.
+    // An upgraded continuation with no row key replays its timestamp from the first row.
+    // An unversioned standalone call still uses an exclusive timestamp boundary.
+    let legacy_after = a.generation.is_none().then_some(a.after.unwrap_or(-1.0));
+    let later = |_: &Viewer, row: &Doc| {
+        legacy_after.is_none_or(|after| row["_creationTime"].as_f64().is_some_and(|created| created > after))
+    };
     let start = a.after.map(|after| {
         let mut at = Doc::new();
         at.insert("databaseId".into(), json!(a.database_id));
@@ -1966,7 +1970,7 @@ fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     });
     let rows: Vec<Value> = w
         .walk(&range, Order::Asc, start.as_ref())?
-        .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, 200)
+        .visible_take(&anyone(), &later, 200)
         .into_iter()
         .map(|d| Value::Object(Visible::into_inner(d)))
         .collect();
