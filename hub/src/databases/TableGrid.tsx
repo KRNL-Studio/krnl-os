@@ -604,6 +604,8 @@ export function TableGrid({
             range={range}
             members={members}
             editable={editable}
+            newRowId={newRowId}
+            onLeaveNewRow={onLeaveNewRow}
             edit={edit}
             open={open}
             upload={upload}

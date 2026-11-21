@@ -42,6 +42,8 @@ type Props = {
   range: { top: number; bottom: number; left: number; right: number };
   members: { id: string; name: string }[];
   editable: boolean;
+  newRowId?: string;
+  onLeaveNewRow?: () => void;
   edit: (row: DatabaseRow, values: Values) => void;
   open: (row: DatabaseRow) => void;
   select: (next: Coordinate, extend: boolean) => void;
@@ -512,6 +514,8 @@ export function CanvasRows(props: Props) {
           editable={props.editable}
           members={members}
           commit={(value) => props.edit(active, { [property.id]: value })}
+          selectOnEdit={active._id === props.newRowId && property.type === 'title'}
+          onFinishEditing={active._id === props.newRowId && property.type === 'title' ? props.onLeaveNewRow : undefined}
           open={property.type === 'title' ? undefined : () => props.open(active)}
           upload={props.upload ? (files) => props.upload!(active, property, files) : undefined}
         />

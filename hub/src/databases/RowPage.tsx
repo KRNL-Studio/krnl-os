@@ -102,6 +102,7 @@ export function RowContent({
   side = false,
   onOpenRow,
   focusTitle = false,
+  onFinishTitle,
 }: {
   data: RowData;
   rowId: Id<'databaseRows'>;
@@ -110,6 +111,7 @@ export function RowContent({
   /** The peek passes this to step to another row without leaving the table. Without it, steps open the full page. */
   onOpenRow?: (rowId: Id<'databaseRows'>) => void;
   focusTitle?: boolean;
+  onFinishTitle?: () => void;
 }) {
   const { database } = data;
   const databaseId = database._id;
@@ -306,6 +308,7 @@ export function RowContent({
       value={titleText}
       readOnly={!editable}
       autoFocus={editable && focusTitle}
+      onFinish={onFinishTitle}
       onSave={(text) => {
         if (text !== titleText) void run(() => ({ [titleProperty.id]: text }));
       }}
@@ -428,11 +431,13 @@ function RecordTitle({
   readOnly,
   autoFocus,
   onSave,
+  onFinish,
 }: {
   value: string;
   readOnly: boolean;
   autoFocus: boolean;
   onSave: (text: string) => void;
+  onFinish?: () => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const focused = useRef(false);
@@ -449,8 +454,9 @@ function RecordTitle({
       placeholder="Untitled"
       readOnly={readOnly}
       className="record-title w-full min-w-0 resize-none rounded-md bg-transparent"
-      onFocus={() => {
+      onFocus={(event) => {
         focused.current = true;
+        if (autoFocus) event.currentTarget.select();
       }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' && !composing(event)) {
@@ -466,6 +472,7 @@ function RecordTitle({
         focused.current = false;
         const text = event.target.value.trim() || 'Untitled';
         if (text !== value && !readOnly) onSave(text);
+        onFinish?.();
       }}
     />
   );

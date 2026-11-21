@@ -1138,7 +1138,15 @@ export function DatabaseView({
           </SheetHeader>
           {peekId && (
             <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
-              <RowContent key={peekId} data={data} rowId={peekId} side onOpenRow={setPeekId} focusTitle={peekId === newRowId} />
+              <RowContent
+                key={peekId}
+                data={data}
+                rowId={peekId}
+                side
+                onOpenRow={setPeekId}
+                focusTitle={peekId === newRowId}
+                onFinishTitle={peekId === newRowId ? () => setNewRowId(undefined) : undefined}
+              />
             </Suspense>
           )}
         </SheetContent>

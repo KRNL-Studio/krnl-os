@@ -15,7 +15,9 @@ import type { ComponentProps } from 'react';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
-const table = new URLSearchParams(location.search).has('table');
+const params = new URLSearchParams(location.search);
+const table = params.has('table');
+const hidden = params.has('hidden');
 const paste = new URLSearchParams(location.search).has('paste');
 const doc = paste || new URLSearchParams(location.search).has('doc');
 const list = new URLSearchParams(location.search).has('properties');
@@ -27,6 +29,7 @@ const database = {
   rowCount: table ? 120 : 1,
   properties: [
     { id: 'title', name: 'Name', type: 'title' },
+    ...(hidden ? [{ id: 'notes', name: 'Notes', type: 'text' }] : []),
     ...(list ? ['City', 'Contact', 'Venue', 'Notes'].map((name) => ({ id: name.toLowerCase(), name, type: 'text' })) : []),
   ],
 } as DatabaseData['database'];
@@ -34,7 +37,9 @@ const view = {
   _id: 'view',
   name: 'List',
   type: table ? 'table' : 'list',
-  config: table || list ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
+  config: hidden ? { visibleProperties: ['notes'] }
+    : params.has('filtered') ? { filters: { propertyId: 'title', op: 'contains', value: 'Row' } }
+    : table || list ? {} : { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
 const workspace = { workspace: { _id: 'workspace' }, me: { _id: 'me', role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });

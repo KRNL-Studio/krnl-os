@@ -42,10 +42,10 @@ after(async () => {
 });
 
 async function openToolbar(t, width, layout = '') {
-  const table = layout === 'table';
+  const table = layout.startsWith('table');
   const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: layout === 'agents' });
   t.after(() => page.close());
-  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
+  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? 'Untitled' : `Row ${i}` } });
   let added = false;
   const rows = table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
     : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
@@ -113,9 +113,45 @@ test('New scrolls to and edits a title past the currently loaded rows', async (t
   const title = grid.getByRole('textbox', { name: 'Name' });
   await expect(title).toBeFocused();
   await expect(title).toBeInViewport();
+  await expect(title).toHaveValue('Untitled');
   await page.keyboard.type('New record');
   await expect(title).toHaveValue('New record');
 });
+
+for (const key of ['Enter', 'Escape']) {
+  test(`finishing a filtered new row with ${key} clears its temporary reveal`, async (t) => {
+    const page = await openToolbar(t, 1100, 'table&filtered');
+    const grid = page.getByRole('treegrid');
+    await expect(grid).toBeVisible();
+    await page.getByRole('button', { name: 'New', exact: true }).click();
+    const title = grid.getByRole('textbox', { name: 'Name' });
+    await expect(title).toBeFocused();
+    const revealed = grid.locator('[id$="-row-121-title"]');
+    await expect(revealed).toHaveCount(1);
+    let nextPage = false;
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/rpc') && request.postDataJSON().calls.some(call =>
+        call.path === 'databases:view' && call.args.request.cursor === 'more')) nextPage = true;
+    });
+    if (key === 'Enter') await page.keyboard.type('Named record');
+    await page.keyboard.press(key);
+    await expect(grid).toBeFocused();
+    await expect(revealed).toHaveCount(0);
+    await expect.poll(() => nextPage).toBe(true);
+  });
+}
+
+for (const [width, layout] of [[390, 'table'], [1100, 'table&hidden']]) {
+  test(`new row peek selects Untitled at ${width}px (${layout})`, async (t) => {
+    const page = await openToolbar(t, width, layout);
+    await page.getByRole('button', { name: width < 768 ? 'New row' : 'New', exact: true }).click();
+    const title = page.getByRole('dialog', { name: 'Row page' }).getByRole('textbox', { name: 'Row name' });
+    await expect(title).toBeFocused();
+    await expect(title).toHaveValue('Untitled');
+    await page.keyboard.type('Named record');
+    await expect(title).toHaveValue('Named record');
+  });
+}
 
 test('one click opens the picker in an unfocused database block', async (t) => {
   const page = await openToolbar(t, 1100, 'doc');
