@@ -2,8 +2,8 @@
 //! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
 //! (projectKeys.test.ts), and what merges and releases do after an issue changes project.
 
-use krnl_core::Table;
-use krnl_store::Doc;
+use krnl_core::{access::Visible, Table};
+use krnl_store::{Doc, Index, Order};
 use serde_json::{json, Value};
 
 use super::agent_api::tests::{message, Studio, World};
@@ -394,8 +394,23 @@ fn merges_releases_and_refs_follow_issues_after_a_project_move() {
             published_at: at + 1000.0,
         }),
     );
-    let release = m.w.first(Table::ChangelogEntries, &[("projectId", json!(m.ops)), ("repoId", json!(501))]).unwrap();
-    assert_eq!(release["issueIds"], json!([both]));
+    // TS: hub/convex/issueBulk.test.ts:477-478. Compare the full bounded list in published order.
+    let releases =
+        m.w.app
+            .store
+            .read(|r| {
+                let range = Index::get(Table::ChangelogEntries, "by_projectId_and_repoId_and_publishedAt")?
+                    .eq("projectId", json!(m.ops))
+                    .eq("repoId", json!(501));
+                Ok(r.walk(&range, Order::Asc, None)?
+                    .visible_take(&super::runs::anyone(), &|_: &krnl_core::Viewer, _: &Doc| true, 5)
+                    .into_iter()
+                    .map(Visible::into_inner)
+                    .map(|mut e| e.remove("issueIds").unwrap_or(Value::Null))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+    assert_eq!(releases, vec![json!([both])]);
 
     let moved = |title| {
         let id = m.file(title);
