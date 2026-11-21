@@ -513,12 +513,16 @@ mod tests {
                             }
                             let pairs: Vec<(String, Value)> =
                                 index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
-                            let mut doc = obj(json!({"_creationTime": 1, "_id": "i"}));
-                            doc.extend(pairs.iter().cloned());
-                            for f in &index.fields[eq..] {
-                                doc.insert((*f).to_owned(), json!(3));
+                            let mut doc = json!({"_creationTime": 1, "_id": "i"});
+                            for (i, field) in index.fields.iter().enumerate() {
+                                let mut field_value = &mut doc;
+                                for segment in field.split('.') {
+                                    field_value = &mut field_value[segment];
+                                }
+                                *field_value = if i < eq { json!("x") } else { json!(3) };
                             }
-                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&index.cursor(&doc)))?.query();
+                            let cursor = index.cursor(doc.as_object().unwrap());
+                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&cursor))?.query();
                             let plan: Vec<String> = r
                                 .conn()
                                 .prepare(&format!("explain query plan {sql}"))?
@@ -541,6 +545,38 @@ mod tests {
                 assert!(!plan.contains("TEMP B-TREE"), "{plan}");
             }
         }
+    }
+
+    #[test]
+    fn a_retained_scope_cursor_resumes_at_the_next_matching_claim() {
+        let store = Store::open(&temp_db("retained-cursor"), &[10u8; 32]).unwrap();
+        let (first, second) = store
+            .write(|w| {
+                let fields =
+                    |project: &str| obj(json!({ "workspaceId": "w", "retainedPlace": { "projectId": project } }));
+                let first = krnl_core::new_id(Table::DocMedia);
+                let second = krnl_core::new_id(Table::DocMedia);
+                w.insert_moved(Table::DocMedia, &first, 1.0, fields("p"))?;
+                w.insert_moved(Table::DocMedia, &second, 3.0, fields("p"))?;
+                w.insert(Table::DocMedia, fields("different project"))?;
+                Ok((first, second))
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let index = Index::get(Table::DocMedia, "by_retained_project")?;
+                let range = index.eq("workspaceId", "w").eq("retainedPlace.projectId", "p");
+                let anchor = r.get(Table::DocMedia, &first)?.unwrap();
+                let rows = r.walk(&range, Order::Asc, Some(&index.cursor(&anchor)))?.visible_take(
+                    &anyone(),
+                    &|_: &Viewer, _: &Doc| true,
+                    2,
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get()["_id"], second);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Convex's order within a column: absent, null, numbers, booleans, strings, then creation order.
