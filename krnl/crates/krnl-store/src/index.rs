@@ -191,6 +191,25 @@ impl Cursor {
         Some(Cursor { keys })
     }
 
+    /// End bounds are compared locally. Refuse decoded keys that Postgres cannot compare as JSONB.
+    pub fn refuse_nul(&self) -> Result<()> {
+        let mut pending: Vec<_> = self.keys.iter().flatten().collect();
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) if text.contains('\0') => bail!("U+0000 in a JSON value"),
+                Value::Array(items) => pending.extend(items),
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        anyhow::ensure!(!key.contains('\0'), "U+0000 in a JSON object key");
+                        pending.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Where this cursor is relative to the range's fixed prefix, and the remaining key columns.
     fn resume(&self, index: &Index, eq: &[Value]) -> Result<(Ordering, Vec<Sql>)> {
         let n = index.fields.len();

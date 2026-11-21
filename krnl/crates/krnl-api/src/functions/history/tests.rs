@@ -1093,6 +1093,22 @@ fn a_page_is_read_in_batches_with_no_cap_and_a_page_of_none_stops_at_the_first_r
 }
 
 #[test]
+fn history_end_cursor_refuses_a_nul_before_reading_rows() {
+    let h = world("history-end-cursor-nul");
+    let end = json!([json!("user\0").to_string(), "0", "0", "\"row\""]).to_string();
+    let err =
+        h.w.call(
+            &h.rohit,
+            "history:list",
+            json!({
+                "paginationOpts": { "numItems": 1, "cursor": null, "endCursor": end }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(server_error(err), "U+0000 in a JSON value");
+}
+
+#[test]
 fn an_array_where_the_validator_wants_an_object_is_refused_with_todays_message() {
     let h = world("history-not-objects");
     let e = h.ingest(&h.key, json!([session(json!({ "messages": [["user", 1, "hello"]] }))])).unwrap_err();

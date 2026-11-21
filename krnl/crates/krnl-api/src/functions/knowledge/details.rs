@@ -252,6 +252,9 @@ pub(crate) fn revisions_for(ctx: &Ctx, r: &Read, me: &Doc, a: &RevisionsArgs) ->
     }
     let after = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
+    if let Some(end) = &end {
+        end.refuse_nul()?;
+    }
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", a.doc_id.as_str());
     let ix = range.index();
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;

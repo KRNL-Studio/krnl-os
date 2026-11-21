@@ -495,6 +495,17 @@ fn revisions_page_newest_first_with_a_cursor_and_refuse_bad_pages() {
     says(outsider, "No such document");
 }
 
+#[test]
+fn revisions_end_cursor_refuses_a_nul_after_document_access() {
+    let l = library("revision-end-cursor-nul");
+    let page = l.import_as(&l.priya.0, "hidden", json!({ "folderId": l.folder })).unwrap();
+    let end = json!([json!("doc\0").to_string(), "1", "0", "\"row\""]).to_string();
+    let args = json!({ "docId": page["docId"], "paginationOpts": { "numItems": 1, "cursor": null, "endCursor": end } });
+    says(l.w.call(&l.sam.0, "knowledge:revisions", args.clone()), "No such document");
+    let err = l.w.call(&l.priya.0, "knowledge:revisions", args).unwrap_err();
+    assert!(matches!(err, AppError::Internal(cause) if cause.to_string() == "U+0000 in a JSON value"));
+}
+
 // ------------------------------------------------------------------ the agent API's actions
 
 /// An agent with a workspace key that edits everything, checked in, and its member row.

@@ -354,6 +354,9 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
     let mut last = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
+    if let Some(end) = &end {
+        end.refuse_nul()?;
+    }
     let ix = range.index();
     let (mut page, mut cursor, mut done) = (Vec::new(), String::from("_end_cursor"), false);
     loop {
