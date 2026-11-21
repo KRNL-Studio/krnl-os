@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native authority commands commit fences and receipts together
+
+Decided for KOB-385, KOB-386, KOB-448 and the shared integration races. The opt-in
+`sync/004-authority-ledger-v2` migration stores authority epochs by signed workspace
+genesis, resource generations by semantic key, and committed receipts by 128-bit request ID.
+The request binds the current epoch, authenticated claimant and canonical SHA-256 intent.
+The authority commits the fence transition, app rows and reply in one SQLCipher transaction.
+
+Redeeming a reservation grants a launch only on the first committed start. A retry returns
+the receipt for recovery. A started reservation stays fenced until the host has confirmed a
+stop or a definitive outcome. Drain refuses new claims and short controlled writes, and lets
+existing reservations settle. Retirement fixes one successor and requires every held resource
+to finish. The host signs the enrolled successor only after this transaction commits. The
+signed-principal and normal API authorization checks run through the host in the same app
+snapshot, and standalone mutations keep their existing entry points.
+
 ## 21 Nov 2026: scoped key wraps bind readers and policy epochs
 
 Decided for KOB-445 and KOB-450. V2 uses one canonical JSON signed HPKE record per recipient.
