@@ -284,6 +284,10 @@ struct Watch {
 }
 
 impl Watch {
+    fn depends_on(&self, topic: &str) -> bool {
+        self.deps.iter().any(|d| d.topic == topic)
+    }
+
     fn hears(&self, topic: &str, tables: &[String]) -> bool {
         self.deps.iter().any(|d| d.topic == topic && d.tables.iter().any(|t| tables.contains(t)))
     }
@@ -519,9 +523,17 @@ impl Connection {
         let full = m["topic"].as_str().unwrap_or_default();
         let topic = full.strip_prefix("realtime:").unwrap_or(full);
         if m["event"] == "phx_reply" {
-            if let Some(state) = self.topics.get_mut(topic) {
+            let joined = self.topics.get_mut(topic).is_some_and(|state| {
                 let reply_ref = m["ref"].as_str().and_then(|r| r.parse().ok());
-                state.acknowledged(reply_ref, m["payload"]["status"] == "ok", Instant::now());
+                state.acknowledged(reply_ref, m["payload"]["status"] == "ok", Instant::now())
+            });
+            // TS: hub/public/agent/atlas-live.mjs:168 (onmessage). A write may have landed between the read and joining.
+            if joined {
+                for i in 0..self.watches.len() {
+                    if self.watches[i].depends_on(topic) {
+                        self.refresh(i);
+                    }
+                }
             }
             return;
         }
@@ -633,6 +645,50 @@ async fn sleep_until(at: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TS: hub/tests/atlas-live.test.ts:164 (an acknowledged join refreshes the read).
+    #[test]
+    fn a_join_acknowledgement_coalesces_with_an_in_flight_read() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (say, _) = mpsc::unbounded_channel();
+        let watch = |topic: &str| Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps: vec![Dep { topic: topic.into(), tables: vec!["runs".into()] }],
+            running: true,
+            again: false,
+            failures: 0,
+            retry_at: None,
+            asking: None,
+        };
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(false)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            url: String::new(),
+            pass: None,
+            say,
+            watches: vec![watch("watched"), watch("other")],
+            topics: HashMap::from([("watched".into(), Topic { watches: 1, pending: Some(5), ..Topic::default() })]),
+            ws: None,
+            r#ref: 5,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: None,
+        };
+        let ack = |reference: &str| {
+            json!({ "topic": "realtime:watched", "event": "phx_reply", "ref": reference, "payload": { "status": "ok" } }).to_string()
+        };
+        conn.on_frame(&ack("4"));
+        assert!(!conn.watches[0].again);
+        conn.on_frame(&ack("5"));
+        assert!(conn.watches[0].again);
+        assert!(!conn.watches[1].again);
+        conn.watches[0].again = false;
+        conn.on_frame(&ack("5"));
+        assert!(!conn.watches[0].again);
+    }
 
     // TS: hub/tests/atlas-live.test.ts:106 (a refused join retries with a fresh pass).
     #[test]

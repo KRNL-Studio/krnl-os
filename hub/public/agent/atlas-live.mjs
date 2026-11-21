@@ -181,6 +181,8 @@ export async function live(cfg, log = () => {}) {
         clearTimeout(state.timer);
         state.pending = null;
         state.failures = 0;
+        // A change may have landed after the query but before this subscription started.
+        for (const w of watches) if (w.dependsOn(topic)) void w.refresh();
         return;
       }
       if (m.event !== 'broadcast' || m.payload?.event !== 'changed') return;
@@ -233,6 +235,7 @@ export async function live(cfg, log = () => {}) {
       let failures = 0;
       let retry = null;
       const w = {
+        dependsOn: (topic) => deps.some((d) => d.topic === topic),
         hears: (topic, tables) => deps.some((d) => d.topic === topic && d.tables.some((t) => tables.includes(t))),
         refresh: async () => {
           if (stopped || closed) return;

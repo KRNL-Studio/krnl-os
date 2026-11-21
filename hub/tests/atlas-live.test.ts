@@ -161,6 +161,43 @@ test('a watch added while the opening socket renews its pass joins once with the
   }
 });
 
+test('an acknowledged join refreshes the read and coalesces signals while it is in flight', async () => {
+  const { sent, socket } = fakeSocket();
+  const topic = 'atlas-wW1-abc';
+  let reads = 0;
+  let finish: (() => void) | undefined;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (String(url).endsWith('/api/config')) return Response.json({ realtime: { url: 'https://rt.test', key: 'k' } });
+    if (String(url).endsWith('/api/realtime-token')) return Response.json({ pass: { token: 'pass', expiresAt: Date.now() + 600_000 } });
+    const value = ++reads;
+    if (value === 2) await new Promise<void>((resolve) => { finish = resolve; });
+    return Response.json({ results: [{ status: 'success', value, deps: [{ topic, tables: ['runs'] }] }] });
+  });
+  const { live } = await import('../public/agent/atlas-live.mjs');
+  const link = (await live({ url: 'https://hub.test', key: 'k' }, () => {}))!;
+  try {
+    // Join after the first query, so a write between the query and the subscription has no broadcast.
+    socket().readyState = 1;
+    await socket().onopen!();
+    const updates: unknown[] = [];
+    link.watch('agentLive:runnerWatch', {}, (value: unknown) => updates.push(value));
+    await vi.waitFor(() => expect(updates).toEqual([1]));
+    const join = sent.find((m) => m.event === 'phx_join');
+    const frame = (m: object) => socket().onmessage!({ data: JSON.stringify({ topic: join.topic, ...m }) });
+    frame({ event: 'phx_reply', ref: join.ref, payload: { status: 'ok' } });
+    await vi.waitFor(() => expect(reads).toBe(2));
+    const broadcast = { event: 'broadcast', payload: { event: 'changed', payload: { tables: ['runs'] } } };
+    frame(broadcast);
+    frame(broadcast);
+    expect(reads).toBe(2);
+    finish!();
+    await vi.waitFor(() => expect(updates).toEqual([1, 2, 3]));
+    expect(sent.filter((m) => m.event === 'phx_join')).toHaveLength(1);
+  } finally {
+    link.close();
+  }
+});
+
 test('no call follows a redirect', async () => {
   vi.stubGlobal('WebSocket', class {
     readyState = 0;
