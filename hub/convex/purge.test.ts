@@ -1380,9 +1380,9 @@ describe('the walk', () => {
   test('nothing public reaches it', async () => {
     // The same check /api/rpc makes: a function is callable from outside only if it is public.
     const module = await appModules.deletions();
-    expect(Object.keys(module).sort()).toEqual(['start', 'step']);
+    expect(Object.keys(module).sort()).toEqual(['start', 'step', 'sweep']);
     const flag = (fn: unknown) => !!(fn as { isPublic?: boolean }).isPublic;
     expect(flag((await appModules.users()).me), 'the check tells a public function apart').toBe(true);
-    for (const name of ['start', 'step']) expect(flag(module[name]), name).toBe(false);
+    for (const name of ['start', 'step', 'sweep']) expect(flag(module[name]), name).toBe(false);
   });
 });

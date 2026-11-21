@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::docs::{refuse_nul, strip_nul, Doc};
-use crate::{track, Store, Write};
+use crate::{track, Read, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
@@ -235,6 +235,18 @@ impl Op {
     }
 }
 
+impl Read<'_> {
+    /// Whether this device has seen a remove-wins deletion for a row.
+    pub fn tombstoned(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("select 1 from merge_ops where id = ?1 and field = ?2 limit 1")?
+            .query_row([id, TOMBSTONE], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+}
+
 impl<'c> Write<'c> {
     pub(crate) fn log(&self, hlc: &Hlc, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
         // A local table's rows are this device's own (`Table::is_local`): nothing to send.
@@ -268,18 +280,14 @@ impl<'c> Write<'c> {
             if seen.is_some() {
                 continue;
             }
-            let gone: Option<i64> = self
-                .conn
-                .prepare_cached("select 1 from merge_ops where id = ?1 and field = ?2 limit 1")?
-                .query_row([&op.id, TOMBSTONE], |r| r.get(0))
-                .optional()?;
+            let gone = self.tombstoned(&op.id)?;
             let newest: Option<String> = self
                 .conn
                 .prepare_cached("select max(hlc) from merge_ops where id = ?1 and field = ?2")?
                 .query_row([&op.id, &op.field], |r| r.get(0))?;
             // Kept even when it changes nothing here, so it is not applied twice and sync passes it on.
             self.log(&hlc, table, &op.id, &op.field, op.value.as_ref())?;
-            if gone.is_some() {
+            if gone {
                 continue;
             }
             if op.is_tombstone() {

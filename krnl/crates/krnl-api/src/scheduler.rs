@@ -34,16 +34,16 @@ use crate::App;
 
 /// How often the periodic jobs run: today's cron calls /api/jobs every five minutes. TS: vercel.json crons
 const PERIODIC_EVERY: Duration = Duration::from_secs(5 * 60);
-/// The most due jobs one pass runs before the loop looks at its periodic jobs again. TS: runtime.ts:1372
+/// The most due jobs one pass runs before the loop looks at its periodic jobs again. TS: runtime.ts:1396
 const PASS: usize = 20;
-/// How long a finished job is kept. TS: runtime.ts:1276 JOB_RETENTION_MS
+/// How long a finished job is kept. TS: runtime.ts:1287 JOB_RETENTION_MS
 pub const JOB_RETENTION_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
-/// The most finished jobs one purge removes. TS: runtime.ts:1359
+/// The most finished jobs one purge removes. TS: runtime.ts:1384
 const PURGE_BATCH: usize = 500;
 /// The most actions running at once. Today's engine runs a pass's jobs together, twenty at most.
-/// TS: runtime.ts:1377
+/// TS: runtime.ts:1402
 const MAX_RUNNING_ACTIONS: usize = PASS;
-/// The most of a failure's message a job keeps. TS: runtime.ts:1317
+/// The most of a failure's message a job keeps. TS: runtime.ts:1329
 const ERROR_MAX: usize = 500;
 
 /// The app's scheduler: what wakes its loop, and how many actions it has running.
@@ -71,7 +71,7 @@ pub fn run_after(w: &Write, delay_ms: f64, path: &str, args: Value) -> AppResult
 }
 
 /// `ctx.scheduler.runAt`: run the job `path` with `args` at `at_ms` (milliseconds since 1970), or
-/// at once if that has passed. Returns the job's id. TS: runtime.ts:1251
+/// at once if that has passed. Returns the job's id. TS: runtime.ts:1262
 pub fn run_at(w: &Write, at_ms: f64, path: &str, args: Value) -> AppResult<String> {
     if functions::job(path).is_none() {
         return Err(AppError::Internal(anyhow!("{path} is not a function the scheduler can run")));
@@ -87,7 +87,7 @@ pub fn run_at(w: &Write, at_ms: f64, path: &str, args: Value) -> AppResult<Strin
 }
 
 /// `ctx.scheduler.cancel`: the job is marked canceled, whatever its state, as today's engine does. A
-/// pending job then never runs. TS: runtime.ts:1497
+/// pending job then never runs. TS: runtime.ts:1522
 ///
 /// It reaches only a job this device scheduled: jobs never sync (`Table::is_local`), so on another
 /// device of the same workspace the id names nothing and this does nothing. So a job whose work
@@ -101,7 +101,7 @@ pub fn cancel(w: &Write, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// A job's new state. A finished one also gets the time it finished. TS: runtime.ts:1279 setJob
+/// A job's new state. A finished one also gets the time it finished. TS: runtime.ts:1290 setJob
 fn set_state(w: &Write, id: &str, state: Value) -> anyhow::Result<()> {
     let finished = matches!(state["kind"].as_str(), Some("success" | "failed" | "canceled"));
     let mut patch = json!({ "state": state });
@@ -192,7 +192,7 @@ pub(crate) struct Pass {
     pub actions: Vec<JoinHandle<()>>,
 }
 
-/// Run up to `PASS` jobs that are due at `now`, earliest first. TS: runtime.ts:1371 runDueJobs
+/// Run up to `PASS` jobs that are due at `now`, earliest first. TS: runtime.ts:1396 runDueJobs
 pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
     let due: Vec<String> = app.store.read(|r| {
         let mut stmt = r.conn().prepare_cached(
@@ -263,7 +263,7 @@ enum Ran {
     Busy,
 }
 
-/// Run one pending job. An action runs on its own thread, which is returned. TS: runtime.ts:1290 runJob
+/// Run one pending job. An action runs on its own thread, which is returned. TS: runtime.ts:1301 runJob
 fn run_job(app: &Arc<App>, id: &str) -> Ran {
     let job = match app.store.read(|r| r.get(Table::ScheduledFunctions, id)) {
         Ok(Some(job)) if state_of(&job) == "pending" => job,
@@ -274,7 +274,12 @@ fn run_job(app: &Arc<App>, id: &str) -> Ran {
         }
     };
     let name = str_of(&job, "name").to_owned();
-    let args = job.get("args").and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
+    let mut args = job.get("args").and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
+    if matches!(name.as_str(), "databaseImports:work" | "deletions:step") {
+        if let Some(args) = args.as_object_mut() {
+            args.insert("scheduledId".into(), json!(id));
+        }
+    }
     match functions::job(&name) {
         Some(Job::Mutation(f)) => {
             run_mutation(app, id, &name, f, args);
@@ -360,7 +365,7 @@ fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args
     }
 }
 
-/// Mark a job done or failed, if it is still `was`. TS: runtime.ts:1314
+/// Mark a job done or failed, if it is still `was`. TS: runtime.ts:1326
 fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
     let state = match &result {
         Ok(()) => json!({ "kind": "success" }),
@@ -384,7 +389,7 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 /// have done part of its work, so each is marked failed and never run again, whatever its path
 /// names now. Today's engine runs an interrupted mutation again, up to three times; none can be
 /// interrupted here. The rows are found and changed under one write, so nothing changes them
-/// between. TS: runtime.ts:1326 recoverJobs
+/// between. TS: runtime.ts:1340 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
     app.store.write(|w| {
         let running: Vec<String> = {
@@ -398,12 +403,31 @@ fn recover(app: &App) -> anyhow::Result<usize> {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
             tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
             set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
+            let import_id = job.get("args").and_then(|args| args.pointer("/0/importId")).and_then(Value::as_str);
+            if let ("databaseImports:work", Some(import_id)) = (str_of(&job, "name"), import_id) {
+                let Some(Job::Mutation(stop)) = functions::job("databaseImports:stop") else {
+                    return Err(anyhow!("databaseImports:stop is not registered"));
+                };
+                stop(app, w, json!({"importId": import_id, "scheduledId": id, "message": "The import stopped before it finished."}))?;
+            }
         }
         Ok(running.len())
     })
 }
 
-/// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1358 purgeJobs
+// TS: hub/server/engine/runtime.ts:1721 (hasLaterImportWorker)
+pub(crate) fn has_later_import_worker(w: &Write, import_id: &str, predecessor: &str) -> anyhow::Result<bool> {
+    Ok(w.conn()
+        .prepare_cached(
+            "select exists(select 1 from _scheduled_functions next join _scheduled_functions old on old.id = ?2
+           where next.doc->>'$.name' = 'databaseImports:work' and next.doc->>'$.args[0].importId' = ?1
+             and next.doc->>'$.state.kind' in ('pending','inProgress')
+             and (next.created, next.id) > (old.created, old.id))",
+        )?
+        .query_row([import_id, predecessor], |r| r.get(0))?)
+}
+
+/// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1384 purgeJobs
 pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
     app.store.write(|w| {
         let old: Vec<String> = {
@@ -432,7 +456,7 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
     let (before_due, after_due) = functions::PERIODIC.split_at(1);
     run_periodic_jobs(app, before_due);
-    // TS: hub/server/handler.ts:422 and hub/server/engine/runtime.ts:1371-1378. The release sweep
+    // TS: hub/server/handler.ts:422 and hub/server/engine/runtime.ts:1396-1404. The release sweep
     // must see the results of this pass, including any waiting rows settled by a forward action.
     let pass = match run_due(app, now_ms()) {
         Ok(pass) => pass,
@@ -449,6 +473,7 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     if let Err(e) = purge(app, now_ms()) {
         tracing::error!("[jobs] purging finished jobs failed: {e:#}");
     }
+    run_periodic_jobs(app, &["deletions:sweep"]);
     run_periodic_jobs(app, after_due);
 }
 

@@ -74,3 +74,15 @@ fn a_header_and_at_most_fifty_thousand_records() {
     assert_eq!(read_csv(&format!("h\n{}", "x\n".repeat(50_000))).unwrap().records.len(), 50_000);
     assert_eq!(read_csv(&format!("{}a", "a,".repeat(100))).err().as_deref(), Some(refused));
 }
+
+// TS: hub/tests/database-csv.test.ts:42
+#[test]
+fn blank_person_tokens_never_match_a_carried_member_without_a_name() {
+    let person = json!({"id":"person","name":"People","type":"person"});
+    let mapping = [Some(&person)];
+    let members = [json!({"id":"nameless"}), json!({"id":"known-id","name":"Known"})];
+    let values = csv_values(&["Known,  ,nameless".into()], &mapping, &members).unwrap();
+    assert_eq!(values["person"], json!(["known-id", "nameless"]));
+    let values = csv_values(&[" , , ".into()], &mapping, &[json!({"id":"blank","name":""})]).unwrap();
+    assert_eq!(values["person"], json!([]));
+}

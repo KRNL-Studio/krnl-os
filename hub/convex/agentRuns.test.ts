@@ -184,3 +184,31 @@ test('8. thread returns the newest replies of a long thread', async () => {
   expect(texts.at(-1)).toBe('reply 229');
   expect(texts[1]).toBe('reply 30');
 });
+
+test('an issue mention goes to the live claim session without starting a duplicate run', async () => {
+  const w = await world();
+  const issue = await w.owner.mutation(api.issues.create, { projectId: w.res, title: 'Pricing page' });
+  const sessionId = await w.t.run(async (ctx) => {
+    const now = Date.now();
+    const sessionId = await ctx.db.insert('liveSessions', {
+      workspaceId: w.ws, agentId: w.ids.lead, keyId: w.keyId, ownerId: w.ids.rohit,
+      cli: 'claude', cliSessionId: 'claiming-session', handle: 'abcd', startedAt: now, lastSeenAt: now - 15 * 60_000,
+    });
+    await ctx.db.patch('issues', issue.id, { claim: { memberId: w.ids.lead, sessionId, at: now } });
+    return sessionId;
+  });
+  const comment = (text: string) =>
+    w.owner.mutation(api.issues.comment, { issueId: issue.id, body: `<@${w.ids.lead}> ${text}` });
+  await comment('Review the pricing copy');
+  const notice = await w.t.run((ctx) => ctx.db.query('notifications')
+    .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.lead)).first());
+  expect(notice).toMatchObject({ issueId: issue.id, sessionId, kind: 'mention' });
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(0);
+
+  await w.t.run((ctx) => ctx.db.patch('liveSessions', sessionId, { endedAt: Date.now() }));
+  await comment('Check the updated FAQ');
+  expect((await w.lastRun(w.ids.lead))?.prompt).toContain('Check the updated FAQ');
+  const notices = await w.t.run((ctx) => ctx.db.query('notifications')
+    .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.lead)).take(2));
+  expect(notices).toHaveLength(1);
+});

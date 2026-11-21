@@ -215,7 +215,7 @@ pub(crate) fn save_site_for(ctx: &Ctx, w: &Write, a: &SiteArgs, as_member: Optio
     if let Some(f) = &a.folder_id {
         visible_folder(&access(ctx, w, &me), f, Some(id(&project)))?;
     }
-    let place = Place { project_id: Some(id(&project).into()), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: Some(id(&project).into()), folder_id: a.folder_id.clone(), ..Place::default() };
     if let Some(aid) = &a.assignee_id {
         if assignee(ctx, w, str_of(&project, "workspaceId"), &place, aid)?.is_none() {
             return Err(bad("That person or agent cannot see issues where this site files them"));

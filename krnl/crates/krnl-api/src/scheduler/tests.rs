@@ -464,7 +464,7 @@ async fn the_loop_runs_a_job_a_call_schedules_as_soon_as_it_is_due() {
     assert!(ran_at >= due_at, "it ran {} ms before it was due", due_at - ran_at);
 }
 
-// TS: hub/server/handler.ts:419 and files.test.ts:309-310: the jobs tick deletes an expired upload
+// TS: hub/server/handler.ts:419 and files.test.ts:310-311: the jobs tick deletes an expired upload
 // session, and its chunks go with it; one still open stays.
 #[test]
 fn the_periodic_tick_deletes_expired_upload_sessions() {
@@ -494,4 +494,160 @@ fn the_periodic_tick_deletes_expired_upload_sessions() {
     };
     assert_eq!(left("select id from fileUploads"), ["open"]);
     assert_eq!(left("select upload_id from fileUploadChunks"), ["open"]);
+}
+
+// TS: hub/server/engine/readwrite.test.ts:303
+#[test]
+fn recovery_ends_an_interrupted_import_and_retains_its_batch() {
+    use crate::functions::world::World;
+
+    for writing in [false, true] {
+        let world = World::new("interrupted-import");
+        let database = world.ok(
+            &world.owner,
+            "databases:create",
+            json!({
+                "workspaceId": world.ws, "name":"Interrupted import",
+                "properties":[{"id":"title","name":"Name","type":"title"}],
+            }),
+        );
+        let batch_id = "interrupted-import";
+        let import = world.ok(
+            &world.owner,
+            "databaseImports:start",
+            json!({
+                "databaseId":database, "batchId":batch_id, "total":2, "columns":["title"], "newProperties":[],
+            }),
+        );
+        let import_id = import.as_str().unwrap();
+        for (offset, title) in ["First row", "Second row"].into_iter().enumerate() {
+            world.ok(
+                &world.owner,
+                "databaseImports:addChunk",
+                json!({
+                    "importId":import, "offset":offset, "records":[[title]],
+                }),
+            );
+        }
+        let app = &world.app;
+        app.store
+            .write(|w| {
+                w.patch(Table::DatabaseImports, import_id, fields(json!({"status":"checking"})))?;
+                Ok(())
+            })
+            .unwrap();
+        let Some(Job::Mutation(process)) = crate::functions::job("databaseImports:process") else {
+            panic!("missing process")
+        };
+        if writing {
+            for _ in 0..3 {
+                app.store.write(|w| Ok(process(app, w, json!({"importId":import}))?)).unwrap();
+            }
+        }
+        let action =
+            app.store.write(|w| Ok(run_after(w, 0.0, "databaseImports:work", json!({"importId":import}))?)).unwrap();
+        set(app, &action, json!({"state":{"kind":"inProgress"}}));
+        assert_eq!(recover(app).unwrap(), 1);
+        assert_eq!(kind(&job(app, &action)), "failed");
+
+        let import = world.ok(&world.owner, "databaseImports:latest", json!({"databaseId":database}));
+        assert_eq!(import["status"], "failed");
+        assert_eq!(import["batchId"], batch_id);
+        assert_eq!(import["added"], i32::from(writing));
+        assert_eq!(
+            import["message"],
+            if writing {
+                "The import stopped before it finished. 1 rows were already added; Undo removes them."
+            } else {
+                "The import stopped before it finished."
+            }
+        );
+        let remaining =
+            app.store.read(|r| r.first(Table::DatabaseImportChunks, &[("importId", json!(import_id))])).unwrap();
+        assert!(remaining.is_none());
+        if writing {
+            let undone = world.ok(
+                &world.owner,
+                "databases:undo",
+                json!({
+                    "databaseId":database,"batchId":batch_id,"undoId":"undo-interrupted",
+                }),
+            );
+            assert_eq!(undone["restored"], 1);
+            assert_eq!(undone["conflicts"], 0);
+        }
+    }
+}
+
+// TS: hub/server/engine/readwrite.test.ts (recovery after a committed handoff)
+#[test]
+fn interrupted_import_predecessor_cannot_process_or_stop_the_successors_import() {
+    use crate::functions::world::World;
+
+    let world = World::new("import-handoff");
+    let database = world.ok(
+        &world.owner,
+        "databases:create",
+        json!({
+            "workspaceId": world.ws, "name":"Import handoff",
+            "properties":[{"id":"title","name":"Name","type":"title"}],
+        }),
+    );
+    let import = world.ok(
+        &world.owner,
+        "databaseImports:start",
+        json!({
+            "databaseId":database,"batchId":"handoff","total":2,"columns":["title"],"newProperties":[],
+        }),
+    );
+    let import_id = import.as_str().unwrap();
+    for (offset, title) in ["First row", "Second row"].into_iter().enumerate() {
+        world.ok(
+            &world.owner,
+            "databaseImports:addChunk",
+            json!({"importId":import,"offset":offset,"records":[[title]]}),
+        );
+    }
+    world.ok(&world.owner, "databaseImports:run", json!({"importId":import}));
+    let app = &world.app;
+    let current = || {
+        app.store
+            .read(|r| Ok(str_of(&r.get(Table::DatabaseImports, import_id)?.unwrap(), "workerId").to_owned()))
+            .unwrap()
+    };
+    let predecessor = current();
+    set(app, &predecessor, json!({"state":{"kind":"inProgress"}}));
+    let Some(Job::Mutation(process)) = crate::functions::job("databaseImports:process") else {
+        panic!("missing process")
+    };
+    let step = |handoff| {
+        app.store
+            .write(|w| {
+                Ok(process(
+                    app,
+                    w,
+                    json!({
+                        "importId":import,"scheduledId":predecessor,"handoff":handoff,
+                    }),
+                )?)
+            })
+            .unwrap()
+    };
+    for _ in 0..3 {
+        assert_eq!(step(false)["finished"], false);
+    }
+    assert_eq!(step(true)["finished"], true);
+    assert_ne!(current(), predecessor);
+    assert_eq!(recover(app).unwrap(), 1);
+    assert_eq!(kind(&job(app, &predecessor)), "failed");
+    let read = || world.ok(&world.owner, "databaseImports:get", json!({"importId":import}));
+    assert_eq!(read()["status"], "writing");
+    assert_eq!(read()["added"], 1);
+    assert_eq!(step(false)["finished"], true);
+    assert_eq!(read()["added"], 1);
+    for action in run_due(app, now_ms()).unwrap().actions {
+        action.join().unwrap();
+    }
+    assert_eq!(read()["status"], "done");
+    assert_eq!(read()["added"], 2);
 }

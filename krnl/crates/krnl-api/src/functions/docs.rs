@@ -259,6 +259,7 @@ pub(crate) fn create_doc(ctx: &Ctx, w: &Write, me: &Doc, a: CreateDocArgs, seed:
     }
     let ac = access(ctx, w, me);
     let mut folder_id = if a.parent_id.is_some() { None } else { a.folder_id };
+    let mut parent_root = None;
     if let Some(folder) = &folder_id {
         let Some(project) = &a.project_id else {
             return Err(AppError::app("bad_request", "Only things in a project go in its folders"));
@@ -298,13 +299,14 @@ pub(crate) fn create_doc(ctx: &Ctx, w: &Write, me: &Doc, a: CreateDocArgs, seed:
                 .get(Table::Docs, str_of(&ancestor, "parentId"))?
                 .ok_or_else(|| AppError::app("bad_request", "Missing document ancestor"))?;
         }
-        folder_id = ac.doc_place(&parent, None)?.folder_id;
+        let place = ac.doc_place(&parent, None)?;
+        (folder_id, parent_root) = (place.folder_id, place.row_id);
     }
     assert_can_at(
         ctx,
         w,
         me,
-        &Place { project_id: a.project_id.clone(), folder_id: folder_id.clone() },
+        &Place { project_id: a.project_id.clone(), folder_id: folder_id.clone(), row_id: parent_root },
         Feature::Docs,
         Level::Edit,
         "page",

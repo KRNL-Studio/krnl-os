@@ -113,6 +113,7 @@ export type Root = {
   credential?: StorageContext['credential'];
   /** The caller's network address, as the transport determined it. */
   client?: { ip: string | null };
+  scheduledFunctionId?: string;
   reads: Map<string, Set<string>>;
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
@@ -477,19 +478,19 @@ async function announce(tx: Tx | null) {
   }
 }
 
-/** Scoped batch lookup after the app has checked the database ACL and validated keys. */
-/** Live rows of a database, by id or by a key property. `withArchived` also finds archived ones, to restore them. */
+/** Scoped batch lookup after the app checks access and validates keys. `withArchived` includes rows to restore. */
 export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[]; withArchived?: boolean }) {
   const e = current();
   const values: any[] = [databaseId];
+  const rowIds = selector.rowIds && selector.rowIds.length <= 500 ? selector.rowIds : undefined;
   let selection: string;
-  if (selector.rowIds && selector.rowIds.length <= 500) { values.push(selector.rowIds); selection = 'id = any($2::text[])'; }
+  if (rowIds) { values.push(rowIds); selection = 'id = any($2::text[])'; }
   else if (selector.keyProperty && properties.some((p) => p.id === selector.keyProperty) && selector.keyValues && selector.keyValues.length <= 500) {
     values.push(selector.keyProperty, JSON.stringify(selector.keyValues));
     selection = `(doc->'values'->$2::text) = any(select value from jsonb_array_elements($3::text::jsonb))`;
   } else throw new Error('Invalid row lookup');
   addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
-  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 ${selector.withArchived ? '' : `and doc->'archived' = 'false'::jsonb`} and ${selection} limit 1001`, values);
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 ${selector.withArchived ? '' : `and doc->'archived' = 'false'::jsonb`} and ${selection} ${rowIds ? 'order by creation_time, id collate "C"' : ''} limit 1001`, values);
   if (rows.length > 1000) throw new Error('Key matches too many rows');
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
 }
@@ -1319,6 +1320,7 @@ export async function runJob(id: string): Promise<void> {
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
   const root = newRoot(null);
+  root.scheduledFunctionId = id;
   try {
     await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
     await setJob(id, { kind: 'success' });
@@ -1354,13 +1356,26 @@ export async function recoverJobs(limit = 50): Promise<number> {
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
     console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await transact(WRITE, (tx) =>
+    const settle = (tx: Tx) =>
       tx.unsafe(
         `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
-        retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
-      ),
-    );
+           where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $5) < $4`,
+        [id, JSON.stringify(state), interrupted, now, JOB_LEASE_MS],
+      );
+    const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
+    if (typeof importId === 'string') {
+      const root = newRoot(null);
+      root.scheduledFunctionId = id;
+      await runInlineMutation(root, async () => {
+        const e = current();
+        if ((await settle(dbOf(e))).count)
+          await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
+            importId, message: 'The import stopped before it finished.',
+          }, e);
+      });
+      await Promise.allSettled(root.background);
+    } else await transact(WRITE, settle);
   }
   return rows.length;
 }
@@ -1546,7 +1561,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/getFunctionMetadata':
       return out({ name: 'unknown', componentPath: e.component });
     case '1.0/getRequestMetadata':
-      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: null, authToken: null });
+      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: e.root.scheduledFunctionId ?? null, authToken: null });
     case '1.0/getDeploymentMetadata':
       return out({ name: 'atlas', region: 'ap-south-1', class: 's16' });
     case '1.0/auditLog':
@@ -1700,4 +1715,44 @@ export async function copyStoredFiles(storageIds: string[], target: { workspaceI
     ids.push(await recordUpload({ ...copies[index], ...target, size: source.size, sha256: source.sha256, contentType: source.contentType }));
   }
   return ids;
+}
+
+/** A predecessor from before imports recorded their current worker may have already handed off. */
+export async function hasLaterImportWorker(importId: string, predecessor: string): Promise<boolean> {
+  const [row] = await needTx(current()).unsafe(`select exists (
+    select 1 from ${D()} next join ${D()} old on old.id = $2
+    where next.tbl = '_scheduled_functions' and next.doc->>'name' = 'databaseImports:work'
+      and next.doc#>>'{args,0,importId}' = $1 and next.doc->'state'->>'kind' in ('pending', 'inProgress')
+      and (next.creation_time, next.id) > (old.creation_time, old.id)) as found`, [importId, predecessor]);
+  return row.found;
+}
+
+/** Charge both pairing buckets together, using the rows written by the previous limiter. */
+export async function spendPairingAttempt(caller: string, now: number) {
+  const tx = needTx(current());
+  const period = 60_000;
+  const pairing = "tbl = 'rateLimiter/rateLimits' and doc->>'name' in ('redeemPairing', 'redeemPairingAll')";
+  await tx.unsafe(`delete from ${D()} where id in (
+    select id from ${D()} where ${pairing} and (doc->>'ts')::float8 <= $1
+    order by (doc->>'ts')::float8, id limit 32)`, [now - period]);
+  type Bucket = { name: string; key?: string; shard: number; value: number; ts: number };
+  const read = async (name: string, key: string | undefined, capacity: number) => {
+    const [row] = await tx.unsafe<{ id: string; doc: Bucket }[]>(`select id, doc from ${D()} where ${pairing}
+      and doc->>'name' = $1 and coalesce(doc->>'key', '') = $2 and doc->>'shard' = '0'`, [name, key ?? '']);
+    const held = row?.doc.value ?? capacity;
+    const ts = row?.doc.ts ?? now;
+    const balance = Math.min(capacity, held + Math.max(0, now - ts) * (capacity / period));
+    return { id: row?.id, name, key, ts, balance };
+  };
+  const global = await read('redeemPairingAll', undefined, 200);
+  const local = await read('redeemPairing', caller, 20);
+  const admitted = global.balance >= 1 && local.balance >= 1;
+  for (const bucket of [global, local]) {
+    if (!admitted && bucket.ts <= now) continue;
+    const doc = storedJson({ name: bucket.name, key: bucket.key, shard: 0, value: bucket.balance - Number(admitted), ts: now });
+    if (bucket.id) await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [bucket.id, doc]);
+    else await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, 'rateLimiter/rateLimits', $2, $3::text::jsonb)`,
+      [newId(tableFor('rateLimiter', 'rateLimits').number), creationTime(), doc]);
+  }
+  return admitted;
 }

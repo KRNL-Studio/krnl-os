@@ -22,9 +22,9 @@ use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, js_number_text, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, ask_page, audience_changes, audience_of, current_members, decider_for, device_for, folders_of,
-    in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens, Access,
-    Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
+    access, active_deletion, ask_page, audience_changes, audience_of, current_members, decider_for, device_for,
+    folders_of, in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens,
+    Access, Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
 use crate::{scheduler, App};
@@ -576,10 +576,15 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
     // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
     let folder = up.map_or(Value::Null, |p| json!(p));
     let mut more = false;
+    let mut waiting = false;
     for table in [Table::Issues, Table::Channels, Table::Docs, Table::Boards, Table::Databases] {
         let rows = filed_in(w, table, id(f), FOLDER_CONTENTS + 1)?;
         more |= rows.len() > FOLDER_CONTENTS;
         for row in rows.iter().take(FOLDER_CONTENTS) {
+            if active_deletion(w, id(row))?.is_some() {
+                waiting = true;
+                continue;
+            }
             w.patch(table, id(row), fields(json!({ "folderId": folder })))?;
             if table == Table::Issues {
                 touch_issue(w, id(row))?;
@@ -588,8 +593,9 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
         }
     }
     more |= move_kept_rows(w, f, up)?;
-    if more {
-        scheduler::run_after(w, 0.0, "folders:removeRest", json!({ "folderId": id(f) }))?;
+    if more || waiting {
+        let delay = if waiting { 60_000.0 } else { 0.0 };
+        scheduler::run_after(w, delay, "folders:removeRest", json!({ "folderId": id(f) }))?;
     } else {
         w.delete(Table::Folders, id(f))?;
     }
@@ -624,7 +630,7 @@ fn move_kept_rows(w: &Write, f: &Doc, parent: Option<&str>) -> AppResult<bool> {
 /// Where something about an issue or channel may be said: a channel no wider than any of the folders
 /// given. The preferred channel, else one filed in one of those folders, else the project's general
 /// (or its first channel); None when none is narrow enough. T4's reportChannel and T5's agent API
-/// call this. TS: folders.ts:300 `channelWithin`
+/// call this. TS: folders.ts:305 `channelWithin`
 pub(crate) fn channel_within(
     ctx: &Ctx,
     r: &Read,
@@ -650,7 +656,7 @@ pub(crate) fn channel_within(
 
 /* ------------------------------------------------------------------ filing */
 
-/// Where a kind of thing is kept. TS: folders.ts:332
+/// Where a kind of thing is kept. TS: folders.ts:337
 pub(crate) fn table_of(kind: ItemKind) -> AppResult<Table> {
     Ok(match kind {
         ItemKind::Channel => Table::Channels,
@@ -688,7 +694,7 @@ pub fn file(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// File a channel, issue, doc, board or database in a folder of its project, or with none take it out.
-/// TS: folders.ts:338 `fileItem`
+/// TS: folders.ts:343 `fileItem`
 pub(crate) fn file_item(
     ctx: &Ctx,
     w: &Write,
@@ -700,6 +706,9 @@ pub(crate) fn file_item(
     let noun = kind.name();
     let item = item_of(w, kind, item_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let Some(item) = item else { return Err(not_found(format!("No such {noun}"))) };
+    if active_deletion(w, item_id)?.is_some() {
+        return Err(not_found(format!("No such {noun}")));
+    }
     let Some(project_id) = opt(&item, "projectId") else {
         return Err(bad("Only things in a project go in its folders"));
     };
@@ -722,8 +731,11 @@ pub(crate) fn file_item(
         return Err(not_found(format!("No such {noun}")));
     }
     let need_edit = || forbidden(format!("You need edit access to {} here", feature.name()));
-    let at =
-        |folder: Option<&str>| Place { project_id: Some(project_id.to_owned()), folder_id: folder.map(str::to_owned) };
+    let at = |folder: Option<&str>| Place {
+        project_id: Some(project_id.to_owned()),
+        folder_id: folder.map(str::to_owned),
+        ..Place::default()
+    };
     if !ac.can(&at(from), feature, Level::Edit)? {
         return Err(need_edit());
     }
@@ -784,7 +796,7 @@ pub fn file_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Each thing is filed as one is, and one that cannot be is skipped, saying why. One id named twice is
-/// filed once, as the kind it was last named with. TS: folders.ts:383 `fileManyFor`
+/// filed once, as the kind it was last named with. TS: folders.ts:388 `fileManyFor`
 pub(crate) fn file_many_for(
     ctx: &Ctx,
     w: &Write,
@@ -914,7 +926,7 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                     o
                 }));
             }
-            // TS: folders.ts:450
+            // TS: folders.ts:455
             for d in listed_in(r, &viewer, Table::Databases, folder_id)? {
                 if truthy(d.get().get("archived")) {
                     continue;
@@ -926,7 +938,7 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 }));
             }
         }
-        // TS: folders.ts:453
+        // TS: folders.ts:458
         if p.boards != Level::None {
             for b in listed_in(r, &viewer, Table::Boards, folder_id)? {
                 if !truthy(b.get().get("archived")) {

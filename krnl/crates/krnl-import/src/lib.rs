@@ -527,7 +527,7 @@ impl<'a, 'c> Run<'a, 'c> {
             ids_in(v, &mut named);
         }
         // The project an issue moved out of is history: the hosted app keeps the record under the issue
-        // when that project is later deleted (TS: hub/convex/issueBulk.ts:517, lib/purge.ts:252), so it
+        // when that project is later deleted (TS: hub/convex/issueBulk.ts:517, lib/purge.ts:254), so it
         // may be in no export. One this database has from another workspace is still refused below.
         let history = doc.get("projectId").and_then(Value::as_str).filter(|_| table == "issueMoves");
         for (other, mentioned) in named {
@@ -884,7 +884,7 @@ fn table_of(table: &str) -> Result<Option<Table>> {
 }
 
 /// The core's tables a workspace export carries: those of the hosted app's cascade map whose rows go
-/// in a workspace's export (TS: hub/convex/lib/purge.ts:106 `cascade`, `in: ['workspace']`), and the
+/// in a workspace's export (TS: hub/convex/lib/purge.ts:108 `cascade`, `in: ['workspace']`), and the
 /// members' people and stored files (TS: krnl/tools/export/export.mts:230 the header's `tables`). A
 /// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
 /// table the export starts to carry goes here too: `carried_follows_the_cascade_maps_export_rules` fails

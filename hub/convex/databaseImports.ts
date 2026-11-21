@@ -8,9 +8,10 @@ import { databaseProperty } from './schema';
 import { addFor, databaseFor, propertiesFor } from './databases';
 import { validateCell, validateValues } from './lib/databaseValues';
 import { resolveRelations } from './lib/databaseRelations';
-import { automatic, type Property, type Values } from '../shared/databases';
+import { automatic, stableSerialize, type Property, type Values } from '../shared/databases';
 import { csvValues } from '../shared/databaseCsv';
-
+import { hasLaterImportWorker } from '../server/engine/runtime';
+import { IMPORT_HEADER_LIMIT, importHeaderLabel, importHeaderLabels } from '../shared/databaseImport';
 /**
  * A CSV or Sheets import runs here, on the server, so it cannot hang in the browser: the dialog sends the
  * rows in chunks, then watches a record that ends as `done` or `failed`. Every row is checked first, and a
@@ -60,6 +61,10 @@ function mappingOf(properties: Property[], columns: (string | null)[]) {
   return columns.map((id) => (id ? (properties.find((p) => p.id === id) ?? null) : null));
 }
 
+const matchesReference = (property: Property, key: Property | undefined) =>
+  property.id === key?.id || ['person', 'relation', 'select', 'status', 'multi_select'].includes(property.type);
+const withoutNuls = (cell: string) => cell.split('\0').join('');
+
 /** One CSV record as a row: its values, or the reason it cannot be added. */
 async function rowFor(
   ctx: MutationCtx,
@@ -72,9 +77,22 @@ async function rowFor(
 ): Promise<{ values: Values } | { error: string }> {
   let values: Values;
   try {
-    values = csvValues(record, mapping, members);
+    values = csvValues(record.map(withoutNuls), mapping, members);
   } catch (error) {
     return { error: messageOf(error) };
+  }
+  for (const [i, property] of mapping.entries()) {
+    if (!property || !matchesReference(property, key)) continue;
+    const cell = record[i] ?? '';
+    if (!cell.includes('\0')) continue;
+    try {
+      // A reference with a null character cannot be an ID or be looked up as a title in the hosted store.
+      const original = property.type === 'relation' ? undefined : csvValues([cell], [property], members)[property.id];
+      if (stableSerialize(original) === stableSerialize(values[property.id])) continue;
+    } catch {
+      // The original cannot name the target that the cleaned value names.
+    }
+    return { error: `${property.name}: A null character changes the imported value.` };
   }
   for (const [id, value] of Object.entries(values)) {
     const property = properties.find((p) => p.id === id);
@@ -127,7 +145,7 @@ async function stopJob(ctx: MutationCtx, job: Job, message: string) {
   if (!active(job)) return;
   const kept = job.status === 'writing' && job.added + job.updated > 0;
   await ctx.db.patch('databaseImports', job._id, {
-    status: 'failed',
+    status: 'failed', sourceNeeded: undefined, workerId: undefined,
     message: kept ? `${message} ${(job.added + job.updated).toLocaleString('en-IN')} rows were already added; Undo removes them.` : message,
     finishedAt: Date.now(),
   });
@@ -154,8 +172,8 @@ export const start = mutation({
     const database = await databaseFor(ctx, me, a.databaseId, 'edit');
     if (!Number.isInteger(a.total) || a.total < 1 || a.total > IMPORT_MAX_ROWS)
       fail('bad_request', `Import 1 to ${IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows at a time`);
-    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100 || (a.headers && a.headers.length !== a.columns.length))
-      fail('bad_request', 'Invalid import');
+    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100 || (a.headers &&
+      (a.headers.length !== a.columns.length || a.headers.some((header) => header.length > IMPORT_HEADER_LIMIT)))) fail('bad_request', 'Invalid import');
     const now = Date.now();
     const lately = await takeVisible(
       ctx.db.query('databaseImports').withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId)).order('desc'),
@@ -187,7 +205,7 @@ export const start = mutation({
       received: 0,
       done: 0,
       columns: a.columns,
-      ...(a.headers ? { headers: a.headers } : {}),
+      ...(a.headers ? { headers: importHeaderLabels(a.headers, a.columns) } : {}),
       ...(a.keyProperty ? { keyProperty: a.keyProperty } : {}),
       added: 0,
       updated: 0,
@@ -198,16 +216,26 @@ export const start = mutation({
   },
 });
 
+async function scheduleWork(ctx: MutationCtx, importId: Id<'databaseImports'>, patch: Partial<Job> = {}) {
+  const workerId = await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId });
+  await ctx.db.patch('databaseImports', importId, { ...patch, workerId });
+}
+
+function publicJob({ workerId: _workerId, ...job }: Job) {
+  return job;
+}
+
 export const addChunk = mutation({
   args: { importId: v.id('databaseImports'), offset: v.number(), records: v.array(v.array(v.string())) },
   returns: v.object({ received: v.number() }),
   handler: async (ctx, a) => {
-    const { job } = await mineFor(ctx, a.importId);
-    if (job.status !== 'uploading') fail('conflict', 'This import is no longer taking rows');
+    const { job, me } = await mineFor(ctx, a.importId);
+    const restoring = job.sourceNeeded !== undefined && (job.status === 'checking' || job.status === 'writing');
+    if (job.status !== 'uploading' && !restoring) fail('conflict', 'This import is no longer taking rows');
     // A chunk sent again after a lost answer is already here.
-    if (a.offset < job.received) return { received: job.received };
-    if (a.offset !== job.received) fail('bad_request', 'Rows arrived out of order');
-    if (!a.records.length || a.records.length > IMPORT_CHUNK_ROWS || job.received + a.records.length > job.total)
+    if (!restoring && a.offset < job.received) return { received: job.received };
+    if (a.offset !== (restoring ? job.done : job.received)) fail('bad_request', 'Rows arrived out of order');
+    if (!a.records.length || a.records.length > IMPORT_CHUNK_ROWS || a.offset + a.records.length > job.total)
       fail('bad_request', 'Invalid chunk of rows');
     let chars = 0;
     for (const record of a.records) {
@@ -215,7 +243,30 @@ export const addChunk = mutation({
       for (const cell of record) chars += cell.length;
     }
     if (chars > CHUNK_CHARS) fail('bad_request', 'These rows are too large to send together');
-    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records: a.records });
+    const hasNuls = a.records.some((row) => row.some((cell) => cell.includes('\0')));
+    if (hasNuls || restoring) {
+      const database = await databaseFor(ctx, me, job.databaseId, 'edit');
+      const mapping = mappingOf(database.properties, job.columns);
+      const key = database.properties.find((p) => p.id === job.keyProperty);
+      for (const [row, record] of a.records.entries())
+        for (const [i, property] of mapping.entries())
+          if (property && matchesReference(property, key) && record[i]?.includes('\0'))
+            fail('bad_request', `Row ${a.offset + row + 2}: ${property.name}: A null character changes the imported value.`);
+    }
+    // Older workers read the array. Escape original text separately if storage would change it.
+    const records = hasNuls ? a.records.map((row) => row.map(withoutNuls)) : a.records;
+    const originalRecords = hasNuls ? JSON.stringify(a.records) : '';
+    if (restoring) {
+      const staged = await ctx.db.query('databaseImportChunks')
+        .withIndex('by_importId_and_offset', (q) => q.eq('importId', job._id).eq('offset', a.offset)).first();
+      if (!staged || staged.originalRecords !== undefined || !Array.isArray(staged.records) ||
+        a.records.length !== job.sourceNeeded || JSON.stringify(records) !== JSON.stringify(staged.records))
+        fail('conflict', 'These rows do not match the staged import. Choose the original source.');
+      await ctx.db.patch('databaseImportChunks', staged._id, { originalRecords });
+      await scheduleWork(ctx, job._id, { sourceNeeded: undefined });
+      return { received: job.received };
+    }
+    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records, originalRecords });
     const received = job.received + a.records.length;
     await ctx.db.patch('databaseImports', job._id, { received });
     return { received };
@@ -229,8 +280,7 @@ export const run = mutation({
     const { job } = await mineFor(ctx, a.importId);
     if (job.status !== 'uploading') return null;
     if (job.received !== job.total) fail('bad_request', 'Not every row arrived. Start the import again.');
-    await ctx.db.patch('databaseImports', job._id, { status: 'checking', done: 0 });
-    await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: job._id });
+    await scheduleWork(ctx, job._id, { status: 'checking', done: 0 });
     return null;
   },
 });
@@ -238,7 +288,7 @@ export const run = mutation({
 export const get = query({
   args: { importId: v.id('databaseImports') },
   returns: v.any(),
-  handler: async (ctx, a) => (await mineFor(ctx, a.importId)).job,
+  handler: async (ctx, a) => publicJob((await mineFor(ctx, a.importId)).job),
 });
 
 /** The member's latest import into a database, so the dialog can show how it ended after a reload. */
@@ -255,7 +305,7 @@ export const latest = query({
       (job) => job.createdBy === me._id,
       50,
     );
-    return found.rows[0] ?? null;
+    return found.rows[0] ? publicJob(found.rows[0]) : null;
   },
 });
 
@@ -270,12 +320,9 @@ export const work = internalAction({
     const began = Date.now();
     try {
       for (;;) {
-        const step = await ctx.runMutation(internal.databaseImports.process, { importId: a.importId });
+        const handoff = Date.now() - began > WORKER_MS;
+        const step = await ctx.runMutation(internal.databaseImports.process, { importId: a.importId, handoff });
         if (step.finished) return null;
-        if (Date.now() - began > WORKER_MS) {
-          await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: a.importId });
-          return null;
-        }
       }
     } catch (error) {
       await ctx.runMutation(internal.databaseImports.stop, { importId: a.importId, message: messageOf(error) });
@@ -286,11 +333,21 @@ export const work = internalAction({
 
 /** One chunk: checked in the first pass, added in the second. */
 export const process = internalMutation({
-  args: { importId: v.id('databaseImports') },
+  args: { importId: v.id('databaseImports'), handoff: v.optional(v.boolean()) },
   returns: v.object({ finished: v.boolean() }),
   handler: async (ctx, a) => {
     const job = await ctx.db.get('databaseImports', a.importId);
-    if (!job || (job.status !== 'checking' && job.status !== 'writing')) return { finished: true };
+    if (!job || job.sourceNeeded !== undefined || (job.status !== 'checking' && job.status !== 'writing')) return { finished: true };
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    if (job.workerId && job.workerId !== scheduledFunctionId) return { finished: true };
+    if (!job.workerId && scheduledFunctionId && await hasLaterImportWorker(job._id, scheduledFunctionId))
+      return { finished: true };
+    if (a.handoff) {
+      await scheduleWork(ctx, job._id);
+      return { finished: true };
+    }
+    if (!job.workerId && scheduledFunctionId)
+      await ctx.db.patch('databaseImports', job._id, { workerId: scheduledFunctionId as Id<'_scheduled_functions'> });
     const me = await ctx.db.get('members', job.createdBy);
     if (!me || me.removed) fail('forbidden', 'The member who started this import has left the workspace');
     const database = await databaseFor(ctx, me, job.databaseId, 'edit');
@@ -300,7 +357,7 @@ export const process = internalMutation({
       if (!id) continue;
       const property = mapping[i];
       if (property && !automatic(property.type)) continue;
-      const header = job.headers?.[i] || String(i + 1);
+      const header = importHeaderLabel(job.headers?.[i] ?? '') || String(i + 1);
       const reason = property ? 'its property is now filled in automatically.' : 'its property was removed.';
       await stopJob(ctx, job, `The column ${header} can no longer be imported: ${reason}`);
       return { finished: true };
@@ -311,10 +368,18 @@ export const process = internalMutation({
       .first();
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
+    const original = typeof chunk.records === 'string' ? chunk.records : chunk.originalRecords;
+    const records = original ? (JSON.parse(original) as string[][]) : chunk.records as string[][];
+    if (original === undefined && records.some((row) => mapping.some((p, i) =>
+      p && matchesReference(p, key) && (p.id === key?.id || row[i]?.trim())))) {
+      // Old arrays cannot prove which matches changed when storage dropped null characters.
+      await ctx.db.patch('databaseImports', job._id, { sourceNeeded: records.length });
+      return { finished: true };
+    }
     const members = await membersOf(ctx, me.workspaceId);
-    const done = job.done + chunk.records.length;
+    const done = job.done + records.length;
     const rows = [];
-    for (const [i, record] of chunk.records.entries())
+    for (const [i, record] of records.entries())
       rows.push({ number: job.done + i + 2, ...(await rowFor(ctx, me, properties, mapping, members, record, key)) });
 
     if (job.status === 'checking') {
@@ -327,7 +392,7 @@ export const process = internalMutation({
       }
       if (errorCount) {
         await ctx.db.patch('databaseImports', job._id, {
-          status: 'failed',
+          status: 'failed', workerId: undefined,
           done,
           errors,
           errorCount,
@@ -353,7 +418,7 @@ export const process = internalMutation({
       done,
       added: job.added + added.added,
       updated: job.updated + added.updated,
-      ...(finished ? { status: 'done' as const, finishedAt: Date.now() } : {}),
+      ...(finished ? { status: 'done' as const, workerId: undefined, finishedAt: Date.now() } : {}),
     });
     return { finished };
   },
@@ -365,7 +430,11 @@ export const stop = internalMutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const job = await ctx.db.get('databaseImports', a.importId);
-    if (job) await stopJob(ctx, job, a.message);
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    if (job && job.sourceNeeded === undefined &&
+        (job.workerId ? job.workerId === scheduledFunctionId :
+          !scheduledFunctionId || !(await hasLaterImportWorker(job._id, scheduledFunctionId))))
+      await stopJob(ctx, job, a.message);
     return null;
   },
 });

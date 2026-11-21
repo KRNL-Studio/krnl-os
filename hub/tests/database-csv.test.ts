@@ -38,3 +38,12 @@ test('spreadsheet numbers stay lenient while text from a program is read strictl
   expect(parseCell('1250.75', amount, { strict: true })).toBe(1250.75);
   expect(parseCell('', amount, { strict: true })).toBeNull();
 });
+
+test('blank person tokens never match a carried member without a name', () => {
+  const person = { id: 'person', name: 'People', type: 'person' } as const;
+  expect(csvValues(['Known,  ,nameless'], [person], [
+    { id: 'nameless' },
+    { id: 'known-id', name: 'Known' },
+  ])).toEqual({ person: ['known-id', 'nameless'] });
+  expect(csvValues([' , , '], [person], [{ id: 'blank', name: '' }])).toEqual({ person: [] });
+});

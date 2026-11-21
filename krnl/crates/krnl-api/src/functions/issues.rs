@@ -28,10 +28,11 @@ use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{notify, notify_routed, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
+use super::session_route::{session_for, About};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, ask_page, assert_can_at, current_members, directory_of, in_workspace, require_member, seen_member,
@@ -1346,7 +1347,7 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     if let Some(f) = &a.folder_id {
         visible_folder(&access(ctx, w, me), f, Some(&project_id))?;
     }
-    let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
     let title = js_slice(js_trim(&a.title), 300);
     if title.is_empty() {
@@ -1376,7 +1377,7 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     doc.insert("creatorId", json!(str_of(me, "_id")));
     if let Some(d) = &a.description {
-        // TS: hub/convex/issues.ts:597 slices first; hub/server/engine/runtime.ts:100-104 strips NULs on write.
+        // TS: hub/convex/issues.ts:597 slices first; hub/server/engine/runtime.ts:101-105 strips NULs on write.
         doc.insert("description", json!(js_slice(d, 50000).replace('\0', "")));
     }
     if let Some(d) = due {
@@ -2438,17 +2439,26 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
     let mut told = HashSet::new();
     for m in &mentioned {
         told.insert(str_of(m, "_id").to_owned());
-        notify(w, &viewer, str_of(m, "_id"), notice("mention"))?;
-        if str_of(m, "kind") == "agent" {
+        let agent = str_of(m, "kind") == "agent";
+        let session = if agent {
+            session_for(w, &viewer, str_of(m, "_id"), About { issue_id: Some(issue_id), ..Default::default() })?
+        } else {
+            None
+        };
+        if agent {
             let addressed = Addressed {
                 agent: Some(m),
                 by: Some(me),
                 issue_id: Some(issue_id),
                 comment: Some(text),
+                session: session.as_deref(),
                 ..Addressed::default()
             };
-            on_agent_addressed(ctx, w, addressed)?;
+            if on_agent_addressed(ctx, w, addressed)? {
+                continue;
+            }
         }
+        notify_routed(w, &viewer, str_of(m, "_id"), notice("mention"), Some(session))?;
     }
     for to in [opt_str(&issue, "assigneeId"), opt_str(&issue, "creatorId")].into_iter().flatten() {
         if !told.insert(to.to_owned()) {

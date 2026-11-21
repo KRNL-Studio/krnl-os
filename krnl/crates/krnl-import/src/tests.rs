@@ -1607,7 +1607,7 @@ fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_boa
 }
 
 /// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
-/// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
+/// TS: hub/convex/lib/purge.ts:69-73) is carried, and no other is, besides the people and stored files the
 /// export's header adds (export.mts:230) and scheduled jobs, which are kept aside. A table ported without
 /// its line in `carried` made every export holding one fail to import (issueMoves, docMedia, boards).
 #[test]
@@ -1881,7 +1881,7 @@ fn a_form_moves_in_only_with_an_actor_of_its_own() {
     assert_eq!(stored["actorId"], json!(own));
 }
 
-// TS: purge.ts:505-509 leftOut: registrations have no workspace/person parent. Recognising the
+// TS: purge.ts:507-511 leftOut: registrations have no workspace/person parent. Recognising the
 // native table must reject new exported registrations without promoting or deleting old opaque rows.
 #[test]
 fn mcp_clients_are_excluded_and_existing_opaque_registrations_stay_inert() {
@@ -1966,7 +1966,7 @@ fn complete_sample() -> Sample {
     for table in tables.keys().filter(|t| !s.lines.iter().any(|l| l["table"] == t.as_str())) {
         let doc = match table.as_str() {
             "boards" => {
-                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board\0", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
+                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
             }
             "boardOps" => {
                 json!({ "boardId": id("boards"), "hid": "h", "by": me, "label": "Op", "op": "unparsed", "inv": "also unparsed" })
@@ -2005,7 +2005,7 @@ fn complete_sample() -> Sample {
                 doc
             }
             "docs" => {
-                json!({ "workspaceId": s.ws, "title": "Page\0", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
+                json!({ "workspaceId": s.ws, "title": "Page", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
             }
             "docRevisions" => {
                 json!({ "workspaceId": s.ws, "docId": id("docs"), "revision": 1, "createdBy": me, "createdAt": 0 })
@@ -2863,7 +2863,7 @@ fn import_refuses_explicit_null_grants_and_preserves_literal_escape_text_and_bin
             l.push(row("grants", &grant, 1793927224500.0, grant_fields));
         })
     };
-    // TS: hub/convex/schema.ts:506 grants.projectId is an optional ID.
+    // TS: hub/convex/schema.ts:510 grants.projectId is an optional ID.
     let mut malformed = shape.clone();
     malformed["projectId"] = Value::Null;
     let error = import(&store, &t.file(&lines(malformed)), "verify@atlas.test").unwrap_err();
@@ -2879,9 +2879,8 @@ fn import_refuses_explicit_null_grants_and_preserves_literal_escape_text_and_bin
             let content: Vec<u8> =
                 r.conn().query_row("select content from importedFiles where id=?1", [&s.file], |r| r.get(0))?;
             assert_eq!(content, bytes);
-            let kept: String =
-                r.conn().query_row("select doc from importedRows where id=?1", [&s.repo], |r| r.get(0))?;
-            assert_eq!(serde_json::from_str::<Value>(&kept)?.get("fullName"), Some(&json!(r"krnl/literal\u0000")));
+            let repo = r.get(Table::GithubRepos, &s.repo)?.unwrap();
+            assert_eq!(repo.get("fullName"), Some(&json!(r"krnl/literal\u0000")));
             Ok(())
         })
         .unwrap();

@@ -156,11 +156,22 @@ pub fn deletion_day(at: f64) -> String {
 
 /// A project, unless it is gone or being deleted for good (KOB-35). TS: lib/access.ts:318
 pub fn live_project(r: &Read, project_id: &str) -> AppResult<Option<Doc>> {
-    Ok(r.get(Table::Projects, project_id)?.filter(|p| !truthy(p, "deletingAt")))
+    let project = r.get(Table::Projects, project_id)?.filter(|p| !truthy(p, "deletingAt"));
+    if project.is_some() && active_deletion(r, project_id)?.is_some() {
+        return Ok(None);
+    }
+    Ok(project)
+}
+
+/// The unfinished purge of a root. TS: hub/convex/lib/access.ts:324 (activeDeletion)
+pub(crate) fn active_deletion(r: &Read, root_id: &str) -> AppResult<Option<Doc>> {
+    let range =
+        Index::get(Table::Deletions, "by_rootId_and_finishedAt")?.eq("rootId", root_id).eq("finishedAt", Value::Null);
+    Ok(take(r.walk(&range, Order::Desc, None)?, 1, |_| true).pop())
 }
 
 /// What a member may reach in a project for good: their own grants and, for an agent, its device
-/// owner's too. Runs are not counted. TS: lib/access.ts:326
+/// owner's too. Runs are not counted. TS: lib/access.ts:333
 pub fn lasting_perms(ctx: &Ctx, r: &Read, m: &Doc, project_id: &str) -> AppResult<Perms> {
     let p = own_perms(r, m, Some(project_id))?;
     if kind(m) != "agent" || workspace_key_of(r, m)?.is_some() {
@@ -172,7 +183,7 @@ pub fn lasting_perms(ctx: &Ctx, r: &Read, m: &Doc, project_id: &str) -> AppResul
     }
 }
 
-/// TS: lib/access.ts:333
+/// TS: lib/access.ts:340
 pub(super) fn own_perms(r: &Read, m: &Doc, project_id: Option<&str>) -> AppResult<Perms> {
     if removed(m) {
         return Ok(Perms::NONE);
@@ -207,7 +218,7 @@ pub(super) fn own_perms(r: &Read, m: &Doc, project_id: Option<&str>) -> AppResul
 }
 
 /// The workspace-wide grant, widened by the project's. Owners and admins edit everything.
-/// TS: lib/access.ts:348
+/// TS: lib/access.ts:355
 pub fn granted_perms(r: &Read, m: &Doc, project_id: Option<&str>) -> AppResult<Perms> {
     if is_admin(m) {
         return Ok(Perms::ALL_EDIT);
@@ -242,7 +253,7 @@ impl Projects {
 }
 
 /// A member with no workspace-wide grant sees only the projects they were let into, and an agent
-/// only those every party behind it sees too. TS: lib/access.ts:366
+/// only those every party behind it sees too. TS: lib/access.ts:373
 pub fn visible_project_ids(ctx: &Ctx, r: &Read, m: &Doc) -> AppResult<Projects> {
     let mut out = own_projects(r, m)?;
     for s in parties_of(ctx, r, m)? {
@@ -259,7 +270,7 @@ pub fn visible_project_ids(ctx: &Ctx, r: &Read, m: &Doc) -> AppResult<Projects> 
     Ok(out)
 }
 
-/// TS: lib/access.ts:376
+/// TS: lib/access.ts:383
 fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
     if is_admin(m) {
         return Ok(Projects::All);
@@ -286,7 +297,7 @@ fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
     let scoped =
         Index::get(Table::Grants, "by_memberId_and_projectId")?.eq("memberId", id(m)).gt("projectId", Value::Null);
     let mut ids: Vec<String> = Vec::new();
-    // A grant of nothing shows no project, as workspace-wide (kob-451). TS: lib/access.ts:385-388
+    // A grant of nothing shows no project, as workspace-wide (kob-451). TS: lib/access.ts:392-395
     let granted = |g: &Doc| Perms::of(&g["perms"]).is_ok_and(|p| p.any());
     for g in take(r.walk(&scoped, Order::Asc, None)?, 500, granted) {
         if let Some(p) = text(&g, "projectId") {
@@ -298,7 +309,7 @@ fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
     Ok(Projects::Only(ids))
 }
 
-/// Refuses a member without `need` in `feature` of a project (or workspace-wide). TS: lib/access.ts:392
+/// Refuses a member without `need` in `feature` of a project (or workspace-wide). TS: lib/access.ts:399
 pub fn assert_can(
     ctx: &Ctx,
     r: &Read,
@@ -314,7 +325,7 @@ pub fn assert_can(
 }
 
 /// Delete every grant a member holds, a batch at a time, so no access outlives the membership it
-/// came with. TS: lib/access.ts:678
+/// came with. TS: lib/access.ts:689
 pub fn clear_grants(w: &Write, member_id: &str) -> AppResult<()> {
     loop {
         let range = Index::get(Table::Grants, "by_memberId_and_projectId")?.eq("memberId", member_id);

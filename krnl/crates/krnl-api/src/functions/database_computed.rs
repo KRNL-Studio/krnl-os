@@ -72,6 +72,7 @@ pub(super) fn can(a: &Access, database: &Value, need: Level) -> AppResult<bool> 
     let place = Place {
         project_id: database.get("projectId").and_then(Value::as_str).map(str::to_owned),
         folder_id: database.get("folderId").and_then(Value::as_str).map(str::to_owned),
+        row_id: database.get("_id").and_then(Value::as_str).map(str::to_owned),
     };
     a.can(&place, Feature::Docs, need)
 }

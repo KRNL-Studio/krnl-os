@@ -261,7 +261,7 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
         }
         visible_folder(&access(ctx, w, me), f, a.project_id.as_deref())?;
     }
-    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
     let raw_name = a.name.as_deref().unwrap_or("");
     let starter_name = js_slice(js_trim(raw_name), 120);

@@ -336,7 +336,7 @@ fn commits_link_once_and_checks_report_on_pull_requests() {
     assert_eq!(checks(), None);
 }
 
-// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1446. The write fails if slice splits a pair.
+// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1471. The write fails if slice splits a pair.
 #[test]
 fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
     let g = world("ingest-split-commit-title");
@@ -360,7 +360,7 @@ fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
     assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1);
 }
 
-// TS: hub/convex/lib/github.ts:257,269-270,303-308,346-349 and hub/server/engine/runtime.ts:1446,1469.
+// TS: hub/convex/lib/github.ts:257,269-270,303-308,346-349 and hub/server/engine/runtime.ts:1471,1494.
 #[test]
 fn split_webhook_fields_roll_back_delivery_and_repository_writes() {
     for (event, pointer, limit) in [
@@ -430,7 +430,7 @@ fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one
     assert_eq!(tags, [json!("v1.1")]);
 }
 
-// TS: hub/convex/github.ts:1163-1169,1199-1213 and hub/server/engine/runtime.ts:96-105.
+// TS: hub/convex/github.ts:1163-1169,1199-1213 and hub/server/engine/runtime.ts:97-106.
 #[test]
 fn release_notes_lose_nuls_on_insert_and_after_truncation_on_edit() {
     let g = world("ingest-release-nuls");
@@ -449,7 +449,7 @@ fn release_notes_lose_nuls_on_insert_and_after_truncation_on_edit() {
     assert_eq!(rows(&g, Table::ChangelogEntries)[0]["notes"], format!("new{filler}"));
 }
 
-// TS: hub/convex/github.ts:1054-1106 and hub/server/engine/runtime.ts:96-105.
+// TS: hub/convex/github.ts:1054-1106 and hub/server/engine/runtime.ts:97-106.
 #[test]
 fn pull_request_writes_drop_nuls_after_issue_keys_are_matched() {
     let g = world("ingest-pull-nuls");

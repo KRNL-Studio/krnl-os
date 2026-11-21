@@ -121,3 +121,52 @@ fn a_comment_tells_those_it_mentions_and_then_the_rest() {
     assert_eq!(n, 1);
     assert_eq!(inbox(&w, &priya)[0]["preview"], "@claude@mac again");
 }
+
+// TS: hub/convex/agentRuns.test.ts:188
+#[test]
+fn an_issue_mention_goes_to_the_claim_session_without_a_duplicate_run() {
+    use krnl_core::Table;
+
+    use crate::functions::agent_api::tests::World as AgentWorld;
+    use crate::functions::now_ms;
+
+    let w = AgentWorld::new("comment-claim-session");
+    let studio = w.studio("KRNL");
+    let project = w.project(&studio, "Vale");
+    let (key, token_hash) = w.key(&studio, "MacBook");
+    let agent = "claude-code@mac";
+    w.call(
+        &token_hash,
+        agent,
+        "runner_poll",
+        json!({
+            "device":"mac", "agents":[agent], "sealed":true, "levels":true,
+        }),
+    )
+    .unwrap();
+    let agent_id = w.id_of(Table::Members, &[("workspaceId", json!(studio.ws)), ("name", json!(agent))]);
+    let issue = w.issue(&studio, json!({"projectId":project, "title":"Pricing page"}));
+    let issue_id = issue["id"].as_str().unwrap();
+    let now = now_ms();
+    let session = w.put(
+        Table::LiveSessions,
+        json!({
+            "workspaceId":studio.ws, "agentId":agent_id, "keyId":key, "ownerId":studio.owner,
+            "cli":"claude", "cliSessionId":"claiming-session", "handle":"abcd", "startedAt":now, "lastSeenAt":now - 15.0 * 60_000.0,
+        }),
+    );
+    w.patch(Table::Issues, issue_id, json!({"claim":{"memberId":agent_id,"sessionId":session,"at":now}}));
+    let comment = |text| w.ui("issues:comment", json!({"issueId":issue_id,"body":format!("<@{agent_id}> {text}")}));
+    comment("Review the pricing copy");
+    let notice = w.first(Table::Notifications, &[("recipientId", json!(agent_id))]).unwrap();
+    assert_eq!(notice["issueId"], issue_id);
+    assert_eq!(notice["kind"], "mention");
+    assert_eq!(notice["sessionId"], session);
+    assert!(w.first(Table::Runs, &[("agentId", json!(agent_id))]).is_none());
+
+    w.patch(Table::LiveSessions, &session, json!({"endedAt":now_ms()}));
+    comment("Check the updated FAQ");
+    let run = w.first(Table::Runs, &[("agentId", json!(agent_id))]).unwrap();
+    assert!(run["prompt"].as_str().unwrap().contains("Check the updated FAQ"));
+    assert_eq!(w.app.store.read(|r| r.count(Table::Notifications, &[("recipientId", json!(agent_id))])).unwrap(), 1);
+}

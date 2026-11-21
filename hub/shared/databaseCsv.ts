@@ -57,7 +57,7 @@ export function inferredProperty(name: string, cells: string[], id: string, titl
 export function csvValues(
   record: string[],
   mapping: (Property | null)[],
-  members: { id: string; name: string }[] = [],
+  members: { id: string; name?: string }[] = [],
 ): Values {
   const out: Values = {};
   for (const [i, property] of mapping.entries())
@@ -67,7 +67,7 @@ export function csvValues(
       // Exports write people by name. A name that matches no member is kept, and the write reports it.
       out[property.id] =
         property.type === 'person' && Array.isArray(value)
-          ? value.map((v) => members.find((m) => m.id === v || m.name.toLowerCase() === v.toLowerCase())?.id ?? v)
+          ? value.filter((v) => v.trim()).map((v) => members.find((m) => m.id === v || (m.name?.trim() && m.name.toLowerCase() === v.toLowerCase()))?.id ?? v)
           : value;
     }
   return out;

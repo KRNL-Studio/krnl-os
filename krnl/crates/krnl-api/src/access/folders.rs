@@ -24,6 +24,7 @@ pub const UNRESOLVED: &str = "unresolved";
 pub struct Place {
     pub project_id: Option<String>,
     pub folder_id: Option<String>,
+    pub row_id: Option<String>,
 }
 
 impl Place {
@@ -32,11 +33,12 @@ impl Place {
         Place {
             project_id: text(row, "projectId").map(str::to_owned),
             folder_id: text(row, "folderId").map(str::to_owned),
+            row_id: text(row, "_id").map(str::to_owned),
         }
     }
 
     pub fn project(project_id: Option<&str>) -> Place {
-        Place { project_id: project_id.map(str::to_owned), folder_id: None }
+        Place { project_id: project_id.map(str::to_owned), ..Place::default() }
     }
 }
 
@@ -77,7 +79,7 @@ impl Folders {
 }
 
 /// Who a folder lets in, before project access. A folder (or a parent) that cannot be found lets in
-/// nobody but owners and admins. TS: lib/access.ts:427
+/// nobody but owners and admins. TS: lib/access.ts:434
 pub fn audience_of(folders: &Folders, folder_id: Option<&str>) -> Audience {
     let mut out = Audience::All;
     let mut at = folder_id.filter(|f| !f.is_empty());
@@ -97,7 +99,7 @@ pub fn audience_of(folders: &Folders, folder_id: Option<&str>) -> Audience {
     out
 }
 
-/// Some folder in both trees lets in different people in `after` than in `before`. TS: lib/access.ts:447
+/// Some folder in both trees lets in different people in `after` than in `before`. TS: lib/access.ts:454
 pub fn audience_changes(before: &Folders, after: &Folders) -> bool {
     after.ids().any(|fid| before.get(fid).is_some() && audience_of(before, Some(fid)) != audience_of(after, Some(fid)))
 }
@@ -115,7 +117,7 @@ pub fn lets_in(folders: &Folders, folder_id: Option<&str>, m: &Doc) -> bool {
 }
 
 /// Whether a folder's lists let a member in, and for an agent its device owner too (no device or
-/// owner: not let in). Runs are not counted: this is for handing an agent work. TS: lib/access.ts:461
+/// owner: not let in). Runs are not counted: this is for handing an agent work. TS: lib/access.ts:468
 pub fn lets(ctx: &Ctx, r: &Read, folders: &Folders, folder_id: Option<&str>, m: &Doc) -> AppResult<bool> {
     if folder_id.is_none_or(str::is_empty) {
         return Ok(true);
@@ -130,7 +132,7 @@ pub fn lets(ctx: &Ctx, r: &Read, folders: &Folders, folder_id: Option<&str>, m: 
 }
 
 /// Whether a member could see a place on their own: its folders' lists and their project access,
-/// with no runs counted. `feature` None asks for any access to the project. TS: lib/access.ts:471
+/// with no runs counted. `feature` None asks for any access to the project. TS: lib/access.ts:478
 pub fn sees_own(r: &Read, folders: &Folders, m: &Doc, place: &Place, feature: Option<Feature>) -> AppResult<bool> {
     if removed(m) || !lets_in(folders, place.folder_id.as_deref(), m) {
         return Ok(false);
@@ -142,7 +144,7 @@ pub fn sees_own(r: &Read, folders: &Folders, m: &Doc, place: &Place, feature: Op
     })
 }
 
-/// Every folder in a workspace, read once per call. TS: lib/access.ts:478
+/// Every folder in a workspace, read once per call. TS: lib/access.ts:485
 pub fn folders_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Arc<Folders>> {
     once(&ctx.memo.folders, workspace_id.to_owned(), || {
         let range =
@@ -153,7 +155,7 @@ pub fn folders_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Arc<Fold
     })
 }
 
-/// `now` lets in someone `was` did not. TS: lib/access.ts:489
+/// `now` lets in someone `was` did not. TS: lib/access.ts:496
 pub fn wider(was: &Audience, now: &Audience) -> bool {
     match (was, now) {
         (Audience::All, _) => false,
@@ -167,7 +169,7 @@ pub fn widens(folders: &Folders, from: Option<&str>, to: Option<&str>) -> bool {
     wider(&audience_of(folders, from), &audience_of(folders, to))
 }
 
-/// "Marketing / Campaigns": a folder's name with its parents'. TS: lib/access.ts:500
+/// "Marketing / Campaigns": a folder's name with its parents'. TS: lib/access.ts:507
 pub fn folder_path(folders: &Folders, folder_id: Option<&str>) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     let mut f = folder_id.filter(|f| !f.is_empty()).and_then(|fid| folders.get(fid));

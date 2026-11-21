@@ -300,7 +300,7 @@ fn fields(table: &str) -> Option<&'static [&'static str]> {
     Some(match table {
         // TS: lib/access.ts:87 memberOf, rooms.ts:184 (a removed member's row too). An agent has no userId.
         "members" => &["userId", "workspaceId"],
-        "grants" => &["memberId", "projectId"], // TS: lib/access.ts:353,359 grantedPerms
+        "grants" => &["memberId", "projectId"], // TS: lib/access.ts:360,366 grantedPerms
         "workingRules" => &["workspaceId", "projectId"], // TS: workingRules.ts:39 rulesOf
         // TS: knowledge.ts:1159. A page made in the app has no sourceId and is never looked up by one.
         "docs" => &["workspaceId", "sourceId"],
@@ -316,7 +316,7 @@ fn fields(table: &str) -> Option<&'static [&'static str]> {
 type Tuple = Vec<Option<String>>;
 type Key = (String, Tuple);
 
-// TS: hub/server/engine/sql.ts:172-183 compare: an index field equals a value as encoded JSONB.
+// TS: hub/server/engine/sql.ts:174-185 compare: an index field equals a value as encoded JSONB.
 // Canonicalise numeric decimal spellings without passing integer keys through f64 (which aliases
 // unequal large integers). An absent field (SQL null) is not JSON null.
 fn component(value: &Value) -> String {

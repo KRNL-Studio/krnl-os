@@ -309,6 +309,7 @@ pub(super) fn board_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifie
     let place = Place {
         project_id: project.as_ref().map(|p| id(p).to_owned()),
         folder_id: folder.as_ref().map(|f| id(f).to_owned()),
+        ..Place::default()
     };
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
     let name = need_max(a, "name", 120)?;

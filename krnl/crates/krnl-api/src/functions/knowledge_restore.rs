@@ -291,7 +291,11 @@ fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
         ctx,
         w,
         &me,
-        &Place { project_id: project_id.map(str::to_owned), folder_id: folder_id.map(str::to_owned) },
+        &Place {
+            project_id: project_id.map(str::to_owned),
+            folder_id: folder_id.map(str::to_owned),
+            ..Place::default()
+        },
         Feature::Docs,
         Level::Edit,
         "restore destination",

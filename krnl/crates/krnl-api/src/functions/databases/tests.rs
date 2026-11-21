@@ -1872,7 +1872,7 @@ fn filled(w: &World, ws: &str, place: Value, name: &str) -> (String, Vec<Value>)
 /// Purging a project takes the databases filed in it and in its folders, with their rows, row pages and
 /// files, views, comments, relation edges and history; a database of the workspace outside the project
 /// stays, and so does every row of another workspace. Purging the workspace then takes the rest of its
-/// databases. TS: hub/convex/lib/purge.ts:364 (the databases' part of the map)
+/// databases. TS: hub/convex/lib/purge.ts:366 (the databases' part of the map)
 #[test]
 fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_workspace() {
     let w = World::new("purge-databases");
