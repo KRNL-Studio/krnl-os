@@ -20,7 +20,7 @@ import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, 
 import { deciderFor, deleteForeverFor, removeManyFor as deleteManyForever } from './deleteForever';
 import { archiveManyFor, type Archivable } from './archive';
 import { MANY_MAX } from './lib/many';
-import { removeMemberFor, setAccessFor, setRoleFor } from './members';
+import { ASKER_LEFT, removeMemberFor, setAccessFor, setRoleFor } from './members';
 import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
 import { normaliseRoomCode } from '../shared/roomCode';
 import type { Target } from './deleteForever';
@@ -2924,9 +2924,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
       return { won: false, status: 'cancelled' };
     }
-    // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
-    if (run.expiresAt <= Date.now()) {
-      await expireRun(ctx, run);
+    const expired = run.expiresAt <= Date.now();
+    if (expired || (await Promise.all(startersOf(run).map((id) => ctx.db.get('members', id)))).some((p) => !p || p.removed)) {
+      await failQueued(ctx, run, expired ? EXPIRED : ASKER_LEFT);
       return { won: false, status: 'failed' };
     }
     const folders = await foldersOf(ctx, run.workspaceId);

@@ -44,7 +44,7 @@ const GRANTS_SHOWN: usize = 100;
 /// The most people one change takes (lib/many.ts `MANY_MAX`).
 const MANY_MAX: usize = 100;
 /// What a queued run says when whoever asked for it leaves. TS: hub/convex/members.ts:308
-const ASKER_LEFT: &str = "Not started: whoever asked for it left the workspace.";
+pub(crate) const ASKER_LEFT: &str = "Not started: whoever asked for it left the workspace.";
 
 pub const NOT_SELF: &str = "An agent cannot change its own role, access or membership, or its device owner’s";
 
@@ -659,8 +659,10 @@ fn merge_agent(w: &Write, from: &Doc, into: &Doc, dry_run: bool) -> AppResult<(u
             w.patch(Table::Members, id(m), fields(json!({ "agent": agent })))?;
         }
         w.patch(Table::Members, id(from), fields(json!({ "mergedInto": id(into) })))?;
-        // TS: endMembership(ctx, from). `from` is an agent, so that is all it does.
+        // For an agent, endMembership marks it removed, clears its grants and fails its queued requests.
+        // TS: hub/convex/members.ts:341,367-371
         mark_removed(w, from)?;
+        fail_asked(w, from, js_number(now_ms()))?;
     }
     Ok((issues.len(), named.len()))
 }
@@ -708,11 +710,11 @@ pub(crate) fn merge_agents(
 fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     let member_id = id(m);
     mark_removed(w, m)?;
+    let now = js_number(now_ms());
     if kind(m) != "human" {
-        return Ok(());
+        return fail_asked(w, m, now);
     }
     let workspace_id = str_of(m, "workspaceId");
-    let now = js_number(now_ms());
     // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
     loop {
         let theirs = |k: &Doc| set(k, "createdBy") == Some(member_id) && k.get("revoked") != Some(&Value::Bool(true));
@@ -783,7 +785,12 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::SiteConnections, id(&c), fields(json!({ "revokedAt": now })))?;
         }
     }
-    // TS: hub/convex/members.ts:430 fails the runs they asked for that have not started.
+    fail_asked(w, m, now)
+}
+
+/// Fails queued runs the departing member requested or started. TS: hub/convex/members.ts:434
+fn fail_asked(w: &Write, m: &Doc, now: Value) -> AppResult<()> {
+    let (member_id, workspace_id) = (id(m), str_of(m, "workspaceId"));
     loop {
         let queued = w.scan(
             Table::Runs,
@@ -806,11 +813,11 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
 }
 
 /// Shown on retained authored content after its author's account is deleted.
-// TS: hub/convex/members.ts:443
+// TS: hub/convex/members.ts:448
 pub(crate) const DELETED_USER: &str = "Deleted user";
 
 /// End the membership before removing its account link. Authored content keeps this member ID.
-// TS: hub/convex/members.ts:447-450
+// TS: hub/convex/members.ts:452-455
 pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     end_membership(ctx, w, m)?;
     w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;
@@ -825,7 +832,7 @@ fn mark_removed(w: &Write, m: &Doc) -> AppResult<()> {
 }
 
 /// Refuses a change that would leave the workspace with no owner.
-// TS: hub/convex/members.ts:452
+// TS: hub/convex/members.ts:457
 fn assert_another_owner(r: &Read, target: &Doc) -> AppResult<()> {
     let people = r.scan(
         Table::Members,

@@ -305,7 +305,7 @@ export const leave = mutation({
   },
 });
 
-const ASKER_LEFT = 'Not started: whoever asked for it left the workspace.';
+export const ASKER_LEFT = 'Not started: whoever asked for it left the workspace.';
 
 /**
  * Someone stops being a member, by leaving or by being removed. The member row stays, marked, so what
@@ -367,9 +367,9 @@ export const mergeAgents = internalMutation({
 async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
   await ctx.db.patch('members', m._id, { removed: true });
   await clearGrants(ctx, m._id);
-  if (m.kind !== 'human') return;
-  const workspaceId = m.workspaceId;
   const now = Date.now();
+  if (m.kind !== 'human') return failAsked(ctx, m, now);
+  const workspaceId = m.workspaceId;
   // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
   for (;;) {
     const keys = await ctx.db
@@ -427,10 +427,15 @@ async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
     if (!signIns.length) break;
     for (const c of signIns) await ctx.db.patch('siteConnections', c._id, { revokedAt: now });
   }
+  await failAsked(ctx, m, now);
+}
+
+/** Fails queued runs the departing member requested or started. */
+async function failAsked(ctx: MutationCtx, m: Doc<'members'>, now: number) {
   for (;;) {
     const asked = await ctx.db
       .query('runs')
-      .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', 'queued'))
+      .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', m.workspaceId).eq('status', 'queued'))
       .filter((q) => q.or(q.eq(q.field('requestedBy'), m._id), q.eq(q.field('starterId'), m._id)))
       .take(200);
     if (!asked.length) break;

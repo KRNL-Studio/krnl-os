@@ -340,3 +340,22 @@ test("a run's hand-off that names no issue is about the run's issue, and hidden 
   await owner.mutation(api.members.setAccess, { memberId: ids.sam, perms: { chat: 'view', issues: 'none', docs: 'edit', boards: 'edit', agents: 'edit' } });
   expect((await sam.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).not.toContain(handed._id);
 });
+
+const askerLeft = 'Not started: whoever asked for it left the workspace.';
+
+test.each(['remove', 'merge'] as const)('%s fails queued runs an agent asked for', async (action) => {
+  const { owner, t, ws, ids, as, runOf } = await world();
+  const asked = await as('gemini@mac').call('summon', { to: 'cursor@mac', prompt: 'check the changelog' });
+  expect(await runOf(asked.run)).toMatchObject({ status: 'queued', requestedBy: ids.lead });
+  if (action === 'remove') await owner.mutation(api.members.remove, { memberId: ids.lead });
+  else await t.mutation(internal.members.mergeAgents, { workspaceId: ws, from: ['gemini@mac'], into: 'codex@mac', dryRun: false });
+  expect(await runOf(asked.run)).toMatchObject({ status: 'failed', tail: askerLeft });
+});
+
+test('claim fails a still-queued run when its asker is gone', async () => {
+  const { t, ids, as, runOf, runner } = await world();
+  const left = await as('codex@mac').call('summon', { to: 'claude-code@mac', prompt: 'tidy up' });
+  await t.run((ctx) => ctx.db.patch('members', ids.codex, { removed: true }));
+  expect(await runner.call('run_claim', { id: left.run, device: 'mac', runner: 'r1', hold: true, levels: true })).toEqual({ won: false, status: 'failed' });
+  expect(await runOf(left.run)).toMatchObject({ status: 'failed', tail: askerLeft });
+});

@@ -17,6 +17,7 @@ use crate::functions::agent_dispatch::sha256_hex;
 use crate::functions::agent_hooks::on_issue_of_another;
 use crate::functions::js::{js_number, js_slice, truthy};
 use crate::functions::keys::new_secret;
+use crate::functions::members::ASKER_LEFT;
 use crate::functions::notify::{notify, Notice};
 use crate::functions::run_policy::{refuse_moved_run, run_level_of, RunLevel};
 use crate::functions::runs::{
@@ -449,8 +450,19 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         w.patch(Table::Runs, id(&run), fields(json!({ "status": "cancelled", "endedAt": js_number(now_ms()) })))?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "cancelled" })));
     }
-    if run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at <= now_ms()) {
-        expire_run(ctx, w, &run)?;
+    // TS: hub/convex/agentApi.ts:2927-2931
+    let expired = run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at <= now_ms());
+    let mut why = expired.then_some(EXPIRED);
+    if !expired {
+        for starter in starters_of(&run) {
+            if w.get(Table::Members, &starter)?.is_none_or(|p| truthy(p.get("removed"))) {
+                why = Some(ASKER_LEFT);
+                break;
+            }
+        }
+    }
+    if let Some(why) = why {
+        fail_queued(ctx, w, &run, why)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
     let folders = folders_of(ctx, w, str_of(&run, "workspaceId"))?;

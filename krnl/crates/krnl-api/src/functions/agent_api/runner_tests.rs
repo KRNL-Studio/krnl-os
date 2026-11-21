@@ -686,3 +686,46 @@ fn thread_returns_the_newest_replies_of_a_long_thread() {
     assert_eq!(texts.last(), Some(&"reply 229"));
     assert_eq!(texts[1], "reply 30");
 }
+
+// TS: hub/convex/handoffs.test.ts:346
+#[test]
+fn removing_or_merging_an_agent_fails_its_queued_requests() {
+    for merge in [false, true] {
+        let f = Sealed::new("runner-member-end");
+        let asked = f.w.ok(&f.hash, SCOUT, "summon", json!({ "to": CODEX, "prompt": "check the changelog" }));
+        let id = asked["run"].as_str().unwrap();
+        let queued = f.run_of(id);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["requestedBy"], f.ids.scout);
+        if merge {
+            f.w.app
+                .store
+                .write(|w| {
+                    crate::functions::members::merge_agents(w, &f.s.ws, CODEX, &[SCOUT.to_owned()], false)
+                        .map_err(anyhow::Error::from)
+                })
+                .unwrap();
+        } else {
+            f.w.ui("members:remove", json!({ "memberId": f.ids.scout }));
+        }
+        let failed = f.run_of(id);
+        assert_eq!(failed["status"], "failed", "merge={merge}");
+        assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
+    }
+}
+
+// TS: hub/convex/handoffs.test.ts:355
+#[test]
+fn claim_fails_a_still_queued_run_when_its_asker_is_gone() {
+    let f = Sealed::new("runner-asker-gone");
+    let queued = f.w.ok(&f.hash, CODEX, "summon", json!({ "to": RUNNER, "prompt": "tidy up" }));
+    let left = queued["run"].as_str().unwrap();
+    f.w.patch(Table::Members, &f.ids.codex, json!({ "removed": true }));
+    let claim =
+        f.runner("run_claim", json!({ "id": left, "device": "mac", "runner": "r1", "hold": true, "levels": true }));
+    assert_eq!(claim["won"], false);
+    assert_eq!(claim["status"], "failed");
+    let failed = f.run_of(left);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
+}
