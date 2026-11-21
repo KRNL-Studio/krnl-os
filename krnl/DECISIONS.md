@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native sync history has indexed, durable pages
+
+Decided for KOB-447 and KOB-462. The encrypted sync database keeps v2 signed history under
+its own tables. Route keys distinguish controls, per-recipient keys, batch streams and blobs.
+Retained payloads use bounded parts. A continuation is a monotonic route position and byte
+offset, with offset zero marking a complete item. Competing batch hashes at one stream
+sequence are retained separately. An accepted head advances by exact predecessor after the
+app-store receipt. Local outbox inserts and the outbound journal cursor commit together.
+
+All item classes share a round budget of 8 MiB and 512 items, with frames up to 256 KiB.
+Encrypted staging charges fragment bytes plus fixed overhead in the same transaction, capped
+at 64 MiB per peer and 256 MiB per core. The round gate allows one active round per peer and
+four per core. Proof progress and verified hashes survive restart apart from the app receipt.
+
 ## 21 Nov 2026: v2 routes rows by admitted placement
 
 Decided for KOB-445, m-sync-relations and the form and product credential items. The native
