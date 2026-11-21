@@ -9,6 +9,8 @@ const splitPrefix = 'p'.repeat(79);
 const splitLabel = `${splitPrefix}😀`;
 const splitName = `${'n'.repeat(119)}😀`;
 const deep = '['.repeat(300) + ']'.repeat(300);
+// A fixture time greater than the operations on both backends, so the saved value can be compared exactly.
+const snapshotAt = Number.MAX_SAFE_INTEGER - 1;
 const boundary = `{"id":"side-board","cards":[],"metadata":${'['.repeat(200)}0${']'.repeat(200)}}`;
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
@@ -43,8 +45,8 @@ export default [
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: splitName, archived: true })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
-  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: s.boardsAt })),
-  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: s.boardsAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: snapshotAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: snapshotAt })),
   q('boards:load', (s) => ({ boardId: s.boardsPlan })),
   // Older malformed snapshots are ignored before JSON validation.
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: -1 })),
