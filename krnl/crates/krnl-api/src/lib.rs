@@ -364,8 +364,8 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
-/// shell for every other path, as client-side routes.
+/// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
+/// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     if req.extensions().get::<FromNormalizedApiPath>().is_some() {
         return no_route();
@@ -381,9 +381,13 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
         && rel.split('/').all(|seg| !seg.starts_with('.'))
         && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
     let file = root.join(rel);
+    // TS: hub/vercel.json:25-26,54 and hub/server/vite.ts:72-83. Built assets and the released dev mode
+    // overlays never change, so they are cached for a year, and one that is missing is a 404: the app
+    // shell in its place would be cached as the script.
+    let pinned = rel.starts_with("assets/") || rel.starts_with("devmode/v/");
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
-        (file, rel.starts_with("assets/"))
-    } else if rel.starts_with("assets/") {
+        (file, pinned)
+    } else if pinned {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
     } else {
         (root.join("index.html"), false)
@@ -427,6 +431,34 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
 // A normalized API request gets the API's fallback when no route matches.
 #[derive(Clone)]
 struct FromNormalizedApiPath;
+
+// TS: hub/server/requestLog.ts:10-18. The caller's own id when it looks like one, else Vercel's, else
+// a new one. `Headers.get` joins a repeated header with ", ", which never looks like one.
+fn request_id_of(headers: &HeaderMap) -> String {
+    let good = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        let looks_like_one = (8..=100).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+        (values.next().is_none() && looks_like_one).then(|| value.to_owned())
+    };
+    good("x-request-id").or_else(|| good("x-vercel-id")).unwrap_or_else(storage::new_path)
+}
+
+// TS: hub/server/handler.ts:200-210. Every answer the handler gives names its request. The handler
+// is sent `/api/*` and `/.well-known/*` (hub/vercel.json, hub/server/vite.ts:24), so only those do.
+async fn request_id(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
+        return next.run(req).await;
+    }
+    let id = request_id_of(req.headers());
+    let mut res = next.run(req).await;
+    if let Ok(id) = HeaderValue::from_str(&id) {
+        res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
+    }
+    res
+}
 
 fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
@@ -525,6 +557,7 @@ pub fn router(app: Arc<App>) -> Router {
         .fallback_service(routes)
         .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
         .layer(middleware::from_fn_with_state(app, local_only))
+        .layer(middleware::from_fn(request_id))
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
@@ -644,6 +677,74 @@ mod tests {
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
+    }
+
+    /// The answer's head for a GET of `path` with `extra` header lines.
+    async fn head_of(served: &Served, path: &str, extra: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            served.port, served.app.token
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", served.port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split_once("\r\n\r\n").map(|(head, _)| head.to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    fn request_id_in(head: &str) -> Option<&str> {
+        head.lines().find_map(|line| line.strip_prefix("x-request-id: "))
+    }
+
+    // TS: hub/server/requestLog.ts:10-18, handler.ts:200-210.
+    #[tokio::test]
+    async fn an_api_answer_names_its_request() {
+        let app = served("routes-request-id").await;
+        // The caller's own id, when it looks like one.
+        let head = head_of(&app, "/api/health", "X-Request-Id: abc.DEF_12:3-4\r\n").await;
+        assert_eq!(request_id_in(&head), Some("abc.def_12:3-4"));
+        // Else Vercel's.
+        let head =
+            head_of(&app, "/api/health", "X-Request-Id: short\r\nX-Vercel-Id: bom1::abcd-1700000000000-1234\r\n").await;
+        assert_eq!(request_id_in(&head), Some("bom1::abcd-1700000000000-1234"));
+        // Else a new one: too short, a character outside the set, over 100, or sent twice.
+        let long = "a".repeat(101);
+        for extra in [
+            String::new(),
+            "X-Request-Id: 1234567\r\n".to_owned(),
+            "X-Request-Id: has a space in it\r\n".to_owned(),
+            format!("X-Request-Id: {long}\r\n"),
+            "X-Request-Id: abcdefgh1\r\nX-Request-Id: abcdefgh2\r\n".to_owned(),
+        ] {
+            let head = head_of(&app, "/api/health", &extra).await;
+            let id = request_id_in(&head).unwrap_or_else(|| panic!("no id for {extra:?}: {head}"));
+            assert_eq!(id.len(), 36, "{extra:?}");
+            assert_eq!(id.as_bytes()[14], b'4', "{extra:?}");
+        }
+        // A refusal names its request too, and so does a path under /.well-known.
+        assert!(request_id_in(&head_of(&app, "/api/no-such-route", "").await).is_some());
+        assert!(request_id_in(&head_of(&app, "/.well-known/oauth-authorization-server", "").await).is_some());
+        // The UI's own files are not the handler's, so they carry none.
+        assert_eq!(request_id_in(&head_of(&app, "/", "").await), None);
+        assert_eq!(request_id_in(&head_of(&app, "/assets/missing.js", "").await), None);
+    }
+
+    // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
+    #[tokio::test]
+    async fn a_missing_overlay_version_does_not_serve_the_app_shell() {
+        let ui = std::env::temp_dir().join(format!("krnl-overlay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        let mut app = app("missing-overlay");
+        app.ui = Some(ui.clone());
+        let req = Request::builder().uri("/devmode/v/missing/overlay.js").body(Body::empty()).unwrap();
+        let response = static_ui(State(Arc::new(app)), req).await;
+        std::fs::remove_dir_all(ui).unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"Not found");
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.
