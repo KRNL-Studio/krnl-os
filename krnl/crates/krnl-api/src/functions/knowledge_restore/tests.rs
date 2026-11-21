@@ -558,6 +558,41 @@ fn final_commit_rechecks_scope_versions_and_rolls_back_after_content_and_move() 
     assert_eq!(f.read(id)["markdown"], "Concurrent edit\n");
 }
 
+// TS: hub/convex/knowledgeRestore.test.ts:271
+#[test]
+fn archive_replacement_rolls_back_when_metadata_changes_during_preparation() {
+    let f = RestoreWorld::new("restore-metadata");
+    let target = f.copy(json!({ "_id": "old", "title": "Live", "markdown": "Before" }));
+    let id = target["documentId"].as_str().unwrap().to_owned();
+    let before = f.read(&json!(id));
+    let request = json!({
+        "document": { "_id": id, "title": "Archive", "markdown": "Restored body", "tags": ["archive"] },
+        "mode": "update", "phase": "content", "expectedRevision": before["revision"],
+    });
+    let edited_id = id.clone();
+    BEFORE_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |ctx| {
+            ctx.write(|w| {
+                w.patch(Table::Docs, &edited_id, fields(json!({ "tags": ["live"], "metadataVersion": 1 })))?;
+                Ok(())
+            })
+            .unwrap();
+        }));
+    });
+    error(
+        f.restore(request.clone()),
+        "conflict",
+        "These details changed since you opened them; review the current details before saving",
+    );
+    let edited = f.read(&json!(id));
+    assert_eq!(edited["revision"], before["revision"]);
+    assert_eq!(edited["doc"]["tags"], json!(["live"]));
+    f.restore(request).unwrap();
+    let restored = f.read(&json!(id));
+    assert_eq!(restored["doc"]["metadataVersion"], 2);
+    assert_eq!(restored["doc"]["tags"], json!(["archive"]));
+}
+
 #[test]
 fn parent_mapping_scope_cycle_and_missing_target_refusals() {
     let f = RestoreWorld::new("restore-hierarchy");
