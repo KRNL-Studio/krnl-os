@@ -35,6 +35,20 @@ const LOCAL_CONFIRM = localProfile.trim();
 /** Signing in again comes back to Settings with this, and the dialog opens again. */
 const REOPEN = 'confirm';
 
+function systemAuthError(e: unknown): string {
+  if (e instanceof ConvexError) {
+    const code = (e.data as { code?: string })?.code;
+    if (code === 'linux_policy_missing') {
+      return 'Linux deletion needs the KRNL OS polkit policy. Install the .deb, or ask an administrator to install the policy from your verified AppImage in /usr/share/polkit-1/actions/.';
+    }
+    if (code === 'linux_auth_session_unavailable') {
+      return 'System authentication is unavailable in this Linux session. Open KRNL OS in an active desktop session with a polkit authentication agent, then try again.';
+    }
+    return errorText(e);
+  }
+  return e instanceof Error ? e.message : errorText(e);
+}
+
 function Section({ title, desc, children }: { title: string; desc: ReactNode; children: ReactNode }) {
   return (
     <div className="mb-10">
@@ -239,7 +253,7 @@ function TypedConfirm({
         if (prompt.current !== controller) return;
         prompt.current = null;
         setPending(null);
-        setError({ text: e instanceof Error ? e.message : errorText(e), reauth: true });
+        setError({ text: systemAuthError(e), reauth: true });
         return;
       }
       if (prompt.current !== controller) return;
