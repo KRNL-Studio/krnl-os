@@ -1,7 +1,8 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
+import { restoredAttachmentMetadata } from './knowledgeRestore';
 import { blocksNode, documentBlocks } from './lib/document';
 import { recordUpload } from '../server/engine/runtime';
 import { setup, signIn } from '../tests/setup';
@@ -478,4 +479,75 @@ test('line terminators in managed URLs still require a destination mapping', asy
     })).rejects.toThrow(message);
     expect((await read(copied.documentId)).blocks).toEqual(before.blocks);
   }
+});
+
+
+test('Links checks the destination claim before reading any storage metadata', async () => {
+  const { t, create, workspaceId } = await world();
+  const target = await create('Target');
+  const storageId = await recordUpload({
+    path: 'unclaimed', store: 'postgres', key: 'unclaimed', workspaceId, owner: 'unused',
+    size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=',
+  });
+  const read = vi.fn(() => { throw new Error('unexpected storage read'); });
+  await t.run(async (ctx) => {
+    const db = { ...ctx.db, system: { ...ctx.db.system, get: read } };
+    const id = db.system.normalizeId('_storage', storageId);
+    expect(id).not.toBeNull();
+    await expect(restoredAttachmentMetadata({ ...ctx, db }, id, target, workspaceId)).rejects.toMatchObject({
+      data: { code: 'forbidden', message: 'Mapped attachment does not belong to the restored document' },
+    });
+  });
+  expect(read).not.toHaveBeenCalled();
+});
+
+test('Content replaces normalized storage and page destinations in the saved revision', async () => {
+  const { owner, read, restore } = await world();
+  const document = {
+    _id: 'copy',
+    title: 'Managed references',
+    markdown: '[Attachment](/api/%2e/storage/blob?%73torageId=sourceFile) [Page](/w/old/DoCs/sourceDoc) [Docs](/w/old/docs/)',
+  };
+  const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+  const live = await read(copied.documentId);
+  const revisions = await owner.query(api.docs.revisions, { docId: copied.documentId });
+  for (const payload of [live.blocks, revisions[0].blocks]) {
+    const saved = JSON.stringify(payload);
+    expect(saved).toContain('#attachment-unavailable');
+    expect(saved).toContain('#document-unavailable');
+    expect(saved).toContain('/w/old/docs/');
+    expect(saved).not.toMatch(/sourceFile|sourceDoc/);
+  }
+});
+
+test('Links resolves document mappings in the order of the saved blocks', async () => {
+  const { t, restore, create } = await world();
+  const inaccessible = await create('Inaccessible');
+  await t.run((ctx) => ctx.db.patch('docs', inaccessible, { archived: true }));
+  const document = {
+    _id: 'copy',
+    title: 'Link order',
+    markdown: '[First](atlas://doc/first) [Second](atlas://doc/second)',
+  };
+  const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+  await expect(restore({
+    document,
+    mode: 'copy',
+    phase: 'links',
+    expectedRevision: copied.revision,
+    idMap: { copy: copied.documentId, first: inaccessible },
+    ...scope,
+  })).rejects.toMatchObject({ data: { code: 'not_found', message: 'No such restore document' } });
+});
+
+test('Links can resolve an archived page copied from the same archive', async () => {
+  const { read, restore } = await world();
+  const first = { _id: 'first', workspaceId: 'old', title: 'Archived page', markdown: 'First', archived: true };
+  const second = { _id: 'second', workspaceId: 'old', title: 'Linking page', markdown: '[First](atlas://doc/first)' };
+  const a = await restore({ document: first, mode: 'copy', phase: 'content', ...scope });
+  const b = await restore({ document: second, mode: 'copy', phase: 'content', ...scope });
+  const idMap = { first: a.documentId, second: b.documentId };
+  await restore({ document: first, mode: 'copy', phase: 'links', expectedRevision: a.revision, idMap, ...scope });
+  await restore({ document: second, mode: 'copy', phase: 'links', expectedRevision: b.revision, idMap, ...scope });
+  expect((await read(b.documentId)).markdown).toContain(a.documentId);
 });

@@ -136,10 +136,12 @@ function archive(a: RestoreArgs): ArchiveDocument {
   return d;
 }
 
-async function visibleDoc(ctx: MutationCtx, me: Doc<'members'>, ref: string, edit = false) {
+async function visibleDoc(ctx: MutationCtx, me: Doc<'members'>, ref: string, edit = false, archivedFrom?: { id: string; workspaceId?: string }) {
   const id = ctx.db.normalizeId('docs', ref);
   const doc = id && (await ctx.db.get('docs', id));
-  if (!doc || doc.archived || doc.workspaceId !== me.workspaceId) fail('not_found', 'No such restore document');
+  const copied = archivedFrom && doc && doc.restoreProvenance?.documentId === archivedFrom.id &&
+    doc.restoreProvenance?.workspaceId === archivedFrom.workspaceId;
+  if (!doc || (doc.archived && !copied) || doc.workspaceId !== me.workspaceId) fail('not_found', 'No such restore document');
   const ac = access(ctx, me);
   if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, edit ? 'edit' : 'view'))
     fail('not_found', 'No such restore document');
@@ -247,20 +249,56 @@ function managedUrl(value: string): ManagedUrl | undefined {
   const suffix = end === -1 ? '' : value.slice(end);
   if (path.startsWith('atlas://doc/')) return { kind: 'doc', id: oldId(path.slice(12)), suffix, atlas: true };
   if (path.startsWith('atlas://file/')) return { kind: 'file', id: oldId(path.slice(13)) };
-  const absolute = /^(?:([a-z][a-z0-9+.-]*):)?\/\/[^/]*/i.exec(path);
+  const normalized = path.replace(/\\/g, '/').replace(/[\t\r\n]/g, '');
+  const absolute = /^(?:([a-z][a-z0-9+.-]*):)?\/\/+[^/]*/i.exec(normalized);
   if (absolute?.[1] && !/^https?$/i.test(absolute[1])) return undefined;
-  const local = absolute ? path.slice(absolute[0].length) : path;
-  if (local.startsWith('/api/storage/') || local.startsWith('api/storage/')) {
+  const raw = (absolute ? normalized.slice(absolute[0].length) : normalized).replace(/^\/+/, '');
+  const parts: Array<{ raw: string; name: string }> = [];
+  for (const part of raw.split('/')) {
+    let name = part;
+    try {
+      name = decodeURIComponent(part);
+    } catch {
+      // Unrelated routes keep their original destination.
+    }
+    if (name === '..') parts.pop();
+    else if (name !== '.') parts.push({ raw: part, name: name.toLowerCase() });
+  }
+  const at = (i: number, word: string) => parts[i]?.name === word;
+  if (at(0, 'api') && at(1, 'storage') && parts.length >= 3) {
     const query = suffix.startsWith('?') ? suffix.slice(1).split('#', 1)[0] : '';
     for (const pair of query.split('&')) {
       const equal = pair.indexOf('=');
       if (equal >= 0 && decoded(pair.slice(0, equal), true) === 'storageId')
         return { kind: 'file', id: oldId(pair.slice(equal + 1), true) };
     }
-    return fail('bad_request', 'Invalid managed reference URL');
+    fail('bad_request', 'Invalid managed reference URL');
   }
-  const doc = /^\/(?:w\/[^/]+\/(?:p\/[^/]+\/)?)?docs\/([^/?#]+)$/.exec(local);
-  return doc ? { kind: 'doc', id: oldId(doc[1]), suffix, atlas: false } : undefined;
+  const docs = at(0, 'docs') ? 0 : at(0, 'w') && at(2, 'docs') ? 2
+    : at(0, 'w') && at(2, 'p') && at(4, 'docs') ? 4 : -1;
+  const id = docs >= 0 && parts[docs + 1]?.raw;
+  return id && parts.slice(docs + 2).every((part) => !part.raw)
+    ? { kind: 'doc', id: oldId(id), suffix, atlas: false }
+    : undefined;
+}
+
+export async function restoredAttachmentMetadata(
+  ctx: MutationCtx,
+  storageId: Id<'_storage'> | null,
+  target: Id<'docs'>,
+  workspaceId: Id<'workspaces'>,
+) {
+  const claims = storageId && (await claimsOf(ctx, storageId));
+  const claim = claims && claims.docMedia[0];
+  if (
+    !storageId || !claims || claims.count !== 1 || !claim ||
+    claim.removedAt !== undefined || claim.docId !== target || claim.workspaceId !== workspaceId
+  )
+    fail('forbidden', 'Mapped attachment does not belong to the restored document');
+  const meta = await ctx.db.system.get('_storage', storageId);
+  if (!meta || !('workspaceId' in meta) || meta.workspaceId !== workspaceId)
+    fail('forbidden', 'Mapped attachment does not belong to the restored document');
+  return { meta, storageId };
 }
 
 async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typeof state>>, blocks: unknown[]) {
@@ -269,7 +307,7 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
   const mappedDoc = async (old: string) => {
     if (docs.has(old)) return docs.get(old)!;
     const ref = own(a.idMap, old) ?? fail('bad_request', `Missing document mapping for ${old}`);
-    const doc = await visibleDoc(ctx, s.me, ref);
+    const doc = await visibleDoc(ctx, s.me, ref, false, { id: old, workspaceId: s.d.workspaceId });
     docs.set(old, doc);
     return doc;
   };
@@ -278,22 +316,8 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
   const mappedFile = async (old: string) => {
     if (files.has(old)) return files.get(old)!;
     const mapping = own(a.storageMap, old) ?? fail('bad_request', `Missing attachment mapping for ${old}`);
-    const storageId = ctx.db.system.normalizeId('_storage', mapping.storageId);
-    const claims = storageId && (await claimsOf(ctx, storageId));
-    const claim = claims && claims.docMedia[0];
-    const meta = storageId && (await ctx.db.system.get('_storage', storageId));
-    if (
-      !claims ||
-      claims.count !== 1 ||
-      !claim ||
-      claim.removedAt !== undefined ||
-      claim.docId !== target._id ||
-      claim.workspaceId !== s.me.workspaceId ||
-      !meta ||
-      !('workspaceId' in meta) ||
-      meta.workspaceId !== s.me.workspaceId
-    )
-      fail('forbidden', 'Mapped attachment does not belong to the restored document');
+    const normalized = ctx.db.system.normalizeId('_storage', mapping.storageId);
+    const { meta, storageId } = await restoredAttachmentMetadata(ctx, normalized, target._id, s.me.workspaceId);
     const digest = attachmentDigest(meta.sha256);
     if (!digest) fail('bad_request', 'Mapped attachment checksum is unavailable');
     const archived = s.d.attachments?.find((f) => f.storageId === old);
@@ -472,9 +496,14 @@ async function mapBlocks(
   url: (value: string) => Promise<string>,
   storageId: (value: string) => Promise<string | undefined>,
 ) {
-  // Visit only BlockNote link destinations and media props, including nested/table content.
+  // Visit BlockNote destinations in order so an inaccessible mapping takes priority.
+  const each = async (values: unknown[], visit: (value: unknown) => Promise<unknown>) => {
+    const mapped: unknown[] = [];
+    for (const value of values) mapped.push(await visit(value));
+    return mapped;
+  };
   const inline = async (value: unknown): Promise<unknown> => {
-    if (Array.isArray(value)) return Promise.all(value.map(inline));
+    if (Array.isArray(value)) return each(value, inline);
     if (!value || typeof value !== 'object') return value;
     const node = value as Record<string, unknown>;
     const copy = { ...node };
@@ -487,7 +516,7 @@ async function mapBlocks(
     const node = value as Record<string, unknown>;
     const copy = { ...node };
     if (node.content !== undefined) copy.content = await inline(node.content);
-    if (Array.isArray(node.children)) copy.children = await Promise.all(node.children.map(block));
+    if (Array.isArray(node.children)) copy.children = await each(node.children, block);
     if (mediaTypes.has(String(node.type)) && node.props && typeof node.props === 'object') {
       const props = { ...(node.props as Record<string, unknown>) };
       if (typeof props.url === 'string') props.url = await url(props.url);
@@ -502,5 +531,5 @@ async function mapBlocks(
     }
     return copy;
   };
-  return Promise.all(blocks.map(block));
+  return each(blocks, block);
 }

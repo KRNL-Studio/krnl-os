@@ -205,9 +205,27 @@ fn archive(a: &RestoreArgs) -> AppResult<&Value> {
 }
 // TS: hub/convex/knowledgeRestore.ts:139 visibleDoc
 fn visible_doc(ctx: &Ctx, r: &Read, me: &Doc, reference: &str, edit: bool) -> AppResult<Doc> {
+    visible_restore_doc(ctx, r, me, reference, edit, None)
+}
+
+fn visible_restore_doc(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    reference: &str,
+    edit: bool,
+    archived_from: Option<(&str, Option<&Value>)>,
+) -> AppResult<Doc> {
     let doc = if is_id_of(reference, Table::Docs) { r.get(Table::Docs, reference)? } else { None };
     let doc = doc
-        .filter(|d| !truthy(d.get("archived")) && d.get("workspaceId") == me.get("workspaceId"))
+        .filter(|d| {
+            let provenance = d.get("restoreProvenance");
+            let copied = archived_from.is_some_and(|(id, workspace)| {
+                provenance.and_then(|p| text(p, "documentId")) == Some(id)
+                    && provenance.and_then(|p| p.get("workspaceId")) == workspace
+            });
+            (!truthy(d.get("archived")) || copied) && d.get("workspaceId") == me.get("workspaceId")
+        })
         .ok_or_else(|| AppError::app("not_found", "No such restore document"))?;
     let ac = access(ctx, r, me);
     if ac.at(&ac.doc_place(&doc, None)?)?.docs < if edit { Level::Edit } else { Level::View } {
@@ -225,7 +243,7 @@ struct State {
 fn doc_id(doc: Option<&Doc>) -> Option<&str> {
     doc.map(|d| str_of(d, "_id"))
 }
-// TS: hub/convex/knowledgeRestore.ts:150 state
+// TS: hub/convex/knowledgeRestore.ts:152 state
 fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
     let d = archive(a)?;
     if a.mcp_token_hash.is_some()
@@ -325,12 +343,12 @@ fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
     }
     Ok(State { me, target, parent, project, folder })
 }
-// TS: hub/convex/knowledgeRestore.ts:212 authorize (internalMutation)
+// TS: hub/convex/knowledgeRestore.ts:214 authorize (internalMutation)
 fn authorize(ctx: &Ctx, w: &Write, value: Value) -> AppResult<Value> {
     state(ctx, w, &args(value)?)?;
     Ok(Value::Null)
 }
-// TS: hub/convex/knowledgeRestore.ts:221 attachmentDigest.
+// TS: hub/convex/knowledgeRestore.ts:223 attachmentDigest.
 fn attachment_digest(value: &str) -> Option<[u8; 32]> {
     let bytes = if value.len() == 64 { hex::decode(value).ok()? } else { STANDARD.decode(value).ok()? };
     bytes.try_into().ok()
@@ -368,7 +386,7 @@ fn verify_attachment(w: &Write, meta: &Doc, digest: [u8; 32]) -> AppResult<()> {
     Ok(())
 }
 
-// TS: hub/convex/knowledgeRestore.ts:244 managedUrl.
+// TS: hub/convex/knowledgeRestore.ts:246 managedUrl.
 fn managed_url(value: &str) -> AppResult<Option<ManagedUrl<'_>>> {
     parse_url(value).map_err(|e| bad(e.to_string()))
 }
@@ -388,7 +406,14 @@ impl Remap<'_, '_> {
             return Ok(doc.clone());
         }
         let reference = own(&self.a.id_map, old).ok_or_else(|| bad(format!("Missing document mapping for {old}")))?;
-        let doc = visible_doc(self.ctx, self.w, &self.state.me, reference, false)?;
+        let doc = visible_restore_doc(
+            self.ctx,
+            self.w,
+            &self.state.me,
+            reference,
+            false,
+            Some((old, self.a.document.get("workspaceId"))),
+        )?;
         self.docs.insert(old.into(), doc.clone());
         Ok(doc)
     }
@@ -504,7 +529,7 @@ impl BlockReferences for Remap<'_, '_> {
 
 struct Placeholders<'a>(HashSet<&'a str>);
 
-// TS: hub/convex/knowledgeRestore.ts:460 contentPlaceholder.
+// TS: hub/convex/knowledgeRestore.ts:484 contentPlaceholder.
 impl BlockReferences for Placeholders<'_> {
     fn url(&mut self, value: &str) -> AppResult<String> {
         if self.0.contains(value) {
@@ -523,7 +548,7 @@ impl BlockReferences for Placeholders<'_> {
     }
 }
 
-// TS: hub/convex/knowledgeRestore.ts:470 mapBlocks.
+// TS: hub/convex/knowledgeRestore.ts:494 mapBlocks.
 fn map_inline(references: &mut impl BlockReferences, value: &mut Value) -> AppResult<()> {
     if let Some(items) = value.as_array_mut() {
         for item in items {
@@ -573,7 +598,7 @@ fn map_block(references: &mut impl BlockReferences, value: &mut Value) -> AppRes
     }
     Ok(())
 }
-// TS: hub/convex/knowledgeRestore.ts:266 remap
+// TS: hub/convex/knowledgeRestore.ts:304 remap
 fn remap(
     ctx: &Ctx,
     w: &Write,
@@ -609,7 +634,7 @@ fn remap(
     }
     Ok((blocks, successor, source_url))
 }
-// TS: hub/convex/knowledgeRestore.ts:356 commit (internalMutation)
+// TS: hub/convex/knowledgeRestore.ts:380 commit (internalMutation)
 fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
     let content = value
         .as_object_mut()
@@ -724,7 +749,7 @@ fn guards(value: &mut Value, a: &RestoreArgs) {
 type CommitHook = Box<dyn FnOnce(&ActionCtx)>;
 #[cfg(test)]
 thread_local! { static BEFORE_COMMIT: std::cell::RefCell<Option<CommitHook>> = const { std::cell::RefCell::new(None) }; }
-// TS: hub/convex/knowledgeRestore.ts:446 call (internalAction)
+// TS: hub/convex/knowledgeRestore.ts:470 call (internalAction)
 pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     let a: RestoreArgs = args(value.clone())?;
     let d = archive(&a)?;

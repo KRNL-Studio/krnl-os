@@ -76,7 +76,7 @@ fn unchanged(f: &RestoreWorld, id: &Value, before: &Value) {
     assert_eq!(f.read(id), *before);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:30 copy parent-first rich drafts
+// TS: hub/convex/knowledgeRestore.test.ts:31 copy parent-first rich drafts
 #[test]
 fn copy_parent_first_rich_drafts() {
     let f = RestoreWorld::new("restore-copy");
@@ -119,7 +119,7 @@ fn copy_parent_first_rich_drafts() {
     error(f.restore(json!({ "document": { "_id": "orphan", "title": "Orphan", "parentId": "missingParent", "markdown": "Missing parent" }, "mode": "copy", "phase": "content" })), "not_found", "No such restore document");
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:114 links, paths, parent, successor, text and block IDs
+// TS: hub/convex/knowledgeRestore.test.ts:115 links, paths, parent, successor, text and block IDs
 #[test]
 fn links_remap_paths_parent_successor_and_preserve_text_and_ids() {
     let f = RestoreWorld::new("restore-links");
@@ -155,7 +155,7 @@ fn links_remap_paths_parent_successor_and_preserve_text_and_ids() {
     assert!(details["links"].as_array().unwrap().iter().any(|link| link["_id"] == next["documentId"]));
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:183 missing mappings and stale links leave content/hierarchy
+// TS: hub/convex/knowledgeRestore.test.ts:184 missing mappings and stale links leave content/hierarchy
 #[test]
 fn missing_mappings_and_stale_links_leave_content_and_hierarchy() {
     let f = RestoreWorld::new("restore-missing");
@@ -175,7 +175,7 @@ fn missing_mappings_and_stale_links_leave_content_and_hierarchy() {
     assert_eq!(after["revision"], edited["revision"]);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:228 current guards, scope and final revocation
+// TS: hub/convex/knowledgeRestore.test.ts:229 current guards, scope and final revocation
 #[test]
 fn update_requires_current_guard_selected_scope_and_final_key_recheck() {
     let f = RestoreWorld::new("restore-revoke");
@@ -202,7 +202,7 @@ fn update_requires_current_guard_selected_scope_and_final_key_recheck() {
     unchanged(&f, &id, &before);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:271 guarded update clears approvals and baselines
+// TS: hub/convex/knowledgeRestore.test.ts:272 guarded update clears approvals and baselines
 #[test]
 fn guarded_update_clears_approvals_and_source_baselines() {
     let f = RestoreWorld::new("restore-update");
@@ -232,7 +232,7 @@ fn guarded_update_clears_approvals_and_source_baselines() {
     unchanged(&f, &id, &current);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:333 OAuth and other-current-workspace refusals
+// TS: hub/convex/knowledgeRestore.test.ts:334 OAuth and other-current-workspace refusals
 #[test]
 fn refuses_oauth_and_another_current_workspace() {
     let f = RestoreWorld::new("restore-foreign");
@@ -248,7 +248,7 @@ fn refuses_oauth_and_another_current_workspace() {
     unchanged(&f, &id, &before);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:355 exclusive attachment ownership and object URL.
+// TS: hub/convex/knowledgeRestore.test.ts:356 exclusive attachment ownership and object URL.
 // Existing exportPage supplies the final archived/attachment assertions too.
 #[test]
 fn attachments_require_exclusive_ownership_metadata_and_object_url() {
@@ -486,7 +486,7 @@ fn exact_internal_validators_and_rpc_visibility() {
     let mut missing = base;
     missing.as_object_mut().unwrap().remove("document");
     assert!(matches!(args::<RestoreArgs>(missing), Err(AppError::BadArgs(_))));
-    // Internal functions that knowledgeTransport.call runs directly (knowledgeRestore.ts:451, :456;
+    // Internal functions that knowledgeTransport.call runs directly (knowledgeRestore.ts:475, :456;
     // knowledgeTransport.ts:296): nothing schedules them, so they are no scheduler job either.
     for (name, kind) in [("authorize", "mutation"), ("commit", "mutation"), ("call", "action")] {
         let path = format!("knowledgeRestore:{name}");
@@ -509,7 +509,7 @@ fn authorization_precedes_preparation_and_remains_its_own_transaction() {
     error(f.restore(a), "unauthorized", "That key is not valid");
 }
 
-// knowledgeRestore.ts:190: a copy into a place where the device can only view pages is refused at the
+// knowledgeRestore.ts:192: a copy into a place where the device can only view pages is refused at the
 // destination, before any page is made.
 #[test]
 fn copy_needs_edit_access_at_the_restore_destination() {
@@ -524,7 +524,7 @@ fn copy_needs_edit_access_at_the_restore_destination() {
     assert!(f.w.first(Table::Docs, &[("title", json!("Viewed only"))]).is_none());
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:461. Line terminators in a query or fragment do not hide a
+// TS: hub/convex/knowledgeRestore.test.ts:462. Line terminators in a query or fragment do not hide a
 // managed destination from the restore checks.
 #[test]
 fn managed_links_with_line_terminators_in_their_suffix_still_require_mappings() {
@@ -656,7 +656,7 @@ fn content_attachment_placeholder(markdown: bool) {
             "name":"source.png","size":3,"contentType":"image/png"
         }),
     );
-    let original = format!("atlas://file/%{:02X}{}", source_id.as_bytes()[0], &source_id[1..]);
+    let original = format!("/api/%2e/storage/blob?%73torageId=%{:02X}{}", source_id.as_bytes()[0], &source_id[1..]);
     let mut document = json!({
         "_id":source,"title":"Restored attachment",
         "attachments":[{"storageId":source_id,"size":3,"contentType":"image/png","sha256":storage::digest(b"abc")}]
@@ -683,7 +683,7 @@ fn content_attachment_placeholder(markdown: bool) {
     unchanged(&f, id, &before);
 }
 
-// TS: hub/convex/knowledgeRestore.test.ts:428 content and revision placeholders, with a native profile restart.
+// TS: hub/convex/knowledgeRestore.test.ts:429 content and revision placeholders, with a native profile restart.
 #[test]
 fn content_blocks_and_revisions_keep_placeholders_after_source_detach_and_restart() {
     content_attachment_placeholder(false);
@@ -692,4 +692,55 @@ fn content_blocks_and_revisions_keep_placeholders_after_source_detach_and_restar
 #[test]
 fn content_markdown_and_revisions_keep_placeholders_after_source_detach_and_restart() {
     content_attachment_placeholder(true);
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts:506 managed URLs are replaced in the committed revision.
+#[test]
+fn normalized_docs_index_survives_and_managed_page_links_are_inert() {
+    let f = RestoreWorld::new("restore-normalized-routes");
+    let copied = f.copy(json!({"_id":"source","title":"Routes",
+        "markdown":"[Index](/w/old/docs/) [Page](/w/old/DoCs/sourcePage)"}));
+    let live = f.read(&copied["documentId"]);
+    let history = f.w.ui("docs:revisions", json!({"docId":copied["documentId"]}));
+    for value in [live, history] {
+        let saved = value.to_string();
+        assert!(saved.contains("/w/old/docs/"), "{saved}");
+        assert!(saved.contains("#document-unavailable"), "{saved}");
+        assert!(!saved.contains("sourcePage"));
+    }
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts:545 archived mappings keep their archive provenance.
+#[test]
+fn a_copy_can_link_to_a_page_archived_by_the_same_restore() {
+    let f = RestoreWorld::new("restore-archived-mapping");
+    let first = json!({"_id":"first","workspaceId":"old","title":"First","markdown":"First","archived":true});
+    let second = json!({"_id":"second","workspaceId":"old","title":"Second","markdown":"[First](atlas://doc/first)"});
+    let a = f.copy(first.clone());
+    let b = f.copy(second.clone());
+    let map = json!({"first":a["documentId"],"second":b["documentId"]});
+    for (doc, created) in [(first, a.clone()), (second, b.clone())] {
+        f.restore(json!({"document":doc,"mode":"copy","phase":"links","expectedRevision":created["revision"],
+            "idMap":map}))
+            .unwrap();
+    }
+    assert!(f.read(&b["documentId"])["markdown"].as_str().unwrap().contains(a["documentId"].as_str().unwrap()));
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts:525 mapping errors follow document order.
+#[test]
+fn inaccessible_mapping_precedes_a_later_missing_mapping() {
+    let f = RestoreWorld::new("restore-mapping-order");
+    let inaccessible = f.create("Inaccessible");
+    f.patch(Table::Docs, &inaccessible, json!({"archived":true}));
+    let doc = json!({"_id":"copy","title":"Link order",
+        "markdown":"[First](atlas://doc/first) [Second](atlas://doc/second)"});
+    let copy = f.copy(doc.clone());
+    error(
+        f.restore(json!({"document":doc,"mode":"copy","phase":"links",
+        "expectedRevision":copy["revision"],
+        "idMap":{"copy":copy["documentId"],"first":inaccessible}})),
+        "not_found",
+        "No such restore document",
+    );
 }

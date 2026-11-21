@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: restore normalizes managed destinations before mapping
+
+Decided for KOB-437 after review. Both restore implementations normalize route names
+and dot segments before writing placeholders or resolving claims. The Links walk keeps
+document order. A mapped archived target can be resolved with ordinary Docs access when
+its recorded provenance names the archive page and workspace being mapped.
+
 ## 21 Nov 2026: credential migration follows the local reader
 
 Decided for m-sync-link-credential after review. A readable legacy Docs credential is
