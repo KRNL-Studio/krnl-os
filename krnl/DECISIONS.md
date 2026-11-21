@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: verified onboarding can resume enrollment and adopt an exact import
+
+Decided for KOB-446 and KOB-510. The encrypted onboarding journal retains the verified signed
+enrollment entries until the complete graph is durable. Restart can finish it without the
+original join, pairing or recovery session. The baseline manifest must match the signed
+workspace row, full import origin and manifest digest before pages are installed.
+
+A verified local import may adopt signed imported rows whose full normalized local snapshot
+matches. The onboarding transaction replaces the matching materialized copy through the
+baseline reducer and installs signed rows that are absent locally, retaining legacy audit
+history. Divergence refuses the page and preserves the local app rows.
+
 ## 21 Nov 2026: retired authorities transfer receipts before successor activation
 
 Decided for KOB-385. The first authority may activate from its signed pin. Every later
