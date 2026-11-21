@@ -327,6 +327,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             }));
         }
     };
+    app.scheduler.wrote(&writes);
     // Open windows hear of what the agent changed, as they hear of a person's changes.
     match app.store.read(|r| app.topics.deps(r, &writes, None)) {
         Ok(topics) => app.hub.changed(&topics),

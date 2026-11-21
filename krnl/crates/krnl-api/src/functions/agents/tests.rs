@@ -363,6 +363,22 @@ fn an_agent_cannot_move_devices_while_a_run_it_has_is_still_held_on_the_old_one(
     assert_ne!(agent["keyId"], json!(m.key_id));
 }
 
+// TS: hub/convex/agents.test.ts:257 (a moved queued run follows the new device).
+#[test]
+fn revoking_a_key_ends_only_the_runs_waiting_for_its_current_device() {
+    let m = mac();
+    let desktop = m.elsewhere();
+    let desk_key = m.doc(Table::Members, &desktop)["agent"]["keyId"].clone();
+    let run = m.run(&m.scout, json!({ "requestedBy": m.s.owner, "deviceKeyId": m.key_id }));
+    m.ui("agents:updateAgent", json!({ "memberId": m.scout, "hostId": desktop }));
+    m.ui("keys:revoke", json!({ "keyId": m.key_id }));
+    assert_eq!(m.doc(Table::Runs, &run)["status"], "queued");
+    m.ui("keys:revoke", json!({ "keyId": desk_key }));
+    let failed = m.doc(Table::Runs, &run);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["tail"], "Not started: its device was disconnected.");
+}
+
 // TS: agents.test.ts:32, without the run (T4's runs:start, runner_poll and run_claim): a named
 // agent keeps the instructions it was made with, cannot be a device agent itself, and answers on
 // its device's key under its own name.

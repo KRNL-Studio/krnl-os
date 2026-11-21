@@ -281,11 +281,12 @@ export async function failQueued(ctx: MutationCtx, run: Doc<'runs'>, why: string
   await tellLeft(ctx, run);
 }
 
-/** Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone quiet. */
+/** The current device a queued run waits for. The last authorised key still records whose policy the run passed. */
 async function deviceGone(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
-  const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
-  if (!key || key.revoked) return DISCONNECTED;
   const agent = await ctx.db.get('members', run.agentId);
+  const keyId = agent?.agent?.keyId ?? run.deviceKeyId;
+  const key = keyId ? await ctx.db.get('apiKeys', keyId) : null;
+  if (!key || key.revoked) return DISCONNECTED;
   const status = agent ? await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent.agent?.hostId ?? agent._id)).unique() : null;
   if (!status?.runner || now - status.lastSeen > QUEUE_CHECK_MS) return SILENT;
   return null;
@@ -293,15 +294,15 @@ async function deviceGone(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
 
 /** A queued run's check on its device: ended if the device is gone or its time is up, otherwise checked again later. */
 export const checkQueued = internalMutation({
-  args: { runId: v.id('runs') },
+  args: { runId: v.id('runs'), requeuedAt: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { runId }) => {
+  handler: async (ctx, { runId, requeuedAt }) => {
     const run = await ctx.db.get('runs', runId);
-    if (!run || run.status !== 'queued') return null;
+    if (!run || run.status !== 'queued' || run.requeuedAt !== requeuedAt) return null;
     const now = Date.now();
     const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
     if (why) await failQueued(ctx, run, why);
-    else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, { runId });
+    else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, { runId, requeuedAt });
     return null;
   },
 });

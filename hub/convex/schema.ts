@@ -1331,6 +1331,7 @@ export default defineSchema({
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
     deviceKeyId: v.optional(v.id('apiKeys')),
+    requeuedAt: v.optional(v.number()), // identifies the queue check for a claim that was never started
     prompt: v.string(), // the request: what was asked, and where; handed to the agent fenced as data (runs.ts promptFor)
     // The fixed words in front of the request: who the agent is, who asked, how to report. Absent on runs queued
     // before requests were fenced, whose prompt starts with them.

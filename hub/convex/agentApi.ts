@@ -9,6 +9,7 @@
  */
 import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
+import { internal } from './_generated/api';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
@@ -38,7 +39,7 @@ import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX
 import { mintUploadUrl } from '../server/engine/runtime';
 import { archiveChannel, createChannel, updateChannel } from './channels';
 import { channelWithin, createFolder, fileItem, fileManyFor, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
-import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, summon, TAIL_MAX } from './runs';
+import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, QUEUE_CHECK_MS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
@@ -1133,9 +1134,10 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
         await ctx.db.patch('runs', run._id, { endedAt: now, releasedAt: now, heldOn: undefined, unstarted: undefined, tail: 'Cancelled before its runner started it.' });
       } else {
         await ctx.db.patch('runs', run._id, {
-          status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, deviceKeyId: undefined,
+          status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, requeuedAt: now,
           heldOn: undefined, foreignHold: undefined, unstarted: undefined, tokenHash: undefined, releaseHash: undefined, claimNonceHash: undefined, releasedAt: undefined,
         });
+        await ctx.scheduler.runAfter(Math.max(0, Math.min(QUEUE_CHECK_MS, run.expiresAt - now)), internal.runs.checkQueued, { runId: run._id, requeuedAt: now });
       }
     }
   }

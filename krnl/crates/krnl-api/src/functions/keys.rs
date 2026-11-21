@@ -535,18 +535,49 @@ pub(crate) fn disconnect_key(ctx: &Ctx, w: &Write, key: &Doc) -> AppResult<()> {
         w.patch(Table::ApiKeys, id, fields(json!({ "revoked": true })))?;
     }
     // Oldest first, as TS: tell_left's follow-up for a batch depends on which run ends first.
-    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", id).eq("status", "queued");
-    // Each batch ends every run in it, so the next read no longer finds them.
+    let index = Index::get(Table::Runs, "by_deviceKeyId_and_status")?;
+    let queued = index.eq("deviceKeyId", id).eq("status", "queued");
+    let mut after = None;
     loop {
-        let waiting = w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
+        let waiting =
+            w.walk(&queued, Order::Asc, after.as_ref())?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
         if waiting.is_empty() {
-            return Ok(());
+            break;
         }
+        after = waiting.last().map(|run| index.cursor(run.get()));
         // TS: keys.ts:242
         for run in &waiting {
-            fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            let agent = w.get(Table::Members, str_of(run.get(), "agentId"))?;
+            let key_id = agent
+                .as_ref()
+                .and_then(|a| a.get("agent"))
+                .and_then(|a| a.get("keyId"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            if key_id == id {
+                fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            }
         }
     }
+    // TS: hub/convex/keys.ts:234 (disconnectKey): moved agents and old requeues can name another key or none.
+    let workspace = str_of(key, "workspaceId");
+    let agents = key_agents(w, id, workspace)?.visible_take(&deciding_in(workspace), &in_workspace, usize::MAX);
+    for agent in agents {
+        let queued = Index::get(Table::Runs, "by_agentId_and_status")?
+            .eq("agentId", str_of(agent.get(), "_id"))
+            .eq("status", "queued");
+        loop {
+            let waiting =
+                w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
+            if waiting.is_empty() {
+                break;
+            }
+            for run in waiting {
+                fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /* ------------------------------------------------------------------ bearer tokens */

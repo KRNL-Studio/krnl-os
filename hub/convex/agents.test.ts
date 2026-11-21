@@ -254,6 +254,16 @@ test('a queued run moved to another device starts only under that device policy 
   expect(await t.run((ctx) => ctx.db.get('runs', allowed))).toMatchObject({ status: 'running', deviceKeyId: keyOf('Desktop') });
 });
 
+test('a moved queued run follows the new device when keys are revoked', async () => {
+  const { t, owner, priya, scout, keyOf, desktopHost } = await movable();
+  const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  await owner.mutation(api.keys.revoke, { keyId: keyOf('MacBook') });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'queued' });
+  await owner.mutation(api.keys.revoke, { keyId: keyOf('Desktop') });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'failed', tail: 'Not started: its device was disconnected.' });
+});
+
 test('an agent cannot move devices while a run it has is still held on the old one (AG-9)', async () => {
   const { owner, as, scout, desktopHost } = await movable();
   const runId = await owner.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
@@ -346,8 +356,24 @@ test('a claim the runner never reported on goes back to the queue after 30 minut
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   const back = await t.run((ctx) => ctx.db.get('runs', foreign));
   expect(back).toMatchObject({ status: 'queued' });
-  for (const k of ['heldOn', 'deviceKeyId', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
+  for (const k of ['heldOn', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
   expect(await claim(as, foreign, 'nonce-again')).toMatchObject({ won: true });
+});
+
+test('a requeued run keeps its device and can be ended by revoking its key', async () => {
+  const { t, owner, as, scout, keyOf } = await movable();
+  const t0 = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+  const runId = await owner.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  expect(await claim(as, runId)).toMatchObject({ won: true });
+  // The original queue check saw the run while it was held and did not re-arm itself.
+  await t.mutation(internal.runs.checkQueued, { runId });
+  spy.mockReturnValue(t0 + 31 * 60_000);
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  const keyId = keyOf('MacBook');
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'queued', deviceKeyId: keyId });
+  await owner.mutation(api.keys.revoke, { keyId });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'failed', tail: 'Not started: its device was disconnected.' });
 });
 
 test('a claim the runner has reported on is never released by the sweep (AG-8)', async () => {

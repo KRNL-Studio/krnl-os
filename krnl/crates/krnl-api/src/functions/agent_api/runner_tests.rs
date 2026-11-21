@@ -415,6 +415,40 @@ fn foreign_holds_remain_indexed_when_the_quota_starter_becomes_the_device_owner(
     assert_eq!(held["heldOn"], source.id);
 }
 
+// TS: hub/convex/agents.test.ts:363 (a requeued run keeps its device).
+#[test]
+fn a_requeued_run_keeps_its_key_and_rearms_the_queue_check() {
+    let f = Sealed::new("runner-requeued-device");
+    let run = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Go" }));
+    f.claim(&run);
+    f.w.patch(Table::Runs, &run, json!({ "startedAt": now_ms() - 31.0 * 60_000.0 }));
+    f.runner("runner_poll", json!({ "device": "mac", "agents": [CODEX], "sealed": true, "levels": true }));
+    let queued = f.run_of(&run);
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["deviceKeyId"], f.key_id);
+    let at = queued["requeuedAt"].clone();
+    assert!(at.is_number());
+    let scheduled =
+        f.w.app
+            .store
+            .read(|r| {
+                let jobs = r.scan(
+                    Table::ScheduledFunctions,
+                    &[("name", json!("runs:checkQueued"))],
+                    krnl_store::Order::Asc,
+                    None,
+                )?;
+                Ok(crate::functions::prosemirror::take_rows(jobs, 100)
+                    .iter()
+                    .any(|job| job["args"][0]["runId"] == run && job["args"][0]["requeuedAt"] == at))
+            })
+            .unwrap();
+    assert!(scheduled);
+    f.w.ui("keys:revoke", json!({ "keyId": f.key_id }));
+    assert_eq!(f.run_of(&run)["status"], "failed");
+    assert_eq!(f.run_of(&run)["tail"], "Not started: its device was disconnected.");
+}
+
 // TS: hub/convex/sealedRuns.test.ts:519. Its last line, that scout still reads the Admin doc, is left out:
 // docs:create is not ported, so there is no doc here to read.
 #[test]

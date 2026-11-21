@@ -675,11 +675,18 @@ pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResu
 /// Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone
 /// quiet. TS: hub/convex/runs.ts:274
 fn device_gone(r: &Read, run: &Doc, now: f64) -> AppResult<Option<&'static str>> {
-    let key = get(r, Table::ApiKeys, text(run, "deviceKeyId"))?;
+    let agent = r.get(Table::Members, str_of(run, "agentId"))?;
+    let key_id = agent
+        .as_ref()
+        .and_then(|a| a.get("agent"))
+        .and_then(|a| a.get("keyId"))
+        .and_then(Value::as_str)
+        .or_else(|| text(run, "deviceKeyId"));
+    let key = get(r, Table::ApiKeys, key_id)?;
     if key.is_none_or(|k| truthy(k.get("revoked"))) {
         return Ok(Some(DISCONNECTED));
     }
-    let status = match r.get(Table::Members, str_of(run, "agentId"))? {
+    let status = match agent {
         Some(agent) => {
             let host = agent.get("agent").and_then(|g| g.get("hostId")).filter(|h| !h.is_null()).cloned();
             unique(r, Table::AgentStatus, &[("memberId", host.unwrap_or_else(|| json!(id(&agent))))])?
@@ -708,8 +715,19 @@ fn run_arg(a: Value) -> AppResult<String> {
 /// A queued run's check on its device: ended if the device is gone or its time is up, otherwise
 /// checked again later. TS: hub/convex/runs.ts:284
 fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    let run_id = run_arg(a)?;
-    let Some(run) = w.get(Table::Runs, &run_id)?.filter(|r| str_of(r, "status") == "queued") else {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CheckArgs {
+        run_id: String,
+        #[serde(default, deserialize_with = "optional")]
+        requeued_at: Option<f64>,
+    }
+    let CheckArgs { run_id, requeued_at } = args(a)?;
+    id_arg(&run_id, Table::Runs, "runId")?;
+    let Some(run) = w
+        .get(Table::Runs, &run_id)?
+        .filter(|r| str_of(r, "status") == "queued" && r.get("requeuedAt").and_then(Value::as_f64) == requeued_at)
+    else {
         return Ok(Value::Null);
     };
     let now = now_ms();
@@ -722,7 +740,11 @@ fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         // A scheduled job runs as nobody; tellLeft reads access as the run's requester.
         Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, &run, why)?,
         None => {
-            run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", json!({ "runId": run_id }))?;
+            let mut next = json!({ "runId": run_id });
+            if let Some(at) = requeued_at {
+                next["requeuedAt"] = js_number(at);
+            }
+            run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", next)?;
         }
     }
     Ok(Value::Null)

@@ -21,12 +21,14 @@ use crate::functions::members::ASKER_LEFT;
 use crate::functions::notify::{notify, Notice};
 use crate::functions::run_policy::{refuse_moved_run, run_level_of, RunLevel};
 use crate::functions::runs::{
-    anyone, fail, fail_queued, finish, get, given, id, js_slice_end, present, prompt_for, text, EXPIRED, TAIL_MAX,
+    anyone, fail, fail_queued, finish, get, given, id, js_slice_end, present, prompt_for, text, EXPIRED,
+    QUEUE_CHECK_MS, TAIL_MAX,
 };
 use crate::functions::scan::take_visible;
 use crate::functions::sessions::{keep_session, resume_still_fits};
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::Ctx;
+use crate::scheduler::run_after;
 
 // TS: hub/convex/agentApi.ts:122
 fn clip<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
@@ -225,12 +227,21 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
             } else {
                 json!({
                     "status": "queued", "device": null, "claimedBy": null, "startedAt": null,
-                    "heartbeatAt": null, "deviceKeyId": null, "heldOn": null, "foreignHold": null,
+                    "heartbeatAt": null, "requeuedAt": js_number(now), "heldOn": null, "foreignHold": null,
                     "unstarted": null, "tokenHash": null, "releaseHash": null, "claimNonceHash": null,
                     "releasedAt": null,
                 })
             };
             w.patch(Table::Runs, id(run.get()), fields(patch))?;
+            if status != "cancelled" {
+                let expires = run.get().get("expiresAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
+                run_after(
+                    w,
+                    (expires - now).clamp(0.0, QUEUE_CHECK_MS),
+                    "runs:checkQueued",
+                    json!({ "runId": id(run.get()), "requeuedAt": js_number(now) }),
+                )?;
+            }
         }
     }
     Ok(())
