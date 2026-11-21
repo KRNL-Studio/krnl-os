@@ -1,5 +1,5 @@
 /* databaseImports.ts: all six public functions, upload/replay/order/limits, owner-only access, an
-   outsider and a viewer, mapped properties, two-pass failures, key updates (one sent with U+0000), a
+   outsider and a viewer, mapped properties, two-pass failures, key updates and U+0000 refusal, a
    write-time duplicate-key failure, Undo of a failed import's batch, and mapped properties removed or
    made automatic after start. Own people/workspace/project/databases/state; jobs() settles the action
    before reading endings. Seeds equivalent parsed records and mapped properties: raw CSV/PapaParse,
@@ -95,10 +95,12 @@ export default [
   upload(0, [['Changed', 'one@example.com', '2', 'note'], ['Three', 'three@example.com', '3', 'new']]),
   run(), jobs(), get(),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
-  // The stored chunk loses U+0000, so this key finds the row keyed "ab" instead of adding one.
+  // A null character in the key now refuses the chunk before storage. Retrying the same offset
+  // with a clean key still updates the existing row. An ordinary title can carry U+0000.
   own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, rows: [{ title: 'Clean key', notes: 'ab' }], batchId: 'clean-key' }))),
   start({ total: 1, columns: ['title', 'notes'], keyProperty: 'notes', batchId: 'nul-key' }, 'importJob'),
   upload(0, [['U\0pdated clean key', 'a\0b']]),
+  upload(0, [['U\0pdated clean key', 'ab']]),
   run(), jobs(), get(),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
   // Check pass collects errors and writes no rows, even though the first chunk is valid.

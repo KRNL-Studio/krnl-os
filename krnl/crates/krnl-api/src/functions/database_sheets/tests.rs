@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use super::*;
 use crate::functions::agent_api::tests::{sha256 as key_hash, Studio, World};
+use crate::functions::agent_dispatch::tests::{agent_tool, mcp_result, mcp_tool, AgentRoute};
 use crate::functions::agent_dispatch::Reply;
 use crate::functions::google_sheets::PRIVATE_SHEET;
 use crate::outbound::{Response, Routes};
@@ -453,8 +454,8 @@ fn each_argument_is_refused_in_order_with_todays_words() {
 }
 
 // TS: hub/convex/databaseSheets.test.ts:283-321
-#[test]
-fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_import() {
+#[tokio::test]
+async fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_import() {
     let f = fixture("sheets-oauth");
     let member = f.w.first(Table::Members, &[("workspaceId", json!(f.s.ws)), ("kind", json!("human"))]).unwrap();
     let grant = f.w.put(
@@ -463,7 +464,8 @@ fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_impo
                 "workspaceId": f.s.ws, "scope": "read", "resource": "https://atlas.test/api/mcp",
                 "createdAt": now_ms() }),
     );
-    let token_hash = key_hash("test-oauth-token");
+    const TOKEN: &str = "test-oauth-token";
+    let token_hash = key_hash(TOKEN);
     f.w.put(
         Table::McpTokens,
         json!({ "tokenHash": token_hash, "grantId": grant, "kind": "access", "family": "test-family",
@@ -482,9 +484,59 @@ fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_impo
         super::call(&ActionCtx::new(&f.w.app, Some(&nobody)), &req)
     };
     assert!(message(call().unwrap_err()).contains("write scope"));
+    let action = "db_import_sheet";
+    let app = &f.w.app;
+    let (status, reply) = mcp_tool(app, TOKEN, None, action, args.clone()).await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (
+            403,
+            &json!({
+                "code": -32602, "message": "OAuth write scope is required"
+            })
+        )
+    );
     assert_eq!(f.fetched(), 0);
+
+    let invalid = "wrong-device-key";
+    let (status, reply) = agent_tool(app, invalid, AS, action, args.clone()).await;
+    assert_eq!(status, 401, "{reply}");
+    assert_eq!(reply["error"]["code"], "unauthorized");
+    let (status, reply) = mcp_tool(app, invalid, Some(AS), action, args.clone()).await;
+    assert_eq!(status, 401, "{reply}");
+    assert_eq!(f.fetched(), 0);
+
+    let scoped = f.w.studio("Another workspace");
+    let other = f.w.ui(
+        "databases:create",
+        json!({ "workspaceId": scoped.ws, "name": "Other leads",
+        "properties": properties() }),
+    );
+    let (id, _) = f.w.key(&f.s, "Read only");
+    f.w.patch(Table::ApiKeys, &id, json!({ "scope": { "projects": [], "level": "read", "expiresAt": 4.0e12 } }));
+    let readonly = f.w.raw_key("Read only");
+    let (status, reply) = agent_tool(app, &readonly, AS, action, args.clone()).await;
+    let denied = "level: this workspace API key is read-only, so it cannot use db_import_sheet";
+    assert_eq!((status, &reply["error"]), (403, &json!({ "code": "forbidden", "message": denied })));
+    assert_eq!(AgentRoute::Mcp.call(app, &readonly, AS, action, args.clone()).await.unwrap_err(), denied);
+
     f.w.patch(Table::McpGrants, &grant, json!({ "scope": "write" }));
-    matches(&call().unwrap(), json!({ "added": 2 }));
+    let mut elsewhere = args.clone();
+    elsewhere["database"] = other;
+    let (status, reply) = mcp_tool(app, TOKEN, None, action, elsewhere).await;
+    assert_eq!(mcp_result(status, &reply), Err("KRNL OS denied or could not complete this request.".into()));
+    assert_eq!(f.fetched(), 0);
+
+    let device = f.w.raw_key("Device");
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    for route in [AgentRoute::Http, AgentRoute::Mcp] {
+        let answer = route.call(app, &device, AS, action, preview.clone()).await.unwrap();
+        matches(&answer, json!({ "dryRun": true, "count": 2 }));
+        assert!(f.rows().is_empty());
+    }
+    let (status, reply) = mcp_tool(app, TOKEN, None, action, args.clone()).await;
+    matches(&mcp_result(status, &reply).unwrap(), json!({ "added": 2 }));
     let revoked = grant.clone();
     f.during(move |app| {
         let patch = fields(json!({ "revokedAt": now_ms() }));
@@ -493,4 +545,8 @@ fn oauth_write_scope_is_required_and_revoked_grants_cannot_finish_a_fetched_impo
     f.set_csv("Name,Amount\nAcme,100");
     assert!(message(call().unwrap_err()).contains("invalid or expired"));
     assert_eq!(f.rows()[0]["values"]["amount"], json!(25));
+    let fetched = f.fetched();
+    let (status, reply) = mcp_tool(app, TOKEN, None, action, args).await;
+    assert_eq!(status, 401, "{reply}");
+    assert_eq!(f.fetched(), fetched);
 }

@@ -933,10 +933,156 @@ pub fn router() -> Router<Arc<App>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::functions::agent_api::tests::World;
+    use axum::body::to_bytes;
     use tower::ServiceExt;
+
+    pub(crate) async fn agent_tool(
+        app: &Arc<App>,
+        token: &str,
+        agent: &str,
+        action: &str,
+        args: Value,
+    ) -> (u16, Value) {
+        super::super::github_management::tests::post(
+            app,
+            "/api/agent",
+            Some(token),
+            json!({ "agent": agent, "action": action, "args": args }),
+        )
+        .await
+    }
+
+    /// A current MCP client's tool call through the same router the core serves.
+    pub(crate) async fn mcp_tool(
+        app: &Arc<App>,
+        token: &str,
+        agent: Option<&str>,
+        name: &str,
+        args: Value,
+    ) -> (u16, Value) {
+        let port = app.port.get().copied().unwrap_or(0);
+        let mut req = Request::post("/api/mcp")
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("mcp-protocol-version", krnl_mcp::MCP_VERSION)
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", name);
+        if let Some(agent) = agent {
+            req = req.header("x-atlas-agent", agent);
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": name, "arguments": args, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": krnl_mcp::MCP_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        } });
+        let res = crate::router(app.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = res.status().as_u16();
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    pub(crate) fn mcp_result(status: u16, body: &Value) -> Result<Value, String> {
+        assert_eq!(status, 200, "{body}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        if body["result"]["isError"] == true {
+            Err(text.to_owned())
+        } else {
+            Ok(serde_json::from_str(text).unwrap())
+        }
+    }
+
+    /// The agent's two transports use different error envelopes and give it the same tool result and wording.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum AgentRoute {
+        Http,
+        Mcp,
+    }
+
+    impl AgentRoute {
+        pub(crate) async fn call(
+            self,
+            app: &Arc<App>,
+            key: &str,
+            name: &str,
+            action: &str,
+            args: Value,
+        ) -> Result<Value, String> {
+            match self {
+                Self::Http => {
+                    let (status, body) = agent_tool(app, key, name, action, args).await;
+                    assert!(status < 500, "{action}: {status} {body}");
+                    if status == 200 {
+                        Ok(body.get("result").expect("agent tool result").clone())
+                    } else {
+                        Err(body["error"]["message"].as_str().unwrap().to_owned())
+                    }
+                }
+                Self::Mcp => {
+                    let (status, body) = mcp_tool(app, key, Some(name), action, args).await;
+                    mcp_result(status, &body)
+                }
+            }
+        }
+    }
+
+    // TS: hub/convex/agentDispatch.ts dispatch and whatChanged.ts:793-861. Argument
+    // errors precede check-in and a valid scoped read cannot cross to another project.
+    #[tokio::test]
+    async fn unconfigured_release_tools_keep_argument_and_scope_checks_on_both_routes() {
+        let w = World::new("release-route-guards");
+        w.app.outbound.set_env(&[]);
+        let studio = w.studio("Studio");
+        let visible = w.project(&studio, "Visible");
+        let hidden = w.project(&studio, "Outside the key");
+        let (id, _) = w.key(&studio, "Release device");
+        let key = w.raw_key("Release device");
+        let agent = "codex@releases";
+        for action in RELEASES {
+            let needs = if action == "release_capture" {
+                "Name the issue: its key, like KOB-3, or its id"
+            } else {
+                "Name the project: its name, key or id"
+            };
+            let (status, body) = agent_tool(&w.app, &key, agent, action, json!({})).await;
+            assert_eq!(
+                (status, &body["error"]),
+                (400, &json!({ "code": "bad_request", "message": needs })),
+                "{action}"
+            );
+            assert_eq!(AgentRoute::Mcp.call(&w.app, &key, agent, action, json!({})).await.unwrap_err(), needs);
+        }
+        let (status, body) = agent_tool(&w.app, &key, agent, "release_unlink", json!({ "project": visible })).await;
+        assert_eq!((status, &body["error"]), (401, &json!({ "code": "unauthorized", "message": "Check in first" })));
+        assert_eq!(agent_tool(&w.app, &key, agent, "checkin", json!({})).await.0, 200);
+
+        let (status, body) = agent_tool(&w.app, &key, agent, "release_products", json!({ "project": visible })).await;
+        let not_set_up = "Enable releases is not set up on this KRNL OS. Use Self-hosted what changed? instead.";
+        assert_eq!((status, &body["error"]), (400, &json!({ "code": "not_configured", "message": not_set_up })));
+        assert_eq!(
+            AgentRoute::Mcp
+                .call(&w.app, &key, agent, "release_products", json!({ "project": visible }))
+                .await
+                .unwrap_err(),
+            not_set_up
+        );
+
+        w.patch(
+            krnl_core::Table::ApiKeys,
+            &id,
+            json!({ "scope": { "projects": [visible], "level": "read", "expiresAt": 4.0e12 } }),
+        );
+        let args = json!({ "project": hidden });
+        let (status, body) = agent_tool(&w.app, &key, agent, "release_drafts", args.clone()).await;
+        let missing = format!("No project \"{hidden}\"");
+        assert_eq!((status, &body["error"]), (404, &json!({ "code": "not_found", "message": missing })));
+        assert_eq!(AgentRoute::Mcp.call(&w.app, &key, agent, "release_drafts", args).await.unwrap_err(), missing);
+    }
 
     async fn mcp_request(app: &Arc<App>, method: &str, path: &str) -> (axum::http::response::Parts, Bytes) {
         let body = if method == "POST" { Body::from("grant_type=authorization_code") } else { Body::empty() };
@@ -944,6 +1090,8 @@ mod tests {
             .method(method)
             .uri(path)
             .header(header::HOST, "127.0.0.1:0")
+            // The route gives each request an ID. Use a fixed one for header equality.
+            .header("x-request-id", "mcp-test-request")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             // Every answer names its request (lib.rs `request_id`); a fixed id keeps two answers comparable.
             .header("x-request-id", "mcp-routing-test")

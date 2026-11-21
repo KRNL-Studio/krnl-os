@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::access::DECIDE_IN_A_RUN;
 use crate::functions::agent_api::tests::{sha256, Studio, World};
+use crate::functions::agent_dispatch::tests::AgentRoute;
 use crate::functions::agent_dispatch::Reply;
 use crate::outbound::{Request, Response, Routes};
 
@@ -73,26 +74,31 @@ fn links(w: &World, project: &str) -> Option<Value> {
 // TS: hub/convex/whatChangedEnable.test.ts:1105-1158. Provisioning is off here (D4): release_products and
 // release_enable answer not_configured, the owner links the product by hand, and unlinking revokes nothing
 // and says so. Status is release_status's, which answers `canEnable: false` with provisioning off.
-#[test]
-fn an_agent_asks_as_its_device_owner_and_captures_a_finished_issue_as_itself_never_above_editor() {
+#[tokio::test]
+async fn an_agent_asks_as_its_device_owner_and_captures_a_finished_issue_as_itself_never_above_editor() {
+    for route in [AgentRoute::Http, AgentRoute::Mcp] {
+        linked_release_tools(route).await;
+    }
+}
+
+async fn linked_release_tools(route: AgentRoute) {
     let w = World::new("release-tools");
     let s = w.studio("Studio");
     let project = w.project(&s, "Cube Arena");
     let (_, codex) = w.key(&s, "Asha mac");
+    let raw = w.raw_key("Asha mac");
+    let call = |action: &'static str, args| route.call(&w.app, &raw, CODEX, action, args);
     configure(&w);
     let routes = standin(&w);
     let on = json!({ "project": "Cube Arena" });
     assert_eq!(
-        tool(&w, &codex, CODEX, "release_status", on.clone()),
+        call("release_status", on.clone()).await,
         Ok(json!({ "products": [], "role": "editor", "canManage": true, "canEnable": false }))
     );
     // What changed? would be asked in the owner's name; Enable releases is not set up here.
-    assert_eq!(
-        tool(&w, &codex, CODEX, "release_products", on.clone()),
-        Err(("not_configured".into(), NOT_SET_UP.into()))
-    );
+    assert_eq!(call("release_products", on.clone()).await, Err(NOT_SET_UP.to_owned()));
     let enable = json!({ "project": "Cube Arena", "workspace": "personal", "slug": "cube-arena" });
-    assert_eq!(tool(&w, &codex, CODEX, "release_enable", enable), Err(("not_configured".into(), NOT_SET_UP.into())));
+    assert_eq!(call("release_enable", enable).await, Err(NOT_SET_UP.to_owned()));
     assert!(routes.seen().is_empty());
     assert!(links(&w, &project).is_none());
     // The owner links it by hand; the agent never sees the token.
@@ -100,7 +106,7 @@ fn an_agent_asks_as_its_device_owner_and_captures_a_finished_issue_as_itself_nev
         "whatChanged:link",
         json!({ "projectId": project, "origin": ORIGIN, "productId": "prod_cube", "token": "wc_cube" }),
     );
-    let status = tool(&w, &codex, CODEX, "release_status", on.clone()).unwrap();
+    let status = call("release_status", on.clone()).await.unwrap();
     assert_eq!(
         status["products"],
         json!([{ "id": "prod_cube", "name": "Cube Arena", "slug": "cube-arena", "url": format!("{ORIGIN}/cube-arena") }])
@@ -108,35 +114,33 @@ fn an_agent_asks_as_its_device_owner_and_captures_a_finished_issue_as_itself_nev
     assert!(!status.to_string().contains("wc_cube"));
 
     // Eli's agent captures a finished issue through the link as itself, at most an editor; enabling is not its to do.
-    let claude = eli(&w, &s, &project);
-    let status = tool(&w, &claude, CLAUDE, "release_status", on.clone()).unwrap();
+    eli(&w, &s, &project);
+    let raw_peer = w.raw_key("Eli pad");
+    let peer = |action: &'static str, args| route.call(&w.app, &raw_peer, CLAUDE, action, args);
+    let status = peer("release_status", on.clone()).await.unwrap();
     assert_eq!(
         (&status["role"], &status["canManage"], &status["canEnable"]),
         (&json!("editor"), &json!(false), &json!(false))
     );
-    let manage = Err(("forbidden".to_owned(), MANAGE.to_owned()));
-    assert_eq!(
-        tool(&w, &claude, CLAUDE, "release_enable", json!({ "project": "Cube Arena", "workspace": "personal" })),
-        manage
-    );
-    assert_eq!(tool(&w, &claude, CLAUDE, "release_unlink", on.clone()), manage);
+    let manage = Err(MANAGE.to_owned());
+    assert_eq!(peer("release_enable", json!({ "project": "Cube Arena", "workspace": "personal" })).await, manage);
+    assert_eq!(peer("release_unlink", on.clone()).await, manage);
     let open = w.ui("issues:create", json!({ "projectId": project, "title": "Not finished" }));
     let issue =
         w.ui("issues:create", json!({ "projectId": project, "title": "Arena shows the score", "status": "done" }));
-    let (_, unfinished) = tool(&w, &claude, CLAUDE, "release_capture", json!({ "issue": open["id"] })).unwrap_err();
+    let unfinished = peer("release_capture", json!({ "issue": open["id"] })).await.unwrap_err();
     assert!(unfinished.contains("Complete the issue"), "{unfinished}");
     let before = routes.seen().len();
-    tool(&w, &claude, CLAUDE, "release_capture", json!({ "issue": issue["id"], "product": "cube-arena" })).unwrap();
+    peer("release_capture", json!({ "issue": issue["id"], "product": "cube-arena" })).await.unwrap();
     let sent: Vec<Value> = routes.seen()[before..].iter().map(|r| serde_json::from_str(&r.text()).unwrap()).collect();
     let sent = sent.iter().find(|c| c["command"] == "entry.create").unwrap();
     assert_eq!(sent["args"]["title"], "Arena shows the score");
     assert_eq!(sent["args"]["sources"][0]["type"], "krnl");
     assert_eq!(sent["args"]["sources"][0]["id"], format!("issue:{}", issue["id"].as_str().unwrap()));
     assert_eq!((&sent["maxRole"], &sent["actor"]["name"]), (&json!("editor"), &json!(CLAUDE)));
-    assert_eq!(tool(&w, &claude, CLAUDE, "release_drafts", on.clone()), Ok(json!({ "changes": [], "releases": [] })));
-    let (_, elsewhere) =
-        tool(&w, &claude, CLAUDE, "release_drafts", json!({ "project": "Cube Arena", "product": "elsewhere" }))
-            .unwrap_err();
+    assert_eq!(peer("release_drafts", on.clone()).await, Ok(json!({ "changes": [], "releases": [] })));
+    let elsewhere =
+        peer("release_drafts", json!({ "project": "Cube Arena", "product": "elsewhere" })).await.unwrap_err();
     assert!(elsewhere.contains("not linked to this project"), "{elsewhere}");
 
     // In a run nothing is decided, even by the owner's agent; reading still works.
@@ -159,8 +163,7 @@ fn an_agent_asks_as_its_device_owner_and_captures_a_finished_issue_as_itself_nev
     assert_eq!(tool(&w, &in_run, "", "release_status", on.clone()).unwrap()["canManage"], false);
 
     // The owner's agent unlinks the product it names by its name: the link goes, its token is not revoked here.
-    let unlinked =
-        tool(&w, &codex, CODEX, "release_unlink", json!({ "project": "Cube Arena", "product": "Cube Arena" }));
+    let unlinked = call("release_unlink", json!({ "project": "Cube Arena", "product": "Cube Arena" })).await;
     assert_eq!(unlinked, Ok(json!({ "revoked": false, "notice": NOT_REVOKED })));
     assert!(links(&w, &project).is_none());
 }
@@ -202,12 +205,20 @@ fn each_releases_tool_is_served_and_names_what_it_needs() {
 
 // TS: hub/convex/whatChangedEnable.test.ts:1159-1175, with the product linked by hand where the TS enables it
 // (provisioning is off here, D4).
-#[test]
-fn an_agent_chooses_what_a_repository_sends_to_a_linked_product_as_its_device_owner_never_in_a_run() {
+#[tokio::test]
+async fn an_agent_chooses_what_a_repository_sends_to_a_linked_product_as_its_device_owner_never_in_a_run() {
+    for route in [AgentRoute::Http, AgentRoute::Mcp] {
+        linked_feed_tools(route).await;
+    }
+}
+
+async fn linked_feed_tools(route: AgentRoute) {
     let w = World::new("release-feed-tools");
     let s = w.studio("Studio");
     let project = w.project(&s, "Cube Arena");
-    let (_, codex) = w.key(&s, "Asha mac");
+    w.key(&s, "Asha mac");
+    let raw = w.raw_key("Asha mac");
+    let call = |action: &'static str, args| route.call(&w.app, &raw, CODEX, action, args);
     configure(&w);
     standin(&w);
     w.ui(
@@ -226,21 +237,18 @@ fn an_agent_chooses_what_a_repository_sends_to_a_linked_product_as_its_device_ow
         a
     };
     assert_eq!(
-        tool(&w, &codex, CODEX, "release_feeds", on.clone()),
+        call("release_feeds", on.clone()).await,
         Ok(json!({ "canManage": true,
             "repos": [{ "repo": "studio/arena", "branch": "main", "mode": "off", "waiting": 0, "stopped": 0 }] }))
     );
     assert_eq!(
-        tool(&w, &codex, CODEX, "release_feed_set", arena(json!({ "mode": "pulls" }))),
+        call("release_feed_set", arena(json!({ "mode": "pulls" }))).await,
         Ok(json!({ "repo": "studio/arena", "mode": "pulls" }))
     );
-    let (_, all) = tool(&w, &codex, CODEX, "release_feed_set", arena(json!({ "mode": "all" }))).unwrap_err();
+    let all = call("release_feed_set", arena(json!({ "mode": "all" }))).await.unwrap_err();
     assert!(all.contains("mode must be off, pulls or pushes"), "{all}");
-    assert_eq!(
-        tool(&w, &codex, CODEX, "release_feed_retry", arena(json!({}))),
-        Ok(json!({ "repo": "studio/arena", "sent": 0 }))
-    );
-    let named = tool(&w, &codex, CODEX, "release_feeds", json!({ "project": "Cube Arena", "product": "cube-arena" }));
+    assert_eq!(call("release_feed_retry", arena(json!({}))).await, Ok(json!({ "repo": "studio/arena", "sent": 0 })));
+    let named = call("release_feeds", json!({ "project": "Cube Arena", "product": "cube-arena" })).await;
     assert_eq!(named.unwrap()["repos"][0]["mode"], "pulls");
     let claude = eli(&w, &s, &project);
     assert_eq!(tool(&w, &claude, CLAUDE, "release_feeds", on).unwrap()["canManage"], false);
