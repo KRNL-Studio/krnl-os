@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { projectIssueFamily } from './lib/subIssues';
 import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -96,7 +97,7 @@ export async function listWork(ctx: Ctx, me: Doc<'members'>, projectId: Id<'proj
     const owner = issue.assigneeId ? await ctx.db.get('members', issue.assigneeId) : null;
     const reviewer = await ctx.db.get('members', job.reviewerId);
     rows.push({
-      issue,
+      issue: await projectIssueFamily(ctx, access(ctx, me), issue),
       key: `${project.key}-${issue.number}`,
       owner: owner?.name ?? 'Unassigned',
       reviewer: reviewer?.name ?? 'Reviewer unavailable',

@@ -16,7 +16,7 @@ import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 import { assertNoBlockingFindings, reviewRulesOf } from './reviews';
-import { assertMayClose, assertParent, CHILDREN_MAX, childrenOf, isClosed, keyOf, recountChildren } from './lib/subIssues';
+import { assertMayClose, assertParent, CHILDREN_MAX, childrenOf, isClosed, keyOf, recountChildren, projectIssueFamily, visibleParent, visibleFamilyActivity } from './lib/subIssues';
 import { checklistOf, itemKey, plainItem } from '../shared/checklist';
 import { likeness, LIKELY, wordsOf } from './lib/duplicates';
 
@@ -143,7 +143,7 @@ export const list = query({
     const insideTriage = async (issue: Doc<'issues'>) => {
       if (!issue.parentId) return false;
       if (!triageParents.has(issue.parentId))
-        triageParents.set(issue.parentId, (await ctx.db.get('issues', issue.parentId))?.status === 'triage');
+        triageParents.set(issue.parentId, (await visibleParent(ctx, r.ac, issue))?.status === 'triage');
       return triageParents.get(issue.parentId)!;
     };
     let triage = 0;
@@ -178,7 +178,7 @@ export const list = query({
       for (const issue of found.rows) {
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
-        rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
+        rows.push({ issue: await projectIssueFamily(ctx, r.ac, issue), assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
       }
     }
     return {
@@ -215,10 +215,10 @@ export const mine = query({
         return !!projects.get(issue.projectId) && (await ac.can(issue, 'issues', 'view'));
       },
     );
-    return found.rows.map((issue) => {
+    return await Promise.all(found.rows.map(async (issue) => {
       const p = projects.get(issue.projectId)!;
-      return { issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
-    });
+      return { issue: await projectIssueFamily(ctx, ac, issue), key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
+    }));
   },
 });
 
@@ -248,13 +248,13 @@ export const get = query({
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
     if (!r || !(await r.ac.open(issue.folderId))) return null;
-    const parent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+    const parent = await visibleParent(ctx, r.ac, issue);
     const tickers: Record<string, string> = {};
     for (const by of new Set((issue.ticks ?? []).map((t) => t.by))) tickers[by] = (await ctx.db.get('members', by))?.name ?? 'Someone';
     return {
       tickers,
-      ...(parent && (await r.ac.open(parent.folderId)) ? { parent: { _id: parent._id, key: `${r.project.key}-${parent.number}`, title: parent.title, status: parent.status } } : {}),
-      issue,
+      ...(parent ? { parent: { _id: parent._id, key: `${r.project.key}-${parent.number}`, title: parent.title, status: parent.status } } : {}),
+      issue: await projectIssueFamily(ctx, r.ac, issue),
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
       creator: await personOf(ctx, issue.creatorId),
@@ -277,7 +277,7 @@ export const children = query({
     const { rows } = await takeVisible(
       ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', issueId)),
       CHILDREN_MAX,
-      (c) => r.ac.open(c.folderId),
+      (c) => c.workspaceId === issue.workspaceId && r.ac.can(c, 'issues', 'view'),
     );
     return await Promise.all(
       rows.map(async (c) => ({ _id: c._id, key: `${r.project.key}-${c.number}`, title: c.title, status: c.status, assignee: await personOf(ctx, c.assigneeId) })),
@@ -372,6 +372,17 @@ function lookups(ctx: QueryCtx) {
   };
 }
 
+/** Read an existing engine cursor. The row's current time also repairs older rounded cursors. */
+async function activityCursor(ctx: QueryCtx, issueId: Id<'issues'>, cursor: string | null | undefined, end = false) {
+  if (!cursor || cursor === '_end_cursor') return null;
+  const [scope, time, id] = (JSON.parse(cursor) as string[]).map((part) => JSON.parse(part) as unknown);
+  if (scope !== issueId || typeof time !== 'number' || typeof id !== 'string') fail('bad_request', 'Invalid activity cursor');
+  const entryId = ctx.db.normalizeId('issueActivity', id);
+  const entry = entryId ? await ctx.db.get('issueActivity', entryId) : null;
+  const step = 10 ** (Math.floor(Math.log10(Math.abs(time))) - 14);
+  return { time: entry?.issueId === issueId ? entry._creationTime : time + (end ? -step : step), id };
+}
+
 /** An issue's activity, newest first, a page at a time. The first page is what is current. */
 export const activity = query({
   args: { issueId: v.id('issues'), paginationOpts: paginationOptsValidator },
@@ -380,22 +391,40 @@ export const activity = query({
     const issue = await ctx.db.get('issues', issueId);
     const r = issue ? await readableProject(ctx, issue.projectId) : null;
     if (!issue || !r || !(await r.ac.open(issue.folderId))) return { page: [], isDone: true, continueCursor: '' };
-    const res = await ctx.db
-      .query('issueActivity')
-      .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
-      .order('desc')
-      .paginate(paginationOpts);
-    const cache = lookups(ctx);
+    const { cursor, endCursor, numItems } = paginationOpts;
+    if (numItems < 0) fail('bad_request', `numItems must be a positive number, not ${numItems}`);
     const page = [];
-    for (const entry of res.page) {
-      const names: Record<string, string> = {};
-      for (const id of mentionIds(entry.body)) {
-        const name = await cache.name(id);
-        if (name) names[id] = name;
+    let continueCursor = '_end_cursor';
+    if (cursor !== continueCursor) {
+      const first = await activityCursor(ctx, issueId, cursor);
+      const end = await activityCursor(ctx, issueId, endCursor, true);
+      const rows = ctx.db.query('issueActivity').withIndex('by_issueId', (q) => {
+        const issue = q.eq('issueId', issueId);
+        return first ? issue.lte('_creationTime', first.time) : issue;
+      }).order('desc');
+      const cache = lookups(ctx);
+      const limit = Math.min(1000, Math.max(1, Math.ceil(numItems)));
+      for await (const entry of rows) {
+        const time = entry._creationTime;
+        if (first && time === first.time && entry._id >= first.id) continue;
+        if (end && (time < end.time || (time === end.time && entry._id < end.id))) break;
+        if (!(await visibleFamilyActivity(ctx, r.ac, entry))) continue;
+        if (!end && page.length === limit) {
+          const last = page[page.length - 1].entry;
+          continueCursor = JSON.stringify([issueId, last._creationTime, last._id].map((value) => JSON.stringify(value)));
+          break;
+        }
+        const names: Record<string, string> = {};
+        for (const id of mentionIds(entry.body)) {
+          const name = await cache.name(id);
+          if (name) names[id] = name;
+        }
+        const { relatedIssueId: _relatedIssueId, ...shown } = entry;
+        page.push({ entry: shown, author: entry.authorId ? await cache.person(entry.authorId) : undefined, names });
       }
-      page.push({ entry, author: entry.authorId ? await cache.person(entry.authorId) : undefined, names });
+      if (end) continueCursor = endCursor!;
     }
-    return { ...res, page };
+    return { page, continueCursor, isDone: continueCursor === '_end_cursor', pageStatus: null, splitCursor: null };
   },
 });
 
@@ -608,7 +637,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   const issue = (await ctx.db.get('issues', id))!;
   if (parent) {
     await recountChildren(ctx, parent._id);
-    await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${project.key}-${number}` });
+    await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${project.key}-${number}`, relatedIssueId: id });
   }
   if (assignee) await tellAssignee(ctx, me, issue, `${project.key}-${number}`, assignee);
   return { id, key: `${project.key}-${number}` };
@@ -777,12 +806,13 @@ export async function updateIssue(
     }
   }
   let parent: Doc<'issues'> | null = null;
+  let familyNote: { body: string; relatedIssueId?: Id<'issues'> } | undefined;
   const oldParent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
   if (a.parentId !== undefined && (a.parentId ?? undefined) !== issue.parentId) {
     if (oldParent) await assertCanAt(ctx, me, oldParent, 'issues', 'edit', 'parent issue'); // leaving writes on it too (kob-515)
     parent = a.parentId ? await parentFor(ctx, me, a.parentId, issue, issue.projectId) : null;
     patch.parentId = parent?._id;
-    changes.push(parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`);
+    familyNote = { body: parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`, relatedIssueId: (parent ?? oldParent)?._id };
   }
   if (!Object.keys(patch).length) return;
   // Finishing it, handing it back or giving it to someone else ends the claim. Review keeps it.
@@ -790,9 +820,10 @@ export async function updateIssue(
   if (issue.claim && (handedOn || ('assigneeId' in patch && patch.assigneeId !== issue.claim.memberId))) patch.claim = undefined;
   await ctx.db.patch('issues', issueId, patch);
   for (const c of changes) await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', body: c });
-  if ('parentId' in patch) {
-    if (oldParent) await addActivity(ctx, oldParent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}` });
-    if (parent) await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${key}` });
+  if (familyNote) {
+    await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', ...familyNote });
+    if (oldParent) await addActivity(ctx, oldParent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}`, relatedIssueId: issueId });
+    if (parent) await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${key}`, relatedIssueId: issueId });
     await recountChildren(ctx, parent?._id);
   }
   if ('parentId' in patch || patch.status !== undefined) await recountChildren(ctx, issue.parentId);

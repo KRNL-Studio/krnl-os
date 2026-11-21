@@ -28,7 +28,7 @@ import type { Target } from './deleteForever';
 import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, triageIsOn, updateIssue, validPriority, type CreateIssueArgs } from './issues';
 import { duplicatesOf, openTitles, wordsOf, type Candidate } from './lib/duplicates';
 import { addActivity } from './lib/issueActivity';
-import { CHILDREN_MAX, keyOf } from './lib/subIssues';
+import { keyOf, visibleParent, visibleChildren, childTotals, visibleFamilyActivity } from './lib/subIssues';
 import { checklistOf } from '../shared/checklist';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc, updateDoc } from './docs';
@@ -607,10 +607,11 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
 
 /** Its parent's key, when it is a sub-issue the agent can see the parent of, and how far its own sub-issues are (KOB-127). */
 async function familyOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
-  const parent = i.parentId ? await ctx.db.get('issues', i.parentId) : null;
+  const parent = await visibleParent(ctx, ac, i);
+  const totals = i.children ? childTotals(await visibleChildren(ctx, ac, i)) : undefined;
   return {
-    ...(parent && (await ac.open(parent.folderId)) ? { parent: await keyOf(ctx, parent) } : {}),
-    ...(i.children ? { sub_issues_done: `${i.children.done} of ${i.children.total}` } : {}),
+    ...(parent ? { parent: await keyOf(ctx, parent) } : {}),
+    ...(totals ? { sub_issues_done: `${totals.done} of ${totals.total}` } : {}),
   };
 }
 
@@ -1718,25 +1719,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue(ctx, me, a) {
     const i = await issueFor(ctx, me, issueRef(a));
     const ac = access(ctx, me);
-    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
+    const { rows: activity } = await takeVisible(ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)), 200, (entry) => visibleFamilyActivity(ctx, ac, entry), 1000);
     const projectKey = (await ctx.db.get('projects', i.projectId))?.key;
+    const children = i.children ? await visibleChildren(ctx, ac, i) : [];
     return {
       ...(await issueOut(ctx, i, ac)),
       activity: await Promise.all(activity.map(async (x) => ({ by: x.github ? `${x.github.login ?? 'someone'} on GitHub` : await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
       ...(await githubOf(ctx, i)),
       ...(await pinsForAgent(ctx, i)),
       ...(checklistOf(i.description).length ? { checklist: await checklistOut(ctx, i) } : {}),
-      ...(i.children
-        ? {
-            sub_issues: (
-              await takeVisible(
-                ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', i._id)),
-                CHILDREN_MAX,
-                (c) => ac.can(c, 'issues', 'view'),
-              )
-            ).rows.map((c) => ({ key: `${projectKey}-${c.number}`, title: c.title, status: c.status })),
-          }
-        : {}),
+      ...(children.length ? { sub_issues: children.map((c) => ({ key: `${projectKey}-${c.number}`, title: c.title, status: c.status })) } : {}),
     };
   },
 

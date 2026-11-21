@@ -145,10 +145,14 @@ fn leaving_a_parent_takes_edit_access_to_it() {
 
 // TS: hub/convex/subIssues.test.ts:247
 #[test]
-fn closing_a_parent_hides_keys_and_counts_when_an_open_sub_issue_is_hidden() {
+fn closing_a_parent_counts_only_visible_open_sub_issues() {
     let (w, vale, priya, folder) = restricted_sub_issue_world("sub-issue-close");
     let parent = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Ship it" }));
-    w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Visible part", "parentId": parent["id"] }));
+    let visible = w.ok(
+        &w.owner,
+        "issues:create",
+        json!({ "projectId": vale, "title": "Visible part", "parentId": parent["id"] }),
+    );
     let secret = w.ok(
         &w.owner,
         "issues:create",
@@ -156,11 +160,92 @@ fn closing_a_parent_hides_keys_and_counts_when_an_open_sub_issue_is_hidden() {
     );
     let key = parent["key"].as_str().unwrap();
     let why = w.refused(&priya, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
-    assert!(
-        why.contains(&format!("{key} has open sub-issues. Close them first, or confirm closing it with them open.")),
-        "{why}"
-    );
+    assert!(why.contains(&format!("{key} has 1 open sub-issue ({})", visible["key"].as_str().unwrap())), "{why}");
     assert!(!why.contains(secret["key"].as_str().unwrap()), "{why}");
     let told = w.refused(&w.owner, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
     assert!(told.contains(&format!("{key} has 2 open sub-issues")), "{told}");
+}
+
+// TS: hub/convex/subIssues.test.ts:259
+#[test]
+fn moving_or_deleting_a_visible_child_cannot_detach_it_from_a_hidden_parent() {
+    let (w, vale, priya, folder) = restricted_sub_issue_world("hidden-family-detach");
+    let other = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Other" }));
+    let hidden =
+        w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "folderId": folder, "title": "Salary review" }));
+    let child = w.ok(&priya, "issues:create", json!({ "projectId": vale, "title": "Visible work" }));
+    w.ok(&w.owner, "issues:update", json!({ "issueId": child["id"], "parentId": hidden["id"] }));
+    let activity = || {
+        w.ok(
+            &w.owner,
+            "issues:activity",
+            json!({ "issueId": hidden["id"], "paginationOpts": { "numItems": 10, "cursor": null } }),
+        )
+    };
+    let before = activity();
+    let moved = w.ok(&priya, "issueBulk:move", json!({ "issueIds": [child["id"]], "projectId": other }));
+    assert_eq!(moved["moved"], json!([]));
+    let error = w.refused(
+        &priya,
+        "deleteForever:remove",
+        json!({ "target": { "kind": "issue", "id": child["id"] }, "confirm": child["key"] }),
+    );
+    assert!(error.contains("No such issue"), "{error}");
+    let shown = w.ok(&w.owner, "issues:get", json!({ "issueId": child["id"] }));
+    assert_eq!(shown["issue"]["parentId"], hidden["id"]);
+    assert_eq!(shown["issue"]["projectId"], vale);
+    assert_eq!(activity(), before);
+    assert_eq!(w.ok(&w.owner, "issues:create", json!({ "projectId": other, "title": "First issue" }))["key"], "OTH-1");
+}
+
+// TS: hub/convex/subIssues.test.ts:278
+#[test]
+fn hidden_relationships_are_absent_from_reads_activity_and_close_checks() {
+    let (w, vale, priya, folder) = restricted_sub_issue_world("hide-family");
+    let parent = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Visible parent" }));
+    w.ok(&w.owner, "issues:comment", json!({ "issueId": parent["id"], "body": "Visible first comment" }));
+    let hidden = w.ok(
+        &w.owner,
+        "issues:create",
+        json!({ "projectId": vale, "folderId": folder, "parentId": parent["id"], "title": "Secret work" }),
+    );
+    let hidden_parent =
+        w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "folderId": folder, "title": "Secret parent" }));
+    let child = w.ok(
+        &w.owner,
+        "issues:create",
+        json!({ "projectId": vale, "parentId": hidden_parent["id"], "title": "Visible work" }),
+    );
+    for (issue, field) in [(&parent, "children"), (&child, "parentId")] {
+        assert!(w.ok(&priya, "issues:get", json!({ "issueId": issue["id"] }))["issue"].get(field).is_none());
+        let listed = w.ok(&priya, "issues:list", json!({ "projectId": vale }));
+        let row = listed["rows"].as_array().unwrap().iter().find(|row| row["issue"]["_id"] == issue["id"]).unwrap();
+        assert!(row["issue"].get(field).is_none());
+    }
+    let said = |who: &Identity| {
+        w.ok(
+            who,
+            "issues:activity",
+            json!({ "issueId": parent["id"], "paginationOpts": { "numItems": 10, "cursor": null } }),
+        )
+    };
+    let first = said(&w.owner);
+    let legacy_id = first["page"][0]["entry"]["_id"].as_str().unwrap();
+    w.patch(krnl_core::Table::IssueActivity, legacy_id, json!({ "relatedIssueId": null }));
+    w.ok(&w.owner, "issues:comment", json!({ "issueId": parent["id"], "body": "Visible latest comment" }));
+    let page = |cursor: Value| {
+        w.ok(
+            &priya,
+            "issues:activity",
+            json!({ "issueId": parent["id"], "paginationOpts": { "numItems": 1, "cursor": cursor } }),
+        )
+    };
+    let latest = page(Value::Null);
+    assert_eq!(latest["page"][0]["entry"]["body"], "Visible latest comment");
+    assert_eq!(page(latest["continueCursor"].clone())["page"][0]["entry"]["body"], "Visible first comment");
+    let key = hidden["key"].as_str().unwrap();
+    assert!(!said(&priya).to_string().contains(key));
+    assert!(said(&w.owner).to_string().contains(key));
+    w.ok(&priya, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
+    assert_eq!(w.ok(&w.owner, "issues:get", json!({ "issueId": hidden["id"] }))["issue"]["status"], "todo");
 }

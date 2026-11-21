@@ -721,7 +721,7 @@ export default defineSchema({
     github: v.optional(v.object({ login: v.optional(v.string()), url: v.string() })),
     source: v.optional(v.object({ name: v.string(), url: v.string() })),
     kind: v.union(v.literal('comment'), v.literal('change')),
-    body: v.string(),
+    body: v.string(), relatedIssueId: v.optional(v.id('issues')),
   }).index('by_issueId', ['issueId']),
 
   /* Dev mode (docs/devmode.md). A site is an app, website or tool a project builds. Its origins are

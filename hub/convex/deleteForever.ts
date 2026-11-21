@@ -25,7 +25,7 @@ import { linksOf } from './whatChanged';
 import { linkOf } from './whatsTrue';
 import { sending } from './lib/releaseFeeds';
 import { stalled } from './lib/moves';
-import { leaveFamily } from './lib/subIssues';
+import { assertMayLeaveFamily, leaveFamily } from './lib/subIssues';
 
 /*
  * Delete forever (KOB-35): how a person, or an agent outside a run, removes something for good. Each kind
@@ -356,6 +356,7 @@ async function allowed(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
   if (!item || item.workspaceId !== me.workspaceId || !(await sees(ctx, me, t, item)))
     fail('not_found', `No such ${t.kind}`);
   await rightTo(ctx, me, t, item);
+  if (t.kind === 'issue') await assertMayLeaveFamily(ctx, me, item.row as Doc<'issues'>);
   return item;
 }
 
@@ -393,7 +394,7 @@ async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, it
     return { done: progress.done };
   }
   // Its parent counts one fewer, and its sub-issues stay as issues of their own.
-  if (t.kind === 'issue') await leaveFamily(ctx, item.row as Doc<'issues'>, me._id, 'deleted for good');
+  if (t.kind === 'issue') await leaveFamily(ctx, item.row as Doc<'issues'>, me, 'deleted for good');
   if (t.kind === 'row') return await deleteRow(ctx, me, item.row as Doc<'databaseRows'>, budget);
   const done = await purge(ctx, t, { by: me._id, budget });
   return { done: done.done };

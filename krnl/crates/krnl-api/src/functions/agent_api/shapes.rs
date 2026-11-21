@@ -255,29 +255,16 @@ pub fn issue_out(r: &Read, i: &Doc, ac: &Access) -> AppResult<Value> {
 }
 
 /// Its parent's key, when it is a sub-issue the agent can see the parent of, and how far its own
-/// sub-issues are (KOB-127). TS: agentApi.ts:607
+/// sub-issues are (KOB-127). TS: hub/convex/agentApi.ts:609
 fn family_out(r: &Read, i: &Doc, ac: &Access, o: &mut Map<String, Value>) -> AppResult<()> {
-    let parent = match i.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-        Some(p) => r.get(Table::Issues, p)?,
-        None => None,
-    };
-    if let Some(parent) = parent {
-        if ac.open(parent.get("folderId").and_then(Value::as_str))? {
-            // lib/subIssues.ts keyOf: `${project?.key ?? '?'}-${number}`.
-            let project = r.get(Table::Projects, str_of(&parent, "projectId"))?;
-            let key = project
-                .as_ref()
-                .and_then(|p| p.get("key"))
-                .filter(|k| !k.is_null())
-                .map_or("?".into(), |k| template(Some(k)));
-            o.insert("parent".into(), json!(format!("{key}-{}", template(parent.get("number")))));
-        }
+    use super::super::issues::{child_totals, key_of_issue, visible_children, visible_parent};
+    if let Some(parent) = visible_parent(r, ac, i)? {
+        o.insert("parent".into(), json!(key_of_issue(r, &parent)?));
     }
-    if let Some(children) = i.get("children").filter(|c| truthy(Some(c))) {
-        o.insert(
-            "sub_issues_done".into(),
-            json!(format!("{} of {}", template(children.get("done")), template(children.get("total")))),
-        );
+    if truthy(i.get("children")) {
+        if let Some((done, total)) = child_totals(&visible_children(r, ac, i)?) {
+            o.insert("sub_issues_done".into(), json!(format!("{done} of {total}")));
+        }
     }
     Ok(())
 }

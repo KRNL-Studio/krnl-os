@@ -21,7 +21,7 @@ import {
 import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
-import { leaveFamily } from './lib/subIssues';
+import { assertMayLeaveFamily, leaveFamily } from './lib/subIssues';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
@@ -484,6 +484,7 @@ async function movable(
     // Its own code: the person may edit it, so the reason can be said in full.
     if (!here || !wanted || [...wanted].some((m) => !here.has(m))) fail('wider', WIDER);
   }
+  await assertMayLeaveFamily(ctx, me, issue);
   return issue;
 }
 
@@ -502,6 +503,8 @@ async function moveIssue(
   const project = (await ctx.db.get('projects', projectId))!;
   const from = (await ctx.db.get('projects', issue.projectId))!;
   const number = project.nextIssueNumber;
+  // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
+  await leaveFamily(ctx, (await ctx.db.get('issues', issue._id))!, me, `moved to ${project.name}`);
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
   let assigneeId = issue.assigneeId;
   let unassigned: string | undefined;
@@ -521,8 +524,6 @@ async function moveIssue(
     issueId: issue._id,
     key: `${from.key.toUpperCase()}-${issue.number}`,
   });
-  // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
-  await leaveFamily(ctx, issue, me._id, `moved to ${project.name}`);
   const key = `${project.key}-${number}`;
   await ctx.db.patch('issues', issue._id, {
     projectId: project._id,

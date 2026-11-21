@@ -2,7 +2,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx } from '../_generated/server';
 
 /** A line to write on an issue's activity: a comment, or a change made by a person, by GitHub or by a linked service. */
-export type ActivityLine = Pick<Doc<'issueActivity'>, 'kind' | 'body' | 'authorId' | 'github' | 'source'>;
+export type ActivityLine = Pick<Doc<'issueActivity'>, 'kind' | 'body' | 'authorId' | 'github' | 'source' | 'relatedIssueId'>;
 
 /**
  * The one way to write on an issue's activity. It also stamps the issue as updated now, so "sort by

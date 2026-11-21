@@ -15,7 +15,7 @@ use super::agent_api::names::decide;
 use super::args::{args, id_arg, optional};
 use super::github_store::take;
 use super::issue_bulk::{ids_of, reason, Skip};
-use super::issues::{add_activity, leave_family, next_rank, valid_assignee};
+use super::issues::{add_activity, assert_may_leave_family, leave_family, next_rank, valid_assignee};
 use super::js::js_number;
 use super::work_queue_state::queue_holds;
 use super::{fields, str_of, Functions, Run};
@@ -153,6 +153,7 @@ fn movable(
             return Err(fail("wider", WIDER));
         }
     }
+    assert_may_leave_family(ctx, w, me, &issue)?;
     Ok(issue)
 }
 
@@ -173,6 +174,9 @@ fn move_issue(
     let project = w.get(Table::Projects, project_id)?.expect("the project a move goes to is there");
     let from = w.get(Table::Projects, str_of(issue, "projectId"))?.expect("the project an issue is in is there");
     let number = project.get("nextIssueNumber").and_then(Value::as_f64).unwrap_or(0.0);
+    // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
+    let current = w.get(Table::Issues, id(issue))?.expect("the moving issue still exists");
+    leave_family(ctx, w, &current, me, &format!("moved to {}", str_of(&project, "name")))?;
     w.patch(Table::Projects, id(&project), fields(json!({ "nextIssueNumber": js_number(number + 1.0) })))?;
     let mut assignee_id = issue.get("assigneeId").and_then(Value::as_str).map(str::to_owned);
     let mut unassigned = None;
@@ -196,8 +200,6 @@ fn move_issue(
             "key": format!("{}-{old_number_text}", str_of(&from, "key").to_uppercase()),
         })),
     )?;
-    // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
-    leave_family(w, issue, id(me), &format!("moved to {}", str_of(&project, "name")))?;
     let key = format!("{}-{}", str_of(&project, "key"), number_text(&js_number(number)));
     let rank = next_rank(w, id(&project), str_of(issue, "status"))?;
     w.patch(

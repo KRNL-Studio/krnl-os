@@ -3,7 +3,9 @@
 // joins or leaves, changes status, or is deleted.
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { access, fail } from './access';
+import { access, fail, isAdmin, type Access } from './access';
+import { issueAt } from './issueKeys';
+import { projectsWithKey, workspaceProjects } from './projectKeys';
 import { addActivity } from './issueActivity';
 
 /** The most sub-issues one issue can have. */
@@ -31,10 +33,7 @@ export async function recountChildren(ctx: MutationCtx, parentId: Id<'issues'> |
   if (!parent) return;
   // Every child is read: CHILDREN_MAX is the most a parent can have, not a page of them.
   const all = await childrenOf(ctx, parentId);
-  const kids = all.filter((c) => c.status !== 'canceled');
-  const children = all.length
-    ? { done: kids.filter((c) => c.status === 'done').length, total: kids.length }
-    : undefined;
+  const children = childTotals(all);
   if (children?.done !== parent.children?.done || children?.total !== parent.children?.total)
     await ctx.db.patch('issues', parentId, { children });
 }
@@ -58,33 +57,79 @@ export async function assertParent(
     fail('bad_request', `${parentKey} has ${CHILDREN_MAX} sub-issues, the most an issue can have`);
 }
 
-/** Refuses closing a parent with open children unless the caller confirms. A hidden open child
- *  makes the refusal generic. */
+/** Refuses closing a parent with visible open children unless the caller confirms. */
 export async function assertMayClose(ctx: QueryCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string) {
-  const open = (await childrenOf(ctx, issue._id)).filter((c) => !isClosed(c.status));
+  const open = (await visibleChildren(ctx, access(ctx, me), issue)).filter((c) => !isClosed(c.status));
   if (!open.length) return;
-  const ac = access(ctx, me);
-  for (const c of open) if (!(await ac.can(c, 'issues', 'view'))) fail('conflict', `${key} has open sub-issues. Close them first, or confirm closing it with them open.`);
   const keys = await Promise.all(open.slice(0, 5).map((c) => keyOf(ctx, c)));
   fail('conflict', `${key} has ${open.length === 1 ? '1 open sub-issue' : `${open.length} open sub-issues`} (${keys.join(', ')}${open.length > 5 ? ', …' : ''}). Close them first, or confirm closing it with them open.`);
 }
 
-/** Takes an issue out of its family: from its parent, and its children from it. For a move to another project and
- *  for deleting it. Each side's activity says so. */
-export async function leaveFamily(ctx: MutationCtx, issue: Doc<'issues'>, by: Id<'members'>, why: string) {
+export async function visibleParent(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>) {
+  const parent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+  return parent && parent.workspaceId === issue.workspaceId && (await ac.can(parent, 'issues', 'view')) ? parent : null;
+}
+
+export async function visibleChildren(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>) {
+  const visible = [];
+  for (const child of await childrenOf(ctx, issue._id))
+    if (child.workspaceId === issue.workspaceId && await ac.can(child, 'issues', 'view')) visible.push(child);
+  return visible;
+}
+
+export function childTotals(children: Doc<'issues'>[]) {
+  if (!children.length) return undefined;
+  const counted = children.filter((c) => c.status !== 'canceled');
+  return { done: counted.filter((c) => c.status === 'done').length, total: counted.length };
+}
+
+export async function projectIssueFamily(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>) {
+  return {
+    ...issue,
+    parentId: (await visibleParent(ctx, ac, issue))?._id,
+    children: issue.children ? childTotals(await visibleChildren(ctx, ac, issue)) : undefined,
+  };
+}
+
+/** Old family activity stored a key in its text. Resolve it through the project's historical keys and moves. */
+export async function visibleFamilyActivity(ctx: QueryCtx, ac: Access, entry: Doc<'issueActivity'>) {
+  if (entry.kind !== 'change') return true;
+  let related = entry.relatedIssueId ? await ctx.db.get('issues', entry.relatedIssueId) : null;
+  if (!entry.relatedIssueId) {
+    const match = /^(?:added sub-issue |removed sub-issue |made it a sub-issue of |took it out of |is no longer a sub-issue of )([A-Za-z0-9]+)-(\d+)(?:$|: )/.exec(entry.body);
+    if (!match) return entry.body !== 'took it out of its parent' || isAdmin(ac.me);
+    const projects = await projectsWithKey(ctx, await workspaceProjects(ctx, ac.me.workspaceId), match[1]);
+    if (projects.length === 1) related = await issueAt(ctx, projects[0]._id, Number(match[2]));
+    if (related && related._creationTime > entry._creationTime) related = null;
+  }
+  // Workspace administrators can read the history even after the related issue has been deleted.
+  return related ? related.workspaceId === ac.me.workspaceId && await ac.can(related, 'issues', 'view') : isAdmin(ac.me);
+}
+
+/** Check every edge before a move or deletion can write to another issue. */
+export async function assertMayLeaveFamily(ctx: QueryCtx, me: Doc<'members'>, issue: Doc<'issues'>) {
+  const ac = access(ctx, me);
+  const parent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+  const children = await childrenOf(ctx, issue._id);
+  for (const relative of parent ? [parent, ...children] : children)
+    if (relative.workspaceId !== issue.workspaceId || !(await ac.can(relative, 'issues', 'edit'))) fail('not_found', 'No such issue');
+  return { parent, children };
+}
+
+/** Takes an issue out of its family. For a move to another project and for deleting it. */
+export async function leaveFamily(ctx: MutationCtx, issue: Doc<'issues'>, me: Doc<'members'>, why: string) {
+  const { parent, children } = await assertMayLeaveFamily(ctx, me, issue);
   const key = await keyOf(ctx, issue);
   if (issue.parentId) {
-    const parent = await ctx.db.get('issues', issue.parentId);
     await ctx.db.patch('issues', issue._id, { parentId: undefined });
     if (parent) {
       await recountChildren(ctx, parent._id);
-      await addActivity(ctx, parent._id, { authorId: by, kind: 'change', body: `removed sub-issue ${key}: ${why}` });
+      await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}: ${why}`, relatedIssueId: issue._id });
     }
   }
-  const kids = await childrenOf(ctx, issue._id);
-  for (const c of kids) {
-    await ctx.db.patch('issues', c._id, { parentId: undefined });
-    await addActivity(ctx, c._id, { authorId: by, kind: 'change', body: `is no longer a sub-issue of ${key}: ${why}` });
+  for (const child of children) {
+    await ctx.db.patch('issues', child._id, { parentId: undefined });
+    await addActivity(ctx, child._id, { authorId: me._id, kind: 'change', body: `is no longer a sub-issue of ${key}: ${why}`, relatedIssueId: issue._id });
   }
-  if (kids.length) await ctx.db.patch('issues', issue._id, { children: undefined });
+  if (children.length) await ctx.db.patch('issues', issue._id, { children: undefined });
 }

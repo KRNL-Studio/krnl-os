@@ -31,8 +31,6 @@ use crate::rpc::Ctx;
 const ISSUES_PAGE: usize = 200;
 /// At most this many issue rows are read for one page, however many projects there are.
 const READ_LIMIT: usize = 1000;
-/// lib/subIssues.ts:10
-const CHILDREN_MAX: usize = 100;
 
 fn fail(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::app(code, message)
@@ -58,14 +56,6 @@ impl Answer {
             o.insert(k.into(), v);
             o
         }))
-    }
-
-    /// A field only when there is something to say.
-    fn with_some(self, k: &str, v: Option<Visible<Value>>) -> Answer {
-        match v {
-            Some(v) => self.with(k, v),
-            None => self,
-        }
     }
 
     fn text(self, k: &str, v: Value) -> Answer {
@@ -915,7 +905,7 @@ pub fn issues(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Valu
     Ok(Answer(Visible::empty()).with("issues", list(rows)).text("nextCursor", next).done())
 }
 
-/// TS: agentApi.ts:1700
+/// TS: hub/convex/agentApi.ts:1719
 pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let asked = issue_ref(a)?;
     let ac = access(ctx, r, me);
@@ -925,11 +915,26 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
         return Err(fail("not_found", format!("No issue \"{asked}\". Use a key like VAL-12.")));
     };
     let issue_id = i.get()["_id"].clone();
-    let of_issue = |_: &Viewer, x: &Doc| x.get("issueId") == Some(&issue_id);
-    let activity = r
-        .scan(Table::IssueActivity, &[("issueId", issue_id.clone())], Order::Asc, None)?
-        .visible_page(&viewer, &of_issue, 200)
-        .0;
+    let walk = r.scan(Table::IssueActivity, &[("issueId", issue_id.clone())], Order::Asc, None)?;
+    let failed = RefCell::new(None);
+    // Activity belongs to its issue and carries no workspaceId of its own.
+    let belongs = |_: &Viewer, entry: &Doc| {
+        entry.get("issueId") == Some(&issue_id)
+            && super::super::issues::visible_family_activity(r, &ac, entry).unwrap_or_else(|e| {
+                *failed.borrow_mut() = Some(e);
+                false
+            })
+    };
+    let (activity, _) = super::super::scan::take_visible(
+        walk.take_while(|_| failed.borrow().is_none()),
+        &viewer,
+        200,
+        &belongs,
+        Some(1000),
+    );
+    if let Some(error) = failed.into_inner() {
+        return Err(error);
+    }
     let project_key = r.get(Table::Projects, str_of(i.get(), "projectId"))?.and_then(|p| p.get("key").cloned());
     let mut activity_out = Vec::new();
     for x in activity {
@@ -956,30 +961,9 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
         })?);
     }
     let children = if truthy(i.get().get("children")) {
-        let of_parent = Index::get(Table::Issues, "by_parentId")?.eq("parentId", issue_id.clone());
-        let mut take = Take::new(&viewer, CHILDREN_MAX, usize::MAX);
-        take.feed(r.walk(&of_parent, Order::Asc, None)?, &|c| ac.can(&Place::of(c), Feature::Issues, Level::View))?;
-        let key = super::shapes::template(project_key.as_ref());
-        let rows: Vec<Visible<Value>> = take
-            .finish()
-            .0
-            .into_iter()
-            .map(|c| {
-                c.map(|c| {
-                    let mut o = Map::new();
-                    o.insert("key".into(), json!(format!("{key}-{}", super::shapes::template(c.get("number")))));
-                    for k in ["title", "status"] {
-                        if let Some(v) = c.get(k) {
-                            o.insert(k.into(), v.clone());
-                        }
-                    }
-                    Value::Object(o)
-                })
-            })
-            .collect();
-        Some(list(rows))
+        super::super::issues::visible_children(r, &ac, i.get())?
     } else {
-        None
+        Vec::new()
     };
     let checklist = has_checklist(i.get()).then(|| checklist_out(r, i.get())).transpose()?;
     let shown = try_map(i, |i| {
@@ -988,18 +972,30 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
             m.extend(github_of(r, &i)?);
             // pinsForAgent adds the issue's dev mode pins and screenshots.
             m.extend(crate::functions::devmode::pins_for_agent(ctx, r, &i)?.as_object().cloned().unwrap());
+            if !children.is_empty() {
+                let key = super::shapes::template(project_key.as_ref());
+                let rows = children
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "key": format!("{key}-{}", super::shapes::template(c.get("number"))),
+                            "title": c["title"], "status": c["status"],
+                        })
+                    })
+                    .collect();
+                m.insert("sub_issues".into(), Value::Array(rows));
+            }
             if let Some(c) = checklist {
                 m.insert("checklist".into(), c);
             }
         }
         Ok(o)
     })?;
-    let mut answer = Answer(shown.map(|o| match o {
+    let answer = Answer(shown.map(|o| match o {
         Value::Object(m) => m,
         _ => Map::new(),
     }))
     .with("activity", list(activity_out));
-    answer = answer.with_some("sub_issues", children);
     Ok(answer.done())
 }
 

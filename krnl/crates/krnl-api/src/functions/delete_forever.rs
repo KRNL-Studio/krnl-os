@@ -19,7 +19,7 @@ use super::database_relations::random_uuid;
 use super::database_runtime::database_descendants;
 use super::database_shared::display_value;
 use super::databases::{update_for, RowEdit};
-use super::issues::leave_family;
+use super::issues::{assert_may_leave_family, leave_family};
 use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::many::{each_once, MANY_MAX};
 use super::purge::{census, purge_within, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
@@ -493,6 +493,9 @@ fn allowed(ctx: &Ctx, r: &Read, me: &Doc, t: &Target) -> AppResult<Item> {
         _ => return Err(fail("not_found", format!("No such {}", t.kind()))),
     };
     right_to(ctx, r, me, t, &item)?;
+    if let Target::Issue(_) = t {
+        assert_may_leave_family(ctx, r, me, &item.row)?;
+    }
     Ok(item)
 }
 
@@ -556,7 +559,7 @@ fn delete_allowed(
     }
     // Its parent counts one fewer, and its sub-issues stay as issues of their own.
     if let Target::Issue(_) = t {
-        leave_family(w, &item.row, id_of(me), "deleted for good")?;
+        leave_family(ctx, w, &item.row, me, "deleted for good")?;
     }
     if let Target::Row(_) = t {
         return delete_row(ctx, w, me, &item.row, budget);
