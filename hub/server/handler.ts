@@ -420,6 +420,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       const ran = await runDueJobs();
+      await runMutation(newRoot(null), { component: '', udfPath: 'deletions:sweep' }, {}).catch((error) =>
+        console.error('purge recovery failed', error),
+      );
       // Changes on their way to what changed? whose try was lost with the server that ran it (convex/releaseFeeds.ts).
       await runMutation(newRoot(null), { component: '', udfPath: 'releaseFeeds:sweep' }, {}).catch((error) =>
         console.error('release feed sweep failed', error),

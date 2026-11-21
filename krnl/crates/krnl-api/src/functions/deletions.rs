@@ -9,11 +9,16 @@ use serde_json::Value;
 
 use super::args::{args, id_arg, optional};
 use super::js::truthy;
-use super::purge::{purge, root_of, Counts, Options, Progress, Root};
+use super::purge::{purge, recover_purges, root_of, Counts, Options, Progress, Root};
 use super::{Job, Jobs};
+use crate::access::active_deletion;
 use crate::App;
 
-pub const JOBS: Jobs = &[("deletions:start", Job::Mutation(start)), ("deletions:step", Job::Mutation(step))];
+pub const JOBS: Jobs = &[
+    ("deletions:start", Job::Mutation(start)),
+    ("deletions:step", Job::Mutation(step)),
+    ("deletions:sweep", Job::Mutation(sweep)),
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,7 +32,7 @@ struct StartArgs {
 /// Start removing a root: a doc, database, database row, channel, message, issue, project, workspace or
 /// account. Refused with a conflict, and nothing written, while a message still has replies (they are
 /// other people's, so step 2 leaves a "deleted" line instead) or a run is queued or running beneath the
-/// root. TS: deletions.ts:21
+/// root. TS: hub/convex/deletions.ts:22
 fn start(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let StartArgs { root, by } = args(a)?;
     id_arg(&root.id, root.kind.table(), "id")?;
@@ -43,16 +48,32 @@ fn start(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StepArgs {
     deletion_id: String,
+    #[serde(default)]
+    scheduled_id: Option<String>,
 }
 
 /// The next batch of a purge that `start` or an earlier `step` could not finish in one call.
-/// TS: deletions.ts:43
+/// TS: hub/convex/deletions.ts:44
 fn step(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    let StepArgs { deletion_id } = args(a)?;
+    let StepArgs { deletion_id, scheduled_id } = args(a)?;
     id_arg(&deletion_id, Table::Deletions, "deletionId")?;
     let log = w.get(Table::Deletions, &deletion_id)?;
-    let Some(root) = log.as_ref().filter(|l| !truthy(l.get("finishedAt"))).and_then(root_of) else {
-        return Ok(Progress { deletion_id, done: true, removed: Counts::default() }.to_json());
-    };
-    Ok(purge(w, &root, Options { by: None, deletion_id: Some(deletion_id) })?.to_json())
+    let root = log
+        .as_ref()
+        .filter(|log| {
+            !truthy(log.get("finishedAt")) && log.get("next").and_then(Value::as_str) == scheduled_id.as_deref()
+        })
+        .and_then(root_of);
+    if let Some(root) = root {
+        if active_deletion(w, &root.id)?.is_some_and(|current| current["_id"] == deletion_id) {
+            return Ok(purge(w, &root, Options { by: None, deletion_id: Some(deletion_id) })?.to_json());
+        }
+    }
+    Ok(Progress { deletion_id, done: true, removed: Counts::default() }.to_json())
+}
+
+// TS: hub/convex/deletions.ts:59 (sweep)
+fn sweep(_app: &App, w: &Write, _a: Value) -> AppResult<Value> {
+    recover_purges(w)?;
+    Ok(Value::Null)
 }

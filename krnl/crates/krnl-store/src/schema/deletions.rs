@@ -21,9 +21,16 @@ pub(super) static SCHEMA: Schema = Schema {
             key!("deletions", "finishedAt"),
             "create index deletions_by_rootId_and_finishedAt on deletions (ix_rootId_t, ix_rootId_v, ix_finishedAt_t, ix_finishedAt_v, created, id)",
         ),
+    }, Migration {
+        name: "deletions/003-purge-recovery",
+        sql: concat!(
+            key!("deletions", "retryAt"),
+            "create index deletions_by_finishedAt_and_retryAt on deletions (ix_finishedAt_t, ix_finishedAt_v, ix_retryAt_t, ix_retryAt_v, created, id)",
+        ),
     }],
     indexes: &[
         Index::new(Table::Deletions, "by_workspaceId", &["workspaceId"]),
         Index::new(Table::Deletions, "by_rootId_and_finishedAt", &["rootId", "finishedAt"]),
+        Index::new(Table::Deletions, "by_finishedAt_and_retryAt", &["finishedAt", "retryAt"]),
     ],
 };

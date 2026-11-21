@@ -576,10 +576,15 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
     // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
     let folder = up.map_or(Value::Null, |p| json!(p));
     let mut more = false;
+    let mut waiting = false;
     for table in [Table::Issues, Table::Channels, Table::Docs, Table::Boards, Table::Databases] {
         let rows = filed_in(w, table, id(f), FOLDER_CONTENTS + 1)?;
         more |= rows.len() > FOLDER_CONTENTS;
         for row in rows.iter().take(FOLDER_CONTENTS) {
+            if active_deletion(w, id(row))?.is_some() {
+                waiting = true;
+                continue;
+            }
             w.patch(table, id(row), fields(json!({ "folderId": folder })))?;
             if table == Table::Issues {
                 touch_issue(w, id(row))?;
@@ -588,8 +593,9 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
         }
     }
     more |= move_kept_rows(w, f, up)?;
-    if more {
-        scheduler::run_after(w, 0.0, "folders:removeRest", json!({ "folderId": id(f) }))?;
+    if more || waiting {
+        let delay = if waiting { 60_000.0 } else { 0.0 };
+        scheduler::run_after(w, delay, "folders:removeRest", json!({ "folderId": id(f) }))?;
     } else {
         w.delete(Table::Folders, id(f))?;
     }

@@ -857,6 +857,27 @@ export type PurgeProgress = {
   removed: Counts;
 };
 
+const PURGE_RETRY_MS = 5 * 60_000;
+const MERGE_LOGS = 32;
+
+async function queuePurgeStep(ctx: MutationCtx, deletionId: Id<'deletions'>) {
+  const next = await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId });
+  return { next, retryAt: Date.now() + PURGE_RETRY_MS };
+}
+
+export async function recoverPurges(ctx: MutationCtx) {
+  const now = Date.now();
+  const logs = await ctx.db.query('deletions').withIndex('by_finishedAt_and_retryAt', (q) =>
+    q.eq('finishedAt', undefined).lte('retryAt', now)).take(16);
+  for (const log of logs) {
+    const current = await activeDeletion(ctx, log.rootId);
+    const retry = current?._id === log._id && await stalled(ctx, log.next);
+    await ctx.db.patch('deletions', log._id, retry
+      ? await queuePurgeStep(ctx, log._id)
+      : { retryAt: now + PURGE_RETRY_MS });
+  }
+}
+
 /**
  * Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
  * left the call schedules the next (internal.deletions.step), which carries on until nothing is. The
@@ -874,9 +895,9 @@ export async function purge(
     budget?: { left: number };
   } = {},
 ): Promise<PurgeProgress> {
-  let log = options.deletionId ? await ctx.db.get('deletions', options.deletionId) : await activeDeletion(ctx, root.id);
-  // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
-  if (options.deletionId && !log)
+  let log = await activeDeletion(ctx, root.id);
+  // A superseded step or a log that went with its workspace has no work left.
+  if (options.deletionId && options.deletionId !== log?._id)
     return { deletionId: options.deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
   if (!options.deletionId && log && !(await stalled(ctx, log.next)))
     return { deletionId: log._id, done: false, removed: { rows: 0, files: 0, bytes: 0 } };
@@ -901,19 +922,30 @@ export async function purge(
     });
     log = (await ctx.db.get('deletions', id))!;
   }
+  // Old writers could leave multiple logs. Roll their committed counts into the current one, in batches.
+  const logs = await ctx.db.query('deletions').withIndex('by_rootId_and_finishedAt', (q) =>
+    q.eq('rootId', root.id).eq('finishedAt', undefined)).order('desc').take(MERGE_LOGS + 1);
+  const totals = { rows: log.rows, files: log.files, bytes: log.bytes };
+  for (const duplicate of logs.slice(1)) {
+    totals.rows += duplicate.rows;
+    totals.files += duplicate.files;
+    totals.bytes += duplicate.bytes;
+    await ctx.db.patch('deletions', duplicate._id, {
+      rows: 0, files: 0, bytes: 0, finishedAt: Date.now(), next: undefined, retryAt: undefined, supersededBy: log._id,
+    });
+  }
   // A reply's row goes last, in whichever call finishes it; its thread is seen to then (replyGone).
   const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
-  const done = await pass(ctx, root, removed, options.budget?.left ?? PURGE_BATCH);
+  const done = logs.length <= MERGE_LOGS && await pass(ctx, root, removed, options.budget?.left ?? PURGE_BATCH);
   if (options.budget) options.budget.left -= removed.rows + removed.files;
   // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
-  const next = done ? undefined : await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
+  const step = done ? { next: undefined, retryAt: undefined, finishedAt: Date.now() } : await queuePurgeStep(ctx, log._id);
   await ctx.db.patch('deletions', log._id, {
-    rows: log.rows + removed.rows,
-    files: log.files + removed.files,
-    bytes: log.bytes + removed.bytes,
-    next,
-    ...(done ? { finishedAt: Date.now() } : {}),
+    rows: totals.rows + removed.rows,
+    files: totals.files + removed.files,
+    bytes: totals.bytes + removed.bytes,
+    ...step,
   });
   if (done && parentId) await replyGone(ctx, parentId, options.by ?? log.by);
   return { deletionId: log._id, done, removed };

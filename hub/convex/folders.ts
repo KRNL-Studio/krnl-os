@@ -280,16 +280,21 @@ async function removeBatch(ctx: MutationCtx, f: Doc<'folders'>, all: Map<Id<'fol
       more = true;
     }
   }
-  for (const i of issues) {
-    await ctx.db.patch('issues', i._id, { folderId: up });
-    await touchIssue(ctx, i._id);
+  let waiting = false;
+  for (const [table, rows] of [
+    ['issues', issues], ['channels', channels], ['docs', docs], ['boards', boards], ['databases', databases],
+  ] as const) {
+    for (const row of rows) {
+      if (await activeDeletion(ctx, row._id)) {
+        waiting = true;
+        continue;
+      }
+      await ctx.db.patch(table, row._id, { folderId: up });
+      if (table === 'issues') await touchIssue(ctx, row._id as Id<'issues'>);
+      moved++;
+    }
   }
-  for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
-  for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
-  for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
-  for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
-  moved += issues.length + channels.length + docs.length + boards.length + databases.length;
-  if (more) await ctx.scheduler.runAfter(0, internal.folders.removeRest, { folderId: f._id });
+  if (more || waiting) await ctx.scheduler.runAfter(waiting ? 60_000 : 0, internal.folders.removeRest, { folderId: f._id });
   else await ctx.db.delete('folders', f._id);
   return { moved };
 }

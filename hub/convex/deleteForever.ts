@@ -157,10 +157,10 @@ async function sees(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item) {
 async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item) {
   const person = await deciderFor(ctx, me);
   const admin = isAdmin(person);
-  const log = await activeDeletion(ctx, t.id);
   if (t.kind === 'project') {
     const project = item.row as Doc<'projects'>;
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a project');
+    const log = await activeDeletion(ctx, t.id);
     if (project.deletingAt || log) {
       // Asking again carries on a deletion whose next batch failed; one still going is left to finish.
       if (log && !(await stalled(ctx, log.next))) fail('bad_request', 'It is being deleted for good already');
@@ -192,13 +192,10 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
     return;
   }
   await assertCanAt(ctx, me, await placeOf(ctx, me, t, item), FEATURE[t.kind], 'edit', t.kind);
-  if (log && !(await stalled(ctx, log.next))) fail('bad_request', 'It is being deleted for good already');
   if (t.kind === 'channel') {
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a channel');
     if ((item.row as Doc<'channels'>).name === 'general') fail('bad_request', 'Every room keeps its general channel');
-    return;
-  }
-  if (t.kind === 'doc') {
+  } else if (t.kind === 'doc') {
     const doc = item.row as Doc<'docs'>;
     if (doc.databaseRowId || doc.databaseTemplateId)
       fail('bad_request', 'A database page goes with its row or template, not on its own');
@@ -211,6 +208,8 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
       : (item.row as { createdBy?: Doc<'members'>['_id'] }).createdBy;
   if (!admin && made !== me._id && made !== person._id)
     fail('forbidden', `Only whoever made this ${t.kind}, or an owner or admin, can delete it for good`);
+  const log = await activeDeletion(ctx, t.id);
+  if (log && !(await stalled(ctx, log.next))) fail('bad_request', 'It is being deleted for good already');
 }
 
 /** How a table's rows are named in "what goes". A table with no words here is counted as other records. */

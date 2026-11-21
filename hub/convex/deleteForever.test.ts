@@ -785,3 +785,49 @@ test.each(['doc', 'database'] as const)('an unfinished %s purge blocks use and a
   expect(await owner.mutation(api.deleteForever.remove, request)).toEqual({ done: true });
   expect(await owner.run((ctx) => ctx.db.get('deletions', deletionId))).toMatchObject({ finishedAt: expect.any(Number) });
 });
+
+test('an editor who did not create the page gets the same refusal during its purge', async () => {
+  const { t, priya, sam, ws, vale } = await world();
+  const doc = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: vale, title: 'Launch plan' });
+  const target = { kind: 'doc' as const, id: doc };
+  const remove = () => sam.mutation(api.deleteForever.remove, { target, confirm: 'Launch plan' });
+  await expect(remove()).rejects.toThrow('Only whoever made this doc');
+  await t.run(async (ctx) => {
+    const log = await ctx.db.insert('deletions', { kind: 'doc', rootId: doc, workspaceId: ws,
+      startedAt: Date.now(), rows: 0, files: 0, bytes: 0 });
+    const next = await ctx.scheduler.runAfter(60_000, internal.deletions.step, { deletionId: log });
+    await ctx.db.patch('deletions', log, { next });
+  });
+  await expect(remove()).rejects.toThrow('Only whoever made this doc');
+});
+
+test('the purge sweep recovers a hidden database and fences duplicate logs and steps', async () => {
+  const { t, owner, ws, vale, gone, settle } = await world();
+  const database = await owner.mutation(api.databases.create, { workspaceId: ws, projectId: vale, name: 'Venues' });
+  const { older, earlier, current, stale, failed } = await t.run(async (ctx) => {
+    const props = { kind: 'database' as const, rootId: database, workspaceId: ws, startedAt: Date.now(), files: 0, bytes: 0 };
+    const older = await ctx.db.insert('deletions', { ...props, rows: 2 });
+    const earlier = await ctx.scheduler.runAfter(60_000, internal.deletions.step, { deletionId: older });
+    await ctx.db.patch('deletions', older, { next: earlier });
+    const current = await ctx.db.insert('deletions', { ...props, rows: 3 });
+    const stale = await ctx.scheduler.runAfter(60_000, internal.deletions.step, { deletionId: current });
+    const failed = await ctx.scheduler.runAfter(60_000, internal.deletions.step, { deletionId: current });
+    await ctx.db.patch('deletions', current, { next: failed });
+    return { older, earlier, current, stale, failed };
+  });
+  await t.run((ctx) => ctx.scheduler.cancel(failed));
+  const { newRoot, pathOf, runMutation } = await import('../server/engine/runtime');
+  for (const [deletionId, scheduledFunctionId] of [[older, earlier], [current, stale]] as const) {
+    const predecessor = newRoot(null);
+    predecessor.scheduledFunctionId = scheduledFunctionId;
+    expect(await runMutation(predecessor, pathOf(internal.deletions.step), { deletionId }))
+      .toMatchObject({ removed: { rows: 0, files: 0, bytes: 0 } });
+  }
+  expect(await gone('databases', database)).toBe(false);
+  await expect(owner.query(api.databases.get, { databaseId: database })).rejects.toThrow('No such database');
+  await t.mutation(internal.deletions.sweep, {});
+  await settle();
+  expect(await gone('databases', database)).toBe(true);
+  expect(await t.run((ctx) => ctx.db.get('deletions', older))).toMatchObject({ rows: 0, supersededBy: current, finishedAt: expect.any(Number) });
+  expect(await t.run((ctx) => ctx.db.get('deletions', current))).toMatchObject({ rows: 7, finishedAt: expect.any(Number) });
+});

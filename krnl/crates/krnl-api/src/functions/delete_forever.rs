@@ -238,12 +238,12 @@ fn leased(project: &Doc, field: &str) -> bool {
 fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<()> {
     let person = decider_for(ctx, r, me, Decision::Delete)?;
     let admin = is_admin(&person);
-    let log = active_deletion(r, t.id())?;
     if let Target::Project(_) = t {
         let project = &item.row;
         if !admin {
             return Err(fail("forbidden", "Only an owner or admin can delete a project"));
         }
+        let log = active_deletion(r, t.id())?;
         if truthy(project.get("deletingAt")) || log.is_some() {
             // Asking again carries on a deletion whose next batch failed; one still going is left to finish.
             if let Some(log) = log {
@@ -299,11 +299,6 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
     }
     let place = place_of(ctx, r, me, t, item)?;
     assert_can_at(ctx, r, me, &place, feature(t), Level::Edit, t.kind())?;
-    if let Some(log) = log {
-        if !stalled(r, log.get("next"))? {
-            return Err(fail("bad_request", "It is being deleted for good already"));
-        }
-    }
     if let Target::Channel(_) = t {
         if !admin {
             return Err(fail("forbidden", "Only an owner or admin can delete a channel"));
@@ -311,9 +306,7 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
         if str_of(&item.row, "name") == "general" {
             return Err(fail("bad_request", "Every room keeps its general channel"));
         }
-        return Ok(());
-    }
-    if let Target::Doc(_) = t {
+    } else if let Target::Doc(_) = t {
         if truthy(item.row.get("databaseRowId")) || truthy(item.row.get("databaseTemplateId")) {
             return Err(fail("bad_request", "A database page goes with its row or template, not on its own"));
         }
@@ -333,6 +326,11 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
             "forbidden",
             format!("Only whoever made this {}, or an owner or admin, can delete it for good", t.kind()),
         ));
+    }
+    if let Some(log) = active_deletion(r, t.id())? {
+        if !stalled(r, log.get("next"))? {
+            return Err(fail("bad_request", "It is being deleted for good already"));
+        }
     }
     Ok(())
 }

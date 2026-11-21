@@ -1060,7 +1060,7 @@ fn a_purge_that_starts_again_after_its_root_went_still_removes_what_was_left_ben
 // TS: purge.test.ts:1380
 #[test]
 fn nothing_public_reaches_it() {
-    for name in ["deletions:start", "deletions:step"] {
+    for name in ["deletions:start", "deletions:step", "deletions:sweep"] {
         assert!(job(name).is_some(), "{name}");
         assert!(["query", "mutation", "action"].iter().all(|k| find(name, k).is_none()), "{name}");
     }

@@ -275,7 +275,7 @@ fn run_job(app: &Arc<App>, id: &str) -> Ran {
     };
     let name = str_of(&job, "name").to_owned();
     let mut args = job.get("args").and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
-    if name == "databaseImports:work" {
+    if matches!(name.as_str(), "databaseImports:work" | "deletions:step") {
         if let Some(args) = args.as_object_mut() {
             args.insert("scheduledId".into(), json!(id));
         }
@@ -473,6 +473,7 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     if let Err(e) = purge(app, now_ms()) {
         tracing::error!("[jobs] purging finished jobs failed: {e:#}");
     }
+    run_periodic_jobs(app, &["deletions:sweep"]);
     run_periodic_jobs(app, after_due);
 }
 

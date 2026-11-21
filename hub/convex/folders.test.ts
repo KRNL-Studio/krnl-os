@@ -384,3 +384,23 @@ test('the access dialog offers someone who joined after 500 people outside the p
   const folderId = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
   expect((await owner.query(api.folders.audience, { folderId }))!.people.map((p) => p.name)).toContain('Late');
 });
+
+test('removing a folder leaves a purging database filed there until it is gone', async () => {
+  const { t, owner, ws, res } = await world();
+  const folderId = await owner.mutation(api.folders.create, { projectId: res, name: 'Folder' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId, name: 'Purging' });
+  const kept = await owner.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId, name: 'Kept' });
+  await t.run((ctx) => ctx.db.insert('deletions', {
+    kind: 'database', rootId: databaseId, workspaceId: ws, startedAt: Date.now(), rows: 0, files: 0, bytes: 0,
+  }));
+  expect(await owner.mutation(api.folders.remove, { folderId })).toEqual({ moved: 1 });
+  expect(await t.run((ctx) => ctx.db.get('databases', databaseId))).toMatchObject({ folderId });
+  expect((await t.run((ctx) => ctx.db.get('databases', kept)))?.folderId).toBeUndefined();
+  expect(await t.run((ctx) => ctx.db.get('folders', folderId))).not.toBeNull();
+  await t.mutation(internal.deletions.sweep, {});
+  await t.finishAllScheduledFunctions(() => {});
+  await t.mutation(internal.folders.removeRest, { folderId });
+  expect(await t.run((ctx) => ctx.db.get('databases', databaseId))).toBeNull();
+  expect(await t.run((ctx) => ctx.db.get('folders', folderId))).toBeNull();
+  expect(await t.run((ctx) => ctx.db.get('databases', kept))).not.toBeNull();
+});

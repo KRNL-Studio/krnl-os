@@ -1673,10 +1673,40 @@ fn number(d: &Doc, field: &str) -> f64 {
     d.get(field).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+const PURGE_RETRY_MS: f64 = 5.0 * 60_000.0;
+const MERGE_LOGS: usize = 32;
+
+// TS: hub/convex/lib/purge.ts:863 queuePurgeStep
+fn queue_purge_step(w: &Write, deletion_id: &str) -> AppResult<Doc> {
+    let next = scheduler::run_after(w, 0.0, "deletions:step", json!({"deletionId":deletion_id}))?;
+    Ok(fields(json!({"next":next, "retryAt":js_number(now_ms() + PURGE_RETRY_MS)})))
+}
+
+// TS: hub/convex/lib/purge.ts:868 recoverPurges
+pub(super) fn recover_purges(w: &Write) -> AppResult<()> {
+    let now = now_ms();
+    let range = Index::get(Table::Deletions, "by_finishedAt_and_retryAt")?
+        .eq("finishedAt", Value::Null)
+        .lte("retryAt", js_number(now));
+    for log in take_rows(w.walk(&range, Order::Asc, None)?, 16) {
+        let deletion_id = id_of(&log);
+        let current = active_deletion(w, str_of(&log, "rootId"))?;
+        let retry =
+            current.as_ref().is_some_and(|current| id_of(current) == deletion_id) && stalled(w, log.get("next"))?;
+        let patch = if retry {
+            queue_purge_step(w, &deletion_id)?
+        } else {
+            fields(json!({"retryAt":js_number(now + PURGE_RETRY_MS)}))
+        };
+        w.patch(Table::Deletions, &deletion_id, patch)?;
+    }
+    Ok(())
+}
+
 /// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
-/// kind and id, who asked, and how much went. TS: lib/purge.ts:866 purge
+/// kind and id, who asked, and how much went. TS: hub/convex/lib/purge.ts:887 purge
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
     purge_within(w, root, options, None)
 }
@@ -1684,13 +1714,12 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
 /// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
 /// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
 pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
-    let found = match &options.deletion_id {
-        Some(id) => w.get(Table::Deletions, id)?,
-        None => active_deletion(w, &root.id)?,
-    };
-    // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
-    if let (Some(id), None) = (&options.deletion_id, &found) {
-        return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+    let found = active_deletion(w, &root.id)?;
+    // A superseded step or a log that went with its workspace has no work left.
+    if let Some(id) = &options.deletion_id {
+        if found.as_ref().is_none_or(|log| id_of(log) != *id) {
+            return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+        }
     }
     if let (None, Some(log)) = (&options.deletion_id, &found) {
         if !stalled(w, log.get("next"))? {
@@ -1725,6 +1754,25 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
         }
     };
     let log_id = id_of(&log);
+    // Old writers could leave multiple logs. Roll their committed counts into the current one, in batches.
+    let range = Index::get(Table::Deletions, "by_rootId_and_finishedAt")?
+        .eq("rootId", root.id.as_str())
+        .eq("finishedAt", Value::Null);
+    let logs = take_rows(w.walk(&range, Order::Desc, None)?, MERGE_LOGS + 1);
+    let (mut rows, mut files, mut bytes) = (number(&log, "rows"), number(&log, "files"), number(&log, "bytes"));
+    for duplicate in logs.iter().skip(1) {
+        rows += number(duplicate, "rows");
+        files += number(duplicate, "files");
+        bytes += number(duplicate, "bytes");
+        w.patch(
+            Table::Deletions,
+            &id_of(duplicate),
+            fields(json!({
+                "rows":0, "files":0, "bytes":0, "finishedAt":js_number(now_ms()), "next":null, "retryAt":null,
+                "supersededBy":log_id,
+            })),
+        )?;
+    }
     // A reply's row goes last, in whichever call finishes it; its thread is seen to then (`reply_gone`).
     let parent_id = match root.kind {
         RootKind::Message => w
@@ -1733,25 +1781,23 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
         _ => None,
     };
     let mut removed = Counts::default();
-    let done = pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
+    let done =
+        logs.len() <= MERGE_LOGS && pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
     if let Some(left) = budget {
         *left -= removed.rows + removed.files;
     }
     // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
-    let next = match done {
-        true => Value::Null,
-        false => json!(scheduler::run_after(w, 0.0, "deletions:step", json!({ "deletionId": log_id }))?),
+    let mut patch = if done {
+        fields(json!({"next":null, "retryAt":null, "finishedAt":js_number(now_ms())}))
+    } else {
+        queue_purge_step(w, &log_id)?
     };
-    let mut patch = json!({
-        "rows": js_number(number(&log, "rows") + removed.rows as f64),
-        "files": js_number(number(&log, "files") + removed.files as f64),
-        "bytes": js_number(number(&log, "bytes") + removed.bytes),
-        "next": next,
-    });
-    if done {
-        patch["finishedAt"] = js_number(now_ms());
-    }
-    w.patch(Table::Deletions, &log_id, fields(patch))?;
+    patch.extend(fields(json!({
+        "rows": js_number(rows + removed.rows as f64),
+        "files": js_number(files + removed.files as f64),
+        "bytes": js_number(bytes + removed.bytes),
+    })));
+    w.patch(Table::Deletions, &log_id, patch)?;
     if let (true, Some(parent)) = (done, parent_id) {
         let by = options.by.or_else(|| log.get("by").and_then(Value::as_str).map(str::to_owned));
         reply_gone(w, &parent, by)?;
@@ -1760,7 +1806,7 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
 }
 
 /// A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes
-/// too (KOB-35). TS: lib/purge.ts:923 replyGone
+/// too (KOB-35). TS: hub/convex/lib/purge.ts:955 replyGone
 fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
     let empty = is_deleted(&root) && replies_to(w, root_id)?.is_empty();
@@ -1774,7 +1820,7 @@ fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     Ok(())
 }
 
-/// The root a log row started from. TS: lib/purge.ts:937 rootOf
+/// The root a log row started from. TS: hub/convex/lib/purge.ts:969 rootOf
 pub(crate) fn root_of(log: &Doc) -> Option<Root> {
     let kind: RootKind = serde_json::from_value(log.get("kind")?.clone()).ok()?;
     let id = log.get("rootId").and_then(Value::as_str)?;

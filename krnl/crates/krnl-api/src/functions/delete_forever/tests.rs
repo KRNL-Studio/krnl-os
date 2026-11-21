@@ -1615,3 +1615,121 @@ fn an_unfinished_doc_or_database_purge_blocks_use_and_resumes_the_same_log() {
         assert!(log["finishedAt"].is_number());
     }
 }
+
+// TS: hub/convex/deleteForever.test.ts (an editor who did not create the page)
+#[test]
+fn a_non_creator_cannot_learn_that_a_page_has_an_active_purge() {
+    use crate::scheduler;
+    let f = Fx::new("purge-authorisation");
+    let doc = f.doc(&f.priya, "Launch plan", None);
+    let expected = "Only whoever made this doc, or an owner or admin, can delete it for good";
+    assert_eq!(f.remove(&f.sam, "doc", &doc, "Launch plan").unwrap_err().to_string(), expected);
+    f.w.app
+        .store
+        .write(|w| {
+            let log = w.insert(
+                Table::Deletions,
+                fields(json!({
+                    "kind":"doc","rootId":doc,"workspaceId":f.s.ws,"startedAt":now_ms(),"rows":0,"files":0,"bytes":0,
+                })),
+            )?;
+            let next = scheduler::run_after(w, 60_000.0, "deletions:step", json!({"deletionId":log}))?;
+            w.patch(Table::Deletions, &log, fields(json!({"next":next})))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.remove(&f.sam, "doc", &doc, "Launch plan").unwrap_err().to_string(), expected);
+}
+
+// TS: hub/convex/deleteForever.test.ts (the purge sweep recovers a hidden database)
+#[test]
+fn the_purge_sweep_recovers_a_hidden_database_and_fences_old_logs_and_jobs() {
+    use crate::functions::{job, Job};
+    use crate::scheduler;
+    let f = Fx::new("purge-recovery-fencing");
+    let database = f.made(
+        &f.rohit,
+        "databases:create",
+        json!({
+            "workspaceId":f.s.ws,"projectId":f.vale,"name":"Venues",
+        }),
+    );
+    let app = &f.w.app;
+    let (older, earlier, current, stale) = app.store.write(|w| {
+        let insert = |rows| w.insert(Table::Deletions, fields(json!({
+            "kind":"database","rootId":database,"workspaceId":f.s.ws,"startedAt":now_ms(),"rows":rows,"files":0,"bytes":0,
+        })));
+        let older = insert(2)?;
+        let earlier = scheduler::run_after(w, 60_000.0, "deletions:step", json!({"deletionId":older}))?;
+        w.patch(Table::Deletions, &older, fields(json!({"next":earlier})))?;
+        let current = insert(3)?;
+        let stale = scheduler::run_after(w, 60_000.0, "deletions:step", json!({"deletionId":current}))?;
+        let failed = scheduler::run_after(w, 60_000.0, "deletions:step", json!({"deletionId":current}))?;
+        scheduler::cancel(w, &failed)?;
+        w.patch(Table::Deletions, &current, fields(json!({"next":failed})))?;
+        Ok((older, earlier, current, stale))
+    }).unwrap();
+    let Some(Job::Mutation(step)) = job("deletions:step") else { panic!("missing deletions:step") };
+    for (deletion_id, scheduled_id) in [(&older, earlier), (&current, stale)] {
+        let result = app
+            .store
+            .write(|w| Ok(step(app, w, json!({"deletionId":deletion_id,"scheduledId":scheduled_id}))?))
+            .unwrap();
+        assert_eq!(result["removed"], json!({"rows":0,"bytes":0,"files":0}));
+    }
+    assert!(!f.gone(Table::Databases, &database));
+    assert_eq!(f.no(&f.rohit, "databases:get", json!({"databaseId":database})), "No such database");
+    scheduler::run_periodic(app);
+    let Some(next) = f.row(Table::Deletions, &current).unwrap()["next"].as_str().map(str::to_owned) else {
+        panic!("sweep left the purge stalled")
+    };
+    let result = app.store.write(|w| Ok(step(app, w, json!({"deletionId":current,"scheduledId":next}))?)).unwrap();
+    assert_eq!(result["done"], true);
+    assert!(f.gone(Table::Databases, &database));
+    let replaced = f.row(Table::Deletions, &older).unwrap();
+    assert_eq!(replaced["rows"], 0);
+    assert_eq!(replaced["supersededBy"], current);
+    assert!(replaced["finishedAt"].is_number());
+    let total = f.row(Table::Deletions, &current).unwrap();
+    assert_eq!(total["rows"], 7);
+    assert!(total["finishedAt"].is_number());
+}
+
+// TS: hub/convex/folders.test.ts (removing a folder leaves a purging database filed there)
+#[test]
+fn removing_a_folder_moves_other_databases_and_leaves_its_active_purge_in_place() {
+    use crate::functions::{job, Job};
+    let f = Fx::new("folder-ongoing-purge");
+    let folder = f.made(&f.rohit, "folders:create", json!({"projectId":f.vale,"name":"Folder"}));
+    let database = |name| {
+        f.made(
+            &f.rohit,
+            "databases:create",
+            json!({
+                "workspaceId":f.s.ws,"projectId":f.vale,"folderId":folder,"name":name,
+            }),
+        )
+    };
+    let purging = database("Purging");
+    let kept = database("Kept");
+    let log = f.w.put(
+        Table::Deletions,
+        json!({
+            "kind":"database","rootId":purging,"workspaceId":f.s.ws,"startedAt":now_ms(),"rows":0,"files":0,"bytes":0,
+        }),
+    );
+    assert_eq!(f.ok(&f.rohit, "folders:remove", json!({"folderId":folder})), json!({"moved":1}));
+    assert_eq!(f.row(Table::Databases, &purging).unwrap()["folderId"], folder);
+    assert!(f.row(Table::Databases, &kept).unwrap().get("folderId").is_none());
+    assert!(!f.gone(Table::Folders, &folder));
+    let app = &f.w.app;
+    for (path, args) in
+        [("deletions:step", json!({"deletionId":log})), ("folders:removeRest", json!({"folderId":folder}))]
+    {
+        let Some(Job::Mutation(run)) = job(path) else { panic!("missing {path}") };
+        app.store.write(|w| Ok(run(app, w, args)?)).unwrap();
+    }
+    assert!(f.gone(Table::Databases, &purging));
+    assert!(f.gone(Table::Folders, &folder));
+    assert!(!f.gone(Table::Databases, &kept));
+}
