@@ -56,6 +56,29 @@ fn refuse(w: &World, who: &Identity, path: &str, a: Value, code: &str, message: 
 fn add_messages(w: &World, n: usize, author: &str) -> Vec<String> {
     w.app.store.write(|t|(0..n).map(|i|t.insert(Table::Messages,fields(json!({"workspaceId":w.ws,"channelId":w.general,"authorId":author,"body":format!("Message {i} ZX9EXPORTA"),"kind":"note","mentions":[]})))).collect()).unwrap()
 }
+// TS: hub/convex/exports.test.ts:1004, KOB-405.
+#[test]
+fn a_reply_whose_root_was_purged_exports_as_a_standalone_message() {
+    let w = World::new("export-purged-thread");
+    let roots = add_messages(&w, 2, &w.me);
+    let reply = |root: &str| {
+        w.put(
+            Table::Messages,
+            json!({
+                "workspaceId": w.ws, "channelId": w.general, "authorId": w.me,
+                "body": "A reply", "kind": "note", "parentId": root,
+            }),
+        )
+    };
+    let standalone = reply(&roots[0]);
+    let linked = reply(&roots[1]);
+    w.app.store.write(|tx| tx.delete(Table::Messages, &roots[0])).unwrap();
+    let export = page(&w, &w.owner, "messages", None);
+    let row = |id: &str| export["rows"].as_array().unwrap().iter().find(|row| row["_id"] == id).unwrap();
+    assert!(row(&standalone).get("parentId").is_none());
+    assert_eq!(row(&linked)["parentId"], roots[1]);
+}
+
 struct Fixture {
     w: World,
     seeded: HashMap<String, String>,

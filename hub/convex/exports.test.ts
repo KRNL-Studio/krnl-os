@@ -1001,6 +1001,21 @@ async function lightWorld(n: number) {
 }
 
 describe('paging', () => {
+  test('a workspace export emits replies with a missing root as standalone messages (KOB-405)', async () => {
+    const w = await lightWorld(2);
+    const [gone, kept] = w.made;
+    const reply = await w.alice.mutation(api.messages.send, {
+      channelId: w.channelId, body: 'After the purge', parentId: gone,
+    });
+    const linked = await w.alice.mutation(api.messages.send, {
+      channelId: w.channelId, body: 'Root still here', parentId: kept,
+    });
+    await w.t.run((ctx) => ctx.db.delete('messages', gone));
+    const page = await w.alice.query(api.exports.page, { workspaceId: w.W, table: 'messages', cursor: null });
+    expect(page.rows.find((row) => row._id === reply)).not.toHaveProperty('parentId');
+    expect(page.rows.find((row) => row._id === linked)).toMatchObject({ parentId: kept });
+  });
+
   test('a cursor resumes where a page stopped, whatever happens to the rows around it', async () => {
     const w = await lightWorld(2 * PAGE_ROWS + 50);
     const ask = (cursor: string | null) =>

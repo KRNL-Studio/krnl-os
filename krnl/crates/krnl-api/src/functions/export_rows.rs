@@ -33,7 +33,7 @@ impl<'a> Exporter<'a> {
             Some(row) => Some(row),
             None if matches!(
                 table,
-                Table::Docs | Table::Databases | Table::DatabaseRows | Table::DatabaseTemplates
+                Table::Docs | Table::Databases | Table::DatabaseRows | Table::DatabaseTemplates | Table::Messages
             ) =>
             {
                 self.kept_parent(table, id)?
@@ -66,6 +66,13 @@ impl<'a> Exporter<'a> {
         row.insert("_id".into(), json!(id));
         row.insert("_creationTime".into(), json!(created));
         Ok(Some(row))
+    }
+    // TS: hub/convex/lib/exportRows.ts messages.shape and messages.text.
+    fn reply_root(&self, message: &Doc) -> AppResult<Option<Doc>> {
+        let Some(id) = text(message, "parentId").filter(|id| !id.is_empty()) else { return Ok(None) };
+        Ok(self.get(Table::Messages, id)?.filter(|root| {
+            root.get("channelId") == message.get("channelId") && root.get("workspaceId") == message.get("workspaceId")
+        }))
     }
     fn project_ok(&self, id: Option<&str>) -> bool {
         id.is_none_or(|id| self.projects.has(id))
@@ -183,6 +190,9 @@ impl<'a> Exporter<'a> {
     }
     pub fn shape(&self, table: &str, d: &Doc) -> AppResult<Doc> {
         let mut out = d.clone();
+        if table == "messages" && truthy(d.get("parentId")) && self.reply_root(d)?.is_none() {
+            out.remove("parentId");
+        }
         if table == "members" && truthy(d.get("removed")) {
             out.retain(|k, _| {
                 ["_id", "_creationTime", "workspaceId", "kind", "name", "role", "removed"].contains(&k.as_str())
@@ -216,10 +226,7 @@ impl<'a> Exporter<'a> {
                         .transpose()?
                         .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
                 );
-                let root = match text(d, "parentId").filter(|s| !s.is_empty()) {
-                    Some(id) => self.get(Table::Messages, id)?,
-                    None => None,
-                };
+                let root = self.reply_root(d)?;
                 let reply = root
                     .map(|root| {
                         Ok::<_, AppError>((

@@ -104,10 +104,19 @@ export const readers: { [T in TableNames]?: Reader<T> } = {
   messages: {
     sees: (m, x) => x.channelOk(m.channelId),
     mine: async (m, x) => m.authorId === x.me._id && !m.deletedAt && (await x.channelOk(m.channelId)),
+    shape: async (m, x) => {
+      if (!m.parentId) return m;
+      const root = await x.get('messages', m.parentId);
+      if (root && root.channelId === m.channelId && root.workspaceId === m.workspaceId) return m;
+      const standalone = { ...m };
+      delete standalone.parentId;
+      return standalone;
+    },
     text: async (m, x) => {
       const channel = await x.get('channels', m.channelId);
       const dir = `${await x.scopeKey(channel?.projectId)}/${channel ? slug(channel.name) : `channel-${shortId(m.channelId)}`}`;
-      const root = m.parentId ? await x.get('messages', m.parentId) : null;
+      const parent = m.parentId ? await x.get('messages', m.parentId) : null;
+      const root = parent?.channelId === m.channelId && parent.workspaceId === m.workspaceId ? parent : null;
       return [
         messageBlock(m, {
           author: await x.name(m.authorId),
