@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -257,6 +257,30 @@ struct Entry {
     state: Mutex<EntryState>,
 }
 
+/// An End can arrive after the daemon publishes its terminal but before the runner has
+/// registered it. Remember the request through that interval.
+#[derive(Default)]
+struct ManualEnd {
+    requested: AtomicBool,
+    entry: OnceLock<Weak<Entry>>,
+}
+
+impl ManualEnd {
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        if let Some(entry) = self.entry.get().and_then(Weak::upgrade) {
+            terminate(&entry, Stop::Cancelled);
+        }
+    }
+
+    fn attach(&self, entry: &Arc<Entry>) {
+        let _ = self.entry.set(Arc::downgrade(entry));
+        if self.requested.load(Ordering::SeqCst) {
+            terminate(entry, Stop::Cancelled);
+        }
+    }
+}
+
 struct EntryState {
     last_tail: String,
     last_sent: f64,
@@ -442,8 +466,12 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");
         }
-        let child =
-            owner.daemon.spawn(command).map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
+        let manual_end = Arc::new(ManualEnd::default());
+        let on_end = manual_end.clone();
+        let child = owner
+            .daemon
+            .spawn_with_end(command, Some(Arc::new(move || on_end.request())))
+            .map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
         processes.set_leader(child.clone());
         let started = now_ms();
         let entry = Arc::new(Entry {
@@ -470,6 +498,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         });
         active.insert(run.id.clone(), entry.clone());
         drop(active);
+        manual_end.attach(&entry);
         tracing::info!(
             "▸ {} started {}run {} in {}",
             run.agent,

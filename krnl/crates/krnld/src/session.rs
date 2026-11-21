@@ -93,6 +93,8 @@ impl std::fmt::Debug for Tap {
     }
 }
 
+pub(crate) type EndHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Session {
     pub id: String,
     dir: PathBuf,
@@ -107,6 +109,7 @@ pub struct Session {
     /// krnld is not replaced between its process exiting and its exit being kept.
     settled: AtomicBool,
     tap: Option<Tap>,
+    on_end: Option<EndHook>,
 }
 
 struct Pty {
@@ -161,7 +164,17 @@ impl Session {
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
     ) -> anyhow::Result<Arc<Session>> {
-        let started = Self::start(id, &dir, cmd, changes);
+        Self::spawn_with_end(id, dir, cmd, changes, None)
+    }
+
+    pub(crate) fn spawn_with_end(
+        id: String,
+        dir: PathBuf,
+        cmd: Command,
+        changes: broadcast::Sender<SessionView>,
+        on_end: Option<EndHook>,
+    ) -> anyhow::Result<Arc<Session>> {
+        let started = Self::start(id, &dir, cmd, changes, on_end);
         if started.is_err() {
             let _ = fs::remove_dir_all(&dir);
         }
@@ -173,6 +186,7 @@ impl Session {
         dir: &Path,
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
+        on_end: Option<EndHook>,
     ) -> anyhow::Result<Arc<Session>> {
         // The PTY library would start the command in the home folder instead.
         if !cmd.cwd.is_dir() {
@@ -213,6 +227,7 @@ impl Session {
             saving: Mutex::new(()),
             settled: AtomicBool::new(false),
             tap: cmd.tap.clone(),
+            on_end,
         });
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
@@ -352,6 +367,7 @@ impl Session {
             saving: Mutex::new(()),
             settled: AtomicBool::new(true),
             tap: None,
+            on_end: None,
         });
         if cut_off {
             if let Err(e) = session.persist() {
@@ -595,6 +611,14 @@ impl Session {
         }
     }
 
+    /// Uses the terminal's session ID while its leader still pins it. The wait thread
+    /// cannot reap that leader while this callback is using the ID.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_process_group<T>(&self, f: impl FnOnce(i32) -> T) -> Option<T> {
+        let pty = lock(&self.pty);
+        pty.as_ref()?.group.map(f)
+    }
+
     pub fn running(&self) -> bool {
         lock(&self.pty).is_some()
     }
@@ -609,6 +633,10 @@ impl Session {
     /// soon as the process has gone. Safe to call twice. Each signal is sent under the lock the
     /// wait thread clears the group under, so none can reach a reused group id.
     pub async fn end(self: &Arc<Self>) {
+        if let Some(on_end) = &self.on_end {
+            on_end();
+            return;
+        }
         #[cfg(unix)]
         for (wait, sig) in [(0, libc::SIGHUP), (5, libc::SIGTERM), (5, libc::SIGKILL)] {
             tokio::time::sleep(Duration::from_secs(wait)).await;

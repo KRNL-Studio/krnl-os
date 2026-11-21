@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: End on a native run terminal cancels the run
+
+Decided in KOB-418. Ending a live run from its native terminal enters the same stop path as
+cancelling the run. Without a systemd scope, krnld on Linux also stops jobs in the terminal's
+other process groups using process handles opened while the session ID is pinned. The Node
+runner has no native terminal End command. If ownership cannot be verified, a held run stays
+held.
+
 ## 21 Nov 2026: the native title bar follows the app's appearance setting
 
 Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the

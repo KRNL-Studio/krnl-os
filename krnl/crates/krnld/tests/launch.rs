@@ -533,6 +533,32 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
     assert!(pid_alive(pid), "the job still needs to be accounted for before release");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manually_ending_a_run_stops_a_separate_job_group_and_reports_cancelled() {
+    let r = Rig::new(
+        "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
+         ps -o pgid= -p $! > job.group; echo $$ > run.group; exec sleep 60",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    eventually(|| r.code.join("run.group").exists()).await;
+    let read = |name| std::fs::read_to_string(r.code.join(name)).unwrap().trim().parse::<i32>().unwrap();
+    let pid = read("left.pid");
+    assert_ne!(read("job.group"), read("run.group"));
+    assert!(pid_alive(pid));
+    let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
+    terminal.end().await; // The daemon's End request calls this.
+    ended(started).await;
+    assert_eq!(r.reports()[0]["status"], "cancelled");
+    assert!(!pid_alive(pid), "the job was stopped with the rest of its run");
+    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+}
+
 #[tokio::test]
 async fn the_stdin_shell_is_never_found_through_a_relative_path_entry() {
     struct SavedPath(Option<OsString>);
@@ -631,20 +657,17 @@ async fn an_unheld_runs_leftover_can_still_print_once_the_run_has_ended() {
 }
 
 #[tokio::test]
-async fn a_run_that_ignores_no_hangup_of_its_own_still_ends_with_its_session() {
+async fn manually_ending_a_run_reports_it_as_cancelled() {
     let r = Rig::new("touch ready; exec sleep 60", true, Options::default(), answer).await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
     eventually(|| r.code.join("ready").exists()).await;
     let id = r.daemon.list().into_iter().find(|v| v.state == State::Running).unwrap().id;
-    let at = std::time::Instant::now();
     r.daemon.session(&id).unwrap().end().await;
     ended(started).await;
-    // The hangup it ignores, then the terminate 5 s later.
-    assert!(at.elapsed() >= Duration::from_secs(5));
     let reports = r.reports();
-    assert_eq!(reports[0]["status"], "failed");
-    assert!(reports[0]["tail"].as_str().unwrap().starts_with("[atlas-runner] killed by "), "{}", reports[0]["tail"]);
+    assert_eq!(reports[0]["status"], "cancelled");
+    assert_eq!(reports[0]["tail"], "[atlas-runner] cancelled");
 }
 
 #[tokio::test]

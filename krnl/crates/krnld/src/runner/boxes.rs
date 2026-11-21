@@ -1,6 +1,10 @@
 //! The process group or systemd scope that belongs to a run.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -152,6 +156,8 @@ pub(super) struct RunBox {
     unit: Option<String>,
     pgid: i32,
     leader: Option<Arc<Session>>,
+    #[cfg(target_os = "linux")]
+    owned: Mutex<HashMap<i32, OwnedFd>>,
     /// Seen with nothing left in it. No process can join a session or a group that has none,
     /// so it stays empty, and its ids may be handed out again: nothing is signalled after this.
     gone: AtomicBool,
@@ -179,6 +185,8 @@ pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
             unit: Some(unit),
             pgid: 0,
             leader: None,
+            #[cfg(target_os = "linux")]
+            owned: Mutex::new(HashMap::new()),
             gone: AtomicBool::new(false),
             signals: Mutex::new(Vec::new()),
         };
@@ -190,6 +198,8 @@ pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
         unit: None,
         pgid: 0,
         leader: None,
+        #[cfg(target_os = "linux")]
+        owned: Mutex::new(HashMap::new()),
         gone: AtomicBool::new(false),
         signals: Mutex::new(Vec::new()),
     }
@@ -254,7 +264,46 @@ impl RunBox {
             return true;
         }
         // Session guards its group under the lock the wait thread clears before reaping the leader.
-        !self.gone.load(Ordering::SeqCst) && self.leader.as_ref().is_some_and(|leader| leader.signal(sig).is_ok())
+        !self.gone.load(Ordering::SeqCst) && self.leader.as_ref().is_some_and(|leader| self.signal_session(leader, sig))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn signal_session(&self, leader: &Session, sig: Signal) -> bool {
+        leader.signal(sig).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_session(&self, leader: &Session, sig: Signal) -> bool {
+        let number = match sig {
+            Signal::Interrupt => return leader.signal(sig).is_ok(),
+            Signal::Terminate => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
+        if leader
+            .with_process_group(|sid| {
+                let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+                for pid in session_members(sid).unwrap_or_default() {
+                    let Some((handle, group)) = session_process(pid, sid) else { continue };
+                    if group != sid {
+                        pidfd_signal(&handle, number);
+                    }
+                    owned.insert(pid, handle);
+                }
+                // SAFETY: the terminal's wait lock pins this ID until the signal has been sent.
+                unsafe { libc::kill(-sid, number) };
+            })
+            .is_some()
+        {
+            return true;
+        }
+        // Once the leader is reaped, only the handles bound to processes during its
+        // lifetime can be signalled. None can refer to a process that reused a PID.
+        let owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut signalled = false;
+        for handle in owned.values() {
+            signalled |= pidfd_signal(handle, number);
+        }
+        signalled
     }
 
     pub(super) async fn finish(&self) {
@@ -270,6 +319,36 @@ impl RunBox {
 // process's id, as is the group's. A pipe's child (TS) keeps everything it starts in its group, but
 // in a terminal an interactive shell puts each job in a group of its own; those jobs are still in
 // the session, so liveness checks account for the whole session.
+
+#[cfg(target_os = "linux")]
+fn session_process(pid: i32, sid: i32) -> Option<(OwnedFd, i32)> {
+    // SAFETY: pidfd_open takes a process ID and flags. The descriptor it returns is ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: a successful pidfd_open returned a new descriptor.
+    let handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    // SAFETY: getsid and getpgid only query the given pid. Check membership after opening
+    // the handle, which can never refer to a later process that reuses the pid.
+    let group = unsafe {
+        if libc::getsid(pid) == sid {
+            libc::getpgid(pid)
+        } else {
+            -1
+        }
+    };
+    (group > 0).then_some((handle, group))
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_signal(handle: &OwnedFd, number: i32) -> bool {
+    // SAFETY: the fd is a live descriptor from pidfd_open. A null siginfo is allowed.
+    unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, handle.as_raw_fd(), number, std::ptr::null::<libc::siginfo_t>(), 0)
+            == 0
+    }
+}
 
 /// Whether group `group` and the session it leads are both empty, as far as one look can tell.
 fn nothing_left(group: i32) -> bool {
