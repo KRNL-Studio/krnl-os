@@ -97,9 +97,10 @@ fn local_token(r: &Read, form: &Doc) -> anyhow::Result<Option<String>> {
         .query_row(
             "select token from databaseFormPublications where formId = ?1 and publicationId = ?2",
             params![str_of(form, "_id"), publication_of(form)],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
 #[derive(Deserialize)]
@@ -300,9 +301,15 @@ fn publish(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let forms = list_forms_for(ctx, w, &me, &a.database_id)?;
     let form = forms.iter().find(|f| str_of(f, "_id") == a.form_id).ok_or_else(no_form)?;
-    let current = local_token(w, form)?;
-    let changed = (a.enabled || current.is_some() || form.get("publishedBy").is_none())
-        && (current.is_none() || a.regenerate == Some(true));
+    let current: bool = w
+        .conn()
+        .query_row(
+            "select exists(select 1 from databaseFormPublications where formId = ?1 and publicationId = ?2)",
+            params![a.form_id, publication_of(form)],
+            |row| row.get(0),
+        )
+        .map_err(anyhow::Error::from)?;
+    let changed = a.regenerate == Some(true) || !current && (a.enabled || form.get("publishedBy").is_none());
     let mut patch = fields(json!({ "enabled": a.enabled, "publishedBy": me["_id"] }));
     if changed {
         let publication_id = random_uuid();
@@ -390,7 +397,7 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
     let publication: Option<(String, String)> = r
         .conn()
         .query_row(
-            "select formId, publicationId from databaseFormPublications where tokenHash = ?1 and token = ?2
+            "select formId, publicationId from databaseFormPublications where tokenHash = ?1 and (token = ?2 or token is null)
              group by tokenHash having count(*) = 1",
             params![sha256(token), token],
             |row| Ok((row.get(0)?, row.get(1)?)),

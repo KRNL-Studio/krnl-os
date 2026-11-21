@@ -31,15 +31,15 @@ pub(super) static SCHEMA: Schema = Schema {
         sql: "create table databaseFormPublications (
             formId text primary key,
             publicationId text not null,
-            token text not null,
+            token text,
             tokenHash text not null
         ) without rowid;
         create index databaseFormPublications_by_tokenHash on databaseFormPublications(tokenHash);
         insert into databaseFormPublications
-            select id, id, doc ->> '$.token', doc ->> '$.tokenHash' from databaseForms
-            where json_type(doc, '$.token') = 'text' and json_type(doc, '$.tokenHash') = 'text'
-                and length(doc ->> '$.token') = 64 and length(doc ->> '$.tokenHash') = 64
-                and (doc ->> '$.token') not glob '*[^0-9a-f]*'
+            select id, id, case when json_type(doc, '$.token') = 'text'
+                and length(doc ->> '$.token') = 64 and (doc ->> '$.token') not glob '*[^0-9a-f]*'
+                then doc ->> '$.token' end, doc ->> '$.tokenHash' from databaseForms
+            where json_type(doc, '$.tokenHash') = 'text' and length(doc ->> '$.tokenHash') = 64
                 and (doc ->> '$.tokenHash') not glob '*[^0-9a-f]*';
         update databaseForms set doc = json_remove(doc, '$.token', '$.tokenHash')
             where json_type(doc, '$.token') is not null or json_type(doc, '$.tokenHash') is not null;

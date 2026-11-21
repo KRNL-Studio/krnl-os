@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: legacy form URLs may have only a lookup hash
+
+Decided for m-sync-form-token after review. The encrypted local publication accepts an
+absent token when the old row retained a valid hash. Public requests still prove the token
+by hashing it. The list can show a token only when this profile knows it. An explicit
+regenerate creates a replacement local link even while the form is disabled.
+
 ## 21 Nov 2026: archive restore revisions hold placeholders
 
 Decided in the v0.2 sync plan (KOB-437). Content commits inert `#attachment-unavailable`
