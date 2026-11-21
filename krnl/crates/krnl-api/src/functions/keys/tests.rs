@@ -430,3 +430,51 @@ fn pairing_limits_survive_process_restart() {
     let result = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && result.contains("1 passed"), "{result}");
 }
+
+// TS: hub/convex/keys.test.ts:56
+#[test]
+fn global_refusals_do_not_add_caller_buckets_and_cleanup_is_bounded() {
+    let w = World::new("pairing-row-bound");
+    let now = now_ms();
+    w.write(|_, db| {
+        for i in 0..50 {
+            db.conn()
+                .execute("insert into pairing_limits values ('redeemPairing', ?1, 0, 0, 60000)", [format!("old-{i}")])
+                .unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let count = || {
+        w.read(|db| {
+            Ok(db
+                .conn()
+                .query_row("select count(*) from pairing_limits where name = 'redeemPairing'", [], |r| {
+                    r.get::<_, u32>(0)
+                })
+                .unwrap())
+        })
+        .unwrap()
+    };
+    assert_eq!(w.redeem("198.51.100.0", "bad", "mac", now)["error"], USED_OR_EXPIRED);
+    assert_eq!(count(), 19);
+    for i in 1..200 {
+        assert_eq!(w.redeem(&format!("198.51.100.{i}"), "bad", "mac", now)["error"], USED_OR_EXPIRED);
+    }
+    assert_eq!(w.redeem("198.51.100.200", "bad", "mac", now)["error"], TOO_MANY_TRIES);
+    assert_eq!(count(), 200);
+}
+
+// TS: hub/convex/keys.test.ts:80
+#[test]
+fn clock_rollback_does_not_reset_or_freeze_the_pairing_allowance() {
+    let w = World::new("pairing-clock-rollback");
+    let now = now_ms();
+    let caller = "198.51.100.9";
+    let (_, code) = w.start("MacBook", json!({}));
+    for _ in 0..20 {
+        assert_eq!(w.redeem(caller, "bad", "mac", now + 86_400_000.0)["error"], USED_OR_EXPIRED);
+    }
+    assert_eq!(w.redeem(caller, &code, "mac", now)["error"], TOO_MANY_TRIES);
+    assert_eq!(w.redeem(caller, &code, "mac", now + 3_001.0)["ok"], true);
+}

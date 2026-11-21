@@ -1694,3 +1694,33 @@ export async function hasLaterImportWorker(importId: string, predecessor: string
       and (next.creation_time, next.id) > (old.creation_time, old.id)) as found`, [importId, predecessor]);
   return row.found;
 }
+
+/** Charge both pairing buckets together, using the rows written by the previous limiter. */
+export async function spendPairingAttempt(caller: string, now: number) {
+  const tx = needTx(current());
+  const period = 60_000;
+  const pairing = "tbl = 'rateLimiter/rateLimits' and doc->>'name' in ('redeemPairing', 'redeemPairingAll')";
+  await tx.unsafe(`delete from ${D()} where id in (
+    select id from ${D()} where ${pairing} and (doc->>'ts')::float8 <= $1
+    order by (doc->>'ts')::float8, id limit 32)`, [now - period]);
+  type Bucket = { name: string; key?: string; shard: number; value: number; ts: number };
+  const read = async (name: string, key: string | undefined, capacity: number) => {
+    const [row] = await tx.unsafe<{ id: string; doc: Bucket }[]>(`select id, doc from ${D()} where ${pairing}
+      and doc->>'name' = $1 and coalesce(doc->>'key', '') = $2 and doc->>'shard' = '0'`, [name, key ?? '']);
+    const held = row?.doc.value ?? capacity;
+    const ts = row?.doc.ts ?? now;
+    const balance = Math.min(capacity, held + Math.max(0, now - ts) * (capacity / period));
+    return { id: row?.id, name, key, ts, balance };
+  };
+  const global = await read('redeemPairingAll', undefined, 200);
+  const local = await read('redeemPairing', caller, 20);
+  const admitted = global.balance >= 1 && local.balance >= 1;
+  for (const bucket of [global, local]) {
+    if (!admitted && bucket.ts <= now) continue;
+    const doc = storedJson({ name: bucket.name, key: bucket.key, shard: 0, value: bucket.balance - Number(admitted), ts: now });
+    if (bucket.id) await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [bucket.id, doc]);
+    else await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, 'rateLimiter/rateLimits', $2, $3::text::jsonb)`,
+      [newId(tableFor('rateLimiter', 'rateLimits').number), creationTime(), doc]);
+  }
+  return admitted;
+}

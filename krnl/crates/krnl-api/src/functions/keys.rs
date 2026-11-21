@@ -102,31 +102,46 @@ struct Bucket {
 
 /// Unauthenticated attempts are charged to the caller's address, so one client cannot use up the
 /// allowance of everyone else. The `All` bucket is a generous ceiling over every caller together.
-/// TS: keys.ts:38
+/// TS: hub/server/engine/runtime.ts:1699
 const REDEEM_PAIRING: Bucket = Bucket { name: "redeemPairing", rate: 20.0, period: MINUTE, capacity: 20.0 };
 const REDEEM_PAIRING_ALL: Bucket = Bucket { name: "redeemPairingAll", rate: 200.0, period: MINUTE, capacity: 200.0 };
 
-/// Takes one token, if there is one. A refused attempt takes nothing, as the limiter only writes the
-/// bucket when it allows. The device's encrypted store keeps the buckets between launches.
-fn limit(w: &Write, b: &Bucket, key: &str, now: f64) -> anyhow::Result<bool> {
+// TS: hub/server/engine/runtime.ts:1699 (spendPairingAttempt)
+fn pairing_balance(w: &Write, b: &Bucket, key: &str, now: f64) -> anyhow::Result<(f64, f64)> {
     let (held, ts) = w
         .conn()
         .prepare_cached("select value, ts from pairing_limits where name = ?1 and caller = ?2")?
         .query_row([b.name, key], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)))
         .optional()?
         .unwrap_or((b.capacity, now));
-    let rate = b.rate / b.period;
-    let value = (held + (now - ts) * rate).min(b.capacity) - 1.0;
-    if value < 0.0 {
-        return Ok(false);
-    }
+    let balance = (held + (now - ts).max(0.0) * (b.rate / b.period)).min(b.capacity);
+    Ok((balance, ts))
+}
+
+fn spend_pairing_attempt(w: &Write, caller: &str, now: f64) -> anyhow::Result<bool> {
+    // A full bucket is equivalent to a new bucket. Clear at most one batch per call.
     w.conn()
         .prepare_cached(
-            "insert into pairing_limits (name, caller, value, ts, full_at) values (?1, ?2, ?3, ?4, ?5)
-         on conflict (name, caller) do update set value = excluded.value, ts = excluded.ts, full_at = excluded.full_at",
+            "delete from pairing_limits where (name, caller) in (
+            select name, caller from pairing_limits where full_at <= ?1 order by full_at, name, caller limit 32
+        )",
         )?
-        .execute(params![b.name, key, value, now, now + (b.capacity - value) / rate])?;
-    Ok(true)
+        .execute([now])?;
+    let global = pairing_balance(w, &REDEEM_PAIRING_ALL, "", now)?;
+    let local = pairing_balance(w, &REDEEM_PAIRING, caller, now)?;
+    let admitted = global.0 >= 1.0 && local.0 >= 1.0;
+    for (b, key, (balance, ts)) in [(&REDEEM_PAIRING_ALL, "", global), (&REDEEM_PAIRING, caller, local)] {
+        if !admitted && ts <= now {
+            continue;
+        }
+        let value = balance - if admitted { 1.0 } else { 0.0 };
+        let full_at = now + (b.capacity - value) / (b.rate / b.period);
+        w.conn().prepare_cached(
+            "insert into pairing_limits (name, caller, value, ts, full_at) values (?1, ?2, ?3, ?4, ?5)
+             on conflict (name, caller) do update set value = excluded.value, ts = excluded.ts, full_at = excluded.full_at",
+        )?.execute(params![b.name, key, value, now, full_at])?;
+    }
+    Ok(admitted)
 }
 
 fn forbidden(message: &str) -> AppError {
@@ -290,12 +305,7 @@ pub(crate) fn redeem_pairing(w: &Write, client_ip: Option<&str>, a: Value) -> Ap
 fn redeem_at(w: &Write, client_ip: Option<&str>, a: Value, now: f64) -> AppResult<Value> {
     let RedeemArgs { code, device, found } = args(a)?;
     // Returned, not thrown, so the rate-limit count sticks.
-    // A bucket that has filled up is equivalent to a new bucket.
-    w.conn()
-        .prepare_cached("delete from pairing_limits where full_at <= ?1")
-        .and_then(|mut stmt| stmt.execute([now]))
-        .map_err(anyhow::Error::from)?;
-    if !limit(w, &REDEEM_PAIRING, &caller_key(client_ip), now)? || !limit(w, &REDEEM_PAIRING_ALL, "", now)? {
+    if !spend_pairing_attempt(w, &caller_key(client_ip), now)? {
         return Ok(json!({ "ok": false, "error": TOO_MANY_TRIES }));
     }
     let code_hash = sha256(&js_trim(&code).to_uppercase());

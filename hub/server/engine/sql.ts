@@ -129,6 +129,8 @@ export function ddlStatements(schema = 'atlas'): string[] {
     `create index if not exists scheduled_due on ${DOCS} (((doc->>'scheduledTime')::float8)) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending';`,
     `create index if not exists scheduled_running on ${DOCS} (id) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'inProgress';`,
     `create index if not exists scheduled_finished on ${DOCS} ((coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8))) where tbl = '_scheduled_functions' and doc->'state'->>'kind' in ('success', 'failed', 'canceled');`,
+    `create index if not exists pairing_limits_by_time on ${DOCS} (((doc->>'ts')::float8), id) where tbl = 'rateLimiter/rateLimits' and doc->>'name' in ('redeemPairing', 'redeemPairingAll');`,
+    `create index if not exists pairing_limits_by_caller on ${DOCS} ((doc->>'name'), (coalesce(doc->>'key', ''))) where tbl = 'rateLimiter/rateLimits' and doc->>'name' in ('redeemPairing', 'redeemPairingAll');`,
     // Calls to /api/rpc per caller in the current minute (server/rpcLimit.ts).
     `create table if not exists ${schema}.rpc_calls (
   caller text primary key,

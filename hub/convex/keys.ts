@@ -1,6 +1,6 @@
 import { v } from 'convex/values';
-import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
-import { components } from './_generated/api';
+import { MINUTE } from '@convex-dev/rate-limiter';
+import { spendPairingAttempt } from '../server/engine/runtime';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -33,12 +33,12 @@ export async function callerKey(ctx: object): Promise<string> {
   return ip ? `ip:${await sha256(`atlas-client-ip:${ip}`)}` : 'ip:unknown';
 }
 
-// Unauthenticated attempts are charged to the caller's address, so one client cannot use up the
-// allowance of everyone else. The `…All` buckets are a generous ceiling over every caller together.
-const limiter = new RateLimiter(components.rateLimiter, {
-  redeemPairing: { kind: 'token bucket', rate: 20, period: MINUTE, capacity: 20 },
-  redeemPairingAll: { kind: 'token bucket', rate: 200, period: MINUTE, capacity: 200 },
-});
+// The engine keeps one bucket per caller and one for all pairing requests. A refused attempt
+// spends neither bucket, so a globally refused caller cannot create a stored address. Both
+// buckets are read and written in the redemption transaction. The persisted limiter state
+// survives a restart, and a backward clock correction preserves the balance while rebasing
+// its timestamp. See spendPairingAttempt for the token counts and bounded expiry sweep.
+// See also the native implementation in functions/keys.rs.
 
 const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PAIR_TTL = 15 * MINUTE;
@@ -104,12 +104,12 @@ export const redeemPairing = internalMutation({
   ),
   handler: async (ctx, { code, device, found }) => {
     // Returned, not thrown, so the rate-limit count sticks.
-    const attempt = await limiter.limit(ctx, 'redeemPairing', { key: await callerKey(ctx) });
-    if (!attempt.ok || !(await limiter.limit(ctx, 'redeemPairingAll')).ok)
+    const now = Date.now();
+    if (!(await spendPairingAttempt(await callerKey(ctx), now)))
       return { ok: false as const, error: 'Too many tries; wait a minute' };
     const codeHash = await sha256(code.trim().toUpperCase());
     const p = await ctx.db.query('pairings').withIndex('by_codeHash', (q) => q.eq('codeHash', codeHash)).unique();
-    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Ask for a new one: in KRNL OS, Invite people or agents → An agent (or Agents → Connect a device).' };
+    if (!p || p.keyId || p.expiresAt < now) return { ok: false as const, error: 'That code is used or expired. Ask for a new one: in KRNL OS, Invite people or agents → An agent (or Agents → Connect a device).' };
     const key = newKey();
     const keyId = await ctx.db.insert('apiKeys', {
       workspaceId: p.workspaceId,
