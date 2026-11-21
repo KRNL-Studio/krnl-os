@@ -4,6 +4,28 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared GitHub writes run at the workspace authority
+
+Decided for KOB-187. A native shared workspace keys GitHub installations by workspace and
+upstream installation ID, repositories and strays by project and upstream repository ID, and
+imported issues by project, upstream repository ID and issue number. R1 commits each bounded
+import page and its request receipt together. Its resource key is the JSON tuple
+`["github/2", workspace, namespace, project, upstreamId]`, with null for absent components.
+A command for an existing connection also names the row incarnation, so a delayed unlink
+cannot disconnect its replacement.
+
+Preflight retains the oldest installation, repository and stray IDs. It preserves suspension
+and dismissal flags and reparents release feeds with their IDs and queue entries intact.
+Conflicting feeds for one product block preflight until their state can be reconciled. The
+GitHub indexes are non-unique because standalone profiles retain their existing semantics and
+shared duplicates can already exist on disk.
+
+Only the device holding the connecting person's token may poll. The authority host verifies
+that provenance and applies the digest in its signed workspace. Local poll delivery receipts
+carry the workspace ID. Shared pull and push release capture uses the R6 producer. H2 wires
+the verified callers to these handlers. Shared calls through a legacy mutation entry point
+return `unavailable`.
+
 ## 21 Nov 2026: native v2 profiles recover app receipts before announcing accepted heads
 
 Decided for KOB-445, KOB-447, KOB-450 and KOB-462. A source pins its signed workspace in the

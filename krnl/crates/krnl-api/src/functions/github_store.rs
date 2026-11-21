@@ -3,7 +3,7 @@
 //! with the changes on their way there. TS: hub/convex/lib/releaseFeeds.ts:1-66, hub/convex/github.ts:37, :64-74 and
 //! :843-856.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
@@ -124,6 +124,81 @@ pub(crate) fn connected_repo(r: &Read, project_id: &str, name: &str) -> AppResul
         format!("Connected: {}.", repos.iter().map(|r| str_of(r, "fullName")).collect::<Vec<_>>().join(", "))
     };
     Err(AppError::app("not_found", format!("{name} is not connected to this project. {connected}")))
+}
+
+/// Legacy entry points must wait for the verified sync host to forward controlled writes.
+pub(super) fn standalone_write(w: &Write) -> AppResult<()> {
+    if w.sync_capture_device_v2()?.is_some() {
+        return Err(AppError::app("unavailable", "GitHub writes need the workspace authority"));
+    }
+    Ok(())
+}
+
+pub(super) fn workspace_installation(r: &Read, workspace: &str, installation: f64) -> AppResult<Option<Doc>> {
+    let at = range(Table::GithubInstallations, "by_workspaceId_and_installationId")?
+        .eq("workspaceId", workspace)
+        .eq("installationId", js_number(installation));
+    Ok(take(r, &at, Order::Asc, 1)?.pop())
+}
+
+pub(super) fn project_repo(r: &Read, project: &str, repo: f64) -> AppResult<Option<Doc>> {
+    let at =
+        range(Table::GithubRepos, "by_projectId_and_repoId")?.eq("projectId", project).eq("repoId", js_number(repo));
+    Ok(take(r, &at, Order::Asc, 1)?.pop())
+}
+
+/// The sync host runs this in an authority transaction before enabling these commands.
+/// Retain the oldest row IDs. Release feeds are the only typed children of a repository:
+/// the links, proposals and changelog refer to the immutable upstream ID.
+pub(super) fn preflight(w: &Write, workspace: &str) -> AppResult<()> {
+    for table in [Table::GithubInstallations, Table::GithubRepos, Table::GithubStrays] {
+        let mut canonical = HashMap::<(String, String), Doc>::new();
+        let rows = w.scan(table, &[("workspaceId", json!(workspace))], Order::Asc, None)?;
+        for row in crate::access::take(rows, usize::MAX, |_| true) {
+            let (scope, upstream) = match table {
+                Table::GithubInstallations => (workspace, "installationId"),
+                _ => (str_of(&row, "projectId"), "repoId"),
+            };
+            let Some(upstream) = row.get(upstream).and_then(Value::as_f64) else { continue };
+            let key = (scope.to_owned(), js_number(upstream).to_string());
+            let Some(oldest) = canonical.get(&key) else {
+                canonical.insert(key, row);
+                continue;
+            };
+            let keep = str_of(oldest, "_id");
+            let duplicate = str_of(&row, "_id");
+            match table {
+                Table::GithubRepos => reparent_feeds(w, workspace, scope, keep, duplicate)?,
+                Table::GithubInstallations if row.get("suspended") == Some(&Value::Bool(true)) => {
+                    w.patch(table, keep, fields(json!({"suspended": true})))?;
+                }
+                Table::GithubStrays if row.get("dismissed") == Some(&Value::Bool(true)) => {
+                    w.patch(table, keep, fields(json!({"dismissed": true})))?;
+                }
+                _ => (),
+            }
+            w.delete(table, duplicate)?;
+        }
+    }
+    Ok(())
+}
+
+fn reparent_feeds(w: &Write, workspace: &str, project: &str, keep: &str, duplicate: &str) -> AppResult<()> {
+    let feeds = range(Table::ReleaseFeeds, "by_githubRepoId_and_productId")?;
+    let mut products = HashSet::new();
+    for feed in take(w, &feeds.eq("githubRepoId", keep), Order::Asc, usize::MAX)? {
+        products.insert(str_of(&feed, "productId").to_owned());
+    }
+    for feed in take(w, &feeds.eq("githubRepoId", duplicate), Order::Asc, usize::MAX)? {
+        if str_of(&feed, "workspaceId") != workspace
+            || str_of(&feed, "projectId") != project
+            || !products.insert(str_of(&feed, "productId").to_owned())
+        {
+            return Err(AppError::app("conflict", "Resolve conflicting release feeds before enabling GitHub sync"));
+        }
+        w.patch(Table::ReleaseFeeds, str_of(&feed, "_id"), fields(json!({"githubRepoId": keep})))?;
+    }
+    Ok(())
 }
 
 /// The `repo` an agent names: a repository's full name, trimmed. TS: github.ts:853-856 repoName, whose

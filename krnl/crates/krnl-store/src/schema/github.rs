@@ -91,10 +91,21 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index changelogEntries_by_projectId_and_repoId_and_publishedAt on changelogEntries (ix_projectId_t, ix_projectId_v, ix_repoId_t, ix_repoId_v, ix_publishedAt_t, ix_publishedAt_v, created, id);\n",
             "create index changelogEntries_by_releaseId on changelogEntries (ix_releaseId_t, ix_releaseId_v, created, id);\n",
         ),
+    }, Migration {
+        name: "github/002-sync-semantic-keys",
+        sql: concat!(
+            "create index githubInstallations_by_workspaceId_and_installationId on githubInstallations (ix_workspaceId_t, ix_workspaceId_v, ix_installationId_t, ix_installationId_v, created, id);\n",
+            "create index githubRepos_by_projectId_and_repoId on githubRepos (ix_projectId_t, ix_projectId_v, ix_repoId_t, ix_repoId_v, created, id);\n",
+            key!("githubDeliveries", "workspaceId"),
+            "create index githubDeliveries_by_workspaceId_and_deliveryId on githubDeliveries (ix_workspaceId_t, ix_workspaceId_v, ix_deliveryId_t, ix_deliveryId_v, created, id);\n",
+        ),
     }],
     indexes: &[
         Index::new(Table::GithubInstallations, "by_installationId", &["installationId"]),
         Index::new(Table::GithubInstallations, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::GithubInstallations, "by_workspaceId_and_installationId", &["workspaceId", "installationId"]),
+        Index::new(Table::GithubRepos, "by_projectId_and_repoId", &["projectId", "repoId"]),
+        Index::new(Table::GithubDeliveries, "by_workspaceId_and_deliveryId", &["workspaceId", "deliveryId"]),
         Index::new(Table::GithubRepos, "by_repoId", &["repoId"]),
         Index::new(Table::GithubRepos, "by_projectId", &["projectId"]),
         Index::new(Table::GithubRepos, "by_installationId", &["installationId"]),
