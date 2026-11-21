@@ -3,6 +3,23 @@ import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
+test('agent refusals use action argument order, including numeric keys in quoted objects', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Argument ordering' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const call = async (action: string, args: string) => {
+    const response = await t.fetch('/api/agent', {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: `{"agent":"codex@test","action":"${action}","args":${args}}`,
+    });
+    expect(response.status).toBe(400);
+    return (await response.json()).error.message;
+  };
+  expect(await call('checkin', '{"zebra":1,"alpha":2}')).toContain('"alpha", "zebra"');
+  expect(await call('done', '{"ids":[{"10":1,"2":2,"a":3}]}')).toBe('No such inbox item: {"2":2,"10":1,"a":3}');
+});
+
 test('an agent key creates its member, and revocation stops later calls', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
