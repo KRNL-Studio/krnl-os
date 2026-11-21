@@ -68,6 +68,7 @@ impl Drop for Settings {
 struct Options {
     scopes: bool,
     lose_launch: bool,
+    cancel_pending_launch: bool,
     timeout_minutes: f64,
     preset: Option<Preset>,
     env: Vec<(&'static str, &'static str)>,
@@ -75,7 +76,14 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { scopes: false, lose_launch: false, timeout_minutes: 60.0, preset: None, env: Vec::new() }
+        Self {
+            scopes: false,
+            lose_launch: false,
+            cancel_pending_launch: false,
+            timeout_minutes: 60.0,
+            preset: None,
+            env: Vec::new(),
+        }
     }
 }
 
@@ -110,6 +118,8 @@ impl Rig {
             if body["args"]["launch"] == true {
                 return if options.lose_launch {
                     Answer::Drop
+                } else if options.cancel_pending_launch {
+                    Answer::Reply(200, json!({ "result": { "launched": false, "cancelled": true } }))
                 } else {
                     Answer::Reply(200, json!({ "result": { "launched": true } }))
                 };
@@ -733,6 +743,21 @@ async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
     assert!(r.daemon.list().is_empty());
     assert!(!r.code.join("started").exists());
     assert_eq!(r.fake.args("run_update"), [json!({ "id": run.id, "nonce": NONCE, "launch": true })]);
+}
+
+// TS: hub/tests/atlas-runner.test.ts, KOB-508
+#[tokio::test]
+async fn a_settled_cancellation_drops_the_launch_record_without_spawning() {
+    let r =
+        Rig::new("touch started", true, Options { cancel_pending_launch: true, ..Options::default() }, answer).await;
+    let run = r.run("p");
+    let err = r.launcher.launch(r.hub.clone(), run, claim()).await.err().expect("the command did not start");
+    assert_eq!(err.to_string(), "cancelled before its runner started it");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("started").exists());
+    let launches = r.root.join("kit/.agent.json.krnld/launches");
+    assert_eq!(std::fs::read_dir(launches).unwrap().count(), 0);
+    assert!(r.reports().is_empty());
 }
 
 #[tokio::test]

@@ -408,7 +408,6 @@ test('a cancelled claim the runner never started is ended after 30 minutes, not 
   const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
   expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1', hold: true, levels: true, nonce: 'nonce-cancel', authorize: true })).toMatchObject({ won: true });
   await owner.mutation(api.runs.cancel, { runId });
-  expect(await as('claude-code@macbook', 'run_update', { id: runId, nonce: 'nonce-cancel', launch: true })).toEqual({ launched: false });
   spy.mockReturnValue(t0 + 31 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
@@ -498,4 +497,18 @@ test('an old claim remains visible for signed-in release after revocation and re
   await owner.mutation(api.runs.release, { runId: id });
   expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
   expect((await owner.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+});
+
+test('a cancellation committed before the permit settles the pending claim immediately (KOB-508)', async () => {
+  const { t, as, scout, priya, owner } = await movable();
+  const id = await priya.action(api.runs.start, { agentId: scout, prompt: 'Cancel before the permit' });
+  const nonce = 'before-permit';
+  expect(await claim(as, id, nonce)).toMatchObject({ won: true, release: expect.any(String) });
+  await owner.mutation(api.runs.cancel, { runId: id });
+  for (let request = 0; request < 2; request++) {
+    expect(await as('claude-code@macbook', 'run_update', { id, nonce, launch: true })).toEqual({ launched: false, cancelled: true });
+  }
+  const row = await t.run((ctx) => ctx.db.get('runs', id));
+  expect(row).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
+  expect(row?.heldOn).toBeUndefined();
 });

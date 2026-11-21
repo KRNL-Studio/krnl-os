@@ -108,6 +108,10 @@ struct LaunchHeld;
 #[error("cancelled")]
 struct LaunchCancelled;
 
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled before its runner started it")]
+struct LaunchSettled;
+
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
     /// sent until the hub answers or says no.
@@ -160,6 +164,10 @@ impl Hub {
     pub(super) async fn refused(&self, run: &Run, claim: &Claim, e: &anyhow::Error) {
         if e.is::<LaunchHeld>() {
             tracing::info!("run {} held: {e}", run.id);
+            return;
+        }
+        if e.is::<LaunchSettled>() {
+            tracing::info!("run {}: {e}", run.id);
             return;
         }
         tracing::info!("run {} refused: {e:#}", run.id);
@@ -465,6 +473,10 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         hub.remember_launch(&run.id, nonce, processes.scope(), None)
             .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
         let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
+        if permit.as_ref().is_ok_and(|answer| answer["cancelled"] == true) {
+            hub.forget_launch(&run.id, nonce);
+            return Err(LaunchSettled.into());
+        }
         if !permit.is_ok_and(|answer| answer["launched"] == true) {
             return Err(LaunchHeld.into());
         }

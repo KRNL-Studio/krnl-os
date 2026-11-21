@@ -56,6 +56,7 @@ type FakeHubOptions = {
   rejectKey?: () => boolean;
   cancelled?: () => boolean;
   launchDelay?: number;
+  cancelPendingLaunch?: boolean;
   update?: () => number | null;
   onClaim?: (call: Call) => void;
 };
@@ -65,7 +66,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, cancelPendingLaunch = false, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -116,7 +117,7 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
         result = b.args?.launch === true && !old ? { launched: true } : b.args?.recover === true ? { held: true } : { status: 'running' };
         if (b.args?.launch === true && launchDelay) {
           res.setHeader('content-type', 'application/json');
-          setTimeout(() => res.end(JSON.stringify({ result })), launchDelay);
+          setTimeout(() => res.end(JSON.stringify({ result: cancelPendingLaunch && cancelled() ? { launched: false, cancelled: true } : result })), launchDelay);
           return;
         }
       }
@@ -461,6 +462,20 @@ test('a cancellation already seen during launch prevents the command from starti
     runner.p.kill('SIGTERM');
     await runner.closed;
   }
+});
+
+test('a cancellation settled by the permit leaves no launch record (KOB-508)', async () => {
+  let cancelled = false;
+  const hub = await fakeHub({ launchDelay: 700, cancelled: () => cancelled, cancelPendingLaunch: true });
+  const runner = startRunner(hub.url, (dir) =>
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(path.join(dir, 'started'))}, 'yes');`,
+  );
+  await until(() => hub.calls.some((call) => call.args.launch));
+  cancelled = true;
+  expect(await runner.closed, runner.log).toBe(0);
+  expect(fs.existsSync(path.join(runner.dir, 'started'))).toBe(false);
+  expect(fs.readdirSync(path.join(runner.dir, '.agent.json.krnld', 'launches'))).toEqual([]);
+  expect(reports(hub.calls)).toHaveLength(0);
 });
 
 test.skipIf(process.platform === 'win32')('the kit waits for a newer Update press before applying a waiting release (KOB-483)', async () => {

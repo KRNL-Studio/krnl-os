@@ -1092,6 +1092,10 @@ async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
   if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
+function cancelPendingLaunch(ctx: Ctx, run: Doc<'runs'>, now: number) {
+  return ctx.db.patch('runs', run._id, { endedAt: now, releasedAt: now, heldOn: undefined, unstarted: undefined, tail: 'Cancelled before its runner started it.' });
+}
+
 /**
  * Only claims still awaiting launch authorisation can be released. An authorised claim
  * or one from a legacy runner may already have executed, even without a report or write.
@@ -1110,7 +1114,7 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
     );
     for (const run of rows) {
       if (status === 'cancelled') {
-        await ctx.db.patch('runs', run._id, { endedAt: now, releasedAt: now, heldOn: undefined, unstarted: undefined, tail: 'Cancelled before its runner started it.' });
+        await cancelPendingLaunch(ctx, run, now);
       } else {
         await ctx.db.patch('runs', run._id, {
           status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, deviceKeyId: undefined,
@@ -2974,8 +2978,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const nonce = str(a, 'nonce', 200);
     if ((run.launchState !== undefined || nonce) && (run.deviceKeyId !== me.agent?.keyId || !nonce || await sha256(nonce) !== run.claimNonceHash)) fail('not_found', 'No such run');
     if (a.launch === true) {
-      const launched = run.launchState === 'pending' && run.status === 'running' && !run.endedAt && run.unstarted === true;
+      const pending = run.launchState === 'pending' && !run.endedAt && run.unstarted === true && !run.actedAt;
+      const launched = pending && run.status === 'running';
       if (launched) await ctx.db.patch('runs', run._id, { launchState: 'authorized', unstarted: undefined, heartbeatAt: now });
+      if (run.launchState === 'pending' && run.status === 'cancelled') {
+        if (pending) await cancelPendingLaunch(ctx, run, now);
+        if (pending || (run.endedAt && run.releasedAt)) return { launched: false, cancelled: true };
+      }
       return { launched };
     }
     const tail = clip(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);

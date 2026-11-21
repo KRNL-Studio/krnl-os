@@ -843,7 +843,7 @@ fn a_delayed_claim_retry_preserves_the_winning_credentials() {
     assert!(f.run_of(&id)["releasedAt"].is_number());
 }
 
-// TS: hub/convex/agents.test.ts:461
+// TS: hub/convex/agents.test.ts:460
 #[test]
 fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() {
     let f = Sealed::new("retained-owner-cleanup");
@@ -866,7 +866,7 @@ fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() 
     assert!(f.run_of(&id)["releasedAt"].is_number());
 }
 
-// TS: hub/convex/agents.test.ts:480
+// TS: hub/convex/agents.test.ts:479
 #[test]
 fn a_repaired_device_owner_can_release_the_revoked_keys_hold() {
     let f = Sealed::new("revoked-key-hold");
@@ -913,4 +913,26 @@ fn a_repaired_device_owner_can_release_the_revoked_keys_hold() {
     f.w.ui("runs:release", json!({ "runId": id }));
     assert!(f.run_of(&id)["releasedAt"].is_number());
     assert!(!f.w.ui("runLimits:devices", args).as_array().unwrap().iter().any(|d| d["keyId"] == f.key_id));
+}
+
+// TS: hub/convex/agents.test.ts:502
+#[test]
+fn cancellation_before_the_permit_atomically_ends_the_attempt_and_releases_the_hold() {
+    let f = Sealed::new("cancel-before-permit");
+    let id = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Cancel before launch" }));
+    let nonce = "before-permit";
+    let claimed =
+        f.runner("run_claim", json!({ "id": id, "device": "mac", "hold": true, "levels": true, "nonce": nonce }));
+    assert_eq!(claimed["won"], true);
+    f.w.ui_as(&f.sam, "runs:cancel", json!({ "runId": id })).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.runner("run_update", json!({ "id": id, "nonce": nonce, "launch": true })),
+            json!({ "launched": false, "cancelled": true })
+        );
+    }
+    let run = f.run_of(&id);
+    assert!(run["endedAt"].is_number());
+    assert!(run["releasedAt"].is_number());
+    assert!(!run.contains_key("heldOn"));
 }

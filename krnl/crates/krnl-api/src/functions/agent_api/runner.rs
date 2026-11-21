@@ -147,7 +147,20 @@ fn wait_for(w: &Write, run: &Doc, why: &str) -> AppResult<()> {
     Ok(())
 }
 
-// TS: hub/convex/agentApi.ts:1100
+// TS: hub/convex/agentApi.ts:1095
+fn cancel_pending_launch(w: &Write, run: &Doc, now: f64) -> AppResult<()> {
+    w.patch(
+        Table::Runs,
+        id(run),
+        fields(json!({
+            "endedAt": js_number(now), "releasedAt": js_number(now), "heldOn": null,
+            "unstarted": null, "tail": "Cancelled before its runner started it.",
+        })),
+    )?;
+    Ok(())
+}
+
+// TS: hub/convex/agentApi.ts:1104
 fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
     let now = now_ms();
     let cutoff = now - STALE_RUN_MS;
@@ -176,31 +189,31 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
             None,
         );
         for run in rows {
-            let patch = if status == "cancelled" {
-                json!({
-                    "endedAt": js_number(now), "releasedAt": js_number(now), "heldOn": null,
-                    "unstarted": null, "tail": "Cancelled before its runner started it.",
-                })
+            if status == "cancelled" {
+                cancel_pending_launch(w, run.get(), now)?;
             } else {
-                json!({
-                    "status": "queued", "device": null, "claimedBy": null, "startedAt": null,
-                    "heartbeatAt": null, "deviceKeyId": null, "heldOn": null, "foreignHold": null,
-                    "unstarted": null, "tokenHash": null, "releaseHash": null, "claimNonceHash": null,
-                    "releasedAt": null, "launchState": null,
-                })
-            };
-            w.patch(Table::Runs, id(run.get()), fields(patch))?;
+                w.patch(
+                    Table::Runs,
+                    id(run.get()),
+                    fields(json!({
+                        "status": "queued", "device": null, "claimedBy": null, "startedAt": null,
+                        "heartbeatAt": null, "deviceKeyId": null, "heldOn": null, "foreignHold": null,
+                        "unstarted": null, "tokenHash": null, "releaseHash": null, "claimNonceHash": null,
+                        "releasedAt": null, "launchState": null,
+                    })),
+                )?;
+            }
         }
     }
     Ok(())
 }
 
-// TS: hub/convex/agentApi.ts:1126
+// TS: hub/convex/agentApi.ts:1130
 fn expire_run(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
     fail_queued(ctx, w, run, EXPIRED)
 }
 
-// TS: hub/convex/agentApi.ts:1130
+// TS: hub/convex/agentApi.ts:1134
 fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
     w.patch(
         Table::Runs,
@@ -226,7 +239,7 @@ fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
     crate::functions::agent_hooks::tell_left(ctx, w, run)
 }
 
-// TS: hub/convex/agentApi.ts:1139
+// TS: hub/convex/agentApi.ts:1143
 fn repeat_claim(key: &Doc, run: &Doc, nonce: &str) -> Option<Value> {
     let token = claim_secret("atlasrun_", key, run, nonce);
     let release = truthy(run.get("releaseHash")).then(|| claim_secret("atlasrel_", key, run, nonce));
@@ -243,7 +256,7 @@ fn repeat_claim(key: &Doc, run: &Doc, nonce: &str) -> Option<Value> {
     ])))
 }
 
-// TS: hub/convex/agentApi.ts:2801
+// TS: hub/convex/agentApi.ts:2805
 pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let device = clip(a, "device", 60)?.ok_or_else(|| fail("bad_request", "device is required"))?;
     let sealed = a.get("sealed") == Some(&Value::Bool(true));
@@ -379,7 +392,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         .map(|((runs, cancelled), key)| json!({ "runs": runs, "cancelled": cancelled, "update": key.get("updateRequestedAt").unwrap_or(&Value::Null) })))
 }
 
-// TS: hub/convex/agentApi.ts:2888
+// TS: hub/convex/agentApi.ts:2892
 pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let run = w.get(Table::Runs, need(a, "id")?)?;
     let run = run
@@ -499,7 +512,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     }))
 }
 
-// TS: hub/convex/agentApi.ts:2967
+// TS: hub/convex/agentApi.ts:2971
 pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let run = w.get(Table::Runs, need(a, "id")?)?;
     let run = run
@@ -522,10 +535,11 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
     let (viewer, _) = shown_to(me)?;
     let shown = check(&viewer, run.clone(), &in_workspace).ok_or_else(|| fail("not_found", "No such run"))?;
     if a.get("launch") == Some(&Value::Bool(true)) {
-        let launched = text(&run, "launchState") == Some("pending")
-            && str_of(&run, "status") == "running"
+        let pending = text(&run, "launchState") == Some("pending")
             && !truthy(run.get("endedAt"))
-            && run.get("unstarted") == Some(&Value::Bool(true));
+            && run.get("unstarted") == Some(&Value::Bool(true))
+            && !truthy(run.get("actedAt"));
+        let launched = pending && str_of(&run, "status") == "running";
         if launched {
             w.patch(
                 Table::Runs,
@@ -534,6 +548,14 @@ pub fn run_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> App
                     "launchState": "authorized", "unstarted": null, "heartbeatAt": js_number(now),
                 })),
             )?;
+        }
+        if text(&run, "launchState") == Some("pending") && str_of(&run, "status") == "cancelled" {
+            if pending {
+                cancel_pending_launch(w, &run, now)?;
+            }
+            if pending || (truthy(run.get("endedAt")) && truthy(run.get("releasedAt"))) {
+                return Ok(shown.map(|_| json!({ "launched": false, "cancelled": true })));
+            }
         }
         return Ok(shown.map(|_| json!({ "launched": launched })));
     }

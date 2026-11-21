@@ -1195,6 +1195,13 @@ async function launch(run, started, claim, pending) {
   // Only this reply lets this claim execute. A missing reply can mean the hub committed the
   // authorisation. Another request could already have won it, so leave the claim held.
   const permit = await api('run_update', { id: run.id, nonce: claim.nonce, launch: true }).catch(() => null);
+  if (permit?.cancelled === true) {
+    forgetLaunch(launchFile);
+    started();
+    say(`run ${run.id}: cancelled before its runner started it`);
+    void kitWhenIdle();
+    return;
+  }
   if (permit?.launched !== true) {
     started();
     say(`run ${run.id} held: launch authorisation was not confirmed`);
