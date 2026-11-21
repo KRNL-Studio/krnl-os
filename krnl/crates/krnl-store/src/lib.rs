@@ -208,6 +208,9 @@ impl Store {
         if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
             clock.observe(h);
         }
+        if let Some(h) = ops::sync_clock_v2(&writer)? {
+            clock.observe(h);
+        }
         // The newest creation time in any table, so a row made after a restart sorts after every other.
         let union = Table::ALL
             .iter()

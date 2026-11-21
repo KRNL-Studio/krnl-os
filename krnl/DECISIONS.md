@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 repair replays eligible creation and field history
+
+Decided for KOB-398, KOB-435, KOB-449 and KOB-509 after review. This supersedes the first
+v2 field-reducer decision below. Admitted edits and tombstones wait in the encrypted journal
+until their origin has a creation marker. A verified baseline can also establish an origin
+with a tombstone. Competing creations or inconsistent creation times for one origin hide
+the row and retain all contributions for repair.
+
+The reducer reconstructs the shared body from eligible fields and cells. Device-local
+projections are rebuilt from dirty rows. The comparison uses canonical body bytes and the
+SQLite creation column, preserving a winning signed zero and keeping a losing edit silent.
+The journal transaction advances a persisted v2 HLC watermark that the store reads on open.
+
 ## 21 Nov 2026: pairing requires a verified local sign-in selection
 
 Decided for KOB-391 after review. The existing device reads its local binding before approving
