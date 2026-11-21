@@ -222,7 +222,12 @@ pub fn upload_url(app: &App, grant: &UploadGrant) -> String {
     .map(|(k, v)| format!("{k}={}", encode_component(v, true)))
     .collect::<Vec<_>>()
     .join("&");
-    format!("http://127.0.0.1:{}/api/storage/upload?{query}", app.port.get().copied().unwrap_or(0))
+    format!("{}/api/storage/upload?{query}", public_origin(app))
+}
+
+// TS: hub/server/files.ts:28 publicOrigin. The native storage routes are loopback only.
+pub(crate) fn public_origin(app: &App) -> String {
+    format!("http://127.0.0.1:{}", app.port.get().copied().unwrap_or(0))
 }
 
 // TS: hub/server/files.ts:64
@@ -241,8 +246,8 @@ pub fn public_url(app: &App, path: &str, storage_id: Option<&str>, context: Opti
     let payload = Payload { v: 1, path, storage_id, exp: link_expiry(now_ms()), context: minimal_context(context) };
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("download payload is JSON"));
     format!(
-        "http://127.0.0.1:{}/api/storage/{}?storageId={}&token={payload}.{}",
-        app.port.get().copied().unwrap_or(0),
+        "{}/api/storage/{}?storageId={}&token={payload}.{}",
+        public_origin(app),
         encode_component(path, false),
         encode_component(storage_id, false),
         sign(&app.secrets.topic, "download", &payload)

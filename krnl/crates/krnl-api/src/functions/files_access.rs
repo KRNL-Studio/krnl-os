@@ -14,6 +14,7 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use url::Url;
 
 use super::agent_api::read_agent_member;
 use super::args::{args, id_arg};
@@ -374,7 +375,7 @@ struct StorageArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:138 read
+/// TS: hub/convex/filesAccess.ts:139 read
 fn read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let StorageArgs { storage_id } = args(a)?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
@@ -405,7 +406,7 @@ struct DocArgs {
     doc_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:152 list
+/// TS: hub/convex/filesAccess.ts:153 list
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let DocArgs { doc_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -530,32 +531,78 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     }
 }
 
-/// The files content points at: an image, file block or link to one, as
-/// `/atlas:\/\/file\/([A-Za-z0-9_-]+)/g` and `/storageId=([A-Za-z0-9_-]+)/g` each find them in
-/// `JSON.stringify(blocks)` with its escapes read. TS: hub/convex/filesAccess.ts:211 fileIdsIn
-fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
-    let text = unescaped(&serde_json::to_string(blocks).unwrap_or_default());
-    let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let mut ids = BTreeSet::new();
-    for prefix in ["atlas://file/", "storageId="] {
-        for (at, _) in text.match_indices(prefix) {
-            let rest = &text[at + prefix.len()..];
-            let id = &rest[..rest.find(|c| !id_char(c)).unwrap_or(rest.len())];
-            if !id.is_empty() {
-                ids.insert(id.to_owned());
+/// TS: hub/convex/filesAccess.ts:212 fileIdsIn
+fn file_ids_in(blocks: &[Value], origin: &Url) -> BTreeSet<String> {
+    fn visit(node: &Value, origin: &Url, ids: &mut BTreeSet<String>) {
+        match node {
+            Value::Array(items) => items.iter().for_each(|item| visit(item, origin, ids)),
+            Value::Object(row) => {
+                for (key, child) in row {
+                    if let Some(url) = child.as_str().filter(|_| matches!(key.as_str(), "url" | "href")) {
+                        if let Some(id) = file_reference(url, origin) {
+                            ids.insert(id);
+                        }
+                    } else {
+                        visit(child, origin, ids);
+                    }
+                }
             }
+            _ => {}
         }
     }
+    let mut ids = BTreeSet::new();
+    for block in blocks {
+        visit(block, origin, &mut ids);
+    }
     ids
+}
+
+/// TS: hub/convex/filesAccess.ts:274 fileReference
+fn file_reference(url: &str, origin: &Url) -> Option<String> {
+    let is_id = |id: &str| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+    if let Some(id) = url.strip_prefix("atlas://file/").filter(|id| is_id(id)) {
+        return Some(id.to_owned());
+    }
+    let parsed = origin.join(url).ok()?;
+    if parsed.origin() != origin.origin() || !parsed.path().starts_with("/api/storage/") {
+        return None;
+    }
+    parsed.query_pairs().find(|(key, _)| key == "storageId").and_then(|(_, id)| is_id(&id).then(|| id.into_owned()))
+}
+
+/// TS: hub/convex/filesAccess.ts:289 visitFileReferences
+pub(crate) fn rewrite_file_references(node: &mut Value, origin: &Url, replace: &impl Fn(&str) -> Option<String>) {
+    match node {
+        Value::Array(items) => items.iter_mut().for_each(|item| rewrite_file_references(item, origin, replace)),
+        Value::Object(row) => {
+            for (key, child) in row {
+                if let Some(url) = child.as_str().filter(|_| matches!(key.as_str(), "url" | "href")) {
+                    if let Some(copy) = file_reference(url, origin).as_deref().and_then(replace) {
+                        *child = Value::String(copy);
+                    }
+                } else {
+                    rewrite_file_references(child, origin, replace);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A page shows only files attached to it (KOB-406). A file another page claims is read through
 /// that page's access and goes when it is taken off there, so content that newly shows one is
 /// refused: upload the file to this page instead. A file the page already showed keeps its place,
-/// so older pages stay editable. TS: hub/convex/filesAccess.ts:225 checkFileLinks
-pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
-    let old = file_ids_in(previous);
-    for id in file_ids_in(blocks) {
+/// so older pages stay editable. TS: hub/convex/filesAccess.ts:223 checkFileLinks
+pub(crate) fn check_file_links(
+    ctx: &Ctx,
+    r: &Read,
+    doc_id: &str,
+    blocks: &[Value],
+    previous: &[Value],
+) -> AppResult<()> {
+    let origin = Url::parse(&storage::public_origin(ctx.app)).map_err(anyhow::Error::from)?;
+    let old = file_ids_in(previous, &origin);
+    for id in file_ids_in(blocks, &origin) {
         // An id of another table names no file (`normalizeId`).
         if old.contains(&id) || !is_id_of(&id, Table::Storage) {
             continue;
@@ -571,7 +618,7 @@ pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previou
 /// Takes a file off a page. A file the page still shows is kept: remove it from the page first. A
 /// file an older revision or another page shows leaves the attachment list but stays readable, so
 /// that revision still opens and restores whole and that page still shows it. Otherwise its bytes
-/// are deleted. TS: hub/convex/filesAccess.ts:241 detachFile
+/// are deleted. TS: hub/convex/filesAccess.ts:239 detachFile
 pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_id: &str) -> AppResult<Value> {
     let doc = w.get(Table::Docs, doc_id)?;
     let Some(doc) = doc.filter(|d| !archived(d) && d.get("workspaceId") == me.get("workspaceId") && !removed(me))
@@ -618,7 +665,7 @@ struct DetachArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:265 detach
+/// TS: hub/convex/filesAccess.ts:263 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DetachArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -635,7 +682,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:270 attach
+/// TS: hub/convex/filesAccess.ts:268 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -644,7 +691,7 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
 }
 
-/// TS: hub/convex/filesAccess.ts:275 claimPlace
+/// TS: hub/convex/filesAccess.ts:309 claimPlace
 fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
     if claim.get("workspaceId") != doc.get("workspaceId") {
         return Ok(None);
@@ -660,7 +707,7 @@ fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
 }
 
 /// Move the sole claim to a page that already refers to it, keeping its original access scope.
-/// TS: hub/convex/filesAccess.ts:288 retainPageFile
+/// TS: hub/convex/filesAccess.ts:321 retainPageFile
 pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &str) -> bool) -> AppResult<bool> {
     let workspace_id = str_of(claim, "workspaceId");
     let doc_id = str_of(claim, "docId");
@@ -709,7 +756,7 @@ pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &
     Ok(true)
 }
 
-/// TS: hub/convex/filesAccess.ts:304 existingPageUse
+/// TS: hub/convex/filesAccess.ts:337 existingPageUse
 fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     if content_uses(doc, storage_id) {
         return Ok(true);
@@ -729,7 +776,7 @@ fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1).is_empty())
 }
 
-/// TS: hub/convex/filesAccess.ts:318 claimedFileWorkspace
+/// TS: hub/convex/filesAccess.ts:351 claimedFileWorkspace
 pub(crate) fn claimed_file_workspace(r: &Read, storage_id: &str) -> AppResult<Option<String>> {
     let claims = claims_of(r, storage_id)?;
     if claims.count != 1 {

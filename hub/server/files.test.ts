@@ -245,19 +245,21 @@ test('a page cannot newly show a file another page holds, and keeps one it alrea
   expect(await write(otherDocId, showing(held, 'Edited around the file'))).toMatchObject({ markdown: expect.stringContaining('Edited around the file') });
 });
 
-test('a link with an escaped or nested file id names the file all the same (KOB-406)', async () => {
+test('only an app file URL claims an escaped storage id', async () => {
   const { file } = await uploaded();
   const id = file.storageId;
   // The browser reads `storageId=%6b...` as `storageId=k...`.
   const escaped = `%${id.charCodeAt(0).toString(16)}${id.slice(1)}`;
   const loose = await legacyUpload(ownerId, ws);
   await edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(loose)));
-  const write = (content: string) => edit(owner, async ctx => {
+  const write = (url: string) => edit(owner, async ctx => {
     const live = await liveDocument(ctx, otherDocId);
+    const content = JSON.stringify(blocksNode([{ type: 'image', props: { url } }]).toJSON());
     return commitPreparedDocument(ctx, await ctx.db.get('members', ownerId), { docId: otherDocId, content, baseVersion: live.version });
   });
-  await expect(write(showing(loose, `https://atlas.test/api/storage/x?storageId=${escaped}`))).rejects.toThrow(/attached to another page/);
-  await expect(write(showing(loose, `storageId=atlas://file/${id}`))).rejects.toThrow(/attached to another page/);
+  await expect(write(`https://atlas.test/api/storage/x?storageId=${escaped}`)).rejects.toThrow(/attached to another page/);
+  for (const url of [`storageId=atlas://file/${id}`, `https://example.com/api/storage/x?storageId=${id}`, `/other?storageId=${id}`])
+    await expect(write(url)).resolves.toMatchObject({ markdown: expect.stringContaining(url) });
   // A page that came to show it through an escaped link keeps it when it is taken off its own page.
   await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `![](https://atlas.test/api/storage/x?storageId=${escaped})` }));
   expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id })).toBeNull();

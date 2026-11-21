@@ -625,7 +625,7 @@ fn replace(f: &Files, ctx: &Ctx, doc: &str, content: String) -> Result<(), Strin
 
 // TS: files.test.ts:246
 #[tokio::test]
-async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() {
+async fn only_an_app_file_url_claims_an_escaped_storage_id() {
     let f = files("escaped-link");
     let file = f.uploaded(&f.w.owner);
     let id = file["storageId"].as_str().unwrap();
@@ -635,10 +635,20 @@ async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() 
     let ctx = Ctx::new(f.app(), &f.w.owner);
     init(&f, &ctx, &f.other_doc, showing(&loose, "See the file"));
     let refusal = "That file is attached to another page. Upload it to this page instead.";
-    let link = format!("https://atlas.test/api/storage/x?storageId={escaped}");
-    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &link)).unwrap_err(), refusal);
-    let nested = format!("storageId=atlas://file/{id}");
-    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &nested)).unwrap_err(), refusal);
+    let link = format!("{}/api/storage/x?storageId={escaped}", storage::public_origin(f.app()));
+    let content = |url: &str| {
+        krnl_docs::document::blocks_node(&json!([{ "type": "image", "props": { "url": url } }]))
+            .unwrap()
+            .to_json_string()
+    };
+    assert_eq!(replace(&f, &ctx, &f.other_doc, content(&link)).unwrap_err(), refusal);
+    for url in [
+        format!("storageId=atlas://file/{id}"),
+        format!("https://example.com/api/storage/x?storageId={id}"),
+        format!("/other?storageId={id}"),
+    ] {
+        replace(&f, &ctx, &f.other_doc, content(&url)).unwrap();
+    }
     // A page that came to show it through an escaped link keeps it when it is taken off its own page.
     f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![]({link})") }));
     let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));

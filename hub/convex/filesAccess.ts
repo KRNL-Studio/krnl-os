@@ -10,6 +10,7 @@ import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
+import { publicOrigin } from '../server/files';
 
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
@@ -209,11 +210,8 @@ async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage
 
 /** The files content points at: an image, file block or link to one. */
 function fileIdsIn(blocks: unknown[]) {
-  const text = unescaped(JSON.stringify(blocks));
   const ids = new Set<string>();
-  // Each prefix on its own, so one inside the other (`storageId=atlas://file/...`) is still found.
-  for (const prefix of [/atlas:\/\/file\/([A-Za-z0-9_-]+)/g, /storageId=([A-Za-z0-9_-]+)/g])
-    for (const m of text.matchAll(prefix)) ids.add(m[1]);
+  visitFileReferences(blocks, id => { ids.add(id); });
   return ids;
 }
 
@@ -271,6 +269,41 @@ export const attach = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
   handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },
 });
+
+/** The editor's private file URLs. Compare the whole URL against the configured storage origin. */
+function fileReference(url: string, origin: string) {
+  const canonical = /^atlas:\/\/file\/([A-Za-z0-9_-]+)$/.exec(url);
+  if (canonical) return canonical[1];
+  try {
+    const base = new URL(origin);
+    const parsed = new URL(url, base);
+    if (parsed.origin !== base.origin || !parsed.pathname.startsWith('/api/storage/')) return;
+    const id = parsed.searchParams.get('storageId');
+    if (id && /^[A-Za-z0-9_-]+$/.test(id)) return id;
+  } catch {
+    // Invalid URLs do not identify a stored file.
+  }
+}
+
+/** BlockNote URLs and ProseMirror link marks use url or href. A visitor may replace the whole URL. */
+export function visitFileReferences(value: unknown, visit: (storageId: string) => string | void) {
+  const origin = publicOrigin();
+  function walk(node: unknown) {
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+    } else if (node && typeof node === 'object') {
+      const row = node as Record<string, unknown>;
+      for (const [key, child] of Object.entries(row)) {
+        if ((key === 'url' || key === 'href') && typeof child === 'string') {
+          const id = fileReference(child, origin);
+          const replacement = id && visit(id);
+          if (replacement) row[key] = replacement;
+        } else walk(child);
+      }
+    }
+  }
+  walk(value);
+}
 
 /** A page without a resolved row or template cannot authorise a download. */
 async function claimPlace(ctx: Ctx, claim: Doc<'docMedia'>, doc: Doc<'docs'>) {
