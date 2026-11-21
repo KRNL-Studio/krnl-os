@@ -54,10 +54,14 @@ impl Confirmation {
                 Err(e) => return Err(e.into()),
             }
         };
-        // On Darwin the accepted socket inherits the listener's nonblocking flag.
-        socket.set_nonblocking(false)?;
-        socket
-            .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
+        let timeout = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        match socket.set_read_timeout(Some(timeout)) {
+            // Darwin inherits the listener's nonblocking flag.
+            Ok(()) => socket.set_nonblocking(false)?,
+            // Darwin returns EINVAL if the helper already closed. Its reply can still be buffered.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => socket.set_nonblocking(true)?,
+            Err(e) => return Err(e.into()),
+        }
         let mut bit = [0];
         socket.read_exact(&mut bit)?;
         match bit[0] {
@@ -98,6 +102,12 @@ pub fn exec_target(args: &[String]) -> anyhow::Result<i32> {
             return Ok(127);
         }
     };
+    // The target keeps its own signal dispositions. Keep the wrapper alive to pin the terminal
+    // group while the target handles a signal or waits for forcible cancellation.
+    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+        // SAFETY: this is the dedicated wrapper, and the target has already been spawned.
+        unsafe { libc::signal(sig, libc::SIG_IGN) };
+    }
     let _ = ready.write_all(b"1");
     drop(ready);
     let status = child.wait()?;
@@ -116,6 +126,15 @@ pub fn exec_target(args: &[String]) -> anyhow::Result<i32> {
 mod tests {
     use super::*;
     use std::sync::mpsc::{self, RecvTimeoutError};
+
+    #[test]
+    fn reads_the_exec_result_after_the_helper_has_closed() {
+        let ready = Confirmation::new().unwrap();
+        let mut helper = UnixStream::connect(ready.path()).unwrap();
+        helper.write_all(b"1").unwrap();
+        drop(helper);
+        ready.confirm().unwrap();
+    }
 
     #[test]
     fn waits_for_exec_result_after_the_helper_connects() {

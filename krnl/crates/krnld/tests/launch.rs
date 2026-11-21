@@ -204,7 +204,7 @@ impl Drop for Rig {
         if let Ok(pid) = std::fs::read_to_string(&marker) {
             if let Ok(pid) = pid.trim().parse::<i32>() {
                 if pid > 0 {
-                    // SAFETY: this marker names the background sleep started by this test's script.
+                    // SAFETY: this marker names a process started by this test's script.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
@@ -396,17 +396,27 @@ async fn cancellation_keeps_the_tail_and_the_first_stop_reason() {
 }
 
 #[tokio::test]
-async fn a_child_that_ignores_terminate_is_killed_after_the_grace_period() {
-    let r = Rig::new("trap '' TERM; touch ready; exec sleep 60", true, Options::default(), answer).await;
+async fn a_child_that_ignores_interrupt_and_terminate_is_killed_after_the_grace_period() {
+    let r =
+        Rig::new("trap '' INT TERM; echo $$ > left.pid; touch ready; exec sleep 60", true, Options::default(), answer)
+            .await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
     eventually(|| r.code.join("ready").exists()).await;
+    let marker = r.code.join("left.pid");
+    let pid = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    assert!(pid_alive(pid));
+    let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
+    terminal.signal(Signal::Interrupt).unwrap();
     let at = std::time::Instant::now();
     started.run.terminate(Stop::Cancelled);
     ended(started).await;
     assert!(at.elapsed() >= Duration::from_millis(9500));
     assert_eq!(r.reports()[0]["status"], "cancelled");
+    assert_eq!(r.reports()[0]["retain"], true);
     assert_eq!(r.daemon.list()[0].state, State::Ended);
+    eventually(|| !pid_alive(pid)).await;
+    std::fs::remove_file(marker).unwrap();
 }
 
 #[tokio::test]
