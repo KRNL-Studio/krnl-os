@@ -18,6 +18,8 @@ struct Record {
     nonce: String,
     scope: Option<String>,
     owner: i32,
+    #[serde(rename = "ownerIdentity", skip_serializing_if = "Option::is_none")]
+    owner_identity: Option<String>,
     url: String,
     device: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +66,39 @@ fn forget(file: &Path) {
     }
 }
 
+fn process_identity(pid: i32) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, tail) = stat.rsplit_once(") ")?;
+        let ticks = tail.split_ascii_whitespace().nth(19)?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        return Some(format!("linux:{}:{ticks}", boot.trim()));
+    }
+    if cfg!(target_os = "macos") {
+        let result =
+            std::process::Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "lstart="]).output().ok()?;
+        let started = String::from_utf8(result.stdout).ok()?;
+        return (result.status.success() && !started.trim().is_empty()).then(|| format!("darwin:{}", started.trim()));
+    }
+    None
+}
+
+async fn runner_still_owns(owner: i32, identity: Option<String>) -> bool {
+    // SAFETY: signal zero only checks whether the recorded PID is still in use.
+    if unsafe { libc::kill(owner, 0) } != 0 {
+        return io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    let Some(identity) = identity else { return true };
+    let actual = if cfg!(target_os = "macos") {
+        let args = ["-p".into(), owner.to_string(), "-o".into(), "lstart=".into()];
+        let ps = boxes::quietly("/bin/ps", &args, std::time::Duration::from_secs(1)).await;
+        (ps.code == Some(0) && !ps.out.is_empty()).then(|| format!("darwin:{}", ps.out))
+    } else {
+        process_identity(owner)
+    };
+    actual.is_none_or(|actual| actual == identity)
+}
+
 impl Hub {
     // TS: atlas-runner.mjs rememberLaunch
     pub(super) fn remember_launch(
@@ -81,6 +116,7 @@ impl Hub {
             nonce: nonce.to_owned(),
             scope: scope.map(str::to_owned),
             owner: std::process::id() as i32,
+            owner_identity: process_identity(std::process::id() as i32),
             url: self.cfg.url.clone(),
             device: self.cfg.device.clone(),
             cleanup,
@@ -98,19 +134,22 @@ impl Hub {
 
 impl Runner {
     // TS: atlas-runner.mjs recoverLaunches
-    pub(super) async fn recover_launches(&self) {
-        let Some(dir) = launch_dir(&self.hub.cfg, false) else { return };
-        let Ok(entries) = fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
+    pub(super) async fn recover_launches(&self, mut entries: Option<fs::ReadDir>) -> Option<fs::ReadDir> {
+        if entries.is_none() {
+            entries = fs::read_dir(launch_dir(&self.hub.cfg, false)?).ok();
+        }
+        let mut entries = entries?;
+        for _ in 0..8 {
             if self.stopping() {
-                return;
+                return None;
             }
+            let Ok(entry) = entries.next()? else { continue };
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else { continue };
             let Ok(record) = serde_json::from_slice::<Record>(&bytes) else { continue };
-            let Record { id, nonce, scope, owner, url, device, cleanup } = record;
+            let Record { id, nonce, scope, owner, owner_identity, url, device, cleanup } = record;
             if url != self.hub.cfg.url
                 || device != self.hub.cfg.device
                 || entry.file_name() != std::ffi::OsStr::new(&launch_name(&id, &nonce))
@@ -119,9 +158,7 @@ impl Runner {
             {
                 continue;
             }
-            // SAFETY: signal 0 only probes the recorded runner. A possibly reused pid means we
-            // leave the record for the runner that might still own it.
-            if unsafe { libc::kill(owner, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            if runner_still_owns(owner, owner_identity).await {
                 continue;
             }
             if let Some(Cleanup { group, mut report }) = cleanup.filter(|cleanup| {
@@ -164,5 +201,6 @@ impl Runner {
                 Err(_) => tracing::info!("a launch record could not be reconciled; the run stays held"),
             }
         }
+        Some(entries)
     }
 }

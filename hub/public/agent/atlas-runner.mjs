@@ -978,9 +978,46 @@ function writePrivateState(file, value) {
   return text;
 }
 
+function linuxProcessIdentity(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return ticks && boot ? `linux:${boot}:${ticks}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function ownProcessIdentity() {
+  if (process.platform === 'linux') return linuxProcessIdentity(process.pid);
+  if (process.platform === 'darwin') {
+    const result = spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000 });
+    if (result.status === 0 && result.stdout.trim()) return `darwin:${result.stdout.trim()}`;
+  }
+  return null;
+}
+
+let ownerIdentity;
+async function runnerStillOwns(owner, identity) {
+  try {
+    process.kill(owner, 0);
+  } catch (e) {
+    return e.code !== 'ESRCH';
+  }
+  if (!identity) return true; // Older records cannot distinguish an owner from a reused PID.
+  let actual = null;
+  if (process.platform === 'linux') actual = linuxProcessIdentity(owner);
+  if (process.platform === 'darwin') {
+    const { code, out } = await quietly('/bin/ps', ['-p', String(owner), '-o', 'lstart='], 1000);
+    if (code === 0 && out) actual = `darwin:${out}`;
+  }
+  return !actual || actual === identity;
+}
+
 function rememberLaunch(id, nonce, scope, cleanup) {
   const file = path.join(privateStateDir(LAUNCHES, true), launchName(id, nonce));
-  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, url: cfg.url, device: cfg.device, cleanup });
+  writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, ownerIdentity: ownerIdentity ??= ownProcessIdentity(), url: cfg.url, device: cfg.device, cleanup });
   return file;
 }
 
@@ -993,16 +1030,33 @@ function forgetLaunch(file) {
   }
 }
 
+const RECOVERY_BATCH = 8;
+let launchEntries = null;
+let recovering = null;
+
+function recoverAfterPoll() {
+  if (recovering || stopping) return;
+  recovering = recoverLaunches()
+    .catch(() => say('could not read launch records; unresolved runs remain held'))
+    .finally(() => { recovering = null; });
+}
+
 async function recoverLaunches() {
-  let dirs;
-  try {
-    dirs = fs.readdirSync(privateStateDir(LAUNCHES, false), { withFileTypes: true });
-  } catch (e) {
-    if (e.code !== 'ENOENT') say('could not read launch records; unresolved runs remain held');
-    return;
+  if (!launchEntries) {
+    try {
+      launchEntries = fs.opendirSync(privateStateDir(LAUNCHES, false));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      return;
+    }
   }
-  for (const entry of dirs) {
-    if (stopping) return;
+  for (let examined = 0; examined < RECOVERY_BATCH && !stopping; examined++) {
+    const entry = launchEntries.readSync();
+    if (!entry) {
+      launchEntries.closeSync();
+      launchEntries = null;
+      break;
+    }
     if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
     const file = path.join(LAUNCHES, entry.name);
     try {
@@ -1011,12 +1065,7 @@ async function recoverLaunches() {
       if (record.url !== cfg.url || record.device !== cfg.device || typeof id !== 'string' || typeof nonce !== 'string' ||
         launchName(id, nonce) !== entry.name || !Number.isSafeInteger(owner) || owner <= 0 ||
         (scope !== null && scope !== `atlas-run-${scratchName(id)}.scope`)) continue;
-      try {
-        process.kill(owner, 0);
-        continue; // Another runner could still own the record.
-      } catch (e) {
-        if (e.code !== 'ESRCH') continue;
-      }
+      if (await runnerStillOwns(owner, record.ownerIdentity)) continue;
       const { status, exit, tail, session, release } = record.cleanup?.report ?? {};
       if (['done', 'failed', 'cancelled'].includes(status) && typeof release === 'string' && release &&
         await cleanupGone(scope, record.cleanup.group)) {
@@ -1312,6 +1361,7 @@ async function cycle() {
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
+  recoverAfterPoll();
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
@@ -1564,6 +1614,8 @@ async function loop() {
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
     if (ONCE) {
+      await recovering;
+      launchEntries?.closeSync();
       while (starting.size || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
       return;
     }
@@ -1648,6 +1700,5 @@ if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
 await resendReports();
-await recoverLaunches();
 if (KIT_ON && savedRequest < 0) void checkKit('resuming Update pressed in KRNL OS', 'pressed');
 await loop();

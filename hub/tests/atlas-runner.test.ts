@@ -51,6 +51,7 @@ type FakeHubOptions = {
   ids?: string[];
   dropClaims?: number;
   dropReports?: number;
+  recover?: (res: http.ServerResponse) => boolean;
   loseLaunch?: boolean;
   rejectKey?: () => boolean;
   cancelled?: () => boolean;
@@ -64,7 +65,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -102,6 +103,7 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
         result = !won ? { won: false, status: 'running' } : old || noToken ? { won: true, level: 'edit' } : owner ? { won: true, token: 'atlasrun_the-run-token', level: 'edit' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release', level: 'edit' };
       }
       else if (b.action === 'run_update') {
+        if (b.args?.recover === true && recover(res)) return;
         if (b.args?.status && dropReports > 0) {
           dropReports--;
           req.socket.destroy();
@@ -293,6 +295,53 @@ setTimeout(() => {}, 60000);`, env);
   expect(fs.readFileSync(path.join(first.dir, 'starts.log'), 'utf8')).toBe('started\n');
   expect(hub.calls.filter((c) => c.args.launch)).toHaveLength(1);
   expect(reports(hub.calls)).toEqual([]);
+});
+
+test.skipIf(!['linux', 'darwin'].includes(process.platform))('a reused runner PID and temporary recovery failure do not stop later polls (KOB-416)', async () => {
+  let attempts = 0;
+  const hub = await fakeHub({ ids: [], recover: (res) => {
+    if (++attempts !== 1) return false;
+    setTimeout(() => {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Try again' } }));
+    }, 650);
+    return true;
+  } });
+  const copy = kitCopy(hub.url, () => '');
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'launches');
+  fs.mkdirSync(path.dirname(dir), { mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'old.nonce.json'), JSON.stringify({
+    id: 'old', nonce: 'nonce', scope: null, owner: process.pid, ownerIdentity: 'previous process',
+    url: hub.url, device: 'testbox',
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => attempts >= 2);
+    const first = hub.calls.find((c) => c.args.recover === true)!;
+    expect(hub.calls.some((c) => c.action === 'runner_poll' && c.at > first.at && c.at < first.at + 650)).toBe(true);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
+test('one poll examines a bounded batch of saved launches (KOB-416)', async () => {
+  const hub = await fakeHub({ ids: [] });
+  const copy = kitCopy(hub.url, () => '');
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'launches');
+  fs.mkdirSync(path.dirname(dir), { mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  for (let i = 0; i < 12; i++) {
+    const id = `old-${i}`;
+    fs.writeFileSync(path.join(dir, `${id}.nonce.json`), JSON.stringify({
+      id, nonce: 'nonce', scope: null, owner: 2_147_483_647, url: hub.url, device: 'testbox',
+    }), { mode: 0o600 });
+  }
+  const runner = startKit(copy, {}, true);
+  expect(await runner.closed, runner.log).toBe(0);
+  expect(hub.calls[0].action).toBe('runner_poll');
+  expect(hub.calls.filter((c) => c.args.recover === true)).toHaveLength(8);
 });
 
 test.skipIf(process.platform === 'win32')('restart sends a saved release once the old process group is gone (KOB-419)', async () => {

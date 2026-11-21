@@ -211,7 +211,8 @@ impl Runner {
         let mut backoff = Duration::ZERO;
         self.sweep(true);
         self.resend_reports().await;
-        self.recover_launches().await;
+        let mut recovery = tokio::task::JoinSet::new();
+        let mut launch_entries = None;
         let mut swept = tokio::time::Instant::now();
         // TS: link, the live connection, once there is one. Asked for again after each cycle that
         // reached the hub while there is none.
@@ -225,7 +226,17 @@ impl Runner {
                 swept = tokio::time::Instant::now();
             }
             match self.cycle().await {
-                Ok(()) => backoff = Duration::ZERO,
+                Ok(()) => {
+                    backoff = Duration::ZERO;
+                    if let Some(result) = recovery.try_join_next() {
+                        launch_entries = result.unwrap_or_default();
+                    }
+                    if recovery.is_empty() {
+                        let me = self.clone();
+                        let entries = launch_entries.take();
+                        recovery.spawn(async move { me.recover_launches(entries).await });
+                    }
+                }
                 Err(e) => {
                     if e.downcast_ref::<ApiError>().and_then(|e| e.status) == Some(401) {
                         anyhow::bail!("the key was rejected; make a new one in Settings → Agents");
@@ -235,6 +246,7 @@ impl Runner {
                 }
             }
             if self.once {
+                let _ = recovery.join_next().await;
                 // TS: `while (active.size)`, and node then stays up until the runs it was still
                 // starting have ended and every report has gone.
                 while self.busy() > 0 {
