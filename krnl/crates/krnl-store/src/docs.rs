@@ -87,6 +87,33 @@ fn body_of(doc: &Doc) -> Doc {
     doc.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// A whole float and an integer can represent the same JSON number. Compare with the exact integer,
+/// as rounding it to a float could also make two different large numbers compare equal.
+fn same_integer(float: &serde_json::Number, integer: &serde_json::Number) -> bool {
+    let Some(float) = float.as_f64() else { return false };
+    float.fract() == 0.0
+        && integer.as_i64().map(i128::from).or_else(|| integer.as_u64().map(i128::from)) == Some(float as i128)
+}
+
+fn same_json(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) if a.is_f64() != b.is_f64() => {
+            if a.is_f64() {
+                same_integer(a, b)
+            } else {
+                same_integer(b, a)
+            }
+        }
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| same_json(Some(v), b.get(k)))
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(Some(a), Some(b)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Rows along an index, fetched a batch at a time, in creation order.
 pub struct Scan<'r, 'c> {
     read: &'r Read<'c>,
@@ -345,27 +372,30 @@ impl<'c> Write<'c> {
     pub fn patch(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
         let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
         let mut after = before.clone();
+        let mut changed = Vec::new();
         for (k, v) in &fields {
             if k.starts_with('_') {
                 bail!("{k} cannot be changed");
             }
             own_field(table, k)?;
+            if same_json(before.get(k), (!v.is_null()).then_some(v)) {
+                continue;
+            }
+            changed.push(k);
             if v.is_null() {
                 after.remove(k);
             } else {
                 after.insert(k.clone(), v.clone());
             }
         }
-        if after == before {
-            return Ok(after);
+        if changed.is_empty() {
+            return Ok(before);
         }
         self.conn
             .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
             .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        for k in fields.keys() {
-            if before.get(k) != after.get(k) {
-                self.log_change(table, id, k, before.get(k), after.get(k))?;
-            }
+        for k in changed {
+            self.log_change(table, id, k, before.get(k), after.get(k))?;
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
         Ok(after)
@@ -395,7 +425,7 @@ impl<'c> Write<'c> {
                 }
             };
             for (k, v) in new {
-                if old.get(k) != Some(v) {
+                if !same_json(old.get(k), Some(v)) {
                     let hlc = self.tick();
                     self.log(&hlc, table, id, &key_field(field, k), Some(v))?;
                 }
@@ -503,6 +533,31 @@ mod tests {
         let store = Store::open(&path, &[3u8; 32]).unwrap();
         let found = store.read(|r| r.first(Table::Users, &[("email", json!("r@example.com"))])).unwrap().unwrap();
         assert_eq!(found["_id"], id.as_str());
+    }
+
+    #[test]
+    fn a_legacy_float_does_not_clock_a_field_or_cell_again() {
+        let store = Store::open(&temp_db("number-equality"), &[3u8; 32]).unwrap();
+        let id = store
+            .write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"old": [1.0, -0.0], "edit": 2}}))))
+            .unwrap();
+        let (_, start) = store.ops_since(0, 100).unwrap();
+        let patch = |values| store.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":values})))).unwrap();
+        let same = patch(json!({"old": [1, 0], "edit": 2.0}));
+        assert!(same["values"]["old"][0].is_f64());
+        assert!(store.ops_since(start, 100).unwrap().0.is_empty());
+
+        patch(json!({"old": [1, 0], "edit": "2"}));
+        let (ops, next) = store.ops_since(start, 100).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].field, "values.edit");
+        assert_eq!(ops[0].value, Some(json!("2")));
+
+        patch(json!({"old": [0, 1], "edit": "2"}));
+        let (ops, _) = store.ops_since(next, 100).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].field, "values.old");
+        assert!(!same_json(Some(&json!(9_007_199_254_740_993u64)), Some(&json!(9_007_199_254_740_992.0))));
     }
 
     /// A row whose stored fields SQLite reads (JSON5, with a trailing comma) but the store cannot
