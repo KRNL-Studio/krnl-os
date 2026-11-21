@@ -53,6 +53,8 @@ type FakeHubOptions = {
   dropReports?: number;
   loseLaunch?: boolean;
   rejectKey?: () => boolean;
+  cancelled?: () => boolean;
+  launchDelay?: number;
   onClaim?: (call: Call) => void;
 };
 
@@ -61,7 +63,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -81,7 +83,7 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
       let result: unknown = {};
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
-        result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: [], update: null };
+        result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: cancelled() ? [id] : [], update: null };
       } else if (b.action === 'run_claim') {
         onClaim(call);
         const nonce = b.args?.nonce;
@@ -109,6 +111,11 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
           return;
         }
         result = b.args?.launch === true && !old ? { launched: true } : b.args?.recover === true ? { held: true } : { status: 'running' };
+        if (b.args?.launch === true && launchDelay) {
+          res.setHeader('content-type', 'application/json');
+          setTimeout(() => res.end(JSON.stringify({ result })), launchDelay);
+          return;
+        }
       }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
@@ -357,6 +364,26 @@ setTimeout(() => {}, 60000);`, { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: 
   expect(saved).toMatchObject({ id: hub.id, report: {
     status: 'failed', nonce: hub.calls.find((c) => c.action === 'run_claim')!.args.nonce,
   } });
+});
+
+test('a cancellation already seen during launch prevents the command from starting (KOB-508)', async () => {
+  let cancelled = false;
+  const hub = await fakeHub({ owner: true, launchDelay: 900, cancelled: () => cancelled });
+  const runner = startRunner(hub.url, (dir) =>
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(path.join(dir, 'started'))}, 'yes');`,
+    { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: '75' },
+    false,
+  );
+  try {
+    await until(() => hub.calls.some((c) => c.args.launch === true));
+    cancelled = true;
+    await until(() => reports(hub.calls).length > 0);
+    expect(reports(hub.calls)[0].args.status).toBe('cancelled');
+    expect(fs.existsSync(path.join(runner.dir, 'started'))).toBe(false);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
 });
 
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {

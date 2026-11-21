@@ -512,7 +512,7 @@ async function touchScratch(dir) {
 
 /** Remove old scratch directories only if the recorded identity still matches. */
 function sweepScratch() {
-  if (starting) return;
+  if (starting.size) return;
   let root;
   try {
     root = fs.realpathSync(SCRATCH);
@@ -922,7 +922,7 @@ const tailOf = (ring, secrets = []) => {
 };
 
 const active = new Map(); // runId -> entry
-let starting = 0; // runs being claimed or started that are not in `active` yet
+const starting = new Map(); // run id -> cancellation while claiming or starting
 let reporting = 0; // how runs ended, still being sent
 let stopping = false;
 
@@ -1111,7 +1111,7 @@ async function report(runId, args, kept) {
 /** Start a claimed run. `started` is called once it is in `active` (or refused). `claim` is what
  *  run_claim returned: the run's own token for the child and, for a held run (someone else's), the
  *  release secret for the last report; a hub that does not issue them returns neither. */
-async function launch(run, started = () => {}, claim = {}) {
+async function launch(run, started, claim, pending) {
   // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
   const held = !!claim.release;
   let launchFile;
@@ -1156,9 +1156,11 @@ async function launch(run, started = () => {}, claim = {}) {
     say(`run ${run.id} held: launch authorisation was not confirmed`);
     return;
   }
-  if (stopping) {
+  if (pending.cancelled || stopping) {
     started();
-    return finalReport({ status: 'failed', tail: '[atlas-runner] runner stopped' });
+    return finalReport(pending.cancelled
+      ? { status: 'cancelled', tail: '[atlas-runner] cancelled' }
+      : { status: 'failed', tail: '[atlas-runner] runner stopped' });
   }
   let child;
   try {
@@ -1284,28 +1286,38 @@ function terminate(entry, why) {
   entry.killTimer = setTimeout(() => kill('SIGKILL'), KILL_GRACE_MS);
 }
 
+function cancelRuns(ids) {
+  let found = false;
+  for (const id of ids) {
+    const pending = starting.get(id);
+    if (pending) pending.cancelled = true;
+    const entry = active.get(id);
+    if (entry) terminate(entry, 'cancelled');
+    if (pending || entry) found = true;
+  }
+  return found;
+}
+
 async function cycle() {
   // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's. levels: it keeps a
   // chat run to the KRNL OS tools, so it may be handed one. projects: whether edit runs have a projects folder here.
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, projects });
   updateRequested(r.update);
-  for (const id of r.cancelled) {
-    const e = active.get(id);
-    if (e) terminate(e, 'cancelled');
-  }
+  cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
-    if (stopping || applying || pendingKit?.pressed || active.size + starting >= cfg.maxConcurrent) break;
-    if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
-    starting++;
+    if (stopping || applying || pendingKit?.pressed || active.size + starting.size >= cfg.maxConcurrent) break;
+    if (active.has(run.id) || starting.has(run.id) || !MINE[run.via || run.agent]) continue;
+    const pending = { cancelled: false };
+    starting.set(run.id, pending);
     let claim = {};
     try {
       claim = await claimRun(run.id);
     } finally {
-      if (!claim.won) starting--;
+      if (!claim.won) starting.delete(run.id);
     }
-    if (claim.won) void launch(run, () => starting--, claim);
+    if (claim.won) void launch(run, () => starting.delete(run.id), claim, pending);
   }
 }
 
@@ -1393,7 +1405,7 @@ async function checkKit(why, mode) {
       return log(`kit ${r.current} is current (${why})`);
     }
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
-    const busy = active.size + starting + reporting;
+    const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
     pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed };
     await kitWhenIdle();
@@ -1425,7 +1437,7 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
-  if (!pendingKit || applying || stopping || active.size || starting || reporting) return;
+  if (!pendingKit || applying || stopping || active.size || starting.size || reporting) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;
@@ -1518,7 +1530,7 @@ async function loop() {
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
     if (ONCE) {
-      while (starting || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
+      while (starting.size || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
       return;
     }
     // After the first successful cycle (which makes sure this device's agent exists), go live.
@@ -1530,7 +1542,8 @@ async function loop() {
           { token: cfg.key, agent: SPEAKER, device: cfg.device, agents: Object.keys(MINE) },
           (r) => {
             const now = Date.now();
-            if (r.queued.some((q) => q.expiresAt > now && !active.has(q.id)) || r.cancelled.some((id) => active.has(id))) wake?.();
+            const cancelled = cancelRuns(r.cancelled);
+            if (cancelled || r.queued.some((q) => q.expiresAt > now && !active.has(q.id) && !starting.has(q.id))) wake?.();
             updateRequested(r.update);
           },
           (e) => say(`live connection: ${e.message}`),
@@ -1538,7 +1551,7 @@ async function loop() {
         say('live: waiting for runs over a subscription (no polling)');
       }
     }
-    const wait = backoff || (link ? HEARTBEAT_MS : active.size ? POLL_MS : IDLE_POLL_MS);
+    const wait = backoff || (link ? HEARTBEAT_MS : (active.size || starting.size) ? POLL_MS : IDLE_POLL_MS);
     await new Promise((r) => {
       const t = setTimeout(r, wait);
       wake = () => {
@@ -1556,7 +1569,7 @@ async function shutdown(signal, exit = 0) {
   say(`${signal}: stopping ${active.size} run(s)`);
   for (const e of active.values()) terminate(e, 'stopped');
   const deadline = Date.now() + 2 * KILL_GRACE_MS + 5000;
-  while ((active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  while ((starting.size || active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
   process.exit(exit);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));

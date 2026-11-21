@@ -102,6 +102,10 @@ pub struct Report {
 #[error("launch authorisation was not confirmed")]
 struct LaunchHeld;
 
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled")]
+struct LaunchCancelled;
+
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
     /// sent until the hub answers or says no.
@@ -157,7 +161,8 @@ impl Hub {
             return;
         }
         tracing::info!("run {} refused: {e:#}", run.id);
-        let args = Report { status: "failed".into(), tail: format!("[atlas-runner] {e:#}"), ..Report::default() };
+        let status = if e.is::<LaunchCancelled>() { "cancelled" } else { "failed" };
+        let args = Report { status: status.into(), tail: format!("[atlas-runner] {e:#}"), ..Report::default() };
         self.final_report(run, claim, args, true).await;
     }
 }
@@ -463,6 +468,9 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         }
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
+        if claim.cancelled() {
+            return Err(LaunchCancelled.into());
+        }
         // Once shutdown begins, refuse any run that has yet to start.
         if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");

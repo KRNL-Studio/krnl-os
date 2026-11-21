@@ -92,6 +92,14 @@ pub struct Claim {
     pub status: Option<String>,
     #[serde(skip)]
     pub nonce: Option<String>,
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Claim {
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+    }
 }
 
 /// TS: POLL_MS, IDLE_POLL_MS and CLAIM_RETRY_MS, with their environment overrides.
@@ -130,7 +138,7 @@ struct State {
     /// TS: active, runId -> entry.
     active: HashMap<String, Arc<dyn Active>>,
     /// TS: starting, runs being claimed or started that are not in `active` yet.
-    starting: usize,
+    starting: HashMap<String, Arc<AtomicBool>>,
     /// Runs claimed and handed to the launcher whose last report has not gone yet: those in
     /// `active`, and those refused or ended whose report is still being sent (TS: `reporting`).
     launched: usize,
@@ -139,7 +147,7 @@ struct State {
 impl State {
     /// TS: `active.size + starting + reporting`, the work `once` and shutdown wait for.
     fn busy(&self) -> usize {
-        self.starting + self.launched
+        self.starting.len() + self.launched
     }
 }
 

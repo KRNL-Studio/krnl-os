@@ -2,6 +2,7 @@
 //! cancelled, claim and start new ones up to maxConcurrent.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -93,12 +94,7 @@ impl Runner {
         if let (Some(at), Some(updates)) = (r.update, self.updates.get()) {
             updates.requested(at);
         }
-        for id in &r.cancelled {
-            let e = self.lock().active.get(id).cloned();
-            if let Some(e) = e {
-                e.terminate(Stop::Cancelled);
-            }
-        }
+        self.cancel_runs(&r.cancelled);
         let mut runs = r.runs.into_iter();
         let mut next = self.next_to_claim(&mut self.lock(), &mut runs);
         while let Some((run, work)) = next {
@@ -106,9 +102,11 @@ impl Runner {
             let mut st = self.lock();
             match claim {
                 Ok(claim) if claim.won => self.launch(&mut st, run, claim, work),
-                Ok(_) => st.starting -= 1,
+                Ok(_) => {
+                    st.starting.remove(&run.id);
+                }
                 Err(e) => {
-                    st.starting -= 1;
+                    st.starting.remove(&run.id);
                     return Err(e);
                 }
             }
@@ -119,6 +117,21 @@ impl Runner {
         Ok(())
     }
 
+    fn cancel_runs(&self, ids: &[String]) {
+        let active = {
+            let st = self.lock();
+            for id in ids {
+                if let Some(cancel) = st.starting.get(id) {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            ids.iter().filter_map(|id| st.active.get(id).cloned()).collect::<Vec<_>>()
+        };
+        for entry in active {
+            entry.terminate(Stop::Cancelled);
+        }
+    }
+
     /// The next run to claim, counted as starting, with the work that keeps krnld from being
     /// replaced until it has been reported; none once the runner has as many going as it may,
     /// or while krnld is being replaced.
@@ -126,24 +139,29 @@ impl Runner {
         for run in runs {
             if self.stopping()
                 || self.update_holds_runs()
-                || st.active.len() + st.starting >= usize::try_from(self.hub.cfg.max_concurrent).unwrap_or(usize::MAX)
+                || st.active.len() + st.starting.len()
+                    >= usize::try_from(self.hub.cfg.max_concurrent).unwrap_or(usize::MAX)
             {
                 return None;
             }
-            if st.active.contains_key(&run.id) || self.hub.mine(run.runs_as()).is_none() {
+            if st.active.contains_key(&run.id)
+                || st.starting.contains_key(&run.id)
+                || self.hub.mine(run.runs_as()).is_none()
+            {
                 continue;
             }
             let work = self.launcher.work()?;
-            st.starting += 1;
+            st.starting.insert(run.id.clone(), Arc::new(AtomicBool::new(false)));
             return Some((run, work));
         }
         None
     }
 
-    /// TS: `void launch(run, () => starting--, claim)`. The run is in `active` from when the
+    /// TS: `void launch(run, started, claim, pending)`. The run is in `active` from when the
     /// launcher has started it until it has ended, and counts as `launched` until its last
     /// report has gone, a refusal's included.
-    fn launch(self: &Arc<Self>, st: &mut State, run: Run, claim: Claim, work: Work) {
+    fn launch(self: &Arc<Self>, st: &mut State, run: Run, mut claim: Claim, work: Work) {
+        claim.cancel = st.starting.get(&run.id).cloned();
         st.launched += 1;
         let me = self.clone();
         tokio::spawn(async move {
@@ -152,11 +170,13 @@ impl Runner {
                     {
                         let mut st = me.lock();
                         st.active.insert(run.id.clone(), entry.clone());
-                        st.starting -= 1;
+                        st.starting.remove(&run.id);
                     }
                     // A run started while the runner was shutting down is stopped too (TS: the
                     // process exits, and the run with it).
-                    if me.stopping() {
+                    if claim.cancelled() {
+                        entry.terminate(Stop::Cancelled);
+                    } else if me.stopping() {
                         entry.terminate(Stop::Stopped);
                     }
                     ended.await;
@@ -166,7 +186,7 @@ impl Runner {
                     }
                 }
                 Err(e) => {
-                    me.lock().starting -= 1;
+                    me.lock().starting.remove(&run.id);
                     me.hub.refused(&run, &claim, &e).await;
                 }
             }
@@ -231,7 +251,11 @@ impl Runner {
             let wait = if !backoff.is_zero() {
                 backoff
             } else {
-                let poll = if self.active() > 0 { self.timing.poll } else { self.timing.idle_poll };
+                let going = {
+                    let st = self.lock();
+                    !st.active.is_empty() || !st.starting.is_empty()
+                };
+                let poll = if going { self.timing.poll } else { self.timing.idle_poll };
                 match &link {
                     Some(live) if live.is_open() => HEARTBEAT,
                     // Live, but its socket is not open now: poll, though never less often than it
@@ -267,11 +291,15 @@ impl Runner {
         let on_update = move |value: serde_json::Value| {
             let Some(me) = me.upgrade() else { return };
             let Ok(r) = serde_json::from_value::<Watched>(value) else { return };
+            me.cancel_runs(&r.cancelled);
             let now = now_ms();
             let wake = {
                 let st = me.lock();
-                r.queued.iter().any(|q| q.expires_at.is_some_and(|at| at > now) && !st.active.contains_key(&q.id))
-                    || r.cancelled.iter().any(|id| st.active.contains_key(id))
+                r.queued.iter().any(|q| {
+                    q.expires_at.is_some_and(|at| at > now)
+                        && !st.active.contains_key(&q.id)
+                        && !st.starting.contains_key(&q.id)
+                })
             };
             if wake {
                 me.wake.notify_one();

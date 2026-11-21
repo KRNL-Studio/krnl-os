@@ -706,6 +706,18 @@ async fn invalid_folders_are_refused_at_the_same_stage_with_the_typescript_words
 
 // TS: hub/tests/atlas-runner.test.ts:216
 #[tokio::test]
+async fn an_authorized_run_cancelled_during_startup_spawns_no_command() {
+    let r = Rig::new("touch launched", true, Options::default(), answer).await;
+    let run = r.run("prompt");
+    let claim = Claim { cancel: Some(Arc::new(AtomicBool::new(true))), ..claim() };
+    let result = r.launcher.launch(r.hub.clone(), run, claim).await;
+    let Err(error) = result else { panic!("a cancelled command started") };
+    assert_eq!(error.to_string(), "cancelled");
+    assert!(r.daemon.list().is_empty());
+    assert!(!r.code.join("launched").exists());
+}
+
+#[tokio::test]
 async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
     let r = Rig::new("touch started", true, Options { lose_launch: true, ..Options::default() }, answer).await;
     let run = r.run("p");

@@ -146,6 +146,7 @@ impl Launcher for Slow {
 #[derive(Default)]
 struct Stoppable {
     stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+    start: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Stopping {
@@ -165,9 +166,13 @@ impl Launcher for Stoppable {
     fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
         let end = Arc::new(tokio::sync::Notify::new());
         let going = Stopping { id: run.id, stopped: self.stopped.clone(), end: end.clone() };
-        Box::pin(
-            async move { Ok(Started { run: Arc::new(going), ended: Box::pin(async move { end.notified().await }) }) },
-        )
+        let start = self.start.clone();
+        Box::pin(async move {
+            if let Some(start) = start {
+                start.notified().await;
+            }
+            Ok(Started { run: Arc::new(going), ended: Box::pin(async move { end.notified().await }) })
+        })
     }
 }
 
@@ -518,6 +523,32 @@ async fn no_run_is_claimed_while_krnld_is_being_replaced() {
     runner.cycle().await.unwrap();
     assert!(hub.args("run_claim").is_empty());
     assert_eq!(runner.busy(), 0);
+}
+
+#[tokio::test]
+async fn a_cancellation_during_launch_reaches_the_entry_as_soon_as_it_is_registered() {
+    let hub = FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "runner_poll" if n == 0 => Answer::Reply(
+            200,
+            json!({ "result": { "runs": [{ "id": "r1", "agent": "my-tool@dev", "prompt": "p" }], "cancelled": [] } }),
+        ),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": ["r1"] } })),
+        "run_claim" => won(),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let start = Arc::new(tokio::sync::Notify::new());
+    let launcher = Arc::new(Stoppable { start: Some(start.clone()), ..Stoppable::default() });
+    let runner = device.runner(launcher.clone());
+    runner.cycle().await.unwrap();
+    assert_eq!(runner.active(), 0);
+    runner.cycle().await.unwrap();
+    start.notify_one();
+
+    eventually("the cancellation stops the newly registered run", || runner.busy() == 0).await;
+    assert_eq!(*launcher.stopped.lock().unwrap(), [("r1".to_string(), Stop::Cancelled)]);
+    assert_eq!(hub.args("run_claim").len(), 1);
 }
 
 #[tokio::test]
