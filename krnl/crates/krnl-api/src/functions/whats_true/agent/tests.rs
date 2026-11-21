@@ -263,7 +263,7 @@ fn a_link_an_import_brought_cannot_be_read_by_the_docs_tools() {
         agent.call("docs_list", json!({ "project": "Cube Arena" })),
         Reply::Refused {
             code: "not_configured".into(),
-            message: "what's true? encryption is not configured on this KRNL OS".into(),
+            message: "Configure this what's true? link on this device".into(),
             status: 400,
             retry_after: None,
         }

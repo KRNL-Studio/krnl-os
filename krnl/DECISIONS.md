@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: product credentials belong to the device that holds them
+
+Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypted profile
+holds a random sealing key and the `productCredentials` table. A Docs credential is sealed
+to the link, project, product and origin. Native links carry a non-secret `credentialMode`
+that lets a replica configure the same product locally. Older imported links retain their
+unlink flow. The Docs actions and tools report when this device needs a token.
+Hosted provisioning remains governed by D4.
+
+On upgrade the migration moves live credentials and token IDs out of shared rows and
+removes those fields from legacy outbound operations. A readable legacy credential stays
+available locally. A sealed credential needs its original key. Old prototype batches
+follow the v2 reseed requirement. The Releases library can open device-sealed credentials.
+The release-link writers and callers switch to the local table in R5.
+
 ## 21 Nov 2026: a form's public link belongs to its publishing device
 
 Decided in the v0.2 sync plan (m-sync-form-token). Native stores the token and its hash in

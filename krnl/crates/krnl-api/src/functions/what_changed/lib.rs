@@ -131,11 +131,8 @@ pub(crate) fn bound_args(args: &Map<String, Value>, product_id: &str) -> AppResu
     Ok(bound)
 }
 
-/// D5 (krnl/DECISIONS.md): the key a workspace's what changed? tokens are sealed with, where TS reads
-/// WHAT_CHANGED_ENCRYPTION_KEY. A project's links sync to every member device, so a key from one
-/// device's configuration would seal a token no other device can open. It stays unset until it can
-/// come from what every member device has, so sealing answers as TS does unconfigured. A test stands
-/// in a key as the TS tests do, through WHAT_CHANGED_ENCRYPTION_KEY.
+/// The legacy writer uses the hosted-format seal in tests. R5 owns changing the release-link
+/// writer to commit into productCredentials and may then enable manual linking on native.
 pub(crate) fn key(app: &App, workspace_id: &str) -> Option<[u8; 32]> {
     let _ = workspace_id;
     #[cfg(test)]
@@ -157,12 +154,22 @@ fn encryption_key(app: &App, workspace_id: &str) -> AppResult<aes_gcm::Aes256Gcm
     Ok(aes_gcm::Aes256Gcm::new((&key).into()))
 }
 
+fn device_cipher(app: &App) -> AppResult<aes_gcm::Aes256Gcm> {
+    let key: [u8; 32] = app.store.read(|r| {
+        Ok(r.conn().query_row("select secret from productSealingKey where singleton = 1", [], |row| row.get(0))?)
+    })?;
+    Ok(aes_gcm::Aes256Gcm::new((&key).into()))
+}
+
 // TS: lib/whatChanged.ts:138-144 seal: AES-256-GCM with the project id as associated data, written
 // `iv.tag.body` in base64.
 pub(crate) fn seal(app: &App, workspace_id: &str, token: &str, project_id: &str) -> AppResult<String> {
+    seal_with(&encryption_key(app, workspace_id)?, token, project_id)
+}
+
+fn seal_with(cipher: &aes_gcm::Aes256Gcm, token: &str, project_id: &str) -> AppResult<String> {
     let mut iv = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut iv);
-    let cipher = encryption_key(app, workspace_id)?;
     let sealed = cipher
         .encrypt((&iv).into(), Payload { msg: token.as_bytes(), aad: project_id.as_bytes() })
         .map_err(|_| AppError::Internal(anyhow::anyhow!("sealing a what changed? token failed")))?;
@@ -175,8 +182,12 @@ pub(crate) fn seal(app: &App, workspace_id: &str, token: &str, project_id: &str)
 // error, not a refusal.
 pub(crate) fn unseal(app: &App, workspace_id: &str, value: &str, project_id: &str) -> AppResult<String> {
     let broken = || AppError::Internal(anyhow::anyhow!("a what changed? credential does not open"));
+    let (cipher, value) = if let Some(local) = value.strip_prefix("local:") {
+        (device_cipher(app)?, local)
+    } else {
+        (encryption_key(app, workspace_id)?, value)
+    };
     let parts: Vec<&str> = value.split('.').collect();
-    let cipher = encryption_key(app, workspace_id)?;
     let part = |i: usize| parts.get(i).and_then(|p| STANDARD.decode(p).ok()).ok_or_else(broken);
     let (iv, tag, body) = (part(0)?, part(1)?, part(2)?);
     let iv: [u8; 12] = iv.try_into().map_err(|_| broken())?;
@@ -211,4 +222,17 @@ pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppR
         Some(result) if result.get("ok").is_some_and(Value::is_boolean) => Ok(result),
         _ => Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_device_sealed_release_credential_is_unreadable_on_a_peer() {
+    use crate::functions::world::World;
+
+    let home = World::new("release-credential-device-key");
+    let peer = World::new("release-credential-peer");
+    let credential =
+        format!("local:{}", seal_with(&device_cipher(&home.app).unwrap(), "release-test-fixture", "project").unwrap());
+    assert_eq!(unseal(&home.app, &home.ws, &credential, "project").unwrap(), "release-test-fixture");
+    assert!(unseal(&peer.app, &home.ws, &credential, "project").is_err());
 }
