@@ -802,21 +802,30 @@ fn session_waiting_filters_before_its_limit_and_keeps_the_ts_shape() {
         .unwrap();
 }
 
+// TS: hub/convex/sessionPush.test.ts:102 (a Codex session hears only what is meant for it).
 #[test]
-fn session_waiting_does_not_scan_beyond_two_hundred_notices() {
+fn session_waiting_keeps_its_budget_for_its_own_session() {
     let w = World::new("files-session-budget");
     let s = w.studio("KRNL");
     let (_, key, agent) = sessions(&w, &s);
     let own = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(A))]).unwrap();
     let id = own["_id"].as_str().unwrap();
-    w.put(Table::Notifications, json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "sessionId": id, "kind": "mention", "title": "Too far back" }));
+    let sibling = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(B))]).unwrap();
+    let asked = w.put(
+        Table::Notifications,
+        json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner,
+        "sessionId": id, "kind": "mention", "title": "For you" }),
+    );
     w.app.store.write(|db| {
         for _ in 0..200 {
-            db.insert(Table::Notifications, fields(json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "kind": "mention", "title": "Shared" })))?;
+            db.insert(Table::Notifications, fields(json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "kind": "mention", "title": "Another session", "sessionId": sibling["_id"] })))?;
         }
         Ok(())
     }).unwrap();
-    assert_eq!(session_ok(&w, &key, A, "session_waiting", json!({})), json!({ "waiting": [] }));
+    assert_eq!(
+        session_ok(&w, &key, A, "session_waiting", json!({})),
+        json!({ "waiting": [{ "id": asked, "title": "For you" }] })
+    );
 }
 
 fn perms(docs: &str) -> Value {

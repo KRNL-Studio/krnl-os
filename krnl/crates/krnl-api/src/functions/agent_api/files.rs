@@ -58,18 +58,13 @@ pub(super) fn session_waiting(
     };
     let ac = access(ctx, w, me);
     let viewer = viewer_for(me);
-    let walk = w.scan(
-        Table::Notifications,
-        &[("recipientId", me["_id"].clone()), ("doneAt", Value::Null)],
-        Order::Desc,
-        None,
-    )?;
+    let range = Index::get(Table::Notifications, "by_recipientId_and_sessionId_and_doneAt")?
+        .eq("recipientId", me["_id"].clone())
+        .eq("sessionId", session)
+        .eq("doneAt", Value::Null);
+    let walk = w.walk(&range, Order::Desc, None)?;
     let mut take = Take::new(&viewer, 10, 200);
-    take.feed(walk, &|n| {
-        Ok(n.get("sessionId").and_then(Value::as_str) == Some(session)
-            && ac.sees_notice(n)?
-            && may_push(w, &key, n.get("actorId").and_then(Value::as_str))?)
-    })?;
+    take.feed(walk, &|n| Ok(ac.sees_notice(n)? && may_push(w, &key, n.get("actorId").and_then(Value::as_str))?))?;
     let (rows, _) = take.finish();
     let waiting: Vec<Value> = rows
         .into_iter()

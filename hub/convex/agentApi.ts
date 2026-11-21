@@ -1364,9 +1364,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!session || !key) return { waiting: [] };
     const ac = access(ctx, me);
     const { rows } = await takeVisible(
-      ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
+      ctx.db.query('notifications').withIndex('by_recipientId_and_sessionId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('sessionId', session).eq('doneAt', undefined)).order('desc'),
       10,
-      async (n) => n.sessionId === session && (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
+      async (n) => (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
       200,
     );
     return { waiting: rows.map((n) => ({ id: n._id, title: n.title, ...(n.preview ? { preview: n.preview.slice(0, 200) } : {}) })) };

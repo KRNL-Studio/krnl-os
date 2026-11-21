@@ -116,6 +116,14 @@ test('a Codex session hears at its next turn only what is meant for it, from peo
   await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#019a review the hooks PR` });
   await w.priya.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#019a and mine` });
   await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#7f3a not yours` });
+  // A different session can fill the whole general inbox scan budget.
+  await w.t.run(async (ctx) => {
+    const sibling = (await ctx.db.query('liveSessions').take(10)).find((s) => s.cliSessionId === B)!;
+    for (let i = 0; i < 201; i++)
+      await ctx.db.insert('notifications', {
+        workspaceId: w.ws, recipientId: w.agentId, sessionId: sibling._id, kind: 'mention', title: 'Another session',
+      });
+  });
   const { waiting } = await codex('session_waiting', C);
   expect(waiting.map((x: { preview: string }) => x.preview)).toEqual(['@claude-code@rog#019a review the hooks PR']);
   // Session 7f3a hears its own, and a call with no session hears nothing.
