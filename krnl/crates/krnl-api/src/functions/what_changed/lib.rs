@@ -236,3 +236,73 @@ fn a_device_sealed_release_credential_is_unreadable_on_a_peer() {
     assert_eq!(unseal(&home.app, &home.ws, &credential, "project").unwrap(), "release-test-fixture");
     assert!(unseal(&peer.app, &home.ws, &credential, "project").is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn upgraded_release_link_can_run_a_command_and_be_unlinked() {
+    use crate::functions::world::World;
+    use crate::outbound::Routes;
+    use krnl_core::Table;
+    use krnl_store::Store;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut world = World::new("release-credential-upgrade");
+    let project = world.ok(&world.owner, "projects:create", json!({"workspaceId":world.ws,"name":"Project"}));
+    let id = project.as_str().unwrap();
+    let legacy_key = STANDARD.encode([53; 32]);
+    world.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", &legacy_key)]);
+    let seal = seal(&world.app, &world.ws, "release-test-fixture", id).unwrap();
+    world.patch(
+        Table::Projects,
+        id,
+        json!({"whatChanged":[
+            {"origin":DEFAULT_WHAT_CHANGED_ORIGIN,"productId":"legacy","credential":seal,"name":"Legacy"}
+        ]}),
+    );
+    // Recreate the profile as it existed before the product migration.
+    world
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute_batch(
+                "drop trigger productCredentials_deletedDocsLink;
+             drop trigger productCredentials_deletedProject;
+             drop table productCredentials;
+             drop table productSealingKey;
+             delete from migrations where name in (
+                'whats_true/002-local-product-credentials', 'whats_true/003-keep-legacy-release-reader'
+             );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let path = world.app.store.path().to_owned();
+    let owner = world.owner.clone();
+    drop(world.app);
+    world.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner, None));
+    world.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", &legacy_key)]);
+    let calls = world.app.outbound.route(Routes::new().on(
+        &format!("POST {DEFAULT_WHAT_CHANGED_ORIGIN}/api/integration/krnl"),
+        |request| {
+            assert_eq!(request.header_value("Authorization"), Some("Bearer release-test-fixture"));
+            Ok(crate::outbound::Response::of_json(200, &json!({"ok":true})))
+        },
+    ));
+    assert_eq!(
+        world.ok(
+            &world.owner,
+            "whatChanged:command",
+            json!({
+                "projectId":id,"productId":"legacy","command":"workspace.get","args":{}
+            })
+        )["ok"],
+        true
+    );
+    assert_eq!(calls.seen().len(), 1);
+    assert_eq!(
+        world.ok(&world.owner, "whatChanged:unlink", json!({"projectId":id,"productId":"legacy"}))["revoked"],
+        false
+    );
+    assert!(world.app.store.read(|r| Ok(r.get(Table::Projects, id)?.unwrap().get("whatChanged").is_none())).unwrap());
+}

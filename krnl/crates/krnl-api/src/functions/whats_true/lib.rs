@@ -273,6 +273,11 @@ fn seal_with(key: [u8; 32], token: &str, binding: &str) -> AppResult<String> {
     Ok([&iv[..], tag, body].map(|b| STANDARD.encode(b)).join("."))
 }
 
+#[cfg(test)]
+pub(super) fn seal_legacy_fixture(key: [u8; 32], token: &str, project: &str) -> AppResult<String> {
+    seal_with(key, token, project)
+}
+
 /// TS: lib/whatsTrue.ts:168-174 unseal. The decoder reads the seal, then the decipher authenticates
 /// it to this project and key.
 fn unseal_with(key: [u8; 32], value: &str, binding: &str) -> AppResult<String> {
@@ -339,11 +344,11 @@ impl<T: AsRef<str> + ?Sized> CommandCredential for T {
 impl CommandCredential for ProjectCredential<'_> {
     fn resolve(&self, app: &App, origin: &str) -> AppResult<Cow<'_, str>> {
         app.store
-            .read(|r| {
-                let link = super::link_of(r, self.workspace, self.project)?
+            .write(|w| {
+                let link = super::link_of(w, self.workspace, self.project)?
                     .filter(|link| str_of(link, "workspaceId") == self.workspace && str_of(link, "origin") == origin)
                     .ok_or_else(configure_here)?;
-                Ok(Cow::Owned(open_local(app, r, &link)?))
+                Ok(Cow::Owned(open_and_upgrade(app, w, &link)?))
             })
             .map_err(crate::rpc::app_error)
     }
@@ -370,34 +375,47 @@ pub(super) fn save_local(w: &Write, link: &Doc, token: &str, token_id: Option<&s
 }
 
 pub(super) fn open_local(app: &App, r: &StoreRead, link: &Doc) -> AppResult<String> {
-    let row: Option<(String, bool)> = r
+    Ok(read_credential(app, r, link)?.0)
+}
+
+pub(super) fn open_and_upgrade(app: &App, w: &Write, link: &Doc) -> AppResult<String> {
+    let (token, legacy, token_id) = read_credential(app, w, link)?;
+    if legacy {
+        save_local(w, link, &token, token_id.as_deref())?;
+    }
+    Ok(token)
+}
+
+fn read_credential(app: &App, r: &StoreRead, link: &Doc) -> AppResult<(String, bool, Option<String>)> {
+    let row: Option<(String, bool, Option<String>)> = r
         .conn()
         .query_row(
-            "select credential, legacy from productCredentials
+            "select credential, legacy, tokenId from productCredentials
          where integration = 'docs' and ownerId = ?1 and productId = ?2 and origin = ?3",
             params![str_of(link, "_id"), str_of(link, "productId"), str_of(link, "origin")],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(anyhow::Error::from)?;
-    let Some((credential, legacy)) = row else { return Err(configure_here()) };
-    if !legacy {
-        return unseal_with(local_key(r)?, &credential, &binding(link)).map_err(|_| configure_here());
-    }
-    if is_product_token(&credential) {
-        return Ok(credential);
-    }
+    let Some((credential, legacy, token_id)) = row else { return Err(configure_here()) };
+    let token = if !legacy {
+        unseal_with(local_key(r)?, &credential, &binding(link)).map_err(|_| configure_here())?
+    } else if is_product_token(&credential) {
+        credential
+    } else {
+        let key = legacy_key(app).ok_or_else(configure_here)?;
+        unseal_with(key, &credential, str_of(link, "projectId")).map_err(|_| configure_here())?
+    };
+    Ok((token, legacy, token_id))
+}
+
+fn legacy_key(app: &App) -> Option<[u8; 32]> {
     #[cfg(test)]
     if let Some(key) = TEST_KEY.with(std::cell::Cell::get) {
-        return unseal_with(key, &credential, str_of(link, "projectId")).map_err(|_| configure_here());
+        return Some(key);
     }
-    let key: [u8; 32] = app
-        .outbound
-        .env("WHATS_TRUE_ENCRYPTION_KEY")
-        .and_then(|raw| STANDARD.decode(raw).ok())
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(configure_here)?;
-    unseal_with(key, &credential, str_of(link, "projectId")).map_err(|_| configure_here())
+    let raw = app.outbound.env("WHATS_TRUE_ENCRYPTION_KEY")?;
+    decode_node_base64(&raw).ok()?.try_into().ok()
 }
 
 pub(super) fn is_configured(app: &App, r: &StoreRead, link: &Doc) -> AppResult<bool> {

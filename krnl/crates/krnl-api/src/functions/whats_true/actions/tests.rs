@@ -582,3 +582,81 @@ fn credential_stays_local_across_restart_and_the_peer_can_configure_its_own() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[test]
+fn a_link_arriving_during_the_first_outbound_call_is_never_replaced() {
+    let f = Fx::new("wt-arriving-link");
+    let app = Arc::downgrade(&f.w.app);
+    let doc = json!({"workspaceId": f.w.ws, "projectId": f.project, "origin": TRUE,
+        "productId": "other-product", "name": "Peer docs", "slug": "peer-docs", "credentialMode": "device",
+        "enabledBy": f.w.me});
+    f.w.app.outbound.route(Routes::new().on(&format!("POST {TRUE}"), move |_| {
+        app.upgrade().unwrap().store.write(|w| w.insert(Table::WhatsTrueLinks, fields(doc.clone()))).unwrap();
+        Ok(Response::of_json(
+            200,
+            &json!({"ok":true,"data":{"products":[
+                {"id":"my-product","name":"My docs","slug":"my-docs"}
+            ]}}),
+        ))
+    }));
+    let result = f.owner("whatsTrue:link", json!({"origin":TRUE,"token":token_like('a')}));
+    assert_eq!(data(result), said("conflict", LINKED));
+    assert_eq!(f.link().unwrap()["productId"], "other-product");
+}
+
+#[test]
+fn overview_reseals_a_legacy_credential_with_an_unpadded_key_before_restart() {
+    use base64::Engine as _;
+    use krnl_store::Store;
+
+    let mut f = Fx::new("wt-legacy-reseal");
+    let project = f.standin.add_product("Migrated Docs", "migrated-docs");
+    let token = f.standin.add_token(&project);
+    let key = [29; 32];
+    let credential = lib::seal_legacy_fixture(key, &token, &f.project).unwrap();
+    f.w.put(
+        Table::WhatsTrueLinks,
+        json!({"workspaceId": f.w.ws, "projectId": f.project,
+        "origin": TRUE, "productId": project, "name": "Migrated Docs", "slug": "migrated-docs",
+        "enabledBy": f.w.me, "credential": credential, "tokenId":"legacy-id"}),
+    );
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute_batch(
+                "drop trigger productCredentials_deletedDocsLink;
+             drop trigger productCredentials_deletedProject;
+             drop table productCredentials;
+             drop table productSealingKey;
+             delete from migrations where name in (
+                'whats_true/002-local-product-credentials', 'whats_true/003-keep-legacy-release-reader'
+             );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let path = f.w.app.store.path().to_owned();
+    let owner = f.w.owner.clone();
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None));
+    f.w.app.outbound.route(f.standin.routes());
+    let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(key);
+    f.w.app.outbound.set_env(&[("WHATS_TRUE_ENCRYPTION_KEY", &unpadded)]);
+    assert_eq!(f.owner("whatsTrue:overview", json!({})).unwrap()["product"]["name"], "Migrated Docs");
+
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner, None));
+    f.w.app.outbound.set_env(&[]);
+    f.w.app.outbound.route(f.standin.routes());
+    assert_eq!(f.owner("whatsTrue:overview", json!({})).unwrap()["product"]["name"], "Migrated Docs");
+    assert_eq!(
+        f.w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select tokenId, legacy from productCredentials", [], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?
+            )))?))
+            .unwrap(),
+        ("legacy-id".into(), 0)
+    );
+}

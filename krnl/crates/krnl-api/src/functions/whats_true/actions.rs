@@ -75,6 +75,7 @@ fn lease_of(project: &Doc) -> Option<(&str, f64)> {
 /// never opens (D4); it is checked as the returns validator checks it. A link an import brought has no
 /// credential (D6), which that validator would refuse.
 pub(super) struct Held {
+    id: String,
     product_id: String,
 }
 
@@ -88,7 +89,10 @@ fn held(link: &Doc) -> AppResult<Held> {
     {
         return Err(invalid());
     }
-    Ok(Held { product_id: link.get("productId").and_then(Value::as_str).ok_or_else(invalid)?.to_owned() })
+    Ok(Held {
+        id: str_of(link, "_id").to_owned(),
+        product_id: link.get("productId").and_then(Value::as_str).ok_or_else(invalid)?.to_owned(),
+    })
 }
 
 // TS: whatsTrue.ts:95-107 claim.
@@ -353,9 +357,11 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         // Nothing was changed in what's true?, so the person's rights are checked again in the write.
         let product_id = js_slice(id, 200);
         ctx.mutation(|c, w| {
+            let current = rights(c, w, &a.project_id)?;
             if let Some(held) = &held {
-                let current = rights(c, w, &a.project_id)?;
-                let Some(link) = current.link else { return Err(fail("conflict", BUSY)) };
+                let Some(link) = current.link.filter(|link| str_of(link, "_id") == held.id) else {
+                    return Err(fail("conflict", BUSY));
+                };
                 if !current.can_manage
                     || lease_of(&current.project).is_none_or(|(held, until)| held != lease || until <= now_ms())
                 {
@@ -370,6 +376,15 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
                     return Err(fail("conflict", LINKED));
                 }
                 return lib::save_local(w, &link, token, None);
+            }
+            if !current.can_manage {
+                return Err(fail("forbidden", MANAGE));
+            }
+            if lease_of(&current.project).is_none_or(|(held, until)| held != lease || until <= now_ms()) {
+                return Err(fail("conflict", BUSY));
+            }
+            if current.link.is_some() {
+                return Err(fail("conflict", LINKED));
             }
             let put = fields(json!({
                 "origin": origin, "productId": product_id, "name": name, "slug": slug, "credentialMode": "device"
@@ -410,12 +425,12 @@ struct Credential {
     slug: String,
 }
 
-fn credential(ctx: &Ctx, r: &Read, project_id: &str) -> AppResult<Credential> {
+fn credential(ctx: &Ctx, r: &Write, project_id: &str) -> AppResult<Credential> {
     let rights = rights(ctx, r, project_id)?;
     let Some(link) = rights.link else { return Err(fail("not_found", "Docs are not linked to this project")) };
     Ok(Credential {
         origin: link_text(&link, "origin")?.to_owned(),
-        token: lib::open_local(ctx.app, r, &link)?,
+        token: lib::open_and_upgrade(ctx.app, r, &link)?,
         name: link_text(&link, "name")?.to_owned(),
         slug: link_text(&link, "slug")?.to_owned(),
     })
@@ -550,7 +565,7 @@ fn shaped(stale: &[Value], due: &[Value]) -> bool {
 pub(super) fn overview(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: ProjectArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
-    let c = ctx.query(|ctx, r| credential(ctx, r, &a.project_id))?;
+    let c = ctx.mutation(|ctx, w| credential(ctx, w, &a.project_id))?;
     let stale_args = fields(json!({ "status": "active", "limit": 100 }));
     let answers = all(
         ctx.app,

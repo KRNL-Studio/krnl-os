@@ -75,6 +75,30 @@ create trigger productCredentials_deletedDocsLink after delete on whatsTrueLinks
     begin delete from productCredentials where integration = 'docs' and ownerId = old.id; end;
 create trigger productCredentials_deletedProject after delete on projects
     begin delete from productCredentials where integration = 'releases' and ownerId = old.id; end;",
+    }, Migration {
+        name: "whats_true/003-keep-legacy-release-reader",
+        // R5 switches the live reader and writer together. Until then preserve
+        // the legacy document's credential shape in this encrypted profile.
+        // The already scrubbed operation history stays scrubbed.
+        sql: "update projects as p set doc = json_set(p.doc, '$.whatChanged', json(
+            case json_type(p.doc, '$.whatChanged')
+                when 'object' then coalesce((
+                    select json_set(p.doc -> '$.whatChanged', '$.credential', c.credential)
+                    from productCredentials c where c.integration = 'releases' and c.ownerId = p.id
+                      and c.productId = p.doc ->> '$.whatChanged.productId'
+                      and c.origin = p.doc ->> '$.whatChanged.origin'
+                ), p.doc -> '$.whatChanged')
+                when 'array' then (
+                    select json_group_array(json(case when c.credential is null then p.doc -> ('$.whatChanged[' || j.key || ']')
+                        else json_set(j.value, '$.credential', c.credential) end))
+                    from json_each(p.doc, '$.whatChanged') j
+                    left join productCredentials c on c.integration = 'releases' and c.ownerId = p.id
+                      and c.productId = (p.doc -> ('$.whatChanged[' || j.key || ']')) ->> '$.productId'
+                      and c.origin = (p.doc -> ('$.whatChanged[' || j.key || ']')) ->> '$.origin'
+                )
+            end))
+            where json_type(p.doc, '$.whatChanged') in ('object', 'array')
+              and exists(select 1 from productCredentials c where c.integration = 'releases' and c.ownerId = p.id);",
     }],
     indexes: &[
         Index::new(Table::WhatsTrueLinks, "by_projectId", &["projectId"]),
@@ -104,7 +128,12 @@ mod tests {
             let c = connect(&path, &key).unwrap();
             c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
             c.pragma_update(None, "user_version", crate::NAMED).unwrap();
-            for migration in migrations().filter(|m| m.name != "whats_true/002-local-product-credentials") {
+            for migration in migrations().filter(|m| {
+                !matches!(
+                    m.name,
+                    "whats_true/002-local-product-credentials" | "whats_true/003-keep-legacy-release-reader"
+                )
+            }) {
                 c.execute_batch(migration.sql).unwrap();
                 c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
             }
@@ -146,8 +175,10 @@ mod tests {
                         |row| row.get(0),
                     )?;
                     assert_eq!(count, 3);
+                    let mut readable = metadata.clone();
+                    readable["credential"] = json!("legacy-credential-fixture");
                     for (project, expected) in
-                        [(&single_project, metadata.clone()), (&multi_project, json!([metadata]))]
+                        [(&single_project, readable.clone()), (&multi_project, json!([readable]))]
                     {
                         let row = r.get(krnl_core::Table::Projects, project)?.unwrap();
                         assert_eq!(row["whatChanged"], expected);

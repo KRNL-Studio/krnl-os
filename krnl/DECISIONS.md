@@ -4,6 +4,15 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: credential migration follows the local reader
+
+Decided for m-sync-link-credential after review. A readable legacy Docs credential is
+resealed with the device key on its first authenticated use. Native accepts the same
+base64 key encodings as the hosted writer. Link creation checks its original link again
+before saving, so a peer's arriving link remains intact. Releases keeps its legacy
+reader and row shape until R5 can switch the reader and remove the inline fields in one
+migration.
+
 ## 21 Nov 2026: legacy form URLs may have only a lookup hash
 
 Decided for m-sync-form-token after review. The encrypted local publication accepts an
