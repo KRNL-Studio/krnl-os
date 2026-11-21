@@ -254,14 +254,42 @@ impl Drop for TestKey {
     }
 }
 
+#[cfg(test)]
+static WORKSPACE_TEST_KEYS: std::sync::Mutex<Vec<(String, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
+
+/// A workspace's test key, also visible on the blocking threads that serve HTTP.
+#[cfg(test)]
+pub(crate) struct WorkspaceTestKey(String);
+
+#[cfg(test)]
+impl WorkspaceTestKey {
+    pub(crate) fn set(workspace: &str) -> Self {
+        let mut keys = WORKSPACE_TEST_KEYS.lock().unwrap();
+        assert!(!keys.iter().any(|(ws, _)| ws == workspace));
+        keys.push((workspace.to_owned(), rand::random()));
+        Self(workspace.to_owned())
+    }
+}
+
+#[cfg(test)]
+impl Drop for WorkspaceTestKey {
+    fn drop(&mut self) {
+        WORKSPACE_TEST_KEYS.lock().unwrap().retain(|(ws, _)| ws != &self.0);
+    }
+}
+
 /// D5: the key that seals a workspace's what's true? tokens (TS: WHATS_TRUE_ENCRYPTION_KEY, one per
 /// deployment). None for now: a key is to come from the workspace's sync scope key, which every member device
 /// holds, so a link made on one device opens on another.
 fn sealing_key(_workspace: &str) -> Option<[u8; 32]> {
     #[cfg(test)]
-    if let Some(key) = TEST_KEY.with(std::cell::Cell::get) {
-        return Some(key);
+    {
+        if let Some(key) = TEST_KEY.with(std::cell::Cell::get) {
+            return Some(key);
+        }
+        WORKSPACE_TEST_KEYS.lock().unwrap().iter().find(|(ws, _)| ws == _workspace).map(|(_, key)| *key)
     }
+    #[cfg(not(test))]
     None
 }
 

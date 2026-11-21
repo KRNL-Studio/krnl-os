@@ -14,7 +14,7 @@ const viewer = richWith('dwViewKey', 'doc-viewer@rog');
 const write = (args, keep) => rich('doc_write', args, keep);
 const restore = (args, keep) => rich('doc_restore', args, keep);
 const read = (keep) => rich('doc_read', (s) => ({ id: s.dwMade.id, format: 'blocks' }), keep);
-const body = [{ id: 'dwbody', type: 'paragraph', content: [{ type: 'text', text: 'Rich body', styles: {} }] }];
+const body = [{ id: 'dwbody', type: 'paragraph', content: [{ type: 'text', text: 'Rich body 😀', styles: {} }] }];
 
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Device document writes' }), 'dwProject'),
@@ -22,6 +22,14 @@ export default [
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Device document writes' }), 'dwKey'),
   write((s) => ({ title: 'Device rich page', project: s.dwProject, folder: s.dwFolder, blocks: body }), 'dwMade'),
   read('dwRead'),
+  // Primitives are refused before they can be persisted as top-level or nested document blocks.
+  ...[['😀'], [{ type: 'paragraph', children: ['😀'] }]].flatMap((blocks) => [
+    write((s) => ({ id: s.dwMade.id, expectedRevision: s.dwMade.revision, blocks })),
+    rich('knowledge_import', (s) => ({
+      title: 'Invalid block import', project: s.dwProject, sourceId: 'malformed-block', sourceHash: 'v1', blocks,
+    })),
+  ]),
+  read(),
   write((s) => ({ id: s.dwMade.id, markdown: 'Missing guard' })),
   restore((s) => ({ id: s.dwMade.id, revision: s.dwMade.revision })),
   write((s) => ({ id: s.dwMade.id, mode: 'append', markdown: '# Device rich page\n\nAppended section' }), 'dwAppended'),
