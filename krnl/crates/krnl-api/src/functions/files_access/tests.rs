@@ -1075,3 +1075,57 @@ async fn purging_a_page_keeps_a_shared_file_within_the_original_access_scope() {
         })
         .unwrap();
 }
+
+// TS: hub/server/files.test.ts:523
+#[tokio::test]
+async fn workspace_purge_advances_past_files_independently_claimed_by_another_workspace() {
+    use crate::functions::purge::{purge_within, Options, Root, RootKind};
+
+    let f = files("purge-workspace-files");
+    let shared = f.uploaded(&f.w.owner);
+    let foreign = f.uploaded(&f.w.owner);
+    let id = |file: &Value| file["storageId"].as_str().unwrap().to_owned();
+    f.app()
+        .store
+        .write(|w| {
+            let claim = &claims_of(w, &id(&shared))?.doc_media[0];
+            w.patch(
+                Table::DocMedia,
+                str_of(claim, "_id"),
+                fields(json!({ "docId": f.foreign_doc, "workspaceId": f.foreign_ws, "createdBy": f.outsider_id })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let image = |file: &Value| format!("![](atlas://file/{})", id(file));
+    let markdown = [&shared, &foreign].map(image).join("\n");
+    f.w.patch(Table::Docs, &f.foreign_doc, json!({ "markdown": markdown }));
+    let kept = f.read(&f.outsider, &id(&shared));
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    let target = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    let batch = |deletion_id| {
+        f.app().store.write(|w| Ok(purge_within(w, &target, Options { deletion_id, by: None }, Some(&mut 2))?)).unwrap()
+    };
+    let mut progress = batch(None);
+    assert!(!progress.done);
+    for _ in 0..30 {
+        if progress.done {
+            break;
+        }
+        progress = batch(Some(progress.deletion_id));
+    }
+    assert!(progress.done);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    assert!(f.read(&f.outsider, &id(&foreign)).is_null());
+    f.app()
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Workspaces, &f.w.ws)?.is_none());
+            assert!(r.get(Table::Storage, &id(&foreign))?.is_none());
+            let meta = r.get(Table::Storage, &id(&shared))?.unwrap();
+            assert_eq!(meta["workspaceId"], f.foreign_ws);
+            assert!(!meta.contains_key("owner"));
+            Ok(())
+        })
+        .unwrap();
+}

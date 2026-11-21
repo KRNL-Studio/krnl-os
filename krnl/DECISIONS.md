@@ -6,10 +6,11 @@ purpose, and who decided each one. A difference that is not listed here is a bug
 
 ## 21 Nov 2026: Purging a page preserves existing file access
 
-Decided in KOB-431 for both backends. A surviving page in the same workspace can
+Decided in KOB-431 and KOB-501 for both backends. A surviving page in the same workspace can
 keep a file it already shows in its body, pending edits or revisions. The sole claim moves as a
 detached claim and keeps the original page's project and folder access. A reference in another
-workspace needs its own existing claim to keep the file.
+workspace needs its own existing claim to keep the file. Workspace purge moves the storage
+accounting to that claim's workspace so later batches can finish.
 
 ## 21 Nov 2026: Yjs compares table widths by array position
 

@@ -313,3 +313,21 @@ async function existingPageUse(ctx: MutationCtx, doc: Doc<'docs'>, storageId: Id
   }
   return false;
 }
+
+/** The workspace reached by an existing unambiguous claim, independent of storage ownership. */
+export async function claimedFileWorkspace(ctx: MutationCtx, storageId: Id<'_storage'>) {
+  const claims = await claimsOf(ctx, storageId);
+  if (claims.count !== 1) return null;
+  const [page] = claims.docMedia;
+  if (page) {
+    const doc = await ctx.db.get('docs', page.docId);
+    return doc && await claimPlace(ctx, page, doc) ? doc.workspaceId : null;
+  }
+  const [shot] = claims.issueMedia;
+  if (shot) {
+    const issue = await ctx.db.get('issues', shot.issueId);
+    return issue?.workspaceId === shot.workspaceId ? issue.workspaceId : null;
+  }
+  const board = await ctx.db.get('boards', claims.boardMedia[0].boardId);
+  return board && !board.archived ? board.workspaceId : null;
+}

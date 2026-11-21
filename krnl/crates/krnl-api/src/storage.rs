@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::functions::fields;
 use crate::functions::files_access::{attachment_name, authorize};
 use crate::functions::js::js_trim;
 use crate::{App, Identity};
@@ -389,6 +390,12 @@ pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<S
         })?
         .collect::<krnl_store::rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+// TS: hub/server/engine/runtime.ts:1630 moveStoredFileWorkspace
+pub(crate) fn move_stored_file_workspace(w: &Write, storage_id: &str, workspace_id: &str) -> Result<()> {
+    w.patch(Table::Storage, storage_id, fields(json!({ "workspaceId": workspace_id, "owner": null, "grant": null })))?;
+    Ok(())
 }
 
 // TS: hub/server/blobs.ts:223

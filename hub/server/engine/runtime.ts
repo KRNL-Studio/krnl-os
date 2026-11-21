@@ -1626,6 +1626,12 @@ export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx)
 
 export { makeFunctionReference };
 
+/** Move storage accounting for an already claimed file and discard the old upload authority. */
+export async function moveStoredFileWorkspace(storageId: string, workspaceId: string): Promise<void> {
+  const e = current();
+  await dbOf(e).unsafe(`update ${D()} set doc = jsonb_set(doc - 'owner' - 'grant', '{workspaceId}', to_jsonb($2::text)) where id = $1 and tbl = '_storage'`, [storageId, workspaceId]);
+}
+
 /** Bounded reverse-dependency lookup for computed refreshes after an authorized write. */
 export async function databaseDependents(rowIds: string[]) {
   const e = current();

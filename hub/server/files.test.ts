@@ -519,3 +519,28 @@ test('purging a page keeps a shared file within the original access scope', asyn
     expect(await ctx.db.system.get('_storage', foreign.storageId)).toBeNull();
   });
 });
+
+test('workspace purge advances past files independently claimed by another workspace', async () => {
+  const { file: shared } = await uploaded();
+  const { file: foreign } = await uploaded();
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', shared.storageId)).unique();
+    await ctx.db.patch('docMedia', claim!._id, { docId: foreignDocId, workspaceId: foreignWs, createdBy: outsiderId });
+    await ctx.db.patch('docs', foreignDocId, { markdown: [shared, foreign].map(f => `![](atlas://file/${f.storageId})`).join('\n') });
+  });
+  const kept = await query(outsider, 'filesAccess:read', { storageId: shared.storageId });
+  expect((await download(kept.url)).status).toBe(200);
+  const root = newRoot(owner);
+  const result = await runStorageMutation(root, ctx => purge(ctx, { kind: 'workspace', id: ws }, { budget: { left: 2 } }));
+  expect(result.done).toBe(false);
+  await Promise.all(root.background);
+  expect((await download(kept.url)).status).toBe(200);
+  expect(await query(outsider, 'filesAccess:read', { storageId: foreign.storageId })).toBeNull();
+  await edit(owner, async ctx => {
+    expect(await ctx.db.get('workspaces', ws)).toBeNull();
+    expect(await ctx.db.system.get('_storage', foreign.storageId)).toBeNull();
+    const meta = await ctx.db.system.get('_storage', shared.storageId);
+    expect(meta).toMatchObject({ workspaceId: foreignWs });
+    expect(meta).not.toHaveProperty('owner');
+  });
+});

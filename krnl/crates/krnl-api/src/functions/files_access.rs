@@ -729,5 +729,25 @@ fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1).is_empty())
 }
 
+/// TS: hub/convex/filesAccess.ts:318 claimedFileWorkspace
+pub(crate) fn claimed_file_workspace(r: &Read, storage_id: &str) -> AppResult<Option<String>> {
+    let claims = claims_of(r, storage_id)?;
+    if claims.count != 1 {
+        return Ok(None);
+    }
+    if let Some(page) = claims.doc_media.first() {
+        let Some(doc) = r.get(Table::Docs, str_of(page, "docId"))? else { return Ok(None) };
+        return Ok(claim_place(r, page, &doc)?.map(|_| str_of(&doc, "workspaceId").to_owned()));
+    }
+    if let Some(shot) = claims.issue_media.first() {
+        let Some(issue) = r.get(Table::Issues, str_of(shot, "issueId"))? else { return Ok(None) };
+        return Ok(
+            (issue.get("workspaceId") == shot.get("workspaceId")).then(|| str_of(&issue, "workspaceId").to_owned())
+        );
+    }
+    let Some(board) = r.get(Table::Boards, str_of(&claims.board_media[0], "boardId"))? else { return Ok(None) };
+    Ok((!archived(&board)).then(|| str_of(&board, "workspaceId").to_owned()))
+}
+
 #[cfg(test)]
 mod tests;

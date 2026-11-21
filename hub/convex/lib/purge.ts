@@ -2,8 +2,8 @@ import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { storedFilesIn } from '../../server/engine/runtime';
-import { retainPageFile } from '../filesAccess';
+import { moveStoredFileWorkspace, storedFilesIn } from '../../server/engine/runtime';
+import { claimedFileWorkspace, retainPageFile } from '../filesAccess';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
 import { isDeleted } from './threads';
@@ -627,13 +627,19 @@ async function removeRow(ctx: MutationCtx, table: TableNames, row: Row, counts: 
 }
 
 /**
- * Files recorded against a workspace that no media row claims: uploaded and never attached. They are
- * in none of the tables the walk goes through. True when there are none left.
+ * Sweep files recorded against the workspace. Move surviving claims' storage accounting out of the
+ * workspace so the next batch advances past them. True when there are none left to examine.
  */
 async function dropUnclaimedFiles(ctx: MutationCtx, workspaceId: string, counts: Counts, room: number) {
   const files = await storedFilesIn(workspaceId, room);
   for (const file of files) {
-    await ctx.storage.delete(file.id as Id<'_storage'>);
+    const id = file.id as Id<'_storage'>;
+    const claimedIn = await claimedFileWorkspace(ctx, id);
+    if (claimedIn && claimedIn !== workspaceId && await ctx.db.get('workspaces', claimedIn)) {
+      await moveStoredFileWorkspace(id, claimedIn);
+      continue;
+    }
+    await ctx.storage.delete(id);
     counts.files++;
     counts.bytes += file.size;
   }

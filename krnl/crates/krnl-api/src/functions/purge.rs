@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::is_deleted;
-use super::files_access::{claims_of, retain_page_file};
+use super::files_access::{claimed_file_workspace, claims_of, retain_page_file};
 use super::js::js_number;
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of};
@@ -1074,7 +1074,7 @@ fn drop_kept_file(w: &Write, file: &str, counts: &mut Counts) -> AppResult<()> {
 }
 
 /// The live page a kept row holds, which goes with it as a live row's held page does (the map's `held` links,
-/// TS: lib/purge.ts:665): only a page of the row's workspace that names the row back as its own, by
+/// TS: lib/purge.ts:672): only a page of the row's workspace that names the row back as its own, by
 /// database_move_in.rs's `holds_its_page` rule (a template's page by `databaseTemplateId`). A page that does
 /// not stays.
 fn held_page(r: &Read, kept: &Kept, workspace: &str) -> AppResult<Option<Doc>> {
@@ -1189,11 +1189,17 @@ fn drop_kept_under(
     Ok(Swept::Done)
 }
 
-/// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
-/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:632
+/// Sweep files recorded against the workspace. Move surviving claims' storage accounting out of the
+/// workspace so the next batch advances past them. TS: lib/purge.ts:633 dropUnclaimedFiles
 fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
     let files = storage::stored_files_in(w, workspace_id, room as f64)?;
     for file in &files {
+        if let Some(claimed_in) = claimed_file_workspace(w, &file.id)? {
+            if claimed_in != workspace_id && w.get(Table::Workspaces, &claimed_in)?.is_some() {
+                storage::move_stored_file_workspace(w, &file.id, &claimed_in)?;
+                continue;
+            }
+        }
         storage::delete(w, &file.id)?;
         counts.files += 1;
         counts.bytes += file.size as f64;
@@ -1240,7 +1246,7 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
 /// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
 /// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
-/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:649 pass
+/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:656 pass
 fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bool> {
     let mut batch = batch;
     let root_table = root.kind.table();
@@ -1337,12 +1343,12 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
 
 /* ------------------------------------------------------------------ what a purge would take */
 
-/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:721
+/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:728
 pub(crate) const CENSUS_ROWS: i64 = 2000;
 /// The page titles a census keeps, for the confirm dialog to name.
 const CENSUS_PAGES: usize = 10;
 
-/// TS: lib/purge.ts:725 Census
+/// TS: lib/purge.ts:732 Census
 #[derive(Debug, Default)]
 pub(crate) struct Census {
     /// Rows beneath the root, the root itself left out, by table name, in the order each table was first met.
@@ -1368,7 +1374,7 @@ impl Census {
 
 /// What a purge from `root` would remove, found through the links the walk takes, with nothing
 /// removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
-/// TS: lib/purge.ts:740 census
+/// TS: lib/purge.ts:747 census
 pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
     let root_table = root.kind.table();
     let mut tally = Tally::new(limit, (root_table.name(), root.id.clone()));
@@ -1562,7 +1568,7 @@ pub(crate) const LIVE_RUNS_SHOWN: usize = 100;
 /// Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
 /// the walk goes down: a link where the row holds its parent's id in a field. Links that point down
 /// from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
-/// since every row is in one. TS: lib/purge.ts:786 isBeneath
+/// since every row is in one. TS: lib/purge.ts:793 isBeneath
 fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet<(Table, String)>) -> AppResult<bool> {
     if !seen.insert((table, id_of(row))) {
         return Ok(false);
@@ -1589,7 +1595,7 @@ fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet
 /// The queued and running runs beneath the root, and whether there are more than were counted. Purge
 /// deletes runs with everything else, and a run that a device is working on would vanish under its
 /// runner. Reading every run of the workspace in those two states is bounded by what can be live at
-/// once; each is then placed under the root or not. TS: lib/purge.ts:807 liveRunsUnder
+/// once; each is then placed under the root or not. TS: lib/purge.ts:814 liveRunsUnder
 ///
 /// Decided: a run krnl-import kept aside because it had not ended does not refuse the purge as a live one
 /// does. It came in inert, nothing on this device runs or can stop it, so it goes with its issue or project.
@@ -1628,7 +1634,7 @@ fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
 }
 
 /// Why this root cannot be purged now, or None. Checked when a purge starts, before anything is
-/// written, so a refusal changes nothing. TS: lib/purge.ts:839 refusalFor
+/// written, so a refusal changes nothing. TS: lib/purge.ts:846 refusalFor
 /// - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
 ///   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
 /// - A live run beneath the root: stop it first.
@@ -1651,7 +1657,7 @@ fn replies_to(r: &Read, id: &str) -> AppResult<Vec<Doc>> {
 
 /* ------------------------------------------------------------------ calls */
 
-/// How far a purge got. TS: lib/purge.ts:854 PurgeProgress
+/// How far a purge got. TS: lib/purge.ts:861 PurgeProgress
 #[derive(Debug)]
 pub(crate) struct Progress {
     pub deletion_id: String,
@@ -1682,7 +1688,7 @@ fn number(d: &Doc, field: &str) -> f64 {
 /// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
-/// kind and id, who asked, and how much went. TS: lib/purge.ts:868 purge
+/// kind and id, who asked, and how much went. TS: lib/purge.ts:875 purge
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
     purge_within(w, root, options, None)
 }
@@ -1761,7 +1767,7 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
 }
 
 /// A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes
-/// too (KOB-35). TS: lib/purge.ts:923 replyGone
+/// too (KOB-35). TS: lib/purge.ts:930 replyGone
 fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
     let empty = is_deleted(&root) && replies_to(w, root_id)?.is_empty();
@@ -1775,7 +1781,7 @@ fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     Ok(())
 }
 
-/// The root a log row started from. TS: lib/purge.ts:937 rootOf
+/// The root a log row started from. TS: lib/purge.ts:944 rootOf
 pub(crate) fn root_of(log: &Doc) -> Option<Root> {
     let kind: RootKind = serde_json::from_value(log.get("kind")?.clone()).ok()?;
     let id = log.get("rootId").and_then(Value::as_str)?;
