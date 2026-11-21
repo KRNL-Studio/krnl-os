@@ -945,6 +945,8 @@ mod tests {
             .uri(path)
             .header(header::HOST, "127.0.0.1:0")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            // Every answer names its request (lib.rs `request_id`); a fixed id keeps two answers comparable.
+            .header("x-request-id", "mcp-routing-test")
             .body(body)
             .unwrap();
         let (parts, body) = crate::router(app.clone()).oneshot(req).await.unwrap().into_parts();
