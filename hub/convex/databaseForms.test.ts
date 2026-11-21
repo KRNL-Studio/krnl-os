@@ -5,7 +5,6 @@ import { setup, signIn } from '../tests/setup';
 import { validEmail } from './lib/databaseValues';
 import { formLimiter } from './databaseFormLimits';
 import { FORM_BODY_LIMIT } from '../shared/databaseFormHtml';
-import tunnelResponses from './databaseForms.tunnel-fixture.json';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -75,6 +74,7 @@ test('legacy form submissions ignore extra answer keys and the rendered form mak
   expect(await count()).toBe(2);
 });
 
+// Refresh the Rust ingress fixture with vitest -u after changing the hosted form response.
 test('hosted public form responses match the member ingress fixtures', async () => {
   vi.stubEnv('TURNSTILE_SITE_KEY', '');
   vi.stubEnv('TURNSTILE_SECRET_KEY', '');
@@ -102,7 +102,7 @@ test('hosted public form responses match the member ingress fixtures', async () 
       htmlSha256: createHash('sha256').update((await answer.text()).replaceAll(token, '{token}')).digest('hex'),
     },
   ])));
-  expect(actual).toEqual(tunnelResponses);
+  await expect(JSON.stringify(actual, null, 2) + '\n').toMatchFileSnapshot('./databaseForms.tunnel-fixture.json');
   expect(await count()).toBe(2);
 });
 

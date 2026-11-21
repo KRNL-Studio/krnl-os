@@ -2246,7 +2246,7 @@ fn restricted_relation_form_edit_keeps_the_default_and_agent_reply_hides_it() {
             super::super::database_forms::submit(
                 &Ctx::new(&w.app, &w.owner),
                 tx,
-                &token,
+                super::super::database_forms::FormLink { token: &token, workspace: None },
                 &json!({"title":"Submission"}),
                 now_ms(),
             )
