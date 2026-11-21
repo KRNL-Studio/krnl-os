@@ -370,7 +370,7 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
 }
 
 // Count only containers. A scalar leaf at the limit adds no nesting.
-const MAX_JSON_DEPTH = 201;
+export const MAX_JSON_DEPTH = 201;
 function boardDepth(text: string) {
   let depth = 0;
   let max = 0;

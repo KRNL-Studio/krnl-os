@@ -48,6 +48,10 @@ export default [
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: snapshotAt })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: snapshotAt })),
   q('boards:load', (s) => ({ boardId: s.boardsPlan })),
+  q('knowledge:search', (s) => ({
+    workspaceId: s.ws, projectId: s.boardsProject, q: 'Side plan', type: 'board',
+    paginationOpts: { numItems: 10, cursor: null },
+  })),
   // Older malformed snapshots are ignored before JSON validation.
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: -1 })),
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: 'Renamed plan' })),

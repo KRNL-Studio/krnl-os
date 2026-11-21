@@ -5,6 +5,8 @@ use super::agent_api::args::js_number_json;
 use super::js::{js_len, truthy};
 use super::text_merge::merge_text;
 use krnl_core::{AppError, AppResult};
+use krnl_docs::js::JsValue;
+use krnl_docs::knowledge::rich_text_with_limit;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
@@ -842,6 +844,31 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
         apply_board_op(&mut b, &op)?;
     }
     Ok(b)
+}
+
+// TS: hub/convex/lib/knowledge.ts, boardText.
+pub(crate) fn board_text(snapshot: &str, operations: &[String]) -> AppResult<String> {
+    fn search_value(node: &Node, depth: usize) -> AppResult<JsValue> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(bad("Content nesting is too deep to search"));
+        }
+        Ok(match node {
+            Node::Undefined | Node::Function => JsValue::Null,
+            Node::Scalar(value) => serde_json::from_value(value.clone())?,
+            Node::Array(items) => {
+                JsValue::Array(items.iter().map(|child| search_value(child, depth + 1)).collect::<AppResult<_>>()?)
+            }
+            Node::Object(entries) => JsValue::Object(
+                entries
+                    .iter()
+                    .filter(|(_, child)| !matches!(child, Node::Undefined))
+                    .map(|(name, child)| Ok((name.clone(), search_value(child, depth + 1)?)))
+                    .collect::<AppResult<_>>()?,
+            ),
+        })
+    }
+    let board = replay_board(snapshot, operations)?;
+    rich_text_with_limit(&search_value(&board, 0)?, MAX_JSON_DEPTH)
 }
 
 // TS: hub/convex/lib/boardOps.ts:373-403 (nesting and parseBoardJson)

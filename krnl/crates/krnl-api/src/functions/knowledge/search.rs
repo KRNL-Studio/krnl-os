@@ -5,9 +5,6 @@
 //! no index holds), and each candidate is described, checked and matched before it counts. Only the
 //! page of hits is read in full a second time. The cursor is an offset into the ranked list, bound
 //! to its query and member.
-//!
-//! Knowledge search and fetch still omit boards. TypeScript's board search replays pending board
-//! changes through `boardText`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -21,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::super::args::optional;
+use super::super::board_ops::board_text;
 use super::super::js::{js_number, truthy};
 use super::super::paging::PageOpts;
 use super::super::{now_ms, str_of};
@@ -55,14 +53,14 @@ impl Kind {
         KINDS.into_iter().find(|k| k.name() == s)
     }
 
-    /// The table to read for a supported hit kind.
-    fn table(self) -> Option<Table> {
+    /// The table to read for a hit kind.
+    fn table(self) -> Table {
         match self {
-            Kind::Doc => Some(Table::Docs),
-            Kind::Message => Some(Table::Messages),
-            Kind::Issue => Some(Table::Issues),
-            Kind::Board => None,
-            Kind::Row => Some(Table::DatabaseRows),
+            Kind::Doc => Table::Docs,
+            Kind::Message => Table::Messages,
+            Kind::Issue => Table::Issues,
+            Kind::Board => Table::Boards,
+            Kind::Row => Table::DatabaseRows,
         }
     }
 }
@@ -72,6 +70,8 @@ const SEARCH_INDEX_TAKE: usize = 256;
 const SEARCH_WIDE_TAKE: usize = 1024;
 const RECENT_DOCS: usize = 200;
 const RECENT_ISSUES: usize = 300;
+const RECENT_BOARDS: usize = 100;
+const MAX_BOARD_OPS: usize = 500;
 const MAX_SEARCH_HITS: usize = 500;
 
 /// TS: knowledge.ts:282 searchArgs.
@@ -421,7 +421,36 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
                 updated_at: number(row, "updatedAt").unwrap_or(creation),
             }))
         }
-        Kind::Board => Ok(None),
+        Kind::Board => {
+            if truthy(row.get("archived")) || !ac.can(&Place::of(row), Feature::Boards, Level::View)? {
+                return Ok(None);
+            }
+            let snapshot_at = number(row, "snapshotAt").unwrap_or_default();
+            let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", id).gt("_creationTime", snapshot_at);
+            let pending = crate::access::take(r.walk(&range, Order::Asc, None)?, MAX_BOARD_OPS + 1, |_| true);
+            if pending.len() > MAX_BOARD_OPS {
+                return Ok(None);
+            }
+            let operations = pending.iter().map(|op| str_of(op, "op").to_owned()).collect::<Vec<_>>();
+            let contents = board_text(str_of(row, "board"), &operations)?;
+            let title = str_of(row, "name");
+            let project_id = opt(row, "projectId");
+            Ok(Some(Described {
+                kind,
+                id: id.to_owned(),
+                title: title.to_owned(),
+                text: format!("{title}\n{contents}"),
+                body: without_title(&contents, title),
+                url: resource_url(ws, project_id, "boards", id),
+                project_id: project_id.map(str::to_owned),
+                folder_id: opt(row, "folderId").map(str::to_owned),
+                doc_id: None,
+                revision: None,
+                status: None,
+                doc_type: None,
+                updated_at: creation,
+            }))
+        }
     }
 }
 
@@ -473,8 +502,7 @@ fn pools(kind: Kind) -> Vec<(Pool, usize)> {
             (Search(Table::Issues, "search_title", "title"), SEARCH_INDEX_TAKE),
             (Recent(Table::Issues, "by_workspaceId"), RECENT_ISSUES),
         ],
-        // TS reads the 100 newest boards.
-        Kind::Board => Vec::new(),
+        Kind::Board => vec![(Recent(Table::Boards, "by_workspaceId"), RECENT_BOARDS)],
     }
 }
 
@@ -643,7 +671,7 @@ pub(crate) fn fetch_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str) -> AppResult<Vi
         None => ("doc", id),
     };
     let kind = Kind::parse(kind);
-    let table = kind.and_then(Kind::table);
+    let table = kind.map(Kind::table);
     let row = match table {
         Some(t) if is_id_of(raw, t) => r.get(t, raw)?,
         _ => None,

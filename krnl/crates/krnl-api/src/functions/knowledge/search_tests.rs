@@ -9,7 +9,6 @@
 //! snippets, 938 cross-feature ranking, 1005 body snippets, 1016 filled library pages, 1062 project
 //! scope, 1147 hidden-match starvation, and 1203 candidate pools (its page and isDone; the read
 //! counts instrument Convex's query builder).
-//! Not ported: 153 live board search, which knowledge search still omits.
 
 use krnl_core::{AppError, Table};
 use serde_json::{json, Value};
@@ -102,6 +101,43 @@ fn ids(hits: &[Value]) -> Vec<String> {
 fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort();
     v
+}
+
+// TS: hub/convex/knowledge.test.ts, "board search reads snapshots at the accepted nesting limit".
+#[test]
+fn board_search_reads_deep_snapshots_and_pending_text() {
+    let l = library("search-deep-board");
+    let w = &l.w;
+    let snapshot = format!(
+        r#"{{"cards":[{{"id":"card","components":[{{"id":"text","type":"text","text":"Cobalt survey"}}]}}],"metadata":{}0{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200),
+    );
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({"workspaceId": w.ws, "projectId": l.project, "name": "Deep board", "board": snapshot}),
+    );
+    let by = &l.sam.0;
+    let search = |q| l.all(by, json!({"q": q, "type": "board"}));
+    let hits = search("cobalt");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], board);
+    assert_eq!(hits[0]["citation"]["title"], "Deep board");
+    assert!(l.all(by, json!({"q": "unrelated"})).is_empty());
+    w.ok(
+        &w.owner,
+        "boards:appendOps",
+        json!({"boardId": board, "ops": [{
+            "hid": "edit", "label": "Edit", "op": r#"{"type":"patchComponent","cardId":"card","cmpId":"text","patch":{"text":"Golden survey"}}"#,
+            "inv": r#"{"type":"noop"}"#,
+        }]}),
+    );
+    assert!(search("cobalt").is_empty());
+    let hits = search("golden");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], board);
+    assert_eq!(hits[0]["snippet"], "Golden survey");
 }
 
 // TS: hub/convex/knowledge.test.ts:61

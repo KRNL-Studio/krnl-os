@@ -198,6 +198,18 @@ test('board search replays pending text edits, additions and deletions without e
   );
 });
 
+test('board search reads snapshots at the accepted nesting limit', async () => {
+  const { owner, sam, ws, project } = await world();
+  const metadata = '['.repeat(200) + '0' + ']'.repeat(200);
+  const board = await owner.mutation(api.boards.create, {
+    workspaceId: ws, projectId: project, name: 'Deep board',
+    board: `{"cards":[{"id":"card","components":[{"type":"text","text":"Cobalt survey"}]}],"metadata":${metadata}}`,
+  });
+  const matches = await allSearch(sam, { workspaceId: ws, q: 'cobalt', type: 'board' });
+  expect(matches).toMatchObject([{ id: board, citation: { title: 'Deep board' } }]);
+  expect(await allSearch(sam, { workspaceId: ws, q: 'unrelated' })).toEqual([]);
+});
+
 test('page filtering follows a child folder even when its parent is outside this page', async () => {
   const { owner, ws, project, folder, importDoc } = await world();
   const parent = await importDoc('parent', { folderId: folder });
