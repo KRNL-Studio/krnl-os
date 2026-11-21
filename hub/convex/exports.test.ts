@@ -13,7 +13,7 @@ import { describe, expect, test } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { cascade } from './lib/purge';
-import { PAGE_BYTES, PAGE_ROWS } from './lib/exportWalk';
+import { decodeCursor, encodeCursor, PAGE_BYTES, PAGE_ROWS, posOf, walk, type Db, type Hop, type Row } from './lib/exportWalk';
 import { HISTORY_EXPORT } from './history';
 import { recordUpload } from '../server/engine/runtime';
 import { setup, signIn } from '../tests/setup';
@@ -23,6 +23,34 @@ import { NOT_A_SECRET, SECRET_NAME } from '../tests/exportSecrets';
 const A = 'ZX9EXPORTA';
 const B = 'ZX9EXPORTB';
 const C = 'ZX9EXPORTC';
+
+test('an export cursor at a null sort key does not revisit rows with an absent key', async () => {
+  const hop: Hop = { table: 'projects', index: 'by_workspaceId_and_order', eq: [], extra: 'order' };
+  const absent = { _id: 'missing', _creationTime: 3 };
+  const explicitNull = { _id: 'null', _creationTime: 1, order: null };
+  const following = { _id: 'next', _creationTime: 2, order: null };
+  const db: Db = {
+    get: () => Promise.resolve(null),
+    query: () => ({
+      withIndex: (_, addBounds) => {
+        let lower: unknown;
+        addBounds({ gte: (_field: string, value: unknown) => { lower = value; } });
+        return {
+          async *[Symbol.asyncIterator]() {
+            if (lower === undefined) yield absent;
+            yield explicitNull;
+            yield following;
+          },
+        };
+      },
+    }),
+  };
+  const cursor = decodeCursor(encodeCursor('test', [posOf(hop, explicitNull)]), 'test');
+  const root: Row = { _id: 'workspace', _creationTime: 0 };
+  const ids = [];
+  for await (const step of walk(db, [hop], root, cursor, () => Promise.resolve(true))) ids.push(step.row._id);
+  expect(ids).toEqual(['next']);
+});
 
 type Page = {
   rows: Record<string, any>[];

@@ -11,7 +11,8 @@ import { takeVisible } from './scan';
  * in index order, and pages by a cursor that is the position of the row it stopped at on every level.
  *
  * A position is `[f, t, id]`: the value of the one index field after the ones the link fixes (or the
- * creation time, when there is none), the creation time, and the id. Indexes end in creation time and id,
+ * creation time, when there is none), the creation time, and the id. A fourth item marks an explicit
+ * null, since the first item also uses null to serialise a missing key. Indexes end in creation time and id,
  * so that is the whole sort key. A page starts at `f` and skips the rows at or before the position, so it
  * needs no more than a range on one field, and a row deleted since the last page costs nothing.
  *
@@ -23,7 +24,7 @@ import { takeVisible } from './scan';
 export const exportable = (table: TableNames) => !('skip' in cascade[table].export);
 
 export type Row = { _id: string; _creationTime: number; [field: string]: any };
-export type Pos = [f: unknown, t: number, id: string];
+export type Pos = [f: unknown, t: number, id: string, explicitNull?: true];
 
 /** Rows read in one call at most, visible or not: the work of a page is bounded. */
 export const READ_BUDGET = 1500;
@@ -102,24 +103,24 @@ export type Db = {
   get(table: string, id: string): Promise<Row | null>;
 };
 
-const same = (a: unknown, b: unknown) => (a ?? null) === (b ?? null);
-
-export const posOf = (hop: Hop, row: Row): Pos => [
-  hop.extra ? (row[hop.extra] ?? null) : row._creationTime,
-  row._creationTime,
-  row._id,
-];
+export const posOf = (hop: Hop, row: Row): Pos => {
+  const key: unknown = hop.extra ? row[hop.extra] : row._creationTime;
+  const pos: Pos = [key ?? null, row._creationTime, row._id];
+  if (key === null) pos.push(true);
+  return pos;
+};
 
 /** Rows under a parent in index order, from a position (the row itself too, when `inclusive`). */
 async function* scan(db: Db, hop: Hop, parent: Row, from: Pos | null, inclusive: boolean): AsyncGenerator<Row> {
   const fixed = hop.eq.map(([field, source]) => [field, source === '_id' ? parent._id : parent[source]] as const);
+  const key = from?.[3] ? null : (from?.[0] ?? undefined);
   const rows = db.query(hop.table).withIndex(hop.index, (q) => {
     let range = fixed.reduce((r, [field, value]) => r.eq(field, value), q);
-    if (from) range = range.gte(hop.extra ?? '_creationTime', from[0] ?? undefined);
+    if (from) range = range.gte(hop.extra ?? '_creationTime', key);
     return range;
   });
   for await (const row of rows) {
-    if (from && same(hop.extra ? row[hop.extra] : row._creationTime, from[0])) {
+    if (from && (hop.extra ? row[hop.extra] : row._creationTime) === key) {
       const [, t, id] = from;
       if (row._creationTime < t || (row._creationTime === t && (inclusive ? row._id < id : row._id <= id))) continue;
     }
@@ -187,7 +188,7 @@ export function decodeCursor(cursor: string | null, scope: CursorScope): Pos[] |
     parsed.pos.every(
       (p) =>
         Array.isArray(p) &&
-        p.length === 3 &&
+        (p.length === 3 || (p.length === 4 && p[0] === null && p[3] === true)) &&
         // The value of an index field is a plain value, never an object that a query would read as something else.
         (p[0] === null || ['string', 'number', 'boolean'].includes(typeof p[0])) &&
         Number.isFinite(p[1]) &&
