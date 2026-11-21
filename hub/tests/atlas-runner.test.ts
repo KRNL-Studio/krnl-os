@@ -328,16 +328,16 @@ test.skipIf(!scopes)('[systemd] what a held run leaves going is killed after the
   expect(reports(hub.calls).at(-1)!.args).toMatchObject({ id, status: 'done', release: 'atlasrel_the-release' });
 });
 
-test("without systemd, a held run's process group is killed before the run is let go of", async () => {
+test('without systemd, a held run stays held when its leader was reaped and its group may still exist (KOB-404)', async () => {
   const hub = await fakeHub();
   const { dir, code, log } = await runChild(hub.url, leavesBehind(60_000, false), { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_GRACE_MS: '300' });
   expect(code, log).toBe(0);
   const pid = leftPid(dir);
-  expect(alive(pid)).toBe(false);
-  const [ended, letGo] = reports(hub.calls);
-  expect(ended.args.release).toBeUndefined();
-  expect(letGo.args).toMatchObject({ status: 'done', release: 'atlasrel_the-release' });
-  expect(log).toContain('process group');
+  expect(alive(pid)).toBe(true);
+  expect(reports(hub.calls)).toHaveLength(1);
+  expect(reports(hub.calls)[0].args).toMatchObject({ status: 'done' });
+  expect(reports(hub.calls)[0].args.release).toBeUndefined();
+  expect(log).toContain('ownership of its process group could not be verified');
 });
 
 test('without systemd, a process that leaves the group with setsid is not seen (the documented limit)', async () => {

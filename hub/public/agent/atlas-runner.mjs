@@ -68,8 +68,8 @@
  * the runner keeps to itself. While such a run is held, the hub cuts every call
  * from this device to that person's access, and only the release secret (or
  * the owner, on the Agents page) lets go. The runner sends it once everything
- * the run started is gone: what is left in its scope or group a few seconds
- * after the child exits is killed first. A run that sets out to escape can:
+ * the run started is gone. The runner stops known leftovers when it can
+ * still verify their ownership. A run that sets out to escape can:
  * `systemd-run --user`, cron or launchd leave a scope, and setsid or a double
  * fork leaves a process group (macOS, and Linux without systemd). This keeps
  * careless runs from outliving their release; it is no wall against a hostile
@@ -771,32 +771,43 @@ function boxFor(run, p) {
       opts: {},
       what: unit,
       alive: async () => !['inactive', 'failed'].includes((await quietly('systemctl', ['--user', 'is-active', unit])).out),
-      signal: (sig) => void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]),
+      signal: (sig) => {
+        void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]);
+        return true;
+      },
     };
   }
-  if (WIN) return { file: p.file, args: p.args, opts: {}, what: 'its process', alive: async () => false, signal: () => {} };
+  if (WIN) return { file: p.file, args: p.args, opts: {}, what: 'its process', alive: async () => false, signal: () => false };
   // detached: the child leads a new process group (and session), and the whole group is signalled.
   const box = {
     file: p.file,
     args: p.args,
     opts: { detached: true },
     what: 'its process group',
-    pgid: 0,
+    child: null,
+    gone: false,
     alive: async () => {
+      if (box.gone) return false;
+      if (!box.child?.pid) return true;
       try {
-        process.kill(-box.pgid, 0);
+        process.kill(-box.child.pid, 0);
         return true;
       } catch (e) {
-        return e.code !== 'ESRCH';
+        if (e.code === 'ESRCH') box.gone = true;
+        return !box.gone;
       }
     },
-    signal: (sig) => {
+    // libuv can reap several children before it delivers their exit callbacks. Check once
+    // it has returned to the loop, then signal synchronously while the leader still owns its id.
+    signal: (sig) => new Promise((resolve) => setImmediate(() => {
+      const leader = box.child;
+      if (box.gone || !leader?.pid || leader.exitCode !== null || leader.signalCode !== null) return resolve(false);
       try {
-        process.kill(-box.pgid, sig);
+        resolve(process.kill(-leader.pid, sig));
       } catch {
-        /* gone */
+        resolve(false);
       }
-    },
+    })),
   };
   return box;
 }
@@ -806,8 +817,11 @@ async function reap(box) {
   for (const [wait, sig] of [[LEFT_GRACE_MS, 'SIGTERM'], [KILL_GRACE_MS, 'SIGKILL'], [5000, null]]) {
     for (const until = Date.now() + wait; Date.now() < until; await sleep(200)) if (!(await box.alive())) return true;
     if (!sig) break;
+    if (!(await box.signal(sig))) {
+      say(`ownership of ${box.what} could not be verified`);
+      break;
+    }
     say(`stopping what is left in ${box.what} (${sig})`);
-    box.signal(sig);
   }
   return !(await box.alive());
 }
@@ -895,7 +909,7 @@ async function launch(run, started = () => {}, claim = {}) {
     started();
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
-  box.pgid = child.pid;
+  box.child = child;
   const entry = { run, child, box, held, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
@@ -993,8 +1007,8 @@ function terminate(entry, why) {
   entry.killed = why;
   const kill = (sig) => {
     try {
-      entry.box.signal(sig);
-      if (!entry.done) entry.child.kill(sig);
+      void entry.box.signal(sig);
+      if (!entry.box.opts.detached && !entry.done) entry.child.kill(sig);
     } catch {
       /* gone */
     }

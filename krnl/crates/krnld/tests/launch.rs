@@ -479,8 +479,9 @@ async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
         .any(|a| a.get("tail").is_none() && a.get("status").is_none() && a.get("launch").is_none()));
 }
 
+// TS: hub/tests/atlas-runner.test.ts:330
 #[tokio::test]
-async fn a_held_run_reports_before_reaping_then_sends_its_release() {
+async fn a_held_run_cannot_signal_its_group_after_the_leader_was_reaped() {
     let r = Rig::new(
         "trap '' HUP; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; printf child-done",
         true,
@@ -497,11 +498,10 @@ async fn a_held_run_reports_before_reaping_then_sends_its_release() {
     let pid: i32 = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
     ended(started).await;
     let reports = r.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["status"], "done");
-    assert_eq!(reports[1]["release"], "test-release");
-    assert!(!pid_alive(pid));
-    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+    assert!(reports[0].get("release").is_none());
+    assert!(pid_alive(pid));
 }
 
 #[tokio::test]
@@ -527,11 +527,10 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
     assert!(r.reports()[0].get("release").is_none(), "not let go of while the job runs");
     ended(started).await;
     let reports = r.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["status"], "done");
-    assert_eq!(reports[1]["release"], "test-release");
-    assert!(!pid_alive(pid), "the job was stopped before the run was let go of");
-    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+    assert!(reports[0].get("release").is_none());
+    assert!(pid_alive(pid), "the job still needs to be accounted for before release");
 }
 
 #[tokio::test]

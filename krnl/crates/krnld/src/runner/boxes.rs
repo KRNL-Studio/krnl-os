@@ -2,8 +2,8 @@
 
 use std::io;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -13,6 +13,7 @@ use super::cwd::scratch_name;
 use super::plan::Plan;
 use super::Run;
 use crate::protocol::Signal;
+use crate::session::Session;
 
 // TS: atlas-runner.mjs KILL_GRACE_MS
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(10);
@@ -143,7 +144,8 @@ pub(super) struct RunBox {
     pub args: Vec<String>,
     pub what: String,
     unit: Option<String>,
-    pgid: AtomicI32,
+    pgid: i32,
+    leader: Option<Arc<Session>>,
     /// Seen with nothing left in it. No process can join a session or a group that has none,
     /// so it stays empty, and its ids may be handed out again: nothing is signalled after this.
     gone: AtomicBool,
@@ -169,7 +171,8 @@ pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
             args,
             what: unit.clone(),
             unit: Some(unit),
-            pgid: AtomicI32::new(0),
+            pgid: 0,
+            leader: None,
             gone: AtomicBool::new(false),
             signals: Mutex::new(Vec::new()),
         };
@@ -179,15 +182,21 @@ pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
         args: p.args.clone(),
         what: if cfg!(windows) { "its process" } else { "its process group" }.into(),
         unit: None,
-        pgid: AtomicI32::new(0),
+        pgid: 0,
+        leader: None,
         gone: AtomicBool::new(false),
         signals: Mutex::new(Vec::new()),
     }
 }
 
 impl RunBox {
-    pub(super) fn set_pid(&self, pid: Option<u32>) {
-        self.pgid.store(pid.map_or(0, |p| p as i32), Ordering::SeqCst);
+    pub(super) fn set_leader(&mut self, leader: Arc<Session>) {
+        self.pgid = leader.view().pid.map_or(0, |pid| pid as i32);
+        self.leader = Some(leader);
+    }
+
+    pub(super) fn scoped(&self) -> bool {
+        self.unit.is_some()
     }
 
     // TS: atlas-runner.mjs boxFor.alive
@@ -203,7 +212,7 @@ impl RunBox {
         if self.gone.load(Ordering::SeqCst) {
             return false;
         }
-        let group = self.pgid.load(Ordering::SeqCst);
+        let group = self.pgid;
         if group <= 0 {
             return true;
         }
@@ -222,13 +231,13 @@ impl RunBox {
     }
 
     // TS: atlas-runner.mjs boxFor.signal
-    pub(super) fn signal(&self, sig: Signal) {
-        let (name, number) = match sig {
-            Signal::Interrupt => ("SIGINT", libc::SIGINT),
-            Signal::Terminate => ("SIGTERM", libc::SIGTERM),
-            Signal::Kill => ("SIGKILL", libc::SIGKILL),
-        };
+    pub(super) fn signal(&self, sig: Signal) -> bool {
         if let Some(unit) = &self.unit {
+            let name = match sig {
+                Signal::Interrupt => "SIGINT",
+                Signal::Terminate => "SIGTERM",
+                Signal::Kill => "SIGKILL",
+            };
             let args = vec!["--user".into(), "kill".into(), format!("--signal={name}"), unit.clone()];
             let task = tokio::spawn(async move {
                 let _ = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
@@ -236,18 +245,10 @@ impl RunBox {
             let mut signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
             signals.retain(|t| !t.is_finished());
             signals.push(task);
-        } else if !cfg!(windows) {
-            let group = self.pgid.load(Ordering::SeqCst);
-            if group > 0 && !self.gone.load(Ordering::SeqCst) {
-                // TS has this window too: a group id handed out again could be signalled. The session's own signal never has it.
-                // SAFETY: a negative, non-zero pid addresses only that process group.
-                unsafe { libc::kill(-group, number) };
-                for other in session_groups(group).into_iter().filter(|g| *g != group) {
-                    // SAFETY: as above, for a group inside the run's terminal session.
-                    unsafe { libc::kill(-other, number) };
-                }
-            }
+            return true;
         }
+        // Session guards its group under the lock the wait thread clears before reaping the leader.
+        !self.gone.load(Ordering::SeqCst) && self.leader.as_ref().is_some_and(|leader| leader.signal(sig).is_ok())
     }
 
     pub(super) async fn finish(&self) {
@@ -262,7 +263,7 @@ impl RunBox {
 // A run starts a terminal session of its own, which its process leads, so the session's id is that
 // process's id, as is the group's. A pipe's child (TS) keeps everything it starts in its group, but
 // in a terminal an interactive shell puts each job in a group of its own; those jobs are still in
-// the session, so a run is tracked and signalled by its session as well as its group.
+// the session, so liveness checks account for the whole session.
 
 /// Whether group `group` and the session it leads are both empty, as far as one look can tell.
 fn nothing_left(group: i32) -> bool {
@@ -285,20 +286,6 @@ fn session_members(sid: i32) -> Option<Vec<i32>> {
         }
     }
     Some(members)
-}
-
-/// The process groups in session `sid` that a look finds.
-fn session_groups(sid: i32) -> Vec<i32> {
-    let mut groups: Vec<i32> = session_members(sid)
-        .unwrap_or_default()
-        .into_iter()
-        // SAFETY: getpgid(2) reads no memory of ours.
-        .map(|pid| unsafe { libc::getpgid(pid) })
-        .filter(|g| *g > 0)
-        .collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups
 }
 
 #[cfg(target_os = "linux")]
@@ -350,8 +337,11 @@ pub(super) async fn reap(processes: &RunBox, left_grace: Duration) -> bool {
         }
         let Some(signal) = signal else { break };
         let name = if signal == Signal::Terminate { "SIGTERM" } else { "SIGKILL" };
+        if !processes.signal(signal) {
+            tracing::info!("ownership of {} could not be verified", processes.what);
+            break;
+        }
         tracing::info!("stopping what is left in {} ({name})", processes.what);
-        processes.signal(signal);
     }
     !processes.alive().await
 }

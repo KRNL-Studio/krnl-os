@@ -302,7 +302,7 @@ fn terminate(entry: &Arc<Entry>, why: Stop) {
 // TS: atlas-runner.mjs terminate.kill
 fn kill(entry: &Entry, signal: Signal, done: bool) {
     entry.processes.signal(signal);
-    if !done {
+    if !done && entry.processes.scoped() {
         let _ = entry.child.signal(signal);
     }
 }
@@ -388,7 +388,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         if let Some(path) = &stdin.0 {
             env.push(("KRNLD_RUN_STDIN".into(), path.to_string_lossy().into_owned()));
         }
-        let processes = boxes::box_for(&run, &wrapped, owner.scopes);
+        let mut processes = boxes::box_for(&run, &wrapped, owner.scopes);
         let kind = match prepared.session.preset {
             Some(Preset::Claude) => Kind::Claude,
             Some(Preset::Codex) => Kind::Codex,
@@ -438,7 +438,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         }
         let child =
             owner.daemon.spawn(command).map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
-        processes.set_pid(child.view().pid);
+        processes.set_leader(child.clone());
         let started = now_ms();
         let entry = Arc::new(Entry {
             run: run.clone(),
