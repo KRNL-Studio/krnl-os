@@ -54,6 +54,8 @@ impl Confirmation {
                 Err(e) => return Err(e.into()),
             }
         };
+        // On Darwin the accepted socket inherits the listener's nonblocking flag.
+        socket.set_nonblocking(false)?;
         socket
             .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
         let mut bit = [0];
@@ -108,4 +110,26 @@ pub fn exec_target(args: &[String]) -> anyhow::Result<i32> {
         return Ok(128 + signal);
     }
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    #[test]
+    fn waits_for_exec_result_after_the_helper_connects() {
+        let ready = Confirmation::new().unwrap();
+        let mut helper = UnixStream::connect(ready.path()).unwrap();
+        std::thread::scope(|scope| {
+            let (send, confirmed) = mpsc::channel();
+            scope.spawn(move || send.send(ready.confirm()).unwrap());
+            assert_eq!(
+                confirmed.recv_timeout(Duration::from_millis(100)).expect_err("confirmation must wait for exec"),
+                RecvTimeoutError::Timeout
+            );
+            helper.write_all(b"1").unwrap();
+            confirmed.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        });
+    }
 }
