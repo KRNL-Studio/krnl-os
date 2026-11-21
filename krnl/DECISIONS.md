@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the shared native editor saves pending steps and draft locally
+
+Decided for KOB-390 and KOB-452. The desktop uses the exact-base RPCs once the native
+core reports a shared document. A per-page `atlas.native-doc-draft.v1` browser storage
+record holds the base token, base and draft ProseMirror JSON, pending steps and any request
+in flight. The client persists the request before sending and reuses its ID after reload
+or a lost response.
+
+The client maps pending steps across verified continuations. It attempts a snapshot rebase
+only when a ProseMirror replacement reproduces the returned document. If any step cannot
+be mapped, it keeps the original draft and offers an exact JSON download. A synced
+snapshot replaces the editor only after the browser storage write succeeds or the person
+explicitly discards the pending edits.
+
 ## 21 Nov 2026: the baseline source publishes the imported document seed
 
 Decided for KOB-442. Move-in projects the final kept snapshot and all accepted deltas into

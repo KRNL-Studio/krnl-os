@@ -1,4 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { BlockNoteEditor, docToBlocks } from '@blocknote/core';
+import type { Transaction } from '@tiptap/pm/state';
+import { useConvex, useQuery } from 'convex/react';
 import { sendableSteps } from 'prosemirror-collab';
 import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
@@ -21,6 +24,8 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
 import { errorText } from '@/lib/errors';
+import { confirmAction } from '@/lib/confirm';
+import { NativeDocDraft, nativeRead, nativeSubmit, type NativeSnapshot } from './nativeSync';
 
 const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
@@ -39,22 +44,36 @@ const DATA_LOSS = 'could not be flushed';
 /** What the server says of a file pasted in from another page (convex/filesAccess.ts checkFileLinks). */
 const FILE_ELSEWHERE = 'That file is attached to another page. Upload it to this page instead.';
 
-export function DocEditor({
-  docId,
-  workspaceId,
-  projectId,
-  editable,
-  onReady,
-  onOutline,
-}: {
+type DocEditorProps = {
   docId: Id<'docs'>;
   workspaceId: Id<'workspaces'>;
   projectId?: Id<'projects'> | null;
   editable: boolean;
   onReady?: (handle: DocEditorHandle | null) => void;
   onOutline?: (items: OutlineItem[]) => void;
-}) {
-  const [open, setOpen] = useState(false);
+};
+
+function Opening({ preparing = false }: { preparing?: boolean }) {
+  return (
+    <p className="px-3 text-base text-muted-foreground sm:px-[54px]">
+      {preparing ? 'Preparing the page…' : 'Opening editor…'}
+    </p>
+  );
+}
+
+export function DocEditor(props: DocEditorProps) {
+  const desktop = typeof window !== 'undefined' && '__KRNL_LOCAL__' in window;
+  const native = useQuery(nativeRead, desktop ? { id: props.docId } : 'skip');
+  if (desktop && !native) return <Opening />;
+  if (native?.kind === 'snapshot') {
+    if (native.content === null && !NativeDocDraft.hasStoredDraft(localStorage, props.docId)) return <Opening preparing />;
+    return <NativeDocEditor key={props.docId} {...props} snapshot={native} />;
+  }
+  return <StandaloneDocEditor {...props} />;
+}
+
+function StandaloneDocEditor(props: DocEditorProps) {
+  const { docId, editable } = props;
   const failed = useRef(false);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
@@ -75,17 +94,228 @@ export function DocEditor({
   });
   const editor = sync.editor;
   const { status, retry, backup, restore, discard } = useSaveGuard(editable ? editor : null, docId, failed);
+  const flush = useMemo(() => (editor ? () => settled(editor) : undefined), [editor]);
+  if (sync.isLoading || !editor || !flush) return <Opening preparing={!sync.isLoading} />;
+  return (
+    <EditorSurface {...props} editor={editor} flush={flush} status={status} retry={retry}>
+      {backup && (
+        <div
+          role="alert"
+          className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]"
+        >
+          <span className="min-w-0 flex-1">
+            This device has edits to this page from {new Date(backup.savedAt).toLocaleString()} that did not save.
+          </span>
+          <Button size="sm" onClick={restore}>
+            Restore them
+          </Button>
+          <Button size="sm" variant="ghost" onClick={discard}>
+            Discard
+          </Button>
+        </div>
+      )}
+    </EditorSurface>
+  );
+}
+
+const NATIVE_SYNC = 'krnl-native-doc-sync';
+
+function requestId() {
+  return crypto.randomUUID().replace(/-/g, '');
+}
+
+function showNativeContent(editor: DocumentEditor, draft: NativeDocDraft) {
+  const tiptap = editor._tiptapEditor;
+  const content = tiptap.schema.nodeFromJSON(JSON.parse(draft.content));
+  if (tiptap.state.doc.eq(content)) return;
+  tiptap.view.dispatch(
+    tiptap.state.tr.replaceWith(0, tiptap.state.doc.content.size, content.content)
+      .setMeta(NATIVE_SYNC, true).setMeta('addToHistory', false),
+  );
+}
+
+function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: NativeSnapshot }) {
+  const { docId, editable } = props;
+  const client = useConvex();
+  const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
+  const [{ editor, draft }] = useState(() => {
+    const options = { uploadFile, resolveFileUrl, schema: atlasDocumentSchema };
+    const headless = BlockNoteEditor.create({ ...options, _headless: true });
+    const draft = new NativeDocDraft(headless.pmSchema, localStorage, docId, snapshot);
+    const doc = headless.pmSchema.nodeFromJSON(JSON.parse(draft.content));
+    const blocks = docToBlocks(doc);
+    const editor: DocumentEditor = BlockNoteEditor.create({
+      ...options,
+      initialContent: blocks.length ? blocks : undefined,
+    });
+    return { editor, draft };
+  });
+  const [status, setStatus] = useState<SaveStatus>(draft.pending ? 'saving' : 'saved');
+  const [conflict, setConflict] = useState(draft.conflicted);
+  const [canDiscard, setCanDiscard] = useState(draft.canUseSyncedVersion());
+  const wake = useRef<(delay?: number) => void>(() => {});
+  const flush = useMemo(() => () => {
+    wake.current();
+    return untilSaved(() => draft.pending);
+  }, [draft]);
+
   useEffect(() => {
-    if (!editor || !onReady) return;
+    let stopped = false;
+    let running = false;
+    let again = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (delay = 0) => {
+      if (running) {
+        again = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => void pump(), delay);
+    };
+    const pump = async () => {
+      if (stopped || (draft.conflicted && draft.canUseSyncedVersion())) return;
+      if (navigator.onLine === false) {
+        if (draft.pending) setStatus('offline');
+        return;
+      }
+      running = true;
+      let delay: number | undefined;
+      try {
+        const request = editable ? draft.request(requestId) : null;
+        if (request) {
+          setStatus('saving');
+          const result = await client.mutation(nativeSubmit, request);
+          if (stopped) return;
+          draft.receive(result, request);
+          // A receipt can name a base followed by other writes, even after the last pending step.
+          delay = 0;
+        } else if (!draft.pending || draft.conflicted) {
+          const result = await client.query(
+            nativeRead, draft.conflicted ? { id: docId } : { id: docId, baseToken: draft.baseToken },
+          );
+          if (stopped) return;
+          if (result.kind !== 'standalone') draft.receive(result);
+        }
+        showNativeContent(editor, draft);
+        setConflict(draft.conflicted);
+        setCanDiscard(draft.canUseSyncedVersion());
+        setStatus(draft.pending ? 'saving' : 'saved');
+        failures = 0;
+      } catch (error) {
+        if (stopped) return;
+        setStatus('retrying');
+        if (errorText(error) === FILE_ELSEWHERE) toast.error(FILE_ELSEWHERE, { id: 'file-elsewhere' });
+        delay = retryDelay(failures++);
+      } finally {
+        running = false;
+        if (!stopped && !draft.conflicted && (delay !== undefined || again)) schedule(delay ?? 0);
+        again = false;
+      }
+    };
+    const onTransaction = ({ transaction, appendedTransactions }: {
+      transaction: Transaction;
+      appendedTransactions: Transaction[];
+    }) => {
+      if (transaction.getMeta(NATIVE_SYNC) || !editable || draft.conflicted) return;
+      const steps = [transaction, ...appendedTransactions].flatMap(({ steps }) => steps);
+      if (!steps.length) return;
+      try {
+        draft.append(steps, editor._tiptapEditor.state.doc);
+        setStatus(navigator.onLine === false ? 'offline' : 'saving');
+      } catch {
+        setStatus('retrying');
+      }
+      schedule(160);
+    };
+    const reconnect = () => schedule();
+    wake.current = schedule;
+    showNativeContent(editor, draft);
+    editor._tiptapEditor.on('transaction', onTransaction);
+    window.addEventListener('online', reconnect);
+    window.addEventListener('offline', reconnect);
+    schedule();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      editor._tiptapEditor.off('transaction', onTransaction);
+      window.removeEventListener('online', reconnect);
+      window.removeEventListener('offline', reconnect);
+    };
+  }, [client, docId, draft, editable, editor]);
+
+  useEffect(() => wake.current(), [snapshot.baseToken]);
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([draft.content], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `document-draft-${docId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const discard = async () => {
+    if (!await confirmAction({
+      title: 'Discard this device’s edits?',
+      description: 'The editor will open the synced version of the page.',
+      confirmLabel: 'Discard edits',
+      destructive: true,
+    })) return;
+    try {
+      draft.useSyncedVersion();
+      showNativeContent(editor, draft);
+      setConflict(draft.conflicted);
+      setCanDiscard(draft.canUseSyncedVersion());
+      setStatus('saved');
+      wake.current();
+    } catch (error) {
+      toast.error(errorText(error));
+    }
+  };
+  return (
+    <EditorSurface
+      {...props}
+      editable={editable && !conflict}
+      editor={editor}
+      flush={flush}
+      status={conflict || draft.memoryOnly ? 'saved' : status}
+      retry={() => wake.current()}
+    >
+      {(conflict || status === 'retrying') && draft.pending && (
+        <div role="alert" className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]">
+          {conflict && <span className="min-w-0 flex-1">This page changed on another device. Your draft is available below.</span>}
+          {draft.memoryOnly && (
+            <span className="min-w-0 flex-1">This draft could not be saved on this device. Download it before closing the page.</span>
+          )}
+          <Button size="sm" variant="outline" onClick={download}>Download draft</Button>
+          {conflict && canDiscard && editable && <Button size="sm" variant="ghost" onClick={discard}>Discard edits</Button>}
+        </div>
+      )}
+    </EditorSurface>
+  );
+}
+
+function EditorSurface({
+  docId, workspaceId, projectId, editable, onReady, onOutline, editor, flush, status, retry, children,
+}: DocEditorProps & {
+  editor: DocumentEditor;
+  flush: () => Promise<void>;
+  status: SaveStatus;
+  retry: () => void;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!onReady) return;
     onReady({
-      flush: () => settled(editor),
+      flush,
       jump: (blockId) => scrollToBlock(editor, blockId),
       focus: () => editor.focus(),
     });
     return () => onReady(null);
-  }, [editor, onReady]);
+  }, [editor, flush, onReady]);
   useEffect(() => {
-    if (!editor || !onOutline) return;
+    if (!onOutline) return;
     let last = '';
     const read = () => {
       const items = outlineOf(editor);
@@ -97,27 +327,10 @@ export function DocEditor({
     read();
     return editor.onChange(read);
   }, [editor, onOutline]);
-  if (sync.isLoading) return <p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening editor…</p>;
-  if (!sync.editor) return <p className="px-3 text-base text-muted-foreground sm:px-[54px]">Preparing the page…</p>;
   return (
     <DatabaseBlockContext.Provider value={{ docId, workspaceId, editable }}>
-      <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening editor…</p>}>
-        {backup && (
-          <div
-            role="alert"
-            className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]"
-          >
-            <span className="min-w-0 flex-1">
-              This device has edits to this page from {new Date(backup.savedAt).toLocaleString()} that did not save.
-            </span>
-            <Button size="sm" onClick={restore}>
-              Restore them
-            </Button>
-            <Button size="sm" variant="ghost" onClick={discard}>
-              Discard
-            </Button>
-          </div>
-        )}
+      <Suspense fallback={<Opening />}>
+        {children}
         <SaveStatusLine status={status} onRetry={retry} />
         {editable && open && (
           <div id="document-page-picker" className="mx-3 mb-3 border-y py-3 sm:mx-[54px]">
@@ -126,15 +339,15 @@ export function DocEditor({
               excludeId={docId}
               label="Find a page to insert"
               onSelect={(hit) => {
-                sync.editor.createLink(new URL(hit.url, location.origin).href, hit.title);
-                sync.editor.focus();
+                editor.createLink(new URL(hit.url, location.origin).href, hit.title);
+                editor.focus();
                 setOpen(false);
               }}
             />
           </div>
         )}
         <BlockNoteRender
-          editor={sync.editor}
+          editor={editor}
           editable={editable}
           projectId={projectId ?? null}
           onInsertLink={() => setOpen((value) => !value)}
