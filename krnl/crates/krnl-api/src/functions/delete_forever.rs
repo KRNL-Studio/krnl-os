@@ -310,7 +310,7 @@ pub(super) fn release_project_idle(r: &Read, pin: AuthorityPin, project: &str) -
     let sends = krnl_store::Index::get(Table::ReleaseSends, "by_projectId_and_until")?.eq("projectId", project);
     // Legacy sends have no definitive receipt. Keep their hold even after the
     // old timer expires until the authority can reconcile them.
-    if busy || r.walk(&sends, krnl_store::Order::Asc, None)?.next().is_some() {
+    if busy || !super::github_store::take(r, &sends, krnl_store::Order::Asc, 1)?.is_empty() {
         return Err(fail("conflict", "A release change may still be in flight. Reconcile it before deleting."));
     }
     Ok(())
@@ -920,6 +920,32 @@ fn a_shared_project_purge_waits_for_an_indeterminate_send() {
             release_authority_step(w, pin, &resource, "send", Action::Start(reservation.fence), |_, _| {
                 Ok(Value::Null)
             })?;
+            Ok(project)
+        })
+        .unwrap();
+    let error = owner.refused(
+        &owner.owner,
+        "deleteForever:remove",
+        json!({"target":{"kind":"project","id":project},"confirm":"Release"}),
+    );
+    assert!(error.contains("Reconcile it before deleting"), "{error}");
+}
+
+#[cfg(test)]
+#[test]
+fn an_expired_legacy_send_still_blocks_shared_project_purge() {
+    use super::world::World;
+    let owner = World::new("release-project-legacy-send");
+    let project = owner
+        .app
+        .store
+        .write(|w| {
+            test_activate_release_authority(w, &owner.ws, true)?;
+            let project = w.insert(
+                Table::Projects,
+                fields(json!({"workspaceId":owner.ws,"name":"Release","key":"REL","status":"archived","order":0})),
+            )?;
+            w.insert(Table::ReleaseSends, fields(json!({"workspaceId":owner.ws,"projectId":project,"until":1})))?;
             Ok(project)
         })
         .unwrap();
