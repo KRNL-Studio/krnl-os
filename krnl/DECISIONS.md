@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 capture and apply commit with the app rows
+
+Decided for KOB-398, KOB-447 and KOB-509. Capture starts when a profile binds an enrolled
+device explicitly. Each SQLCipher outbox transaction has a random 128-bit ID and monotonic
+local sequence. Its versioned row records retain ordered operations, the first before image,
+and the last after image. The images stay local. The sender uses them to resolve scope and
+select permitted fields. Kept promotions use verified import origins and fixed baseline
+clocks. Explicit projection writes track app rows and indexes silently in both change logs.
+
+An admitted batch commits its receipt, operation links, row updates and dirty keys together.
+Every signed batch hash keeps its own links, including when another contribution has the same
+operation ID. Local and authorized baseline contributions have independent provenance.
+Eligibility keeps each operation with at least one surviving contribution. The store indexes
+batch exclusions and typed parent links for repair. Dirty keys have monotonic generations so
+an earlier acknowledgement cannot clear later work. The named migration runs on first v2 use.
+
 ## 21 Nov 2026: native v2 decoders check record versions and JSON keys
 
 Decided for KOB-445, KOB-449 and KOB-510 after review. Each native scope, import or row
