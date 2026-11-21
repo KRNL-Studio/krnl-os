@@ -60,6 +60,10 @@ function mappingOf(properties: Property[], columns: (string | null)[]) {
   return columns.map((id) => (id ? (properties.find((p) => p.id === id) ?? null) : null));
 }
 
+const matchesReference = (property: Property, key: Property | undefined) =>
+  property.id === key?.id || ['person', 'relation', 'select', 'status', 'multi_select'].includes(property.type);
+const withoutNuls = (cell: string) => cell.split('\0').join('');
+
 /** One CSV record as a row: its values, or the reason it cannot be added. */
 async function rowFor(
   ctx: MutationCtx,
@@ -73,12 +77,12 @@ async function rowFor(
 ): Promise<{ values: Values } | { error: string }> {
   let values: Values;
   try {
-    values = csvValues(record.map((cell) => cell.split('\0').join('')), mapping, members);
+    values = csvValues(record.map(withoutNuls), mapping, members);
   } catch (error) {
     return { error: messageOf(error) };
   }
   for (const [i, property] of mapping.entries()) {
-    if (!property || (property.id !== key?.id && !['person', 'relation', 'select', 'status', 'multi_select'].includes(property.type))) continue;
+    if (!property || !matchesReference(property, key)) continue;
     const cell = record[i] ?? '';
     // Older chunks lost null characters on write, so their matching input cannot be verified.
     if (legacy && (property.id === key?.id || cell.trim()))
@@ -219,7 +223,7 @@ export const addChunk = mutation({
   args: { importId: v.id('databaseImports'), offset: v.number(), records: v.array(v.array(v.string())) },
   returns: v.object({ received: v.number() }),
   handler: async (ctx, a) => {
-    const { job } = await mineFor(ctx, a.importId);
+    const { job, me } = await mineFor(ctx, a.importId);
     if (job.status !== 'uploading') fail('conflict', 'This import is no longer taking rows');
     // A chunk sent again after a lost answer is already here.
     if (a.offset < job.received) return { received: job.received };
@@ -232,8 +236,21 @@ export const addChunk = mutation({
       for (const cell of record) chars += cell.length;
     }
     if (chars > CHUNK_CHARS) fail('bad_request', 'These rows are too large to send together');
-    // A JSON string keeps the original null characters escaped through the store's text cleanup.
-    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records: JSON.stringify(a.records) });
+    const hasNuls = a.records.some((row) => row.some((cell) => cell.includes('\0')));
+    if (hasNuls) {
+      const database = await databaseFor(ctx, me, job.databaseId, 'edit');
+      const mapping = mappingOf(database.properties, job.columns);
+      const key = database.properties.find((p) => p.id === job.keyProperty);
+      for (const [row, record] of a.records.entries())
+        for (const [i, property] of mapping.entries())
+          if (property && matchesReference(property, key) && record[i]?.includes('\0'))
+            fail('bad_request', `Row ${a.offset + row + 2}: ${property.name}: A null character changes the imported value.`);
+    }
+    // Older workers read the array. Escape original text separately if storage would change it.
+    const records = hasNuls ? a.records.map((row) => row.map(withoutNuls)) : a.records;
+    await ctx.db.insert('databaseImportChunks', {
+      importId: job._id, offset: a.offset, records, originalRecords: hasNuls ? JSON.stringify(a.records) : '',
+    });
     const received = job.received + a.records.length;
     await ctx.db.patch('databaseImports', job._id, { received });
     return { received };
@@ -330,8 +347,9 @@ export const process = internalMutation({
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
     const members = await membersOf(ctx, me.workspaceId);
-    const records = typeof chunk.records === 'string' ? (JSON.parse(chunk.records) as string[][]) : chunk.records;
-    const legacy = typeof chunk.records !== 'string';
+    const original = typeof chunk.records === 'string' ? chunk.records : chunk.originalRecords;
+    const records = original ? (JSON.parse(original) as string[][]) : chunk.records as string[][];
+    const legacy = original === undefined;
     const done = job.done + records.length;
     const rows = [];
     for (const [i, record] of records.entries())

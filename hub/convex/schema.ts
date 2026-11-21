@@ -384,7 +384,7 @@ export default defineSchema({
   databaseImportChunks: defineTable({
     importId: v.id('databaseImports'),
     offset: v.number(),
-    records: v.union(v.string(), v.array(v.array(v.string()))),
+    records: v.union(v.string(), v.array(v.array(v.string()))), originalRecords: v.optional(v.string()),
   }).index('by_importId_and_offset', ['importId', 'offset']),
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;

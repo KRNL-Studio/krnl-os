@@ -730,13 +730,49 @@ fn a_failed_import_is_undone_by_its_batch_and_later_edits_stay() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "Keep later edit"));
 }
 
+// TS: hub/convex/databaseImports.test.ts:204
+#[test]
+fn staged_arrays_and_existing_json_strings_are_both_readable() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(2);
+    a["columns"] = json!(["title", "email"]);
+    a["keyProperty"] = json!("email");
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    let first = json!([["First", "first@example.com"]]);
+    let second = json!([["Second", "second@example.com"]]);
+    t.upload(&id, 0, first.clone());
+    t.upload(&id, 1, second.clone());
+    t.w.app
+        .store
+        .write(|w| {
+            let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id.as_str());
+            let chunks = take_rows(w.walk(&range, Order::Asc, None)?, 2);
+            assert_eq!(chunks[0]["records"], first);
+            w.patch(
+                Table::DatabaseImportChunks,
+                str_of(&chunks[1], "_id"),
+                fields(json!({"records":second.to_string(), "originalRecords":null})),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert_eq!(t.rows().len(), 2);
+}
+
 fn legacy_chunk(t: &ImportWorld, import_id: &str, records: Value) {
     t.w.app
         .store
         .write(|w| {
             let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", import_id);
             let chunk = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop().unwrap();
-            w.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), fields(json!({"records":records})))?;
+            w.patch(
+                Table::DatabaseImportChunks,
+                str_of(&chunk, "_id"),
+                fields(json!({"records":records,"originalRecords":null})),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -769,10 +805,18 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_key_or_person() {
                 }
             }
             let id = t.call("start", a).as_str().unwrap().to_owned();
-            t.upload(&id, 0, json!([["Replacement", raw]]));
-            if legacy {
-                legacy_chunk(&t, &id, json!([["Replacement", clean]]));
+            if !legacy {
+                let name = if property == "email" { "Email" } else { "Person" };
+                t.refuses(
+                    "addChunk",
+                    json!({"importId":id,"offset":0,"records":[["Replacement",raw]]}),
+                    &format!("Row 2: {name}: A null character changes the imported value."),
+                );
+                t.call("cancel", json!({"importId":id}));
+                continue;
             }
+            t.upload(&id, 0, json!([["Replacement", clean]]));
+            legacy_chunk(&t, &id, json!([["Replacement", clean]]));
             t.call("run", json!({"importId":id}));
             t.work(&id);
             let job = t.job(&id);
@@ -780,7 +824,7 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_key_or_person() {
             assert_eq!(job["added"], 0);
             assert_eq!(job["updated"], 0);
             let message = job["errors"][0]["message"].as_str().unwrap();
-            assert!(message.contains(if legacy { "Start the import again" } else { "null character" }), "{message}");
+            assert!(message.contains("Start the import again"), "{message}");
             assert_eq!(t.rows().len(), 1);
             assert_eq!(t.rows()[0]["values"]["title"], "Original");
         }
@@ -1060,10 +1104,22 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_relation_or_option() {
             }
             let id = t.call("start", a).as_str().unwrap().to_owned();
             let raw = format!("{}\u{0}{}", &reference[..1], &reference[1..]);
-            t.upload(&id, 0, json!([["Unsafe", raw]]));
-            if legacy {
-                legacy_chunk(&t, &id, json!([["Unsafe", reference]]));
+            if !legacy {
+                let name = match property {
+                    "company" => "Company",
+                    "tags" => "Tags",
+                    _ => "Stage",
+                };
+                t.refuses(
+                    "addChunk",
+                    json!({"importId":id,"offset":0,"records":[["Unsafe",raw]]}),
+                    &format!("Row 2: {name}: A null character changes the imported value."),
+                );
+                t.call("cancel", json!({"importId":id}));
+                continue;
             }
+            t.upload(&id, 0, json!([["Unsafe", reference]]));
+            legacy_chunk(&t, &id, json!([["Unsafe", reference]]));
             t.call("run", json!({"importId":id}));
             t.work(&id);
             let job = t.job(&id);
@@ -1071,7 +1127,7 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_relation_or_option() {
             assert_eq!(job["added"], 0);
             assert_eq!(job["updated"], 0);
             let message = job["errors"][0]["message"].as_str().unwrap();
-            assert!(message.contains(if legacy { "Start the import again" } else { "null character" }), "{message}");
+            assert!(message.contains("Start the import again"), "{message}");
             assert!(t.rows().is_empty());
         }
     }

@@ -201,6 +201,27 @@ test.each([
   expect(await titles(owner, databaseId)).toEqual([]);
 });
 
+test('stages an array for older workers and reads already staged JSON strings', async () => {
+  const { t, owner, databaseId } = await world();
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId, batchId: 'rolling-deploy', total: 2, columns: ['title', 'email'], keyProperty: 'email', newProperties: [],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['First', 'first@example.com']] });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Second', 'second@example.com']] });
+  await t.run(async (ctx) => {
+    const chunks = await ctx.db.query('databaseImportChunks')
+      .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).take(2);
+    expect(chunks[0].records).toEqual([['First', 'first@example.com']]);
+    await ctx.db.patch('databaseImportChunks', chunks[1]._id, {
+      records: JSON.stringify([['Second', 'second@example.com']]), originalRecords: undefined,
+    });
+  });
+  await owner.mutation(api.databaseImports.run, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done', added: 2 });
+  expect(await titles(owner, databaseId)).toEqual(['First', 'Second']);
+});
+
 test.each(['key', 'person'] as const)('refuses a fresh or legacy chunk that can alias a %s', async (kind) => {
   const { t, owner, databaseId } = await world();
   await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Original', email: 'old@example.com' }] });
@@ -213,19 +234,24 @@ test.each(['key', 'person'] as const)('refuses a fresh or legacy chunk that can 
       ...(key ? { keyProperty: property } : {}),
     });
     const records = [['Replacement', key ? 'old\0@example.com' : 'Ow\0ner']];
-    await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records });
+    if (!legacy) {
+      await expect(owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records })).rejects.toThrow('null character');
+      await owner.mutation(api.databaseImports.cancel, { importId });
+      continue;
+    }
+    await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Replacement', key ? 'old@example.com' : 'Owner']] });
     if (legacy) {
       await t.run(async (ctx) => {
         const chunk = await ctx.db.query('databaseImportChunks')
           .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
-        await ctx.db.patch('databaseImportChunks', chunk!._id, { records: records.map((row) => row.map((cell) => cell.split('\0').join(''))) });
+        await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
       });
     }
     await owner.mutation(api.databaseImports.run, { importId });
     await t.finishAllScheduledFunctions(() => {});
     expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
       status: 'failed', added: 0, updated: 0,
-      errors: [{ row: 2, message: expect.stringContaining(legacy ? 'Start the import again' : 'null character') }],
+      errors: [{ row: 2, message: expect.stringContaining('Start the import again') }],
     });
     expect(await titles(owner, databaseId)).toEqual(['Original']);
   }
@@ -251,19 +277,25 @@ test.each(['relation title', 'relation ID', 'option name', 'option ID', 'multi-s
         databaseId, batchId: `reference-${legacy}`, total: 1, columns: ['title', property],
         newProperties: relation && !legacy ? [relation] : [],
       });
-      await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Unsafe', `${reference[0]}\0${reference.slice(1)}`]] });
+      if (!legacy) {
+        const records = [['Unsafe', `${reference[0]}\0${reference.slice(1)}`]];
+        await expect(owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records })).rejects.toThrow('null character');
+        await owner.mutation(api.databaseImports.cancel, { importId });
+        continue;
+      }
+      await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Unsafe', reference]] });
       if (legacy) {
         await t.run(async (ctx) => {
           const chunk = await ctx.db.query('databaseImportChunks')
             .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
-          await ctx.db.patch('databaseImportChunks', chunk!._id, { records: [['Unsafe', reference]] });
+          await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
         });
       }
       await owner.mutation(api.databaseImports.run, { importId });
       await t.finishAllScheduledFunctions(() => {});
       expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
         status: 'failed', added: 0, updated: 0,
-        errors: [{ row: 2, message: expect.stringContaining(legacy ? 'Start the import again' : 'null character') }],
+        errors: [{ row: 2, message: expect.stringContaining('Start the import again') }],
       });
       expect(await titles(owner, databaseId)).toEqual([]);
     }

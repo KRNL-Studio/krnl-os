@@ -96,6 +96,12 @@ fn import_header_label(header: &str) -> String {
     }
     label
 }
+// TS: hub/convex/databaseImports.ts:63 (matchesReference)
+fn matches_reference(property: &Value, key: Option<&Value>) -> bool {
+    key.is_some_and(|key| field(key, "id") == field(property, "id"))
+        || matches!(string(field(property, "type")), "person" | "relation" | "select" | "status" | "multi_select")
+}
+
 // TS: hub/convex/databaseImports.ts:64 (rowFor)
 #[allow(clippy::too_many_arguments, reason = "literal rowFor arguments shared by both passes")]
 fn row_for(
@@ -118,7 +124,7 @@ fn row_for(
     for (i, property) in mapping.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
         let is_key = key.is_some_and(|key| field(key, "id") == field(property, "id"));
         let kind = string(field(property, "type"));
-        if !is_key && !matches!(kind, "person" | "relation" | "select" | "status" | "multi_select") {
+        if !matches_reference(property, key) {
             continue;
         }
         let cell = record.get(i).map_or("", String::as_str);
@@ -352,7 +358,7 @@ struct ChunkArgs {
 fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: ChunkArgs = args(a)?;
     id_arg(&a.import_id, Table::DatabaseImports, "importId")?;
-    let (job, _) = mine_for(ctx, w, &a.import_id)?;
+    let (job, me) = mine_for(ctx, w, &a.import_id)?;
     if str_of(&job, "status") != "uploading" {
         return Err(fail("conflict", "This import is no longer taking rows"));
     }
@@ -383,10 +389,38 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("bad_request", "These rows are too large to send together"));
     }
     let received = received + a.records.len() as f64;
-    let records = serde_json::to_string(&a.records)?;
+    let has_nuls = a.records.iter().flatten().any(|cell| cell.contains('\0'));
+    if has_nuls {
+        let database = database_for(ctx, w, &me, str_of(&job, "databaseId"), Level::Edit)?;
+        let properties = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
+        let mapping = mapping_of(properties, &columns);
+        let key = properties.iter().find(|p| p.get("id") == job.get("keyProperty"));
+        for (row, record) in a.records.iter().enumerate() {
+            for (cell, property) in record.iter().zip(&mapping) {
+                if let Some(property) = property.filter(|p| matches_reference(p, key) && cell.contains('\0')) {
+                    let row = a.offset + row as f64 + 2.0;
+                    let name = string(field(property, "name"));
+                    return Err(fail(
+                        "bad_request",
+                        format!("Row {row}: {name}: A null character changes the imported value."),
+                    ));
+                }
+            }
+        }
+    }
+    // Older workers read the array. Escape original text separately if storage would change it.
+    let original = if has_nuls { serde_json::to_string(&a.records)? } else { String::new() };
+    let records: Vec<Vec<String>> = if has_nuls {
+        a.records.iter().map(|row| row.iter().map(|cell| cell.replace('\0', "")).collect()).collect()
+    } else {
+        a.records
+    };
     w.insert(
         Table::DatabaseImportChunks,
-        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records})),
+        fields(
+            json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records,"originalRecords":original}),
+        ),
     )?;
     w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(received)})))?;
     Ok(json!({"received":js_number(received)}))
@@ -510,9 +544,10 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         .and_then(|key| props.iter().find(|p| field(p, "id") == key));
     let members = members_of(w, &me)?;
     let staged = chunk.get("records").unwrap_or(&Value::Null);
-    let legacy = !staged.is_string();
-    let records: Vec<Vec<String>> = if let Some(staged) = staged.as_str() {
-        serde_json::from_str(staged)?
+    let original = staged.as_str().or_else(|| chunk.get("originalRecords").and_then(Value::as_str));
+    let legacy = original.is_none();
+    let records: Vec<Vec<String>> = if let Some(original) = original.filter(|s| !s.is_empty()) {
+        serde_json::from_str(original)?
     } else {
         serde_json::from_value(staged.clone())?
     };
