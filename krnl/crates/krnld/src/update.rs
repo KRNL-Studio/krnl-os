@@ -681,6 +681,7 @@ async fn check_for_updates(
                 if retries >= schedule.retries {
                     if mode == Mode::Pressed {
                         updates.acknowledge(presses);
+                        updates.hold_runs(false);
                     }
                     retries = 0;
                     retry = None;
@@ -720,6 +721,7 @@ async fn take_as(
     let Some(mut release) = check(source, &running).await? else {
         if *mode == Mode::Pressed {
             updates.acknowledge(seen);
+            updates.hold_runs(false);
         }
         tracing::debug!("krnld {running} is the newest release");
         return Ok(None);
@@ -751,6 +753,9 @@ async fn take_as(
         };
         let latest = updates.presses.load(SeqCst);
         if let Some(held) = candidate {
+            if *mode == Mode::Scheduled && pressed_retry.is_some() && latest == seen {
+                return Ok(None);
+            }
             if latest == seen {
                 break held;
             }
@@ -762,16 +767,10 @@ async fn take_as(
         seen = latest;
         *mode = Mode::Pressed;
         updates.hold_runs(true);
-        match check(source, &release.version).await {
-            Ok(Some(newer)) => match newer.fetch(source).await {
-                Ok(b) => {
-                    tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
-                    (binary, release) = (b, newer);
-                }
-                Err(e) => tracing::warn!("krnld {} could not be fetched: {e:#}", newer.version),
-            },
-            Ok(None) => {}
-            Err(e) => tracing::warn!("krnld could not look for a newer release: {e:#}"),
+        if let Some(newer) = check(source, &release.version).await? {
+            let downloaded = newer.fetch(source).await?;
+            tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
+            (binary, release) = (downloaded, newer);
         }
         tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
     };

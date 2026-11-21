@@ -514,6 +514,51 @@ export async function applyUpdate(_cfg, manifest) {
   }
 });
 
+test.skipIf(process.platform === 'win32')('a failed pressed refresh cannot install the older waiting kit (KOB-483)', async () => {
+  let update = 0;
+  let cancelled = false;
+  const hub = await fakeHub({ owner: true, launchDelay: 1500, cancelled: () => cancelled, update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `let checked = false;
+export async function checkForUpdate() {
+  if (fs.existsSync(KIT_DIR + '/restore')) return { available: true, current: '1', latest: '3', manifest: { version: '3' } };
+  if (checked) throw Error('release refresh unavailable');
+  checked = true;
+  return { available: true, current: '1', latest: '2', manifest: { version: '2' } };
+}
+export async function applyUpdate(_cfg, manifest) {
+  fs.writeFileSync(KIT_DIR + '/applied', manifest.version);
+}`);
+  const first = startKit(copy, { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: '50' }, false);
+  let second: typeof first | undefined;
+  try {
+    await until(() => hub.calls.some((c) => c.args.launch === true));
+    update = 1;
+    await until(() => first.log.includes('kit 2 is available'));
+    update = 2;
+    await until(() => first.log.includes('release refresh unavailable'));
+    cancelled = true;
+    await until(() => reports(hub.calls).length > 0);
+    const request = path.join(copy.dir, 'kit-request');
+    const applied = path.join(copy.dir, 'applied');
+    await new Promise((r) => setTimeout(r, 300));
+    expect(fs.existsSync(applied)).toBe(false);
+    expect(fs.readFileSync(request, 'utf8')).toBe('-2');
+    first.p.kill('SIGKILL');
+    await first.closed;
+    fs.writeFileSync(path.join(copy.dir, 'restore'), '');
+    second = startKit(copy, {}, false);
+    expect(await second.closed, second.log).toBe(75);
+    expect(fs.readFileSync(applied, 'utf8')).toBe('3');
+    expect(fs.readFileSync(request, 'utf8')).toBe('2');
+  } finally {
+    for (const runner of [first, second]) {
+      runner?.p.kill('SIGTERM');
+      await runner?.closed;
+    }
+  }
+});
+
 test.skipIf(process.platform === 'win32')('a restart picks up a durable Update press whose check had not finished (KOB-480)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });

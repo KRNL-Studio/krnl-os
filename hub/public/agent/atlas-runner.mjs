@@ -1485,7 +1485,7 @@ let requestSaveTimer = null;
 /** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
  *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
 async function checkKit(why, mode) {
-  if (!KIT_ON || stopping) return;
+  if (!KIT_ON || stopping || (mode !== 'pressed' && savedRequest < 0)) return;
   if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
   const request = mode === 'pressed' && savedRequest < 0 ? -savedRequest : 0;
@@ -1504,6 +1504,7 @@ async function checkKit(why, mode) {
     pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
   } catch (e) {
     say(`kit update check failed (${e.message}); the current kit stays`);
+    if (request > 0 && savedRequest === -request) pendingKit = null;
     if (apply) retryKit(mode, undefined, request);
   } finally {
     checking = false;
@@ -1534,6 +1535,7 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
   if (!pendingKit || checking || applying || stopping || active.size || starting.size || reporting) return;
+  if (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest)) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;

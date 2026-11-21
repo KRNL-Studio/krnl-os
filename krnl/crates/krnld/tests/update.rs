@@ -655,3 +655,40 @@ async fn becoming_idle_and_receiving_a_second_press_together_applies_the_newer_r
         drop(held);
     }
 }
+
+#[tokio::test]
+async fn a_failed_pressed_refresh_waits_for_retry_instead_of_installing_a_stale_release() {
+    for failed_archive in [false, true] {
+        let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+        let source = server.release("99.1.0", &says("99.1.0"), &key);
+        let m = common::machine();
+        let work = m.daemon.work().unwrap();
+        let updates = Arc::new(update::Updates::new(&m.dir, false));
+        let schedule = update::Schedule { first: 3600..3600, retry_after: Duration::from_millis(600), ..soon() };
+        let keeping = tokio::spawn({
+            let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+            async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+        });
+        assert!(updates.requested(1.0));
+        eventually("the first release waits for idle", || updates.holds_runs()).await;
+        let failed_path = if failed_archive {
+            server.release("99.2.0", &says("99.2.0"), &key);
+            "/krnld-new.tar.gz"
+        } else {
+            "/krnld.json"
+        };
+        server.put(failed_path, b"unavailable".to_vec());
+        let before = server.asked(failed_path);
+        assert!(updates.requested(2.0));
+        eventually("the newer release is requested", || server.asked(failed_path) > before).await;
+        drop(work);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(here.is_old());
+        assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "-2");
+        server.release("99.2.0", &says("99.2.0"), &key);
+        let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+        assert_eq!(version, v("99.2.0"));
+        assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "2");
+        drop(held);
+    }
+}
