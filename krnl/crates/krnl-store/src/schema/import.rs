@@ -98,6 +98,10 @@ create table importedFiles (id text primary key, workspaceId text not null, cont
                 " where (case when json_valid(doc) then json_extract(doc, '$.storageId') end) is not null;\n",
             ),
         },
+        Migration {
+            name: "import/003-kept-work-queue-order",
+            sql: "create index importedRows_work_queue_order on importedRows (tbl, id) where tbl = 'issues.workQueue';",
+        },
     ],
     indexes: &[],
 };

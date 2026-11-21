@@ -1,8 +1,8 @@
-//! Open work queue jobs an import kept aside in `importedRows`, moved back onto their issues. The hosted app
+//! Open work queue snapshots an import kept aside in `importedRows`. The hosted app
 //! has no move-in, so these are the core's own.
 
 use krnl_core::{new_id, Table};
-use krnl_store::rusqlite::params;
+use krnl_store::rusqlite::{self, params};
 use serde_json::{json, Value};
 
 use super::move_in;
@@ -91,9 +91,9 @@ fn listed(w: &World, project: &str) -> Vec<String> {
     list["rows"].as_array().unwrap().iter().map(|row| row["issue"]["_id"].as_str().unwrap().to_owned()).collect()
 }
 
-/// A kept job goes back onto its issue as it was, through the change log, and the work queue lists it.
+/// Hub could have completed the queued attempt after the export was taken.
 #[test]
-fn a_kept_job_moves_onto_its_issue_through_the_change_log() {
+fn a_queued_snapshot_does_not_create_a_second_claimable_job() {
     let w = World::new("work-queue-move-in");
     let queue = project(&w);
     let job = open_job(&w, &queue);
@@ -104,19 +104,19 @@ fn a_kept_job_moves_onto_its_issue_through_the_change_log() {
 
     run(&w, json!({}));
 
-    assert!(still_kept(&w).is_empty());
+    assert_eq!(still_kept(&w), vec![waiting.clone()]);
     assert!(follow_ups(&w).is_empty());
-    assert_eq!(job_of(&w, &waiting), job);
-    assert_eq!(job_ops(&w, &waiting), 1);
-    assert!(listed(&w, &queue).contains(&waiting));
-    // A second run finds nothing to do.
+    assert_eq!(job_of(&w, &waiting), Value::Null);
+    assert_eq!(job_ops(&w, &waiting), 0);
+    assert!(!listed(&w, &queue).contains(&waiting));
+    // Repeated runs leave the snapshot inert.
     run(&w, json!({}));
-    assert_eq!(job_ops(&w, &waiting), 1);
+    assert_eq!(job_ops(&w, &waiting), 0);
 }
 
-/// A job left `working` comes back `working`: nothing starts it again by itself.
+/// A working job stays inert too, so a local recovery cannot reopen a hosted attempt.
 #[test]
-fn a_job_that_was_being_worked_on_comes_back_as_it_was() {
+fn a_snapshot_of_a_working_job_cannot_be_recovered_locally() {
     let w = World::new("work-queue-move-in-working");
     let queue = project(&w);
     let mut job = open_job(&w, &queue);
@@ -127,7 +127,8 @@ fn a_job_that_was_being_worked_on_comes_back_as_it_was() {
     let held = issue(&w, &queue, "Held");
     kept(&w, &held, &json!({ "workQueue": job }).to_string(), &w.ws);
     run(&w, json!({}));
-    assert_eq!(job_of(&w, &held), job);
+    assert_eq!(job_of(&w, &held), Value::Null);
+    assert_eq!(still_kept(&w), vec![held]);
     assert!(follow_ups(&w).is_empty());
 }
 
@@ -180,12 +181,13 @@ fn jobs_that_cannot_move_stay_kept_and_hold_nothing_up() {
         unreadable.clone(),
         no_job.clone(),
         has_own.clone(),
+        moves.clone(),
         foreign_reviewer.clone(),
     ];
     stays.sort_unstable();
     assert_eq!(still_kept(&w), stays);
     assert_eq!(job_of(&w, &has_own), own);
-    assert_eq!(job_of(&w, &moves), job);
+    assert_eq!(job_of(&w, &moves), Value::Null);
     for untouched in [&stamped_other, &unreadable, &no_job, &foreign_reviewer] {
         assert_eq!(job_of(&w, untouched), Value::Null);
     }
@@ -206,4 +208,20 @@ fn a_full_batch_hands_on_to_the_next_run() {
     assert_eq!(next[0]["args"], json!([{ "after": ids[199] }]));
     run(&w, json!({ "after": ids[199] }));
     assert_eq!(follow_ups(&w).len(), 1);
+    w.app
+        .store
+        .read(|r| {
+            let mut stmt = r.conn().prepare(
+                "explain query plan select id, doc, workspaceId from importedRows
+             where tbl = 'issues.workQueue' and id > ?1 order by id limit ?2",
+            )?;
+            let plan = stmt
+                .query_map(params!["", 200], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join("\n");
+            assert!(plan.contains("USING INDEX importedRows_work_queue_order"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            Ok(())
+        })
+        .unwrap();
 }
