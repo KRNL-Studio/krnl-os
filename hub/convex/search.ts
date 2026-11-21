@@ -4,6 +4,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, atLeast, folderPath, memberOf } from './lib/access';
 import { plain } from './lib/mentions';
 import { takeVisible } from './lib/scan';
+import { boardSearchRows } from '../server/engine/runtime';
 
 const hit = v.object({
   kind: v.union(v.literal('issue'), v.literal('doc'), v.literal('message'), v.literal('board'), v.literal('folder'), v.literal('row')),
@@ -73,7 +74,7 @@ export const all = query({
 
     // Boards have no text index: at most 2000 active ones are read.
     const boards = await takeVisible(
-      ctx.db.query('boards').withIndex('by_workspaceId', (q2) => q2.eq('workspaceId', workspaceId)).filter((q2) => q2.eq(q2.field('archived'), false)),
+      boardSearchRows(workspaceId),
       5,
       async (b) => b.name.toLowerCase().includes(lower) && atLeast((await perms(b)).boards, 'view'),
       2000,

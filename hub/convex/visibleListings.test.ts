@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
+import { ddlStatements } from '../server/engine/sql';
 
 /* Listings keep the first rows a person can see. Here Sam is shut out of the Admin folder, which
    holds more rows than any one listing returns, all filed after (or ranked above) the one Sam can see. */
@@ -24,10 +25,15 @@ test('boards in a folder I cannot open do not hide the board list or board searc
   const { t, sam, ws, projectId, admin, by } = await world();
   await t.run(async (ctx: any) => {
     for (let i = 1; i <= 500; i++) await ctx.db.insert('boards', { ...by, projectId, folderId: admin, name: `Plan ${i}`, theme: 'light', board: '{}', snapshotAt: 0, archived: false });
+    await ctx.db.insert('boards', { ...by, projectId, name: 'Plan archive', theme: 'light', board: '{}', snapshotAt: 0, archived: true });
     await ctx.db.insert('boards', { ...by, projectId, name: 'Plan for everyone', theme: 'light', board: '{}', snapshotAt: 0, archived: false });
   });
   expect((await sam.query(api.boards.list, { workspaceId: ws, projectId }))!.boards.map((b) => b.name)).toEqual(['Plan for everyone']);
   expect((await sam.query(api.search.all, { workspaceId: ws, q: 'plan' })).filter((h) => h.kind === 'board').map((h) => h.title)).toEqual(['Plan for everyone']);
+});
+
+test('board search can seek to the active boards of one workspace in creation order', () => {
+  expect(ddlStatements().some((ddl) => /create index.*boards_by_workspaceid_and_archived.*workspaceId.*archived.*creation_time, id/i.test(ddl))).toBe(true);
 });
 
 test('the newest 1000 pages in a folder I cannot open do not hide an older page I can', async () => {

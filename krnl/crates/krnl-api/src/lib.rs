@@ -655,6 +655,7 @@ mod tests {
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
+    functions::database_move_in::finish_before_serving(&app)?;
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
         (out[9..12].parse().unwrap(), body)
     }

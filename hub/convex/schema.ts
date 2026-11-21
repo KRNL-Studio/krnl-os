@@ -1262,7 +1262,7 @@ export default defineSchema({
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived'])
-    .index('by_folderId', ['folderId']),
+    .index('by_folderId', ['folderId']).index('by_workspaceId_and_archived', ['workspaceId', 'archived']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),

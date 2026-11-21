@@ -181,10 +181,12 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let before = Visible::from_rows(std::mem::take(&mut out)).flatten();
 
     // TS: hub/convex/search.ts:77. Only active boards count towards the scan budget.
-    let range = Index::get(Table::Boards, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
+    let range = Index::get(Table::Boards, "by_workspaceId_and_archived")?
+        .eq("workspaceId", workspace_id.as_str())
+        .eq("archived", false);
     let mut active = 0;
     let boards =
-        r.walk(&range, Order::Asc, None)?.filter(|b| b.get("archived") == Some(&Value::Bool(false))).take_while(|_| {
+        r.walk_projected(&range, Order::Asc, &["workspaceId", "projectId", "folderId", "name"])?.take_while(|_| {
             active += 1;
             active <= 2000
         });

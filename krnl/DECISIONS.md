@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: kept database rows move in before desktop search opens (KOB-500)
+
+The hosted app searches database rows directly. The core can open a store from a version that
+kept database rows aside during import. Finish moving those rows into their live tables before
+serving requests so the first search can find them under the same database permissions.
+
 ## 21 Nov 2026: board JSON keeps the core's number and text limits (m-js-values)
 
 Keep the current desktop behaviour for v0.1.0. Revisit an individual case when a supported

@@ -28,6 +28,7 @@ import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { currentRequestId } from '../requestLog';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -292,6 +293,24 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
     if (!scopes.length) addTo(e.writes, 'global', t.key);
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
+  }
+}
+
+/** Active board metadata for command-menu search. The caller checks workspace and folder access. */
+export async function* boardSearchRows(workspaceId: Id<'workspaces'>) {
+  const e = current();
+  if (e.component) throw new Error('Board search belongs to the app');
+  await noteRangeRead(e, tableFor('', 'boards'), new Map([['workspaceId', workspaceId]]), []);
+  type Row = Pick<Doc<'boards'>, '_id' | '_creationTime' | 'name' | 'projectId' | 'folderId'>;
+  let last: Row | undefined;
+  for (;;) {
+    const p = new Params();
+    const workspace = compare(p, 'workspaceId', '=', workspaceId);
+    const after = last ? `and (creation_time, id) > (${p.add(last._creationTime)}::float8, ${p.add(last._id)}::text)` : '';
+    const rows = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc->>'name' as name, doc->>'projectId' as "projectId", doc->>'folderId' as "folderId" from ${D()} where tbl = 'boards' and ${workspace} and doc->'archived' = 'false'::jsonb ${after} order by creation_time, id limit 64`, p.values as never[]) as unknown as Row[];
+    for (const row of rows) yield { ...row, projectId: row.projectId ?? undefined, folderId: row.folderId ?? undefined };
+    if (rows.length < 64) return;
+    last = rows[rows.length - 1];
   }
 }
 

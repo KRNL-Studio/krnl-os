@@ -296,6 +296,7 @@ pub(crate) struct IndexScan<'r, 'c> {
     table: Table,
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
+    body: String,
     bounds: Vec<(String, Vec<Sql>)>,
     /// The key columns after the equal fields, then created and id: what the walk orders by.
     sort: Vec<String>,
@@ -316,7 +317,8 @@ impl IndexScan<'_, '_> {
             .as_ref()
             .map(|keys| (format!("({}) {cmp} ({})", self.sort.join(", "), marks(keys.len())), keys.clone()));
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
-        let mut sql = format!("select id, created, doc, {} from {} where 1", self.sort.join(", "), self.table.name());
+        let mut sql =
+            format!("select id, created, {}, {} from {} where 1", self.body, self.sort.join(", "), self.table.name());
         for (term, _) in &terms {
             sql += " and ";
             sql += term;
@@ -388,7 +390,8 @@ impl<'c> Read<'c> {
         let eq: Vec<(String, Value)> =
             index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, index.table, &eq)?;
-        let scan = self.index_scan(range, &eq, order, after)?;
+        let mut scan = self.index_scan(range, &eq, order, after)?;
+        scan.body = body;
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
 
@@ -400,6 +403,26 @@ impl<'c> Read<'c> {
         after: Option<&Cursor>,
     ) -> Result<IndexScan<'r, 'c>> {
         let index = range.index;
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, "doc".into())
+    }
+
+    /// Walk a scoped range without transferring fields the caller does not read.
+    pub fn walk_projected<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, None, crate::docs::projection(fields))
+    }
+
+    fn walk_body<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+        body: String,
         let rest = &index.fields[eq.len()..];
         let mut sort: Vec<String> = rest.iter().flat_map(|f| columns(f)).collect();
         sort.push("created".into());
@@ -440,6 +463,7 @@ impl<'c> Read<'c> {
             bounds,
             sort,
             order,
+            body: "doc".into(),
             after,
             batch: Vec::new().into_iter(),
             done: false,

@@ -19,6 +19,8 @@ function writing() {
     m('docs:create', (s) => ({ workspaceId: s.ws, projectId: s.project, title: 'Zephyrine handbook' }), 'zHandbook'),
     m('docs:create', (s) => ({ workspaceId: s.ws, title: 'Zephyrine loose page' })),
     m('boards:create', (s) => ({ workspaceId: s.ws, projectId: s.project, name: 'Zephyrine board' }), 'zBoard'),
+    m('boards:create', (s) => ({ workspaceId: s.ws, name: 'Zephyrine archived board' }), 'zOldBoard'),
+    m('boards:update', (s) => ({ boardId: s.zOldBoard, archived: true })),
     m('databases:create', (s) => ({ workspaceId: s.ws, projectId: s.project, name: 'Search leads', properties: [{ id: 'title', name: 'Name', type: 'title' }] }), 'zDatabase'),
     m('databases:rowsAdd', (s) => ({ databaseId: s.zDatabase, batchId: 'search-row', rows: [{ title: 'Zephyrine lead' }] }), 'zRow', (v) => v.ids[0]),
     m('databaseTemplates:save', (s) => ({ databaseId: s.zDatabase, name: 'Zephyrine intake template', values: {} }), 'zTemplate'),

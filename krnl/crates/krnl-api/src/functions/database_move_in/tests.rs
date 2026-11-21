@@ -58,8 +58,8 @@ fn logged(w: &World, id: &str) -> i64 {
 
 /// KOB-426: a database, its view, rows, relation edge, history and comment move in with the ids and
 /// creation times they came with, through the change log, and the database reads as any other.
-#[test]
-fn kept_database_rows_move_into_their_tables_through_the_change_log() {
+#[tokio::test]
+async fn kept_database_rows_move_into_their_tables_through_the_change_log_before_serving() {
     let w = World::new("database-move-in");
     let (db, view, edge) =
         (new_id(Table::Databases), new_id(Table::DatabaseViews), new_id(Table::DatabaseRelationEdges));
@@ -135,7 +135,10 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     let template = format!("j{}", &new_id(Table::Users)[1..]);
     kept(&w, "databaseTemplates", &template, 1793927225008.0, json!({ "workspaceId": w.ws, "databaseId": db }));
 
-    run(&w, json!({}));
+    let listener = crate::bind(0).await.unwrap();
+    let (_, server) = crate::serve_on(w.app.clone(), listener).unwrap();
+    // The background scheduler has not had a turn yet.
+    server.abort();
 
     assert_eq!(still_kept(&w), [format!("databaseRows {stray}"), format!("databaseTemplates {template}")]);
     assert!(follow_ups(&w).is_empty());

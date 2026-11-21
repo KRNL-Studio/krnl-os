@@ -45,6 +45,12 @@ pub(crate) fn field(name: &str) -> String {
     format!("doc ->> '$.{name}'")
 }
 
+/// A JSON document with only the named fields. IDs and creation times are separate columns.
+pub(crate) fn projection(fields: &[&str]) -> String {
+    let keys = fields.iter().map(|key| format!("'{}'", key.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    format!("(select json_group_object(key, doc -> fullkey) from json_each(doc) where key in ({keys}))")
+}
+
 fn to_sql(v: &Value) -> Sql {
     match v {
         Value::Null => Sql::Null,

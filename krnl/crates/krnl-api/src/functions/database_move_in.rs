@@ -58,6 +58,22 @@ const BATCH: usize = 200;
 /// rows wait with a database that cannot move.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    if let Some(id) = move_batch(w, after)? {
+        crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
+    }
+    Ok(Value::Null)
+}
+
+/// An upgraded store's kept rows must be searchable when the HTTP listener starts serving.
+pub(crate) fn finish_before_serving(app: &App) -> anyhow::Result<()> {
+    let mut after = String::new();
+    while let Some(next) = app.store.write(|w| move_batch(w, &after).map_err(anyhow::Error::from))? {
+        after = next;
+    }
+    Ok(())
+}
+
+fn move_batch(w: &Write, after: &str) -> AppResult<Option<String>> {
     let databases = kept(
         w,
         "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id",
@@ -120,8 +136,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             }
         }
         if looked >= BATCH {
-            crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
-            return Ok(Value::Null);
+            return Ok(Some(id));
         }
     }
     kept_forms(w)?;
@@ -141,7 +156,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, TIME_REFRESH])
             .map_err(anyhow::Error::from)?;
     }
-    Ok(Value::Null)
+    Ok(None)
 }
 
 /// Whether a kept row has lost its workspace or project to a purge. An earlier import may have kept a row
