@@ -18,6 +18,7 @@
 //! move in with it, and so do forms kept before the core had their table, whose database moved in before
 //! them (`kept_forms`).
 
+use krnl_core::sync_types::ImportOrigin;
 use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
 use krnl_store::{Doc, Write};
@@ -112,13 +113,15 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
                 if table == Table::DatabaseForms && !own_actor(w, &row, &doc)? {
                     continue;
                 }
-                if move_one(w, table, &row, created, &doc)? {
+                let projected_edge = table == Table::DatabaseRelationEdges && kept_origin(w, table, &row)?.is_some();
+                if projected_edge || move_one(w, table, &row, created, &doc)? {
                     w.conn()
                         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
                         .map_err(anyhow::Error::from)?;
                 }
             }
         }
+        rebuild_kept_edges(w, &id)?;
         if looked >= BATCH {
             crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
             return Ok(Value::Null);
@@ -131,6 +134,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         // A round that cannot start (a formula that does not read) holds up no other.
         match w.get(Table::Databases, &id)? {
             Some(database) => {
+                rebuild_kept_edges(w, &id)?;
                 if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
                     tracing::warn!(id, ?error, "Could not start a moved database's clock round");
                 }
@@ -282,6 +286,59 @@ fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64
     Ok(rows.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
 }
 
+fn rebuild_kept_edges(w: &Write, database_id: &str) -> AppResult<()> {
+    if kept_origin(w, Table::Databases, database_id)?.is_none() {
+        return Ok(());
+    }
+    let rows = {
+        let mut stmt = w
+            .conn()
+            .prepare_cached("select id from databaseRows where ix_databaseId_t = 4 and ix_databaseId_v = ?1")
+            .map_err(anyhow::Error::from)?;
+        let ids = stmt.query_map([database_id], |r| r.get(0)).map_err(anyhow::Error::from)?;
+        ids.collect::<Result<Vec<String>, _>>().map_err(anyhow::Error::from)?
+    };
+    super::database_relations::rebuild_relation_edges(w, &rows)?;
+    // The standalone importer keeps its legacy edge row IDs, but the native
+    // relation index now owns their materialized state.
+    w.conn()
+        .execute(
+            "delete from ops where tbl = ?1 and id in (
+            select id from databaseRelationEdges where doc ->> '$.databaseId' = ?2
+            union select id from ops where tbl = ?1 and field = 'databaseId' and value = json_quote(?2)
+         )",
+            params![Table::DatabaseRelationEdges.number(), database_id],
+        )
+        .map_err(anyhow::Error::from)?;
+    w.conn().execute(
+        "delete from importedRows where tbl = 'databaseRelationEdges' and json_valid(doc)
+         and doc ->> '$.databaseId' = ?1 and id in (select id from sync_import_rows_v2 where tbl = 'databaseRelationEdges')",
+        [database_id],
+    ).map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+/// Read the immutable provenance committed with the archive. Older kept rows have
+/// no verified stamp and can still move in on a standalone profile.
+fn kept_origin(w: &Write, table: Table, id: &str) -> AppResult<Option<ImportOrigin>> {
+    use krnl_store::rusqlite::OptionalExtension as _;
+    let conn = w.conn();
+    let recorded: bool = conn
+        .query_row("select exists(select 1 from sqlite_schema where name = 'sync_import_rows_v2')", [], |row| {
+            row.get(0)
+        })
+        .map_err(anyhow::Error::from)?;
+    if !recorded {
+        return Ok(None);
+    }
+    Ok(conn.query_row(
+        "select a.digest, a.plan from sync_import_rows_v2 i join sync_import_archives_v2 a on a.workspace = i.workspace
+         where i.tbl = ?1 and i.id = ?2",
+        (table.name(), id),
+        |row| Ok(ImportOrigin { archive_sha256: row.get(0)?, importer_plan: row.get(1)? }),
+    ).optional().map_err(anyhow::Error::from)?)
+}
+
 /// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
 /// already. An edge moves in only while its row's cell still names the row it points at, as an edge is
 /// kept only for a cell that does; one that does not is stale, and goes.
@@ -291,6 +348,17 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         return Ok(false);
     }
     if w.moved_in_already(id)? {
+        if w.sync_capture_device_v2()?.is_some() {
+            if let Some(origin) = kept_origin(w, table, id)? {
+                use krnl_core::sync_types::{RowOrigin, TypedRowId};
+                use krnl_store::sync_rebuild::SyncRowStateV2;
+                let expected = RowOrigin::Imported(origin);
+                let row = TypedRowId::new(table, id.to_owned())?;
+                // A different or quarantined incarnation never consumes the verified archive copy.
+                return Ok(matches!(w.sync_row_state_v2(&row)?,
+                    SyncRowStateV2::Live(origin) | SyncRowStateV2::Tombstoned(origin) if origin == expected));
+            }
+        }
         return Ok(true);
     }
     let Ok(mut fields) = serde_json::from_str::<Doc>(doc) else {
@@ -314,8 +382,13 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
 /// Moves a row and logs it together, leaving its kept copy for the caller to settle.
 pub(super) fn insert_kept(w: &Write, table: Table, id: &str, created: f64, fields: Doc) -> AppResult<bool> {
     let conn = w.conn();
+    let origin = kept_origin(w, table, id)?;
     conn.execute_batch("savepoint insert_kept").map_err(anyhow::Error::from)?;
-    if let Err(error) = w.insert_moved(table, id, created, fields) {
+    let inserted = match origin {
+        Some(origin) => w.insert_moved_database_with_origin(table, id, created, fields, origin),
+        None => w.insert_moved(table, id, created, fields),
+    };
+    if let Err(error) = inserted {
         conn.execute_batch("rollback to insert_kept; release insert_kept").map_err(anyhow::Error::from)?;
         tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
         return Ok(false);
@@ -344,3 +417,82 @@ fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<bool> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn a_verified_kept_row_uses_the_same_baseline_when_a_remote_clear_arrives_first() {
+    use crate::functions::{fields, world::World};
+    use krnl_core::new_id;
+    use krnl_core::sync_types::{BatchProvenance, Change, Feature, Field, Place, Scope, TypedRowId, WriteKind};
+
+    let a = World::new("sync-move-in-before");
+    let b = World::new("sync-move-in-after");
+    let id = new_id(Table::DatabaseRows);
+    for (n, world) in [(1, &a), (2, &b)] {
+        world
+            .app
+            .store
+            .write(|w| {
+                w.enable_sync_capture_v2([n; 32])?;
+                w.conn().execute_batch(
+                    "create table sync_import_archives_v2 (workspace text, digest blob, plan integer);
+                 create table sync_import_rows_v2 (tbl text, id text, workspace text);",
+                )?;
+                w.conn()
+                    .execute("insert into sync_import_archives_v2 values ('archive', ?1, 1)", [[8u8; 32].as_slice()])?;
+                w.conn().execute("insert into sync_import_rows_v2 values ('databaseRows', ?1, 'archive')", [&id])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let promote = |world: &World| {
+        world
+            .app
+            .store
+            .write(|w| {
+                assert!(insert_kept(
+                    w,
+                    Table::DatabaseRows,
+                    &id,
+                    7.0,
+                    fields(json!({"values":{"clear":"original","keep":1}}))
+                )?);
+                Ok(())
+            })
+            .unwrap();
+    };
+    promote(&a);
+    let baseline = a.app.store.read(|r| r.sync_outbox_v2(0, 1)).unwrap();
+    let baseline = &baseline.values().next().unwrap()[0].mutation;
+    assert!(baseline.operations.iter().all(|op| op.kind == WriteKind::Baseline));
+    a.app.store.write(|w| w.patch(Table::DatabaseRows, &id, fields(json!({"values":{"keep":1,"user":2}})))).unwrap();
+    let change = a.app.store.read(|r| r.sync_outbox_v2(1, 1)).unwrap();
+    let change = &change.values().next().unwrap()[0].mutation;
+    assert!(change.operations.iter().any(|op| op.change == Change::Clear { field: Field::Cell("clear".into()) }));
+    // Keep the incoming edit pending until this profile promotes its verified archive copy.
+    let scope = Scope {
+        workspace: TypedRowId::new(Table::Workspaces, a.ws.clone()).unwrap(),
+        place: Place::Workspace,
+        feature: Feature::Docs,
+        epoch: 1,
+    };
+    b.app
+        .store
+        .write(|w| {
+            w.apply_batch_v2(
+                &BatchProvenance { scope, author: [1; 32], sequence: 1, batch_hash: [3; 32] },
+                std::slice::from_ref(change),
+            )
+        })
+        .unwrap();
+    promote(&b);
+    let peer = b.app.store.read(|r| r.sync_outbox_v2(0, 1)).unwrap();
+    let peer = &peer.values().next().unwrap()[0].mutation;
+    assert_eq!(peer.operations, baseline.operations);
+    a.app.store.write(|w| w.apply_v2(peer)).unwrap();
+    let read = |world: &World| {
+        world.app.store.read(|r| Ok(r.get(Table::DatabaseRows, &id)?.unwrap()["values"].clone())).unwrap()
+    };
+    assert_eq!(read(&a), json!({"keep":1,"user":2}));
+    assert_eq!(read(&b), read(&a));
+}

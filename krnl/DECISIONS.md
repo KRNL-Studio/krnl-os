@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native database relation edges are local projections
+
+Decided for KOB-423 and KOB-509. Native edges have a unique
+`(sourceId, propertyId, targetId)` tuple. The upgrade collapses duplicate tuples and
+removes legacy edge operations. New projections reconstruct the index from merged
+relation cells with tracked, local writes. The accepted relation edit retains its paired
+cell operations. A missing target's typed ID can still identify rows that need repair
+when the target arrives.
+
+Verified kept rows promote with their archive origin and the fixed baseline clock.
+The local index replaces their retained edge set. Standalone databases with older kept
+rows can still use the original move-in path.
+
 ## 21 Nov 2026: verified native imports record archive and row origins
 
 Decided for KOB-398, KOB-399, KOB-435, KOB-509 and KOB-510. A native import records the
