@@ -1510,7 +1510,10 @@ async function loop() {
       await cycle();
       backoff = 0;
     } catch (e) {
-      if (e.status === 401) die('the key was rejected; make a new one in Settings → Agents');
+      if (e.status === 401) {
+        say('the key was rejected. Make a new one in Settings → Agents');
+        return shutdown('Key rejected', 1);
+      }
       backoff = Math.min(backoff ? backoff * 2 : 5000, 60_000);
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
@@ -1547,14 +1550,14 @@ async function loop() {
   }
 }
 
-async function shutdown(signal) {
+async function shutdown(signal, exit = 0) {
   if (stopping) return;
   stopping = true;
   say(`${signal}: stopping ${active.size} run(s)`);
   for (const e of active.values()) terminate(e, 'stopped');
   const deadline = Date.now() + 2 * KILL_GRACE_MS + 5000;
   while ((active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
-  process.exit(0);
+  process.exit(exit);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));

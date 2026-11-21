@@ -556,7 +556,12 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let device = Device::new(&hub.url, 1);
     let first = Hub::new(load_config(&device.config).unwrap()).unwrap();
     let run: Run = serde_json::from_value(json!({ "id": "r/1", "agent": "my-tool@dev", "prompt": "p" })).unwrap();
-    let claim = Claim { won: true, release: Some("release-secret".into()), ..Claim::default() };
+    let claim = Claim {
+        won: true,
+        release: Some("release-secret".into()),
+        nonce: Some("original-attempt".into()),
+        ..Claim::default()
+    };
     let report = Report { status: "failed".into(), tail: "[atlas-runner] runner stopped".into(), ..Report::default() };
     let sending = tokio::time::timeout(Duration::from_millis(500), first.final_report(&run, &claim, report, true));
     assert!(sending.await.is_err(), "the hub is down, so the report is still being sent");
@@ -573,6 +578,9 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     std::fs::write(reports.join("r3.json"), bad.to_string()).unwrap();
     let other = json!({ "url": "https://elsewhere.example", "device": "dev", "id": "r2", "report": { "status": "done", "tail": "" } });
     std::fs::write(reports.join("r2.json"), other.to_string()).unwrap();
+    // A report from an older runner, kept before a device key was rotated, cannot name its attempt.
+    let legacy = json!({ "url": hub.url, "device": "dev", "id": "r4", "report": { "status": "done", "tail": "" } });
+    std::fs::write(reports.join("r4.json"), legacy.to_string()).unwrap();
 
     up.store(true, Ordering::SeqCst);
     let runner = device.runner_once(Arc::new(Unported), true);
@@ -581,13 +589,14 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     assert_eq!(sent.len(), 2);
     assert_eq!(
         sent[1],
-        json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped", "release": "release-secret" })
+        json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped",
+            "release": "release-secret", "nonce": "original-attempt" })
     );
     // Sent before the runner asks for runs: an old report never ends a new attempt of its run.
     let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
     assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
-    for left in ["notes.json", "r2.json", "r3.json"] {
+    for left in ["notes.json", "r2.json", "r3.json", "r4.json"] {
         assert!(reports.join(left).exists(), "{left}");
     }
     // Nothing is sent twice by a runner after that.

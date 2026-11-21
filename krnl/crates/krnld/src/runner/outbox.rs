@@ -132,6 +132,12 @@ impl Runner {
                     continue;
                 }
             };
+            // The backend ties this nonce to the claiming device and the current attempt.
+            // An older report without it could address a different claim after key rotation.
+            if kept.report.get("nonce").and_then(Value::as_str).is_none_or(str::is_empty) {
+                tracing::info!("run {}'s unsent report has no claim nonce; leaving it", kept.id);
+                continue;
+            }
             tracing::info!("sending run {}'s last report, left unsent when the runner last stopped", kept.id);
             let send = self.hub.send_report(&kept.id, &kept.report);
             tokio::pin!(send);

@@ -52,6 +52,7 @@ type FakeHubOptions = {
   dropClaims?: number;
   dropReports?: number;
   loseLaunch?: boolean;
+  rejectKey?: () => boolean;
   onClaim?: (call: Call) => void;
 };
 
@@ -60,7 +61,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -71,6 +72,12 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
       const b = JSON.parse(body || '{}') as { agent?: string; action: string; args?: Record<string, unknown> };
       const call = { auth: req.headers.authorization ?? '', agent: b.agent, action: b.action, args: b.args ?? {}, at: Date.now() };
       calls.push(call);
+      if (rejectKey()) {
+        res.statusCode = 401;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ error: { message: 'Bad key' } }));
+        return;
+      }
       let result: unknown = {};
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
@@ -331,6 +338,25 @@ test.skipIf(process.platform === 'win32')('a final report lost when the runner s
   expect(await second.closed, second.log).toBe(0);
   expect(reports(hub.calls).map((c) => c.args)).toEqual([reports(hub.calls)[0].args, reports(hub.calls)[0].args]);
   expect(fs.readFileSync(path.join(first.dir, 'starts'), 'utf8')).toBe('start');
+});
+
+test.skipIf(process.platform === 'win32')('a rejected key stops the active child and keeps its final report (KOB-434)', async () => {
+  let rejected = false;
+  const hub = await fakeHub({ owner: true, rejectKey: () => rejected });
+  const run = startRunner(hub.url, (dir) => `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(path.join(dir, 'agent.pid'))}, String(process.pid));
+setTimeout(() => {}, 60000);`, { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_POLL_MS: '75' }, false);
+  await until(() => fs.existsSync(path.join(run.dir, 'agent.pid')));
+  const pid = pidOf(run.dir, 'agent.pid');
+  rejected = true;
+  expect(await run.closed, run.log).toBe(1);
+  expect(alive(pid)).toBe(false);
+  expect(run.log).toContain('the key was rejected');
+  const file = path.join(run.dir, '.agent.json.krnld', 'reports', `${hub.id}.json`);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  expect(saved).toMatchObject({ id: hub.id, report: {
+    status: 'failed', nonce: hub.calls.find((c) => c.action === 'run_claim')!.args.nonce,
+  } });
 });
 
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {
