@@ -149,7 +149,7 @@ pub(crate) struct RowSelector<'a> {
     pub with_archived: bool,
 }
 
-/// A database's live rows, by id or by the value of a key property. TS: runtime.ts:480 databaseRowsFor
+/// A database's live rows, by id or by the value of a key property. TS: runtime.ts:479 databaseRowsFor
 pub(crate) fn database_rows_for(
     r: &krnl_store::Read,
     database_id: &str,
@@ -173,6 +173,7 @@ pub(crate) fn database_rows_for(
     };
     let live = |row: &Value| selector.with_archived || field(row, "archived") == &Value::Bool(false);
     let rows = match by {
+        // TS: hub/server/engine/runtime.ts:490. ID lookups return creation time, then ID order.
         By::Ids(ids) => r
             .get_by_ids(Table::DatabaseRows, ids, ("databaseId", database_id))?
             .into_iter()
@@ -500,6 +501,57 @@ mod tests {
     fn sorted(mut ids: Vec<String>) -> Vec<String> {
         ids.sort();
         ids
+    }
+
+    // TS: hub/server/engine/readwrite.test.ts:150. Also count SQLite VM work so the old walk fails.
+    #[test]
+    fn id_lookup_keeps_creation_order_without_walking_the_database() {
+        use krnl_store::rusqlite::ffi::sqlite3_progress_handler;
+        use std::cell::Cell;
+        use std::ffi::{c_int, c_void};
+
+        thread_local! { static HUNDREDS_OF_STEPS: Cell<u32> = const { Cell::new(0) }; }
+        unsafe extern "C" fn count_steps(_: *mut c_void) -> c_int {
+            HUNDREDS_OF_STEPS.with(|count| count.set(count.get() + 1));
+            0
+        }
+
+        let x = fixture("row-id-lookup-work");
+        x.store
+            .write(|w| {
+                w.conn().execute(
+                    "insert into databaseRows (id, created, doc) values
+                     ('lookup_a', 2, ?1), ('lookup_c', 1, ?1), ('lookup_b', 1, ?1)",
+                    [json!({"databaseId": x.database, "archived": false}).to_string()],
+                )?;
+                w.conn().execute(
+                    "with recursive filler(n) as (select 1 union all select n + 1 from filler where n < 10000)
+                     insert into databaseRows (id, created, doc)
+                     select 'filler_' || n, n + 2, json_object('databaseId', ?1, 'archived', json('false')) from filler",
+                    [&x.database],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ids = [json!("lookup_c"), json!("lookup_a"), json!("lookup_b")];
+        let selector = RowSelector { row_ids: Some(&ids), key_property: None, key_values: None, with_archived: false };
+        let rows = x
+            .store
+            .read(|r| {
+                HUNDREDS_OF_STEPS.set(0);
+                // The connection is held for this read, and the callback uses only thread-local state.
+                let conn = unsafe { r.conn().handle() };
+                unsafe { sqlite3_progress_handler(conn, 100, Some(count_steps), std::ptr::null_mut()) };
+                let rows = database_rows_for(r, &x.database, &json!([]), &selector);
+                unsafe { sqlite3_progress_handler(conn, 0, None, std::ptr::null_mut()) };
+                Ok(rows?)
+            })
+            .unwrap();
+        let returned: Vec<_> = rows.iter().map(|row| string(&row["_id"])).collect();
+        assert_eq!(returned, ["lookup_b", "lookup_c", "lookup_a"]);
+        let steps = HUNDREDS_OF_STEPS.get() * 100;
+        assert!(steps < 1_000, "looking up three IDs took at least {steps} SQLite VM steps");
     }
 
     #[test]

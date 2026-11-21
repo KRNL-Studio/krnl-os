@@ -17,6 +17,7 @@ import {
   cleanupWriteReceipts,
   configure,
   copyStoredFile,
+  databaseRowsFor,
   newRoot,
   pathOf,
   purgeJobs,
@@ -27,6 +28,7 @@ import {
   runInlineMutation,
   runMutation,
   runQuery,
+  runStorageMutation,
   type Identity,
 } from './runtime';
 import { ddl } from './sql';
@@ -143,6 +145,24 @@ test('a mutation that calls another mutation commits too', async () => {
     ctx.runMutation(api.projects.create, { workspaceId, name: 'Inner' }),
   );
   expect(await other.unsafe(`select 1 from ${schema}.documents where id = $1`, [project])).toHaveLength(1);
+});
+
+test('database row IDs are looked up in creation order with ties broken by ID', async () => {
+  const databaseId = 'row-lookup-test';
+  await other.unsafe(
+    `insert into ${schema}.documents (id, tbl, creation_time, doc) values
+      ('lookup_a', 'databaseRows', 2, $1::text::jsonb),
+      ('lookup_c', 'databaseRows', 1, $1::text::jsonb),
+      ('lookup_b', 'databaseRows', 1, $1::text::jsonb)`,
+    [JSON.stringify({ databaseId, archived: false })],
+  );
+  const ids = await runStorageMutation(newRoot(null), async (_ctx, tx) => {
+    // With a sequential scan the old lookup returns physical insertion order.
+    await tx.unsafe('set local enable_indexscan = off; set local enable_bitmapscan = off');
+    const rows = await databaseRowsFor(databaseId, [], { rowIds: ['lookup_c', 'lookup_a', 'lookup_b'] });
+    return rows.map((row) => row._id);
+  });
+  expect(ids).toEqual(['lookup_b', 'lookup_c', 'lookup_a']);
 });
 
 test('work scheduled from an action is stored, claimed and run', async () => {
