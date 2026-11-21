@@ -699,7 +699,7 @@ export async function clearGrants(ctx: MutationCtx, memberId: Id<'members'>) {
 
 // A runner sees up to 200 named agents for each configured host, in both poll and watch.
 export function namedRunnerAgents(ctx: Ctx, key: Doc<'apiKeys'>, host: Doc<'members'>) {
-  return keyAgents(ctx, key._id, host.workspaceId)
-    .filter((q) => q.and(q.eq(q.field('agent.hostId'), host._id), q.eq(q.field('archivedAt'), undefined)))
+  return ctx.db.query('members').withIndex('by_workspaceId_and_agentKeyId_and_hostId', (q) => q.eq('workspaceId', host.workspaceId).eq('agent.keyId', key._id).eq('agent.hostId', host._id))
+    .filter((q) => q.and(q.neq(q.field('removed'), true), q.eq(q.field('archivedAt'), undefined)))
     .take(200);
 }

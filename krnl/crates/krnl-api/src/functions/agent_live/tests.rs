@@ -504,3 +504,87 @@ fn the_runner_watch_and_poll_take_named_agents_per_configured_host() {
     assert_eq!(ids(&watched["queued"]), included);
     assert_eq!(ids(&poll(&names)["runs"]), included);
 }
+
+// TS: hub/convex/kit.test.ts:97
+#[test]
+fn watching_configured_hosts_examines_only_indexed_member_ranges() {
+    use krnl_store::rusqlite::ffi;
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_void};
+
+    unsafe extern "C" fn step(data: *mut c_void) -> c_int {
+        // SAFETY: the handler is unregistered before its stack Cell goes away.
+        let steps = unsafe { &*data.cast::<Cell<usize>>() };
+        steps.set(steps.get() + 1);
+        0
+    }
+
+    struct ResetProgress(*mut ffi::sqlite3);
+    impl Drop for ResetProgress {
+        fn drop(&mut self) {
+            // SAFETY: the read keeps this connection open through the measurement.
+            unsafe { ffi::sqlite3_progress_handler(self.0, 0, None, std::ptr::null_mut()) };
+        }
+    }
+
+    let w = World::new("watch-indexed-hosts");
+    let s = w.studio("KRNL");
+    let (key, hash) = w.key(&s, "Watch device");
+    let token = w.raw_key("Watch device");
+    w.ok(&hash, "runner@watch", "checkin", json!({}));
+    let host = w.member(&s, "runner@watch");
+    let named = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "agent", "name": "Named", "agent": { "keyId": key, "hostId": host } }),
+    );
+    let id = w.put(
+        Table::Runs,
+        json!({ "workspaceId": s.ws, "status": "queued", "agentId": named, "expiresAt": now_ms() + 60_000.0 }),
+    );
+    let args = json!({ "token": token, "agent": "runner@watch", "agents": ["runner@watch", "unregistered@watch"], "device": "watch" });
+    let cost = || {
+        w.app
+            .store
+            .read(|r| {
+                let steps = Cell::new(0usize);
+                let conn = r.conn();
+                // SAFETY: r owns the connection for this read and steps outlives the callback.
+                let handle = unsafe { conn.handle() };
+                let progress = ResetProgress(handle);
+                // SAFETY: progress is dropped before steps, even if the query unwinds.
+                unsafe {
+                    ffi::sqlite3_progress_handler(
+                        handle,
+                        1,
+                        Some(step),
+                        (&steps as *const Cell<usize>).cast_mut().cast(),
+                    )
+                };
+                let ctx = Ctx::new(&w.app, &w.app.identity);
+                let reply = super::runner_watch(&ctx, r, args.clone());
+                drop(progress);
+                let answer = reply?.into_inner();
+                assert_eq!(answer["queued"][0]["id"], id);
+                Ok(steps.get())
+            })
+            .unwrap()
+    };
+    let only_hosts = cost();
+    w.app
+        .store
+        .write(|write| {
+            for i in 0..2000 {
+                write.insert(
+                    Table::Members,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "kind": "agent", "name": format!("Unrelated {i}"),
+                        "agent": { "keyId": key, "hostId": "other host" },
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let with_noise = cost();
+    assert!(with_noise <= only_hosts + 200, "{only_hosts} operations without noise, {with_noise} with it");
+}

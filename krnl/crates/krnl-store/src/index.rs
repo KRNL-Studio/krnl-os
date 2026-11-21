@@ -64,7 +64,15 @@ impl Index {
 
     /// The cursor at `doc` in this index: a walk from it starts just after `doc`.
     pub fn cursor(&self, doc: &Doc) -> Cursor {
-        let mut keys: Vec<Option<Value>> = self.fields.iter().map(|f| doc.get(*f).cloned()).collect();
+        let mut keys: Vec<Option<Value>> = self
+            .fields
+            .iter()
+            .map(|field| {
+                let mut parts = field.split('.');
+                let first = parts.next()?;
+                parts.try_fold(doc.get(first)?, |value, part| value.get(part)).cloned()
+            })
+            .collect();
         keys.push(doc.get("_creationTime").cloned());
         keys.push(doc.get("_id").cloned());
         Cursor { keys }
@@ -88,6 +96,7 @@ impl Index {
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
 pub(crate) fn columns(field: &str) -> [String; 2] {
+    let field = field.replace('.', "_");
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
 

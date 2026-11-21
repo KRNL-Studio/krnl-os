@@ -496,8 +496,8 @@ export default defineSchema({
     // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
     .index('by_workspaceId_and_role_and_kind_and_removed', ['workspaceId', 'role', 'kind', 'removed'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
-    // The agents that run on one device key (its own agents and the named agents they host).
-    .index('by_agentKeyId', ['agent.keyId'])
+    .index('by_agentKeyId', ['agent.keyId']) // Both device agents and their named agents.
+    .index('by_workspaceId_and_agentKeyId_and_hostId', ['workspaceId', 'agent.keyId', 'agent.hostId'])
     .index('by_userId_and_workspaceId', ['userId', 'workspaceId']),
 
   /* What a member can reach. One row per room: projectId absent means the whole

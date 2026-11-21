@@ -73,11 +73,17 @@ pub(crate) fn key_agents<'r, 'c>(
     Ok(walk.filter(move |m| m.get("agent").and_then(|a| a.get("keyId")) == Some(&json!(key_id)) && not_removed(m)))
 }
 
-// TS: lib/access.ts:687 namedRunnerAgents
+// TS: hub/convex/lib/access.ts:701
 pub(crate) fn named_runner_agents(r: &Read, key: &Doc, host: &Doc, viewer: &Viewer) -> AppResult<Vec<Visible<Doc>>> {
-    Ok(key_agents(r, id(key), workspace(host))?
-        .filter(|m| m.get("agent").and_then(|a| a.get("hostId")) == host.get("_id") && !m.contains_key("archivedAt"))
-        .visible_take(viewer, &super::in_workspace, 200))
+    let range = Index::get(Table::Members, "by_workspaceId_and_agentKeyId_and_hostId")?
+        .eq("workspaceId", workspace(host))
+        .eq("agent.keyId", id(key))
+        .eq("agent.hostId", id(host));
+    Ok(r.walk(&range, Order::Asc, None)?.filter(|m| not_removed(m) && !m.contains_key("archivedAt")).visible_take(
+        viewer,
+        &super::in_workspace,
+        200,
+    ))
 }
 
 pub fn is_admin(m: &Doc) -> bool {

@@ -3,6 +3,7 @@
 import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
+import { namedRunnerAgents } from './lib/access';
 import { setup, signIn } from '../tests/setup';
 import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
 
@@ -91,6 +92,32 @@ test('runnerWatch and runner_poll find the same queued work on each configured h
   const agents = ['claude-code@rog', 'codex@rog'];
   expect((await watch(agents)).queued.map((run) => run.id)).toEqual(included);
   expect((await poll({ agents })).runs.map((run) => run.id)).toEqual(included);
+});
+
+test('named watch lookups use a range that pins both device key and host (KOB-473)', async () => {
+  const { t, keyId, poll, statusOf } = await device();
+  await poll({});
+  const host = (await statusOf('claude-code@rog')).member;
+  const indexes: string[] = [];
+  await t.run(async (ctx) => {
+    const key = (await ctx.db.get('apiKeys', keyId))!;
+    const db = new Proxy(ctx.db, {
+      get(target, property) {
+        if (property !== 'query') return Reflect.get(target, property);
+        return (table: 'members') => new Proxy(target.query(table), {
+          get(query, method) {
+            if (method !== 'withIndex') return Reflect.get(query, method);
+            return (...args: Parameters<typeof query.withIndex>) => {
+              indexes.push(args[0]);
+              return query.withIndex(...args);
+            };
+          },
+        });
+      },
+    });
+    expect(await namedRunnerAgents({ ...ctx, db }, key, host)).toEqual([]);
+  });
+  expect(indexes).toEqual(['by_workspaceId_and_agentKeyId_and_hostId']);
 });
 
 test("an idle runner's live subscription does not depend on agent status, so heartbeats leave it alone", async () => {
