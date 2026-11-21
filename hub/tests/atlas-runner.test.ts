@@ -236,7 +236,18 @@ process.stdout.write('token=' + token.slice(0, 5) + '\\u001b[31m' + token.slice(
 `);
   expect(code, log).toBe(0);
   const tails = hub.calls.filter((c) => c.action === 'run_update' && typeof c.args.tail === 'string').map((c) => c.args.tail as string);
-  expect(tails.at(-1)).toBe('token=[redacted] key=[redacted] again [redacted]');
+  const redacted = 'token=[redacted] key=[redacted] again [redacted]';
+  const final = reports(hub.calls).at(-1)!.args;
+  if (scopes) {
+    expect(final).toMatchObject({ status: 'done', tail: redacted, release: 'atlasrel_the-release' });
+  } else {
+    expect(final).toMatchObject({
+      status: 'done',
+      retain: true,
+      tail: redacted + '\n[atlas-runner] could not verify that every process stopped. The run is held.',
+    });
+    expect(final.release).toBeUndefined();
+  }
   for (const tail of tails) expect(tail).not.toMatch(/atlasrun_the-run-token|atlas_device-key/);
 });
 
