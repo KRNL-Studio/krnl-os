@@ -50,6 +50,7 @@ type FakeHubOptions = {
   id?: string;
   ids?: string[];
   dropClaims?: number;
+  dropReports?: number;
   loseLaunch?: boolean;
   onClaim?: (call: Call) => void;
 };
@@ -59,7 +60,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, loseLaunch = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -91,6 +92,11 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
         result = !won ? { won: false, status: 'running' } : old || noToken ? { won: true, level: 'edit' } : owner ? { won: true, token: 'atlasrun_the-run-token', level: 'edit' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release', level: 'edit' };
       }
       else if (b.action === 'run_update') {
+        if (b.args?.status && dropReports > 0) {
+          dropReports--;
+          req.socket.destroy();
+          return;
+        }
         if (b.args?.launch === true && loseLaunch) {
           req.socket.destroy(); // authorisation was committed; the runner has no answer
           return;
@@ -292,6 +298,39 @@ test.skipIf(process.platform === 'win32')('restart sends a saved release once th
   expect(reports(hub.calls)[1].args).toMatchObject({ id: hub.id, status: 'done', release: 'atlasrel_the-release' });
   expect(hub.calls.filter((c) => c.args.launch)).toHaveLength(1);
   expect(fs.readdirSync(records)).toEqual([]);
+});
+
+test('the scratch sweep only removes old directories this configuration created (KOB-420)', async () => {
+  const hub = await fakeHub({ owner: true });
+  const kit = kitCopy(hub.url, () => 'console.log("started")');
+  const cfg = JSON.parse(fs.readFileSync(kit.config, 'utf8'));
+  fs.writeFileSync(kit.config, JSON.stringify({ ...cfg, dirs: {} }));
+  const first = startKit(kit, { ATLAS_RUNNER_SCOPE: '0' }, true);
+  expect(await first.closed, first.log).toBe(0);
+  const own = path.join(kit.dir, 'runs', hub.id);
+  const unrelated = path.join(kit.dir, 'runs', 'unrelated');
+  fs.mkdirSync(unrelated);
+  const old = new Date(Date.now() - 8 * 86_400_000);
+  for (const dir of [own, unrelated]) fs.utimesSync(dir, old, old);
+  const second = startKit(kit, { ATLAS_RUNNER_SCOPE: '0' }, true);
+  expect(await second.closed, second.log).toBe(0);
+  expect(fs.existsSync(own)).toBe(false);
+  expect(fs.existsSync(unrelated)).toBe(true);
+});
+
+test.skipIf(process.platform === 'win32')('a final report lost when the runner stops is sent on restart (KOB-420)', async () => {
+  const hub = await fakeHub({ owner: true, dropReports: 1 });
+  const first = startRunner(hub.url, (dir) =>
+    `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(path.join(dir, 'starts'))}, 'start');`,
+    { ATLAS_RUNNER_SCOPE: '0' },
+  );
+  await until(() => reports(hub.calls).length === 1);
+  first.p.kill('SIGKILL');
+  expect(await first.closed).toBeNull();
+  const second = startKit(first, { ATLAS_RUNNER_SCOPE: '0' }, true);
+  expect(await second.closed, second.log).toBe(0);
+  expect(reports(hub.calls).map((c) => c.args)).toEqual([reports(hub.calls)[0].args, reports(hub.calls)[0].args]);
+  expect(fs.readFileSync(path.join(first.dir, 'starts'), 'utf8')).toBe('start');
 });
 
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {

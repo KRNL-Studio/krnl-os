@@ -194,11 +194,18 @@ test('--projects sets the folder edit runs work in, and never the whole home fol
   expect(runs[0]).toMatchObject({ cwd: d.work, level: 'edit' });
 });
 
-test('run folders unused for a week are removed when the runner starts; newer ones are kept', async () => {
+test('owned run folders unused for a week are removed when the runner starts', async () => {
   const d = device();
   const runs = path.join(d.kit, 'runs');
   for (const name of ['old', 'recent']) fs.mkdirSync(path.join(runs, name, 'deep'), { recursive: true });
   fs.writeFileSync(path.join(runs, 'old', 'deep', 'notes.md'), 'x');
+  const state = path.join(d.kit, '.agent.json.krnld');
+  fs.mkdirSync(state, { mode: 0o700 });
+  const owned = Object.fromEntries(['old', 'recent'].map((name) => {
+    const { dev, ino } = fs.statSync(path.join(runs, name));
+    return [name, [dev, ino]];
+  }));
+  fs.writeFileSync(path.join(state, 'scratch.json'), JSON.stringify(owned), { mode: 0o600 });
   const week = Date.now() / 1000 - 8 * 86_400;
   fs.utimesSync(path.join(runs, 'old'), week, week);
   const hub = await fakeHub(null);

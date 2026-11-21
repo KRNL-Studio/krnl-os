@@ -447,10 +447,49 @@ const SCRATCH = path.join(path.dirname(CONFIG_PATH), 'runs');
 const SCRATCH_KEEP_MS = 7 * 86_400_000;
 const scratchName = (id) => String(id).replace(/[^A-Za-z0-9_-]/g, '_');
 
+const scratchFile = () => path.join(STATE_DIR, 'scratch.json');
+const ownScratchName = (name) => /^[A-Za-z0-9_-]+(?:\.stdin)?$/.test(name);
+
+function readScratch() {
+  try {
+    privateStateDir(STATE_DIR, false);
+    const saved = JSON.parse(fs.readFileSync(scratchFile(), 'utf8'));
+    const entries = Array.isArray(saved) ? saved.map((name) => [name, null]) : Object.entries(saved);
+    return new Map(entries.filter(([name, id]) => typeof name === 'string' && ownScratchName(name) &&
+      (id === null || (Array.isArray(id) && id.length === 2 && id.every(Number.isSafeInteger)))));
+  } catch {
+    return new Map();
+  }
+}
+
+function writeScratch(made) {
+  try {
+    privateStateDir(STATE_DIR, true);
+    writePrivateState(scratchFile(), Object.fromEntries(made));
+  } catch {
+    log('could not keep the list of run folders');
+  }
+}
+
 async function scratchFor(run) {
   await fs.promises.mkdir(SCRATCH, { recursive: true, mode: 0o700 });
-  const dir = path.join(SCRATCH, scratchName(run.id));
-  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const name = scratchName(run.id);
+  const dir = path.join(SCRATCH, name);
+  let created = false;
+  try {
+    await fs.promises.mkdir(dir, { mode: 0o700 });
+    created = true;
+  } catch (e) {
+    if (e.code !== 'EEXIST' || !(await fs.promises.stat(dir)).isDirectory()) throw e;
+  }
+  if (created) {
+    const st = await fs.promises.lstat(dir).catch(() => null);
+    if (st?.isDirectory() && Number.isSafeInteger(st.dev) && Number.isSafeInteger(st.ino)) {
+      const made = readScratch();
+      made.set(name, [st.dev, st.ino]);
+      writeScratch(made);
+    }
+  }
   return touch(await fs.promises.realpath(dir));
 }
 
@@ -461,24 +500,49 @@ async function touch(dir) {
   return dir;
 }
 
-/** Remove run folders not used for a week. One a run is using is left, however old. */
+async function touchScratch(dir) {
+  const root = await fs.promises.realpath(SCRATCH).catch(() => null);
+  if (root && dir !== root && inside(root, dir)) {
+    const top = path.join(root, path.relative(root, dir).split(path.sep)[0]);
+    if (top !== dir) await touch(top);
+    await touch(dir);
+  }
+  return dir;
+}
+
+/** Remove old scratch directories only if the recorded identity still matches. */
 function sweepScratch() {
-  let names;
+  if (starting) return;
+  let root;
   try {
-    names = fs.readdirSync(SCRATCH);
+    root = fs.realpathSync(SCRATCH);
   } catch {
     return;
   }
-  const busy = new Set([...active.keys()].map(scratchName));
-  for (const name of names) {
-    if (busy.has(name)) continue;
-    const dir = path.join(SCRATCH, name);
+  const busy = new Set();
+  for (const [id, entry] of active) {
+    busy.add(scratchName(id));
+    if (entry.cwd !== root && inside(root, entry.cwd)) busy.add(path.relative(root, entry.cwd).split(path.sep)[0]);
+  }
+  const made = readScratch();
+  const before = made.size;
+  for (const [name, identity] of made) {
+    if (busy.has(name) || name.endsWith('.stdin')) continue;
+    const dir = path.join(root, name);
     try {
-      if (Date.now() - fs.lstatSync(dir).mtimeMs > SCRATCH_KEEP_MS) fs.rmSync(dir, { recursive: true, force: true });
+      const st = fs.lstatSync(dir);
+      if (identity && (st.dev !== identity[0] || st.ino !== identity[1])) made.delete(name);
+      else if (Date.now() - st.mtimeMs > SCRATCH_KEEP_MS) {
+        if (st.isDirectory()) fs.rmSync(dir, { recursive: true });
+        else fs.unlinkSync(dir);
+        made.delete(name);
+      }
     } catch (e) {
-      log(`could not remove ${dir}: ${e.message}`);
+      if (e.code === 'ENOENT') made.delete(name);
+      else log(`could not remove ${dir}: ${e.message}`);
     }
   }
+  if (made.size !== before) writeScratch(made);
 }
 
 /** Where a run works. A chat run, and an edit run with no projects folder that fits, works in a folder of its own. */
@@ -507,7 +571,7 @@ async function resumeCwd(raw, level) {
   try {
     const real = await fs.promises.realpath(path.resolve(expandHome(String(raw))));
     const scratch = await fs.promises.realpath(SCRATCH).catch(() => null);
-    if (scratch && real !== scratch && inside(scratch, real)) return touch(real);
+    if (scratch && real !== scratch && inside(scratch, real)) return touchScratch(real);
     if (level === 'edit' && (await rootsOf(projectDirs())).some((r) => inside(r.real, real))) return real;
   } catch {
     /* gone */
@@ -864,8 +928,9 @@ let stopping = false;
 
 // A launch record belongs to one configuration and one claim. It is durable before the command
 // can start. Only a known scope can be inspected after restart; a bare PID is never proof.
-const LAUNCH_STATE = path.join(path.dirname(CONFIG_PATH), `.${path.basename(CONFIG_PATH)}.krnld`);
-const LAUNCHES = path.join(LAUNCH_STATE, 'launches');
+const STATE_DIR = path.join(path.dirname(CONFIG_PATH), `.${path.basename(CONFIG_PATH)}.krnld`);
+const LAUNCHES = path.join(STATE_DIR, 'launches');
+const REPORTS = path.join(STATE_DIR, 'reports');
 const launchName = (id, nonce) => `${scratchName(id)}.${scratchName(nonce)}.json`;
 
 function syncDir(dir) {
@@ -878,8 +943,8 @@ function syncDir(dir) {
   }
 }
 
-function privateLaunchDir(make) {
-  for (const dir of [LAUNCH_STATE, LAUNCHES]) {
+function privateStateDir(folder, make) {
+  for (const dir of folder === STATE_DIR ? [STATE_DIR] : [STATE_DIR, folder]) {
     if (make) {
       try {
         fs.mkdirSync(dir, { mode: 0o700 });
@@ -888,18 +953,19 @@ function privateLaunchDir(make) {
       }
     }
     const st = fs.lstatSync(dir);
-    if (!st.isDirectory() || (!WIN && (st.uid !== process.geteuid() || st.mode & 0o077))) throw new Error('launch records need a private directory');
+    if (!st.isDirectory() || (!WIN && (st.uid !== process.geteuid() || st.mode & 0o077))) throw new Error('runner state needs a private directory');
     if (make) syncDir(path.dirname(dir));
   }
-  return LAUNCHES;
+  return folder;
 }
 
 function writePrivateState(file, value) {
+  const text = JSON.stringify(value);
   const tmp = `${file}.${randomUUID()}.tmp`;
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
     try {
-      fs.writeFileSync(fd, JSON.stringify(value));
+      fs.writeFileSync(fd, text);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -909,10 +975,11 @@ function writePrivateState(file, value) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+  return text;
 }
 
 function rememberLaunch(id, nonce, scope, cleanup) {
-  const file = path.join(privateLaunchDir(true), launchName(id, nonce));
+  const file = path.join(privateStateDir(LAUNCHES, true), launchName(id, nonce));
   writePrivateState(file, { id, nonce, scope: scope ?? null, owner: process.pid, url: cfg.url, device: cfg.device, cleanup });
   return file;
 }
@@ -929,7 +996,7 @@ function forgetLaunch(file) {
 async function recoverLaunches() {
   let dirs;
   try {
-    dirs = fs.readdirSync(privateLaunchDir(false), { withFileTypes: true });
+    dirs = fs.readdirSync(privateStateDir(LAUNCHES, false), { withFileTypes: true });
   } catch (e) {
     if (e.code !== 'ENOENT') say('could not read launch records; unresolved runs remain held');
     return;
@@ -969,15 +1036,68 @@ async function recoverLaunches() {
   }
 }
 
-async function report(runId, args) {
+function keepReport(id, reportArgs) {
+  try {
+    const file = path.join(privateStateDir(REPORTS, true), `${scratchName(id)}.json`);
+    const text = writePrivateState(file, { url: cfg.url, device: cfg.device, id, report: reportArgs });
+    return { file, text };
+  } catch {
+    say(`could not keep the report of run ${id} until it is sent`);
+    return null;
+  }
+}
+
+function forgetReport(kept) {
+  if (!kept) return;
+  try {
+    if (fs.readFileSync(kept.file, 'utf8') === kept.text) fs.unlinkSync(kept.file);
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('could not remove a sent report');
+  }
+}
+
+async function resendReports() {
+  let files;
+  try {
+    files = fs.readdirSync(privateStateDir(REPORTS, false), { withFileTypes: true });
+  } catch (e) {
+    if (e.code !== 'ENOENT') say('could not read unsent reports');
+    return;
+  }
+  for (const entry of files.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (stopping) return;
+    if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
+    const file = path.join(REPORTS, entry.name);
+    let text, kept;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+      kept = JSON.parse(text);
+    } catch {
+      say('could not read a saved run report');
+      continue;
+    }
+    if (kept?.url !== cfg.url || kept.device !== cfg.device ||
+      typeof kept.id !== 'string' || `${scratchName(kept.id)}.json` !== entry.name ||
+      typeof kept.report?.nonce !== 'string' || !kept.report.nonce) continue;
+    say(`sending run ${kept.id}'s last report, left unsent when the runner last stopped`);
+    await report(kept.id, kept.report, { file, text });
+  }
+}
+
+async function report(runId, args, kept) {
   reporting++;
   try {
     for (let delay = 2000; ; delay = Math.min(delay * 2, 60_000)) {
       try {
-        return await api('run_update', { id: runId, ...args });
+        const answer = await api('run_update', { ...args, id: runId });
+        forgetReport(kept);
+        return answer;
       } catch (e) {
         // A lost report is a run stuck "running" forever; keep trying unless the hub says no.
-        if (e.status && e.status < 500 && e.status !== 429) return say(`could not report run ${runId}: ${e.message}`);
+        if (e.status && e.status < 500 && e.status !== 429) {
+          if (e.status !== 401) forgetReport(kept);
+          return say(`could not report run ${runId}: ${e.message}`);
+        }
         log(`report failed (${e.message}); retrying in ${delay / 1000}s`);
         await new Promise((r) => setTimeout(r, delay));
       }
@@ -996,7 +1116,8 @@ async function launch(run, started = () => {}, claim = {}) {
   const held = !!claim.release;
   let launchFile;
   const finalReport = async (args, letGo = true) => {
-    const answer = await report(run.id, { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) });
+    const reportArgs = { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) };
+    const answer = await report(run.id, reportArgs, keepReport(run.id, reportArgs));
     if (answer && letGo) forgetLaunch(launchFile);
     return answer;
   };
@@ -1047,7 +1168,7 @@ async function launch(run, started = () => {}, claim = {}) {
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
   box.child = child;
-  const entry = { run, child, box, held, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
+  const entry = { run, child, box, held, cwd, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
   say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
@@ -1095,7 +1216,7 @@ async function launch(run, started = () => {}, claim = {}) {
       session.id = await codexSessionOf(cwd, entry.started - 1000, run.prompt, taken);
     }
     const kept = !err && session.id && (session.resumed || (await hasSession(session.preset, session.id))) ? { session: { id: session.id, cwd } } : {};
-    if (inside(SCRATCH, cwd)) await touch(cwd);
+    await touchScratch(cwd);
     const tail = tailOf(entry.ring, entry.secrets);
     const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
     let status, exit, out;
@@ -1476,5 +1597,6 @@ sweepScratch();
 if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
+await resendReports();
 await recoverLaunches();
 await loop();
