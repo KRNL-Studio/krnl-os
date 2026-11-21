@@ -57,19 +57,12 @@ const ui = vi.hoisted(() => ({
   invalidClient: false,
 }));
 
-// Tests have no '@' alias (vitest.config.ts): the page's own components are loaded by path, the rest stand in.
-vi.mock('@/lib/utils', () => import('../src/lib/utils'));
-vi.mock('@/lib/errors', () => import('../src/lib/errors'));
-vi.mock('@/lib/labels', () => import('../src/lib/labels'));
-vi.mock('@/shell/access', () => import('../src/shell/access'));
-vi.mock('@/components/ui/button', () => import('../src/components/ui/button'));
-vi.mock('@/components/ui/input', () => import('../src/components/ui/input'));
-vi.mock('@/components/ui/label', () => import('../src/components/ui/label'));
-vi.mock('@/shell/Logo', () => ({ Logo: () => null }));
-vi.mock('@/lib/back', () => ({ useGoBack: () => () => {} }));
-vi.mock('@/components/SelectionBar', () => ({ SelectionDock: () => null }));
-vi.mock('@/components/ConfirmDialog', () => ({ ConfirmDialog: () => null }));
-vi.mock('@/lib/selection', () => ({
+// Mock the modules the app's tsconfig resolves to from src/.
+vi.mock('../src/shell/Logo', () => ({ Logo: () => null }));
+vi.mock('../src/lib/back', () => ({ useGoBack: () => () => {} }));
+vi.mock('../src/components/SelectionBar', () => ({ SelectionDock: () => null }));
+vi.mock('../src/components/ConfirmDialog', () => ({ ConfirmDialog: () => null }));
+vi.mock('../src/lib/selection', () => ({
   manyToast: vi.fn(),
   plural: vi.fn(),
   useChecked: vi.fn(),
@@ -80,8 +73,8 @@ vi.mock('react-router', () => ({
   useLocation: () => ({ pathname: '/connect/mcp', search: ui.search, hash: ui.hash }),
   Link: (props: { to: string; children?: unknown }) => createElement('a', { href: props.to }, props.children as never),
 }));
-vi.mock('@/auth', () => ({ useAuth: () => ({ signIn: ui.signIn, mcpHandoff: ui.handoff }) }));
-vi.mock('convex/react', () => ({
+vi.mock('../src/auth/index', () => ({ useAuth: () => ({ signIn: ui.signIn, mcpHandoff: ui.handoff }) }));
+vi.mock('../src/backend/react', () => ({
   useMutation: () => ui.consent,
   usePaginatedQuery: () => ({ results: [], status: 'Exhausted' }),
   useQuery: (ref: FunctionReference<'query'>, args: unknown) => {
