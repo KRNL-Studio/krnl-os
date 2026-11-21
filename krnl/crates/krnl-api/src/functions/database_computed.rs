@@ -777,6 +777,7 @@ pub fn reads_clock(r: &Read, database: &Value) -> AppResult<bool> {
             if truthy(target.get("archived")) || field(&target, "workspaceId") != field(db, "workspaceId") {
                 return Ok(false);
             }
+            self.databases.insert(string_of(&target, "_id").to_owned());
             let input = properties(&target).iter().find(|p| {
                 property_ref.is_some_and(|reference| field(p, "id") == reference || field(p, "name") == reference)
             });
@@ -1042,6 +1043,7 @@ pub fn assert_computed_visible(
         a: &'w Access<'w>,
         me: &'w Doc,
         visited: HashSet<String>,
+        databases: HashSet<String>,
     }
     impl Walk<'_> {
         fn related(&mut self, db: &Value, relation_id: &Value, property_ref: Option<&Value>) -> AppResult<()> {
@@ -1101,14 +1103,20 @@ pub fn assert_computed_visible(
             Ok(())
         }
     }
-    let mut walk = Walk { r, a: &a, me, visited: HashSet::new() };
+    let mut walk = Walk {
+        r,
+        a: &a,
+        me,
+        visited: HashSet::new(),
+        databases: HashSet::from([string_of(database, "_id").to_owned()]),
+    };
     for id in ids {
         if let Some(property) = properties(database).iter().find(|p| field(p, "id") == id) {
             walk.visit(database, property)?;
         }
     }
     if require_stored {
-        sync_projection::assert_current(r)?;
+        sync_projection::assert_current_for(r, &walk.databases)?;
     }
     let stored = list(database.get("storedComputed"));
     if require_stored && ids.iter().any(|id| !stored.contains(id)) {
@@ -1207,15 +1215,14 @@ pub fn refresh_database_computed(w: &Write, database_id: &str) -> AppResult<()> 
 
 /// Stores the computed values a saved view or a live lease needs, and stops storing the others.
 /// TS: databaseComputed.ts:587 syncStoredComputed
-pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
-    let Some(database) = w.get(Table::Databases, database_id)?.map(Value::Object) else { return Ok(()) };
+fn stored_selection(w: &Write, database_id: &str, database: &Value) -> AppResult<Vec<Value>> {
     let range = Index::get(Table::DatabaseViews, "by_databaseId")?.eq("databaseId", json!(database_id));
     let views = walk_after(w, &range, None, 50)?;
-    let leases = read_local_leases(w, &database, now_ms())?;
+    let leases = read_local_leases(w, database, now_ms())?;
     let mut ids: Vec<Value> = Vec::new();
     let references = views
         .iter()
-        .flat_map(|view| computed_references(properties(&database), view.get("config").unwrap_or(&Value::Null)));
+        .flat_map(|view| computed_references(properties(database), view.get("config").unwrap_or(&Value::Null)));
     for id in references.chain(leases.iter().map(|lease| field(lease, "propertyId").clone())) {
         if !ids.contains(&id) {
             ids.push(id);
@@ -1226,6 +1233,12 @@ pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
         fields.insert("computedLeases".into(), json!(leases));
         w.project_locally(|w| w.patch(Table::Databases, database_id, fields))?;
     }
+    Ok(ids)
+}
+
+pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
+    let Some(database) = w.get(Table::Databases, database_id)?.map(Value::Object) else { return Ok(()) };
+    let ids = stored_selection(w, database_id, &database)?;
     store_computed(w, &database, &ids)?;
     let removed: Vec<String> = list(database.get("storedComputed"))
         .iter()

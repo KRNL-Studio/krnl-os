@@ -1504,7 +1504,7 @@ pub(crate) fn properties_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, 
     prune_presets(w, me, database_id, &properties)?;
     let removed = removed_options(&before, &after);
     let filled = automatic_to_fill(&before, &after);
-    let deleted: Vec<String> = before
+    let mut deleted: Vec<String> = before
         .iter()
         .filter(|p| !after.iter().any(|n| field(n, "id") == field(p, "id")))
         .map(|p| js_string(Some(field(p, "id"))))
@@ -1515,6 +1515,18 @@ pub(crate) fn properties_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, 
         database_id,
         json!({ "properties": properties, "computedRelations": computed_relations(&after)? }),
     )?;
+    if w.sync_capture_device_v2()?.is_some() {
+        let local = before
+            .iter()
+            .filter(|p| computed(field(p, "type")))
+            .filter_map(|p| field(p, "id").as_str())
+            .filter(|id| deleted.iter().any(|gone| gone == id))
+            .collect::<Vec<_>>();
+        if !local.is_empty() {
+            w.project_locally(|w| Ok(super::database_runtime::clear_database_computed(w, database_id, &local)?))?;
+            deleted.retain(|id| !local.contains(&id.as_str()));
+        }
+    }
     if !removed.is_empty() || !filled.is_empty() || !deleted.is_empty() {
         let mut migrated = database.clone();
         migrated["properties"] = properties.clone();

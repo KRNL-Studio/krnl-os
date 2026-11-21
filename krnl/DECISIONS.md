@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native database projection work records its dependency and cursor
+
+Decided for KOB-424. The encrypted `databaseProjectionSchemaLocal` table records the
+last processed schema and saved-view configuration. An incoming row edit can dirty
+its database through a parent link. The fingerprint lets that marker use the row
+refresh path once the schema is current.
+
+The `databaseProjectionCursorLocal` table records the affected database and the last
+processed row. Schema refreshes cover relation dependencies even when every relation
+cell is empty. The host can advance the dirty generation across transactions and only
+acknowledges it after all affected rows are current. Computed filters and sorts check
+their own database dependencies.
+
 ## 21 Nov 2026: kept database relation indexes rebuild in pages
 
 Decided for KOB-423 and KOB-509. The encrypted `databases.timeRefresh` note carries
