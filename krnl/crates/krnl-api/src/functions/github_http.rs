@@ -20,7 +20,8 @@ use super::github::{project_args, save_installation, Installed};
 use super::github_actions::NOT_SET_UP;
 use super::github_ingest::ingest;
 use super::github_lib::{
-    digest, gh, github_config, read_state, sign_state, user_token, verify_signature, GitHubConfig, Init, State as Sent,
+    digest, gh, github_config, read_state, setup_cookie_value, sign_state, user_token, verify_setup_cookie,
+    verify_signature, GitHubConfig, Init, State as Sent,
 };
 use super::github_management::managed;
 use super::js::{js_number_text, js_slice};
@@ -36,6 +37,7 @@ pub const FUNCTIONS: Functions = &[("github:connectUrl", Run::Mutation(connect_u
 
 /// How long the link to install the App is good for. TS: github.ts:36 STATE_TTL
 const STATE_TTL: f64 = 60.0 * 60_000.0;
+const SETUP_COOKIE: &str = "krnl_github_setup";
 /// TS: http.ts:219
 pub(crate) const SETUP_PATH: &str = "/api/github/setup";
 /// TS: http.ts:260
@@ -62,6 +64,7 @@ fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             m: str_of(&me, "_id").to_owned(),
             p: project_id,
             exp: now_ms() + STATE_TTL,
+            nonce: Some(crate::storage::new_path()),
         },
     );
     Ok(json!(format!(
@@ -69,6 +72,16 @@ fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         encode_component(&c.slug, false),
         encode_component(&state, false)
     )))
+}
+
+// TS: hub/convex/lib/github.ts:70 (githubSetupCookie). The core's origin is HTTP loopback.
+pub(crate) fn setup_cookie(app: &App, url: &str) -> Option<HeaderValue> {
+    let c = github_config(&app.outbound)?;
+    let url = url::Url::parse(url).ok()?;
+    let (_, raw) = url.query_pairs().find(|(key, _)| key == "state")?;
+    read_state(&c.webhook_secret, Some(&raw), now_ms())?.nonce?;
+    let proof = setup_cookie_value(&c.webhook_secret, &raw);
+    format!("{SETUP_COOKIE}={proof}; Path={SETUP_PATH}; Max-Age=3600; HttpOnly; SameSite=Lax").parse().ok()
 }
 
 /// The routes. Today's server drops every trailing slash before it routes (hub/server/handler.ts:247), and answers
@@ -129,22 +142,36 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 // TS: http.ts:215-256
 async fn setup(app: Arc<App>, req: Request) -> Response {
     let query = req.uri().query().unwrap_or_default().to_owned();
+    let cookie = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == SETUP_COOKIE).then_some(value))
+        .unwrap_or_default()
+        .to_owned();
     // Asking GitHub blocks, as every outbound call here does.
-    match tokio::task::spawn_blocking(move || setup_answer(&app, &query)).await {
+    match tokio::task::spawn_blocking(move || setup_answer(&app, &query, &cookie)).await {
         Ok(res) => res,
         Err(e) => server_error(e),
     }
 }
 
-fn setup_answer(app: &App, query: &str) -> Response {
+fn setup_answer(app: &App, query: &str, cookie: &str) -> Response {
     // `url.searchParams.get(name)`: the first, decoded.
     let param = |name: &str| {
         url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
     };
     let c = github_config(&app.outbound);
-    let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, param("state").as_deref(), now_ms()));
+    let raw = param("state");
+    let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, raw.as_deref(), now_ms()));
     // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
-    let (Some(c), Some(state)) = (c, state) else { return redirect("/") };
+    let (Some(c), Some(state), Some(raw)) = (c, state, raw) else { return redirect("/") };
+    if state.nonce.is_none() || !verify_setup_cookie(&c.webhook_secret, &raw, cookie) {
+        return redirect("/");
+    }
     let back = |outcome: &str| redirect(&format!("/w/{}/p/{}/changelog?github={outcome}", state.w, state.p));
     // `Number(url.searchParams.get('installation_id'))`: Number(null) is 0.
     let installation_id = param("installation_id").map_or(0.0, |s| string_to_number(&s));

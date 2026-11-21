@@ -4,7 +4,7 @@ import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
-import { digest, finishedKeys, hasDoneWhen, issueKeys, readState, signState, verifySignature } from './lib/github';
+import { digest, finishedKeys, githubSetupCookie, hasDoneWhen, issueKeys, readState, signState, verifySignature } from './lib/github';
 import { branchName } from '../shared/branchName';
 
 const SECRET = 'webhook-secret';
@@ -493,14 +493,22 @@ test('connecting: only an admin, and only an installation GitHub says is theirs'
   await priya.mutation(api.rooms.enter, { code: display });
   await expect(priya.mutation(api.github.connectUrl, { projectId })).rejects.toThrow(/owner or admin/);
 
-  const setupAt = (id: number, s = state) =>
-    t.fetch(`/api/github/setup?installation_id=${id}&setup_action=install&code=abc&state=${encodeURIComponent(s)}`);
+  const bound = githubSetupCookie(url, true)!;
+  expect(bound).toContain('Path=/api/github/setup; Max-Age=3600; HttpOnly; SameSite=Lax; Secure');
+  const cookie = bound.split(';')[0];
+  const setupAt = (id: number, s = state, proof = cookie) =>
+    t.fetch(`/api/github/setup?installation_id=${id}&setup_action=install&code=abc&state=${encodeURIComponent(s)}`, { headers: proof ? { cookie: proof } : {} });
   const calls = fakeGitHub({
     'POST /login/oauth/access_token': { access_token: 'user-token' },
     'GET /user/installations': {
       installations: [{ id: INSTALLATION, account: { login: 'krnl', type: 'Organization' } }],
     },
   });
+  expect((await setupAt(INSTALLATION, state, '')).headers.get('location')).toBe('/');
+  const secondUrl = await owner.mutation(api.github.connectUrl, { projectId });
+  expect(secondUrl).not.toBe(url);
+  expect((await setupAt(INSTALLATION, state, githubSetupCookie(secondUrl, true)!.split(';')[0])).headers.get('location')).toBe('/');
+  expect(calls).toHaveLength(0);
   // Someone else's installation: refused.
   const refused = await setupAt(999);
   expect(refused.headers.get('location')).toBe(`/w/${ws}/p/${projectId}/changelog?github=not-yours`);
@@ -523,7 +531,7 @@ test('connecting: only an admin, and only an installation GitHub says is theirs'
   const other = await owner.mutation(api.workspaces.create, { name: 'Other' });
   const otherProject = await owner.mutation(api.projects.create, { workspaceId: other, name: 'Other' });
   const otherUrl = await owner.mutation(api.github.connectUrl, { projectId: otherProject });
-  const taken = await setupAt(INSTALLATION, new URL(otherUrl).searchParams.get('state')!);
+  const taken = await setupAt(INSTALLATION, new URL(otherUrl).searchParams.get('state')!, githubSetupCookie(otherUrl, true)!.split(';')[0]);
   expect(taken.headers.get('location')).toBe(`/w/${other}/p/${otherProject}/changelog?github=taken`);
 });
 

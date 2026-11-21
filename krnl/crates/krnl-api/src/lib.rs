@@ -246,7 +246,16 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
     if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!(target: "krnl::timing", "first answer at {} ms", app.started.elapsed().as_millis());
     }
-    json_answer(StatusCode::OK, answer)
+    let setup = setup_calls.into_iter().rev().find_map(|i| {
+        let result = &answer["results"][i];
+        (result["status"] == "success").then(|| result["value"].as_str()).flatten()
+    });
+    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url));
+    let mut response = json_answer(StatusCode::OK, answer);
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// A pass to listen on the realtime socket: for the person this app is for, or for an agent key (the
@@ -273,6 +282,14 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let found = tokio::task::spawn_blocking(move || {
         a.store.read(|r| {
             let access = match &who {
+    let setup_calls: Vec<_> = body["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .enumerate()
+        .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
+        .collect();
                 Who::Person(person) => rpc::topic_access(&rpc::Ctx::new(&a, person), r),
                 Who::Key(key) => rpc::agent_topic_access(r, key),
             };

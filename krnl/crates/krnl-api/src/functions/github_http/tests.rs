@@ -12,10 +12,10 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use tower::ServiceExt;
 
-use super::{router, SETUP_PATH, WEBHOOK_PATH};
+use super::{router, SETUP_COOKIE, SETUP_PATH, WEBHOOK_PATH};
 use crate::functions::agent_api::tests::message;
 use crate::functions::github::tests::{pr, ENV, G, INSTALLATION, PR};
-use crate::functions::github_lib::read_state;
+use crate::functions::github_lib::{read_state, setup_cookie_value};
 use crate::functions::now_ms;
 use crate::outbound::{Response, Routes};
 use crate::storage::encode_component;
@@ -84,8 +84,48 @@ fn get(app: &Arc<App>, uri: &str) -> Answer {
 
 /// GitHub sending the person back from installing. TS: github.test.ts:497-498 (setupAt)
 fn setup_at(app: &Arc<App>, id: i64, state: &str) -> Answer {
+    let cookie = format!("{SETUP_COOKIE}={}", setup_cookie_value(SECRET, state));
+    setup_in_browser(app, id, state, &cookie)
+}
+
+fn setup_in_browser(app: &Arc<App>, id: i64, state: &str, cookie: &str) -> Answer {
     let state = encode_component(state, false);
-    get(app, &format!("{SETUP_PATH}?installation_id={id}&setup_action=install&code=abc&state={state}"))
+    fetch(
+        app,
+        HttpRequest::builder()
+            .method("GET")
+            .uri(format!("{SETUP_PATH}?installation_id={id}&setup_action=install&code=abc&state={state}"))
+            .header("Cookie", cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+}
+
+/// An authenticated browser RPC sets the cookie in the same answer as the URL.
+fn start_setup(g: &G, project: &str) -> (String, String) {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/rpc")
+            .header("Host", "127.0.0.1:0")
+            .header("Authorization", format!("Bearer {}", g.w.app.token))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"calls":[
+                    {"kind":"mutation","path":"github:connectUrl","args":{"projectId":project}}
+                ]})
+                .to_string(),
+            ))
+            .unwrap();
+        let res = crate::router(g.w.app.clone()).oneshot(req).await.unwrap();
+        let cookie = res.headers().get("set-cookie").map(|c| c.to_str().unwrap().to_owned());
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let url = value["results"][0]["value"].as_str().unwrap_or_else(|| panic!("{value}")).to_owned();
+        let cookie = cookie.expect("setup cookie");
+        assert!(cookie.ends_with("Path=/api/github/setup; Max-Age=3600; HttpOnly; SameSite=Lax"));
+        (url, cookie.split(';').next().unwrap().to_owned())
+    })
 }
 
 /// The `state` of the address connectUrl gave.
@@ -112,10 +152,9 @@ fn deliveries(g: &G) -> u64 {
 fn connecting_only_an_admin_and_only_an_installation_github_says_is_theirs() {
     let g = G::new("github-connect");
     g.w.app.outbound.set_env(&ENV);
-    let url = g.w.ui("github:connectUrl", json!({ "projectId": g.project }));
-    let url = url.as_str().unwrap();
+    let (url, cookie) = start_setup(&g, &g.project);
     assert!(url.starts_with("https://github.com/apps/atlas-krnl/installations/new?state="), "{url}");
-    let state = state_of(url);
+    let state = state_of(&url);
     let read = read_state(SECRET, Some(state.as_str()), now_ms()).unwrap();
     assert_eq!((&read.w, &read.m, &read.p), (&g.s.ws, &g.s.owner, &g.project));
 
@@ -124,6 +163,11 @@ fn connecting_only_an_admin_and_only_an_installation_github_says_is_theirs() {
     assert!(message(refused).contains("owner or admin"));
 
     let calls = github(&g, json!([{ "id": INSTALLATION, "account": { "login": "krnl", "type": "Organization" } }]));
+    assert_eq!(setup_in_browser(&g.w.app, INSTALLATION, &state, "").location.as_deref(), Some("/"));
+    let (second, different_cookie) = start_setup(&g, &g.project);
+    assert_ne!(url, second);
+    assert_eq!(setup_in_browser(&g.w.app, INSTALLATION, &state, &different_cookie).location.as_deref(), Some("/"));
+    assert!(calls.keys().is_empty());
     let back = |outcome: &str| format!("/w/{}/p/{}/changelog?github={outcome}", g.s.ws, g.project);
     // Someone else's installation: refused.
     let refused = setup_at(&g.w.app, 999, &state);
@@ -131,7 +175,7 @@ fn connecting_only_an_admin_and_only_an_installation_github_says_is_theirs() {
     // A forged state: sent home.
     let forged = format!("x{}", &state[1..]);
     assert_eq!(setup_at(&g.w.app, INSTALLATION, &forged).location.as_deref(), Some("/"));
-    let ok = setup_at(&g.w.app, INSTALLATION, &state);
+    let ok = setup_in_browser(&g.w.app, INSTALLATION, &state, &cookie);
     assert_eq!(ok.status, 302);
     assert_eq!(ok.location, Some(back("connected")));
     assert!(calls.keys().contains(&"POST https://github.com/login/oauth/access_token".to_owned()));
@@ -329,7 +373,13 @@ fn the_setup_page_fails_on_a_bad_installation_or_code_and_reads_past_the_first_h
         "installation_id=77&code=",
         "installation_id=77",
     ] {
-        let answer = get(&g.w.app, &format!("{SETUP_PATH}?{query}&state={state_q}"));
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri(format!("{SETUP_PATH}?{query}&state={state_q}"))
+            .header("Cookie", format!("{SETUP_COOKIE}={}", setup_cookie_value(SECRET, &state)))
+            .body(Body::empty())
+            .unwrap();
+        let answer = fetch(&g.w.app, req);
         assert_eq!(answer.location, failed, "{query}");
     }
     assert!(calls.keys().is_empty());

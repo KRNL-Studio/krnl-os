@@ -39,7 +39,7 @@ export function verifySignature(secret: string, body: string, header: string | n
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
-export type State = { w: string; m: string; p: string; exp: number };
+export type State = { w: string; m: string; p: string; exp: number; nonce?: string };
 
 const stateKey = (secret: string) => hmac(secret, 'atlas-github-state').toString('hex');
 
@@ -61,6 +61,22 @@ export function readState(secret: string, raw: string | null, now = Date.now()):
   } catch {
     return null;
   }
+}
+
+export const GITHUB_SETUP_COOKIE = 'krnl_github_setup';
+const browserProof = (secret: string, state: string) => hmac(secret, `krnl-github-browser:${state}`);
+
+/** Issued only for a successful, authenticated connectUrl RPC. The URL never carries the proof. */
+export function githubSetupCookie(url: string, secure: boolean) {
+  const secret = githubConfig()?.webhookSecret;
+  const raw = new URL(url).searchParams.get('state');
+  if (!secret || !raw || !readState(secret, raw)?.nonce) return null;
+  return `${GITHUB_SETUP_COOKIE}=${browserProof(secret, raw).toString('hex')}; Path=/api/github/setup; Max-Age=3600; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+}
+
+export function verifySetupCookie(secret: string, raw: string, cookie: string | null) {
+  if (!cookie || !/^[0-9a-f]{64}$/.test(cookie)) return false;
+  return timingSafeEqual(browserProof(secret, raw), Buffer.from(cookie, 'hex'));
 }
 
 const KEY_RE = new RegExp(`(?<![A-Za-z0-9])([A-Za-z0-9]{1,${KEY_MAX}})-(\\d{1,7})(?![0-9])`, 'g');
