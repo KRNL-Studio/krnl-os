@@ -4,6 +4,28 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: shared run claims require an authority fence before launch
+
+Decided for KOB-385 and KOB-386. The enabled profile's activated local authority
+handles runner commands in the app write transaction. A shared poll supplies the
+authority epoch and current run generation. A claim supplies both and a 128-bit
+nonce, and returns a reservation fence. The authenticated device key and nonce
+bind the claimant. A retry returns the recorded claim.
+
+Shared `run_update` accepts `requestId`, `nonce` and `fence`. The `redeem`
+operation returns `mayStart: true`, the frozen prompt and credentials once. A
+redeem replay and the `recover` operation supply no launch permit. A terminal
+report confirms `stopped: true` and supplies the release credential for a foreign
+hold. Only reservations that never redeemed can time out into a new claim.
+Fences and receipts stay in the encrypted R1 ledger under the `run:<agent>:<run>`
+resource namespace.
+
+An agent host move uses `authority: { requestId, expectedHostId }`. It checks
+the authority's active holds in the same write transaction. The host installs
+the signed pin and forwards other devices' authorized commands in H2. R3
+uses the redemption permit before spawning. Standalone runner calls retain
+their current contract.
+
 ## 21 Nov 2026: native run links follow the current parent and mentions keep their sources
 
 Decided for KOB-387 and KOB-497. Shared run links stay in admitted history. Local
