@@ -429,6 +429,31 @@ test.skipIf(process.platform === 'win32')('a restart picks up a durable Update p
   }
 });
 
+test('an Update press is retried after its request file can be written (KOB-481)', async () => {
+  let update: number | null = 1;
+  const hub = await fakeHub({ ids: [], update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `export async function checkForUpdate() {
+  fs.writeFileSync(KIT_DIR + '/checked', fs.readFileSync(KIT_DIR + '/kit-request', 'utf8'));
+  return { available: false, current: '1' };
+}`);
+  const request = path.join(copy.dir, 'kit-request');
+  const checked = path.join(copy.dir, 'checked');
+  fs.mkdirSync(request);
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => hub.calls.filter((c) => c.action === 'runner_poll').length >= 2);
+    expect(fs.existsSync(checked)).toBe(false);
+    update = null;
+    fs.rmdirSync(request);
+    await until(() => fs.existsSync(request) && fs.readFileSync(request, 'utf8') === '1', 3500);
+    expect(fs.readFileSync(checked, 'utf8')).toBe('-1');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {
   // The nonce is on disk before the claim goes out, and the same one is sent again when the answer is lost.
   let nonceOnDisk: string | undefined;

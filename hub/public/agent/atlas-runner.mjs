@@ -1390,6 +1390,8 @@ let checking = false;
 let checkAgain = null; // a check asked for while one was running
 let retries = 0;
 let retryTimer = null;
+let unsavedRequest = 0;
+let requestSaveTimer = null;
 
 /** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
  *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
@@ -1483,12 +1485,20 @@ function restartOnNewCode() {
 /** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever
  *  autoUpdate says. `at` is when, from the device key; each press is acted on once. */
 function updateRequested(at) {
-  if (!KIT_ON || !Number.isFinite(at) || at <= Math.abs(savedRequest)) return;
+  if (!KIT_ON || stopping || !Number.isFinite(at) || at <= Math.abs(savedRequest) || at < unsavedRequest) return;
+  unsavedRequest = at;
   try {
     writePrivateState(REQUEST_FILE, -at);
   } catch {
+    requestSaveTimer ??= setTimeout(() => {
+      requestSaveTimer = null;
+      updateRequested(unsavedRequest);
+    }, 1000);
     return log('could not save the Update press');
   }
+  clearTimeout(requestSaveTimer);
+  requestSaveTimer = null;
+  unsavedRequest = 0;
   savedRequest = -at;
   retries = 0;
   void checkKit('Update pressed in KRNL OS', 'pressed');

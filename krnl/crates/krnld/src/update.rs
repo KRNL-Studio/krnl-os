@@ -457,8 +457,8 @@ pub struct Updates {
     auto: bool,
     /// TS: REQUEST_FILE, `kit-request`.
     file: std::path::PathBuf,
-    /// TS: savedRequest. A negative timestamp on disk is pending; a positive one was handled.
-    saved: std::sync::Mutex<f64>,
+    request: std::sync::Mutex<UpdateRequest>,
+    retry_save: tokio::sync::Notify,
     pressed: tokio::sync::Notify,
     /// How many new presses there have been, so one taken while a release waits still restarts
     /// the retries. TS: retryKit's `attempts = 0` on each press
@@ -466,6 +466,14 @@ pub struct Updates {
     /// TS: `pendingKit.pressed`: a release found after a press is waiting for the running work
     /// to end, and new runs wait until it is in.
     holding: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct UpdateRequest {
+    /// TS: savedRequest. A negative timestamp on disk is pending; a positive one was handled.
+    saved: f64,
+    /// TS: unsavedRequest. The latest press received while the file could not be written.
+    unsaved: f64,
 }
 
 impl Updates {
@@ -480,7 +488,8 @@ impl Updates {
         let updates = Updates {
             auto,
             file,
-            saved: std::sync::Mutex::new(saved),
+            request: std::sync::Mutex::new(UpdateRequest { saved, ..UpdateRequest::default() }),
+            retry_save: tokio::sync::Notify::new(),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
@@ -496,7 +505,8 @@ impl Updates {
         Updates {
             auto,
             file: std::path::PathBuf::new(),
-            saved: std::sync::Mutex::new(0.0),
+            request: std::sync::Mutex::default(),
+            retry_save: tokio::sync::Notify::new(),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
@@ -507,18 +517,41 @@ impl Updates {
     /// runnerWatch): check now and take a release, whatever `auto` says. Returns whether this
     /// press is new; one already handled changes nothing. TS: atlas-runner.mjs updateRequested
     pub fn requested(&self, at: f64) -> bool {
-        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-        if !at.is_finite() || at <= saved.abs() {
+        let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        if !at.is_finite() || at <= request.saved.abs() || at < request.unsaved {
             return false;
         }
-        if let Err(e) = self.save(-at) {
+        request.unsaved = at;
+        let persisted = self.save_press(&mut request);
+        if !persisted {
+            self.retry_save.notify_one();
+        }
+        persisted
+    }
+
+    fn save_press(&self, request: &mut UpdateRequest) -> bool {
+        if let Err(e) = self.save(-request.unsaved) {
             tracing::debug!("could not save the Update press in {}: {e}", self.file.display());
             return false;
         }
-        *saved = -at;
+        request.saved = -request.unsaved;
+        request.unsaved = 0.0;
         self.presses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.pressed.notify_one();
         true
+    }
+
+    async fn retry_unsaved(&self) -> std::convert::Infallible {
+        loop {
+            self.retry_save.notified().await;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+                if request.unsaved == 0.0 || self.save_press(&mut request) {
+                    break;
+                }
+            }
+        }
     }
 
     fn save(&self, at: f64) -> std::io::Result<()> {
@@ -531,14 +564,14 @@ impl Updates {
 
     /// A check or install only acknowledges the press it processed. A newer one stays pending.
     fn acknowledge(&self, generation: u64) {
-        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-        if *saved >= 0.0 || generation != self.presses.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        if request.saved >= 0.0 || generation != self.presses.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        if let Err(e) = self.save(-*saved) {
+        if let Err(e) = self.save(-request.saved) {
             tracing::debug!("could not acknowledge the Update press in {}: {e}", self.file.display());
         } else {
-            *saved = -*saved;
+            request.saved = -request.saved;
         }
     }
 
@@ -580,6 +613,19 @@ pub async fn keep_current(daemon: &Arc<Daemon>, source: &Source, exe: &Path, upd
 
 /// `keep_current` on another schedule, for tests.
 pub async fn keep_current_on(
+    daemon: &Arc<Daemon>,
+    source: &Source,
+    exe: &Path,
+    updates: &Updates,
+    schedule: &Schedule,
+) -> (Version, Held) {
+    tokio::select! {
+        complete = check_for_updates(daemon, source, exe, updates, schedule) => complete,
+        never = updates.retry_unsaved() => match never {},
+    }
+}
+
+async fn check_for_updates(
     daemon: &Arc<Daemon>,
     source: &Source,
     exe: &Path,

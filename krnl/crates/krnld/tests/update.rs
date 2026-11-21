@@ -485,6 +485,29 @@ async fn a_pending_update_press_is_recovered_across_a_restart() {
 }
 
 #[tokio::test]
+async fn an_update_press_waits_for_a_durable_request_then_retries_without_another_poll() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let marker = m.dir.join("update-request");
+    std::fs::create_dir(&marker).unwrap();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(!updates.requested(1.0));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.asked("/krnld.json"), 0);
+    std::fs::remove_dir(&marker).unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(10), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "1");
+    drop(held);
+}
+
+#[tokio::test]
 async fn after_update_is_pressed_new_runs_wait_until_the_release_is_in() {
     let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
     let m = common::machine();
