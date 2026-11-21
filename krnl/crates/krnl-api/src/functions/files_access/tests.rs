@@ -512,13 +512,12 @@ async fn a_file_another_page_or_its_revision_shows_stays_when_it_is_taken_off_it
     assert_ne!(download(&f, url_of(&third)).await.status, StatusCode::OK);
 }
 
-// TS: filesAccess.ts:177: past 2000 pages and revisions of other pages read, the file is kept.
+// TS: hub/server/files.test.ts:229, KOB-441.
 #[test]
-fn other_pages_past_what_is_read_keep_the_file() {
+fn unrelated_revisions_do_not_count_against_the_other_page_limit() {
     let f = files("elsewhere-cap");
     let file = f.uploaded(&f.w.owner);
     let id = file["storageId"].as_str().unwrap();
-    // The other page and 1999 of its revisions are the 2000 rows read.
     f.app()
         .store
         .write(|w| {
@@ -534,8 +533,13 @@ fn other_pages_past_what_is_read_keep_the_file() {
         .unwrap();
     let doc = f.app().store.read(|r| Ok(r.get(Table::Docs, &f.doc)?.unwrap())).unwrap();
     let uses = || f.app().store.read(|r| Ok(elsewhere_uses(r, &doc, id)?)).unwrap();
+    assert!(!uses());
+    let last = f.w.put(Table::DocRevisions, json!({
+        "docId": f.other_doc, "workspaceId": f.w.ws, "revision": 2000,
+        "blocks": [{ "props": { "url": format!("/api/storage/test?storageId=%{:02X}{}", id.as_bytes()[0], &id[1..]) } }],
+    }));
     assert!(uses());
-    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 1999", [])?)).unwrap();
+    f.w.patch(Table::DocRevisions, &last, json!({ "blocks": [] }));
     assert!(!uses());
 }
 

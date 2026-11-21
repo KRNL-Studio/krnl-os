@@ -226,6 +226,19 @@ test('a file another page or its revision shows stays when it is taken off its o
   expect((await download(third.url)).status).not.toBe(200);
 });
 
+test('detach skips unrelated revisions and ignores file references in another workspace (KOB-441)', async () => {
+  const { file } = await uploaded();
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+    select 'unrelated-' || n, 'docRevisions', n, jsonb_build_object('workspaceId', $1::text, 'docId', $2::text,
+      'revision', n, 'markdown', 'Unrelated') from generate_series(1, 2000) n`, [ws, otherDocId]);
+  await edit(outsider, async ctx => {
+    await ctx.db.insert('docRevisions', { docId: foreignDocId, workspaceId: foreignWs, revision: 1,
+      markdown: `![](atlas://file/${file.storageId})`, createdBy: outsiderId, createdAt: Date.now(), kind: 'edit' });
+  });
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
+  expect((await download(file.url)).status).not.toBe(200);
+});
+
 test('a page cannot newly show a file another page holds, and keeps one it already showed (KOB-406)', async () => {
   const { file } = await uploaded();
   const me = async (ctx: Parameters<Parameters<typeof edit>[1]>[0]) => (await ctx.db.get('members', ownerId))!;

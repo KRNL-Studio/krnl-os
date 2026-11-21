@@ -19,6 +19,7 @@ mod docs;
 mod index;
 mod numbers;
 mod ops;
+mod revision_files;
 mod schema;
 mod search;
 pub mod sign_in;
@@ -36,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension};
 pub use docs::{Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
+pub use revision_files::unescape_reference_text;
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
@@ -334,6 +336,7 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     )?;
     // The search indexes' triggers call it on every write (search.rs).
     search::register(&conn)?;
+    revision_files::register(&conn)?;
     Ok(conn)
 }
 

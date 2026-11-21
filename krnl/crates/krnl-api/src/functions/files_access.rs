@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{unescape_reference_text, Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
@@ -436,31 +436,8 @@ fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> 
     if truthy(blocks) {
         text.push_str(&blocks.map(Value::to_string).unwrap_or_default());
     }
-    let text = unescaped(&text);
+    let text = unescape_reference_text(&text);
     text.contains(&format!("atlas://file/{storage_id}")) || text.contains(&format!("storageId={storage_id}"))
-}
-
-/// Text with each %XX escape of an ASCII character read as that character, as a browser reads a
-/// link's query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
-/// TS: hub/convex/filesAccess.ts:171 unescaped
-fn unescaped(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let hex = |b: u8| (b as char).to_digit(16);
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if let (b'%', Some(&high), Some(&low)) = (bytes[at], bytes.get(at + 1), bytes.get(at + 2)) {
-            if let (Some(high @ 0..=7), Some(low)) = (hex(high), hex(low)) {
-                out.push((high * 16 + low) as u8);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    // Only ASCII bytes were put in for whole escapes, so the text is still UTF-8.
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 /// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
@@ -483,7 +460,7 @@ fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
     Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty())
 }
 
-/// Past this many pages and revisions of other pages read, a file is kept rather than risk one not
+/// Past this many other pages read, a file is kept rather than risk one not
 /// read. TS: hub/convex/filesAccess.ts:177
 const OTHER_PAGES_CHECKED: u32 = 2000;
 
@@ -493,21 +470,16 @@ const OTHER_PAGES_CHECKED: u32 = 2000;
 /// TS: hub/convex/filesAccess.ts:194 elsewhereUses
 fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let read = Cell::new(0);
-    // Each page and revision read counts; at the cap the file is kept.
+    // At the page cap the file is kept.
     let at_cap = || {
         read.set(read.get() + 1);
         read.get() >= OTHER_PAGES_CHECKED
     };
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    let revisions_show = |doc_id: &str| -> AppResult<bool> {
+    let unsettled = |doc_id: &str| -> AppResult<bool> {
         // Typing there not yet in its row may show the file: keep it rather than read the steps.
         let typing = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
-        if !take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty() {
-            return Ok(true);
-        }
-        let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
-        let keeps = |_: &Viewer, rev: &Doc| shows(rev.get("markdown"), rev.get("blocks"), storage_id) || at_cap();
-        Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty())
+        Ok(!take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty())
     };
     let failed = RefCell::new(None);
     let keeps = |_: &Viewer, other: &Doc| {
@@ -517,7 +489,7 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
         if content_uses(other, storage_id) || at_cap() {
             return true;
         }
-        revisions_show(str_of(other, "_id")).unwrap_or_else(|e| {
+        unsettled(str_of(other, "_id")).unwrap_or_else(|e| {
             // Stop at once: the error is the answer.
             *failed.borrow_mut() = Some(e);
             true
@@ -527,7 +499,18 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let found = !r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty();
     match failed.into_inner() {
         Some(e) => Err(e),
-        None => Ok(found),
+        None if found => Ok(true),
+        // TS: hub/server/engine/runtime.ts revisionFileUsedElsewhere.
+        None => Ok(r
+            .conn()
+            .query_row(
+                "select exists(select 1 from docRevisionFiles f join docs p on p.id = f.docId
+             where f.workspaceId = ?1 and f.storageId = ?2 and f.docId <> ?3
+             and p.doc ->> '$.workspaceId' = ?1)",
+                krnl_store::rusqlite::params![str_of(doc, "workspaceId"), storage_id, str_of(doc, "_id")],
+                |row| row.get(0),
+            )
+            .map_err(anyhow::Error::from)?),
     }
 }
 

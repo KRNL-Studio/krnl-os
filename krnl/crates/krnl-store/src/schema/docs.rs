@@ -57,6 +57,38 @@ pub(super) static SCHEMA: Schema = Schema {
             search!("docs", "search_tail", "searchTail"),
             search!("docs", "search_title", "title"),
         ),
+    },
+    Migration {
+        name: "docs/003-revision-files",
+        sql: "
+            create table docRevisionFiles (
+                workspaceId text not null,
+                storageId text not null,
+                docId text not null,
+                revisionId text not null references docRevisions(id) on delete cascade,
+                primary key (workspaceId, storageId, docId, revisionId)
+            ) without rowid;
+            create index docRevisionFiles_by_revision on docRevisionFiles (revisionId);
+            insert into docRevisionFiles
+                select doc ->> '$.workspaceId', value, doc ->> '$.docId', docRevisions.id
+                from docRevisions, json_each(krnl_revision_file_ids(doc))
+                where doc ->> '$.workspaceId' is not null and doc ->> '$.docId' is not null;
+            create trigger docRevisionFiles_insert after insert on docRevisions
+                when new.doc ->> '$.workspaceId' is not null and new.doc ->> '$.docId' is not null
+            begin
+                insert into docRevisionFiles
+                    select new.doc ->> '$.workspaceId', value, new.doc ->> '$.docId', new.id
+                    from json_each(krnl_revision_file_ids(new.doc));
+            end;
+            create trigger docRevisionFiles_update after update of doc on docRevisions
+                when old.doc is not new.doc
+            begin
+                delete from docRevisionFiles where revisionId = old.id;
+                insert into docRevisionFiles
+                    select new.doc ->> '$.workspaceId', value, new.doc ->> '$.docId', new.id
+                    from json_each(krnl_revision_file_ids(new.doc))
+                    where new.doc ->> '$.workspaceId' is not null and new.doc ->> '$.docId' is not null;
+            end;",
     }],
     indexes: &[
         Index::new(Table::Docs, "by_workspaceId", &["workspaceId"]),

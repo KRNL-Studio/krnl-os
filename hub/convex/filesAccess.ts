@@ -11,6 +11,7 @@ import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
 import { publicOrigin } from '../server/files';
+import { revisionFileUsedElsewhere } from '../server/engine/runtime';
 
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
@@ -174,7 +175,7 @@ function unescaped(text: string) {
 }
 
 const REVISIONS_CHECKED = 2000;
-/** Past this many pages and revisions of other pages read, a file is kept rather than risk one not read. */
+/** Past this many other pages read, a file is kept rather than risk one not read. */
 const OTHER_PAGES_CHECKED = 2000;
 
 /** Whether a kept revision of the page shows the file, so restoring or reading it still needs it. */
@@ -200,12 +201,8 @@ async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage
     // Typing there not yet in its row may show the file: keep it rather than read the steps.
     if (await ctx.db.query('docEdits').withIndex('by_docId', q => q.eq('docId', other._id)).first()) return true;
     if (++read >= OTHER_PAGES_CHECKED) return true;
-    for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', other._id))) {
-      if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
-      if (++read >= OTHER_PAGES_CHECKED) return true;
-    }
   }
-  return false;
+  return revisionFileUsedElsewhere(doc.workspaceId, doc._id, storageId);
 }
 
 /** The files content points at: an image, file block or link to one. */
