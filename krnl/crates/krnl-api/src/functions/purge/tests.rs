@@ -22,6 +22,33 @@ use crate::functions::{find, job, now_ms, Job};
 
 type Rows = BTreeMap<String, (Table, Value)>;
 
+// TS: hub/convex/lib/purge.ts children. Project issues follow status and rank before creation.
+#[test]
+fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
+    let w = World::new("purge-index-order");
+    let project = w.put(Table::Projects, json!({ "workspaceId": w.ws, "name": "Project" }));
+    let issue = |rank: i64| {
+        w.put(
+            Table::Issues,
+            json!({
+                "workspaceId": w.ws, "projectId": project, "status": "todo", "rank": rank, "title": "Issue",
+            }),
+        )
+    };
+    let earlier = issue(2);
+    let later = issue(1);
+    w.app
+        .store
+        .write(|tx| {
+            let mut counts = Counts::default();
+            assert!(!pass(tx, &root(RootKind::Project, &project), &mut counts, 1)?);
+            assert!(tx.get(Table::Issues, &earlier)?.is_some());
+            assert!(tx.get(Table::Issues, &later)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app

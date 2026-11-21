@@ -797,7 +797,7 @@ fn cost(table: Table) -> i64 {
 
 /// The rows a link finds under a frame, at most `take`. Purge is internal: no member is asking, so
 /// access refuses nothing, and it reads every row. TS: lib/purge.ts:589 children
-fn children(r: &Read, child: Table, eq: &[(&str, &str)], frame: &Frame, take: i64) -> AppResult<Vec<Doc>> {
+fn children(r: &Read, child: Table, index: &str, eq: &[(&str, &str)], frame: &Frame, take: i64) -> AppResult<Vec<Doc>> {
     let mut fixed: Vec<(&str, Value)> = Vec::new();
     for (field, from) in eq {
         let value = if *from == "_id" {
@@ -811,7 +811,13 @@ fn children(r: &Read, child: Table, eq: &[(&str, &str)], frame: &Frame, take: i6
         };
         fixed.push((*field, value));
     }
-    Ok(take_rows(r.scan(child, &fixed, Order::Asc, None)?, take.max(0) as usize))
+    let take = take.max(0) as usize;
+    if let Ok(index) = Index::get(child, index) {
+        let range = fixed.into_iter().fold(index.all(), |range, (field, value)| range.eq(field, value));
+        return Ok(take_rows(r.walk(&range, Order::Asc, None)?, take));
+    }
+    // Some equality-only links have no native index. Their hosted index ends at the fixed keys.
+    Ok(take_rows(r.scan(child, &fixed, Order::Asc, None)?, take))
 }
 
 fn id_of(row: &Doc) -> String {
@@ -1354,10 +1360,10 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
                     _ => stack[last].edge += 1,
                 }
             }
-            Link::Under { eq, .. } if is_leaf(child) => {
+            Link::Under { index, eq, .. } if is_leaf(child) => {
                 // Nothing hangs off these rows: take a batch and remove it.
                 let take = (counts.room(batch) / cost(child)).clamp(1, READ_BATCH);
-                let rows = children(w, child, eq, frame, take)?;
+                let rows = children(w, child, index, eq, frame, take)?;
                 if rows.is_empty() {
                     stack[last].edge += 1;
                     continue;
@@ -1375,9 +1381,9 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
                     remove_row(w, child, row, counts)?;
                 }
             }
-            Link::Under { eq, .. } => {
+            Link::Under { index, eq, .. } => {
                 // Rows with children of their own are walked one at a time. Enough are read that one is not on the stack.
-                let rows = children(w, child, eq, frame, stack.len() as i64 + 1)?;
+                let rows = children(w, child, index, eq, frame, stack.len() as i64 + 1)?;
                 match rows.into_iter().find(|row| !open.contains(&(child, id_of(row)))) {
                     Some(next) => push(&mut stack, &mut open, child, next),
                     None => stack[last].edge += 1,
@@ -1441,7 +1447,9 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
                                         None => Vec::new(),
                                     }
                                 }
-                                Link::Under { eq, .. } => children(r, child, eq, &frame, tally.left() + 1)?,
+                                Link::Under { index, eq, .. } => {
+                                    children(r, child, index, eq, &frame, tally.left() + 1)?
+                                }
                             };
                             for row in found {
                                 if !tally.live(child, row, &mut stack) {
