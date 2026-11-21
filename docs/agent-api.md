@@ -1461,7 +1461,7 @@ Read document metadata, accessible links, backlinks and parent/child pages.
 
 ## doc_metadata
 
-Update document type, tags, source URL or review workflow. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.
+Update document type, tags, source URL or review workflow. Replacing tags requires expectedMetadataVersion from doc_details (use 0 if absent). A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -1474,6 +1474,7 @@ Update document type, tags, source URL or review workflow. A human must approve 
 | `reviewDueAt` | number or null | no |  |
 | `supersededBy` | string or null | no |  |
 | `expectedRevision` | number | no |  |
+| `expectedMetadataVersion` | integer | no |  |
 
 ## doc_move
 
@@ -1590,6 +1591,7 @@ Start another agent on its own device (it needs a runner there) or in the cloud.
 | `prompt` | string | yes |  |
 | `issue` | string | no |  |
 | `project` | string | no |  |
+| `thread` | string | no | Message ID for the thread the agent should report in. |
 | `cwd` | string | no | Working directory on that device; must be one its runner allows. |
 
 ## runs
