@@ -27,6 +27,7 @@ export default defineConfig({
     projects: [
       {
         extends: false,
+        resolve: { tsconfigPaths: true },
         test: {
           ...backend,
           name: 'app',
