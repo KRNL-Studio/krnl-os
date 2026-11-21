@@ -85,7 +85,7 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
         1793927225003.5,
         json!({ "workspaceId": w.ws, "databaseId": db, "sequence": 2,
         "order": 2048, "archived": false, "values": { "company": [acme], "title": "Lead" }, "createdBy": w.me,
-        "editedBy": w.me, "editedAt": 1793927225003.0_f64 }),
+        "editedBy": w.me, "editedAt": 1793927225003.0_f64, "searchText": "Lead" }),
     );
     kept(
         &w,
@@ -159,6 +159,9 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     assert_eq!(row["relations"]["company"]["rows"][0]["title"], "Acme");
     let history = w.ok(&w.owner, "databases:history", json!({ "databaseId": db, "rowId": lead }));
     assert_eq!(history["page"][0]["propertyId"], "__created");
+    // TS: hub/convex/search.ts:73. After move-in it is found under the same id.
+    let hits = w.ok(&w.owner, "search:all", json!({"workspaceId":w.ws,"q":"lead"}));
+    assert!(hits.as_array().unwrap().iter().any(|hit| hit["kind"] == "row" && hit["id"] == lead));
 
     // A copy of a row that has moved in already (here, or on a device sync brought it from) goes,
     // and the row is left as it is.

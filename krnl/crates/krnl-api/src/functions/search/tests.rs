@@ -1,10 +1,9 @@
 //! `search:all` on a real store: the cases of visibleListings.test.ts and folders.test.ts that ask it, and the
 //! hit shapes search.ts gives. Rows today's tests insert with `t.run` are put in the store the same way.
 //!
-//! Ported (TS: hub/convex/): visibleListings.test.ts:42 hidden better matches, :66 a doc by its title behind 500
-//! others; folders.test.ts:66 a restricted folder's search part; databaseAgent.test.ts:203 a row's url. Not ported:
-//! visibleListings.test.ts:23 (boards: no boards table until T7, KOB-187); deleteForever.test.ts:512 (comes with
-//! deletions.ts).
+//! Ported (TS: hub/convex/): visibleListings.test.ts:23 visible boards, :42 hidden better matches, :66 a doc
+//! by its title behind 500 others; folders.test.ts:66 a restricted folder's search part; databaseAgent.test.ts:203
+//! a row's url. Not ported: deleteForever.test.ts:512 (comes with deletions.ts).
 
 use krnl_core::Table;
 use serde_json::{json, Value};
@@ -76,6 +75,55 @@ fn kinds(hits: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = hits.iter().map(|h| h["kind"].as_str().unwrap().to_owned()).collect();
     out.sort();
     out
+}
+
+// TS: hub/convex/visibleListings.test.ts:23
+#[test]
+fn boards_in_a_folder_i_cannot_open_do_not_hide_a_board_i_can_find() {
+    let x = atlas("search-boards");
+    let create = |name: &str, folder: Option<&str>| {
+        let mut args = json!({"workspaceId":x.w.ws,"projectId":x.project,"name":name});
+        if let Some(folder) = folder {
+            args["folderId"] = json!(folder);
+        }
+        x.w.ok(&x.w.owner, "boards:create", args)
+    };
+    for n in 0..6 {
+        create(&format!("Plan {n}"), Some(&x.admin));
+    }
+    let archived = create("Archived plan", None);
+    x.w.ok(&x.w.owner, "boards:update", json!({"boardId":archived,"archived":true}));
+    let open = create("Plan for everyone", None);
+    let loose = x.w.ok(&x.w.owner, "boards:create", json!({"workspaceId":x.w.ws,"name":"Loose plan"}));
+    assert_eq!(
+        x.search(&x.sam, "  PLAN ").into_iter().filter(|h| h["kind"] == "board").collect::<Vec<_>>(),
+        [
+            json!({"kind":"board","id":open,"title":"Plan for everyone","sub":"Vale","projectId":x.project}),
+            json!({"kind":"board","id":loose,"title":"Loose plan","sub":"Board"}),
+        ],
+    );
+    assert_eq!(titles(&x.search(&x.w.owner, "plan"), "board"), ["Plan 0", "Plan 1", "Plan 2", "Plan 3", "Plan 4"]);
+}
+
+// TS: hub/convex/search.ts:53 and hub/convex/lib/access.ts:570
+#[test]
+fn template_pages_are_searchable_where_their_database_is_visible() {
+    let x = atlas("search-template");
+    let database = x.w.ok(
+        &x.w.owner,
+        "databases:create",
+        json!({"workspaceId":x.w.ws,"projectId":x.project,"folderId":x.admin,"name":"Private",
+               "properties":[{"id":"title","name":"Name","type":"title"}]}),
+    );
+    x.w.ok(
+        &x.w.owner,
+        "databaseTemplates:save",
+        json!({"databaseId":database,"name":"Quillwort template","values":{}}),
+    );
+    assert_eq!(titles(&x.search(&x.w.owner, "quillwort"), "doc"), ["Quillwort template"]);
+    assert!(x.search(&x.sam, "quillwort").is_empty());
+    x.w.ok(&x.w.owner, "folders:setAccess", json!({"folderId":x.admin,"members":null}));
+    assert_eq!(titles(&x.search(&x.sam, "quillwort"), "doc"), ["Quillwort template"]);
 }
 
 // TS: hub/convex/visibleListings.test.ts:42

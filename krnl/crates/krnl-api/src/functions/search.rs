@@ -1,10 +1,9 @@
 //! hub/convex/search.ts: `search:all`, the command menu's search on the device. Everything matching that the member
-//! can see: issues, docs, database rows, folders and chat, each checked where it is filed, so nothing in a folder that
+//! can see: issues, docs, database rows, boards, folders and chat, each checked where it is filed, so nothing in a folder that
 //! shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
 //! today's backend ranks them.
 //!
-//! Board names are still missing from command-menu search (KOB-500, TS: search.ts:79), and kept database rows
-//! appear after move-in puts them in the searched table. Template pages are placed by their database through
+//! Kept database rows appear after move-in puts them in the searched table. Template pages are placed by their database through
 //! `Access::list_place` (TS: lib/access.ts:570-575).
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
@@ -15,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, SearchIndex, SearchQuery};
+use krnl_store::{Doc, Index, Order, Read, SearchIndex, SearchQuery};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -180,6 +179,31 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
     let rows = page.map(|_| row_hits);
     let before = Visible::from_rows(std::mem::take(&mut out)).flatten();
+
+    // TS: hub/convex/search.ts:77. Only active boards count towards the scan budget.
+    let range = Index::get(Table::Boards, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
+    let mut active = 0;
+    let boards =
+        r.walk(&range, Order::Asc, None)?.filter(|b| b.get("archived") == Some(&Value::Bool(false))).take_while(|_| {
+            active += 1;
+            active <= 2000
+        });
+    let (boards, _) = ask_page(
+        boards,
+        &viewer,
+        |b| Ok(str_of(b, "name").to_lowercase().contains(&lower) && at(b)?.boards >= Level::View),
+        5,
+    )?;
+    for b in boards {
+        let row = b.get();
+        let project_id = opt(row, "projectId");
+        let sub = match project_id {
+            Some(p) => projects.name(r, p)?,
+            None => "Board".to_owned(),
+        };
+        let shown = hit("board", str_of(row, "_id"), str_of(row, "name"), &sub, &[("projectId", project_id)]);
+        out.push(b.map(|_| shown));
+    }
 
     let folders = ac.folders()?;
     let mut shown = 0;
