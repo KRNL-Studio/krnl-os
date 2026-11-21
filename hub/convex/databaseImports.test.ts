@@ -230,3 +230,42 @@ test.each(['key', 'person'] as const)('refuses a fresh or legacy chunk that can 
     expect(await titles(owner, databaseId)).toEqual(['Original']);
   }
 });
+
+test.each(['relation title', 'relation ID', 'option name', 'option ID', 'multi-select'] as const)(
+  'refuses a fresh or legacy chunk that can alias the %s',
+  async (kind) => {
+    const { t, owner, databaseId, workspaceId } = await world();
+    let property = kind === 'multi-select' ? 'tags' : 'stage';
+    let reference = kind === 'option name' ? 'New' : kind === 'option ID' ? 'new' : 'hot, cold';
+    let relation: Property | undefined;
+    if (kind === 'relation title' || kind === 'relation ID') {
+      const relatedId = await owner.mutation(api.databases.create, { workspaceId, name: 'Companies', properties });
+      await owner.mutation(api.databases.rowsAdd, { databaseId: relatedId, rows: [{ title: 'Acme' }] });
+      const rows = (await owner.query(api.databases.view, { databaseId: relatedId, request: { limit: 1 } })).rows;
+      reference = kind === 'relation title' ? 'Acme' : rows[0]._id;
+      property = 'company';
+      relation = { id: property, name: 'Company', type: 'relation', settings: { relation: { databaseId: relatedId, twoWay: false } } };
+    }
+    for (const legacy of [false, true]) {
+      const importId = await owner.mutation(api.databaseImports.start, {
+        databaseId, batchId: `reference-${legacy}`, total: 1, columns: ['title', property],
+        newProperties: relation && !legacy ? [relation] : [],
+      });
+      await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Unsafe', `${reference[0]}\0${reference.slice(1)}`]] });
+      if (legacy) {
+        await t.run(async (ctx) => {
+          const chunk = await ctx.db.query('databaseImportChunks')
+            .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
+          await ctx.db.patch('databaseImportChunks', chunk!._id, { records: [['Unsafe', reference]] });
+        });
+      }
+      await owner.mutation(api.databaseImports.run, { importId });
+      await t.finishAllScheduledFunctions(() => {});
+      expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
+        status: 'failed', added: 0, updated: 0,
+        errors: [{ row: 2, message: expect.stringContaining(legacy ? 'Start the import again' : 'null character') }],
+      });
+      expect(await titles(owner, databaseId)).toEqual([]);
+    }
+  },
+);

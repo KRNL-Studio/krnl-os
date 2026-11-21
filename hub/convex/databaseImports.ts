@@ -78,14 +78,15 @@ async function rowFor(
     return { error: messageOf(error) };
   }
   for (const [i, property] of mapping.entries()) {
-    if (!property || (property.id !== key?.id && property.type !== 'person')) continue;
+    if (!property || (property.id !== key?.id && !['person', 'relation', 'select', 'status', 'multi_select'].includes(property.type))) continue;
     const cell = record[i] ?? '';
     // Older chunks lost null characters on write, so their matching input cannot be verified.
     if (legacy && (property.id === key?.id || cell.trim()))
       return { error: `${property.name}: Start the import again to verify the original value.` };
     if (!cell.includes('\0')) continue;
     try {
-      const original = csvValues([cell], [property], members)[property.id];
+      // A reference with a null character cannot be an ID or be looked up as a title in the hosted store.
+      const original = property.type === 'relation' ? undefined : csvValues([cell], [property], members)[property.id];
       if (stableSerialize(original) === stableSerialize(values[property.id])) continue;
     } catch {
       // The original cannot name the target that the cleaned value names.

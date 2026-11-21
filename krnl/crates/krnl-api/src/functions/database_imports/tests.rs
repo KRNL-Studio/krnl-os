@@ -696,7 +696,7 @@ fn import_copies_a_default_template_with_a_configured_linked_database() {
     assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
 }
 
-// TS: hub/convex/databaseImports.ts:147. A failed import keeps the rows it added in its batch, and
+// TS: hub/convex/databaseImports.ts:148. A failed import keeps the rows it added in its batch, and
 // databases:undo with that batch takes them back where nothing changed them since.
 #[test]
 fn a_failed_import_is_undone_by_its_batch_and_later_edits_stay() {
@@ -787,7 +787,7 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_key_or_person() {
     }
 }
 
-// TS: hub/convex/databaseImports.ts:224-234. Count cells as sent. Free text still loses null
+// TS: hub/convex/databaseImports.ts:225-235. Count cells as sent. Free text still loses null
 // characters when it is parsed, while clean person references still resolve by name and ID.
 #[test]
 fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
@@ -822,7 +822,7 @@ fn records_lose_nul_only_after_the_limits_count_them_as_sent() {
     assert!(rows.iter().any(|r| r["values"]["title"] == "By name" && r["values"]["notes"] == "ab"));
 }
 
-// TS: hub/convex/databaseImports.ts:187 propertiesFor prunes template presets; a stored template without
+// TS: hub/convex/databaseImports.ts:188 propertiesFor prunes template presets; a stored template without
 // values must not panic, and a later refusal in start rolls the new property and the prune back.
 #[test]
 fn start_prunes_a_template_without_values_and_rolls_back_a_later_refusal() {
@@ -923,7 +923,7 @@ fn a_property_made_automatic_after_checking_stops_writing() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:311-329. process refuses a departed member before it looks for the
+// TS: hub/convex/databaseImports.ts:312-330. process refuses a departed member before it looks for the
 // chunk, and a lost chunk after that.
 #[test]
 fn process_refuses_a_departed_member_before_a_lost_chunk() {
@@ -946,7 +946,7 @@ fn process_refuses_a_departed_member_before_a_lost_chunk() {
     assert!(t.rows().is_empty());
 }
 
-// TS: hub/convex/databaseImports.ts:167-170, :249-251 and :53. start needs a member with edit access;
+// TS: hub/convex/databaseImports.ts:168-171, :249-251 and :53. start needs a member with edit access;
 // latest, and get through mineFor, need a member.
 #[test]
 fn start_and_latest_refuse_outsiders_and_viewers() {
@@ -966,4 +966,55 @@ fn start_and_latest_refuse_outsiders_and_viewers() {
     assert_eq!(t.w.refused(&viewer, "databaseImports:start", t.start_args(1)), "You need edit access to docs here");
     assert_eq!(t.w.ok(&viewer, "databaseImports:latest", json!({"databaseId":t.db})), Value::Null);
     assert_eq!(t.count(Table::DatabaseImports), 1);
+}
+
+// TS: hub/convex/databaseImports.test.ts:234
+#[test]
+fn a_fresh_or_legacy_chunk_cannot_alias_a_relation_or_option() {
+    let t = ImportWorld::new();
+    let related_id = t.w.ok(
+        &t.w.owner,
+        "databases:create",
+        json!({
+            "workspaceId":t.w.ws, "name":"Companies", "properties":properties()
+        }),
+    );
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":related_id,"rows":[{"title":"Acme"}]}));
+    let related_rows = t.w.ok(&t.w.owner, "databases:view", json!({"databaseId":related_id,"request":{"limit":1}}));
+    for (i, (property, reference)) in [
+        ("company", "Acme"),
+        ("company", related_rows["rows"][0]["_id"].as_str().unwrap()),
+        ("stage", "New"),
+        ("stage", "new"),
+        ("tags", "hot, cold"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for legacy in [false, true] {
+            let mut a = t.start_args(1);
+            a["columns"] = json!(["title", property]);
+            if i == 0 && !legacy {
+                a["newProperties"] = json!([{
+                    "id":property, "name":"Company", "type":"relation",
+                    "settings":{"relation":{"databaseId":related_id,"twoWay":false}}
+                }]);
+            }
+            let id = t.call("start", a).as_str().unwrap().to_owned();
+            let raw = format!("{}\u{0}{}", &reference[..1], &reference[1..]);
+            t.upload(&id, 0, json!([["Unsafe", raw]]));
+            if legacy {
+                legacy_chunk(&t, &id, json!([["Unsafe", reference]]));
+            }
+            t.call("run", json!({"importId":id}));
+            t.work(&id);
+            let job = t.job(&id);
+            assert_eq!(job["status"], "failed");
+            assert_eq!(job["added"], 0);
+            assert_eq!(job["updated"], 0);
+            let message = job["errors"][0]["message"].as_str().unwrap();
+            assert!(message.contains(if legacy { "Start the import again" } else { "null character" }), "{message}");
+            assert!(t.rows().is_empty());
+        }
+    }
 }
