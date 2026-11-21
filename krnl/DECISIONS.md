@@ -4,6 +4,29 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: unusual database view requests keep the desktop evaluator's limits (KOB-409)
+
+Keep the following differences for requests and stored rows the hub client does not produce.
+The stored-data cases would widen the desktop query or require a fuller PostgreSQL cast implementation.
+
+- PostgreSQL keeps microseconds from a date cell and rounds longer fractions. The core reads
+  date text to millisecond precision (`database_query.rs`, `timestamptz` and `instant_of`).
+- Node's base64url decoder can stop at characters the core skips (`cursor_keys` and
+  `base64_lenient`). A hand-written view cursor can therefore decode on the core alone.
+- A valid cursor sent with `rowIds` passes the core's cursor checks and the IDs select the
+  rows. The hosted query refuses its unused cursor parameters. The client sends a null
+  cursor with changed row IDs.
+- For a nested view with sorts, PostgreSQL can join a first ancestor from another database.
+  The core reads only this database's rows and falls back to the child's sort values
+  (`database_view` and `view`).
+- PostgreSQL accepts text array literals as cursor paths and some float spellings, such as
+  hexadecimal floats, inside paths. The core accepts JSON arrays and its decimal and
+  special float syntax (`key_param` and `float8`).
+- PostgreSQL can compute calendar days outside the core's timezone and epoch range. The
+  core answers “timestamp out of range” for those values (`micros_of_seconds` and `zone_day`).
+
+The hosted reference is `hub/server/engine/databaseQuery.ts` in `compileDatabaseView`.
+
 ## 21 Nov 2026: an MCP connection is reviewed in the app, not the browser
 
 Decided by the orchestrator after the Mac walk and review of KOB-187.
