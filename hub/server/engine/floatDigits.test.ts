@@ -233,6 +233,22 @@ test('a cursor from before the fix whose row has been deleted since repeats rows
   }
 });
 
+test('an anchor outside the index range uses the same fallback as a missing anchor', async () => {
+  const foreign = 'cursor_outside_range';
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, 'githubDeliveries', $2, '{"at":2}')`, [foreign, TIMES.at(-1)! + 1000]);
+  const cursor = (id: string) => JSON.stringify(['1', String(cut(TIMES[50])), JSON.stringify(id)]);
+  for (const order of ['asc', 'desc'] as const) {
+    for (const bound of ['cursor', 'endCursor'] as const) {
+      const args = { byAt: true, order, numItems: ROWS, cursor: null };
+      const missing = await query('page', { ...args, [bound]: cursor('cursor_missing_range') });
+      const outside = await query('page', { ...args, [bound]: cursor(foreign) });
+      expect(missing.ids.length).toBeGreaterThan(0);
+      expect(missing.ids.length).toBeLessThan(ROWS);
+      expect(outside.ids).toEqual(missing.ids);
+    }
+  }
+});
+
 test('a database view pages by sort keys that need more than 15 digits, and returns exact creation times', async () => {
   const rows: string[] = [];
   const times: number[] = [];

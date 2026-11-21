@@ -134,7 +134,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let end = place(opts.end_cursor.as_deref())?;
     let range = Index::get(Table::McpGrants, "by_userId")?.eq("userId", viewer.user_id.as_str());
     let ix = range.index();
-    let end = r.resolve_index_end(ix, Order::Desc, end)?;
+    let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     let (rows, done, cursor) = match end {
         Some(end) => (

@@ -200,7 +200,7 @@ impl Cursor {
     }
 
     /// TS: hub/server/engine/runtime.ts:884-900. Old cursors rounded this key to 15 digits.
-    fn correct_time(&mut self, read: &Read, index: &Index, earlier: bool) -> Result<()> {
+    fn correct_time(&mut self, scan: &IndexScan, index: &Index, earlier: bool) -> Result<()> {
         if !self.from_wire || self.keys.len() != index.fields.len() + 2 {
             return Ok(());
         }
@@ -208,11 +208,7 @@ impl Cursor {
         let saved = self.keys[place].as_ref().and_then(Value::as_f64);
         let id = self.keys[place + 1].as_ref().and_then(Value::as_str);
         let (Some(saved), Some(id)) = (saved, id) else { return Ok(()) };
-        let created: Option<f64> = read
-            .conn()
-            .prepare_cached(&format!("select created from {} where id = ?1", index.table.name()))?
-            .query_row([id], |row| row.get(0))
-            .optional()?;
+        let created = scan.anchor_time(id)?;
         let time = created.unwrap_or_else(|| {
             let step = 10f64.powf(saved.abs().log10().floor() - 14.0);
             saved + if earlier { -step } else { step }
@@ -296,17 +292,33 @@ pub(crate) struct IndexScan<'r, 'c> {
     table: Table,
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
-    body: String,
     bounds: Vec<(String, Vec<Sql>)>,
     /// The key columns after the equal fields, then created and id: what the walk orders by.
     sort: Vec<String>,
     order: Order,
+    body: String,
     after: Option<Vec<Sql>>,
     batch: std::vec::IntoIter<Doc>,
     done: bool,
 }
 
 impl IndexScan<'_, '_> {
+    /// A cursor cannot use creation times from rows the range itself cannot reach.
+    fn anchor_time(&self, id: &str) -> Result<Option<f64>> {
+        let mut sql = format!("select created from {} where id = ?", self.table.name());
+        let mut params = vec![Sql::Text(id.to_owned())];
+        for (clause, values) in self.eq.iter().chain(&self.bounds) {
+            sql += &format!(" and {clause}");
+            params.extend(values.iter().cloned());
+        }
+        Ok(self
+            .read
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params_from_iter(params), |row| row.get(0))
+            .optional()?)
+    }
+
     /// The query for the next batch. The cursor comes before the bounds, so SQLite seeks to it
     /// rather than to a bound it is already past.
     fn query(&self) -> (String, Vec<Sql>) {
@@ -368,9 +380,17 @@ impl Iterator for IndexScan<'_, '_> {
 
 impl<'c> Read<'c> {
     /// Correct an end cursor once, before using it with `Index::is_past`.
-    pub fn resolve_index_end(&self, index: &Index, order: Order, mut end: Option<Cursor>) -> Result<Option<Cursor>> {
+    pub fn resolve_index_end(
+        &self,
+        range: &IndexRange,
+        order: Order,
+        mut end: Option<Cursor>,
+    ) -> Result<Option<Cursor>> {
         if let Some(cursor) = &mut end {
-            cursor.correct_time(self, index, order == Order::Desc)?;
+            let index = range.index();
+            let eq = index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect::<Vec<_>>();
+            let scan = self.index_scan(range, &eq, order, None)?;
+            cursor.correct_time(&scan, index, order == Order::Desc)?;
         }
         Ok(end)
     }
@@ -382,6 +402,26 @@ impl<'c> Read<'c> {
         range: &IndexRange,
         order: Order,
         after: Option<&Cursor>,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, "doc".into())
+    }
+
+    /// Walk a scoped range without transferring fields the caller does not read.
+    pub fn walk_projected<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, None, crate::docs::projection(fields))
+    }
+
+    fn walk_body<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+        body: String,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
@@ -403,26 +443,6 @@ impl<'c> Read<'c> {
         after: Option<&Cursor>,
     ) -> Result<IndexScan<'r, 'c>> {
         let index = range.index;
-    ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, after, "doc".into())
-    }
-
-    /// Walk a scoped range without transferring fields the caller does not read.
-    pub fn walk_projected<'r>(
-        &'r self,
-        range: &IndexRange,
-        order: Order,
-        fields: &[&str],
-    ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, None, crate::docs::projection(fields))
-    }
-
-    fn walk_body<'r>(
-        &'r self,
-        range: &IndexRange,
-        order: Order,
-        after: Option<&Cursor>,
-        body: String,
         let rest = &index.fields[eq.len()..];
         let mut sort: Vec<String> = rest.iter().flat_map(|f| columns(f)).collect();
         sort.push("created".into());
@@ -445,18 +465,7 @@ impl<'c> Read<'c> {
                 bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
             }
         }
-        let after = after
-            .map(|cursor| {
-                if cursor.from_wire {
-                    let mut cursor = cursor.clone();
-                    cursor.correct_time(self, index, order == Order::Asc)?;
-                    cursor.resume(index, eq.len())
-                } else {
-                    cursor.resume(index, eq.len())
-                }
-            })
-            .transpose()?;
-        Ok(IndexScan {
+        let mut scan = IndexScan {
             read: self,
             table: index.table,
             eq: eq_terms,
@@ -464,10 +473,22 @@ impl<'c> Read<'c> {
             sort,
             order,
             body: "doc".into(),
-            after,
+            after: None,
             batch: Vec::new().into_iter(),
             done: false,
-        })
+        };
+        scan.after = after
+            .map(|cursor| {
+                if cursor.from_wire {
+                    let mut cursor = cursor.clone();
+                    cursor.correct_time(&scan, index, order == Order::Asc)?;
+                    cursor.resume(index, eq.len())
+                } else {
+                    cursor.resume(index, eq.len())
+                }
+            })
+            .transpose()?;
+        Ok(scan)
     }
 }
 
@@ -843,7 +864,7 @@ mod tests {
         let page = |order, after: Option<&Cursor>, end: Option<Cursor>| {
             store
                 .read(|r| {
-                    let end = r.resolve_index_end(index, order, end)?;
+                    let end = r.resolve_index_end(&range, order, end)?;
                     let rows = r
                         .walk(&range, order, after)?
                         .take_while(|row| end.as_ref().is_none_or(|end| !index.is_past(row, end, order)))
@@ -856,6 +877,27 @@ mod tests {
         assert_eq!(page(Order::Desc, Some(&early), None), ["a", "old"]);
         assert_eq!(page(Order::Asc, None, Some(early.clone())), ["old", "a", "b"]);
         assert_eq!(page(Order::Desc, None, Some(late.clone())), ["new", "d", "c"]);
+
+        let outside = krnl_core::new_id(Table::Channels);
+        store
+            .write(|w| {
+                w.insert_moved(
+                    Table::Channels,
+                    &outside,
+                    base + 100.0,
+                    obj(json!({"workspaceId":"w","projectId":"another-project","name":"outside"})),
+                )
+            })
+            .unwrap();
+        let anchor = |id: &str| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", base.to_string(), json!(id).to_string()]).to_string()).unwrap()
+        };
+        let foreign = anchor(&outside);
+        let missing = anchor(&krnl_core::new_id(Table::Channels));
+        for order in [Order::Asc, Order::Desc] {
+            assert_eq!(page(order, Some(&foreign), None), page(order, Some(&missing), None));
+            assert_eq!(page(order, None, Some(foreign.clone())), page(order, None, Some(missing.clone())));
+        }
 
         store
             .write(|w| {

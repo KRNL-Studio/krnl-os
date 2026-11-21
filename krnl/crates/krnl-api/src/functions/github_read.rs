@@ -91,7 +91,7 @@ fn changelog(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let range =
         Index::get(Table::ChangelogEntries, "by_projectId_and_publishedAt")?.eq("projectId", project_id.as_str());
     let ix = range.index();
-    let end = r.resolve_index_end(ix, Order::Desc, end)?;
+    let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     // The project's readable proof covers each of its releases.
     let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };

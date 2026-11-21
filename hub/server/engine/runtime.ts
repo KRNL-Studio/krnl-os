@@ -928,7 +928,7 @@ function decodeCursor(c: string): (Value | undefined)[] {
 
 /* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
    page skip the rows between it and the row; cut downwards, it makes the page repeat rows. The cursor's last key
-   is the row's id, so take the time from the row. If the row has been deleted since, only the cut time is left:
+   is the row's id, so take the time from a row in the same range. If no anchor is in range, only the cut time is left:
    move it one step of the 15th digit so that the page takes in more rows, not fewer. That can repeat a few
    rows and never skips one. `bound` says which end of the page the cursor is. */
 async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound: 'start' | 'end'): Promise<(Value | undefined)[]> {
@@ -936,7 +936,8 @@ async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound
   const id = keys[s.fields.indexOf('_id')];
   const saved = keys[place];
   if (place < 0 || typeof id !== 'string' || typeof saved !== 'number') return keys;
-  const [row] = (await db.unsafe(`select creation_time from ${D()} where id = $1 and tbl = $2`, [id, s.t.key])) as unknown as { creation_time: number }[];
+  const p = new Params(); const where = s.where(p);
+  const [row] = (await db.unsafe(`select creation_time from ${D()} where ${where} and id = ${p.add(id)}`, p.values as never[])) as unknown as { creation_time: number }[];
   const step = 10 ** (Math.floor(Math.log10(Math.abs(saved))) - 14);
   // Earlier times take in more of an ascending page's start and of a descending page's end.
   const earlier = (s.order === 'asc') === (bound === 'start');
