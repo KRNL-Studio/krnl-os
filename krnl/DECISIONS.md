@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the baseline source publishes the imported document seed
+
+Decided for KOB-442. Move-in projects the final kept snapshot and all accepted deltas into
+the page's blocks, Markdown, search and backlinks before consuming the kept rows. The
+projection is a tracked local write. Content history and human attribution keep their
+exported values.
+
+In a shared import, the page must carry the pinned archive digest and importer plan.
+The seed identity is SHA-256 over the `krnl-doc-import-seed-v1` domain with a zero byte,
+then the JSON pair of the versioned import origin and page ID. Its first 128 bits form
+the typed `docUpdates` ID payload. The next 53 bits used by Yjs come from the low bits of
+digest bytes 16 through 23. The versioned `importSeed` marker also commits to the version
+and canonical document JSON. Creation time comes from the imported page.
+
+Only the verified baseline source writes the seed. Yjs can allocate item clocks and
+encode rich content in different orders across processes, so replicas wait for that one
+update before consuming their matching kept rows. They project the current merged editor
+state. A missing or unprovable origin leaves the kept rows available for migration.
+
 ## 21 Nov 2026: ordinary detach and sweep retain shared attachment bytes
 
 Decided for m-sweep-sync-claim. A document detach keeps shared storage metadata and bytes

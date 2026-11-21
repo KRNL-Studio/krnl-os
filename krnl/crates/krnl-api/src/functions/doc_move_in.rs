@@ -3,18 +3,26 @@
 //! moves into `docUpdates` in the same write that removes its imported snapshots and deltas.
 
 use anyhow::Context;
+use base64::Engine;
+use krnl_core::sync_types::{ImportOrigin, RowOrigin, TypedRowId};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::document::{check_document, parse_document, CheckError};
 use krnl_docs::pm::model::Node;
 use krnl_docs::pm::step::Step;
 use krnl_docs::pm::transform::Transform;
+use krnl_docs::yjs::{Mapping, YDoc};
 use krnl_store::rusqlite::{params, OptionalExtension};
-use krnl_store::{Read, Write};
+use krnl_store::sync_rebuild::SyncRowStateV2;
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
-use super::{doc_content, str_of, Job, Jobs};
+use super::{doc_content, fields, str_of, Job, Jobs};
 use crate::App;
+
+#[path = "doc_projection.rs"]
+pub(crate) mod doc_projection;
 
 pub const JOBS: Jobs = &[("docContent:moveIn", Job::Mutation(move_in))];
 
@@ -81,20 +89,33 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             tracing::warn!(page_id, "Imported document has no docs row");
             continue;
         };
-        // Not doc_content::latest_version: its store walk ends at a row it cannot load, so a damaged
-        // row would read as no content, and the page would be converted a second time.
-        match has_doc_updates(w, page_id) {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::warn!(page_id, "Imported document already has docUpdates rows");
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(page_id, %error, "Could not read existing document version");
-                continue;
-            }
-        }
         let workspace_id = str_of(&page, "workspaceId");
+        let shared = doc_content::active_sync_manifest(w)?.filter(|manifest| manifest.workspace.id() == workspace_id);
+        let seed = match shared {
+            None => None,
+            Some(manifest) => {
+                let Some(origin) = manifest.import else {
+                    tracing::warn!(page_id, "Shared kept editor rows need a verified import origin");
+                    continue;
+                };
+                if !has_import_origin(w, Table::Docs, page_id, &origin)? {
+                    tracing::warn!(page_id, "Shared page does not match the kept editor rows' import origin");
+                    continue;
+                }
+                Some(Seed::new(origin, page_id)?)
+            }
+        };
+        // The raw existence check counts damaged rows too. Only a received seed from the same
+        // origin is allowed to coexist with kept editor rows.
+        let existing = has_doc_updates(w, page_id)?;
+        let received = match (&seed, existing) {
+            (Some(seed), true) => w.get(Table::DocUpdates, &seed.id)?,
+            _ => None,
+        };
+        if existing && received.is_none() {
+            tracing::warn!(page_id, "Imported document already has unrelated docUpdates rows");
+            continue;
+        }
         if let Err(error) = check_rows(w, page_id, workspace_id) {
             tracing::warn!(page_id, %error, "Imported document rows are invalid");
             continue;
@@ -110,7 +131,33 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             tracing::warn!(page_id, "Imported document would not read back the same from Yjs");
             continue;
         }
-        doc_content::write_content(w, page_id, workspace_id, None, &doc, latest)?;
+        let projected = match (seed, received) {
+            (Some(seed), Some(received)) => {
+                if received.get("importSeed") != Some(&seed.marker(&doc, latest))
+                    || !has_import_origin(w, Table::DocUpdates, &seed.id, &seed.origin)?
+                {
+                    tracing::warn!(page_id, "Received editor seed does not match its kept content");
+                    continue;
+                }
+                doc_content::live_content(w, page_id)?
+                    .ok_or_else(|| AppError::app("conflict", "Imported editor seed is unavailable"))?
+                    .doc
+            }
+            (Some(seed), None) => {
+                // The baseline source publishes the one canonical update. Yjs internally
+                // iterates hash maps when assigning item clocks and encoding rich content.
+                if !baseline_source(w)? || w.moved_in_already(&seed.id)? {
+                    continue;
+                }
+                seed.insert(w, &page, &doc, latest)?;
+                doc
+            }
+            (None, _) => {
+                doc_content::write_content(w, page_id, workspace_id, None, &doc, latest)?;
+                doc
+            }
+        };
+        doc_projection::project(w, page_id, &projected)?;
         w.conn()
             .execute(
                 "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3
@@ -123,6 +170,96 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         crate::scheduler::run_after(w, 0.0, "docContent:moveIn", json!({ "after": last }))?;
     }
     Ok(Value::Null)
+}
+
+/// H2 can replace the source lookup with the verified baseline publisher from signed policy.
+fn baseline_source(r: &Read) -> AppResult<bool> {
+    Ok(r.conn()
+        .prepare_cached("select source_head is not null from sync_baseline_v2 where singleton = 1")
+        .and_then(|mut query| query.query_row([], |row| row.get(0)))
+        .map_err(anyhow::Error::from)?)
+}
+
+fn has_import_origin(r: &Read, table: Table, id: &str, origin: &ImportOrigin) -> AppResult<bool> {
+    let row = TypedRowId::new(table, id.to_owned())?;
+    Ok(matches!(r.sync_row_state_v2(&row)?, SyncRowStateV2::Live(RowOrigin::Imported(found)) if &found == origin))
+}
+
+struct Seed {
+    id: String,
+    identity: [u8; 32],
+    origin: ImportOrigin,
+}
+
+impl Seed {
+    fn new(origin: ImportOrigin, page: &str) -> AppResult<Self> {
+        let mut digest = Sha256::new();
+        digest.update(b"krnl-doc-import-seed-v1\0");
+        digest.update(serde_json::to_vec(&(&origin, page))?);
+        let identity: [u8; 32] = digest.finalize().into();
+        Ok(Self { id: seed_row_id(&identity), identity, origin })
+    }
+
+    fn marker(&self, doc: &Node, version: i64) -> Value {
+        let mut hash = Sha256::new();
+        hash.update(version.to_be_bytes());
+        hash.update(doc.to_json_string().as_bytes());
+        json!({ "format": 1, "identity": hex::encode(self.identity), "contentHash": hex::encode(hash.finalize()) })
+    }
+
+    fn insert(self, w: &Write, page: &Doc, doc: &Node, version: i64) -> AppResult<()> {
+        let client = u64::from_be_bytes(self.identity[16..24].try_into().expect("eight-byte slice")) & ((1 << 53) - 1);
+        let ydoc = YDoc::new(client);
+        let update = ydoc.write(doc, &mut Mapping::default());
+        let update = base64::engine::general_purpose::STANDARD.encode(update);
+        let created = page
+            .get("_creationTime")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow::anyhow!("Imported page has no creation time"))?;
+        w.insert_moved_with_origin(
+            Table::DocUpdates,
+            &self.id,
+            created,
+            fields(json!({
+                "docId": page["_id"], "workspaceId": page["workspaceId"], "update": update,
+                "steps": version, "importSeed": self.marker(doc, version),
+            })),
+            self.origin,
+        )?;
+        Ok(())
+    }
+}
+
+/// The store's typed ID layout, with the first 128 bits of the seed commitment in its ID payload.
+/// krnl-core/src/id.rs has the matching table varint, Fletcher footer and base32 alphabet.
+fn seed_row_id(identity: &[u8; 32]) -> String {
+    const BASE32: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut number = Table::DocUpdates.number();
+    let mut bytes = Vec::new();
+    while number >= 128 {
+        bytes.push(number as u8 | 128);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
+    bytes.extend_from_slice(&identity[..16]);
+    let (a, b) = bytes.iter().fold((0u16, 0u16), |(a, b), &byte| {
+        let a = (a + u16::from(byte)) % 255;
+        (a, (b + a) % 255)
+    });
+    bytes.extend([a as u8, b as u8]);
+    let mut pending = 0;
+    let mut bits = (5 - bytes.len() * 8 % 5) % 5;
+    let mut id = String::new();
+    for byte in bytes {
+        pending = (pending << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            id.push(char::from(BASE32[((pending >> bits) & 31) as usize]));
+        }
+        pending &= (1 << bits) - 1;
+    }
+    id
 }
 
 /// Whether the page has any `docUpdates` row, read from the table's `by_docId` index columns
