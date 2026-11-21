@@ -692,23 +692,30 @@ pub(crate) fn import_batch(
     import_into(ctx, w, &repo, &me, issues)
 }
 
+// TS: github.ts:775-827 (importBatch)
 fn import_into(ctx: &Ctx, w: &Write, repo: &Doc, me: &Doc, issues: &[Imported]) -> AppResult<(usize, usize)> {
     let full_name = str_of(repo, "fullName");
     let project_id = str_of(repo, "projectId");
+    let source_project = super::keys::sha256(project_id);
+    let ac = access(ctx, w, me);
     let (mut created, mut skipped) = (0, 0);
     for i in issues {
         let range = Index::get(Table::GithubLinks, "by_repoId_and_kind_and_number")?
             .eq("repoId", field(repo, "repoId"))
             .eq("kind", "issue")
             .eq("number", js_number(i.number));
-        if !take_where(w.walk(&range, Order::Asc, None)?, 1, |l| str_of(l, "projectId") == project_id).is_empty() {
+        let (had, _) = super::release_feeds::take_kept(w, &range, 1, |link| {
+            Ok(link.get("workspaceId") == repo.get("workspaceId")
+                && imported_in(w, link, project_id, &source_project, &ac)?)
+        })?;
+        if !had.is_empty() {
             skipped += 1;
             continue;
         }
         let mut labels: Vec<String> = Vec::new();
         let mut split_label = false;
         for l in &i.labels {
-            // TS: hub/convex/github.ts:797-798. Only the first distinct labels reach the insert.
+            // TS: hub/convex/github.ts:797-799. Only the first distinct labels reach the insert.
             if labels.len() == LABELS_MAX {
                 break;
             }
@@ -740,7 +747,7 @@ fn import_into(ctx: &Ctx, w: &Write, repo: &Doc, me: &Doc, issues: &[Imported]) 
         if split_label {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue label")));
         }
-        // TS: github.ts:803 leaves a lone surrogate when slice cuts a pair. The jsonb insert
+        // TS: github.ts:804 leaves a lone surrogate when slice cuts a pair. The jsonb insert
         // (hub/server/engine/runtime.ts:1446) fails after issue validation, rolling back the page.
         if body.len() < i.body.len() && js_len(body) < IMPORTED_BODY {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue body")));
@@ -751,6 +758,7 @@ fn import_into(ctx: &Ctx, w: &Write, repo: &Doc, me: &Doc, issues: &[Imported]) 
             "issueId": issue_id,
             "repo": full_name,
             "kind": "issue",
+            "importSource": source_project,
             "number": js_number(i.number),
             "title": i.title,
             "url": i.url,
@@ -766,10 +774,34 @@ fn import_into(ctx: &Ctx, w: &Write, repo: &Doc, me: &Doc, issues: &[Imported]) 
     Ok((created, skipped))
 }
 
+// TS: github.ts:1419 (importedIn). The first move after a legacy link is its original project.
+fn imported_in(w: &Read, link: &Doc, project_id: &str, source: &str, ac: &Access<'_>) -> AppResult<bool> {
+    let issue_id = str_of(link, "issueId");
+    if let Some(origin) = link.get("importSource").and_then(Value::as_str) {
+        if origin != source {
+            return Ok(false);
+        }
+    } else {
+        let range = Index::get(Table::IssueMoves, "by_issueId")?.eq("issueId", issue_id);
+        let imported_at = link.get("_creationTime").and_then(Value::as_f64).unwrap_or_default();
+        let first = take_where(w.walk(&range, Order::Asc, None)?, 1, |row| {
+            row.get("workspaceId") == link.get("workspaceId")
+                && row.get("_creationTime").and_then(Value::as_f64).is_some_and(|at| at > imported_at)
+        })
+        .pop();
+        if first.as_ref().map_or_else(|| str_of(link, "projectId"), |row| str_of(row, "projectId")) != project_id {
+            return Ok(false);
+        }
+    }
+    let Some(issue) = w.get(Table::Issues, issue_id)? else { return Ok(false) };
+    Ok(issue.get("workspaceId") == link.get("workspaceId")
+        && ac.can(&Place::of(&issue), Feature::Issues, Level::View)?)
+}
+
 // H2 registers these handlers with the signed authority host. The regular RPCs above are standalone entry points.
 #[allow(dead_code, reason = "registered by the H2 authority host")]
 pub(crate) mod authority {
-    use super::super::github_store::preflight;
+    use super::super::github_store::{preflight, VerifiedRepository};
     use super::*;
 
     /// Workspace comes from signed policy. Project and upstream IDs name the same resource on both devices.
@@ -871,9 +903,16 @@ pub(crate) mod authority {
 
         /// An R1 Control effect. The host authenticates, builds the resource and intent from this command,
         /// and checks current rights before dispatch. External I/O supplies the bounded import page first.
-        pub(crate) fn apply(&self, ctx: &Ctx, w: &Write, workspace: &str, member: Option<&Doc>) -> AppResult<Value> {
+        pub(crate) fn apply(
+            &self,
+            ctx: &Ctx,
+            w: &Write,
+            workspace: &str,
+            member: Option<&Doc>,
+            verified: &[VerifiedRepository],
+        ) -> AppResult<Value> {
             match self {
-                Self::Preflight => preflight(w, workspace)?,
+                Self::Preflight => preflight(w, workspace, verified)?,
                 Self::Install { installation, account, account_type } => {
                     let me = require_member(ctx, w, workspace)?;
                     save_installation_in(
@@ -977,6 +1016,17 @@ mod authority_tests {
     const PIN: AuthorityPin = AuthorityPin { workspace: [2; 32], device: [3; 32], epoch: 1 };
 
     fn commit(ctx: &Ctx, workspace: &str, device: u8, request: u8, op: &Mutation) -> anyhow::Result<AuthorityReceipt> {
+        commit_verified(ctx, workspace, device, request, op, &[])
+    }
+
+    fn commit_verified(
+        ctx: &Ctx,
+        workspace: &str,
+        device: u8,
+        request: u8,
+        op: &Mutation,
+        verified: &[super::super::github_store::VerifiedRepository],
+    ) -> anyhow::Result<AuthorityReceipt> {
         let resource = op.resource(workspace)?;
         let parameters = serde_json::to_vec(op)?;
         let command = Command {
@@ -988,7 +1038,7 @@ mod authority_tests {
         };
         ctx.app.store.write(|w| {
             op.authorize(ctx, w, workspace, None)?;
-            w.execute_authority(PIN, &command, |w, _| Ok(op.apply(ctx, w, workspace, None)?))
+            w.execute_authority(PIN, &command, |w, _| Ok(op.apply(ctx, w, workspace, None, verified)?))
         })
     }
 
@@ -1077,6 +1127,160 @@ mod authority_tests {
         }
     }
 
+    // TS: github.test.ts:910 moving an imported issue keeps its source project.
+    #[test]
+    fn authority_import_deduplicates_by_source_after_an_issue_moves() {
+        let g = G::new("github-import-after-move");
+        let app = &g.w.app;
+        let source = g.connect(&g.project, true);
+        let destination = g.w.project(&g.s, "Destination");
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        let run = |request, op: &Mutation| {
+            commit(&Ctx::new(app, &app.identity), &g.s.ws, 4, request, op).unwrap().reply.result
+        };
+        let target = run(7, &connect(&destination, 77, 501));
+        let import_at = |project, id| import(project, 501, id, vec![imported(8.0, "Moved import")]);
+        assert_eq!(run(8, &import_at(&g.project, &source)), json!({"created":1,"skipped":0}));
+        let link = app.store.read(|r| r.first(Table::GithubLinks, &[("kind", json!("issue"))])).unwrap().unwrap();
+        let issue = str_of(&link, "issueId");
+        assert_eq!(
+            g.w.ui("issueBulk:move", json!({"issueIds":[issue], "projectId":destination}))["moved"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(run(9, &import_at(&g.project, &source)), json!({"created":0,"skipped":1}));
+        assert_eq!(run(10, &import_at(&destination, target["id"].as_str().unwrap())), json!({"created":1,"skipped":0}));
+    }
+
+    #[test]
+    fn preflight_merges_a_product_feed_without_discarding_pending_work_or_live_sends() {
+        let g = G::new("github-preflight-feeds");
+        let app = &g.w.app;
+        let repo = g.connect(&g.project, true);
+        let duplicate = g.w.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"repoId":501,"installationId":77
+            }),
+        );
+        let (keep, remove) = (
+            g.w.put(
+                Table::ReleaseFeeds,
+                json!({
+                    "workspaceId":g.s.ws,"projectId":g.project,"productId":"notes","githubRepoId":repo,
+                    "mode":"pulls","last":{"at":1,"ok":true,"message":"Sent"}
+                }),
+            ),
+            g.w.put(
+                Table::ReleaseFeeds,
+                json!({
+                    "workspaceId":g.s.ws,"projectId":g.project,"productId":"notes","githubRepoId":duplicate,
+                    "mode":"pushes","last":{"at":2,"ok":false,"message":"Try again"}
+                }),
+            ),
+        );
+        let until = super::super::now_ms() + 60_000.0;
+        let send = g.w.put(
+            Table::ReleaseSends,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"until":until
+            }),
+        );
+        let waiting = g.w.put(Table::ReleaseFeedQueue, json!({
+            "workspaceId":g.s.ws,"projectId":g.project,"feedId":remove,"state":"waiting","tries":2,"due":1,"sendId":send
+        }));
+        let stopped = g.w.put(
+            Table::ReleaseFeedQueue,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"feedId":keep,"state":"stopped","tries":5,"due":2
+            }),
+        );
+        let unrecorded = g.w.put(
+            Table::ReleaseFeedQueue,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"feedId":remove,
+                "state":"waiting","tries":1,"due":until + 60_000.0
+            }),
+        );
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        commit(&Ctx::new(app, &app.identity), &g.s.ws, 4, 8, &Mutation::Preflight).unwrap();
+        app.store
+            .read(|r| {
+                let queue = r.get(Table::ReleaseFeedQueue, &waiting)?.unwrap();
+                assert_eq!(queue["feedId"], keep);
+                assert_eq!(queue["sendId"], send);
+                assert_eq!(queue["tries"], 2);
+                assert_eq!(queue["due"], until);
+                assert_eq!(queue["mergeHoldUntil"], until);
+                assert_eq!(r.get(Table::ReleaseFeedQueue, &unrecorded)?.unwrap()["mergeHoldUntil"], until + 60_000.0);
+                assert_eq!(r.get(Table::ReleaseFeedQueue, &stopped)?.unwrap()["tries"], 5);
+                assert!(r.get(Table::ReleaseSends, &send)?.is_some());
+                assert!(r.get(Table::ReleaseFeeds, &remove)?.is_none());
+                assert_eq!(r.get(Table::ReleaseFeeds, &keep)?.unwrap()["last"]["message"], "Try again");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn preflight_pins_live_installation_and_ignores_removal_of_the_retired_one() {
+        let g = G::new("github-preflight-installation");
+        let app = &g.w.app;
+        let oldest = g.connect(&g.project, true);
+        let newer = g.w.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"repoId":501,"installationId":88,"fullName":"new/repo"
+            }),
+        );
+        let feed = g.w.put(
+            Table::ReleaseFeeds,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"githubRepoId":newer,"repoId":501,"productId":"notes"
+            }),
+        );
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        let ctx = Ctx::new(app, &app.identity);
+        commit(&ctx, &g.s.ws, 4, 7, &install(88)).unwrap();
+        assert!(commit(&ctx, &g.s.ws, 4, 8, &Mutation::Preflight).is_err());
+        let _routes = app.outbound.route(
+            crate::outbound::Routes::new()
+                .json("GET https://api.github.com/user/installations/77/repositories", json!({"repositories":[]}))
+                .json(
+                    "GET https://api.github.com/user/installations/88/repositories",
+                    json!({"repositories":[
+                        {"id":501,"full_name":"new/verified","default_branch":"trunk","private":true}
+                    ]}),
+                ),
+        );
+        let verify = |id| {
+            super::super::github_store::verify_repository_installation(&app.outbound, "stub-token", id, 501.0).unwrap()
+        };
+        assert!(verify(77.0).is_none());
+        commit_verified(&ctx, &g.s.ws, 4, 8, &Mutation::Preflight, &[verify(88.0).unwrap()]).unwrap();
+        app.store
+            .write(|w| {
+                let event =
+                    crate::functions::github_lib::Digest::Installation { installation_id: 77.0, action: "deleted" };
+                super::super::github_ingest::ingest_authoritative(w, &g.s.ws, "stale-77", &event)?;
+                let kept = w.get(Table::GithubRepos, &oldest)?.unwrap();
+                assert_eq!(kept["installationId"], 88);
+                assert_eq!(kept["fullName"], "new/verified");
+                assert_eq!(kept["defaultBranch"], "trunk");
+                assert!(w.get(Table::GithubRepos, &newer)?.is_none());
+                assert_eq!(w.get(Table::ReleaseFeeds, &feed)?.unwrap()["githubRepoId"], oldest);
+                let event =
+                    crate::functions::github_lib::Digest::Installation { installation_id: 88.0, action: "deleted" };
+                super::super::github_ingest::ingest_authoritative(w, &g.s.ws, "active-88", &event)?;
+                assert!(w.get(Table::GithubRepos, &oldest)?.is_none());
+                assert!(w.get(Table::ReleaseFeeds, &feed)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn singleton_preflight_preserves_children_and_authority_isolates_upstream_namespaces() {
         let g = G::new("github-authority-singletons");
@@ -1124,23 +1328,6 @@ mod authority_tests {
         );
 
         g.w.put(Table::GithubInstallations, json!({"workspaceId": workspace, "installationId": 77, "suspended": true}));
-        let conflicting_feed = g.w.put(
-            Table::ReleaseFeeds,
-            json!({
-                "workspaceId": workspace, "projectId": project, "githubRepoId": keep, "productId": "product",
-            }),
-        );
-        let blocked = commit(&Ctx::new(app, &app.identity), workspace, 4, 8, &Mutation::Preflight);
-        assert_eq!(blocked.unwrap_err().to_string(), "Resolve conflicting release feeds before enabling GitHub sync");
-        app.store
-            .write(|w| {
-                assert!(w.get(Table::GithubRepos, &duplicate)?.is_some());
-                assert_eq!(w.count(Table::GithubInstallations, &[])?, 3);
-                w.delete(Table::ReleaseFeeds, &conflicting_feed)?;
-                Ok(())
-            })
-            .unwrap();
-
         run(workspace, 4, 8, &Mutation::Preflight);
         app.store
             .read(|r| {

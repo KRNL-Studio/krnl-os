@@ -1442,3 +1442,17 @@ fn the_stopped_orphan_sweep_advances_past_a_full_page_and_wraps() {
     assert!(f.row(&kept[0]).is_none(), "the sweep revisits the first page after reaching the end");
     assert!(f.row(&kept[super::QUEUE_MAX]).is_some());
 }
+
+#[test]
+fn a_merged_queue_does_not_start_another_try_during_its_send_hold() {
+    let f = Feeds::new("feed-merge-send-hold");
+    f.choose("pulls").unwrap();
+    let queue = f.waiting();
+    let send = f.begun(&queue);
+    f.w.patch(Table::ReleaseFeedQueue, &queue, json!({"mergeHoldUntil": now_ms() + 60_000.0}));
+    assert!(matches!(f.write(|w| begin(w, &queue)), Begun::Nothing));
+    assert_eq!(f.sends().as_slice(), std::slice::from_ref(&send));
+    f.answer(&queue, &send, true, false);
+    assert!(f.rows(Table::ReleaseFeedQueue).is_empty());
+    assert!(f.sends().is_empty());
+}

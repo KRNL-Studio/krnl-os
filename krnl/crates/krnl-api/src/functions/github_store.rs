@@ -3,15 +3,17 @@
 //! with the changes on their way there. TS: hub/convex/lib/releaseFeeds.ts:1-66, hub/convex/github.ts:37, :64-74 and
 //! :843-856.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde_json::{json, Value};
 
-use super::js::{js_number, js_trim};
+use super::github_lib::{gh, GhError, Init};
+use super::js::{js_number, js_number_text, js_trim};
 use super::{fields, now_ms, str_of};
+use crate::outbound::Outbound;
 
 /// The most products one repository sends to in a workspace (KOB-44). TS: lib/releaseFeeds.ts:6
 pub(crate) const FEEDS_PER_REPO: usize = 50;
@@ -55,8 +57,10 @@ pub(crate) fn sending(r: &Read, project_id: &str) -> AppResult<Option<f64>> {
 /// Stops one feed, with the changes it had on their way. TS: lib/releaseFeeds.ts:34-47 dropFeed
 pub(crate) fn drop_feed(w: &Write, feed: &Doc) -> AppResult<()> {
     let feed_id = str_of(feed, "_id");
-    let waiting = queued(w, feed_id, "waiting")?;
-    for row in waiting.iter().chain(&queued(w, feed_id, "stopped")?) {
+    let at = range(Table::ReleaseFeedQueue, "by_feedId_and_state")?;
+    let waiting = take(w, &at.eq("feedId", feed_id).eq("state", "waiting"), Order::Asc, usize::MAX)?;
+    let stopped = take(w, &at.eq("feedId", feed_id).eq("state", "stopped"), Order::Asc, usize::MAX)?;
+    for row in waiting.iter().chain(&stopped) {
         w.delete(Table::ReleaseFeedQueue, str_of(row, "_id"))?;
     }
     // A waiting change may be on its way now. Its try has a record of its own unless an earlier version began it,
@@ -147,12 +151,55 @@ pub(super) fn project_repo(r: &Read, project: &str, repo: f64) -> AppResult<Opti
     Ok(take(r, &at, Order::Asc, 1)?.pop())
 }
 
-/// The sync host runs this in an authority transaction before enabling these commands.
-/// Retain the oldest row IDs. Release feeds are the only typed children of a repository:
-/// the links, proposals and changelog refer to the immutable upstream ID.
-pub(super) fn preflight(w: &Write, workspace: &str) -> AppResult<()> {
+/// Repository metadata obtained through a verified connecting person's token.
+#[derive(Debug)]
+pub(crate) struct VerifiedRepository {
+    repo: f64,
+    installation: f64,
+    full_name: String,
+    default_branch: String,
+    private: bool,
+}
+
+/// The installation's repository list proves that it supplies this repository.
+#[allow(dead_code, reason = "called by the H2 host after token and workspace authorization")]
+pub(crate) fn verify_repository_installation(
+    outbound: &Outbound,
+    token: &str,
+    installation: f64,
+    repo: f64,
+) -> AppResult<Option<VerifiedRepository>> {
+    let mut page = 1;
+    loop {
+        let path =
+            format!("/user/installations/{}/repositories?per_page=100&page={page}", js_number_text(installation));
+        let response = match gh(outbound, &path, token, Init::default()) {
+            Ok(response) => response,
+            Err(GhError::GitHub { status: 404, .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let bad = || AppError::app("unavailable", "GitHub did not verify the repository installation");
+        let rows = response.get("repositories").and_then(Value::as_array).ok_or_else(bad)?;
+        if let Some(row) = rows.iter().find(|r| r.get("id").and_then(Value::as_f64) == Some(repo)) {
+            return Ok(Some(VerifiedRepository {
+                repo,
+                installation,
+                full_name: row.get("full_name").and_then(Value::as_str).ok_or_else(bad)?.to_owned(),
+                default_branch: row.get("default_branch").and_then(Value::as_str).ok_or_else(bad)?.to_owned(),
+                private: row.get("private").and_then(Value::as_bool).ok_or_else(bad)?,
+            }));
+        }
+        if rows.len() < 100 {
+            return Ok(None);
+        }
+        page += 1;
+    }
+}
+
+/// Reconcile singleton rows in the authority transaction. The original row IDs stay live.
+pub(super) fn preflight(w: &Write, workspace: &str, verified: &[VerifiedRepository]) -> AppResult<()> {
     for table in [Table::GithubInstallations, Table::GithubRepos, Table::GithubStrays] {
-        let mut canonical = HashMap::<(String, String), Doc>::new();
+        let mut groups = BTreeMap::<(String, String), Vec<Doc>>::new();
         let rows = w.scan(table, &[("workspaceId", json!(workspace))], Order::Asc, None)?;
         for row in crate::access::take(rows, usize::MAX, |_| true) {
             let (scope, upstream) = match table {
@@ -160,43 +207,128 @@ pub(super) fn preflight(w: &Write, workspace: &str) -> AppResult<()> {
                 _ => (str_of(&row, "projectId"), "repoId"),
             };
             let Some(upstream) = row.get(upstream).and_then(Value::as_f64) else { continue };
-            let key = (scope.to_owned(), js_number(upstream).to_string());
-            let Some(oldest) = canonical.get(&key) else {
-                canonical.insert(key, row);
-                continue;
-            };
-            let keep = str_of(oldest, "_id");
-            let duplicate = str_of(&row, "_id");
+            groups.entry((scope.to_owned(), js_number(upstream).to_string())).or_default().push(row);
+        }
+        for ((scope, _), group) in groups.into_iter().filter(|(_, rows)| rows.len() > 1) {
+            let keep = str_of(&group[0], "_id");
             match table {
-                Table::GithubRepos => reparent_feeds(w, workspace, scope, keep, duplicate)?,
-                Table::GithubInstallations if row.get("suspended") == Some(&Value::Bool(true)) => {
+                Table::GithubRepos => {
+                    reconcile_installation(w, workspace, &group, verified)?;
+                    merge_repo_feeds(w, workspace, &scope, &group)?;
+                }
+                Table::GithubInstallations
+                    if group.iter().any(|row| row.get("suspended") == Some(&Value::Bool(true))) =>
+                {
                     w.patch(table, keep, fields(json!({"suspended": true})))?;
                 }
-                Table::GithubStrays if row.get("dismissed") == Some(&Value::Bool(true)) => {
+                Table::GithubStrays if group.iter().any(|row| row.get("dismissed") == Some(&Value::Bool(true))) => {
                     w.patch(table, keep, fields(json!({"dismissed": true})))?;
                 }
                 _ => (),
             }
-            w.delete(table, duplicate)?;
+            for duplicate in &group[1..] {
+                w.delete(table, str_of(duplicate, "_id"))?;
+            }
         }
     }
     Ok(())
 }
 
-fn reparent_feeds(w: &Write, workspace: &str, project: &str, keep: &str, duplicate: &str) -> AppResult<()> {
-    let feeds = range(Table::ReleaseFeeds, "by_githubRepoId_and_productId")?;
-    let mut products = HashSet::new();
-    for feed in take(w, &feeds.eq("githubRepoId", keep), Order::Asc, usize::MAX)? {
-        products.insert(str_of(&feed, "productId").to_owned());
+fn reconcile_installation(w: &Write, workspace: &str, group: &[Doc], verified: &[VerifiedRepository]) -> AppResult<()> {
+    let oldest = &group[0];
+    if group.iter().all(|row| row.get("installationId") == oldest.get("installationId")) {
+        return Ok(());
     }
-    for feed in take(w, &feeds.eq("githubRepoId", duplicate), Order::Asc, usize::MAX)? {
-        if str_of(&feed, "workspaceId") != workspace
-            || str_of(&feed, "projectId") != project
-            || !products.insert(str_of(&feed, "productId").to_owned())
-        {
-            return Err(AppError::app("conflict", "Resolve conflicting release feeds before enabling GitHub sync"));
+    let mut live = verified.iter().filter(|proof| {
+        oldest.get("repoId").and_then(Value::as_f64) == Some(proof.repo)
+            && group.iter().any(|row| row.get("installationId").and_then(Value::as_f64) == Some(proof.installation))
+    });
+    let proof = live.next().filter(|_| live.next().is_none()).ok_or_else(|| {
+        AppError::app("unavailable", "Verify the current GitHub installation before enabling GitHub sync")
+    })?;
+    let Some(inst) = workspace_installation(w, workspace, proof.installation)? else {
+        return Err(AppError::app(
+            "unavailable",
+            "The verified GitHub installation is not connected to this workspace",
+        ));
+    };
+    // A successful authenticated listing supersedes an old suspension flag for this installation.
+    if inst.get("suspended") == Some(&Value::Bool(true)) {
+        w.patch(Table::GithubInstallations, str_of(&inst, "_id"), fields(json!({"suspended": false})))?;
+    }
+    w.patch(
+        Table::GithubRepos,
+        str_of(oldest, "_id"),
+        fields(json!({
+            "installationId": js_number(proof.installation),
+            "fullName": proof.full_name,
+            "defaultBranch": proof.default_branch,
+            "private": proof.private,
+        })),
+    )?;
+    Ok(())
+}
+
+fn merge_repo_feeds(w: &Write, workspace: &str, project: &str, group: &[Doc]) -> AppResult<()> {
+    let repo = str_of(&group[0], "_id");
+    let at = range(Table::ReleaseFeeds, "by_githubRepoId_and_productId")?;
+    let mut products = BTreeMap::<String, Vec<Doc>>::new();
+    for row in group {
+        for feed in take(w, &at.eq("githubRepoId", str_of(row, "_id")), Order::Asc, usize::MAX)? {
+            if str_of(&feed, "workspaceId") != workspace || str_of(&feed, "projectId") != project {
+                return Err(AppError::app(
+                    "conflict",
+                    "Resolve inconsistent release feeds before enabling GitHub sync",
+                ));
+            }
+            products.entry(str_of(&feed, "productId").to_owned()).or_default().push(feed);
         }
-        w.patch(Table::ReleaseFeeds, str_of(&feed, "_id"), fields(json!({"githubRepoId": keep})))?;
+    }
+    for feeds in products.values() {
+        let keep = str_of(&feeds[0], "_id");
+        let last = feeds.iter().filter_map(|feed| feed.get("last")).max_by(|a, b| {
+            let at = |value: &Value| value.get("at").and_then(Value::as_f64).unwrap_or_default();
+            at(a).total_cmp(&at(b))
+        });
+        let mut update = fields(json!({"githubRepoId": repo}));
+        if let Some(last) = last {
+            update.insert("last".into(), last.clone());
+        }
+        w.patch(Table::ReleaseFeeds, keep, update)?;
+        if feeds.len() == 1 {
+            continue;
+        }
+        let hold = sending(w, project)?;
+        let queues = range(Table::ReleaseFeedQueue, "by_feedId_and_state")?;
+        // The scheduled jobs and late answers still use the same queue and send IDs.
+        for feed in feeds {
+            let rows = take(w, &queues.eq("feedId", str_of(feed, "_id")), Order::Asc, usize::MAX)?;
+            for row in rows {
+                if str_of(&row, "workspaceId") != workspace || str_of(&row, "projectId") != project {
+                    return Err(AppError::app(
+                        "conflict",
+                        "Resolve inconsistent release queue rows before enabling GitHub sync",
+                    ));
+                }
+                let mut update = fields(json!({"feedId": keep}));
+                let due = row.get("due").and_then(Value::as_f64).unwrap_or_default();
+                let existing_hold = row.get("mergeHoldUntil").and_then(Value::as_f64).unwrap_or_default();
+                // Before sends had their own rows, a waiting row's due time was the only lease.
+                let unrecorded =
+                    if row.get("sendId").is_none() && str_of(&row, "state") == "waiting" { due } else { 0.0 };
+                let until = hold.unwrap_or_default().max(existing_hold).max(unrecorded);
+                if until > now_ms() {
+                    update.insert("mergeHoldUntil".into(), js_number(until));
+                    if str_of(&row, "state") == "waiting" {
+                        update.insert("due".into(), js_number(due.max(until)));
+                    }
+                }
+                w.patch(Table::ReleaseFeedQueue, str_of(&row, "_id"), update)?;
+            }
+        }
+        for duplicate in &feeds[1..] {
+            w.delete(Table::ReleaseFeeds, str_of(duplicate, "_id"))?;
+        }
     }
     Ok(())
 }

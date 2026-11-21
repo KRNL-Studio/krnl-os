@@ -4,6 +4,17 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native GitHub preflight preserves release work and live installations
+
+Decided for KOB-187. Preflight keeps the oldest repository row ID. A duplicate repository
+under different installations requires evidence from the connecting person's authenticated
+installation listing. The authority updates the canonical row to that installation and uses
+the verified repository metadata, so an uninstall of the previous installation leaves it live.
+
+Feeds for the same product keep the canonical feed's mode and the most recent result. Queue
+and send IDs remain stable. Pending tries honour recorded send holds and older queue leases
+during the merge. The merge and the authority receipt commit together.
+
 ## 21 Nov 2026: native source activation and shared outbox recovery
 
 Decided for KOB-445. The encrypted sync database journals the source bootstrap before
@@ -54,8 +65,7 @@ cannot disconnect its replacement.
 
 Preflight retains the oldest installation, repository and stray IDs. It preserves suspension
 and dismissal flags and reparents release feeds with their IDs and queue entries intact.
-Conflicting feeds for one product block preflight until their state can be reconciled. The
-GitHub indexes are non-unique because standalone profiles retain their existing semantics and
+Feeds for one product are reconciled in the same transaction. The GitHub indexes are non-unique because standalone profiles retain their existing semantics and
 shared duplicates can already exist on disk.
 
 Only the device holding the connecting person's token may poll. The authority host verifies
