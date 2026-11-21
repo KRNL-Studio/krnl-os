@@ -1093,8 +1093,6 @@ pub(crate) mod tests {
             // The route gives each request an ID. Use a fixed one for header equality.
             .header("x-request-id", "mcp-test-request")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            // Every answer names its request (lib.rs `request_id`); a fixed id keeps two answers comparable.
-            .header("x-request-id", "mcp-routing-test")
             .body(body)
             .unwrap();
         let (parts, body) = crate::router(app.clone()).oneshot(req).await.unwrap().into_parts();
