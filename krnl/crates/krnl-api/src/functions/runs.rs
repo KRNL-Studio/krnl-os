@@ -372,6 +372,15 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     }
     let ac = access(ctx, w, by);
     let ours = |d: &Doc| d.get("workspaceId") == by.get("workspaceId");
+    // A hand-off from a run inherits its channel and defaults to its issue. A mention already has a channel.
+    // TS: hub/convex/runs.ts:140-143
+    let parent = if str_of(by, "kind") == "agent" && a.channel_id.is_none() { sealed_run(ctx, by) } else { None };
+    let inherited = parent
+        .as_ref()
+        .and_then(|p| text(p, "issueId"))
+        .filter(|_| a.issue_id.as_deref().is_none_or(str::is_empty))
+        .map(|issue_id| SummonArgs { issue_id: Some(issue_id.to_owned()), ..a.clone() });
+    let a = inherited.as_ref().unwrap_or(a);
     let issue = get(w, Table::Issues, a.issue_id.as_deref())?;
     if a.issue_id.is_some() {
         let found = match &issue {
@@ -382,10 +391,6 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
             return Err(fail("not_found", "No such issue"));
         }
     }
-    // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
-    // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
-    // channel, and it may not be about an issue more people can see. A mention is already in a channel.
-    let parent = if str_of(by, "kind") == "agent" && a.channel_id.is_none() { sealed_run(ctx, by) } else { None };
     let channel_id =
         a.channel_id.clone().or_else(|| parent.as_ref().and_then(|p| given(p, "channelId")).and_then(as_string));
     // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what
@@ -1558,6 +1563,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("An agent you mention will not start: tell a person instead."));
+    }
+
+    // TS: hub/convex/handoffs.test.ts:331
+    #[test]
+    fn a_runs_hand_off_that_names_no_issue_is_about_the_runs_issue() {
+        let x = World::new("inherit-issue");
+        let issue = x.issue(None);
+        let parent = x.run(json!({ "issueId": issue }));
+        let child = x.summon(&x.agent, x.ask(&x.other, "Check the bands"), Some(parent.as_str())).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["parentRunId"], parent);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["projectId"], x.project);
+        x.mutate(
+            &x.rohit,
+            crate::functions::members::set_access,
+            json!({ "memberId": x.person, "perms": { "chat": "view", "issues": "none", "docs": "edit", "boards": "edit", "agents": "edit" } }),
+        )
+        .unwrap();
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
     }
 
     #[test]

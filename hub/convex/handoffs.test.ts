@@ -326,3 +326,17 @@ test("a long-lived session's summon, with no run, thread or issue, counts agains
   expect(await scout.call('summon', { to: 'codex@mac', prompt: 'part 30' })).toEqual({ error: { code: 'rate_limited', message: deviceFull('MacBook', 30) } });
   expect(await runsOf(ids.codex)).toHaveLength(30);
 });
+
+// kob-519: a hand-off with summon that names no issue is about its run's issue, so it is seen only where that issue is.
+test("a run's hand-off that names no issue is about the run's issue, and hidden from someone who may not see issues", async () => {
+  const w = await world();
+  const { owner, sam, ws, res, ids, http, lastRun } = w;
+  const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'Salary review' });
+  const parent = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'Work out the bands', issueId: issue.id });
+  const { token } = await w.claim(parent);
+  expect(await http(token, 'summon', { to: 'cursor@mac', prompt: 'check the bands' })).toMatchObject({ status: 200 });
+  const handed = (await lastRun(ids.scout))!;
+  expect(handed).toMatchObject({ parentRunId: parent, issueId: issue.id, projectId: res });
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, perms: { chat: 'view', issues: 'none', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect((await sam.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).not.toContain(handed._id);
+});

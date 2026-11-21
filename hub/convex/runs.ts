@@ -137,12 +137,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   if (agent.archivedAt) fail('forbidden', `${agent.name} is archived. Restore it on the Agents page to start a run.`);
+  // A hand-off with summon from a run carries words only that run has seen, so it stays inside the run: the agent it goes to must be let into
+  // its folders, and the new run is in its channel, about its issue unless it names one (kob-519), and not about an issue more people can see.
+  const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null; // a mention is already in a channel
+  if (!a.issueId && parent?.issueId) a = { ...a, issueId: parent.issueId };
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
-  // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
-  // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
-  // channel, and it may not be about an issue more people can see. A mention is already in a channel.
-  const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null;
   const channelId = a.channelId ?? parent?.channelId;
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
   const asked = channelId ? await ctx.db.get('channels', channelId) : null;
