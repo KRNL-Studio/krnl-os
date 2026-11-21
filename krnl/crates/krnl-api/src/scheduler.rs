@@ -6,7 +6,7 @@
 //! runs each job once it is due, earliest first:
 //!
 //! - A mutation runs in a transaction of its own, which also marks the job done, so it runs once
-//!   however the app stops. One that fails leaves nothing behind and is marked failed.
+//!   however the app stops. A rolled-back deletion due job retries on database contention.
 //! - An action is marked running, then runs outside any transaction, on its own thread, at most
 //!   twenty at once. One that a stop cut short may have done part of its work, so, as in Convex, it
 //!   is marked failed and never run again.
@@ -45,6 +45,8 @@ const PURGE_BATCH: usize = 500;
 const MAX_RUNNING_ACTIONS: usize = PASS;
 /// The most of a failure's message a job keeps. TS: runtime.ts:1317
 const ERROR_MAX: usize = 500;
+// TS: runtime.ts:1687 DELETION_RETRY_DELAYS
+const DELETION_RETRY_DELAYS: [f64; 3] = [60_000.0, 120_000.0, 240_000.0];
 
 /// The app's scheduler: what wakes its loop, and how many actions it has running.
 #[derive(Default)]
@@ -114,6 +116,14 @@ fn set_state(w: &Write, id: &str, state: Value) -> anyhow::Result<()> {
 
 fn failed(e: &AppError) -> Value {
     json!({ "kind": "failed", "error": js_slice(&e.to_string(), ERROR_MAX) })
+}
+
+fn is_write_contention(e: &AppError) -> bool {
+    use krnl_store::rusqlite::{Error, ErrorCode};
+    matches!(e, AppError::Internal(inner) if inner.chain().any(|cause| matches!(
+        cause.downcast_ref::<Error>(),
+        Some(Error::SqliteFailure(error, _)) if matches!(error.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )))
 }
 
 fn state_of(job: &krnl_store::Doc) -> &str {
@@ -289,7 +299,7 @@ fn run_job(app: &Arc<App>, id: &str) -> Ran {
     }
 }
 
-/// A mutation and the mark that it ran, in one transaction: a job is never run twice.
+/// A mutation and the mark that it ran, in one transaction: a job never commits twice.
 fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: Value) {
     let ran = app.store.write_tracked(|w| {
         let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
@@ -302,7 +312,35 @@ fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: V
     });
     match ran {
         Ok((_, writes)) => announce(app, &writes),
-        Err(e) => finish(app, id, name, Err(app_error(e)), "pending"),
+        Err(e) => settle_mutation_failure(app, id, name, app_error(e)),
+    }
+}
+
+// TS: runtime.ts:1689. Retry the same due deletion after a rolled-back write hit contention.
+fn settle_mutation_failure(app: &App, id: &str, name: &str, error: AppError) {
+    if !matches!(name, "workspaceDeletion:due" | "accountDeletion:due") || !is_write_contention(&error) {
+        return finish(app, id, name, Err(error), "pending");
+    }
+    let marked = app.store.write_tracked(|w| {
+        let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(()) };
+        if state_of(&job) != "pending" {
+            return Ok(());
+        }
+        let retries = job.get("deletionRetries").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(delay) = DELETION_RETRY_DELAYS.get(retries as usize) {
+            w.patch(
+                Table::ScheduledFunctions,
+                id,
+                fields(json!({ "scheduledTime": now_ms() + delay, "deletionRetries": retries + 1 })),
+            )?;
+            return Ok(());
+        }
+        set_state(w, id, failed(&error))
+    });
+    tracing::error!("Scheduled function {name} failed: {error:#}");
+    match marked {
+        Ok(((), writes)) => announce(app, &writes),
+        Err(e) => tracing::error!("[jobs] settling failed {name}: {e:#}"),
     }
 }
 

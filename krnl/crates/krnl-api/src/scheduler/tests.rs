@@ -416,6 +416,40 @@ fn only_a_job_can_be_scheduled_and_one_whose_function_is_gone_fails() {
     );
 }
 
+// TS: hub/convex/workspaceDeletion.test.ts:210
+#[test]
+fn a_rolled_back_deletion_due_job_retries_up_to_three_times() {
+    fn busy(_: &App, w: &Write, _: Value) -> AppResult<Value> {
+        leave_a_row(w, "rolled-back-deletion")?;
+        Err(AppError::Internal(
+            krnl_store::rusqlite::Error::SqliteFailure(
+                krnl_store::rusqlite::ffi::Error::new(krnl_store::rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )
+            .into(),
+        ))
+    }
+
+    let app = app("deletion-retry");
+    let path = "workspaceDeletion:due";
+    let id = app.store.write(|w| Ok(run_at(w, now_ms(), path, json!({}))?)).unwrap();
+    for (retry, delay) in [60_000.0, 120_000.0, 240_000.0].into_iter().enumerate() {
+        let before = now_ms();
+        super::run_mutation(&app, &id, path, busy, json!({}));
+        let stored = job(&app, &id);
+        assert_eq!(kind(&stored), "pending");
+        assert_eq!(stored["deletionRetries"], retry + 1);
+        let next = stored["scheduledTime"].as_f64().unwrap();
+        assert!(next >= before + delay && next <= now_ms() + delay);
+        due(&app, next - 1.0);
+        assert_eq!(job(&app, &id), stored);
+        assert_eq!(runs(&app, "rolled-back-deletion"), 0);
+    }
+    super::run_mutation(&app, &id, path, busy, json!({}));
+    assert_eq!(kind(&job(&app, &id)), "failed");
+    assert_eq!(runs(&app, "rolled-back-deletion"), 0);
+}
+
 #[test]
 fn an_action_called_over_rpc_runs_as_its_caller_and_says_what_it_wrote() {
     let app = app("rpc-action");

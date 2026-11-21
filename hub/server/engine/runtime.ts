@@ -119,7 +119,7 @@ export type Root = {
   /** Each scope's topic home (homesOf), looked up once per request. */
   topicHomes: Map<string, TopicHome | null>;
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
-   *  Errors, dropping Postgres's code, so the retry loop looks here. */
+   *  Errors, dropping Postgres's code, so write retries look here. */
   conflict: unknown;
   /** Opt-in diagnostics for local fixtures; never included in client notices. */
   profile?: (phase: string, ms: number) => void;
@@ -1042,6 +1042,7 @@ const isConflict = (err: unknown) => {
   const code = (err as { code?: string } | null)?.code;
   return !!code && SERIALIZATION.has(code);
 };
+const isWriteContention = (err: unknown) => isConflict(err) || (err as { code?: string } | null)?.code === '55P03';
 
 /* Every write the engine makes begins its transaction `read write`, never with the connection's
    default. A pooled connection can carry a session-level `default_transaction_read_only = on` that
@@ -1211,6 +1212,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
         }
         console.warn(`[engine] mutation in ${component || 'app'} still conflicting after ${attempt} attempts`);
         // As Convex does on a hot document: give up with an error that says so.
+        if (isConflict(err)) root.conflict = err;
         throw new ConvexError({ code: 'conflict', message: 'Busy: too many simultaneous changes to the same data. Try again.' });
       }
       throw err;
@@ -1289,9 +1291,9 @@ async function setJob(id: string, state: Record<string, unknown>) {
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
 export async function runJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
-  const job = rows[0]?.doc;
-  if (!job || job.state?.kind !== 'pending') return;
-  const wait = job.scheduledTime - Date.now();
+  const pending = rows[0]?.doc;
+  if (!pending || pending.state?.kind !== 'pending') return;
+  const wait = pending.scheduledTime - Date.now();
   if (wait > 0) {
     if (wait > 25_000) return; // left for the sweeper
     await new Promise((res) => setTimeout(res, wait));
@@ -1300,9 +1302,10 @@ export async function runJob(id: string): Promise<void> {
   // the lease run out and settles the job (recoverJobs).
   const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
   const claimed = (await transact(WRITE, (tx) =>
-    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`, [id, lease()]),
-  )) as unknown as unknown[];
-  if (!claimed.length) return;
+    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $3 returning doc`, [id, lease(), Date.now()]),
+  )) as unknown as { doc: any }[];
+  const job = claimed[0]?.doc;
+  if (!job) return;
   const heartbeat = setInterval(() => {
     transact(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
       .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
@@ -1310,15 +1313,19 @@ export async function runJob(id: string): Promise<void> {
   heartbeat.unref?.();
   const root = newRoot(null);
   try {
-    await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
+    try {
+      await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
+    } catch (err) {
+      console.error(`Scheduled function ${job.name} failed`, err);
+      if (!(await retryDeletionJob(id, job, root, err)))
+        await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+      return;
+    }
     await setJob(id, { kind: 'success' });
-  } catch (err) {
-    console.error(`Scheduled function ${job.name} failed`, err);
-    await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
   } finally {
     clearInterval(heartbeat);
+    await Promise.allSettled(root.background);
   }
-  await Promise.allSettled(root.background);
 }
 
 /** Settle jobs whose instance died mid-run (their lease ran out). A query or mutation rolled back
@@ -1550,7 +1557,7 @@ async function asyncSyscallNoting(op: string, json: string): Promise<string> {
   try {
     return await asyncSyscall(op, json);
   } catch (err) {
-    if (isConflict(err)) {
+    if (isWriteContention(err)) {
       const e = als.getStore();
       if (e) e.root.conflict = err;
     }
@@ -1674,4 +1681,20 @@ export async function clearDatabaseComputed(databaseId: string, propertyIds: str
   const tx = needTx(e);
   if (!propertyIds.length || propertyIds.length > 100) return;
   await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}
+
+// Retry these mutations after a confirmed rollback. A later sweep runs the same job id.
+const DELETION_RETRY_DELAYS = [60_000, 120_000, 240_000];
+
+async function retryDeletionJob(id: string, job: { component?: string; name: string; deletionRetries?: number }, root: Root, error: unknown) {
+  if (job.component || (job.name !== 'workspaceDeletion:due' && job.name !== 'accountDeletion:due')) return false;
+  const retries = job.deletionRetries ?? 0;
+  const delay = DELETION_RETRY_DELAYS[retries];
+  if (!delay || !(isWriteContention(error) || isWriteContention(root.conflict))) return false;
+  await transact(WRITE, (tx) => tx.unsafe(
+    `update ${D()} set doc = doc || jsonb_build_object('state', jsonb_build_object('kind', 'pending'), 'deletionRetries', $2::int, 'scheduledTime', $3::float8)
+       where id = $1 and doc->'state'->>'kind' = 'inProgress' and coalesce((doc->>'deletionRetries')::int, 0) = $4`,
+    [id, retries + 1, Date.now() + delay, retries],
+  ));
+  return true;
 }
