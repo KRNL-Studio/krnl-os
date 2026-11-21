@@ -59,8 +59,9 @@ their own database dependencies.
 
 Decided for KOB-423 and KOB-509. The encrypted `databases.timeRefresh` note carries
 the last relation-backfill row's creation time and ID. A verified database with
-relation properties advances that cursor in batches of 200 rows. Its clock work
-is scheduled after the last relation page.
+relation properties advances that cursor in batches of 200 rows. The note records
+`edgeRowsDone` if verified duplicate archive copies need another cleanup page.
+Each cleanup page consumes up to 200 copies. Clock work starts after cleanup.
 
 A confirmed target tombstone removes the stale source cell entry and reverse edge.
 A full accepted relation cell establishes the available slots for reciprocal replay.

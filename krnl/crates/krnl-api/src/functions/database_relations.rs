@@ -394,7 +394,7 @@ pub(crate) fn rebuild_relation_edges(w: &Write, ids: &[String]) -> AppResult<Vec
     for id in ids {
         rebuild.extend(reconcile_paired_relations(w, id)?);
         if w.get(Table::DatabaseRows, id)?.is_none() && deleted_relation_target(w, id)? {
-            let incoming = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", id);
+            let incoming = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", id.as_str());
             for edge in walk_after(w, &incoming, None, usize::MAX)? {
                 let source = edge["sourceId"].as_str().unwrap_or_default();
                 let property = edge["propertyId"].as_str().unwrap_or_default();

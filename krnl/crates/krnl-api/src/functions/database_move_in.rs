@@ -117,7 +117,10 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
                     continue;
                 }
                 let projected_edge = table == Table::DatabaseRelationEdges && kept_origin(w, table, &row)?.is_some();
-                if projected_edge || move_one(w, table, &row, created, &doc)? {
+                if projected_edge {
+                    continue;
+                }
+                if move_one(w, table, &row, created, &doc)? {
                     w.conn()
                         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
                         .map_err(anyhow::Error::from)?;
@@ -301,15 +304,58 @@ fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64
 
 /// The time-refresh note also checkpoints relation-index backfill after promotion.
 fn rebuild_kept_edges(w: &Write, database_id: &str, database: &Doc, progress: &str) -> AppResult<bool> {
-    if kept_origin(w, Table::Databases, database_id)?.is_none()
-        || !database
-            .get("properties")
-            .and_then(Value::as_array)
-            .is_some_and(|properties| properties.iter().any(|property| property["type"] == "relation"))
-    {
+    if kept_origin(w, Table::Databases, database_id)?.is_none() {
         return Ok(false);
     }
     let progress: Value = serde_json::from_str(progress).map_err(anyhow::Error::from)?;
+    let has_relations = database
+        .get("properties")
+        .and_then(Value::as_array)
+        .is_some_and(|properties| properties.iter().any(|property| property["type"] == "relation"));
+    let next = if has_relations && progress["edgeRowsDone"] != true {
+        rebuild_kept_edge_page(w, database_id, &progress)?
+    } else {
+        None
+    };
+    let next = match next {
+        Some(cursor) => cursor,
+        None => {
+            // Current imports can have live databases and kept copies of duplicate edges.
+            // Consume verified copies only once their cells have rebuilt the local index.
+            let edge_table = Table::DatabaseRelationEdges.name();
+            let workspace = database.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
+            let database_field = krnl_store::kept_field("databaseId");
+            let removed = w
+                .conn()
+                .execute(
+                    &format!(
+                        "delete from importedRows where id in (
+                        select k.id from importedRows k
+                        where k.tbl = ?1 and k.workspaceId = ?2 and {database_field} = ?3
+                          and exists (select 1 from sync_import_rows_v2 i
+                                      where i.tbl = k.tbl and i.id = k.id and i.workspace = k.workspaceId)
+                        limit ?4
+                    )"
+                    ),
+                    params![edge_table, workspace, database_id, BATCH],
+                )
+                .map_err(anyhow::Error::from)?;
+            if removed < BATCH {
+                return Ok(false);
+            }
+            json!({"edgeRowsDone":true})
+        }
+    };
+    w.conn()
+        .execute(
+            "update importedRows set doc = ?2 where id = ?1 and tbl = ?3",
+            params![database_id, next.to_string(), TIME_REFRESH],
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(true)
+}
+
+fn rebuild_kept_edge_page(w: &Write, database_id: &str, progress: &Value) -> AppResult<Option<Value>> {
     let after = progress["edgeAfter"].as_str().unwrap_or_default();
     // IDs are stable during the rebuild. The note commits before the next job can run.
     let mut scan = w
@@ -328,18 +374,11 @@ fn rebuild_kept_edges(w: &Write, database_id: &str, database: &Doc, progress: &s
     let page = &rows[..rows.len().min(BATCH)];
     super::database_relations::rebuild_relation_edges(w, page)?;
     if rows.len() <= BATCH {
-        return Ok(false);
+        return Ok(None);
     }
     let last = page.last().expect("full relation page");
     let doc = w.get(Table::DatabaseRows, last)?.expect("backfill row still present");
-    let progress = json!({"edgeAfter":last,"edgeCreated":doc["_creationTime"]});
-    w.conn()
-        .execute(
-            "update importedRows set doc = ?2 where id = ?1 and tbl = ?3",
-            params![database_id, progress.to_string(), TIME_REFRESH],
-        )
-        .map_err(anyhow::Error::from)?;
-    Ok(true)
+    Ok(Some(json!({"edgeAfter":last,"edgeCreated":doc["_creationTime"]})))
 }
 
 /// Read the immutable provenance committed with the archive. Older kept rows have
