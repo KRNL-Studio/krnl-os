@@ -1,12 +1,12 @@
 //! Export access checks and row shaping. TS: hub/convex/lib/exportRows.ts.
-use super::{export_format as format, js::truthy, str_of};
+use super::{export_format as format, export_map::Hop, export_walk::take_children, js::truthy, str_of};
 use crate::{
-    access::{access, folder_path, take, visible_project_ids, Access, Feature, Level, Place, Projects, UNRESOLVED},
+    access::{access, folder_path, visible_project_ids, Access, Feature, Level, Place, Projects, UNRESOLVED},
     rpc::Ctx,
 };
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
-use krnl_store::{Doc, Index, Order, Read};
+use krnl_store::{Doc, Read};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -235,8 +235,14 @@ impl<'a> Exporter<'a> {
             }
             "issues" => {
                 let p = self.get(Table::Projects, str_of(d, "projectId"))?;
-                let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", str_of(d, "_id"));
-                let rows = take(self.r.walk(&range, Order::Asc, None)?, 501, |_| true);
+                let hop = Hop {
+                    table: Table::IssueActivity.name(),
+                    index: "by_issueId",
+                    eq: vec![("issueId", "_id")],
+                    extra: None,
+                    membership: false,
+                };
+                let rows = take_children(self.r, &hop, d, 501)?;
                 let mut comments = Vec::new();
                 for a in rows.iter().take(500) {
                     let author = if truthy(a.get("authorId")) {

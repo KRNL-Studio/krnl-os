@@ -1235,6 +1235,42 @@ fn kept_only_docs_and_databases_are_visible_with_their_owned_children() {
     assert!(ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
 }
 
+#[test]
+fn issue_markdown_includes_kept_activity_once_and_in_creation_order() {
+    let f = fixture("export-kept-activity");
+    let issue = &f.seeded["issues"];
+    let w = &f.w;
+    let live = w.put(
+        Table::IssueActivity,
+        json!({
+            "issueId": issue, "authorId": w.me, "kind": "comment", "body": "LIVE_NEWER_COMMENT",
+        }),
+    );
+    kept(
+        w,
+        "issueActivity",
+        Table::IssueActivity.number(),
+        json!({
+            "issueId": issue, "authorId": w.me, "kind": "comment", "body": "KEPT_OLDER_COMMENT",
+        }),
+    );
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+            "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'issueActivity', 2.0, ?2, ?3)",
+            params![live, json!({ "issueId": issue, "body": "STALE_KEPT_COPY" }).to_string(), w.ws],
+        )?;
+            Ok(())
+        })
+        .unwrap();
+    let files = page(w, &w.owner, "issues", None)["files"].to_string();
+    let older = files.find("KEPT_OLDER_COMMENT").expect("kept comment in Markdown");
+    assert!(older < files.find("LIVE_NEWER_COMMENT").unwrap());
+    assert_eq!(files.matches("LIVE_NEWER_COMMENT").count(), 1);
+    assert!(!files.contains("STALE_KEPT_COPY"));
+}
+
 // Direct native integration gap: a mixed live/kept index must merge in the store's SQL order.
 // Choosing UTF-16 order here could put the last row ahead of an unreturned kept row and skip it.
 #[test]

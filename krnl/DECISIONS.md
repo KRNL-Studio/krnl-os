@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: issue export Markdown includes kept activity
+
+Native issue Markdown uses the same merged activity scan as the native table export.
+Kept activity shares the live ordering and count limit, and a live copy takes precedence.
+The hosted exporter reads the same activity from its live index.
+
 ## 21 Nov 2026: exports check kept document and database parents
 
 A legacy native export can read a kept parent after checking its workspace stamp and the

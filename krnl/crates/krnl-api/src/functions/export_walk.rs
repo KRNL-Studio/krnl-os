@@ -283,6 +283,18 @@ impl Scan {
     }
 }
 
+/// Read the first rows under one parent in the same order and with the same live-copy precedence
+/// as the paged export.
+pub(crate) fn take_children(r: &Read, hop: &Hop, parent: &Doc, limit: usize) -> AppResult<Vec<Doc>> {
+    let mut scan = Scan::new(hop, None)?;
+    let mut rows = Vec::new();
+    while rows.len() < limit {
+        let Some(row) = scan.next(r, hop, parent, None, false)? else { break };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 #[derive(Clone)]
 pub(crate) struct Step {
     pub depth: usize,
