@@ -1118,6 +1118,46 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
 
 // Direct refusal gaps: table refusal precedes root lookup, and only fileLinks catches read errors.
 #[test]
+fn staged_messages_can_link_to_a_root_deleted_between_pages_without_exposing_its_id() {
+    let w = World::new("export-staged-thread");
+    let channel = w.put(Table::Channels, json!({ "workspaceId": w.ws, "name": "Thread" }));
+    let body = |text| {
+        json!({ "workspaceId": w.ws, "channelId": channel, "authorId": w.me,
+        "kind": "note", "body": text, "mentions": [] })
+    };
+    let root = w.put(Table::Messages, body("Root".to_string()));
+    w.app
+        .store
+        .write(|tx| {
+            for n in 0..super::super::export_walk::PAGE_ROWS {
+                tx.insert(Table::Messages, fields(body(format!("Message {n}"))))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut reply_body = body("Reply".to_string());
+    reply_body["parentId"] = json!(root);
+    let reply = w.put(Table::Messages, reply_body);
+    let staged = |cursor: Value| {
+        w.ok(
+            &w.owner,
+            "exports:page",
+            json!({
+                "workspaceId": w.ws, "table": "messages", "cursor": cursor, "stageMessages": true,
+            }),
+        )
+    };
+    let first = staged(Value::Null);
+    let root_idx = first["rows"].as_array().unwrap().iter().position(|row| row["_id"] == root).unwrap();
+    w.app.store.write(|tx| tx.delete(Table::Messages, &root)).unwrap();
+    let later = staged(first["cursor"].clone());
+    let reply_idx = later["rows"].as_array().unwrap().iter().position(|row| row["_id"] == reply).unwrap();
+    assert!(later["rows"][reply_idx].get("parentId").is_none());
+    assert_eq!(later["messageStaging"][reply_idx]["parent"], first["messageStaging"][root_idx]["key"]);
+    assert_eq!(later["files"], json!([]));
+}
+
+#[test]
 fn orphan_membership_refusals_and_required_argument_shape() {
     let w = World::new("exports-refusal-order");
     let user = w.app.store.read(|r| require_user(&Ctx::new(&w.app, &w.owner), r).map_err(anyhow::Error::from)).unwrap();

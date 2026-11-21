@@ -29,10 +29,19 @@ export type Run = {
   attachments: { storageId: string; name: string }[];
   /** Chunks written so far; the next one is numbered with it. */
   seq: number;
+  stagedMessages?: boolean;
 };
 
-/** A piece of the export: rows of a table, text of a Markdown file, or a whole attachment. */
-export type Chunk = { path: string; seq: number } & ({ kind: 'text'; text: string } | { kind: 'file'; blob: Blob });
+export type ThreadRef = { key: string; parent?: string; author?: string; channelDir?: string };
+export type StagedMessage = {
+  row: { _id: string; _creationTime: number; createdAt?: number; body: string; kind: string };
+  thread: ThreadRef;
+};
+
+/** A piece of the export. A message is kept with enough information to render it at the end. */
+export type Chunk = { path: string; seq: number } & (
+  { kind: 'text'; text: string } | { kind: 'file'; blob: Blob } | { kind: 'messages'; messages: StagedMessage[] }
+);
 
 export interface Staging {
   load(key: string): Promise<Run | null>;

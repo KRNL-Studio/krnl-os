@@ -87,7 +87,7 @@ async function world() {
     });
     return { storageId, userId: me.userId! };
   });
-  return { t, alice, mia, W, made, key };
+  return { t, alice, mia, W, made, key, channelId };
 }
 
 type Caller = Awaited<ReturnType<typeof signIn>>;
@@ -151,6 +151,40 @@ test('an expired cursor replaces only the staged table and its Markdown', async 
   expect(text(files, 'docs/previous.md')).toBe('Saved page');
   expect(files['issues/old.md']).toBeUndefined();
   expect(text(files, 'issues/new.md')).toBe('Current issue');
+});
+
+test.each([false, true])('a reply uses its staged root after live deletion (legacy first page: %s)', async (legacy) => {
+  const { t, alice, W, channelId } = await world();
+  const { root, reply } = await t.run(async (ctx) => {
+    const member = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', W).eq('kind', 'human')).first())!;
+    const existing = await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', channelId)).take(PAGE_ROWS + 60);
+    const base = { channelId: channelId, workspaceId: W, authorId: member._id, kind: 'note' as const, mentions: [] };
+    const root = existing[0]!._id;
+    const reply = await ctx.db.insert('messages', { ...base, parentId: root, body: 'A reply using its staged root' });
+    return { root, reply };
+  });
+  let removed = false;
+  const { d } = deps(alice, undefined, {
+    query: async (ref, args) => {
+      const inputs = { ...args };
+      if (legacy && !removed && args.table === 'messages') delete inputs.stageMessages;
+      const response = await alice.query(ref, inputs as never);
+      if (args.table === 'messages' && !removed && response.rows?.some((row: { _id: string }) => row._id === root)) {
+        expect(response.cursor).toBeTruthy();
+        await t.run((ctx) => ctx.db.delete('messages', root));
+        removed = true;
+      }
+      return response;
+    },
+  });
+  const result = await runExport({ scope: 'workspace', workspaceId: W }, d, new AbortController().signal);
+  const files = await unzip(result.blob);
+  const messages = tableRows(files, 'messages');
+  expect(removed).toBe(true);
+  expect(messages.find((row) => row._id === root)).toBeDefined();
+  expect(messages.find((row) => row._id === reply)?.parentId).toBe(root);
+  const markdown = Object.keys(files).filter((p) => p.startsWith('channels/')).map((p) => text(files, p)).join('');
+  expect(markdown).toMatch(/↳ \*\*Alice\*\*[^\n]*replying to Alice[^\n]*\n\nA reply using its staged root/);
 });
 
 describe('the export runner', () => {

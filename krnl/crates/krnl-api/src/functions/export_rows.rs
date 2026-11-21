@@ -8,6 +8,7 @@ use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Read};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::HashMap};
 
 pub(crate) struct Exporter<'a> {
@@ -214,19 +215,40 @@ impl<'a> Exporter<'a> {
         }
         Ok(out)
     }
+    fn message_dir(&self, d: &Doc) -> AppResult<String> {
+        let c = self.get(Table::Channels, str_of(d, "channelId"))?;
+        Ok(format!(
+            "{}/{}",
+            self.scope_key(c.as_ref().and_then(|c| text(c, "projectId")))?,
+            c.as_ref()
+                .map(|c| format::required_text(c, "name").map(format::slug))
+                .transpose()?
+                .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
+        ))
+    }
+
+    // TS: hub/convex/lib/exportRows.ts stageMessage.
+    pub fn stage_message(&self, message: &Doc, markdown: bool) -> AppResult<Value> {
+        let thread_key = |id: &str| {
+            let joined = format!("{}\n{}\n{id}", str_of(message, "workspaceId"), str_of(message, "channelId"));
+            format!("{:x}", Sha256::digest(joined.as_bytes()))
+        };
+        let mut data = json!({ "key": thread_key(str_of(message, "_id")) });
+        if let Some(parent) = text(message, "parentId").filter(|id| !id.is_empty()) {
+            data["parent"] = json!(thread_key(parent));
+        }
+        if markdown {
+            data["author"] = json!(self.name(text(message, "authorId"))?);
+            data["channelDir"] = json!(self.message_dir(message)?);
+        }
+        Ok(data)
+    }
+
     // TS: hub/convex/lib/exportRows.ts:107 messages.text, 122 issues.text, 164 docs.text.
     pub fn files(&self, table: &str, d: &Doc) -> AppResult<Vec<Value>> {
         Ok(match table {
             "messages" => {
-                let c = self.get(Table::Channels, str_of(d, "channelId"))?;
-                let dir = format!(
-                    "{}/{}",
-                    self.scope_key(c.as_ref().and_then(|c| text(c, "projectId")))?,
-                    c.as_ref()
-                        .map(|c| format::required_text(c, "name").map(format::slug))
-                        .transpose()?
-                        .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
-                );
+                let dir = self.message_dir(d)?;
                 let root = self.reply_root(d)?;
                 let reply = root
                     .map(|root| {
