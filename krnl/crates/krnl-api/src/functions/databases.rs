@@ -151,14 +151,46 @@ pub(crate) fn visible_view(view: &Value, me: &Doc) -> bool {
     field(view, "visibility") != "personal" || view.get("createdBy") == me.get("_id")
 }
 
+const VIEW_ALIASES: &str = "viewAliasTokensV2";
+
 /// All of a database's views: there are never more than MAX_VIEWS, so none is cut off. TS: databases.ts:78
 pub(crate) fn views_of(r: &Read, database_id: &str) -> AppResult<Vec<Value>> {
+    Ok(stored_views(r, database_id)?.into_iter().map(public_view).collect())
+}
+
+fn stored_views(r: &Read, database_id: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::DatabaseViews, "by_databaseId")?.eq("databaseId", json!(database_id));
     Ok(r.walk(&range, Order::Asc, None)?
         .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, MAX_VIEWS)
         .into_iter()
-        .map(|d| Value::Object(Visible::into_inner(d)))
+        .map(Visible::into_inner)
         .collect())
+}
+
+fn public_view(mut view: Doc) -> Value {
+    view.remove(VIEW_ALIASES);
+    Value::Object(view)
+}
+
+/// A linked block can outlive a visibility change. An old ID only resolves to a view
+/// the reader may see, and its digest on the shared row does not disclose a personal ID.
+pub(crate) fn referenced_view(r: &Read, database_id: &str, view_id: &str, me: &Doc) -> AppResult<Option<Value>> {
+    if let Some(view) = r.get(Table::DatabaseViews, view_id)? {
+        return Ok((str_of(&view, "databaseId") == database_id).then(|| public_view(view)));
+    }
+    if r.sync_capture_device_v2()?.is_none() {
+        return Ok(None);
+    }
+    let alias = json!(super::keys::sha256(view_id));
+    Ok(stored_views(r, database_id)?.into_iter().find_map(|view| {
+        let has_alias =
+            view.get(VIEW_ALIASES).and_then(Value::as_array).is_some_and(|aliases| aliases.contains(&alias));
+        if !has_alias {
+            return None;
+        }
+        let view = public_view(view);
+        visible_view(&view, me).then_some(view)
+    }))
 }
 
 /// A database the member may reach (`need`), or "No such database". TS: databases.ts:80 databaseFor
@@ -1309,18 +1341,34 @@ pub(crate) fn save_view_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
         }
         assert_computed_visible(ctx, w, me, database, &references, false)?;
         store_computed(w, database, &references)?;
-        patch(
-            w,
-            Table::DatabaseViews,
-            &view_id,
-            json!({
-                "name": js_slice(&a.name, 100),
-                "type": a.r#type,
-                "config": config,
-                "visibility": visibility,
-                "createdBy": existing.get("createdBy").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| me["_id"].clone()),
-            }),
-        )?;
+        let update = json!({
+            "name": js_slice(&a.name, 100),
+            "type": a.r#type,
+            "config": config,
+            "visibility": visibility,
+            "createdBy": existing.get("createdBy").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| me["_id"].clone()),
+        });
+        let view_id = if (field(existing, "visibility") == "personal") != (visibility == "personal")
+            && w.sync_capture_device_v2()?.is_some()
+        {
+            let mut replacement = w.get(Table::DatabaseViews, &view_id)?.expect("database view was read above");
+            let mut aliases =
+                replacement.remove(VIEW_ALIASES).and_then(|saved| saved.as_array().cloned()).unwrap_or_default();
+            aliases.push(json!(super::keys::sha256(&view_id)));
+            replacement.insert(VIEW_ALIASES.into(), Value::Array(aliases));
+            replacement.remove("_id");
+            replacement.remove("_creationTime");
+            replacement.extend(fields(update));
+            if visibility == "personal" {
+                replacement.insert("createdBy".into(), me["_id"].clone());
+            }
+            let replacement = w.insert(Table::DatabaseViews, replacement)?;
+            w.delete(Table::DatabaseViews, &view_id)?;
+            replacement
+        } else {
+            patch(w, Table::DatabaseViews, &view_id, update)?;
+            view_id
+        };
         sync_stored_computed(w, &database_id)?;
         return Ok(view_id);
     }

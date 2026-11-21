@@ -196,6 +196,7 @@ impl Profile {
 
     fn v2_pinned(&self) -> Result<bool> {
         Ok(self.db.kv_get("workspace/2")?.is_some()
+            || self.db.kv_get("source-intent/2")?.is_some()
             || welcome_v2::WelcomeOnboarding::new(&self.store, &self.db, &self.device).pending_welcome()?.is_some())
     }
 
@@ -1052,20 +1053,25 @@ mod v2 {
     use krnl_identity::{Control, ControlFeature, ControlPlace, ControlRecord, ScopeRight};
     use krnl_store::sync_rebuild::{BatchEligibilityV2, SyncRowStateV2};
     use krnl_store::sync_seed::{BaselineManifestV2, BaselinePageV2, BaselineTargetV2};
-    use krnl_store::{Doc, Read, Scopes};
+    use krnl_store::{CapturedV2Mutation, Doc, Read, Scopes};
     use sha2::{Digest, Sha256};
 
-    use crate::cut_proof::{advance_proof, cut_heads, eligibility, repair_limit, Eligibility, ProofStep, RepairLimit};
+    use crate::cut_proof::{
+        advance_proof, cut_heads, eligibility, repair_limit, uncapped_stream, Eligibility, ProofStep, RepairLimit,
+    };
     use crate::keys::{make_v2_epoch_key, v2_key_reader, wrap_v2_page, SignedScopedWrap};
     use crate::net::framing::{Direction, PageItem, PageRequest, Target, V2Admission, V2Host};
     use crate::net::{Net, V2Node};
-    use crate::row_admission::{admit_row, AdmissionError, AdmissionView, RowState};
+    use crate::row_admission::{
+        admit_row, candidate_row, page_pair_target, reciprocal_page, AdmissionError, AdmissionView, RowState,
+    };
     use crate::scope::{v2_address, v2_export_operation, v2_scope_needs_rotation, v2_table};
     use crate::seal::{V2Batch, V2BatchHeader, V2BatchKey, V2Refusal};
-    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_ROUND_ITEMS};
+    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_OUTBOUND_INTENT, V2_ROUND_ITEMS};
 
     const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
+    const SOURCE_INTENT: &str = "source-intent/2";
     const APPLY_INTENT: &str = "apply-intent/2";
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
@@ -1096,6 +1102,19 @@ mod v2 {
         progressed: bool,
     }
 
+    #[derive(Serialize, Deserialize)]
+    struct SourceIntent {
+        workspace: WorkspaceId,
+        manifest: [u8; 32],
+        entries: Vec<SignedEntry>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct OutboxPlan {
+        frontier: Vec<Hash32>,
+        groups: Vec<(Scope, Vec<RowMutation>)>,
+    }
+
     pub struct V2Profile {
         pub(super) profile: Arc<Profile>,
         policy: Arc<dyn ProfilePolicy>,
@@ -1105,6 +1124,8 @@ mod v2 {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum Boundary {
+        BeforeSource,
+        AfterSource,
         BeforeOutbox,
         AfterOutbox,
         BeforeApply,
@@ -1117,6 +1138,30 @@ mod v2 {
 
     impl V2Profile {
         pub fn new(profile: Arc<Profile>, policy: Arc<dyn ProfilePolicy>) -> Self {
+            let weak = Arc::downgrade(&profile);
+            let policy_check = policy.clone();
+            profile.store.set_sync_write_check(move |tx, seq, rows| {
+                if !rows.iter().any(shared_capture) {
+                    return Ok(());
+                }
+                let profile = weak.upgrade().context("v2 profile was closed")?;
+                let db = &profile.db;
+                let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
+                    (postcard::from_bytes(&bytes)?, Vec::new())
+                } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
+                    let intent: SourceIntent = postcard::from_bytes(&bytes)?;
+                    (intent.workspace, intent.entries)
+                } else {
+                    (WelcomeOnboarding::pending_workspace(db)?.context("v2 workspace is not pinned")?, Vec::new())
+                };
+                let mut log = profile.opened()?;
+                for entry in pending {
+                    log.insert(entry.hash(), entry.open()?);
+                }
+                let state = replay_opened(&workspace, &log)?;
+                let plan = plan_outbox(tx, &state, &log, profile.device.id(), policy_check.as_ref(), rows, None)?;
+                tx.save_sync_outbox_plan_v2(seq, &serde_json::to_vec(&plan)?)
+            });
             Self {
                 profile,
                 policy,
@@ -1171,8 +1216,8 @@ mod v2 {
             result
         }
 
-        /// Pin a source before enabling capture. Repeat with the same signed bootstrap and
-        /// source snapshot after interruption. The app owns verified import and baseline selection.
+        /// Retain the signed bootstrap privately until the app snapshot and capture commit.
+        /// Recovery completes publication only when that transaction committed.
         pub fn enable_source(
             &self,
             workspace: WorkspaceId,
@@ -1182,6 +1227,7 @@ mod v2 {
             legacy_head: i64,
         ) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.recover_source()?;
             let mut combined = self.db().entries()?;
             combined.extend_from_slice(entries);
             let state = replay(&workspace, &combined)?;
@@ -1209,11 +1255,10 @@ mod v2 {
                 "another workspace is pinned"
             );
             self.profile.store.read(|r| no_other_workspace(r.conn(), Some(pin.workspace_row.id())))?;
-            self.db().kv_set(MODE, &postcard::to_stdvec(&workspace)?)?;
-            for entry in entries {
-                self.keep_control(workspace, entry)?;
-            }
-            self.profile.store.write(|tx| {
+            let intent = SourceIntent { workspace, manifest: pin.baseline.0, entries: entries.to_vec() };
+            self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
+            self.boundary(Boundary::BeforeSource)?;
+            let installed = self.profile.store.write(|tx| {
                 WelcomeOnboarding::begin_pinned_baseline(
                     tx,
                     &pin,
@@ -1241,7 +1286,61 @@ mod v2 {
                 );
                 tx.activate_baseline_v2(pin.baseline.0, self.profile.device.id().0 .0)?;
                 sign_in::bind(tx, &self.profile.token, pin.user_row.id(), Via::Sync)
+            });
+            if let Err(error) = installed {
+                self.recover_source()?;
+                return Err(error);
+            }
+            self.boundary(Boundary::AfterSource)?;
+            self.recover_source()
+        }
+
+        fn recover_source(&self) -> Result<()> {
+            let Some(bytes) = self.db().kv_get(SOURCE_INTENT)? else {
+                return self.recover_old_source_pin();
+            };
+            let intent: SourceIntent = postcard::from_bytes(&bytes)?;
+            let committed = self.profile.store.read(|r| {
+                Ok(r.sync_capture_device_v2()? == Some(self.profile.device.id().0 .0)
+                    && r.baseline_progress_v2()?.is_some_and(|p| p.complete() && p.manifest_id == intent.manifest))
             })?;
+            if committed {
+                for entry in &intent.entries {
+                    self.keep_control(intent.workspace, entry)?;
+                }
+                self.db().kv_set(MODE, &postcard::to_stdvec(&intent.workspace)?)?;
+            }
+            self.db().kv_delete(SOURCE_INTENT)
+        }
+
+        fn recover_old_source_pin(&self) -> Result<()> {
+            let Some(mode) = self.db().kv_get(MODE)? else { return Ok(()) };
+            let workspace: WorkspaceId = postcard::from_bytes(&mode)?;
+            let uncommitted = self
+                .profile
+                .store
+                .read(|r| Ok(r.sync_capture_device_v2()?.is_none() && r.baseline_progress_v2()?.is_none()))?;
+            if !uncommitted || self.onboarding().pending_welcome()?.is_some() {
+                return Ok(());
+            }
+            let log = self.profile.opened()?;
+            let local: Vec<_> = log.iter().filter(|(_, entry)| entry.workspace == Some(workspace)).collect();
+            let mut controls: BTreeSet<_> =
+                local.iter().filter(|(_, entry)| entry.control.is_some()).map(|(hash, _)| **hash).collect();
+            loop {
+                let previous = controls.len();
+                let dependants: Vec<_> = local
+                    .iter()
+                    .filter(|(_, entry)| entry.parents.iter().any(|parent| controls.contains(parent)))
+                    .map(|(hash, _)| **hash)
+                    .collect();
+                controls.extend(dependants);
+                if controls.len() == previous {
+                    break;
+                }
+            }
+            self.db().discard_uncommitted_source(MODE, &controls)?;
+            *self.profile.opened.lock().unwrap() = None;
             Ok(())
         }
 
@@ -1302,9 +1401,21 @@ mod v2 {
         pub fn recover(&self) -> Result<Onboarding> {
             let _gate = self.profile.busy.lock().unwrap();
             *self.profile.opened.lock().unwrap() = None;
+            self.recover_source()?;
             let progress = match self.workspace() {
-                Ok(_) if self.is_active(&self.graph()?.0)? => Onboarding::Active,
-                _ => self.onboarding().resume_onboarding_v2()?,
+                Ok(_) => {
+                    let (state, _) = self.graph()?;
+                    if state.live_device(&self.profile.device.id()).is_none() && state.waiting.is_empty() {
+                        self.reconcile()?;
+                        return Ok(Onboarding::NotStarted);
+                    }
+                    if self.is_active(&state)? {
+                        Onboarding::Active
+                    } else {
+                        self.onboarding().resume_onboarding_v2()?
+                    }
+                }
+                Err(_) => self.onboarding().resume_onboarding_v2()?,
             };
             *self.profile.opened.lock().unwrap() = None;
             if progress == Onboarding::AwaitingLog {
@@ -1629,81 +1740,23 @@ mod v2 {
             ensure!(self.is_active(&state)? && state.waiting.is_empty(), "v2 policy is not ready for shared writes");
             self.reconcile()?;
             let cursor = self.db().v2_outbound_cursor()?;
-            let current_scopes = scopes(&state, &log)?;
             let local = self.profile.device.id();
-            let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
             let next = self.profile.store.read(|r| {
                 let Some((next, rows)) = r.sync_outbox_v2(cursor.try_into()?, 1)?.into_iter().next() else {
                     return Ok(None);
                 };
-                let view = View::new(r, &state, self.policy.as_ref())?;
-                for captured in rows {
-                    let mut mutation = captured.mutation;
-                    let table = mutation.row.table();
-                    if v2_table(table).is_none()
-                        || (table == Table::DatabaseViews
-                            && captured.before.as_ref().or(captured.after.as_ref()).is_some_and(|doc| {
-                                doc.get("visibility").and_then(serde_json::Value::as_str) == Some("personal")
-                            }))
-                    {
-                        continue;
-                    }
-                    let Some(candidate) = captured.after.as_ref().or(captured.before.as_ref()) else {
-                        // The row was created and removed within the same app transaction.
-                        continue;
-                    };
-                    let mut fields = BTreeMap::new();
-                    let mut deletion = None;
-                    for op in mutation.operations.iter().filter_map(|op| v2_export_operation(table, op)) {
-                        let field = match &op.change {
-                            Change::Set { field, .. } | Change::Clear { field } => field,
-                            Change::Delete => {
-                                deletion = Some(op);
-                                break;
-                            }
-                        };
-                        if let Field::Cell(key) = field {
-                            if view.computed_cell(candidate, key)? {
-                                continue;
-                            }
-                        }
-                        // F4 captures intervening writes for audit. Only the final value of
-                        // each field in the committed transaction participates on the wire.
-                        fields.insert(field.clone(), op);
-                    }
-                    mutation.operations = deletion.map_or_else(|| fields.into_values().collect(), |op| vec![op]);
-                    if mutation.operations.is_empty() {
-                        continue;
-                    }
-                    let mut admitted = None;
-                    for scope in &current_scopes {
-                        if state.scope_right(&local, &v2_address(scope), scope.epoch) != Some(ScopeRight::Edit) {
-                            continue;
-                        }
-                        mutation.placement = Placement {
-                            before: captured.before.as_ref().map(|_| scope.clone()),
-                            after: captured.after.as_ref().map(|_| scope.clone()),
-                        };
-                        match admit_row(&view, &mutation, captured.before.as_ref(), scope) {
-                            Ok(_) => {
-                                admitted = Some(scope.clone());
-                                break;
-                            }
-                            Err(AdmissionError::Store(error)) => return Err(error),
-                            Err(_) => {}
-                        }
-                    }
-                    let scope = admitted.with_context(|| {
-                        format!("local mutation has no authorized, single-audience route for {}", mutation.row.id())
-                    })?;
-                    groups.entry(scope).or_default().push(mutation);
-                }
-                Ok(Some(u64::try_from(next)?))
+                let plan = match r.sync_outbox_plan_v2(next)? {
+                    Some(plan) => serde_json::from_slice(&plan)?,
+                    None => plan_outbox(r, &state, &log, local, self.policy.as_ref(), rows, Some(next))?,
+                };
+                Ok(Some((u64::try_from(next)?, plan)))
             })?;
-            let Some(next) = next else { return Ok(None) };
+            let Some((next, plan)) = next else { return Ok(None) };
             let mut sealed = Vec::new();
-            for (scope, mutations) in groups {
-                ensure!(!v2_scope_needs_rotation(&state, &log, &scope)?, "scope needs rotation before sealing");
+            for (scope, mutations) in plan.groups {
+                if uncapped_stream(&state, &V2Stream { scope: scope.clone(), author: local }) == Some(scope.epoch) {
+                    ensure!(!v2_scope_needs_rotation(&state, &log, &scope)?, "scope needs rotation before sealing");
+                }
                 let key = self.db().kv_get(&route_key("scope-key/2", &scope)?)?.context("scope key has not arrived")?;
                 let key = self.batch_key(&scope, KeyId(key.as_slice().try_into()?))?.context("scope key is absent")?;
                 let stream = V2Stream { scope, author: local };
@@ -1721,7 +1774,7 @@ mod v2 {
                         sequence: head.sequence + 1,
                         previous: head.hash,
                         key: key.id(),
-                        frontier: state.heads.clone(),
+                        frontier: plan.frontier.clone(),
                         salt: [0; 32],
                     },
                     &mutations,
@@ -1781,6 +1834,36 @@ mod v2 {
             Ok(postcard::from_bytes(&bytes)?)
         }
 
+        fn associate_outbound(
+            &self,
+            state: &State,
+            log: &BTreeMap<Hash32, Entry>,
+            stream: &V2Stream,
+            link: V2Link,
+        ) -> Result<()> {
+            if self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_some() {
+                return Ok(());
+            }
+            let batch = self.batch_bytes(stream, link.hash)?;
+            let auth = batch.authenticate(state, log).map_err(batch_error)?;
+            ensure!(auth.link() == link && auth.stream() == *stream, "outbound intent differs from the retained batch");
+            let mut key_error = None;
+            let opened = auth.open_payload(|scope, id| match self.batch_key(scope, id) {
+                Ok(key) => key,
+                Err(error) => {
+                    key_error = Some(error);
+                    None
+                }
+            });
+            if let Some(error) = key_error {
+                return Err(error);
+            }
+            let opened = opened.map_err(batch_error)?;
+            self.profile
+                .store
+                .write(|tx| tx.associate_outbound_v2(&opened.provenance, &opened.mutations, v2_export_operation))
+        }
+
         fn reconcile(&self) -> Result<()> {
             let (state, log) = self.graph()?;
             if state.shared_controls().is_none() {
@@ -1790,6 +1873,11 @@ mod v2 {
             let mut streams = Vec::new();
             for scope in scopes(&state, &log)? {
                 streams.extend(self.streams(&scope)?);
+            }
+            let outbound: Option<Vec<(V2Stream, V2Link)>> =
+                self.db().kv_get(V2_OUTBOUND_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+            for (stream, link) in outbound.iter().flatten() {
+                self.associate_outbound(&state, &log, stream, *link)?;
             }
             let mut repair = BTreeMap::new();
             let intent: Option<(V2Stream, V2Link)> =
@@ -1801,6 +1889,18 @@ mod v2 {
                     while matches!(advance_proof(self.db(), stream, cut, V2_ROUND_ITEMS)?, ProofStep::Continue(_)) {}
                 }
                 let before = self.db().v2_accepted_head(stream)?;
+                if stream.author == self.profile.device.id() {
+                    // Upgrade retained local heads from the older outbox which kept no app receipt.
+                    let mut hash = before.hash;
+                    while let Some(at) = hash {
+                        if self.profile.store.read(|r| r.apply_receipt_v2(&at.0))?.is_some() {
+                            break;
+                        }
+                        let link = self.db().v2_branch_link(stream, at)?.context("local head has no retained link")?;
+                        self.associate_outbound(&state, &log, stream, link)?;
+                        hash = link.previous;
+                    }
+                }
                 let mut after = before;
                 let mut link = before.hash;
                 while let Some(hash) = link {
@@ -1814,6 +1914,11 @@ mod v2 {
                 }
                 if before != after {
                     heads.push((stream, before, after));
+                }
+            }
+            for (stream, link) in outbound.iter().flatten() {
+                if eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible {
+                    repair.insert(link.hash.0, BatchEligibilityV2::Excluded);
                 }
             }
             let exclude_intent = if let Some((stream, link)) = &intent {
@@ -1837,6 +1942,9 @@ mod v2 {
                     self.db().kv_delete(APPLY_INTENT)?;
                 }
                 writes.merge(affected);
+            }
+            if outbound.is_some() {
+                self.db().kv_delete(V2_OUTBOUND_INTENT)?;
             }
             if let Some((stream, link)) = intent.filter(|_| !exclude_intent) {
                 let head = self.db().v2_accepted_head(&stream)?;
@@ -1931,7 +2039,11 @@ mod v2 {
                 Err(error) => return self.wait_or_refuse(link.hash, error),
             };
             let writes = if stream.author == self.profile.device.id() {
-                Scopes::default()
+                self.associate_outbound(state, log, stream, link)?;
+                let (_, writes) = self.profile.store.write_tracked(|tx| {
+                    tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))
+                })?;
+                writes
             } else {
                 let past =
                     replay_at(&state.workspace, log, &opened.header.frontier)?.context("verified frontier vanished")?;
@@ -1943,31 +2055,46 @@ mod v2 {
                         return Ok(true);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
-                    let mut pending = opened.mutations.iter().collect::<Vec<_>>();
+                    let mut pending =
+                        opened.mutations.iter().map(|mutation| (&mutation.row, mutation)).collect::<BTreeMap<_, _>>();
                     while !pending.is_empty() {
                         let count = pending.len();
-                        let mut remaining = Vec::new();
-                        for mutation in pending {
-                            let created = mutation.operations.iter().any(|op|
-                                matches!(&op.change, Change::Set { field: Field::Column(field), .. } if field == "_creationTime"));
-                            let before = if created { None } else {
-                                match view.before(mutation)? {
-                                    Some(doc) => Some(doc),
-                                    None => { remaining.push(mutation); continue; }
+                        for mutation in
+                            opened.mutations.iter().filter(|row| pending.contains_key(&row.row)).collect::<Vec<_>>()
+                        {
+                            if !pending.contains_key(&mutation.row) {
+                                continue;
+                            }
+                            let Some(before) = view.before_candidate(mutation)? else { continue };
+                            let result = view.admit_page_pair(mutation, before.as_ref(), &pending, &stream.scope);
+                            let admitted = match result.and_then(|other| {
+                                if other.is_none() {
+                                    admit_row(&view, mutation, before.as_ref(), &stream.scope)?;
                                 }
-                            };
-                            match admit_row(&view, mutation, before.as_ref(), &stream.scope) {
-                                Ok(_) => view.overlay_mutation(mutation, before),
-                                Err(AdmissionError::MissingRow(_)) => remaining.push(mutation),
+                                Ok(other)
+                            }) {
+                                Ok(Some(other)) => {
+                                    pending.remove(&other);
+                                    true
+                                }
+                                Ok(None) => {
+                                    view.overlay_mutation(mutation, before);
+                                    true
+                                }
+                                Err(AdmissionError::MissingRow(_)) => false,
                                 Err(AdmissionError::Store(error)) => return Err(error),
                                 Err(error) => {
                                     self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
                                     return Ok(false);
                                 }
+                            };
+                            if admitted {
+                                pending.remove(&mutation.row);
                             }
                         }
-                        if count == remaining.len() { return Ok(false); }
-                        pending = remaining;
+                        if count == pending.len() {
+                            return Ok(false);
+                        }
                     }
                     self.record_apply_intent(stream, link)?;
                     tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
@@ -2000,16 +2127,99 @@ mod v2 {
         }
     }
 
+    fn shared_capture(row: &CapturedV2Mutation) -> bool {
+        let table = row.mutation.row.table();
+        v2_table(table).is_some()
+            && row.before.iter().chain(row.after.iter()).any(|doc| {
+                table != Table::DatabaseViews
+                    || doc.get("visibility").and_then(serde_json::Value::as_str) != Some("personal")
+            })
+    }
+
+    fn plan_outbox(
+        read: &Read<'_>,
+        state: &State,
+        log: &BTreeMap<Hash32, Entry>,
+        local: DeviceId,
+        policy: &dyn ProfilePolicy,
+        rows: Vec<CapturedV2Mutation>,
+        legacy_at: Option<i64>,
+    ) -> Result<OutboxPlan> {
+        let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
+        let current_scopes = scopes(state, log)?;
+        let mut view = View::new(read, state, policy)?;
+        view.legacy_at = legacy_at;
+        // The app transaction already authorized all of these rows. Keep that snapshot's
+        // dependency decisions, including the before images of rows deleted together.
+        view.overlay.extend(
+            rows.iter()
+                .filter(|row| row.mutation.row.table() != Table::Members)
+                .map(|row| (row.mutation.row.clone(), row.after.as_ref().or(row.before.as_ref()).cloned())),
+        );
+        for captured in rows.into_iter().filter(shared_capture) {
+            let mut mutation = captured.mutation;
+            let table = mutation.row.table();
+            let candidate = captured.after.as_ref().or(captured.before.as_ref()).expect("shared capture has an image");
+            let mut fields = BTreeMap::new();
+            let mut deletion = None;
+            for op in mutation.operations.iter().filter_map(|op| v2_export_operation(table, op)) {
+                let field = match &op.change {
+                    Change::Set { field, .. } | Change::Clear { field } => field,
+                    Change::Delete => {
+                        deletion = Some(op);
+                        break;
+                    }
+                };
+                if let Field::Cell(key) = field {
+                    if view.computed_cell(candidate, key)? {
+                        continue;
+                    }
+                }
+                // F4 captures intervening writes for audit. Only the final value of
+                // each field in the committed transaction participates on the wire.
+                fields.insert(field.clone(), op);
+            }
+            mutation.operations = deletion.map_or_else(|| fields.into_values().collect(), |op| vec![op]);
+            if mutation.operations.is_empty() {
+                continue;
+            }
+            let mut admitted = None;
+            for scope in &current_scopes {
+                if state.scope_right(&local, &v2_address(scope), scope.epoch) != Some(ScopeRight::Edit) {
+                    continue;
+                }
+                mutation.placement = Placement {
+                    before: captured.before.as_ref().map(|_| scope.clone()),
+                    after: captured.after.as_ref().map(|_| scope.clone()),
+                };
+                match admit_row(&view, &mutation, captured.before.as_ref(), scope) {
+                    Ok(_) => {
+                        admitted = Some(scope.clone());
+                        break;
+                    }
+                    Err(AdmissionError::Store(error)) => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            let scope = admitted.context("local mutation has no authorized, single-audience route")?;
+            groups.entry(scope).or_default().push(mutation);
+        }
+        seal::check_outbox(state, local, &groups)?;
+        Ok(OutboxPlan { frontier: state.heads.clone(), groups: groups.into_iter().collect() })
+    }
+
     fn batch_error(error: V2Refusal) -> anyhow::Error {
         anyhow!("v2 batch: {error:?}")
     }
 
+    #[derive(Clone)]
     struct View<'a, 'db> {
         read: &'a Read<'db>,
         state: &'a State,
         policy: &'a dyn ProfilePolicy,
         workspace: TypedRowId,
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
+        legacy_at: Option<i64>,
     }
 
     impl<'a, 'db> View<'a, 'db> {
@@ -2022,6 +2232,7 @@ mod v2 {
                 policy,
                 workspace: TypedRowId::new(Table::Workspaces, bootstrap.workspace_row.clone())?,
                 overlay: BTreeMap::new(),
+                legacy_at: None,
             })
         }
 
@@ -2061,6 +2272,45 @@ mod v2 {
                 }
             }
             Ok(Some(doc))
+        }
+
+        fn before_candidate(&self, mutation: &RowMutation) -> Result<Option<Option<Doc>>> {
+            if mutation.operations.iter().any(
+                |op| matches!(&op.change, Change::Set { field: Field::Column(field), .. } if field == "_creationTime"),
+            ) {
+                return Ok(Some(None));
+            }
+            Ok(self.before(mutation)?.map(Some))
+        }
+
+        fn admit_page_pair(
+            &mut self,
+            row: &RowMutation,
+            before: Option<&Doc>,
+            pending: &BTreeMap<&TypedRowId, &RowMutation>,
+            scope: &Scope,
+        ) -> std::result::Result<Option<TypedRowId>, AdmissionError> {
+            if !matches!(row.row.table(), Table::Docs | Table::DatabaseRows | Table::DatabaseTemplates) {
+                return Ok(None);
+            }
+            let Some(candidate) = candidate_row(self, row, before)? else { return Ok(None) };
+            let Some(target) = page_pair_target(&row.row, &candidate)? else { return Ok(None) };
+            let Some(other) = pending.get(&target) else { return Ok(None) };
+            let Some(other_before) = self.before_candidate(other).map_err(AdmissionError::Store)? else {
+                return Err(AdmissionError::MissingRow(target));
+            };
+            let Some(other_candidate) = candidate_row(self, other, other_before.as_ref())? else { return Ok(None) };
+            if !reciprocal_page((&row.row, &candidate), (&other.row, &other_candidate)) {
+                return Ok(None);
+            }
+            let mut trial = self.clone();
+            trial.overlay.insert(row.row.clone(), Some(candidate));
+            trial.overlay.insert(other.row.clone(), Some(other_candidate));
+            for (mutation, prior) in [(row, before), (other, other_before.as_ref())] {
+                admit_row(&trial, mutation, prior, scope)?;
+            }
+            self.overlay = trial.overlay;
+            Ok(Some(target))
         }
 
         fn overlay_mutation(&mut self, mutation: &RowMutation, before: Option<Doc>) {
@@ -2105,6 +2355,11 @@ mod v2 {
                             })
                     })
                     .map_or(RowState::Missing, RowState::Live));
+            }
+            if let Some(seq) = self.legacy_at {
+                if let Some(before) = self.read.next_sync_before_v2(seq, id)? {
+                    return Ok(before.map_or(RowState::Missing, RowState::Live));
+                }
             }
             Ok(match self.read.sync_row_state_v2(id)? {
                 SyncRowStateV2::Live(_) => {
@@ -2393,7 +2648,7 @@ mod v2_tests {
             let b_profile = b_disk.open();
             let a_pub = Arc::<App>::default();
             let b_pub = Arc::<App>::default();
-            let a = Arc::new(V2Profile::new(a_profile.clone(), a_pub.clone()));
+            let mut a = Arc::new(V2Profile::new(a_profile.clone(), a_pub.clone()));
             let b = Arc::new(V2Profile::new(b_profile.clone(), b_pub.clone()));
             let (workspace, a_user, b_user, project) = a_profile
                 .store
@@ -2457,13 +2712,17 @@ mod v2_tests {
             }
             a.enable_source(link.workspace, &entries, &manifest, std::slice::from_ref(&page), head).unwrap();
 
+            let missing_user = b_user.is_none();
             let b_user = match b_user {
                 Some(row) => row,
-                None => TypedRowId::new(
-                    Table::Users,
-                    a_profile.store.write(|w| w.insert(Table::Users, doc(json!({"name":"Alex"})))).unwrap(),
-                )
-                .unwrap(),
+                None => {
+                    // Exercise the legacy outbox fallback for a captured user created
+                    // before the authority installed its precommit check and binding.
+                    a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+                    let id = a_profile.store.write(|w| w.insert(Table::Users, doc(json!({"name":"Alex"})))).unwrap();
+                    a = Arc::new(V2Profile::new(a_profile.clone(), a_pub.clone()));
+                    TypedRowId::new(Table::Users, id).unwrap()
+                }
             };
             a.author_control(Control::BindPrincipal { user: b_user_id, user_row: b_user.id().into() }, now_ms())
                 .unwrap();
@@ -2482,7 +2741,7 @@ mod v2_tests {
                 .unwrap();
                 a.publish_keys(scope).unwrap();
             }
-            if !accept {
+            if missing_user {
                 assert_eq!(a.seal_outbox().unwrap(), Some(1));
             }
             let state = a.graph().unwrap().0;
@@ -2673,6 +2932,282 @@ mod v2_tests {
         assert!(f.a_profile.store.read(|r| r.get(Table::Issues, &late)).unwrap().is_none());
         assert!(f.a_profile.store.read(|r| r.get(Table::Issues, &first)).unwrap().is_some());
         assert!(transfer_route(&f.b, &f.a, V2HistoryRoute::Batch(stream)).is_err());
+    }
+
+    #[test]
+    fn v2_profile_source_activation_recovers_only_the_committed_snapshot() {
+        for (boundary, old_pin) in
+            [(Boundary::BeforeSource, false), (Boundary::AfterSource, false), (Boundary::BeforeSource, true)]
+        {
+            let disk = Disk::new();
+            let profile = disk.open();
+            let app = Arc::<App>::default();
+            let v2 = V2Profile::new(profile.clone(), app.clone());
+            let (workspace, user) = profile
+                .store
+                .write(|w| {
+                    let ws = w.insert(Table::Workspaces, doc(json!({"name":"KRNL"})))?;
+                    let user = w.insert(Table::Users, doc(json!({"name":"Rohit"})))?;
+                    Ok((TypedRowId::new(Table::Workspaces, ws)?, TypedRowId::new(Table::Users, user)?))
+                })
+                .unwrap();
+            let snapshot = |profile: &Profile| {
+                profile
+                    .store
+                    .read(|r| {
+                        let rows = [user.clone(), workspace.clone()]
+                            .into_iter()
+                            .map(|row| Ok(r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.unwrap()))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok((r.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
+                    })
+                    .unwrap()
+            };
+            profile.create_workspace("KRNL", "Rohit", "A", None, Some(workspace.id())).unwrap();
+            let state = profile.state().unwrap();
+            let enrollment = |profile: &Profile, page: &BaselinePageV2| {
+                let manifest = BaselineManifestV2::new(workspace.clone(), None, vec![page.digest(sha).unwrap()]);
+                let mut entries = profile.db.entries().unwrap();
+                append(
+                    profile,
+                    state.workspace,
+                    &mut entries,
+                    Control::Bootstrap(Bootstrap {
+                        workspace_row: workspace.id().into(),
+                        origin: None,
+                        baseline: Hash32(manifest.digest(sha).unwrap()),
+                        authority: profile.device.id(),
+                        protocol_floor: FORMAT,
+                    }),
+                );
+                append(
+                    profile,
+                    state.workspace,
+                    &mut entries,
+                    Control::BindPrincipal {
+                        user: state.live_device(&profile.device.id()).unwrap().0.card.user,
+                        user_row: user.id().into(),
+                    },
+                );
+                (manifest, entries)
+            };
+            let (head, page) = snapshot(&profile);
+            let (manifest, entries) = enrollment(&profile, &page);
+            *v2.interrupt.lock().unwrap() = Some(boundary);
+            assert!(v2.enable_source(state.workspace, &entries, &manifest, &[page], head).is_err());
+            if old_pin {
+                // The original writer permanently pinned mode before its app-store commit.
+                profile.db.kv_delete("source-intent/2").unwrap();
+                profile.db.kv_set("workspace/2", &postcard::to_stdvec(&state.workspace).unwrap()).unwrap();
+                for entry in &entries {
+                    profile.db.add_entry(entry).unwrap();
+                }
+            }
+            drop(v2);
+            drop(profile);
+            let restored = disk.reopen(app);
+            if boundary == Boundary::BeforeSource {
+                restored
+                    .profile
+                    .store
+                    .write(|w| {
+                        w.patch(Table::Workspaces, workspace.id(), doc(json!({"name":"edited while down"})))?;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(restored.recover().unwrap(), Onboarding::NotStarted);
+                assert!(restored.profile.legacy_only().is_ok());
+                let (head, page) = snapshot(&restored.profile);
+                let (manifest, entries) = enrollment(&restored.profile, &page);
+                restored.enable_source(state.workspace, &entries, &manifest, &[page], head).unwrap();
+            }
+            assert_eq!(restored.recover().unwrap(), Onboarding::Active);
+        }
+    }
+
+    #[test]
+    fn v2_profile_cut_retracts_the_authors_write_even_if_publication_was_interrupted() {
+        for interrupted in [false, true] {
+            let f = Fixture::new(true);
+            let first = f.issue(&f.b_profile, "within cut");
+            f.b.seal_outbox().unwrap();
+            let stream = f.stream(&f.b_profile);
+            let cut = f.b.db().v2_accepted_head(&stream).unwrap();
+            f.b_profile
+                .store
+                .write(|w| {
+                    w.patch(Table::Issues, &first, doc(json!({"title":"unpublished intermediate"})))?;
+                    w.patch(Table::Issues, &first, doc(json!({"title":"excluded edit"})))?;
+                    Ok(())
+                })
+                .unwrap();
+            if interrupted {
+                *f.b.interrupt.lock().unwrap() = Some(Boundary::AfterOutbox);
+            }
+            assert_eq!(f.b.seal_outbox().is_err(), interrupted);
+            let removed = f.removal(&f.b_profile, &stream, cut);
+            f.a.retain_controls(std::slice::from_ref(&removed)).unwrap();
+            // Simulate a crash after the removal was durable but before local repair.
+            f.b.db().add_entry(&removed).unwrap();
+            drop(f.b);
+            drop(f.b_profile);
+            let restarted = f.b_disk.reopen(f.b_pub.clone());
+            restarted.recover().unwrap();
+            assert_eq!(restarted.db().v2_accepted_head(&stream).unwrap(), cut);
+            assert_eq!(
+                restarted.profile.store.read(|r| r.get(Table::Issues, &first)).unwrap().unwrap()["title"],
+                "within cut"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_profile_rotation_without_cuts_keeps_the_same_history_in_either_delivery_order() {
+        for history_first in [true, false] {
+            let f = Fixture::new(true);
+            let id = f.issue(&f.a_profile, "epoch one");
+            f.a.seal_outbox().unwrap();
+            let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+            if history_first {
+                transfer_route(&f.a, &f.b, route.clone()).unwrap();
+            }
+            let address = v2_address(&f.issues);
+            let grants = f.a.graph().unwrap().0.controls.policies[&address].grants.clone();
+            f.a.author_control(
+                Control::SetPolicy { policy: ScopePolicy { address, epoch: 2, grants }, cuts: vec![] },
+                now_ms(),
+            )
+            .unwrap();
+            transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+            transfer_route(&f.a, &f.b, route).unwrap();
+            assert_eq!(f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"], "epoch one");
+        }
+    }
+
+    #[test]
+    fn v2_profile_outbox_keeps_parent_dependencies_from_the_writing_transaction() {
+        for legacy in [false, true] {
+            let f = Fixture::new(true);
+            if legacy {
+                f.a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+            }
+            let parent = f.issue(&f.a_profile, "parent");
+            f.a.seal_outbox().unwrap();
+            let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+            transfer_route(&f.a, &f.b, route.clone()).unwrap();
+            let (child, activity) = f
+                .a_profile
+                .store
+                .write(|w| {
+                    let child = w.insert(Table::Issues, doc(json!({
+                    "title":"sub-issue","projectId":f.project.id(), "workspaceId":f.issues.workspace.id(),"parentId":parent
+                })))?;
+                    let activity = w.insert(
+                        Table::IssueActivity,
+                        doc(json!({
+                            "issueId":parent,"kind":"sub-issue", "body":"created", "workspaceId":f.issues.workspace.id()
+                        })),
+                    )?;
+                    Ok((child, activity))
+                })
+                .unwrap();
+            f.a_profile
+                .store
+                .write(|w| {
+                    w.delete(Table::Issues, &parent)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+            transfer_route(&f.a, &f.b, route).unwrap();
+            assert!(f.b_profile.store.read(|r| r.get(Table::Issues, &child)).unwrap().is_some());
+            assert!(f.b_profile.store.read(|r| r.get(Table::IssueActivity, &activity)).unwrap().is_some());
+            assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        }
+    }
+
+    #[test]
+    fn v2_profile_oversized_app_transaction_rolls_back_without_blocking_the_next_write() {
+        let f = Fixture::new(true);
+        let description = "😀".repeat(24_000);
+        let result = f.a_profile.store.write(|w| {
+            for _ in 0..100 {
+                w.insert(
+                    Table::Issues,
+                    doc(json!({
+                        "title":"oversized", "description":description, "projectId":f.project.id(),
+                        "workspaceId":f.issues.workspace.id()
+                    })),
+                )?;
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("sync batch size limit"));
+        assert_eq!(f.a_profile.store.read(|r| r.count(Table::Issues, &[])).unwrap(), 0);
+        let id = f.issue(&f.a_profile, "next write");
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Batch(f.stream(&f.a_profile))).unwrap();
+        assert!(f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().is_some());
+    }
+
+    #[test]
+    fn v2_profile_admits_reciprocal_row_page_in_one_transaction() {
+        let f = Fixture::new(true);
+        let scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        f.a.author_control(
+            Control::SetPolicy { policy: ScopePolicy { address, epoch: 1, grants }, cuts: vec![] },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        let route = V2HistoryRoute::Batch(V2Stream { scope, author: f.a_profile.device.id() });
+        let (database, row) = f
+            .a_profile
+            .store
+            .write(|w| {
+                let database = w.insert(
+                    Table::Databases,
+                    doc(json!({
+                        "name":"Database","workspaceId":f.issues.workspace.id(),"projectId":f.project.id()
+                    })),
+                )?;
+                let row = w.insert(
+                    Table::DatabaseRows,
+                    doc(json!({
+                        "databaseId":database, "values":{}, "workspaceId":f.issues.workspace.id()
+                    })),
+                )?;
+                Ok((database, row))
+            })
+            .unwrap();
+        f.a.seal_outbox().unwrap();
+        transfer_route(&f.a, &f.b, route.clone()).unwrap();
+        assert!(f.b_profile.store.read(|r| r.get(Table::Databases, &database)).unwrap().is_some());
+        let page = f
+            .a_profile
+            .store
+            .write(|w| {
+                let page = w.insert(Table::Docs, doc(json!({
+                "title":"Row page", "databaseRowId":row,"projectId":f.project.id(),"workspaceId":f.issues.workspace.id()
+            })))?;
+                w.patch(Table::DatabaseRows, &row, doc(json!({"pageId":page})))?;
+                Ok(page)
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route).unwrap();
+        f.b_profile
+            .store
+            .read(|r| {
+                assert_eq!(r.get(Table::DatabaseRows, &row)?.unwrap()["pageId"], page);
+                assert_eq!(r.get(Table::Docs, &page)?.unwrap()["databaseRowId"], row);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[tokio::test]

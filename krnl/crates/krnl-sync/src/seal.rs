@@ -17,7 +17,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use krnl_core::sync_types::{
     BatchProvenance, Change, Feature, Field, Operation, RowMutation, RowOrigin, Scope as V2Scope, WriteKind, FORMAT,
 };
-use krnl_core::Table;
+use krnl_core::{AppError, Table};
 use krnl_identity::log::replay_at;
 use krnl_identity::{
     Bootstrap, DeviceCard, DeviceId, DeviceKeys, Domain, Entry, Hash32, ScopeRight, Sig, State, WorkspaceId,
@@ -27,11 +27,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::aead::{derive_for, open_once, seal_once};
+use crate::cut_proof::{eligibility, uncapped_stream, Eligibility};
 use crate::keys::{KeyId, ScopeKey};
 use crate::scope::{
     v2_address, v2_export_operation, v2_scope_needs_rotation, v2_signed_cuts, v2_table, Scope, V2Routing,
 };
-use crate::store::{SyncDb, V2CutVerdict, V2Head, V2Link, V2Stream};
+use crate::store::{SyncDb, V2Head, V2Link, V2Stream};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct BatchHeader {
@@ -231,6 +232,34 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
 const V2_BATCH_DOMAIN: &[u8] = b"\0krnl/sync/2 batch\0";
 const V2_HEADER_BYTES: usize = 256 * 1024;
 const V2_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn check_outbox(state: &State, local: DeviceId, groups: &BTreeMap<V2Scope, Vec<RowMutation>>) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        !state.heads.is_empty() && state.heads.len() <= krnl_identity::log::MAX_PARENTS,
+        "invalid shared write frontier"
+    );
+    let bootstrap = v2_bootstrap(state).map_err(|error| anyhow!("shared write: {error:?}"))?;
+    let author = V2Author::at(state, local, bootstrap)?;
+    let mut total = 0;
+    for (scope, mutations) in groups {
+        for mutation in mutations {
+            author.validate_mutation(scope, mutation)?;
+        }
+        let wire = V2_HEADER_BYTES + serde_json::to_vec(mutations)?.len() + GCM_TAG_BYTES;
+        if wire > V2_BATCH_BYTES {
+            return Err(AppError::app("bad_request", "shared write exceeds the sync batch size limit").into());
+        }
+        // Postcard lengths and signature, in addition to signed header and ciphertext.
+        total += wire + 128;
+    }
+    if groups.len() > crate::store::V2_ROUND_ITEMS || total > crate::store::V2_PEER_STAGING_BYTES {
+        return Err(AppError::app("bad_request", "shared write exceeds the sync transaction size limit").into());
+    }
+    Ok(())
+}
 const GCM_TAG_BYTES: usize = 16;
 
 /// Scoped key material. Including the full scope in the ID prevents a valid key from being
@@ -354,21 +383,8 @@ impl V2Batch {
         if past.scope_right(&header.author, &address, header.scope.epoch) != Some(ScopeRight::Edit) {
             return Err(V2Refusal::Rejected("author had no edit grant at the signed frontier".into()));
         }
-        let (device, _) = past.live_device(&header.author).expect("scope right implies live device");
-        let is_authority = past
-            .shared_controls()
-            .and_then(|controls| controls.authority)
-            .is_some_and(|authority| authority.device == header.author);
-        let (_, principal) = past.shared_principal(&header.author).expect("scope right implies signed binding");
-        Ok(AuthenticatedV2Batch {
-            batch: self,
-            header,
-            link,
-            clock: device.card.clock,
-            is_authority,
-            principal: principal.into(),
-            bootstrap: bootstrap.clone(),
-        })
+        let author = V2Author::at(&past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
+        Ok(AuthenticatedV2Batch { batch: self, header, link, author })
     }
 }
 
@@ -401,10 +417,7 @@ pub struct AuthenticatedV2Batch<'a> {
     batch: &'a V2Batch,
     header: V2BatchHeader,
     link: V2Link,
-    clock: u64,
-    is_authority: bool,
-    principal: String,
-    bootstrap: Bootstrap,
+    author: V2Author,
 }
 
 pub struct OpenedV2Batch {
@@ -436,38 +449,34 @@ impl AuthenticatedV2Batch<'_> {
         history: &SyncDb,
         key_for: impl FnOnce(&V2Scope, KeyId) -> Option<V2BatchKey>,
     ) -> std::result::Result<OpenedV2Batch, V2Refusal> {
-        if current.workspace != self.header.workspace || v2_bootstrap(current)? != &self.bootstrap {
+        if current.workspace != self.header.workspace || v2_bootstrap(current)? != &self.author.bootstrap {
             return Err(V2Refusal::Rejected("batch bootstrap changed".into()));
         }
         let stream = self.stream();
-        let cuts = v2_signed_cuts(current, &stream.scope, stream.author);
-        if cuts.is_empty() {
-            if current.scope_right(&stream.author, &v2_address(&stream.scope), stream.scope.epoch)
-                != Some(ScopeRight::Edit)
-            {
+        match eligibility(history, current, &stream, self.link).map_err(V2Refusal::rejected)? {
+            Eligibility::Eligible => {}
+            Eligibility::Waiting(next) => return Err(V2Refusal::WaitingProof(next)),
+            Eligibility::OutsideCut => return Err(V2Refusal::Rejected("batch is outside the signed cut".into())),
+            Eligibility::PolicyBlocked => {
                 return Err(V2Refusal::Rejected("the stream no longer has an edit grant or signed cut".into()));
             }
-            if v2_scope_needs_rotation(current, log, &stream.scope).map_err(V2Refusal::rejected)? {
-                return Err(V2Refusal::WaitingRotation);
-            }
-            if let Some(fork) =
-                history.v2_first_fork(&stream).map_err(V2Refusal::rejected)?.filter(|fork| *fork <= self.link.sequence)
-            {
-                return Err(V2Refusal::Forked(fork));
-            }
+            Eligibility::Forked { first_ambiguous } => return Err(V2Refusal::Forked(first_ambiguous)),
         }
-        let mut waiting = None;
-        for (sequence, hash) in cuts {
-            let anchor = V2Head::from_cut(sequence, hash).map_err(V2Refusal::rejected)?;
-            match history.v2_cut_verdict(&stream, anchor, self.link).map_err(V2Refusal::rejected)? {
-                V2CutVerdict::OnBranch => {}
-                V2CutVerdict::Waiting(next) => waiting = Some(next),
-                V2CutVerdict::Outside => return Err(V2Refusal::Rejected("batch is outside the signed cut".into())),
-            }
+        if uncapped_stream(current, &stream) == Some(stream.scope.epoch)
+            && v2_signed_cuts(current, &stream.scope, stream.author).is_empty()
+            && v2_scope_needs_rotation(current, log, &stream.scope).map_err(V2Refusal::rejected)?
+        {
+            return Err(V2Refusal::WaitingRotation);
         }
-        if let Some(next) = waiting {
-            return Err(V2Refusal::WaitingProof(next));
-        }
+        self.open_payload(key_for)
+    }
+
+    // Local recovery must associate a retained envelope before applying its current cut.
+    pub(crate) fn open_payload(
+        self,
+        key_for: impl FnOnce(&V2Scope, KeyId) -> Option<V2BatchKey>,
+    ) -> std::result::Result<OpenedV2Batch, V2Refusal> {
+        let stream = self.stream();
         let key = key_for(&stream.scope, self.header.key).ok_or(V2Refusal::WaitingKey)?;
         if key.scope != stream.scope || key.id != self.header.key {
             return Err(V2Refusal::Rejected("batch and key scope or ID disagree".into()));
@@ -479,7 +488,7 @@ impl AuthenticatedV2Batch<'_> {
             return Err(V2Refusal::Rejected("empty v2 batch".into()));
         }
         for mutation in &mutations {
-            self.validate_mutation(mutation).map_err(V2Refusal::rejected)?;
+            self.author.validate_mutation(&stream.scope, mutation).map_err(V2Refusal::rejected)?;
         }
         Ok(OpenedV2Batch {
             provenance: BatchProvenance {
@@ -492,10 +501,31 @@ impl AuthenticatedV2Batch<'_> {
             mutations,
         })
     }
+}
 
-    fn validate_mutation(&self, mutation: &RowMutation) -> Result<()> {
+struct V2Author {
+    device: DeviceId,
+    clock: u64,
+    is_authority: bool,
+    principal: String,
+    bootstrap: Bootstrap,
+}
+
+impl V2Author {
+    fn at(state: &State, device: DeviceId, bootstrap: &Bootstrap) -> Result<Self> {
+        let (card, _) = state.live_device(&device).context("batch author is not enrolled")?;
+        let (_, principal) = state.shared_principal(&device).context("batch author is not bound")?;
+        Ok(Self {
+            device,
+            clock: card.card.clock,
+            is_authority: state.controls.authority.is_some_and(|authority| authority.device == device),
+            principal: principal.into(),
+            bootstrap: bootstrap.clone(),
+        })
+    }
+
+    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation) -> Result<()> {
         let table = mutation.row.table();
-        let scope = &self.header.scope;
         let routing = v2_table(table).context("device-local table in a v2 batch")?;
         if table == Table::Users && mutation.row.id() != self.principal {
             ensure!(
@@ -562,7 +592,7 @@ impl AuthenticatedV2Batch<'_> {
                     if op.kind == WriteKind::User {
                         ensure!(
                             matches!(&mutation.origin, RowOrigin::Created { device, transaction }
-                                if *device == self.header.author.0.0 && *transaction == mutation.transaction),
+                                if *device == self.device.0.0 && *transaction == mutation.transaction),
                             "creation origin does not name its signer and transaction"
                         );
                     }

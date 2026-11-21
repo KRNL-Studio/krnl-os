@@ -320,6 +320,10 @@ impl<'a> WelcomeOnboarding<'a> {
         Ok(self.v2_journal()?.map(|journal| journal.pin))
     }
 
+    pub(super) fn pending_workspace(db: &SyncDb) -> Result<Option<WorkspaceId>> {
+        db.kv_get(JOURNAL)?.map(|bytes| Ok(serde_json::from_slice::<Journal>(&bytes)?.pin.workspace)).transpose()
+    }
+
     fn v2_journal(&self) -> Result<Option<Journal>> {
         self.db.kv_get(JOURNAL)?.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
     }

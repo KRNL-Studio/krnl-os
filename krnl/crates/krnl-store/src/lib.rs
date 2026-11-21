@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
-use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, RowMutation, TransactionId, TypedRowId};
+use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -283,6 +283,63 @@ impl<'c> Write<'c> {
         })
     }
 
+    /// Move the portable portion of a local transaction under its durable envelope.
+    /// Retain device-local fields and the full audit journal.
+    pub fn associate_outbound_v2(
+        &self,
+        batch: &BatchProvenance,
+        wire: &[RowMutation],
+        export: impl Fn(Table, &Operation) -> Option<Operation>,
+    ) -> Result<()> {
+        if let Some(receipt) = self.apply_receipt_v2(&batch.batch_hash)? {
+            ensure!(receipt.batch == *batch, "outbound batch provenance changed");
+            return Ok(());
+        }
+        let transaction = wire.first().context("empty outbound batch")?.transaction;
+        let (_, captured) = self.sync_outbox_transaction_v2(transaction)?.context("missing captured transaction")?;
+        let captured = captured
+            .into_iter()
+            .map(|row| (row.mutation.row.clone(), row.mutation))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let receipt = ApplyReceipt { batch: batch.clone(), dirty_rows: Vec::new() };
+        self.conn().execute(
+            "insert into sync_receipts_v2 (batch_hash, receipt) values (?1, ?2)",
+            (batch.batch_hash, serde_json::to_string(&receipt)?),
+        )?;
+        let mut attach = self.conn().prepare_cached("insert into sync_batch_ops_v2 values (?1, ?2)")?;
+        let mut release =
+            self.conn().prepare_cached("delete from sync_retained_ops_v2 where op_id = ?1 and source = 'local'")?;
+        for mutation in wire {
+            let local = captured.get(&mutation.row).context("missing captured outbound row")?;
+            ensure!(local.origin == mutation.origin, "outbound row origin changed");
+            let fields = mutation
+                .operations
+                .iter()
+                .map(|op| match &op.change {
+                    Change::Set { field, .. } | Change::Clear { field } => Some(field),
+                    Change::Delete => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let mut attached = BTreeSet::new();
+            for original in &local.operations {
+                let Some(portable) = export(mutation.row.table(), original) else { continue };
+                let field = match &portable.change {
+                    Change::Set { field, .. } | Change::Clear { field } => Some(field),
+                    Change::Delete => None,
+                };
+                let key = original.id(&local.origin, &local.row);
+                if fields.contains(&None) || fields.contains(&field) {
+                    release.execute([key.as_bytes()])?;
+                }
+                if mutation.operations.contains(&portable) && attached.insert(key.clone()) {
+                    attach.execute((batch.batch_hash, key.as_bytes()))?;
+                }
+            }
+            ensure!(attached.len() == mutation.operations.len(), "outbound operation was not captured locally");
+        }
+        Ok(())
+    }
+
     fn retain_sync_contribution_v2(&self, mutation: &RowMutation, source: &str) -> Result<()> {
         let mut retain =
             self.conn().prepare_cached("insert or ignore into sync_retained_ops_v2 (op_id, source) values (?1, ?2)")?;
@@ -417,6 +474,8 @@ impl DbLock {
     }
 }
 
+type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync;
+
 pub struct Store {
     _lock: DbLock,
     path: PathBuf,
@@ -426,6 +485,7 @@ pub struct Store {
     last_created: Mutex<f64>,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
 }
 
 const MAX_IDLE_READERS: usize = 4;
@@ -470,6 +530,7 @@ impl Store {
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
             readers: Mutex::new(Vec::new()),
+            sync_write_check: Mutex::new(None),
         })
     }
 
@@ -514,6 +575,14 @@ impl Store {
         out.map(|v| (v, reads))
     }
 
+    /// Install the shared profile's precommit check. It runs in the app transaction.
+    pub fn set_sync_write_check(
+        &self,
+        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync + 'static,
+    ) {
+        *self.sync_write_check.lock().unwrap() = Some(std::sync::Arc::new(check));
+    }
+
     /// Run `f` in a write transaction, committed if it returns Ok and rolled back otherwise.
     pub fn write<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
         self.write_tracked(f).map(|(v, _)| v)
@@ -539,7 +608,14 @@ impl Store {
             sync_transaction: std::cell::OnceCell::new(),
             local_projection: std::cell::Cell::new(false),
         };
-        let ran = f(&w);
+        let ran = f(&w).and_then(|value| {
+            if let (Some(id), Some(check)) = (w.sync_transaction.get(), self.sync_write_check.lock().unwrap().clone()) {
+                if let Some((seq, rows)) = w.sync_outbox_transaction_v2(*id)? {
+                    check(&w, seq, rows)?;
+                }
+            }
+            Ok(value)
+        });
         let ran = match w.read.broken.take() {
             Some(e) => Err(e),
             None => ran,
@@ -631,8 +707,13 @@ const SYNC_CAPTURE_MIGRATION: schema::Migration = schema::Migration {
           );",
 };
 
-const SYNC_MIGRATIONS: &[&schema::Migration] =
-    &[&SYNC_CAPTURE_MIGRATION, &sync_seed::MIGRATION, &sync_rebuild::MIGRATION, &sync_authority_store::MIGRATION];
+const SYNC_MIGRATIONS: &[&schema::Migration] = &[
+    &SYNC_CAPTURE_MIGRATION,
+    &sync_seed::MIGRATION,
+    &sync_rebuild::MIGRATION,
+    &sync_authority_store::MIGRATION,
+    &docs::OUTBOX_PLAN_MIGRATION,
+];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {

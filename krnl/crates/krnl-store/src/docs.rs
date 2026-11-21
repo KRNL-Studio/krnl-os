@@ -21,6 +21,13 @@ use crate::{track, Read, Write};
 
 pub type Doc = Map<String, Value>;
 
+pub(crate) const OUTBOX_PLAN_MIGRATION: crate::schema::Migration = crate::schema::Migration {
+    name: "sync/005-outbox-plan-v2",
+    sql: "create table sync_outbox_plan_v2 (
+              seq integer primary key references sync_outbox_v2, plan blob not null
+          ) without rowid;",
+};
+
 /// Encrypted local outbox data. The sender resolves placement and filters each field through
 /// signed policy before building a wire envelope. These snapshots must stay on the device.
 #[derive(Serialize, Deserialize)]
@@ -366,6 +373,41 @@ impl<'c> Read<'c> {
         Ok(out)
     }
 
+    pub fn sync_outbox_transaction_v2(&self, id: TransactionId) -> Result<Option<(i64, Vec<CapturedV2Mutation>)>> {
+        let seq: Option<i64> = self
+            .conn
+            .prepare_cached("select seq from sync_outbox_v2 where transaction_id = ?1")?
+            .query_row([id.0], |r| r.get(0))
+            .optional()?;
+        let Some(seq) = seq else { return Ok(None) };
+        let rows = self.sync_outbox_v2(seq - 1, 1)?.remove(&seq).unwrap_or_default();
+        Ok(Some((seq, rows)))
+    }
+
+    /// For an outbox transaction captured before routing plans existed, a dependency's
+    /// next captured before image can recover a later local update or deletion.
+    pub fn next_sync_before_v2(&self, after: i64, row: &TypedRowId) -> Result<Option<Option<Doc>>> {
+        let record: Option<String> = self
+            .conn
+            .prepare_cached(
+                "select mutation from sync_outbox_rows_v2 where seq > ?1 and tbl = ?2 and id = ?3 order by seq limit 1",
+            )?
+            .query_row((after, row.table().number(), row.id()), |r| r.get(0))
+            .optional()?;
+        record.as_deref().map(|text| Ok(CapturedV2Mutation::decode(text)?.before)).transpose()
+    }
+
+    pub fn sync_outbox_plan_v2(&self, seq: i64) -> Result<Option<Vec<u8>>> {
+        if !self.has_v2_migration(&OUTBOX_PLAN_MIGRATION)? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .prepare_cached("select plan from sync_outbox_plan_v2 where seq = ?1")?
+            .query_row([seq], |r| r.get(0))
+            .optional()?)
+    }
+
     /// One row by id, if it is in `table`.
     pub fn get(&self, table: Table, id: &str) -> Result<Option<Doc>> {
         if !krnl_core::id::is_id_of(id, table) {
@@ -502,6 +544,12 @@ impl<'c> Write<'c> {
                 Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    pub fn save_sync_outbox_plan_v2(&self, seq: i64, plan: &[u8]) -> Result<()> {
+        self.install_v2_migration(&OUTBOX_PLAN_MIGRATION)?;
+        self.conn.prepare_cached("insert into sync_outbox_plan_v2 values (?1, ?2)")?.execute((seq, plan))?;
         Ok(())
     }
 

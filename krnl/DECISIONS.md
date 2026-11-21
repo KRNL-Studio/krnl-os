@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native source activation and shared outbox recovery
+
+Decided for KOB-445. The encrypted sync database journals the source bootstrap before
+the app-store transaction and publishes it only after the signed baseline and capture
+commit. A restart discards an uncommitted bootstrap so the source can take a fresh
+snapshot. An outbound intent binds the retained envelopes to their exact local app
+operations before publishing heads. Signed cuts retract those operations on the author
+and on receiving devices. A rotation with unchanged edit grants keeps historical streams
+eligible, subject to signed cuts and fork proofs.
+
+Shared app commits validate their scoped wire mutations in the app transaction and retain
+that plan for the sealer. Writes over the encoded batch or staging budget fail atomically
+on a native shared profile. A reciprocal row page and its holder must both pass admission
+in the same scope before either materializes. Changing a database view's visibility in a
+shared profile replaces the view ID. Publication creates a shared row and withdrawal
+deletes the shared row while creating a personal row for the member making the change.
+Saved document links resolve previous IDs through opaque aliases after the usual database
+and view checks.
+
 ## 21 Nov 2026: native issue number claims and aliases survive offline overlap
 
 Decided for KOB-187 and the issue numbering design in Architecture §4. Shared projects
@@ -47,8 +66,8 @@ return `unavailable`.
 
 ## 21 Nov 2026: native v2 profiles recover app receipts before announcing accepted heads
 
-Decided for KOB-445, KOB-447, KOB-450 and KOB-462. A source pins its signed workspace in the
-encrypted sync setting `workspace/2` before activating the signed baseline. Replica onboarding
+Decided for KOB-445, KOB-447, KOB-450 and KOB-462. A source publishes its signed workspace
+pin in the encrypted sync setting `workspace/2` after activating the signed baseline. Replica onboarding
 supplies the equivalent pin. Normal v2 networking requires the signed policy and complete baseline.
 A replica with a signed binding and a missing user row can receive catch-up. It serves shared data
 and accepts shared writes after the user row and local sign-in are active. A pinned v2 profile

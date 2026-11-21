@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use krnl_identity::State;
 
-use crate::scope::v2_signed_cuts;
+use crate::scope::{v2_address, v2_signed_cuts};
 use crate::store::{SyncDb, V2CutVerdict, V2Head, V2Link, V2Stream, V2_ROUND_ITEMS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,13 +56,26 @@ pub enum Eligibility {
     Forked { first_ambiguous: u64 },
 }
 
+/// Historical authors retain an uncapped stream while they still hold the edit grant.
+pub(crate) fn uncapped_stream(state: &State, stream: &V2Stream) -> Option<u64> {
+    let address = v2_address(&stream.scope);
+    let epoch = state.shared_controls()?.policies.get(&address)?.epoch;
+    (epoch >= stream.scope.epoch
+        && state.scope_right(&stream.author, &address, epoch) == Some(krnl_identity::ScopeRight::Edit))
+    .then_some(epoch)
+}
+
 /// Evaluate the exact active cut set afresh. Proofs from voided cuts remain in the audit store,
 /// and never affect eligibility while those cuts are inactive.
 pub fn eligibility(db: &SyncDb, state: &State, stream: &V2Stream, link: V2Link) -> Result<Eligibility> {
     if state.shared_controls().is_none() {
         return Ok(Eligibility::PolicyBlocked);
     }
-    active_eligibility(db, stream, link, &cut_heads(state, stream)?)
+    let cuts = cut_heads(state, stream)?;
+    if cuts.is_empty() && uncapped_stream(state, stream).is_none() {
+        return Ok(Eligibility::PolicyBlocked);
+    }
+    active_eligibility(db, stream, link, &cuts)
 }
 
 fn active_eligibility(db: &SyncDb, stream: &V2Stream, link: V2Link, cuts: &[V2Head]) -> Result<Eligibility> {

@@ -86,7 +86,7 @@ fn describe(ctx: &Ctx, w: &Write, doc_id: &str, caller: &DocumentCaller, blocks:
             };
             let view_id = js_string(props.get("viewId"));
             let view = if allowed && krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
-                w.get(Table::DatabaseViews, &view_id)?.map(Value::Object)
+                super::databases::referenced_view(w, &id, &view_id, me)?
             } else {
                 None
             };

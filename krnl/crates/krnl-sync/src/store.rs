@@ -55,6 +55,8 @@ impl V2Link {
     }
 }
 
+pub(crate) const V2_OUTBOUND_INTENT: &str = "outbound-intent/2";
+
 /// A newly sealed item accompanying an outbound journal scan.
 pub struct V2OutboundBatch<'a> {
     pub stream: &'a V2Stream,
@@ -326,6 +328,29 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Revert a source pin written by the old activation code before its app commit.
+    pub(crate) fn discard_uncommitted_source(
+        &self,
+        mode: &str,
+        revoked: &std::collections::BTreeSet<Hash32>,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let control = V2HistoryRoute::Control.encoded()?;
+        for hash in revoked {
+            tx.execute("delete from entries where hash = ?1", [hash.0])?;
+            tx.execute(
+                "delete from v2_history_payload where position in
+                 (select position from v2_history where route = ?1 and hash = ?2)",
+                params![control, hash.0],
+            )?;
+            tx.execute("delete from v2_history where route = ?1 and hash = ?2", params![control, hash.0])?;
+        }
+        tx.execute("delete from kv where k = ?1", [mode])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Read the signed membership log entries kept by this device.
     pub fn entries(&self) -> Result<Vec<SignedEntry>> {
         let db = self.db.lock().unwrap();
@@ -543,6 +568,10 @@ impl SyncDb {
                 batch.bytes,
                 Some(batch.link),
             )?;
+        }
+        if !batches.is_empty() {
+            let links = batches.iter().map(|batch| (batch.stream, batch.link)).collect::<Vec<_>>();
+            tx.execute("insert into kv (k, v) values (?1, ?2)", (V2_OUTBOUND_INTENT, serde_json::to_vec(&links)?))?;
         }
         tx.commit()?;
         Ok(true)
