@@ -13,7 +13,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runLineage, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
-import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
+import { CHAT_NO_FILES, deviceFor, movedRunRefusal, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -1061,7 +1061,7 @@ export async function stillVisible(ctx: QueryCtx, run: Doc<'runs'>, agent: Doc<'
  *  any are held, a run is handed to the device only when everyone who started a run someone other
  *  than the owner started there (and this run's starters, if it is one) can see what all of them
  *  are about. Until then it waits in the queue; it is not failed. */
-async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: Doc<'runs'>) {
+export async function fitsDevice(ctx: QueryCtx, key: Doc<'apiKeys'>, folders: Folders, run: Doc<'runs'>) {
   const held = await heldRuns(ctx, key._id);
   if (!held) return false;
   const owners = foreignRun(run, key) ? await ownerRuns(ctx, key) : [];
@@ -1069,10 +1069,15 @@ async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: 
   const others = [...held, ...owners].filter((h) => h._id !== run._id);
   if (!others.length) return true;
   const people = [...(await foreignStarters(ctx, key))];
-  const spots = (await spotsOf(ctx, run)) ?? [];
+  const spots = await spotsOf(ctx, run);
+  if (!spots) return false;
   if (foreignRun(run, key)) {
     for (const id of startersOf(run)) people.push(await ctx.db.get('members', id));
-    for (const h of others) spots.push(...((await spotsOf(ctx, h)) ?? []));
+    for (const h of others) {
+      const heldSpots = await spotsOf(ctx, h);
+      if (!heldSpots) return false;
+      spots.push(...heldSpots);
+    }
   }
   return await allSee(ctx, folders, people, spots);
 }
@@ -2936,10 +2941,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const run = id ? await ctx.db.get('runs', id) : null;
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
-    if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
+    if (!agent || agent.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
+    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    const folders = await foldersOf(ctx, run.workspaceId);
+    // Poll retires refused runs. A direct claim reveals neither their IDs nor their state.
+    if (!(await stillVisible(ctx, run, agent, folders)) || await movedRunRefusal(ctx, key, run) || !(await fitsDevice(ctx, key, folders, run)))
+      fail('not_found', 'No such run');
     // A runner whose answer to a claim was lost asks again with the same nonce. This device already won the run with
     // it, so the same win comes back with a fresh token (and release secret). The lost ones were never handed out, and
-    // the new ones replace the old, which stop working at once. Nothing else is re-checked: the run is already theirs.
+    // the new ones replace the old, which stop working at once. The source and device have already been checked.
     // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
     const nonce = str(a, 'nonce', 200);
     const nonceHash = nonce ? await sha256(nonce) : undefined;
@@ -2948,7 +2958,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
     // Archiving cancels an agent's queued runs, a batch at a time. One the batches have not reached yet never starts.
-    if (agent!.archivedAt) {
+    if (agent.archivedAt) {
       await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
       return { won: false, status: 'cancelled' };
     }
@@ -2957,14 +2967,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await failQueued(ctx, run, expired ? EXPIRED : ASKER_LEFT);
       return { won: false, status: 'failed' };
     }
-    const folders = await foldersOf(ctx, run.workspaceId);
-    if (!(await stillVisible(ctx, run, agent!, folders))) {
-      await withhold(ctx, run, agent!);
-      return { won: false, status: 'failed' };
-    }
-    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
-    // A run moved here from another device is started only under this device's own policy.
-    if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
     // A session that no longer fits is dropped, and the run is offered again to start fresh.
     if (!(await resumeStillFits(ctx, run, key))) {
       await ctx.db.patch('runs', run._id, { resume: undefined });
@@ -2985,10 +2987,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await waitFor(ctx, run, OLD_KIT_LEVELS);
       return { won: false, status: 'queued' };
     }
-    if (!(await fitsDevice(ctx, key, folders, run))) {
-      await waitFor(ctx, run, SHARED);
-      return { won: false, status: 'queued' };
-    }
     const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     // The run's own token goes to its process instead of the device key. For someone else's run, a
     // runner that asks to hold it also gets a secret it keeps to itself: only its last report lets go
@@ -3003,7 +3001,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
       unstarted: true, claimNonceHash: nonceHash, level,
     });
-    await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
+    await setStatus(ctx, agent, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
     return { won: true, token, level, ...(release ? { release } : {}) };
   },
 

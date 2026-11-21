@@ -53,7 +53,7 @@ pub(crate) use caller::{agent_for, agent_key_label, existing_agent, key_for, rea
 use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use reads::Take;
 pub(crate) use remote::{remote_call, remote_member, remote_read};
-pub(crate) use runner::still_visible;
+pub(crate) use runner::{fits_device, still_visible};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};

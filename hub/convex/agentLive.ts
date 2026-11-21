@@ -6,7 +6,7 @@
 import { v } from 'convex/values';
 import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
-import { existingAgent, feedMessages, stillVisible } from './agentApi';
+import { existingAgent, feedMessages, fitsDevice, stillVisible } from './agentApi';
 import { sha256 } from './keys';
 import { access, fail, foldersOf, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
 import { movedRunRefusal } from './lib/runPolicy';
@@ -59,7 +59,10 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     for (const agent of agents) {
       const { rows } = await takeVisible(
         ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)),
-        20, async (r) => (await stillVisible(ctx, r, agent, await foldersOf(ctx, me.workspaceId))) && !(await movedRunRefusal(ctx, key, r)), 100,
+        20, async (r) => {
+          const folders = await foldersOf(ctx, me.workspaceId);
+          return (await stillVisible(ctx, r, agent, folders)) && !(await movedRunRefusal(ctx, key, r)) && (await fitsDevice(ctx, key, folders, r));
+        }, 100,
       );
       for (const r of rows) queued.push({ id: r._id, expiresAt: r.expiresAt });
     }

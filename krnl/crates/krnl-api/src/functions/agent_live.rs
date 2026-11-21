@@ -15,7 +15,7 @@ use krnl_store::{Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::agent_api::{existing_agent, feed_messages, still_visible, Feed, Take};
+use super::agent_api::{existing_agent, feed_messages, fits_device, still_visible, Feed, Take};
 use super::agent_dispatch::sha256_hex;
 use super::args::{args, optional};
 use super::js::{js_number, js_slice, truthy};
@@ -85,7 +85,9 @@ fn runner_work(ctx: &Ctx, r: &Read, key: &Doc, me: &Doc) -> Reply {
         let mut take = Take::new(&viewer, 20, 100);
         take.feed(walk, &|run| {
             let folders = folders_of(ctx, r, str_of(me, "workspaceId"))?;
-            Ok(still_visible(ctx, r, run, agent.get(), &folders)? && moved_run_refusal(r, key, run)?.is_none())
+            Ok(still_visible(ctx, r, run, agent.get(), &folders)?
+                && moved_run_refusal(r, key, run)?.is_none()
+                && fits_device(ctx, r, key, &folders, run)?)
         })?;
         for run in take.finish().0 {
             queued.push(run.map(|run| json!({ "id": run["_id"], "expiresAt": run["expiresAt"] })));

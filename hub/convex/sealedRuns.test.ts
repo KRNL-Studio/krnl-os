@@ -588,13 +588,13 @@ test("a queued run waits while the people behind another held run could not see 
   // Rohit's run about RES-1, in Admin, would share an OS user with Sam's run: it waits.
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs).toEqual([]);
-  expect(await runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
+  await expect(runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).rejects.toThrow('No such run');
   await runner.call('run_update', { id: samRun, status: 'done', release });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
   await claim(mine);
   // And the other way: with Rohit's Admin run held, Sam's run waits.
   const later = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look again' });
-  expect(await runner.call('run_claim', { id: later, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
+  await expect(runner.call('run_claim', { id: later, device: 'mac', hold: true, levels: true })).rejects.toThrow('No such run');
 });
 
 test('a queued run is withheld once its starter cannot see its project', async () => {

@@ -474,20 +474,21 @@ fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
     let mine =
         f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Review the salaries", "issueId": f.issue["id"] }));
     let agents = json!({ "device": "mac", "agents": [RUNNER, SCOUT, CODEX] });
+    let watch = || f.w.ui("agentLive:runnerWatch", json!({ "token": f.key, "agent": RUNNER, "device": "mac" }));
+    let claim = |id: &str| {
+        f.raw(&f.key, "run_claim", json!({ "id": id, "device": "mac", "hold": true, "levels": true }), Some(RUNNER))
+    };
+    assert_eq!(watch()["queued"], json!([]));
     assert_eq!(f.runner("runner_poll", agents.clone())["runs"], json!([]));
-    assert_eq!(
-        f.runner("run_claim", json!({ "id": mine, "device": "mac", "hold": true, "levels": true })),
-        json!({ "won": false, "status": "queued" })
-    );
+    assert!(matches!(claim(&mine), Err(AppError::App { code: "not_found", .. })));
+    assert_eq!(f.run_of(&mine)["status"], "queued");
     f.runner("run_update", json!({ "id": sam_run, "status": "done", "release": held.release }));
+    assert_eq!(watch()["queued"][0]["id"], mine);
     let offered = f.runner("runner_poll", agents);
     assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(mine)]);
     f.claim(&mine);
     let later = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look again" }));
-    assert_eq!(
-        f.runner("run_claim", json!({ "id": later, "device": "mac", "hold": true, "levels": true })),
-        json!({ "won": false, "status": "queued" })
-    );
+    assert!(matches!(claim(&later), Err(AppError::App { code: "not_found", .. })));
 }
 
 // TS: hub/convex/agents.test.ts "a claim sent again with its nonce wins again with new secrets" and "a claim
@@ -897,4 +898,25 @@ fn claim_fails_a_still_queued_run_when_its_asker_is_gone() {
     let failed = f.run_of(left);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
+}
+
+// TS: hub/convex/agents.test.ts:460
+#[test]
+fn claim_of_a_run_that_became_hidden_returns_the_missing_run_response() {
+    let f = Sealed::new("hidden-run-claim");
+    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Private work", "issueId": f.issue["id"] }));
+    f.w.ui("folders:setAccess", json!({ "folderId": f.admin_folder, "members": [] }));
+    let claim = |id: &str| {
+        f.raw(&f.key, "run_claim", json!({ "id": id, "device": "mac", "hold": true, "levels": true }), Some(RUNNER))
+    };
+    for id in ["missing", &run] {
+        assert!(matches!(claim(id), Err(AppError::App { code: "not_found", message }) if message == "No such run"));
+    }
+    assert_eq!(f.run_of(&run)["status"], "queued");
+    assert_eq!(
+        f.runner("runner_poll", json!({ "device": "mac", "agents": [SCOUT], "sealed": true, "levels": true }))["runs"],
+        json!([])
+    );
+    assert_eq!(f.run_of(&run)["status"], "failed");
+    assert!(matches!(claim(&run), Err(AppError::App { code: "not_found", message }) if message == "No such run"));
 }
