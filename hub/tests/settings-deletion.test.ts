@@ -1,6 +1,6 @@
 // The deletion dialogs in Settings, rendered for real with the backend, auth and workspace hooks mocked: the hosted
 // "Sign in again" path as on main, and the desktop app's system authentication followed by one retry.
-import { createElement, useSyncExternalStore } from 'react';
+import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexError } from 'convex/values';
@@ -97,6 +97,7 @@ let root: Root;
 let host: HTMLElement;
 
 beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   ui.calls = {};
   ui.preview = { email: '', blockers: [], alone: [], deletion: null };
   ui.reauthenticate = undefined;
@@ -106,12 +107,12 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(() => {
-  root.unmount();
+afterEach(async () => {
+  await act(() => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
 });
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const reauth = () => new ConvexError({ code: 'reauth', message: REAUTH });
 const dialog = () => document.querySelector('[role="dialog"]');
 /** A button in the open dialog, or on the page while none is open. */
@@ -122,29 +123,28 @@ const input = () => dialog()!.querySelector('input')!;
 const label = () => dialog()!.querySelector('label')!.textContent;
 
 async function show(component: () => unknown, open: string) {
-  root.render(createElement(component as never));
-  await settle();
-  button(open)!.click();
-  await settle();
+  await act(() => root.render(createElement(component as never)));
+  await press(open);
 }
 
 async function type(value: string) {
-  const field = input();
-  Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(field, value);
-  field.dispatchEvent(new dom.Event('input', { bubbles: true }));
-  await settle();
+  await act(() => {
+    const field = input();
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field.dispatchEvent(new dom.Event('input', { bubbles: true }));
+  });
 }
 
 async function enter() {
-  dialog()!
-    .querySelector('form')!
-    .dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }));
-  await settle();
+  await act(() => {
+    dialog()!
+      .querySelector('form')!
+      .dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }));
+  });
 }
 
 async function press(text: string) {
-  button(text)!.click();
-  await settle();
+  await act(() => button(text)!.click());
 }
 
 /** A system prompt the test finishes, and the signal the dialog gave it. */
@@ -163,14 +163,8 @@ function prompt() {
   return {
     fn,
     signal: () => fn.mock.calls.at(-1)![0]!,
-    finish: async () => {
-      finish();
-      await settle();
-    },
-    fail: async (e: unknown) => {
-      fail(e);
-      await settle();
-    },
+    finish: () => act(() => finish()),
+    fail: (e: unknown) => act(() => fail(e)),
   };
 }
 
@@ -320,10 +314,10 @@ test('desktop: Enter sends the typed value first, and Enter while composing is h
     bubbles: true,
     cancelable: true,
   });
-  input().dispatchEvent(composing);
+  await act(() => input().dispatchEvent(composing));
   expect(composing.defaultPrevented).toBe(true);
   const plain = new dom.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-  input().dispatchEvent(plain);
+  await act(() => input().dispatchEvent(plain));
   expect(plain.defaultPrevented).toBe(false);
   await enter();
   expect(schedule).toHaveBeenCalledExactlyOnceWith(workspace.args);
@@ -377,16 +371,18 @@ test.each([
 ])('%s: after a workspace is scheduled, cancelling its deletion does not open the dialog again', async (_, os) => {
   ui.reauthenticate = os;
   // The app's client renders the write before the mutation's promise settles (backend/client.ts).
-  ui.calls[workspace.path] = vi.fn(async () => {
+  let finish!: (result: { at: number }) => void;
+  const scheduled = new Promise<{ at: number }>((resolve) => { finish = resolve; });
+  ui.calls[workspace.path] = vi.fn(() => {
     ui.setWorkspace({ ...ui.workspace(), deletion: { at: AT } });
-    await settle();
-    return { at: AT };
+    return scheduled;
   });
   await show(workspace.component, workspace.open);
   await type('KRNL');
   await press('Delete workspace');
-  await settle();
   expect(dialog()).toBeNull();
+  expect(ui.toast).not.toHaveBeenCalled();
+  await act(() => finish({ at: AT }));
   expect(ui.toast).toHaveBeenCalledTimes(1);
   await press('Cancel deletion');
   expect(button('Delete workspace')).toBeDefined();
@@ -395,8 +391,7 @@ test.each([
 
 test('workspace settings hide cancellation once the deadline has passed', async () => {
   ui.setWorkspace({ ...ui.workspace(), deletion: { at: Date.now() - 1 } });
-  root.render(createElement(DeleteWorkspace));
-  await settle();
+  await act(() => root.render(createElement(DeleteWorkspace)));
   expect(button('Cancel deletion')).toBeUndefined();
   expect(host.textContent).toContain('The cancellation period has ended.');
 });
