@@ -118,7 +118,8 @@ bindings and each object's digest before using any decrypted contents.
 2. Verify the service signature and expiry with the kit pin. Derive the owner key from the words
    using the native identity derivation. Create a fresh device key. POST `recovery/reserve` using
    the **same** requestId as the challenge and `{challenge,nextAuthorityKey}`, signing with the
-   owner key and adding proof by the fresh device key. The server checks the owner signature,
+   owner key and adding proof by a fresh device key that has never held authority on this locator.
+   The server checks the owner signature,
    challenge, state commitment and proof, then returns
    `{reservationId,expiresAt,receipt,checkpoint}`. The reservation ID equals the request ID.
    The expiry is two hours from reservation. The control receipt and exact checkpoint reference
@@ -152,12 +153,12 @@ closed if continuity cannot be established.
 
 ### Retries and refusals
 
-Use fresh random request IDs across mutations on one locator, except the challenge/reserve pair.
-Committed mutations have durable request results. A byte-equivalent canonical replay of a
+Use fresh random request IDs across JSON mutations on one locator, except the challenge/reserve
+pair. Committed JSON mutations have durable request results. A byte-equivalent canonical replay of a
 successful signed mutation returns its original result even after an authority change. Compare it
 with the expected request and with the latest known state. A different request using the same ID
 is refused. Part retries are idempotent by the immutable (uploadId, index, bytes) slot while
-the upload is pending. Read IDs are not recorded. If bytes arrived before acknowledgement,
+the upload is pending. Part and read request IDs have no separate ledger. If bytes arrived before acknowledgement,
 an exact retry verifies the existing object and completes the acknowledgement. Failure responses
 are not recorded. An idempotent retry after successful disable can retrieve only the exact
 terminal receipt, and all other operations on that locator are refused.
@@ -184,7 +185,9 @@ All service refusals have `{error,message}`. There are no redirects or partial p
 | 429 | `quota_exceeded` | Backup quota has been reached. |
 | 503 | `unavailable` | Hosted backup is unavailable. Try again. |
 
-Unknown paths and absent resources get 404. Valid route/wrong method gets 405 with `Allow`.
+With the service configured, unknown paths and absent resources get 404, including uploads
+removed after expiry. With the backup configuration absent or incomplete, the backup namespace
+returns 503. Valid route/wrong method gets 405 with `Allow`.
 A changed base, superseded authority state, non-successor generation, reused control hash, stale
 challenge or invalidated reservation gets 409 where the caller still has applicable proof.
 A revoked authority key gets 401. A bad chunk, missing acknowledged object or substituted bytes
@@ -206,7 +209,7 @@ part limit allows the service to use ordinary request and response bodies within
 Only the newest two complete checkpoints are readable. An upload expires 24 hours after start,
 including when held open by a writer. The authorized jobs sweep removes expired or retired bytes
 in bounded batches, retrying deletion after outages. Expired uploads become ineligible at the
-deadline. A short deletion grace protects against in-flight object-store requests. Retiring a
+deadline. A one-minute deletion grace protects against in-flight object-store requests. Retiring a
 generation or disabling makes it immediately ineligible for new reads. Disable discards the
 active registry and history, retires every object and leaves the hashed locator, terminal receipt
 and exact disable-request digest. The deletion queue keeps object coordinates and reserved sizes
@@ -224,7 +227,8 @@ immutability. Keep the existing secret-protected jobs schedule running. The serv
 32-byte Ed25519 receipt seed encoded as 64 lower-case hexadecimal characters. Provision the
 derived public key in the device release. All serving instances must use the same seed.
 There is no in-place receipt key rotation in v1. Apply `npm run db:migrate` on staging
-before routing traffic. Keep the registry schema private and off the Supabase Data API.
+before routing traffic. Keep the registry schema private and off the Supabase Data API. Redact
+locator path segments from retained request telemetry and omit signed bodies.
 
 ## 4. Device cryptography and restore requirements
 

@@ -284,3 +284,47 @@ export async function noteBlob(db: Tx, schema: string, action: 'upload' | 'delet
     [key, fileId, action, workspaceId],
   );
 }
+
+/** A separate private bucket for hosted backups, with no fallback and no signed browser URLs. */
+export type BackupBlobs = {
+  putIfAbsent(key: string, bytes: Uint8Array, sha256: string): Promise<boolean>;
+  get(key: string): Promise<ReadableStream<Uint8Array> | null>;
+  remove(key: string): Promise<void>;
+};
+
+export function backupBlobsFromEnv(env: R2Env): BackupBlobs | null {
+  const config = r2ConfigFromEnv({
+    R2_ENDPOINT: env.KRNL_BACKUP_R2_ENDPOINT,
+    R2_ACCOUNT_ID: env.KRNL_BACKUP_R2_ACCOUNT_ID,
+    R2_BUCKET: env.KRNL_BACKUP_R2_BUCKET,
+    R2_ACCESS_KEY_ID: env.KRNL_BACKUP_R2_ACCESS_KEY_ID,
+    R2_SECRET_ACCESS_KEY: env.KRNL_BACKUP_R2_SECRET_ACCESS_KEY,
+  });
+  if (!config) return null;
+  if (config.bucket === env.R2_BUCKET) throw new Error('The backup bucket must be dedicated to backup');
+  const endpoint = new URL(config.endpoint);
+  if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && endpoint.hostname === '127.0.0.1')) {
+    throw new Error('The backup bucket endpoint must use HTTPS');
+  }
+  const client = new S3Client(config);
+  const timeoutMs = 5_000;
+  return {
+    async putIfAbsent(key, bytes, sha256) {
+      try {
+        await client.put(key, bytes, { size: bytes.length, sha256Hex: sha256, contentType: 'application/octet-stream', ifAbsent: true, timeoutMs });
+        return true;
+      } catch (error) {
+        if (error instanceof S3Error && error.status === 412) return false;
+        throw error;
+      }
+    },
+    async get(key) {
+      const res = await client.get(key, undefined, timeoutMs);
+      if (res.status === 200 && res.body) return res.body;
+      await res.body?.cancel();
+      if (res.status === 404) return null;
+      throw new S3Error(res.status, 'Backup bucket read failed');
+    },
+    remove: (key) => client.remove(key, timeoutMs),
+  };
+}
