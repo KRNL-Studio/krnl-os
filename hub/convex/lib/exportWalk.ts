@@ -24,7 +24,7 @@ import { takeVisible } from './scan';
 export const exportable = (table: TableNames) => !('skip' in cascade[table].export);
 
 export type Row = { _id: string; _creationTime: number; [field: string]: any };
-export type Pos = [f: unknown, t: number, id: string, explicitNull?: true];
+export type Pos = [f: unknown, t: number, id: string, explicitNull?: true, legacyNull?: true];
 
 /** Rows read in one call at most, visible or not: the work of a page is bounded. */
 export const READ_BUDGET = 1500;
@@ -101,6 +101,7 @@ export function hopsFrom(root: TableNames, target: TableNames, usable: (table: T
 export type Db = {
   query(table: string): { withIndex(index: string, range: (q: any) => any): AsyncIterable<Row> };
   get(table: string, id: string): Promise<Row | null>;
+  normalizeId?(table: string, id: string): string | null;
 };
 
 export const posOf = (hop: Hop, row: Row): Pos => {
@@ -142,12 +143,25 @@ export async function* walk(
   parent: Row,
   resume: Pos[] | null,
   enter: (depth: number, row: Row) => Promise<boolean>,
+  canResumeLeaf: (row: Row) => Promise<boolean> = async () => true,
   depth = 0,
   path: Pos[] = [],
 ): AsyncGenerator<Step> {
   const hop = hops[depth];
   const leaf = depth === hops.length - 1;
-  const from = resume?.[depth] ?? null;
+  let from = resume?.[depth] ?? null;
+  if (from?.[4]) {
+    const [, created, id] = from;
+    const anchor = db.normalizeId?.(hop.table, id) === null ? null : await db.get(hop.table, id);
+    if (!anchor || anchor._creationTime !== created ||
+        hop.eq.some(([field, source]) => anchor[field] !== parent[source]) ||
+        !(leaf ? await canResumeLeaf(anchor) : await enter(depth, anchor))) {
+      return expired();
+    }
+    const recovered = posOf(hop, anchor);
+    if (recovered[0] !== null) return expired();
+    from = recovered;
+  }
   let first = true;
   for await (const row of scan(db, hop, parent, from, !leaf)) {
     const resumed = first && from !== null && row._id === from[2];
@@ -157,7 +171,7 @@ export async function* walk(
     if (leaf) continue;
     const below = hop.next ? await hop.next(row) : row;
     if (below && (await enter(depth, row)))
-      yield* walk(db, hops, below, resumed ? resume : null, enter, depth + 1, pos);
+      yield* walk(db, hops, below, resumed ? resume : null, enter, canResumeLeaf, depth + 1, pos);
   }
 }
 
@@ -167,7 +181,7 @@ export type CursorScope = string;
 
 /** A cursor names what it belongs to, so one cannot be carried to another table, workspace or person. */
 export function encodeCursor(scope: CursorScope, pos: Pos[]) {
-  return JSON.stringify({ v: 1, scope, pos });
+  return JSON.stringify({ v: 2, scope, pos });
 }
 
 export function decodeCursor(cursor: string | null, scope: CursorScope): Pos[] | null {
@@ -180,7 +194,7 @@ export function decodeCursor(cursor: string | null, scope: CursorScope): Pos[] |
     return invalid();
   }
   const ok =
-    parsed.v === 1 &&
+    (parsed.v === 1 || parsed.v === 2) &&
     parsed.scope === scope &&
     Array.isArray(parsed.pos) &&
     parsed.pos.length > 0 &&
@@ -195,11 +209,16 @@ export function decodeCursor(cursor: string | null, scope: CursorScope): Pos[] |
         typeof p[2] === 'string' &&
         p[2].length < 100,
     );
-  return ok ? (parsed.pos as Pos[]) : invalid();
+  if (!ok) return invalid();
+  return (parsed.pos as Pos[]).map((p) =>
+    parsed.v === 1 && p[0] === null && p.length === 3 ? [p[0], p[1], p[2], undefined, true] : p,
+  );
 }
 
 /** A cursor that is not this export's: made for another table, workspace or person, or not made by us. */
 const invalid = (): never => fail('bad_request', 'That export cursor is not valid here');
+
+const expired = (): never => fail('export_cursor_expired', 'The export must restart this table');
 
 /* ------------------------------------------------------------------ one page */
 

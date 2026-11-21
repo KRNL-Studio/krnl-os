@@ -117,6 +117,42 @@ const text = (files: Record<string, Uint8Array>, path: string) => strFromU8(file
 const tableRows = (files: Record<string, Uint8Array>, table: string) =>
   JSON.parse(text(files, `tables/${table}.json`)) as Record<string, any>[];
 
+test('an expired cursor replaces only the staged table and its Markdown', async () => {
+  const staging = memoryStaging();
+  const workspaceId = 'workspace' as Id<'workspaces'>;
+  const key = 'workspace:workspace';
+  const startedAt = Date.now();
+  await staging.save({
+    key, scope: 'workspace', workspaceId, startedAt, phase: 'tables', table: 1,
+    plan: { scope: 'workspace', name: 'Test', by: 'Alice', tables: ['docs', 'issues'], skipped: [], removed: [] },
+    cursor: 'expired legacy cursor', counts: { docs: 1, issues: 1 }, warnings: [], moreWarnings: 0,
+    texts: ['docs/previous.md', 'issues/old.md'], attachments: [], seq: 4,
+  }, [
+    { kind: 'text', path: 'tables/docs.json', seq: 0, text: '{"title":"Saved page"}' },
+    { kind: 'text', path: 'docs/previous.md', seq: 1, text: 'Saved page' },
+    { kind: 'text', path: 'tables/issues.json', seq: 2, text: '{"title":"Old issue"}' },
+    { kind: 'text', path: 'issues/old.md', seq: 3, text: 'Old issue' },
+  ]);
+  const asks: unknown[] = [];
+  const out = await runExport({ scope: 'workspace', workspaceId }, {
+    staging, paceMs: 0, fetchFile: async () => { throw new Error('Unexpected attachment'); },
+    query: async (_ref, args) => {
+      asks.push([args.table, args.cursor]);
+      if (args.cursor) throw new ConvexError({ code: 'export_cursor_expired', message: 'The export must restart this table' });
+      return { rows: [{ title: 'Current issue' }], files: [{ path: 'issues/new.md', text: 'Current issue' }],
+        attachments: [], warnings: [], cursor: null };
+    },
+  }, new AbortController().signal);
+  const files = await unzip(out.blob);
+  expect(asks).toEqual([['issues', 'expired legacy cursor'], ['issues', null]]);
+  expect(out.counts).toEqual({ docs: 1, issues: 1 });
+  expect(tableRows(files, 'docs')).toEqual([{ title: 'Saved page' }]);
+  expect(tableRows(files, 'issues')).toEqual([{ title: 'Current issue' }]);
+  expect(text(files, 'docs/previous.md')).toBe('Saved page');
+  expect(files['issues/old.md']).toBeUndefined();
+  expect(text(files, 'issues/new.md')).toBe('Current issue');
+});
+
 describe('the export runner', () => {
   test('writes a ZIP with a README, a JSON file for every table, Markdown, and the files', async () => {
     const w = await world();

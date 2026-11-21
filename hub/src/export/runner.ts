@@ -104,6 +104,40 @@ const sum = (counts: Record<string, number>) => Object.values(counts).reduce((a,
 const missingPath = (storageId: string) => `missing/${storageId}`;
 const tableOf = (table: string) => `tables/${table}.json`;
 
+/** Rewind only the active table. Its first row chunk precedes every other chunk the table wrote. */
+async function restartTable(run: Run, staging: Staging, table: string) {
+  let first = run.seq;
+  for await (const chunk of staging.read(run, tableOf(table))) {
+    first = chunk.seq;
+    break;
+  }
+  const texts: string[] = [];
+  for (const path of run.texts) {
+    for await (const chunk of staging.read(run, path)) {
+      if (chunk.seq < first) texts.push(path);
+      break;
+    }
+  }
+  if (['boardMedia', 'docMedia', 'issueMedia'].includes(table)) {
+    const retained = new Set<string>();
+    for (const earlier of run.plan.tables.slice(0, run.table)) {
+      if (!['boardMedia', 'docMedia', 'issueMedia'].includes(earlier)) continue;
+      for await (const chunk of staging.read(run, tableOf(earlier))) {
+        if (chunk.kind !== 'text') continue;
+        const rows = JSON.parse(`[${chunk.text}]`) as { storageId: string }[];
+        for (const row of rows) retained.add(row.storageId);
+      }
+    }
+    run.attachments = run.attachments.filter((a) => retained.has(a.storageId));
+  }
+  run.texts = texts;
+  run.warnings = run.warnings.filter((w) => !w.startsWith(`${table} `));
+  run.counts[table] = 0;
+  run.cursor = null;
+  run.seq = first;
+  await staging.rewind(run, first);
+}
+
 /**
  * Takes an export from the first page, or from where a saved run stopped, and returns the ZIP. Resolves once
  * the ZIP is built, and leaves the staged run in place: the caller clears it when the file has been saved.
@@ -198,11 +232,19 @@ export async function runExport(
       current.phase = workspaceId ? 'files' : 'building';
       break;
     }
-    const page: Page = await retrying(() =>
-      workspaceId
-        ? deps.query(api.exports.page, { workspaceId, table, cursor: current.cursor })
-        : deps.query(api.exports.personalPage, { table, cursor: current.cursor }),
-    );
+    let page: Page;
+    try {
+      page = await retrying(() =>
+        workspaceId
+          ? deps.query(api.exports.page, { workspaceId, table, cursor: current.cursor })
+          : deps.query(api.exports.personalPage, { table, cursor: current.cursor }),
+      );
+    } catch (error) {
+      if (!current.cursor || !(error instanceof ConvexError) || error.data?.code !== 'export_cursor_expired') throw error;
+      await restartTable(current, staging, table);
+      report();
+      continue;
+    }
     const chunks: Chunk[] = [];
     if (page.rows.length) {
       chunks.push({

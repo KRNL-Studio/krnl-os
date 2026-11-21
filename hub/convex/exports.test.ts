@@ -30,7 +30,7 @@ test('an export cursor at a null sort key does not revisit rows with an absent k
   const explicitNull = { _id: 'null', _creationTime: 1, order: null };
   const following = { _id: 'next', _creationTime: 2, order: null };
   const db: Db = {
-    get: () => Promise.resolve(null),
+    get: async (_table, id) => id === explicitNull._id ? explicitNull : null,
     query: () => ({
       withIndex: (_, addBounds) => {
         let lower: unknown;
@@ -45,11 +45,16 @@ test('an export cursor at a null sort key does not revisit rows with an absent k
       },
     }),
   };
-  const cursor = decodeCursor(encodeCursor('test', [posOf(hop, explicitNull)]), 'test');
+  const encoded = encodeCursor('test', [posOf(hop, explicitNull)]);
+  expect(JSON.parse(encoded).v).toBe(2);
+  const legacy = JSON.stringify({ v: 1, scope: 'test', pos: [[null, explicitNull._creationTime, explicitNull._id]] });
   const root: Row = { _id: 'workspace', _creationTime: 0 };
-  const ids = [];
-  for await (const step of walk(db, [hop], root, cursor, () => Promise.resolve(true))) ids.push(step.row._id);
-  expect(ids).toEqual(['next']);
+  for (const serialized of [encoded, legacy]) {
+    const cursor = decodeCursor(serialized, 'test');
+    const ids = [];
+    for await (const step of walk(db, [hop], root, cursor, () => Promise.resolve(true))) ids.push(step.row._id);
+    expect(ids).toEqual(['next']);
+  }
 });
 
 type Page = {

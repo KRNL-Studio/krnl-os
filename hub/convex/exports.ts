@@ -113,14 +113,15 @@ async function serve(ctx: QueryCtx, table: TableNames, cursor: string | null, sr
   const { never } = cascade[table].export as Open;
   const reader = readerOf(table);
   const warnings: string[] = [];
+  const check = src.allow === 'sees' ? reader.sees : (reader.mine ?? (() => false));
+  const sees = async (row: Row) => !check || await check(row as never, src.x());
   const page = await pageOf(
-    walk(ctx.db as unknown as Db, src.hops, src.root, decodeCursor(cursor, src.scope), src.enter),
+    walk(ctx.db as unknown as Db, src.hops, src.root, decodeCursor(cursor, src.scope), src.enter, sees),
     async (step) => {
       const x = src.x();
       const row = step.row as never;
       // A table with no `mine` has nothing of a person's in it, whatever else it holds.
-      const check = src.allow === 'sees' ? reader.sees : (reader.mine ?? (() => false));
-      if (check && !(await check(row, x))) return null;
+      if (!(await sees(step.row))) return null;
       const sent = without((reader.shape ? await reader.shape(row, x) : step.row) as Row, never);
       const chars = JSON.stringify(sent).length;
       if (chars > ROW_MAX) {
