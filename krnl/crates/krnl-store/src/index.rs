@@ -4,7 +4,7 @@
 //!
 //! Values order as Convex orders them: absent, null, numbers, booleans, strings, then arrays and
 //! objects (by their JSON text, an approximation; no index here holds one). Strings compare by their
-//! UTF-8 bytes (SQLite's binary collation), which is code point order: it differs from Convex's
+//! UTF-8 bytes (SQLite's binary collation and the hosted engine's explicit C collation). This differs from Convex's
 //! UTF-16 order only between characters above U+FFFF and those from U+E000 to U+FFFF.
 
 use std::cmp::Ordering;
@@ -799,6 +799,43 @@ mod tests {
         assert_eq!(revisions(Order::Desc, "c"), [json!(3), json!(1)]);
         assert!(revisions(Order::Desc, "a").is_empty());
         assert_eq!(revisions(Order::Asc, "b"), [json!(3)]);
+    }
+
+    // TS: hub/server/engine/floatDigits.test.ts string index scans and both cursor bounds
+    #[test]
+    fn string_index_scans_and_cursor_bounds_use_utf8_byte_order() {
+        let store = Store::open(&temp_db("index-string-order"), &[16u8; 32]).unwrap();
+        let index = Index::get(Table::HistorySessions, "by_userId_and_project_and_endedAt").unwrap();
+        let owner = index.eq("userId", "test-user");
+        store
+            .write(|w| {
+                for project in ["a", "Z"] {
+                    w.insert(Table::HistorySessions, obj(json!({"userId":"test-user","project":project,"endedAt":1})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let first = r.walk(&owner, Order::Asc, None)?.visible_take(&anyone(), &all, 1);
+                let first = first[0].get();
+                assert_eq!(first["project"], "Z");
+                let boundary = index.cursor(first);
+                let project = owner.clone().eq("project", "a");
+                for (order, after, before) in [(Order::Asc, 1, 0), (Order::Desc, 0, 1)] {
+                    assert_eq!(
+                        r.walk(&project, order, Some(&boundary))?.visible_take(&anyone(), &all, 10).len(),
+                        after
+                    );
+                    let rows = r
+                        .walk(&project, order, None)?
+                        .visible_until(&anyone(), &all, 10, |doc| index.is_past(doc, &boundary, order))
+                        .0;
+                    assert_eq!(rows.len(), before);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.

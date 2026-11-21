@@ -16,7 +16,7 @@ import { ddl } from './sql';
 // A database of its own, so the setting reaches every connection made to it (as in production)
 // without touching what the rest of the suite runs on. It is kept between runs, like migrate.test.ts's.
 const base = new URL(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
-const database = 'atlas_float_digits_test';
+const database = 'atlas_float_digits_icu_test';
 const schema = `fd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
 const admin = postgres(base.href, { max: 1, prepare: false, onnotice: () => {} });
 let sql: postgres.Sql<Record<string, never>>;
@@ -43,6 +43,18 @@ const probe = {
       return { ids: page.page.map((d: any) => d._id), isDone: page.isDone, continueCursor: page.continueCursor };
     },
   }),
+  strings: queryGeneric({
+    handler: async (ctx: any, a: { project?: string; cursor?: string; endCursor?: string; order: 'asc' | 'desc' }) => {
+      const page = await ctx.db.query('historySessions')
+        .withIndex('by_userId_and_project_and_endedAt', (q: any) => {
+          const owner = q.eq('userId', 'test-user');
+          return a.project === undefined ? owner : owner.eq('project', a.project);
+        })
+        .order(a.order)
+        .paginate({ numItems: 1, cursor: a.cursor ?? null, endCursor: a.endCursor });
+      return { projects: page.page.map((d: any) => d.project), continueCursor: page.continueCursor };
+    },
+  }),
   all: queryGeneric({
     handler: async (ctx: any) =>
       (await ctx.db.query('githubDeliveries').collect()).map((d: any) => ({ id: d._id, time: d._creationTime })),
@@ -67,7 +79,7 @@ let ids: string[] = [];
 beforeAll(async () => {
   const [found] = await admin.unsafe(`select 1 from pg_database where datname = $1`, [database]);
   if (!found)
-    await admin.unsafe(`create database ${database}`).catch((err: { code?: string }) => {
+    await admin.unsafe(`create database ${database} template template0 locale_provider icu icu_locale 'en-US'`).catch((err: { code?: string }) => {
       if (err.code !== '42P04') throw err; // another run made it first
     });
   await admin.unsafe(`alter database ${database} set extra_float_digits = 0`);
@@ -247,4 +259,17 @@ test('every transaction the engine opens goes through transact(), which sets ext
     'Open transactions with transact(options, run) in runtime.ts, not sql.begin: it reads floats exactly (KOB-61).',
   ).toHaveLength(1);
   expect(source).toMatch(/set local extra_float_digits = 3/);
+});
+
+test('string index scans and both cursor bounds use UTF-8 byte order under an ICU locale', async () => {
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+    values ('project-a', 'historySessions', 1, '{"userId":"test-user","project":"a","endedAt":1}'),
+           ('project-Z', 'historySessions', 2, '{"userId":"test-user","project":"Z","endedAt":2}')`);
+  const first = await query('strings', { order: 'asc' });
+  expect(first.projects).toEqual(['Z']);
+  const bound = first.continueCursor;
+  expect((await query('strings', { project: 'a', order: 'asc', cursor: bound })).projects).toEqual(['a']);
+  expect((await query('strings', { project: 'a', order: 'desc', cursor: bound })).projects).toEqual([]);
+  expect((await query('strings', { project: 'a', order: 'desc', endCursor: bound })).projects).toEqual(['a']);
+  expect((await query('strings', { project: 'a', order: 'asc', endCursor: bound })).projects).toEqual([]);
 });

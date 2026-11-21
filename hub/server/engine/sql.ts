@@ -19,6 +19,19 @@ export function fieldExpr(path: string): string {
   return 'doc' + path.split('.').map((p) => `->${quoteLit(p)}`).join('');
 }
 
+// SQLite's index keys use a kind tag, then a scalar value. PostgreSQL JSONB strings use the
+// database collation, even with COLLATE on the JSONB expression, so compare their text explicitly.
+function indexKey(path: string, expr: string): string[] {
+  if (path === '_id') return [`(${expr} collate "C")`];
+  if (path === '_creationTime') return [expr];
+  const type = `jsonb_typeof(${expr})`;
+  return [
+    `(case ${type} when 'null' then 1 when 'number' then 2 when 'boolean' then 3 when 'string' then 4 when 'array' then 5 when 'object' then 6 else 0 end)`,
+    `(case when ${type} in ('number', 'boolean') then ${expr} else 'null'::jsonb end)`,
+    `((case when ${type} in ('string', 'array', 'object') then ${expr} #>> '{}' else '' end) collate "C")`,
+  ];
+}
+
 const textExpr = (path: string) =>
   `coalesce(doc${path.split('.').map((p, i, a) => (i === a.length - 1 ? `->>${quoteLit(p)}` : `->${quoteLit(p)}`)).join('')}, '')`;
 // Only the start of a field is indexed: a long field of distinct tokens (a pasted log, an
@@ -47,7 +60,8 @@ export function ddlStatements(schema = 'atlas'): string[] {
   creation_time double precision not null,
   doc jsonb not null
 );`,
-    `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
+    `create index if not exists documents_by_creation_time_c on ${DOCS} (tbl, creation_time, id collate "C");`,
+    `drop index if exists ${schema}.documents_by_creation_time;`,
     `create index if not exists database_rows_values on ${DOCS} using gin ((doc->'values') jsonb_path_ops) where tbl = 'databaseRows';`,
     `create index if not exists database_rows_ancestors on ${DOCS} using gin ((doc->'ancestors') jsonb_path_ops) where tbl = 'databaseRows';`,
     `create index if not exists database_rows_order on ${DOCS} ((doc->>'databaseId'), ((doc->>'order')::double precision), id) where tbl = 'databaseRows';`,
@@ -176,8 +190,9 @@ export function ddlStatements(schema = 'atlas'): string[] {
   ];
   for (const t of allTables()) {
     for (const i of t.indexes) {
-      const cols = [...i.fields.map((f) => `(${fieldExpr(f)}) nulls first`), 'creation_time', 'id'].join(', ');
-      out.push(`create index if not exists ${indexName('ix', t.key, i.name)} on ${DOCS} (${cols}) where tbl = ${quoteLit(t.key)};`);
+      const cols = [...i.fields, '_creationTime', '_id'].flatMap((f) => indexKey(f, fieldExpr(f))).join(', ');
+      out.push(`create index if not exists ${indexName('ib', t.key, i.name)} on ${DOCS} (${cols}) where tbl = ${quoteLit(t.key)};`);
+      out.push(`drop index if exists ${schema}.${indexName('ix', t.key, i.name)};`);
     }
     for (const s of t.searchIndexes) {
       // `sx` indexes covered the whole field; `sy` ones match tsvExpr's bounded expression.
@@ -209,20 +224,24 @@ export class Params {
 export function compare(p: Params, path: string, op: '=' | '>' | '>=' | '<' | '<=', value: Value | undefined): string {
   const e = fieldExpr(path);
   const typed = (v: Value) => (path === '_creationTime' ? `${p.add(v)}::float8` : path === '_id' ? `${p.add(v)}::text` : `${p.add(jsonParam(v))}::text::jsonb`);
+  if (path !== '_id' && path !== '_creationTime') {
+    const key = (v: string) => `(${indexKey(path, v).join(', ')})`;
+    return `${key(e)} ${op} ${key(value === undefined ? 'null::jsonb' : typed(value))}`;
+  }
   if (value === undefined) {
     if (op === '=') return `${e} is null`;
     if (op === '>=' || op === '<=') return op === '>=' ? 'true' : `${e} is null`;
     if (op === '>') return `${e} is not null`;
     return 'false'; // nothing is below undefined
   }
-  if (op === '<' || op === '<=') return `(${e} ${op} ${typed(value)} or ${e} is null)`;
-  return `${e} ${op} ${typed(value)}`;
+  const [lhs] = indexKey(path, e);
+  return `${lhs} ${op} ${typed(value)}`;
 }
 
 export type Order = 'asc' | 'desc';
 
 export function orderBy(fields: string[], order: Order): string {
-  return fields.map((f) => `${fieldExpr(f)} ${order === 'asc' ? 'asc nulls first' : 'desc nulls last'}`).join(', ');
+  return fields.flatMap((f) => indexKey(f, fieldExpr(f)).map((key) => `${key} ${order}`)).join(', ');
 }
 
 /** Rows strictly after (or, `inclusive`, at or after) `keys` in index order. */
