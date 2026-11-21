@@ -11,6 +11,7 @@ import { purge } from '../convex/lib/purge';
 import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
+import { createBlobs } from './blobs';
 import { moduleLoaders } from './modules';
 import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 
@@ -237,6 +238,22 @@ test('detach skips unrelated revisions and ignores file references in another wo
   });
   expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
   expect((await download(file.url)).status).not.toBe(200);
+});
+
+test('a committed file deletion and upload expiry release the cached ceiling immediately', async () => {
+  const { file } = await uploaded(Buffer.from('abc'));
+  const blobs = createBlobs(sql, schema, null, { ceilingBytes: 3 });
+  await blobs.reserveCeiling(sql, schema, 0);
+  await expect(blobs.reserveCeiling(sql, schema, 1)).rejects.toThrow(/storage is full/);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  await expect(blobs.reserveCeiling(sql, schema, 3)).resolves.toBeUndefined();
+
+  const upload = await start(Buffer.from('abc'));
+  const pending = createBlobs(sql, schema, null, { ceilingBytes: 3 });
+  await expect(pending.reserveCeiling(sql, schema, 1)).rejects.toThrow(/storage is full/);
+  await sql.unsafe(`update ${schema}.file_uploads set expires_at = now() - interval '1 second' where id = $1`, [upload.uploadId]);
+  await cleanupExpiredUploads(sql, schema);
+  await expect(pending.reserveCeiling(sql, schema, 3)).resolves.toBeUndefined();
 });
 
 test('a page cannot newly show a file another page holds, and keeps one it already showed (KOB-406)', async () => {

@@ -207,10 +207,9 @@ export function createBlobs(sql: Db, schema: string, r2: S3Config | null, option
   const r2Store = client ? r2Driver(client) : null;
   const ceilingBytes = options.ceilingBytes ?? ceilingFromEnv(process.env.ATLAS_STORAGE_CEILING_BYTES);
   const ttl = options.totalTtlMs ?? STORED_TOTAL_TTL_MS;
-  // The total of every stored file, read at most once per `ttl` by this process, which adds what it
-  // accepts in between. Other instances' uploads and deletions show up at the next read, so the
-  // ceiling can be passed by a few uploads' worth, never by a workspace's worth.
-  let total: { bytes: number; readAt: number } | null = null;
+  // Deletion and expiry advance the database's generation in the same transaction. A refresh also
+  // counts pending uploads, so a release cannot forget another upload's reservation.
+  let total: { bytes: number; readAt: number; generation: string } | null = null;
   return {
     write: r2Store ? 'r2' : 'postgres',
     quotaBytes: options.quotaBytes ?? WORKSPACE_QUOTA_BYTES,
@@ -221,9 +220,14 @@ export function createBlobs(sql: Db, schema: string, r2: S3Config | null, option
       return r2Store;
     },
     async reserveCeiling(db, schemaName, bytes) {
-      if (!total || Date.now() - total.readAt >= ttl) {
-        const [row] = (await db.unsafe(`select coalesce(sum((doc->>'size')::bigint), 0)::bigint as stored from ${schemaName}.documents where tbl = '_storage'`)) as unknown as { stored: string }[];
-        total = { bytes: Number(row.stored), readAt: Date.now() };
+      const [generation] = (await db.unsafe(`select generation::text from ${schemaName}.storage_ceiling_generation`)) as unknown as { generation: string }[];
+      if (!total || total.generation !== generation.generation || Date.now() - total.readAt >= ttl) {
+        const previous = total;
+        const [row] = (await db.unsafe(`select
+          coalesce((select sum((doc->>'size')::bigint) from ${schemaName}.documents where tbl = '_storage'), 0) +
+          coalesce((select sum(size) from ${schemaName}.file_uploads where storage_id is null and expires_at > now()), 0) as stored`)) as unknown as { stored: string }[];
+        if (!total || total === previous || total.generation !== generation.generation)
+          total = { bytes: Number(row.stored), readAt: Date.now(), generation: generation.generation };
       }
       if (total.bytes + bytes > ceilingBytes) throw new ConvexError({ code: 'storage_full', message: STORAGE_FULL });
       total.bytes += bytes;

@@ -223,7 +223,11 @@ test('a chunked upload that fitted when it started is not refused when it finish
 
 test('the total of stored bytes is read once and not for every upload', async () => {
   const reads: string[] = [];
-  const db = { unsafe: async (query: string) => (reads.push(query), [{ stored: '900' }]) } as unknown as Db;
+  const db = { unsafe: async (query: string) => {
+    if (!query.includes('sum(')) return [{ generation: '0' }];
+    reads.push(query);
+    return [{ stored: '900' }];
+  } } as unknown as Db;
   const small = createBlobs(sql, schema, null, { ceilingBytes: 1000, totalTtlMs: 60_000 });
   await small.reserveCeiling(db, schema, 50);
   await small.reserveCeiling(db, schema, 40);

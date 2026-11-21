@@ -128,6 +128,7 @@ pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
 struct Total {
     bytes: u64,
     read_at: u64,
+    generation: u64,
 }
 
 fn now_ms() -> u64 {
@@ -416,18 +417,22 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
     };
     let mut total = app.stored_total.0.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
+    let generation = w.conn().query_row("select generation from storageCeilingGeneration", [], |r| r.get(0))?;
+    let read_here = total
+        .as_ref()
+        .is_none_or(|t| t.generation != generation || now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
     if read_here {
         // Kept files already count through importedFiles. A synced _storage row can overlap
         // before move-in, and it can arrive one field at a time.
         let stored = w.conn().query_row(
             "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage s
                      where not exists (select 1 from importedFiles f where f.id = s.id))
-             + (select coalesce(sum(size), 0) from importedFiles)",
-            [],
+             + (select coalesce(sum(size), 0) from importedFiles)
+             + (select coalesce(sum(size), 0) from fileUploads where storage_id is null and expires_at > ?1)",
+            [now],
             |r| r.get(0),
         )?;
-        *total = Some(Total { bytes: stored, read_at: now_ms() });
+        *total = Some(Total { bytes: stored, read_at: now_ms(), generation });
         forget();
     }
     let total = total.as_mut().expect("stored total was read");
@@ -1240,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
+    fn storage_ceiling_refreshes_after_deletion_and_forgets_a_rolled_back_reservation() {
         let test = app("total-ttl");
         let app = &test.app;
         let id = app
@@ -1263,9 +1268,11 @@ mod tests {
             })
             .unwrap();
         app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap();
-        app.store.write(|w| delete(w, &id)).unwrap();
         let error = app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap_err();
         assert_eq!(error.to_string(), STORAGE_FULL);
+        app.store.write(|w| delete(w, &id)).unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 0, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 0);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = now_ms() - STORED_TOTAL_TTL_MS;
         let rolled_back: Result<()> = app.store.write(|w| {
             reserve_ceiling(w, app, 3, 3)?;
@@ -1277,6 +1284,23 @@ mod tests {
         assert!(app.stored_total.0.lock().unwrap().is_none());
         app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
         assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    // TS: hub/server/files.test.ts, committed file deletion and upload expiry.
+    #[test]
+    fn storage_ceiling_refreshes_after_pending_upload_cleanup() {
+        let test = app("total-pending-expiry");
+        let app = &test.app;
+        app.store.write(|w| pending(w, "upload", "workspace", 3, now_ms() + UPLOAD_TTL_MS)).unwrap();
+        let error = app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+        app.store
+            .write(|w| {
+                w.conn().execute("update fileUploads set expires_at = 0 where id = 'upload'", [])?;
+                crate::attachments::cleanup_expired_uploads(w)
+            })
+            .unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
     }
 
     #[test]
@@ -1391,10 +1415,9 @@ mod tests {
             .unwrap();
     }
 
-    // TS: hub/server/blobs.ts:223-229,248-262. The ceiling's total is the stored files' sizes only,
-    // read again once it is 30 seconds old; sessions still open are not part of it. Files the importer
-    // kept aside count once each, toward their workspace's quota and the ceiling, as their `_storage`
-    // rows do on today's backend.
+    // TS: hub/server/blobs.ts:223-232,252-265. The ceiling counts stored files and pending uploads.
+    // Files the importer kept aside count once each, toward their workspace's quota and the ceiling,
+    // as their `_storage` rows do on today's backend.
     #[test]
     fn storage_the_ceiling_reads_stored_and_kept_imported_files_and_the_quota_counts_kept_files_once() {
         let test = app("imported");
@@ -1420,11 +1443,11 @@ mod tests {
             })
             .unwrap();
         app.store.write(|w| reserve_storage(w, app, "other", 0, "", limits)).unwrap();
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 6);
-        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 26);
+        app.store.write(|w| reserve_ceiling(w, app, 74, 100)).unwrap();
         assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 100)).unwrap_err().to_string(), STORAGE_FULL);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = 0;
-        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 74, 100)).unwrap();
     }
 
     // TS: hub/server/blobs.ts:223,248. Desktop sync can temporarily store metadata beside a kept file.

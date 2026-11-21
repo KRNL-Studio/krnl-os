@@ -124,6 +124,24 @@ export function ddlStatements(schema = 'atlas'): string[] {
     // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
     `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
     `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,
+    `create table if not exists ${schema}.storage_ceiling_generation (
+      singleton boolean primary key check (singleton),
+      generation bigint not null
+    );`,
+    `alter table ${schema}.storage_ceiling_generation enable row level security;`,
+    // A transaction can read its own release before rolling back. Never reuse that generation.
+    `create sequence if not exists ${schema}.storage_ceiling_release_seq;`,
+    `insert into ${schema}.storage_ceiling_generation values (true, 0) on conflict do nothing;`,
+    `create or replace function ${schema}.release_ceiling_bytes() returns trigger language plpgsql as $release_ceiling$
+      begin
+        update ${schema}.storage_ceiling_generation set generation = nextval('${schema}.storage_ceiling_release_seq');
+        return null;
+      end
+      $release_ceiling$;`,
+    `create or replace trigger storage_ceiling_file_deleted after delete on ${DOCS}
+      for each row when (old.tbl = '_storage') execute function ${schema}.release_ceiling_bytes();`,
+    `create or replace trigger storage_ceiling_upload_expired after delete on ${schema}.file_uploads
+      for each row when (old.storage_id is null) execute function ${schema}.release_ceiling_bytes();`,
     // The workspace is part of each indexed token. Keep the ASCII escapes and prefix matches
     // accepted by filesAccess.shows. A Convex ID has between 31 and 37 characters.
     `create or replace function ${schema}.revision_file_refs(doc jsonb) returns text[]
