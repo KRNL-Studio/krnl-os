@@ -370,7 +370,7 @@ pub enum Decision {
 
 /// Whose say a decision takes: a person's own; for an agent, its device owner's. An agent in a run
 /// never decides, and neither does one whose device holds a run someone else started, nor one on a
-/// workspace API key. TS: deleteForever.ts:102
+/// workspace API key. TS: deleteForever.ts:103
 pub fn decider_for(ctx: &Ctx, r: &Read, me: &Doc, why: Decision) -> AppResult<Doc> {
     if kind(me) == "human" {
         return Ok(me.clone());

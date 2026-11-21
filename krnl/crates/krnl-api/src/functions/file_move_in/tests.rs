@@ -581,7 +581,7 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     // Two claims, so nothing reads it, as today (TS: filesAccess.ts:50).
     assert!(fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file})).is_null());
 
-    // Purging the issue takes its claim; the page's still holds the file (TS: lib/purge.ts:610).
+    // Purging the issue takes its claim; the page's still holds the file (TS: lib/purge.ts:612).
     let target = json!({"target":{"kind":"issue","id":fx.issue},"confirm":"PRO-1"});
     fx.w.ok(&fx.w.owner, "deleteForever:remove", target);
     for _ in 0..5 {

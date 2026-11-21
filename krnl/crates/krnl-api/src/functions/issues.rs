@@ -1347,7 +1347,7 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     if let Some(f) = &a.folder_id {
         visible_folder(&access(ctx, w, me), f, Some(&project_id))?;
     }
-    let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
     let title = js_slice(js_trim(&a.title), 300);
     if title.is_empty() {

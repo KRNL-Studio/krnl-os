@@ -1708,5 +1708,5 @@ export default defineSchema({
     bytes: v.number(),
     // The job removing the next batch, while one is due.
     next: v.optional(v.id('_scheduled_functions')),
-  }).index('by_workspaceId', ['workspaceId']),
+  }).index('by_workspaceId', ['workspaceId']).index('by_rootId_and_finishedAt', ['rootId', 'finishedAt']),
 });

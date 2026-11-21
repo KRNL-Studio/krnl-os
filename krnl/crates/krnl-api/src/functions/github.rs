@@ -686,12 +686,12 @@ pub(crate) fn import_batch(
         };
         let Created { id: issue_id, .. } = create_issue(ctx, w, &me, &a)?;
         // TS: hub/convex/github.ts:797 can leave a lone surrogate. The jsonb insert fails after
-        // issue validation (hub/server/engine/runtime.ts:1446), rolling back the page.
+        // issue validation (hub/server/engine/runtime.ts:1458), rolling back the page.
         if split_label {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue label")));
         }
         // TS: github.ts:803 leaves a lone surrogate when slice cuts a pair. The jsonb insert
-        // (hub/server/engine/runtime.ts:1446) fails after issue validation, rolling back the page.
+        // (hub/server/engine/runtime.ts:1458) fails after issue validation, rolling back the page.
         if body.len() < i.body.len() && js_len(body) < IMPORTED_BODY {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue body")));
         }

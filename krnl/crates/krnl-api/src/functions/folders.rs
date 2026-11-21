@@ -22,9 +22,9 @@ use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, js_number_text, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, ask_page, audience_changes, audience_of, current_members, decider_for, device_for, folders_of,
-    in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens, Access,
-    Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
+    access, active_deletion, ask_page, audience_changes, audience_of, current_members, decider_for, device_for,
+    folders_of, in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens,
+    Access, Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
 use crate::{scheduler, App};
@@ -700,6 +700,9 @@ pub(crate) fn file_item(
     let noun = kind.name();
     let item = item_of(w, kind, item_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let Some(item) = item else { return Err(not_found(format!("No such {noun}"))) };
+    if active_deletion(w, item_id)?.is_some() {
+        return Err(not_found(format!("No such {noun}")));
+    }
     let Some(project_id) = opt(&item, "projectId") else {
         return Err(bad("Only things in a project go in its folders"));
     };
@@ -722,8 +725,11 @@ pub(crate) fn file_item(
         return Err(not_found(format!("No such {noun}")));
     }
     let need_edit = || forbidden(format!("You need edit access to {} here", feature.name()));
-    let at =
-        |folder: Option<&str>| Place { project_id: Some(project_id.to_owned()), folder_id: folder.map(str::to_owned) };
+    let at = |folder: Option<&str>| Place {
+        project_id: Some(project_id.to_owned()),
+        folder_id: folder.map(str::to_owned),
+        ..Place::default()
+    };
     if !ac.can(&at(from), feature, Level::Edit)? {
         return Err(need_edit());
     }

@@ -3,7 +3,7 @@
 //! this moves the earlier ones there too, with the ids and creation times they came with, through the
 //! change log (`Write::insert_moved`), so sync sends them on as it sends what an import writes.
 //!
-//! An export never carries a link's `credential` or `tokenId` (TS: hub/convex/lib/purge.ts:316-318), so a
+//! An export never carries a link's `credential` or `tokenId` (TS: hub/convex/lib/purge.ts:318-320), so a
 //! link that moves in has neither: the Docs page shows it, and unlinking it needs nothing from what's true?.
 
 use krnl_core::{id::is_id_of, AppResult, Table};

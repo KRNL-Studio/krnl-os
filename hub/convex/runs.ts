@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
+import { access as reach, activeDeletion, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -138,7 +138,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   if (agent.archivedAt) fail('forbidden', `${agent.name} is archived. Restore it on the Agents page to start a run.`);
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
-  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
+  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)) || await activeDeletion(ctx, issue._id))) fail('not_found', 'No such issue');
   // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
   // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
   // channel, and it may not be about an issue more people can see. A mention is already in a channel.
@@ -146,7 +146,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const channelId = a.channelId ?? parent?.channelId;
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
   const asked = channelId ? await ctx.db.get('channels', channelId) : null;
-  if (channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
+  if (channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)) || await activeDeletion(ctx, asked._id))) fail('not_found', 'No such channel');
   // A project being deleted for good takes no run, whichever of its issues, channels or itself the run is about (KOB-35).
   for (const p of [a.projectId, issue?.projectId, asked?.projectId]) if (p && !(await liveProject(ctx, p))) fail('not_found', 'No such project');
   const folders = await reach(ctx, by).folders();

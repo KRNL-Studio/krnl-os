@@ -882,7 +882,7 @@ fn a_project_with_a_what_changed_or_docs_link_change_still_going_is_not_deleted(
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
 }
 
-// TS: hub/convex/deleteForever.ts:185 (a project with docs linked is refused until they are unlinked).
+// TS: hub/convex/deleteForever.ts:189 (a project with docs linked is refused until they are unlinked).
 #[test]
 fn a_project_with_a_whats_true_link_is_refused_until_it_is_unlinked() {
     let x = Fx::new("df-docs-link");
@@ -968,7 +968,7 @@ fn todays_words() -> Vec<(String, String, String)> {
         .collect()
 }
 
-// TS: hub/convex/deleteForever.ts:212 WORDS. The list here is today's, read from the file itself rather than from a
+// TS: hub/convex/deleteForever.ts:217 WORDS. The list here is today's, read from the file itself rather than from a
 // second copy, so a word or a table name that drifts fails here.
 #[test]
 fn every_table_is_named_in_todays_words_and_each_the_core_has_is_said_so() {
@@ -982,7 +982,7 @@ fn every_table_is_named_in_todays_words_and_each_the_core_has_is_said_so() {
     assert!(named.contains(&"sites") && named.contains(&"pins"), "{named:?}");
 }
 
-// TS: hub/convex/deleteForever.ts:212, the pins and sites lines: a project's site, and the pins under it, are said
+// TS: hub/convex/deleteForever.ts:217, the pins and sites lines: a project's site, and the pins under it, are said
 // in words, not counted as other records.
 #[test]
 fn a_projects_site_and_its_pins_are_said_in_words() {
@@ -1259,7 +1259,7 @@ fn kept_media_with_array_or_object_storage_ids_go_without_claiming_files() {
     assert_eq!(x.kept_ids(), (names(&["[]", "{}"]), names(&["[]", "{}"])));
 }
 
-// TS: hub/convex/lib/purge.ts:650 pass, its batch: kept rows and their files count against the same call's worth as
+// TS: hub/convex/lib/purge.ts:652 pass, its batch: kept rows and their files count against the same call's worth as
 // live ones. An issue with live activity and more kept screenshots than one call takes is not done after it: that
 // call removed at most PURGE_BATCH rows and files, live and kept together, and the next steps take the rest.
 #[test]
@@ -1306,7 +1306,7 @@ fn an_issue_with_more_kept_screenshots_than_one_call_takes_goes_in_steps() {
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
 }
 
-// TS: hub/convex/lib/purge.ts:606 dropFile, for a kept file: it goes with the last kept claim on it, not the first.
+// TS: hub/convex/lib/purge.ts:608 dropFile, for a kept file: it goes with the last kept claim on it, not the first.
 #[test]
 fn a_kept_file_two_kept_screenshots_share_goes_only_with_the_second() {
     let x = Fx::new("df-kept-shared");
@@ -1415,7 +1415,7 @@ fn a_kept_row_with_a_live_copy_stays_and_takes_nothing_through_it() {
     assert_eq!(x.kept_ids(), (names(&["change", "stale-row"]), Vec::new()));
 }
 
-// TS: hub/convex/lib/purge.ts:606 dropFile and lib/media.ts:12 claimsOf, which asks by the file alone: a file goes only
+// TS: hub/convex/lib/purge.ts:608 dropFile and lib/media.ts:12 claimsOf, which asks by the file alone: a file goes only
 // once no claim on it is left, live or kept, in any workspace. A kept claim whose field is not a text claims nothing.
 #[test]
 fn a_file_goes_only_once_no_claim_is_left_live_or_kept_in_any_workspace() {
@@ -1447,7 +1447,7 @@ fn a_file_goes_only_once_no_claim_is_left_live_or_kept_in_any_workspace() {
     assert_eq!(x.kept_ids(), (names(&["shared", "their-page", "theirs"]), names(&["shared"])));
 }
 
-// TS: hub/convex/lib/purge.ts:617 removeRow, for an issue's `workQueue`: today a field of the issue, which krnl-import
+// TS: hub/convex/lib/purge.ts:619 removeRow, for an issue's `workQueue`: today a field of the issue, which krnl-import
 // keeps aside by the issue's id while its job is open. It goes with the issue and is not counted apart from it.
 #[test]
 fn an_issues_saved_work_queue_goes_with_it_uncounted() {
@@ -1467,7 +1467,7 @@ fn an_issues_saved_work_queue_goes_with_it_uncounted() {
     assert_eq!(x.kept_ids(), (names(&["other-queue"]), Vec::new()));
 }
 
-// TS: hub/convex/lib/purge.ts:665, the `held` link, for a row krnl-import kept aside (one databases:moveIn refused): a
+// TS: hub/convex/lib/purge.ts:667, the `held` link, for a row krnl-import kept aside (one databases:moveIn refused): a
 // kept row's page goes with it when the page names the row back as its own, as database_move_in.rs's `holds_its_page`
 // asks. A page that names another row stays.
 #[test]
@@ -1499,7 +1499,7 @@ fn a_kept_rows_own_page_goes_with_it_and_another_page_stays() {
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
 }
 
-// TS: hub/convex/lib/purge.ts:106 `cascade`, its order: under an issue a census meets its GitHub pull request links
+// TS: hub/convex/lib/purge.ts:108 `cascade`, its order: under an issue a census meets its GitHub pull request links
 // before its runs, kept or live, so equal counts come out in today's order.
 #[test]
 fn a_census_meets_kept_and_live_tables_in_todays_order() {
@@ -1515,7 +1515,7 @@ fn a_census_meets_kept_and_live_tables_in_todays_order() {
     assert!(at("GitHub pull request link") < at("run"), "{words:?}");
 }
 
-// TS: hub/convex/lib/purge.ts:736 census, its limit: a kept copy of a row already met is passed over before the limit
+// TS: hub/convex/lib/purge.ts:738 census, its limit: a kept copy of a row already met is passed over before the limit
 // counts it, so the rows past it are still met and the census says when there is more.
 #[test]
 fn a_kept_copy_of_a_row_met_already_does_not_use_up_the_census() {
@@ -1546,4 +1546,72 @@ fn a_kept_copy_of_a_row_met_already_does_not_use_up_the_census() {
     let cut = count(before + 3);
     assert_eq!(cut.rows.iter().map(|(_, n)| n).sum::<i64>(), before + 3);
     assert!(cut.more, "the fourth screenshot is past the limit");
+}
+
+// TS: hub/convex/deleteForever.test.ts:755
+#[test]
+fn an_unfinished_doc_or_database_purge_blocks_use_and_resumes_the_same_log() {
+    for kind in ["doc", "database"] {
+        let f = Fx::new("ongoing-delete");
+        let name = "Going away";
+        let id = if kind == "doc" {
+            f.doc(&f.rohit, name, None)
+        } else {
+            f.ok(
+                &f.rohit,
+                "databases:create",
+                json!({
+                    "workspaceId":f.s.ws, "projectId":f.vale, "name":name,
+                }),
+            )
+            .as_str()
+            .unwrap()
+            .to_owned()
+        };
+        let child = (kind == "doc").then(|| f.doc(&f.rohit, "Child", Some(&id)));
+        let app = &f.w.app;
+        let log = f.w.put(
+            Table::Deletions,
+            json!({
+                "kind":kind, "rootId":id, "workspaceId":f.s.ws, "startedAt":now_ms(), "rows":7, "files":0, "bytes":0,
+            }),
+        );
+        let next = app
+            .store
+            .write(|w| Ok(crate::scheduler::run_after(w, 60_000.0, "deletions:step", json!({"deletionId":log}))?))
+            .unwrap();
+        f.w.patch(Table::Deletions, &log, json!({"next":next}));
+        let request = json!({"target":{"kind":kind,"id":id},"confirm":name});
+        assert_eq!(f.no(&f.rohit, "deleteForever:remove", request.clone()), "It is being deleted for good already");
+        if let Some(child) = child {
+            assert!(f.ok(&f.rohit, "docs:get", json!({"docId":id})).is_null());
+            assert!(f.ok(&f.rohit, "docs:get", json!({"docId":child})).is_null());
+            assert_eq!(
+                f.no(
+                    &f.rohit,
+                    "docs:create",
+                    json!({
+                        "workspaceId":f.s.ws, "projectId":f.vale, "parentId":child, "title":"Late",
+                    })
+                ),
+                "No such page"
+            );
+        } else {
+            assert_eq!(f.no(&f.rohit, "databases:open", json!({"databaseId":id})), "No such database");
+            assert_eq!(
+                f.no(
+                    &f.rohit,
+                    "databases:rowsAdd",
+                    json!({
+                        "databaseId":id, "rows":[{"title":"Late"}],
+                    })
+                ),
+                "No such database"
+            );
+        }
+        app.store.write(|w| Ok(crate::scheduler::cancel(w, &next)?)).unwrap();
+        assert_eq!(f.ok(&f.rohit, "deleteForever:remove", request), json!({"done":true}));
+        let log = app.store.read(|r| r.get(Table::Deletions, &log)).unwrap().unwrap();
+        assert!(log["finishedAt"].is_number());
+    }
 }

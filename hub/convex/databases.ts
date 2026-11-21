@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, liveProject, memberOf, requireMember, type Level } from './lib/access';
+import { access, activeDeletion, assertCanAt, atLeast, fail, liveProject, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { databaseProperty } from './schema';
@@ -239,7 +239,7 @@ export const row = query({
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
     const row = await ctx.db.get('databaseRows', a.rowId);
-    return row?.databaseId === a.databaseId && !row.archived
+    return row?.databaseId === a.databaseId && !row.archived && !(await activeDeletion(ctx, row._id))
       ? (await relationRows(ctx, me, database, await computeRows(ctx, me, database, [row])))[0]
       : null;
   },
@@ -357,7 +357,7 @@ export async function updateFor(
   await databaseFor(ctx, me, database._id, 'edit');
   if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
   const row = await ctx.db.get('databaseRows', rowId);
-  if (!row || row.databaseId !== database._id || (row.archived && archived !== false)) fail('not_found', 'No such row');
+  if (!row || row.databaseId !== database._id || (row.archived && archived !== false) || await activeDeletion(ctx, row._id)) fail('not_found', 'No such row');
   const input = validateValues(
     database.properties,
     await resolveRelations(ctx, me, database.properties, values, row.values),

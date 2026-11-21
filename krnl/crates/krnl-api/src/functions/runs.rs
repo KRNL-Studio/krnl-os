@@ -27,8 +27,8 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at, require_member,
-    sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
+    access, active_deletion, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at,
+    require_member, sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -375,7 +375,7 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     let issue = get(w, Table::Issues, a.issue_id.as_deref())?;
     if a.issue_id.is_some() {
         let found = match &issue {
-            Some(i) => ours(i) && ac.open(text(i, "folderId"))?,
+            Some(i) => ours(i) && ac.open(text(i, "folderId"))? && active_deletion(w, id(i))?.is_none(),
             None => false,
         };
         if !found {
@@ -393,7 +393,7 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     let asked = get(w, Table::Channels, channel_id.as_deref())?;
     if channel_id.as_deref().is_some_and(|c| !c.is_empty()) {
         let found = match &asked {
-            Some(c) => ours(c) && ac.open(text(c, "folderId"))?,
+            Some(c) => ours(c) && ac.open(text(c, "folderId"))? && active_deletion(w, id(c))?.is_none(),
             None => false,
         };
         if !found {

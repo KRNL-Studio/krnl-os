@@ -113,7 +113,7 @@ pub fn create_channel(
         };
         visible_folder(&access(ctx, w, me), f, Some(p))?;
     }
-    let place = Place { project_id: project_id.clone(), folder_id: folder_id.clone() };
+    let place = Place { project_id: project_id.clone(), folder_id: folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Chat, Level::Edit, "folder")?;
     if project_id.is_none() && str_of(me, "role") == "guest" {
         return Err(AppError::app("forbidden", "Guests cannot add workspace channels"));

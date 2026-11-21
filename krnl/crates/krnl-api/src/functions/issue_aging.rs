@@ -181,6 +181,7 @@ fn tell_workspace(ctx: &Ctx, w: &Write, workspace: &Doc, now: f64) -> AppResult<
                 let place = Place {
                     project_id: Some(str_of(project, "_id").to_owned()),
                     folder_id: s.issue.get("folderId").and_then(Value::as_str).map(str::to_owned),
+                    ..Place::default()
                 };
                 if ac.can(&place, Feature::Issues, Level::View)? {
                     seen.push(s);

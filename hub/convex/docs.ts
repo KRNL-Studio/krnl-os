@@ -160,7 +160,7 @@ export async function createDoc(
   }
   const ac = access(ctx, me);
   // A child page goes wherever its parent is; only a top page is filed in a folder of its own.
-  let folderId = a.parentId ? undefined : a.folderId;
+  let folderId = a.parentId ? undefined : a.folderId, parentRoot: string | undefined;
   if (folderId) {
     if (!a.projectId) fail('bad_request', 'Only things in a project go in its folders');
     await visibleFolder(ac, folderId, a.projectId);
@@ -182,9 +182,9 @@ export async function createDoc(
       ancestor = await ctx.db.get('docs', ancestor.parentId);
       if (!ancestor) fail('bad_request', 'Missing document ancestor');
     }
-    folderId = (await ac.docPlace(parent)).folderId;
+    ({ folderId, _id: parentRoot } = await ac.docPlace(parent));
   }
-  await assertCanAt(ctx, me, { projectId: a.projectId, folderId }, 'docs', 'edit', 'page');
+  await assertCanAt(ctx, me, { projectId: a.projectId, folderId, _id: parentRoot }, 'docs', 'edit', 'page');
   const now = Date.now();
   const id = await ctx.db.insert('docs', {
     workspaceId: me.workspaceId,

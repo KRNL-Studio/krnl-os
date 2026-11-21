@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id, TableNames } from './_generated/dataModel';
 import {
   access,
+  activeDeletion,
   assertCanAt,
   fail,
   isAdmin,
@@ -121,14 +122,18 @@ const FEATURE: Record<Exclude<Target['kind'], 'project'>, Feature> = {
 
 /** Where the thing is filed, for access. A page inherits its parent's folder, and a row its database's. */
 async function placeOf(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item): Promise<Place> {
-  if (t.kind === 'doc') return await access(ctx, me).docPlace(item.row as Doc<'docs'>);
+  if (t.kind === 'doc') {
+    const place = await access(ctx, me).docPlace(item.row as Doc<'docs'>);
+    return place._id === t.id ? { ...place, _id: undefined } : place;
+  }
   if (t.kind === 'row') {
     const database = await ctx.db.get('databases', (item.row as Doc<'databaseRows'>).databaseId);
     if (!database || database.archived) fail('not_found', 'No such row');
     return database;
   }
   if (t.kind === 'project') return { projectId: t.id };
-  return item.row as Place;
+  const { projectId, folderId } = item.row as Place;
+  return { projectId, folderId };
 }
 
 /** Whether `me` can see the thing at all. Something they cannot see is not there for them. */
@@ -152,14 +157,13 @@ async function sees(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item) {
 async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item) {
   const person = await deciderFor(ctx, me);
   const admin = isAdmin(person);
+  const log = await activeDeletion(ctx, t.id);
   if (t.kind === 'project') {
     const project = item.row as Doc<'projects'>;
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a project');
-    if (project.deletingAt) {
+    if (project.deletingAt || log) {
       // Asking again carries on a deletion whose next batch failed; one still going is left to finish.
-      const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
-      if (log && !log.finishedAt && !(await stalled(ctx, log.next)))
-        fail('bad_request', 'It is being deleted for good already');
+      if (log && !(await stalled(ctx, log.next))) fail('bad_request', 'It is being deleted for good already');
       return;
     }
     if (project.status !== 'archived') fail('bad_request', 'Archive the project first. Archiving can be undone.');
@@ -188,6 +192,7 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
     return;
   }
   await assertCanAt(ctx, me, await placeOf(ctx, me, t, item), FEATURE[t.kind], 'edit', t.kind);
+  if (log && !(await stalled(ctx, log.next))) fail('bad_request', 'It is being deleted for good already');
   if (t.kind === 'channel') {
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a channel');
     if ((item.row as Doc<'channels'>).name === 'general') fail('bad_request', 'Every room keeps its general channel');
@@ -288,7 +293,7 @@ export const whatGoes = query({
     const settle =
       project && isAdmin(await deciderFor(ctx, me))
         ? {
-            deleting: project.deletingAt !== undefined,
+            deleting: project.deletingAt !== undefined || !!(await activeDeletion(ctx, project._id)),
             links: linksOf(project).map((l) => ({
               productId: l.productId,
               name: l.name ?? null,
@@ -368,13 +373,14 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
 
 /** Starts the purge of something `me` may delete, within `budget` when one call deletes several. */
 async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, item: Item, budget?: { left: number }) {
+  const log = await activeDeletion(ctx, t.id);
   if (t.kind === 'project') {
     // A project can take more than one call to go. Until it has, it is closed to everyone (lib/access.ts) and nothing
     // restores it or moves into it. Asked again after a batch failed, it carries on from its log.
     const project = item.row as Doc<'projects'>;
     // Unlinking a product does not stop a change GitHub sent it a moment before, and it must not reach what changed?
     // once the project is going. Its links are gone by now, so nothing new starts.
-    const until = !project.deletingAt && (await sending(ctx, project._id));
+    const until = !project.deletingAt && !log && (await sending(ctx, project._id));
     const left = until ? until - Date.now() : 0;
     if (left > 0) {
       const minutes = Math.ceil(left / 60_000);
@@ -383,8 +389,7 @@ async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, it
         `A change from GitHub may still be on its way to what changed?. Try again in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}.`,
       );
     }
-    const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
-    const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined, budget });
+    const progress = await purge(ctx, t, { by: me._id, deletionId: log?._id, budget });
     if (!progress.done)
       await ctx.db.patch('projects', t.id, {
         deletingAt: project.deletingAt ?? Date.now(),
@@ -393,9 +398,9 @@ async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, it
     return { done: progress.done };
   }
   // Its parent counts one fewer, and its sub-issues stay as issues of their own.
-  if (t.kind === 'issue') await leaveFamily(ctx, item.row as Doc<'issues'>, me._id, 'deleted for good');
+  if (t.kind === 'issue' && !log) await leaveFamily(ctx, item.row as Doc<'issues'>, me._id, 'deleted for good');
   if (t.kind === 'row') return await deleteRow(ctx, me, item.row as Doc<'databaseRows'>, budget);
-  const done = await purge(ctx, t, { by: me._id, budget });
+  const done = await purge(ctx, t, { by: me._id, deletionId: log?._id, budget });
   return { done: done.done };
 }
 

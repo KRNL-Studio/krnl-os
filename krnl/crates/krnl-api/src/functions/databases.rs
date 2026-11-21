@@ -44,8 +44,8 @@ use super::database_values::{
 use super::js::{js_len, js_number, js_slice, js_trim, to_iso_string, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for, visible_folder, Feature,
-    Level, Place,
+    access, active_deletion, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for,
+    visible_folder, Feature, Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 use crate::App;
@@ -126,6 +126,7 @@ fn place_of(database: &Value) -> Place {
     Place {
         project_id: database.get("projectId").and_then(Value::as_str).map(str::to_owned),
         folder_id: database.get("folderId").and_then(Value::as_str).map(str::to_owned),
+        row_id: database.get("_id").and_then(Value::as_str).map(str::to_owned),
     }
 }
 
@@ -287,7 +288,7 @@ pub(crate) fn create_for(ctx: &Ctx, w: &Write, me: &Doc, a: NewDatabase) -> AppR
         }
         visible_folder(&access(ctx, w, me), folder_id, a.project_id.as_deref())?;
     }
-    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Docs, Level::Edit, "database")?;
     let properties = a.properties.unwrap_or_else(|| json!([{ "id": "title", "name": "Name", "type": "title" }]));
     validate_properties(&properties, None)?;
@@ -495,7 +496,11 @@ fn row(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let (me, database) = signed(ctx, r, &database_id, Level::View)?;
     let found = r.get(Table::DatabaseRows, &row_id)?.map(Value::Object);
     let reply = match found {
-        Some(row) if field(&row, "databaseId") == database_id.as_str() && !truthy(row.get("archived")) => {
+        Some(row)
+            if field(&row, "databaseId") == database_id.as_str()
+                && !truthy(row.get("archived"))
+                && active_deletion(r, &row_id)?.is_none() =>
+        {
             let mut rows = compute_rows(r, Some((ctx, &me)), &database, &[row])?;
             relation_rows(ctx, r, &me, &database, &mut rows)?;
             rows.into_iter().next().unwrap_or(Value::Null)
@@ -711,7 +716,8 @@ pub(crate) fn update_for(
     let row = match row {
         Some(row)
             if field(&row, "databaseId") == database_id.as_str()
-                && !(truthy(row.get("archived")) && archived != Some(false)) =>
+                && !(truthy(row.get("archived")) && archived != Some(false))
+                && active_deletion(w, row_id)?.is_none() =>
         {
             row
         }

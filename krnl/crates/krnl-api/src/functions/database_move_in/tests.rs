@@ -587,7 +587,7 @@ fn kept_form(w: &World, id: &str, created: f64, db: &str, actor: &str) {
 
 /// A form an earlier import kept while the core had no table for it moves in: with its database when that
 /// is kept too, on its own when its database is here already. One whose database is neither here nor kept
-/// goes. TS: hub/convex/lib/purge.ts:388 (a form goes with its database)
+/// goes. TS: hub/convex/lib/purge.ts:390 (a form goes with its database)
 #[test]
 fn kept_forms_move_in_with_their_database_or_after_it() {
     let w = World::new("database-move-in-forms");

@@ -186,7 +186,7 @@ fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
 
 /// Forms an import kept while the core had no table for them, whose database is here already: they move in
 /// now, as they would have with it. One whose database is neither here nor kept has lost it (deleted for
-/// good since), and goes with it, as a purge of the database would have taken it (TS: hub/convex/lib/purge.ts:388).
+/// good since), and goes with it, as a purge of the database would have taken it (TS: hub/convex/lib/purge.ts:390).
 /// One whose database is kept moves in with that database instead. A form is taken for an orphan only when
 /// its own id and its database's are ids of those tables.
 fn kept_forms(w: &Write) -> AppResult<()> {
@@ -326,7 +326,7 @@ pub(super) fn insert_kept(w: &Write, table: Table, id: &str, created: f64, field
 
 /// Whether a row's page, when it names one, is here and is its own: the row's page, of its workspace.
 /// An earlier import did not ask a kept row's page to be in the file, and the core writes the page's
-/// title through the link. TS: hub/convex/lib/access.ts:577 (a row page's row must hold it)
+/// title through the link. TS: hub/convex/lib/access.ts:587 (a row page's row must hold it)
 fn holds_its_page(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
     let Some(page_id) = row.get("pageId").filter(|p| !p.is_null()) else { return Ok(true) };
     let Some(page) = page_id.as_str().map(|p| w.get(Table::Docs, p)).transpose()?.flatten() else { return Ok(false) };

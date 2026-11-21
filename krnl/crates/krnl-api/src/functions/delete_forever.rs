@@ -26,8 +26,8 @@ use super::purge::{census, purge_within, Census, Options, Root, RootKind, CENSUS
 use super::what_changed::links_of;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, decider_for, is_admin, require_member, seen_member, visible_project_ids, Decision, Feature,
-    Level, Place,
+    access, active_deletion, assert_can_at, decider_for, is_admin, require_member, seen_member, visible_project_ids,
+    Decision, Feature, Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -38,7 +38,7 @@ pub const FUNCTIONS: Functions = &[
     ("deleteForever:whatGoesMany", Run::Query(what_goes_many)),
 ];
 
-/// What can be deleted for good. TS: deleteForever.ts:36 target
+/// What can be deleted for good. TS: deleteForever.ts:37 target
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Target {
@@ -98,7 +98,7 @@ impl Target {
     }
 }
 
-/// The thing a target names, and the name a person types to confirm. TS: deleteForever.ts:57 Item
+/// The thing a target names, and the name a person types to confirm. TS: deleteForever.ts:58 Item
 pub(crate) struct Item {
     row: Doc,
     name: String,
@@ -113,7 +113,7 @@ fn id_of(d: &Doc) -> &str {
     str_of(d, "_id")
 }
 
-/// None when it is gone. TS: deleteForever.ts:60 itemOf
+/// None when it is gone. TS: deleteForever.ts:61 itemOf
 pub(crate) fn item_of(r: &Read, t: &Target) -> AppResult<Option<Item>> {
     let item = |row: Doc, name: String| Item { workspace_id: str_of(&row, "workspaceId").to_owned(), name, row };
     Ok(match t {
@@ -172,7 +172,7 @@ pub(crate) fn item_of(r: &Read, t: &Target) -> AppResult<Option<Item>> {
     })
 }
 
-/// TS: deleteForever.ts:113 FEATURE. A project's rule asks no feature: it is never read for one.
+/// TS: deleteForever.ts:114 FEATURE. A project's rule asks no feature: it is never read for one.
 fn feature(t: &Target) -> Feature {
     match t {
         Target::Doc(_) | Target::Database(_) | Target::Row(_) => Feature::Docs,
@@ -183,9 +183,9 @@ fn feature(t: &Target) -> Feature {
 }
 
 /// Where the thing is filed, for access. A page inherits its parent's folder, and a row its database's.
-/// TS: deleteForever.ts:123 placeOf
+/// TS: deleteForever.ts:124 placeOf
 fn place_of(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<Place> {
-    match t {
+    let mut place = match t {
         Target::Doc(_) => access(ctx, r, me).doc_place(&item.row, None),
         Target::Row(_) => match r.get(Table::Databases, str_of(&item.row, "databaseId"))? {
             Some(database) if !truthy(database.get("archived")) => Ok(Place::of(&database)),
@@ -193,11 +193,15 @@ fn place_of(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
         },
         Target::Project(id) => Ok(Place::project(Some(id))),
         _ => Ok(Place::of(&item.row)),
+    }?;
+    if place.row_id.as_deref() == Some(t.id()) {
+        place.row_id = None;
     }
+    Ok(place)
 }
 
 /// Whether `me` can see the thing at all. Something they cannot see is not there for them.
-/// TS: deleteForever.ts:135 sees
+/// TS: deleteForever.ts:140 sees
 fn sees(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<bool> {
     if let Target::Project(id) = t {
         return Ok(visible_project_ids(ctx, r, me)?.has(id));
@@ -227,26 +231,23 @@ fn leased(project: &Doc, field: &str) -> bool {
     project.get(field).and_then(|l| l.get("until")).and_then(Value::as_f64).is_some_and(|until| until > now_ms())
 }
 
-/// Refuses unless `me` may delete this for good. TS: deleteForever.ts:152 rightTo
+/// Refuses unless `me` may delete this for good. TS: deleteForever.ts:157 rightTo
 /// - Docs, databases, boards and issues: whoever made it, or an owner or admin, with edit access where it is.
 /// - Channels: owners and admins. Every room keeps its general channel.
 /// - Projects: owners and admins, once the project is archived and nothing in what changed? is linked to it.
 fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<()> {
     let person = decider_for(ctx, r, me, Decision::Delete)?;
     let admin = is_admin(&person);
+    let log = active_deletion(r, t.id())?;
     if let Target::Project(_) = t {
         let project = &item.row;
         if !admin {
             return Err(fail("forbidden", "Only an owner or admin can delete a project"));
         }
-        if truthy(project.get("deletingAt")) {
+        if truthy(project.get("deletingAt")) || log.is_some() {
             // Asking again carries on a deletion whose next batch failed; one still going is left to finish.
-            let log = match project.get("deletionId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-                Some(id) => r.get(Table::Deletions, id)?,
-                None => None,
-            };
             if let Some(log) = log {
-                if !truthy(log.get("finishedAt")) && !stalled(r, log.get("next"))? {
+                if !stalled(r, log.get("next"))? {
                     return Err(fail("bad_request", "It is being deleted for good already"));
                 }
             }
@@ -298,6 +299,11 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
     }
     let place = place_of(ctx, r, me, t, item)?;
     assert_can_at(ctx, r, me, &place, feature(t), Level::Edit, t.kind())?;
+    if let Some(log) = log {
+        if !stalled(r, log.get("next"))? {
+            return Err(fail("bad_request", "It is being deleted for good already"));
+        }
+    }
     if let Target::Channel(_) = t {
         if !admin {
             return Err(fail("forbidden", "Only an owner or admin can delete a channel"));
@@ -333,7 +339,7 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
 
 /// How a table's rows are named in "what goes": today's words, by table name, in their order, the tables the core
 /// does not have yet included, so a table that lands is named without an edit here. A table with no words is
-/// counted as other records. TS: deleteForever.ts:212 WORDS (its tests read that list and compare).
+/// counted as other records. TS: deleteForever.ts:217 WORDS (its tests read that list and compare).
 pub(crate) const WORDS: &[(&str, &str, &str)] = &[
     ("docs", "page", "pages"),
     ("docRevisions", "revision", "revisions"),
@@ -364,7 +370,7 @@ fn words(table: &str) -> Option<(&'static str, &'static str)> {
     WORDS.iter().find(|(name, ..)| *name == table).map(|&(_, one, many)| (one, many))
 }
 
-/// What stays, said plainly. TS: deleteForever.ts:261 STAYS
+/// What stays, said plainly. TS: deleteForever.ts:266 STAYS
 fn stays(t: &Target) -> Vec<&'static str> {
     match t {
         Target::Issue(_) => vec!["Chat messages about it stay in their channels."],
@@ -393,7 +399,7 @@ struct WhatGoesArgs {
 }
 
 /// What deleting this for good would take, for the confirm dialog. Null when it is gone or out of reach.
-/// TS: deleteForever.ts:270 whatGoes
+/// TS: deleteForever.ts:275 whatGoes
 fn what_goes(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let WhatGoesArgs { target: t } = args(a)?;
     t.check_id("target.id")?;
@@ -425,7 +431,8 @@ fn what_goes(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                     out
                 })
                 .collect();
-            Some(json!({ "deleting": item.row.contains_key("deletingAt"), "links": links }))
+            let deleting = item.row.contains_key("deletingAt") || active_deletion(r, id_of(&item.row))?.is_some();
+            Some(json!({ "deleting": deleting, "links": links }))
         }
         _ => None,
     };
@@ -452,7 +459,7 @@ fn what_goes(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// What deleting `t` takes, read as the purge walks. A row's sub-items go with it, as pages beneath a page
-/// do. TS: deleteForever.ts:329 countFor
+/// do. TS: deleteForever.ts:334 countFor
 fn count_for(r: &Read, t: &Target, limit: i64) -> AppResult<Census> {
     let mut counted = census(r, &t.root(), limit)?;
     if let Target::Row(id) = t {
@@ -466,7 +473,7 @@ fn count_for(r: &Read, t: &Target, limit: i64) -> AppResult<Census> {
 }
 
 /// Counts by table, largest first, in words. A table with no words of its own is counted as other records.
-/// TS: deleteForever.ts:340 inWords
+/// TS: deleteForever.ts:345 inWords
 fn in_words(rows: &[(&str, i64)]) -> Vec<Value> {
     let mut other = 0;
     let mut goes: Vec<(i64, &str)> = Vec::new();
@@ -486,7 +493,7 @@ fn in_words(rows: &[(&str, i64)]) -> Vec<Value> {
     out
 }
 
-/// The thing, once `me` can see it and may delete it for good. TS: deleteForever.ts:354 allowed
+/// The thing, once `me` can see it and may delete it for good. TS: deleteForever.ts:359 allowed
 fn allowed(ctx: &Ctx, r: &Read, me: &Doc, t: &Target) -> AppResult<Item> {
     let item = match item_of(r, t)? {
         Some(item) if item.workspace_id == str_of(me, "workspaceId") && sees(ctx, r, me, t, &item)? => item,
@@ -497,7 +504,7 @@ fn allowed(ctx: &Ctx, r: &Read, me: &Doc, t: &Target) -> AppResult<Item> {
 }
 
 /// Shared by the app and the agent API: checks the rule and the typed name, then starts the purge. True
-/// when it has all gone in this call; the rest carries on in the background. TS: deleteForever.ts:363
+/// when it has all gone in this call; the rest carries on in the background. TS: deleteForever.ts:368
 /// deleteForeverFor
 pub(crate) fn delete_forever_for(ctx: &Ctx, w: &Write, me: &Doc, t: &Target, confirm: &str) -> AppResult<bool> {
     let item = allowed(ctx, w, me, t)?;
@@ -508,7 +515,7 @@ pub(crate) fn delete_forever_for(ctx: &Ctx, w: &Write, me: &Doc, t: &Target, con
 }
 
 /// Starts the purge of something `me` may delete, within `budget` when one call deletes several.
-/// TS: deleteForever.ts:370 deleteAllowed
+/// TS: deleteForever.ts:375 deleteAllowed
 fn delete_allowed(
     ctx: &Ctx,
     w: &Write,
@@ -517,14 +524,19 @@ fn delete_allowed(
     item: &Item,
     budget: Option<&mut i64>,
 ) -> AppResult<bool> {
-    let by = || Options { by: Some(id_of(me).to_owned()), deletion_id: None };
+    let log = active_deletion(w, t.id())?;
+    let options = Options { by: Some(id_of(me).to_owned()), deletion_id: log.as_ref().map(|l| id_of(l).to_owned()) };
     if let Target::Project(project_id) = t {
         // A project can take more than one call to go. Until it has, it is closed to everyone (access) and
         // nothing restores it or moves into it. Asked again after a batch failed, it carries on from its log.
         let project = &item.row;
         // Unlinking a product does not stop a change GitHub sent it a moment before, and it must not reach
         // what changed? once the project is going. Its links are gone by now, so nothing new starts.
-        let until = if truthy(project.get("deletingAt")) { None } else { super::github_store::sending(w, project_id)? };
+        let until = if truthy(project.get("deletingAt")) || log.is_some() {
+            None
+        } else {
+            super::github_store::sending(w, project_id)?
+        };
         let left = until.map_or(0.0, |until| until - now_ms());
         if left > 0.0 {
             let minutes = (left / 60_000.0).ceil();
@@ -535,12 +547,7 @@ fn delete_allowed(
                 format!("A change from GitHub may still be on its way to what changed?. Try again in {minutes}."),
             ));
         }
-        let log = match project.get("deletionId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-            Some(id) => w.get(Table::Deletions, id)?,
-            None => None,
-        };
-        let deletion_id = log.filter(|l| !truthy(l.get("finishedAt"))).map(|l| id_of(&l).to_owned());
-        let progress = purge_within(w, &t.root(), Options { deletion_id, ..by() }, budget)?;
+        let progress = purge_within(w, &t.root(), options, budget)?;
         if !progress.done {
             let deleting_at = project.get("deletingAt").filter(|v| !v.is_null()).cloned();
             w.patch(
@@ -555,18 +562,18 @@ fn delete_allowed(
         return Ok(progress.done);
     }
     // Its parent counts one fewer, and its sub-issues stay as issues of their own.
-    if let Target::Issue(_) = t {
+    if matches!(t, Target::Issue(_)) && log.is_none() {
         leave_family(w, &item.row, id_of(me), "deleted for good")?;
     }
     if let Target::Row(_) = t {
         return delete_row(ctx, w, me, &item.row, budget);
     }
-    Ok(purge_within(w, &t.root(), by(), budget)?.done)
+    Ok(purge_within(w, &t.root(), options, budget)?.done)
 }
 
 /// A row goes with its sub-items. Each is archived first, as Archive does it, so other rows' relations to it
 /// are taken out and the database counts one fewer; then the deepest go first, each a purge of its own.
-/// TS: deleteForever.ts:406 deleteRow
+/// TS: deleteForever.ts:411 deleteRow
 fn delete_row(ctx: &Ctx, w: &Write, me: &Doc, row: &Doc, mut budget: Option<&mut i64>) -> AppResult<bool> {
     let database_id = str_of(row, "databaseId");
     let database =
@@ -603,7 +610,7 @@ struct RemoveArgs {
 }
 
 /// Deletes a doc, database, database row, board, channel, issue or archived project for good, with
-/// everything in it. TS: deleteForever.ts:423 remove
+/// everything in it. TS: deleteForever.ts:428 remove
 fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RemoveArgs { target: t, confirm } = args(a)?;
     t.check_id("target.id")?;
@@ -629,7 +636,7 @@ fn by_id(targets: Vec<Target>) -> Vec<Target> {
 /// Deletes several things for good at once (KOB-146), each by its own rule; one that may not go is skipped,
 /// saying why, and the rest still go. The person types how many, not each name. They share one call's worth
 /// of deleting, and what does not fit carries on in the background. Something that went with another of
-/// them, a page beneath a page, counts as gone. TS: deleteForever.ts:439 removeManyFor
+/// them, a page beneath a page, counts as gone. TS: deleteForever.ts:444 removeManyFor
 pub(crate) fn remove_many_for(ctx: &Ctx, w: &Write, me: &Doc, targets: Vec<Target>, confirm: &str) -> AppResult<Value> {
     decider_for(ctx, w, me, Decision::Delete)?;
     let targets = by_id(targets);
@@ -672,7 +679,7 @@ struct RemoveManyArgs {
     confirm: String,
 }
 
-/// TS: deleteForever.ts:457 removeMany
+/// TS: deleteForever.ts:462 removeMany
 fn remove_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RemoveManyArgs { workspace_id, targets, confirm } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -692,7 +699,7 @@ struct WhatGoesManyArgs {
 
 /// What deleting several for good would take, for the confirm dialog: each one's name and, when it may not
 /// go, why; then what goes with those that may, counted together up to CENSUS_ROWS. Something gone or out of
-/// sight is left out. TS: deleteForever.ts:466 whatGoesMany
+/// sight is left out. TS: deleteForever.ts:471 whatGoesMany
 fn what_goes_many(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let WhatGoesManyArgs { workspace_id, targets } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;

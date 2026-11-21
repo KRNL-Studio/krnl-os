@@ -142,7 +142,7 @@ fn picking_repositories_and_importing_their_open_issues() {
     );
 }
 
-// TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1446.
+// TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1458.
 #[test]
 fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
     let g = G::new("github-split-import");
@@ -184,7 +184,7 @@ fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
     }
 }
 
-// TS: hub/convex/github.ts:797-805 and hub/server/engine/runtime.ts:1446.
+// TS: hub/convex/github.ts:797-805 and hub/server/engine/runtime.ts:1458.
 #[test]
 fn an_issue_label_cut_through_an_emoji_rolls_back_only_its_import_page() {
     let g = G::new("github-split-import-label");

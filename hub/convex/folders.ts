@@ -20,7 +20,7 @@ import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
 import {
-  access,
+  access, activeDeletion,
   audienceChanges,
   audienceOf,
   currentMembers,
@@ -337,7 +337,7 @@ async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
 /** File a channel, issue, doc or board in a folder of its project, or with none take it out. */
 export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemKind, id: string, folderId: Id<'folders'> | undefined) {
   const item = await itemOf(ctx, kind, id);
-  if (!item || item.workspaceId !== me.workspaceId) fail('not_found', `No such ${kind}`);
+  if (!item || item.workspaceId !== me.workspaceId || await activeDeletion(ctx, item._id)) fail('not_found', `No such ${kind}`);
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
   if (kind === 'doc' && ((item as Doc<'docs'>).databaseRowId || (item as Doc<'docs'>).databaseTemplateId)) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');

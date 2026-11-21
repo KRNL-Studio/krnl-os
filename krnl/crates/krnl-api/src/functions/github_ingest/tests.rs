@@ -336,7 +336,7 @@ fn commits_link_once_and_checks_report_on_pull_requests() {
     assert_eq!(checks(), None);
 }
 
-// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1446. The write fails if slice splits a pair.
+// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1458. The write fails if slice splits a pair.
 #[test]
 fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
     let g = world("ingest-split-commit-title");
@@ -360,7 +360,7 @@ fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
     assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1);
 }
 
-// TS: hub/convex/lib/github.ts:257,269-270,303-308,346-349 and hub/server/engine/runtime.ts:1446,1469.
+// TS: hub/convex/lib/github.ts:257,269-270,303-308,346-349 and hub/server/engine/runtime.ts:1458,1481.
 #[test]
 fn split_webhook_fields_roll_back_delivery_and_repository_writes() {
     for (event, pointer, limit) in [

@@ -429,7 +429,7 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
             if !had.insert(issue_id.to_owned()) {
                 continue;
             }
-            // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1446. A split surrogate fails the jsonb insert.
+            // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1458. A split surrogate fails the jsonb insert.
             let first_line = c.message.as_str().split('\n').next().unwrap_or_default();
             let title = WebhookText::slice(first_line, 300);
             let mut link = fields(json!({

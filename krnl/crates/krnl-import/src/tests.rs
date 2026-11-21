@@ -1593,7 +1593,7 @@ fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_boa
 }
 
 /// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
-/// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
+/// TS: hub/convex/lib/purge.ts:69-73) is carried, and no other is, besides the people and stored files the
 /// export's header adds (export.mts:230) and scheduled jobs, which are kept aside. A table ported without
 /// its line in `carried` made every export holding one fail to import (issueMoves, docMedia, boards).
 #[test]
@@ -1857,7 +1857,7 @@ fn a_form_moves_in_only_with_an_actor_of_its_own() {
     assert_eq!(stored["actorId"], json!(own));
 }
 
-// TS: purge.ts:505-509 leftOut: registrations have no workspace/person parent. Recognising the
+// TS: purge.ts:507-511 leftOut: registrations have no workspace/person parent. Recognising the
 // native table must reject new exported registrations without promoting or deleting old opaque rows.
 #[test]
 fn mcp_clients_are_excluded_and_existing_opaque_registrations_stay_inert() {

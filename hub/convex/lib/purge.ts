@@ -3,7 +3,9 @@ import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
+import { activeDeletion } from './access';
 import { claimsOf } from './media';
+import { stalled } from './moves';
 import { takeVisible } from './scan';
 import { isDeleted } from './threads';
 
@@ -872,10 +874,12 @@ export async function purge(
     budget?: { left: number };
   } = {},
 ): Promise<PurgeProgress> {
-  let log = options.deletionId ? await ctx.db.get('deletions', options.deletionId) : null;
+  let log = options.deletionId ? await ctx.db.get('deletions', options.deletionId) : await activeDeletion(ctx, root.id);
   // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
   if (options.deletionId && !log)
     return { deletionId: options.deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
+  if (!options.deletionId && log && !(await stalled(ctx, log.next)))
+    return { deletionId: log._id, done: false, removed: { rows: 0, files: 0, bytes: 0 } };
   if (!log) {
     const why = await refusalFor(ctx, root);
     if (why) throw new ConvexError({ code: 'conflict', message: why });

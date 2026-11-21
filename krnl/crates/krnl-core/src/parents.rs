@@ -1,5 +1,5 @@
 //! The fields that link a row of a table to its parent, with the parent's table, by today's table names:
-//! the hosted app's cascade map (TS: hub/convex/lib/purge.ts:106 `cascade`, each table's `parents`) for the
+//! the hosted app's cascade map (TS: hub/convex/lib/purge.ts:108 `cascade`, each table's `parents`) for the
 //! tables a workspace export carries, besides a row's workspace and its person, which are checked on their
 //! own. krnl-import checks an imported row's parents by it, and krnl-api's purge takes the rows krnl-import
 //! kept aside with their parent by it: one copy for both.

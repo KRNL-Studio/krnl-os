@@ -751,3 +751,37 @@ test('a project deletion whose next batch failed carries on when asked again, an
   await settle();
   expect(await gone('projects', vale)).toBe(true);
 }, 120_000);
+
+test.each(['doc', 'database'] as const)('an unfinished %s purge blocks use and another delete, then resumes the same log', async (kind) => {
+  const { owner, ws, vale } = await world();
+  const name = 'Going away';
+  const target = kind === 'doc'
+    ? { kind, id: await owner.mutation(api.docs.create, { workspaceId: ws, projectId: vale, title: name }) }
+    : { kind, id: await owner.mutation(api.databases.create, { workspaceId: ws, projectId: vale, name }) };
+  const child = target.kind === 'doc'
+    ? await owner.mutation(api.docs.create, { workspaceId: ws, projectId: vale, parentId: target.id, title: 'Child' })
+    : undefined;
+  const request = { target, confirm: name };
+  const { deletionId, next } = await owner.run(async (ctx) => {
+    const deletionId = await ctx.db.insert('deletions', {
+      kind, rootId: target.id, workspaceId: ws, startedAt: Date.now(), rows: 7, files: 0, bytes: 0,
+    });
+    const next = await ctx.scheduler.runAfter(60_000, internal.deletions.step, { deletionId });
+    await ctx.db.patch('deletions', deletionId, { next });
+    await expect(ctx.runMutation(api.deleteForever.remove, request)).rejects.toThrow(/being deleted for good already/);
+    if (target.kind === 'doc') {
+      expect(await ctx.runQuery(api.docs.get, { docId: target.id })).toBeNull();
+      expect(await ctx.runQuery(api.docs.get, { docId: child! })).toBeNull();
+      await expect(ctx.runMutation(api.docs.create, { workspaceId: ws, projectId: vale, parentId: child!, title: 'Late' }))
+        .rejects.toThrow(/No such page/);
+    } else {
+      await expect(ctx.runQuery(api.databases.open, { databaseId: target.id })).rejects.toThrow(/No such database/);
+      await expect(ctx.runMutation(api.databases.rowsAdd, { databaseId: target.id, rows: [{ title: 'Late' }] }))
+        .rejects.toThrow(/No such database/);
+    }
+    return { deletionId, next };
+  });
+  await owner.run((ctx) => ctx.scheduler.cancel(next));
+  expect(await owner.mutation(api.deleteForever.remove, request)).toEqual({ done: true });
+  expect(await owner.run((ctx) => ctx.db.get('deletions', deletionId))).toMatchObject({ finishedAt: expect.any(Number) });
+});
