@@ -352,12 +352,12 @@ test.each(['remove', 'merge'] as const)('%s fails queued runs an agent asked for
   expect(await runOf(asked.run)).toMatchObject({ status: 'failed', tail: askerLeft });
 });
 
-test('claim fails a still-queued run when its asker is gone', async () => {
+test('claim treats a still-queued run as missing when its asker is gone', async () => {
   const { t, ids, as, runOf, runner } = await world();
   const left = await as('codex@mac').call('summon', { to: 'claude-code@mac', prompt: 'tidy up' });
   await t.run((ctx) => ctx.db.patch('members', ids.codex, { removed: true }));
-  expect(await runner.call('run_claim', { id: left.run, device: 'mac', runner: 'r1', hold: true, levels: true })).toEqual({ won: false, status: 'failed' });
-  expect(await runOf(left.run)).toMatchObject({ status: 'failed', tail: askerLeft });
+  await expect(runner.call('run_claim', { id: left.run, device: 'mac', runner: 'r1', hold: true, levels: true })).rejects.toThrow('No such run');
+  expect(await runOf(left.run)).toMatchObject({ status: 'queued' });
 });
 
 test('a chat hand-off inherits the issue and legacy children still require access to the parent', async () => {
@@ -415,4 +415,41 @@ test('a hand-off to another project still requires access to the original projec
   const polled = await as('gemini@mac').call('runner_poll', { device: 'mac', agents: ['cursor@mac'], sealed: true, levels: true });
   expect(polled.runs.map((r: { id: string }) => r.id)).not.toContain(id);
   expect((await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run._id === id)?.run.status).toBe('failed');
+});
+
+test('a lost claim stays held when its requesting agent leaves before the retry', async () => {
+  const w = await world();
+  const { owner, runner, runOf } = w;
+  const sams = await samsDevice(w);
+  await owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [w.ids.sam], dailyLimit: 5, overrides: [] } });
+  const asked = await w.http(sams.key, 'summon', { to: 'cursor@mac', prompt: 'Review the log' }, 'codex@sam');
+  const id = asked.result.run;
+  const args = { id, device: 'mac', runner: 'r1', nonce: 'lost-claim', hold: true, levels: true };
+  expect(await runner.call('run_claim', args)).toMatchObject({ won: true, release: expect.any(String) });
+  const before = await runOf(id);
+  await owner.mutation(api.members.remove, { memberId: sams.agentId });
+  await expect(runner.call('run_claim', args)).rejects.toThrow('No such run');
+  expect(await runOf(id)).toMatchObject({ status: 'running', unstarted: true, heldOn: w.keyId, tokenHash: before.tokenHash, releaseHash: before.releaseHash });
+});
+
+test('removing a device owner ends queued requests from agents that moved onto that device', async () => {
+  const w = await world();
+  const sams = await samsDevice(w);
+  const named = await w.owner.mutation(api.agents.createAgent, { workspaceId: w.ws, name: 'Delegate', hostId: w.ids.claude });
+  await w.owner.mutation(api.members.setAccess, { memberId: named, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  const delegated = await w.as('Delegate').call('summon', { to: 'cursor@mac', prompt: 'Review the log' });
+  expect(await w.runOf(delegated.run)).toMatchObject({ requestedBy: named, requesterOwnerId: w.ids.rohit, status: 'queued' });
+  await w.owner.mutation(api.agents.updateAgent, { memberId: named, hostId: sams.agentId });
+  await w.owner.mutation(api.members.remove, { memberId: w.ids.sam });
+  expect(await w.runOf(delegated.run)).toMatchObject({ status: 'failed', tail: askerLeft });
+});
+
+test('issue-less work with a missing starter is withheld from the watch and retired by poll', async () => {
+  const w = await world();
+  const { t, ids, as, runner, runOf } = w;
+  const left = await as('codex@mac').call('summon', { to: 'claude-code@mac', prompt: 'Tidy up' });
+  await t.run((ctx) => ctx.db.patch('members', ids.codex, { removed: true }));
+  expect((await t.query(api.agentLive.runnerWatch, { token: w.key, agent: 'claude-code@mac', device: 'mac' })).queued).toEqual([]);
+  expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac'], sealed: true, levels: true })).runs).toEqual([]);
+  expect(await runOf(left.run)).toMatchObject({ status: 'failed', tail: askerLeft });
 });

@@ -13,7 +13,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runLineage, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
-import { CHAT_NO_FILES, deviceFor, movedRunRefusal, refuseMovedRun, runLevelOf } from './lib/runPolicy';
+import { CHAT_NO_FILES, deviceFor, movedRunRefusal, refuseMovedRun, runLevelOf, startersLive } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -2880,6 +2880,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           async (r) => {
             // Read once per poll (and only when something is queued), however many runs are checked.
             const folders = await foldersOf(ctx, me.workspaceId);
+            if (!(await startersLive(ctx, r))) {
+              await failQueued(ctx, r, ASKER_LEFT);
+              return false;
+            }
             if (!(await stillVisible(ctx, r, agent, folders))) {
               await withhold(ctx, r, agent);
               return false;
@@ -2937,11 +2941,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     const folders = await foldersOf(ctx, run.workspaceId);
     // Poll retires refused runs. A direct claim reveals neither their IDs nor their state.
-    if (!(await stillVisible(ctx, run, agent, folders)) || await movedRunRefusal(ctx, key, run) || !(await fitsDevice(ctx, key, folders, run)))
+    if (!(await startersLive(ctx, run)) || !(await stillVisible(ctx, run, agent, folders)) || await movedRunRefusal(ctx, key, run) || !(await fitsDevice(ctx, key, folders, run)))
       fail('not_found', 'No such run');
     // A runner whose answer to a claim was lost asks again with the same nonce. This device already won the run with
     // it, so the same win comes back with a fresh token (and release secret). The lost ones were never handed out, and
-    // the new ones replace the old, which stop working at once. The source and device have already been checked.
+    // the new ones replace the old, which stop working at once. A departed starter leaves the original hold in place.
     // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
     const nonce = str(a, 'nonce', 200);
     const nonceHash = nonce ? await sha256(nonce) : undefined;
@@ -2955,8 +2959,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return { won: false, status: 'cancelled' };
     }
     const expired = run.expiresAt <= Date.now();
-    if (expired || (await Promise.all(startersOf(run).map((id) => ctx.db.get('members', id)))).some((p) => !p || p.removed)) {
-      await failQueued(ctx, run, expired ? EXPIRED : ASKER_LEFT);
+    if (expired) {
+      await failQueued(ctx, run, EXPIRED);
       return { won: false, status: 'failed' };
     }
     // A session that no longer fits is dropped, and the run is offered again to start fresh.

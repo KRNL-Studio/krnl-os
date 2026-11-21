@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { notify } from './notify';
+import { startersOf } from './access';
 
 type Ctx = MutationCtx | QueryCtx;
 export const DAY = 86_400_000;
@@ -140,4 +141,13 @@ export async function notifyRefusal(ctx: MutationCtx, key: Doc<'apiKeys'>, owner
   if (row) await ctx.db.patch('runRefusals', row._id, { notifiedAt: now });
   else await ctx.db.insert('runRefusals', { workspaceId: key.workspaceId, deviceKeyId: key._id, starterId: starter._id, notifiedAt: now });
   await notify(ctx, owner._id, { workspaceId: key.workspaceId, kind: 'run', actorId: starter._id, title: `${starter.name} could not start a run on ${key.label}`, preview: reason });
+}
+
+/** The asker and everyone they act for must still be in the workspace, including on issue-less runs. */
+export async function startersLive(ctx: Ctx, run: Doc<'runs'>) {
+  for (const id of startersOf(run)) {
+    const member = await ctx.db.get('members', id);
+    if (!member || member.removed || member.workspaceId !== run.workspaceId) return false;
+  }
+  return true;
 }

@@ -447,6 +447,17 @@ pub(crate) fn notify_refusal(
     notify(w, viewer, str_of(owner, "_id"), notice)
 }
 
+/// TS: hub/convex/lib/runPolicy.ts:147
+pub(crate) fn starters_live(r: &Read, run: &Doc) -> AppResult<bool> {
+    for id in crate::access::starters_of(run) {
+        let member = r.get(Table::Members, &id)?;
+        if member.is_none_or(|m| truthy(m.get("removed")) || m.get("workspaceId") != run.get("workspaceId")) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

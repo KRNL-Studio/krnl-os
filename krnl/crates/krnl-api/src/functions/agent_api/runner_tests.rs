@@ -884,17 +884,24 @@ fn removing_or_merging_an_agent_fails_its_queued_requests() {
     }
 }
 
-// TS: hub/convex/handoffs.test.ts:355
+// TS: hub/convex/handoffs.test.ts:355, :447
 #[test]
-fn claim_fails_a_still_queued_run_when_its_asker_is_gone() {
+fn issue_less_work_from_a_missing_starter_is_hidden_and_retired_by_poll() {
     let f = Sealed::new("runner-asker-gone");
     let queued = f.w.ok(&f.hash, CODEX, "summon", json!({ "to": RUNNER, "prompt": "tidy up" }));
     let left = queued["run"].as_str().unwrap();
     f.w.patch(Table::Members, &f.ids.codex, json!({ "removed": true }));
     let claim =
-        f.runner("run_claim", json!({ "id": left, "device": "mac", "runner": "r1", "hold": true, "levels": true }));
-    assert_eq!(claim["won"], false);
-    assert_eq!(claim["status"], "failed");
+        f.raw(&f.key, "run_claim", json!({ "id": left, "device": "mac", "hold": true, "levels": true }), Some(RUNNER));
+    assert!(matches!(claim, Err(AppError::App { code: "not_found", .. })));
+    assert_eq!(f.run_of(left)["status"], "queued");
+    assert_eq!(
+        f.w.ui("agentLive:runnerWatch", json!({ "device": "mac", "agent": RUNNER, "token": f.key }))["queued"],
+        json!([])
+    );
+    let offered =
+        f.runner("runner_poll", json!({ "device": "mac", "agents": [RUNNER], "sealed": true, "levels": true }));
+    assert_eq!(offered["runs"], json!([]));
     let failed = f.run_of(left);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
@@ -919,4 +926,51 @@ fn claim_of_a_run_that_became_hidden_returns_the_missing_run_response() {
     );
     assert_eq!(f.run_of(&run)["status"], "failed");
     assert!(matches!(claim(&run), Err(AppError::App { code: "not_found", message }) if message == "No such run"));
+}
+
+// TS: hub/convex/handoffs.test.ts:420
+#[test]
+fn a_lost_claim_stays_held_after_its_requesting_agent_leaves() {
+    let f = Sealed::new("lost-claim-asker-gone");
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Look around" }));
+    f.w.patch(Table::Runs, &run, json!({ "requestedBy": f.ids.codex }));
+    let claim = || {
+        f.raw(
+            &f.key,
+            "run_claim",
+            json!({ "id": run, "device": "mac", "nonce": "lost", "hold": true, "levels": true }),
+            Some(RUNNER),
+        )
+    };
+    assert_eq!(claim().unwrap()["won"], true);
+    let before = f.run_of(&run);
+    f.w.ui("members:remove", json!({ "memberId": f.ids.codex }));
+    assert!(matches!(claim(), Err(AppError::App { code: "not_found", .. })));
+    let row = f.run_of(&run);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["unstarted"], true);
+    for field in ["heldOn", "tokenHash", "releaseHash"] {
+        assert_eq!(row[field], before[field]);
+    }
+}
+
+// TS: hub/convex/handoffs.test.ts:435
+#[test]
+fn removing_a_device_owner_ends_requests_from_agents_moved_onto_the_device() {
+    let f = Sealed::new("removed-device-owner-requests");
+    f.sams_device();
+    let source = f.w.member(&f.s, RUNNER);
+    let destination = f.w.member(&f.s, "codex@sam");
+    let named = f.w.ui("agents:createAgent", json!({ "workspaceId": f.s.ws, "name": "Delegate", "hostId": source }));
+    f.w.ui("members:setAccess", json!({ "memberId": named, "perms": crate::access::Perms::ALL_EDIT }));
+    let asked = f.w.ok(&f.hash, "Delegate", "summon", json!({ "to": SCOUT, "prompt": "Review the log" }));
+    let run = asked["run"].as_str().unwrap();
+    let queued = f.run_of(run);
+    assert_eq!(queued["requesterOwnerId"], f.ids.rohit);
+    assert_eq!(queued["requestedBy"], named);
+    f.w.ui("agents:updateAgent", json!({ "memberId": named, "hostId": destination }));
+    f.w.ui("members:remove", json!({ "memberId": f.ids.sam }));
+    let row = f.run_of(run);
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["tail"], "Not started: whoever asked for it left the workspace.");
 }

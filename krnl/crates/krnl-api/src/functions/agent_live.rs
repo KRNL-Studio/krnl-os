@@ -20,7 +20,7 @@ use super::agent_dispatch::sha256_hex;
 use super::args::{args, optional};
 use super::js::{js_number, js_slice, truthy};
 use super::live_sessions::by_cli_session;
-use super::run_policy::moved_run_refusal;
+use super::run_policy::{moved_run_refusal, starters_live};
 use super::session_route::may_push;
 use super::{now_ms, str_of};
 use super::{Functions, Run};
@@ -85,7 +85,8 @@ fn runner_work(ctx: &Ctx, r: &Read, key: &Doc, me: &Doc) -> Reply {
         let mut take = Take::new(&viewer, 20, 100);
         take.feed(walk, &|run| {
             let folders = folders_of(ctx, r, str_of(me, "workspaceId"))?;
-            Ok(still_visible(ctx, r, run, agent.get(), &folders)?
+            Ok(starters_live(r, run)?
+                && still_visible(ctx, r, run, agent.get(), &folders)?
                 && moved_run_refusal(r, key, run)?.is_none()
                 && fits_device(ctx, r, key, &folders, run)?)
         })?;

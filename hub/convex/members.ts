@@ -382,10 +382,7 @@ async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
       for (;;) {
         const agents = await keyAgents(ctx, key._id, workspaceId).take(200);
         if (!agents.length) break;
-        for (const agent of agents) {
-          await ctx.db.patch('members', agent._id, { removed: true });
-          await clearGrants(ctx, agent._id);
-        }
+        for (const agent of agents) await endMembership(ctx, agent);
       }
       await disconnectKey(ctx, key);
     }

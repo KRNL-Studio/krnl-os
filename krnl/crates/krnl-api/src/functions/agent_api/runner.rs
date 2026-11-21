@@ -20,7 +20,7 @@ use crate::functions::js::{js_number, js_slice, truthy};
 use crate::functions::keys::new_secret;
 use crate::functions::members::ASKER_LEFT;
 use crate::functions::notify::{notify, Notice};
-use crate::functions::run_policy::{moved_run_refusal, refuse_moved_run, run_level_of, RunLevel};
+use crate::functions::run_policy::{moved_run_refusal, refuse_moved_run, run_level_of, starters_live, RunLevel};
 use crate::functions::runs::{
     anyone, fail, fail_queued, finish, get, given, id, js_slice_end, present, prompt_for, text, EXPIRED,
     QUEUE_CHECK_MS, TAIL_MAX,
@@ -372,6 +372,10 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             let mut take = Take::new(&viewer, 20, 100);
             take.feed(query, &|run| {
                 let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
+                if !starters_live(w, run)? {
+                    fail_queued(ctx, w, run, ASKER_LEFT)?;
+                    return Ok(false);
+                }
                 if !still_visible(ctx, w, run, &agent, &folders)? {
                     withhold(ctx, w, run, &agent)?;
                     return Ok(false);
@@ -460,7 +464,8 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("runner has no device key")))?;
     let folders = folders_of(ctx, w, str_of(&run, "workspaceId"))?;
     // Poll retires refused runs. A direct claim reveals neither their IDs nor their state.
-    if !still_visible(ctx, w, &run, &agent, &folders)?
+    if !starters_live(w, &run)?
+        || !still_visible(ctx, w, &run, &agent, &folders)?
         || moved_run_refusal(w, &key, &run)?.is_some()
         || !fits_device(ctx, w, &key, &folders, &run)?
     {
@@ -489,17 +494,8 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
     }
     // TS: hub/convex/agentApi.ts:2961-2965
     let expired = run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at <= now_ms());
-    let mut why = expired.then_some(EXPIRED);
-    if !expired {
-        for starter in starters_of(&run) {
-            if w.get(Table::Members, &starter)?.is_none_or(|p| truthy(p.get("removed"))) {
-                why = Some(ASKER_LEFT);
-                break;
-            }
-        }
-    }
-    if let Some(why) = why {
-        fail_queued(ctx, w, &run, why)?;
+    if expired {
+        fail_queued(ctx, w, &run, EXPIRED)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
     if !resume_still_fits(w, &run, &key)? {

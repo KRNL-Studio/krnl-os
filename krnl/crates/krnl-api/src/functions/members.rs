@@ -730,8 +730,7 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
                     break;
                 }
                 for agent in &agents {
-                    w.patch(Table::Members, id(agent), fields(json!({ "removed": true })))?;
-                    clear_grants(w, id(agent))?;
+                    end_membership(ctx, w, agent)?;
                 }
             }
             disconnect_key(ctx, w, key)?;
