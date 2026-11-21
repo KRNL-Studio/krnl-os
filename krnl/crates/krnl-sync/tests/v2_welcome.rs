@@ -1,10 +1,5 @@
 mod common;
 
-#[path = "../src/profile/welcome_v2.rs"]
-mod welcome_v2;
-
-use krnl_sync::{invite, store};
-
 use common::{binding, obj, owner, token, user_of, Device};
 use krnl_core::sync_types::{ImportOrigin, TypedRowId, FORMAT};
 use krnl_core::{new_id, Table};
@@ -15,11 +10,11 @@ use krnl_identity::{
 use krnl_store::sign_in::{bind, Binding, Via};
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use krnl_sync::invite::InviteLink;
+use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeOnboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
 use krnl_sync::store::SyncDb;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use welcome_v2::{LocalWorkspace, Onboarding, WelcomeOnboarding, WelcomeV2};
 
 fn with_onboarding<T>(device: &Device, run: impl FnOnce(WelcomeOnboarding<'_>) -> T) -> T {
     let db = SyncDb::open(&device.dir.join("sync.db"), &device.device.sync_database_key()).unwrap();
