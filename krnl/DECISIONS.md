@@ -4,6 +4,27 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 profiles recover app receipts before announcing accepted heads
+
+Decided for KOB-445, KOB-447, KOB-450 and KOB-462. A source pins its signed workspace in the
+encrypted sync setting `workspace/2` before activating the signed baseline. Replica onboarding
+supplies the equivalent pin. Normal v2 networking requires the signed policy and complete baseline.
+A replica with a signed binding and a missing user row can receive catch-up. It serves shared data
+and accepts shared writes after the user row and local sign-in are active. A pinned v2 profile
+uses the v2 protocol. The app host owns baseline disclosure and serves snapshots only when the
+admitted audience can read every included row.
+
+A pull services control first, then keys, exact proofs and scoped data. The encrypted per-peer
+`pull-page/2` checkpoint retains the current route and schedules another inventory pass after
+progress. A send commits the captured transaction cursor and all signed envelopes in one
+sync-database transaction. Its shared row mutation carries each field's final committed operation.
+Intervening writes stay in the local audit journal. Receive retains the authenticated envelope
+and an `apply-intent/2` setting before the app-store transaction that commits the receipt and dirty
+rows. The profile repairs against current signed cuts and fork evidence before publishing accepted
+heads and tracked scopes. Restart uses the app receipt to publish the head or retract an interrupted
+apply that became ineligible. App projections and retry of lost publication use the store's durable
+dirty generations. Compaction remains disabled.
+
 ## 21 Nov 2026: v2 pulls resume only from receiver-confirmed staging
 
 Decided for KOB-462. The v2 open frame carries the receiver's exact partial history route or
