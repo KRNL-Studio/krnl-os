@@ -17,7 +17,7 @@ use super::boxes::{self, RunBox, KILL_GRACE};
 use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
 use super::plan::{plan, tail_of, Plan};
-use super::resume::{self, Attempt, SessionEnv};
+use super::resume::{self, SessionEnv};
 use super::tools::Level;
 use super::{ApiError, Claim, Config, Hub, Preset, Run};
 use crate::daemon::Daemon;
@@ -66,8 +66,7 @@ pub trait Launcher: Send + Sync {
         Some(Box::new(()))
     }
 
-    /// TS: shutdown's `stopping`, as the launcher sees it: a run whose conversation could not be
-    /// resumed is not started again.
+    /// TS: shutdown's `stopping`, as the launcher sees it before starting a run.
     fn stop(&self) {}
 }
 
@@ -155,7 +154,6 @@ struct LaunchTiming {
     tail: Duration,
     beat: Duration,
     left_grace: Duration,
-    resume_fail_ms: f64,
 }
 
 impl LaunchTiming {
@@ -166,7 +164,6 @@ impl LaunchTiming {
             tail: env("ATLAS_RUNNER_TAIL_MS", 15_000.0),
             beat: env("ATLAS_RUNNER_BEAT_MS", 4.0 * 60_000.0),
             left_grace: boxes::left_grace(),
-            resume_fail_ms: resume::resume_fail_ms(),
         }
     }
 }
@@ -205,7 +202,7 @@ impl PtyLauncher {
 
     /// TS: shutdown's stopping flag. The caller also stops the runner's poll loop.
     pub fn stop(&self) {
-        // Under the lock a fresh start is decided and registered under, so a shutdown that
+        // A start and its registration use the same lock, so a shutdown that
         // stops the runs going sees that one, or it does not start.
         let _active = lock(&self.inner.active);
         self.inner.stopping.store(true, Ordering::SeqCst);
@@ -215,7 +212,7 @@ impl PtyLauncher {
 impl Launcher for PtyLauncher {
     // TS: atlas-runner.mjs launch
     fn launch(&self, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
-        launch(self.inner.clone(), hub, run, claim, Attempt::default())
+        launch(self.inner.clone(), hub, run, claim)
     }
 
     fn work(&self) -> Option<Box<dyn Send>> {
@@ -260,7 +257,6 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Active for Entry {
     fn terminate(&self, why: Stop) {
-        // Runner keeps the first Started handle while a fresh retry replaces the active entry.
         let owner = self.owner.upgrade();
         let current = owner.as_ref().and_then(|owner| lock(&owner.active).get(&self.run.id).cloned());
         if let Some(entry) = current {
@@ -269,10 +265,7 @@ impl Active for Entry {
     }
 
     fn cwd(&self) -> Option<PathBuf> {
-        // A fresh retry may work elsewhere, and it is the run now.
-        let owner = self.owner.upgrade();
-        let current = owner.as_ref().and_then(|owner| lock(&owner.active).get(&self.run.id).cloned());
-        Some(current.map_or_else(|| self.cwd.clone(), |e| e.cwd.clone()))
+        Some(self.cwd.clone())
     }
 }
 
@@ -358,12 +351,12 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
 }
 
 // TS: atlas-runner.mjs launch
-fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attempt: Attempt) -> Launch {
+fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
     Box::pin(async move {
         let held = claim.release.as_ref().is_some_and(|s| !s.is_empty());
         let agent = hub.mine(run.runs_as()).unwrap_or("undefined");
         let level = if claim.level.as_deref() == Some("edit") { Level::Edit } else { Level::Chat };
-        let prepared = resume::session_for(&hub.cfg, &owner.home, &owner.env, agent, &run, &attempt, level).await?;
+        let prepared = resume::session_for(&hub.cfg, &owner.home, &owner.env, agent, &run, level).await?;
         let p = plan(&hub.cfg, &prepared.cmd, &run.prompt, &run.agent)?;
         let mut env = vec![
             ("ATLAS_AGENT".into(), run.agent.clone()),
@@ -383,7 +376,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         if let Some(path) = &stdin.0 {
             env.push(("KRNLD_RUN_STDIN".into(), path.to_string_lossy().into_owned()));
         }
-        let processes = boxes::box_for(&run, &wrapped, if attempt.fresh { "-fresh" } else { "" }, owner.scopes);
+        let processes = boxes::box_for(&run, &wrapped, owner.scopes);
         let kind = match prepared.session.preset {
             Some(Preset::Claude) => Kind::Claude,
             Some(Preset::Codex) => Kind::Codex,
@@ -421,9 +414,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         };
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
-        // No attempt is made once the runner has begun stopping, a first one included: the
-        // shutdown would miss it, and it would do the run's work after it was told to stop. The
-        // run is reported as a run stopped then is ("runner stopped").
+        // Once shutdown begins, refuse any run that has yet to start.
         if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");
         }
@@ -631,35 +622,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         .as_ref()
         .and_then(|e| e.signal_number.and_then(node_signal_name).or(e.signal.as_deref()))
         .unwrap_or("null");
-    let resumed = lock(&entry.session).resumed;
-    let killed = lock(&entry.state).killed;
-    let ring = lock(&entry.ring).clone();
-    if resumed
-        && killed.is_none()
-        && !owner.stopping.load(Ordering::SeqCst)
-        && code != Some(0)
-        && now_ms() - entry.started < owner.timing.resume_fail_ms
-        && resume::resume_failed(&hub, &entry.run, &ring).await
-        && (!entry.processes.alive().await || boxes::reap(&entry.processes, owner.timing.left_grace).await)
-    {
-        let reason = code.map_or_else(|| format!("killed by {signal}"), |c| format!("exit {c}"));
-        let why = format!("could not resume its conversation ({reason}); started a fresh one");
-        tracing::info!("run {} {why}", entry.run.id);
-        match launch(
-            owner.clone(),
-            hub.clone(),
-            entry.run.clone(),
-            claim.clone(),
-            Attempt { fresh: true, note: Some(why) },
-        )
-        .await
-        {
-            Ok(started) => started.ended.await,
-            Err(e) => hub.refused(&entry.run, &claim, &e).await,
-        }
-        finish(&owner, &entry).await;
-        return;
-    }
+    // TS: atlas-runner.mjs launch.end. A resumed command's exit ends the run.
     let (preset, mut id, resumed) = {
         let session = lock(&entry.session);
         (session.preset, session.id.clone(), session.resumed)

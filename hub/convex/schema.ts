@@ -1361,7 +1361,7 @@ export default defineSchema({
     // interactive session that has ended (KOB-15), whose folder the runner reads from the CLI's own files.
     resume: v.optional(v.object({ sessionId: v.string(), cwd: v.optional(v.string()), live: v.optional(v.id('liveSessions')) })),
     // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
-    // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
+    // can read this as `acted` on run_update.
     actedAt: v.optional(v.number()),
     // How far the run reaches on its device, fixed when it is claimed (lib/runPolicy.ts runLevelOf).
     level: v.optional(runLevel),

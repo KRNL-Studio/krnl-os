@@ -90,9 +90,9 @@
  * session (claude --resume, codex exec resume) in the directory it was made
  * in, when the session is still on this device. An interactive session that
  * has ended (`resume.live`, KOB-15) is found by its id: its folder comes from
- * the CLI's own file, and one still open here is never resumed. Otherwise, or when the resume
- * fails at once without the run doing anything in Atlas (the hub says, on
- * run_update), the run starts fresh, and says so in its output. A fresh
+ * the CLI's own file, and one still open here is never resumed. When the
+ * decision is made before starting the CLI, the run can instead start fresh.
+ * Once the CLI has started, its exit is final for this run. A fresh
  * Claude Code run is given its session id (--session-id); a fresh Codex run's
  * is read from the session file Codex wrote for exactly this run (its working
  * directory and prompt), made since it started, naming a session no older
@@ -516,15 +516,10 @@ async function resumeCwd(raw, level) {
 
 // ------------------------------------------------------------ agent sessions
 
-// A resumed run that fails this soon after it started, having done nothing in Atlas, is a resume that did
-// not take: it is started again, fresh (resumeFailed).
-const RESUME_FAIL_MS = Number(process.env.ATLAS_RUNNER_RESUME_FAIL_MS) || 30_000;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const CODEX_FILE = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 // rollout-YYYY-MM-DDThh-mm-ss-<id>.jsonl, in local time, as Codex names them.
 const CODEX_TIME = /^rollout-(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)-/;
-// What the CLIs print when the session to resume cannot be found or opened.
-const RESUME_REFUSED = /no conversation found|session[^\n]{0,40}not found|no (?:such )?(?:session|conversation|thread)|could not (?:find|load|resume)[^\n]{0,40}(?:session|conversation|thread|rollout)/i;
 const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 
@@ -667,19 +662,6 @@ async function codexSessionOf(cwd, since, prompt, taken) {
   return id;
 }
 
-/** Whether a resumed run that failed at once failed to resume, so it may start again, fresh. The one
- *  thing a second start must never do is post twice, so the hub decides: run_update says whether the
- *  run's token has changed anything in Atlas (`acted`). A CLI that could not open the session never
- *  got as far as a tool call, and a run that did call one is not started again, whatever its exit
- *  code. A hub from before `acted` says nothing; then only the CLI's own words for a session it cannot
- *  find count, which a run that did real work does not print. */
-async function resumeFailed(run, entry) {
-  const hub = await api('run_update', { id: run.id }).catch(() => null);
-  if (hub && hub.status !== 'running') return false;
-  if (typeof hub?.acted === 'boolean') return !hub.acted;
-  return RESUME_REFUSED.test(entry.ring);
-}
-
 /** `codex exec … {prompt}` as `codex exec resume … <id> {prompt}`. The sandbox goes as config:
  *  `exec resume` takes no --sandbox. */
 function codexResume(cmd, id) {
@@ -696,14 +678,14 @@ function codexResume(cmd, id) {
 /** How a run starts its agent: its command line, where, and the CLI session it continues or starts.
  *  It resumes the hub's `resume` only when that session is still here and the run may work where it
  *  was made; otherwise it starts fresh, with a note saying why. */
-async function sessionFor(agent, run, attempt, level) {
+async function sessionFor(agent, run, level) {
   const cmd = (level === 'edit' ? cfg.agents : cfg.chat)[agent];
   if (!cmd) throw new Error(`this run may use the KRNL OS tools only, and ${agent} has a command line of its own in ${CONFIG_PATH}, which cannot be held to that. Only the claude and codex presets take chat-only runs.`);
   const preset = cfg.presets[agent];
   const cwd = await resolveCwd(run, level);
   if (!preset) return { cmd, cwd, session: { resumed: false } };
-  let note = attempt.note;
-  const want = !attempt.fresh && run.resume;
+  let note;
+  const want = run.resume;
   if (want) {
     const id = typeof want.sessionId === 'string' && SESSION_ID.test(want.sessionId) ? want.sessionId : null;
     // An interactive session that has ended (KOB-15) names no folder: the CLI's own file says where it was made.
@@ -779,9 +761,9 @@ function scopesWork() {
 
 /** How a run's processes are started, signalled and found again. `alive()` is true while anything the
  *  run started may still be going, and true when that cannot be told (so the run is not let go of). */
-function boxFor(run, p, suffix = '') {
+function boxFor(run, p) {
   if (scopesWork()) {
-    const unit = `atlas-run-${String(run.id).replace(/[^A-Za-z0-9_-]/g, '_')}${suffix}.scope`;
+    const unit = `atlas-run-${String(run.id).replace(/[^A-Za-z0-9_-]/g, '_')}.scope`;
     return {
       file: 'systemd-run',
       args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`, '--', p.file, ...p.args],
@@ -867,9 +849,8 @@ async function report(runId, args) {
 
 /** Start a claimed run. `started` is called once it is in `active` (or refused). `claim` is what
  *  run_claim returned: the run's own token for the child and, for a held run (someone else's), the
- *  release secret for the last report; a hub that does not issue them returns neither. `attempt`
- *  is for starting it again, fresh, after its conversation could not be resumed. */
-async function launch(run, started = () => {}, claim = {}, attempt = {}) {
+ *  release secret for the last report; a hub that does not issue them returns neither. */
+async function launch(run, started = () => {}, claim = {}) {
   // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
   const held = !!claim.release;
   const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && held ? { release: claim.release } : {}) });
@@ -880,7 +861,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
   let cwd, p, session;
   try {
     let cmd;
-    ({ cmd, cwd, session } = await sessionFor(agent, run, attempt, level));
+    ({ cmd, cwd, session } = await sessionFor(agent, run, level));
     p = plan(cmd, run.prompt, run.agent);
   } catch (e) {
     started();
@@ -893,8 +874,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     env.ATLAS_RUN_TOKEN = claim.token;
     delete env.ATLAS_KEY;
   } else env.ATLAS_KEY = cfg.key;
-  // A second start gets a scope of its own: the first one's may not be gone from systemd yet.
-  const box = boxFor(run, p, attempt.fresh ? '-fresh' : '');
+  const box = boxFor(run, p);
   let child;
   try {
     child = spawn(box.file, box.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
@@ -943,19 +923,8 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     clearTimeout(entry.timeout);
     // Output still in the pipes; something the child left going may hold them open, so not for long.
     if (!err) await Promise.race([closed, sleep(1000)]);
-    // A resume that failed at once (the session gone, or the CLI refusing it) is not the run failing:
-    // it starts again, fresh, once nothing of the first try is left, unless it did anything in Atlas
-    // (resumeFailed). Its process is the run until then.
-    if (session.resumed && !err && !entry.killed && !stopping && code !== 0 && Date.now() - entry.started < RESUME_FAIL_MS && (await resumeFailed(run, entry)) && (!(await box.alive()) || (await reap(box)))) {
-      const why = `could not resume its conversation (${typeof code === 'number' ? `exit ${code}` : `killed by ${signal}`}); started a fresh one`;
-      say(`run ${run.id} ${why}`);
-      try {
-        return await launch(run, () => {}, claim, { fresh: true, note: why });
-      } finally {
-        clearTimeout(entry.killTimer);
-        if (active.get(run.id) === entry) active.delete(run.id);
-      }
-    }
+    // An exit after resuming ends this run. The CLI's output and a hub reply about recorded
+    // writes cannot establish whether the command already did work.
     // The session it used, for the next run in its conversation: a fresh Codex run's is found now.
     if (!err && session.preset === 'codex' && !session.id) {
       const taken = new Set([...active.values()].filter((e) => e !== entry).map((e) => e.session?.id));

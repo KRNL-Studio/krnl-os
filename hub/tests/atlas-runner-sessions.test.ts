@@ -1,6 +1,6 @@
 // @vitest-environment node
 // Agent conversations on the device (public/agent/atlas-runner.mjs): the command lines for a fresh and
-// a resumed Claude Code or Codex session, starting fresh when a resume cannot be used or fails, and
+// a resumed Claude Code or Codex session, starting fresh only before a command is run, and
 // the session id in the last report. The runner runs for real with --once, from a temp copy of the
 // kit, against a fake hub, with fake `claude` and `codex` CLIs on its PATH (never the real ones).
 import { afterEach, expect, test } from 'vitest';
@@ -245,20 +245,18 @@ test('a conversation no longer on the device, or somewhere the run may not work,
   expect(lastReport(outside.calls).tail).toMatch(/^\[atlas-runner\] its conversation was in a directory this run cannot use; started a fresh one/);
 });
 
-test('a resume the CLI refuses is tried once more, fresh, and the run does not fail', async () => {
+test('a Claude resume with a refusal in its output ends after one command even without acted', async () => {
   const d = device();
   const id = randomUUID();
   claudeSession(d, id);
   const hub = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work });
   const { code, log, runs } = await runOnce(d, hub.url, { FAKE_RESUME_FAILS: '1' });
   expect(code, log).toBe(0);
-  expect(runs.map((r) => r.args.includes('--resume'))).toEqual([true, false]);
-  const fresh = runs[1].args[runs[1].args.indexOf('--session-id') + 1];
-  // One end is reported: the fresh run's, with its new session and a note of the failed resume.
+  expect(runs.map((r) => r.args.includes('--resume'))).toEqual([true]);
   const ends = hub.calls.filter((c) => c.action === 'run_update' && c.args.status);
   expect(ends).toHaveLength(1);
-  expect(ends[0].args).toMatchObject({ status: 'done', exit: 0, session: { id: fresh, cwd: d.work } });
-  expect(ends[0].args.tail).toBe('[atlas-runner] could not resume its conversation (exit 1); started a fresh one\nok');
+  expect(ends[0].args).toMatchObject({ status: 'failed', exit: 1, session: { id, cwd: d.work } });
+  expect(ends[0].args.tail).toBe('No conversation found with that session ID');
 });
 
 test("a fresh Codex run reports the session Codex made for it, and no one else's", async () => {
@@ -286,7 +284,7 @@ test('a fresh Codex run whose session cannot be told apart reports none', async 
   expect(lastReport(hub.calls).session).toBeUndefined();
 });
 
-test('a Codex run resumes with exec resume, in its directory, and falls back to fresh', async () => {
+test('a Codex run uses exec resume in its directory and ends after one command if it fails', async () => {
   const d = device();
   const id = randomUUID();
   codexSession(d, id, d.work, PROMPT);
@@ -300,25 +298,24 @@ test('a Codex run resumes with exec resume, in its directory, and falls back to 
   expect(args.slice(-2)).toEqual([id, PROMPT]);
   expect(lastReport(hub.calls)).toMatchObject({ status: 'done', session: { id, cwd: d.work } });
 
-  const fresh = randomUUID();
   const again = await fakeHub('codex@testbox', { sessionId: id, cwd: d.work });
-  const retried = await runOnce(d, again.url, { FAKE_RESUME_FAILS: '1', FAKE_CODEX_ID: fresh });
+  const retried = await runOnce(d, again.url, { FAKE_RESUME_FAILS: '1' });
   expect(retried.code, retried.log).toBe(0);
-  expect(retried.runs.slice(1).map((r) => r.args.includes('resume'))).toEqual([true, false]);
-  expect(lastReport(again.calls)).toMatchObject({ status: 'done', session: { id: fresh, cwd: d.work } });
+  expect(retried.runs.slice(1).map((r) => r.args.includes('resume'))).toEqual([true]);
+  expect(lastReport(again.calls)).toMatchObject({ status: 'failed', exit: 1, session: { id, cwd: d.work } });
 });
 
-test('a resume that fails at once is started fresh when the hub says the run did nothing in Atlas', async () => {
+test('a resume that worked before failing ends after one command even when acted is false', async () => {
   const d = device();
   const id = randomUUID();
   claudeSession(d, id);
-  // The CLI's words are nothing the runner knows; the hub's answer is enough.
   const hub = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work }, false);
   const { code, log, runs } = await runOnce(d, hub.url, { FAKE_RESUME_WORKS_THEN_FAILS: '1' });
   expect(code, log).toBe(0);
-  expect(runs.map((r) => r.args.includes('--resume'))).toEqual([true, false]);
+  expect(runs.map((r) => r.args.includes('--resume'))).toEqual([true]);
   expect(hub.calls.filter((c) => c.action === 'run_update' && c.args.status)).toHaveLength(1);
-  expect(lastReport(hub.calls)).toMatchObject({ status: 'done', exit: 0 });
+  expect(lastReport(hub.calls)).toMatchObject({ status: 'failed', exit: 1 });
+  expect(lastReport(hub.calls).tail).toContain('posted the plan to the thread');
 });
 
 test('a resumed run that did something in Atlas and failed at once is not started again', async () => {
@@ -334,7 +331,7 @@ test('a resumed run that did something in Atlas and failed at once is not starte
     expect(runs).toHaveLength(1);
     expect(lastReport(hub.calls)).toMatchObject({ status: 'failed', exit: 1, session: { id, cwd: d.work } });
   }
-  // A hub from before `acted`: only the CLI's own words for a lost session start it again.
+  // Older hubs may omit acted altogether.
   const old = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work });
   fs.rmSync(d.log, { force: true });
   const failed = await runOnce(d, old.url, { FAKE_RESUME_WORKS_THEN_FAILS: '1' });

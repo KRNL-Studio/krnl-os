@@ -151,9 +151,9 @@ pub(super) struct RunBox {
 }
 
 // TS: atlas-runner.mjs boxFor
-pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox {
+pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
     if scopes {
-        let unit = format!("atlas-run-{}{suffix}.scope", scratch_name(&run.id));
+        let unit = format!("atlas-run-{}.scope", scratch_name(&run.id));
         let mut args = vec![
             "--user".into(),
             "--scope".into(),

@@ -269,8 +269,8 @@ export async function agentFor(ctx: Ctx, tokenHash: string, name: string, runner
   const caller = await callerFor(ctx, tokenHash, name, runner);
   const { key, clean, me: existing, run } = caller;
   if (run) {
-    // The run has changed something in Atlas (reads go through `read`, and write nothing): a resume
-    // that failed is started again fresh only when this is unset (run_update says, as `acted`).
+    // Record the run's first change in Atlas (reads go through `read`, and write nothing).
+    // The reply to run_update returns this observation as `acted`.
     if (!run.actedAt) await ctx.db.patch('runs', run._id, { actedAt: Date.now() });
     return { caller, me: existing! };
   }

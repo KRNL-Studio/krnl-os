@@ -34,7 +34,6 @@ impl Settings {
             "ATLAS_RUNNER_TAIL_MS",
             "ATLAS_RUNNER_BEAT_MS",
             "ATLAS_RUNNER_GRACE_MS",
-            "ATLAS_RUNNER_RESUME_FAIL_MS",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
         ];
@@ -683,39 +682,25 @@ async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
     assert_eq!(r.daemon.list().len(), 1);
 }
 
+// TS: hub/tests/atlas-runner-sessions.test.ts:248,310
 #[tokio::test]
-async fn a_failed_resume_waits_for_the_fresh_run_and_the_original_handle_can_cancel_it() {
-    let r = Rig::new("case \" $* \" in *' --resume '*) printf 'no conversation found'; exit 3;; esac; printf fresh; touch fresh-ready; exec sleep 60", true, Options { preset: Some(Preset::Claude), ..Options::default() }, |body, n| {
-        if body["args"].get("status").is_none() { Answer::Reply(200, json!({ "result": { "status": "running", "acted": false } })) } else { answer(body, n) }
-    }).await;
-    r.transcript();
-    let mut run = r.run("p");
-    run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-    let started = r.start(&run, claim()).await;
-    eventually(|| r.code.join("fresh-ready").exists()).await;
-    assert!(r.reports().is_empty());
-    assert_eq!(r.daemon.list().len(), 2);
-    started.run.terminate(Stop::Cancelled);
-    ended(started).await;
-    assert_eq!(r.reports().len(), 1);
-    assert_eq!(r.reports()[0]["status"], "cancelled");
-    assert!(r.reports()[0]["tail"]
-        .as_str()
-        .unwrap()
-        .contains("could not resume its conversation (exit 3); started a fresh one"));
-    assert!(r.reports()[0]["tail"].as_str().unwrap().ends_with("fresh\n[atlas-runner] cancelled"));
-}
-
-#[tokio::test]
-async fn work_already_done_in_the_hub_or_a_stopping_launcher_prevents_a_fresh_retry() {
-    for stopping in [false, true] {
+async fn a_failed_resume_ends_after_one_command() {
+    for (acted, output) in [
+        (None, "no conversation found"),
+        (Some(false), "posted the plan to the thread"),
+        (Some(true), "no conversation found"),
+    ] {
         let r = Rig::new(
-            "printf 'no conversation found'; touch ready; sleep 0.3; exit 3",
+            &format!("echo start >> starts; printf '{output}'; exit 3"),
             true,
             Options { preset: Some(Preset::Claude), ..Options::default() },
             move |body, n| {
                 if body["args"].get("status").is_none() {
-                    Answer::Reply(200, json!({ "result": { "status": "running", "acted": !stopping } }))
+                    let result = acted.map_or_else(
+                        || json!({ "status": "running" }),
+                        |acted| json!({ "status": "running", "acted": acted }),
+                    );
+                    Answer::Reply(200, json!({ "result": result }))
                 } else {
                     answer(body, n)
                 }
@@ -725,20 +710,19 @@ async fn work_already_done_in_the_hub_or_a_stopping_launcher_prevents_a_fresh_re
         r.transcript();
         let mut run = r.run("p");
         run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-        let started = r.start(&run, claim()).await;
-        if stopping {
-            eventually(|| r.code.join("ready").exists()).await;
-            r.launcher.stop();
-        }
-        ended(started).await;
+        ended(r.start(&run, claim()).await).await;
+        assert_eq!(std::fs::read_to_string(r.code.join("starts")).unwrap(), "start\n");
         assert_eq!(r.daemon.list().len(), 1);
-        assert_eq!(r.reports()[0]["exit"], 3);
-        assert_eq!(r.reports()[0]["status"], "failed");
+        assert_eq!(
+            r.reports(),
+            [json!({ "id": run.id, "status": "failed", "exit": 3, "tail": output,
+                "session": { "id": SESSION_ID, "cwd": r.code } })]
+        );
     }
 }
 
 #[tokio::test]
-async fn a_stopped_launcher_starts_no_first_attempt_either() {
+async fn a_stopped_launcher_starts_no_command() {
     let r = Rig::new("touch ran", true, Options::default(), answer).await;
     r.launcher.stop();
     let run = r.run("p");
@@ -746,38 +730,6 @@ async fn a_stopped_launcher_starts_no_first_attempt_either() {
     assert_eq!(e.to_string(), "runner stopped");
     assert!(r.daemon.list().is_empty(), "no terminal was started");
     assert!(!r.code.join("ran").exists());
-}
-
-#[tokio::test]
-async fn a_launcher_stopped_while_a_fresh_retry_is_being_decided_does_not_start_it() {
-    let slot: Arc<Mutex<Option<Arc<PtyLauncher>>>> = Arc::default();
-    let launcher = slot.clone();
-    let r = Rig::new(
-        "printf 'no conversation found'; sleep 0.3; exit 3",
-        true,
-        Options { preset: Some(Preset::Claude), ..Options::default() },
-        move |body, n| {
-            if body["args"].get("status").is_none() {
-                // The runner is told to stop while it asks whether the failed resume did anything.
-                if let Some(l) = launcher.lock().unwrap().as_ref() {
-                    l.stop();
-                }
-                Answer::Reply(200, json!({ "result": { "status": "running", "acted": false } }))
-            } else {
-                answer(body, n)
-            }
-        },
-    )
-    .await;
-    *slot.lock().unwrap() = Some(r.launcher.clone());
-    r.transcript();
-    let mut run = r.run("p");
-    run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
-    ended(r.start(&run, claim()).await).await;
-    assert_eq!(r.daemon.list().len(), 1, "no fresh start after the stop");
-    assert_eq!(r.reports().len(), 1);
-    assert_eq!(r.reports()[0]["status"], "failed");
-    assert_eq!(r.reports()[0]["tail"], "[atlas-runner] runner stopped");
 }
 
 #[tokio::test]
