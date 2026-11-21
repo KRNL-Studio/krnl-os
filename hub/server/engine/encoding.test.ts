@@ -100,3 +100,24 @@ test('shared history batches validate every varying cell and preserve workspace 
     ),
   ).toHaveLength(500);
 });
+
+// Seen as a side-by-side run that never ended: Postgres refused a 500-row insert after the client had sent the end
+// of its data (a serialization failure), and the Postgres client completes a COPY stream only when the COPY succeeds.
+test('a large insert that Postgres refuses at its last row fails instead of never answering', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Refused');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Refused' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Refused' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Row' }] });
+  const refused = t.run(async (ctx) => {
+    const { _id, _creationTime, ...row } = (await ctx.db.get('databaseRows', ids[0]))!;
+    // 499 new rows, then one whose id is already taken.
+    await insertDocuments('databaseRows', [...Array.from({ length: 499 }, () => ({ ...row })), { ...row, _id }]);
+  });
+  await expect(refused).rejects.toMatchObject({ code: '23505' });
+  // The engine still answers, and none of the 499 was kept.
+  const again = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'After' }] });
+  expect(again.ids).toHaveLength(1);
+  const kept = await t.run((ctx) => ctx.db.query('databaseRows').withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId)).collect());
+  expect(kept).toHaveLength(2);
+}, 30_000);
