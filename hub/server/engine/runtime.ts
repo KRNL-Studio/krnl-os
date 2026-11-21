@@ -1097,6 +1097,7 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
 /** A browser write's id: whose it is and the id the client gave it (write_receipts in sql.ts). */
 export type WriteReceipt = { owner: string; opId: string };
 type Receipt = WriteReceipt & { path: string };
+type JobClaim = { id: string; token: string };
 const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
 /** How long a write's result is kept for a resend: far longer than any client retries. */
 export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
@@ -1128,7 +1129,7 @@ export async function runInlineMutation(root: Root, handler: (ctx: any) => any):
   return await mutate(root, '', (ctx) => handler(ctx), {});
 }
 
-async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt): Promise<any> {
+async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt, claim?: JobClaim & { check: (value: unknown) => void }): Promise<any> {
   const invoke = async (e: Exec) => {
     const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
@@ -1159,6 +1160,14 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     const gate: Gate = { open: true, parent: null };
     try {
       const value = await transact(SERIALIZABLE_WRITE, async (tx) => {
+        if (claim) {
+          // Hold the claim while this mutation runs. Recovery and cancellation cannot settle it midway through.
+          const owned = await tx.unsafe(
+            `select 1 from ${D()} where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and doc->'state'->>'claim' = $2 for update`, [claim.id, claim.token],
+          );
+          if (!owned.length) return null;
+        }
         if (receipt) {
           const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
             path: string;
@@ -1176,6 +1185,10 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
+        if (claim) {
+          claim.check(v);
+          await setJob(tx, claim, { kind: 'success' });
+        }
         const notify = cfg().notify ?? defaultNotify;
         for (const { topic, tables } of await topicsOf(e.writes, tx, root.topicHomes)) await notify(tx, topic, tables);
         if (receipt) {
@@ -1233,14 +1246,6 @@ export async function runAction(root: Root, path: FunctionPath, args: Record<str
   return value;
 }
 
-/** Run any function by path, as the scheduler does. */
-async function runAny(root: Root, path: FunctionPath, args: Record<string, any>) {
-  const { func } = await resolve(path, 'any');
-  if (func.isQuery) return runQuery(root, path, args);
-  if (func.isMutation) return runMutation(root, path, args);
-  return runAction(root, path, args);
-}
-
 /** Run an HTTP action (a route's handler from convex/http.ts) for a request. */
 export async function runHttp(root: Root, handler: (ctx: any, req: Request) => Promise<Response>, req: Request): Promise<Response> {
   const e = exec(root, 'http', '', null);
@@ -1278,13 +1283,13 @@ const MAX_INTERRUPTIONS = 3;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
 
-async function setJob(id: string, state: Record<string, unknown>) {
-  const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
-  await transact(WRITE, (tx) =>
-    tx.unsafe(
-      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
-      done ? [id, storedJson(state), Date.now()] : [id, storedJson(state)],
-    ),
+async function setJob(tx: Tx, claim: JobClaim | string, state: Record<string, unknown>) {
+  const id = typeof claim === 'string' ? claim : claim.id;
+  const token = typeof claim === 'string' ? null : claim.token;
+  await tx.unsafe(
+    `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb) || jsonb_build_object('completedTime', $4::float8)
+     where id = $1 and ($2::text is null or (doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2))`,
+    [id, token, storedJson(state), Date.now()],
   );
 }
 
@@ -1298,30 +1303,47 @@ export async function runJob(id: string): Promise<void> {
     if (wait > 25_000) return; // left for the sweeper
     await new Promise((res) => setTimeout(res, wait));
   }
-  // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
-  // the lease run out and settles the job (recoverJobs).
-  const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
+  // Mutations lock their claim in the write transaction. Other jobs renew their lease while running.
+  // The sweep settles expired claims after an instance stops.
+  const claim = { id, token: randomUUID() };
+  const lease = () => JSON.stringify({ kind: 'inProgress', claim: claim.token, leaseUntil: Date.now() + JOB_LEASE_MS });
   const claimed = (await transact(WRITE, (tx) =>
     tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $3 returning doc`, [id, lease(), Date.now()]),
   )) as unknown as { doc: any }[];
   const job = claimed[0]?.doc;
   if (!job) return;
-  const heartbeat = setInterval(() => {
-    transact(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
-      .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
-  }, HEARTBEAT_MS);
-  heartbeat.unref?.();
   const root = newRoot(null);
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
     try {
-      await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
+      const path = { component: job.component ?? '', udfPath: job.name };
+      const args = jsonToConvex(job.args[0]) as Record<string, any>;
+      const r = await resolve(path, 'any');
+      if (r.func.isMutation) {
+        checkArgs(r.args, args, path);
+        await mutate(root, path.component, r.handler, args, undefined, undefined, {
+          ...claim, check: (value) => checkReturn(r.returns, value, path),
+        });
+        return;
+      }
+      heartbeat = setInterval(() => {
+        transact(WRITE, (tx) => tx.unsafe(
+          `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb)
+           where id = $1 and doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2`,
+          [id, claim.token, lease()],
+        )).catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
+      }, HEARTBEAT_MS);
+      heartbeat.unref?.();
+      if (r.func.isQuery) await runQuery(root, path, args);
+      else await runAction(root, path, args);
     } catch (err) {
       console.error(`Scheduled function ${job.name} failed`, err);
-      if (!(await retryDeletionJob(id, job, root, err)))
-        await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+      if (!(await retryDeletionJob(claim, job, root, err))) {
+        await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) }));
+      }
       return;
     }
-    await setJob(id, { kind: 'success' });
+    await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'success' }));
   } finally {
     clearInterval(heartbeat);
     await Promise.allSettled(root.background);
@@ -1339,6 +1361,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
        and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $2) < $1 limit ${limit}`,
     [now, JOB_LEASE_MS],
   )) as unknown as { id: string; doc: any }[];
+  let settled = 0;
   for (const { id, doc } of rows) {
     const interrupted = (Number(doc.interrupted) || 0) + 1;
     let retry = interrupted < MAX_INTERRUPTIONS;
@@ -1350,16 +1373,20 @@ export async function recoverJobs(limit = 50): Promise<number> {
       }
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
-    console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await transact(WRITE, (tx) =>
+    const result = await transact(WRITE, (tx) =>
       tx.unsafe(
-        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
-        retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
+        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $5::float8`})
+           where id = (select id from ${D()} where id = $1 and doc->'state' = $4::text::jsonb for update skip locked)`,
+        retry ? [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state)]
+          : [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state), now],
       ),
     );
+    if (result.count) {
+      settled++;
+      console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
+    }
   }
-  return rows.length;
+  return settled;
 }
 
 /** Delete finished jobs older than the retention, a batch at a time. */
@@ -1503,7 +1530,8 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       return out(await schedule(e, a));
     case '1.0/cancel_job':
     case '1.0/actions/cancel_job':
-      await setJob(a.id, { kind: 'canceled' });
+      if (e.tx && e.kind === 'mutation') await setJob(dbOf(e), a.id, { kind: 'canceled' });
+      else await transact(WRITE, (tx) => setJob(tx, a.id, { kind: 'canceled' }));
       return out({});
     case '1.0/createFunctionHandle': {
       const p = pathFromAddress(e, a);
@@ -1691,15 +1719,16 @@ export async function clearDatabaseComputed(databaseId: string, propertyIds: str
 // Retry these mutations after a confirmed rollback. A later sweep runs the same job id.
 const DELETION_RETRY_DELAYS = [60_000, 120_000, 240_000];
 
-async function retryDeletionJob(id: string, job: { component?: string; name: string; deletionRetries?: number }, root: Root, error: unknown) {
+async function retryDeletionJob(claim: JobClaim, job: { component?: string; name: string; deletionRetries?: number }, root: Root, error: unknown) {
   if (job.component || (job.name !== 'workspaceDeletion:due' && job.name !== 'accountDeletion:due')) return false;
   const retries = job.deletionRetries ?? 0;
   const delay = DELETION_RETRY_DELAYS[retries];
   if (!delay || !(isWriteContention(error) || isWriteContention(root.conflict))) return false;
   await transact(WRITE, (tx) => tx.unsafe(
     `update ${D()} set doc = doc || jsonb_build_object('state', jsonb_build_object('kind', 'pending'), 'deletionRetries', $2::int, 'scheduledTime', $3::float8)
-       where id = $1 and doc->'state'->>'kind' = 'inProgress' and coalesce((doc->>'deletionRetries')::int, 0) = $4`,
-    [id, retries + 1, Date.now() + delay, retries],
+       where id = $1 and doc->'state'->>'kind' = 'inProgress' and coalesce((doc->>'deletionRetries')::int, 0) = $4
+       and doc->'state'->>'claim' = $5`,
+    [claim.id, retries + 1, Date.now() + delay, retries, claim.token],
   ));
   return true;
 }

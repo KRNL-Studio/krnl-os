@@ -17,8 +17,9 @@
 //! file housekeeping first, waits for the tick's pass of due jobs, then runs the remaining periodic
 //! jobs one after another.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -47,6 +48,14 @@ const MAX_RUNNING_ACTIONS: usize = PASS;
 const ERROR_MAX: usize = 500;
 // TS: runtime.ts:1687 DELETION_RETRY_DELAYS
 const DELETION_RETRY_DELAYS: [f64; 3] = [60_000.0, 120_000.0, 240_000.0];
+const SETTLEMENT_DELAYS: [f64; 3] = [1_000.0, 2_000.0, 4_000.0];
+
+struct MutationFailure {
+    state: Value,
+    retry_deletion: bool,
+    next_try: Option<f64>,
+    attempts: usize,
+}
 
 /// The app's scheduler: what wakes its loop, and how many actions it has running.
 #[derive(Default)]
@@ -54,6 +63,7 @@ pub struct Scheduler {
     wake: tokio::sync::Notify,
     started: AtomicBool,
     running: AtomicUsize,
+    unsettled: Mutex<HashMap<String, MutationFailure>>,
 }
 
 impl Scheduler {
@@ -204,12 +214,15 @@ pub(crate) struct Pass {
 
 /// Run up to `PASS` jobs that are due at `now`, earliest first. TS: runtime.ts:1371 runDueJobs
 pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
+    retry_settlements(app, now);
+    let (unsettled, _) = unsettled_jobs(app)?;
     let due: Vec<String> = app.store.read(|r| {
         let mut stmt = r.conn().prepare_cached(
             "select id from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
-               and doc ->> '$.scheduledTime' <= ?1 order by doc ->> '$.scheduledTime', created limit ?2",
+               and doc ->> '$.scheduledTime' <= ?1 and id not in (select value from json_each(?3))
+               order by doc ->> '$.scheduledTime', created limit ?2",
         )?;
-        let ids = stmt.query_map(krnl_store::rusqlite::params![now, PASS as i64], |r| r.get(0))?;
+        let ids = stmt.query_map(krnl_store::rusqlite::params![now, PASS as i64, unsettled], |r| r.get(0))?;
         Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
     })?;
     let mut actions = Vec::new();
@@ -230,7 +243,7 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
     // straight back for the rest.
     let mut more_due = false;
     if busy {
-        let behind = due_mutations(app, now, PASS - ran)?;
+        let behind = due_mutations(app, now, PASS - ran, &unsettled_jobs(app)?.0)?;
         more_due = behind.len() == PASS - ran;
         for id in &behind {
             run_job(app, id);
@@ -238,27 +251,30 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
     }
     // An action that found every place taken is due already, and waits for one to end, which wakes
     // the loop. So, then, the loop's next time is only the next job due later.
+    let (unsettled, settlement_due) = unsettled_jobs(app)?;
     let next = app.store.read(|r| {
         Ok(r.conn().query_row(
             "select min(doc ->> '$.scheduledTime') from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
-               and (?1 = 0 or doc ->> '$.scheduledTime' > ?2)",
-            krnl_store::rusqlite::params![busy, now],
+               and (?1 = 0 or doc ->> '$.scheduledTime' > ?2) and id not in (select value from json_each(?3))",
+            krnl_store::rusqlite::params![busy, now, unsettled],
             |r| r.get::<_, Option<f64>>(0),
         )?)
     })?;
+    let next = next.into_iter().chain(settlement_due).min_by(f64::total_cmp);
     Ok(Pass { next: if more_due { Some(now) } else { next }, actions })
 }
 
 /// The earliest `n` pending mutation jobs due at `now`.
-fn due_mutations(app: &App, now: f64, n: usize) -> anyhow::Result<Vec<String>> {
+fn due_mutations(app: &App, now: f64, n: usize, unsettled: &str) -> anyhow::Result<Vec<String>> {
     let paths = serde_json::to_string(&functions::mutation_jobs().collect::<Vec<_>>())?;
     app.store.read(|r| {
         let mut stmt = r.conn().prepare_cached(
             "select id from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
                and doc ->> '$.scheduledTime' <= ?1 and doc ->> '$.name' in (select value from json_each(?2))
+               and id not in (select value from json_each(?4))
                order by doc ->> '$.scheduledTime', created limit ?3",
         )?;
-        let ids = stmt.query_map(krnl_store::rusqlite::params![now, paths, n as i64], |r| r.get(0))?;
+        let ids = stmt.query_map(krnl_store::rusqlite::params![now, paths, n as i64, unsettled], |r| r.get(0))?;
         Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
     })
 }
@@ -275,6 +291,9 @@ enum Ran {
 
 /// Run one pending job. An action runs on its own thread, which is returned. TS: runtime.ts:1290 runJob
 fn run_job(app: &Arc<App>, id: &str) -> Ran {
+    if app.scheduler.unsettled.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+        return Ran::Done;
+    }
     let job = match app.store.read(|r| r.get(Table::ScheduledFunctions, id)) {
         Ok(Some(job)) if state_of(&job) == "pending" => job,
         Ok(_) => return Ran::Done,
@@ -316,18 +335,30 @@ fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: V
     }
 }
 
-// TS: runtime.ts:1689. Retry the same due deletion after a rolled-back write hit contention.
+// TS: runtime.ts retryDeletionJob. Retry the same due deletion after a rolled-back write hit contention.
 fn settle_mutation_failure(app: &App, id: &str, name: &str, error: AppError) {
-    if !matches!(name, "workspaceDeletion:due" | "accountDeletion:due") || !is_write_contention(&error) {
-        return finish(app, id, name, Err(error), "pending");
+    tracing::error!("Scheduled function {name} failed: {error:#}");
+    let state = MutationFailure {
+        retry_deletion: matches!(name, "workspaceDeletion:due" | "accountDeletion:due") && is_write_contention(&error),
+        state: failed(&error),
+        next_try: Some(now_ms() + SETTLEMENT_DELAYS[0]),
+        attempts: 0,
+    };
+    if let Err(error) = write_mutation_failure(app, id, &state) {
+        tracing::error!("[jobs] settling failed job {id}: {error:#}");
+        app.scheduler.unsettled.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(), state);
     }
-    let marked = app.store.write_tracked(|w| {
+}
+
+fn write_mutation_failure(app: &App, id: &str, failure: &MutationFailure) -> anyhow::Result<()> {
+    let (_, writes) = app.store.write_tracked(|w| {
         let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(()) };
         if state_of(&job) != "pending" {
             return Ok(());
         }
         let retries = job.get("deletionRetries").and_then(Value::as_u64).unwrap_or(0);
-        if let Some(delay) = DELETION_RETRY_DELAYS.get(retries as usize) {
+        let delay = if failure.retry_deletion { DELETION_RETRY_DELAYS.get(retries as usize) } else { None };
+        if let Some(delay) = delay {
             w.patch(
                 Table::ScheduledFunctions,
                 id,
@@ -335,13 +366,36 @@ fn settle_mutation_failure(app: &App, id: &str, name: &str, error: AppError) {
             )?;
             return Ok(());
         }
-        set_state(w, id, failed(&error))
+        set_state(w, id, failure.state.clone())
+    })?;
+    announce(app, &writes);
+    Ok(())
+}
+
+/// Retry only the settlement when SQLite could not record the outcome. After the budget is spent,
+/// keep that job out of the current process's due scans. Its mutation rolled back, so a restart is safe.
+fn retry_settlements(app: &App, now: f64) {
+    app.scheduler.unsettled.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, failure| {
+        if !failure.next_try.is_some_and(|at| at <= now) {
+            return true;
+        }
+        match write_mutation_failure(app, id, failure) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::error!("[jobs] retrying settlement for job {id}: {error:#}");
+                failure.attempts += 1;
+                failure.next_try = SETTLEMENT_DELAYS.get(failure.attempts).map(|delay| now + delay);
+                true
+            }
+        }
     });
-    tracing::error!("Scheduled function {name} failed: {error:#}");
-    match marked {
-        Ok(((), writes)) => announce(app, &writes),
-        Err(e) => tracing::error!("[jobs] settling failed {name}: {e:#}"),
-    }
+}
+
+fn unsettled_jobs(app: &App) -> anyhow::Result<(String, Option<f64>)> {
+    let pending = app.scheduler.unsettled.lock().unwrap_or_else(|e| e.into_inner());
+    let ids = serde_json::to_string(&pending.keys().collect::<Vec<_>>())?;
+    let next = pending.values().filter_map(|f| f.next_try).min_by(f64::total_cmp);
+    Ok((ids, next))
 }
 
 /// Mark the job running, then run the action on its own thread, if fewer than

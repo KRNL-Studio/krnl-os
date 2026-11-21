@@ -38,6 +38,13 @@ fn fail(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     Err(AppError::app("conflict", "x".repeat(600)))
 }
 
+static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn counted_failure(_: &App, _: &Write, _: Value) -> AppResult<Value> {
+    FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Err(AppError::app("conflict", "the mutation rolled back"))
+}
+
 fn act(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
     ACTED.lock().unwrap().push(key(&args));
     ctx.write(|w| leave_a_row(w, &key(&args)))?;
@@ -74,6 +81,7 @@ fn panic(_: &ActionCtx, _: Value) -> AppResult<Value> {
 pub(super) const JOBS: Jobs = &[
     ("schedulerTest:act", Job::Action(act)),
     ("schedulerTest:count", Job::Mutation(count)),
+    ("schedulerTest:countedFailure", Job::Mutation(counted_failure)),
     ("schedulerTest:fail", Job::Mutation(fail)),
     ("schedulerTest:hold", Job::Action(hold)),
     ("schedulerTest:panic", Job::Action(panic)),
@@ -140,6 +148,30 @@ fn due(app: &Arc<App>, at: f64) {
 
 fn set(app: &App, id: &str, patch: Value) {
     app.store.write(|w| w.patch(Table::ScheduledFunctions, id, fields(patch))).unwrap();
+}
+
+#[test]
+fn an_unsettled_mutation_only_retries_writing_the_outcome() {
+    let app = app("unsettled");
+    let at = now_ms();
+    let id = schedule(&app, at - 1000.0, "schedulerTest:countedFailure", "unsettled");
+    app.store
+        .write(|w| {
+            w.conn().execute_batch(
+                "create trigger reject_settlement before update on _scheduled_functions
+            begin select raise(abort, 'cannot settle'); end;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    due(&app, at);
+    assert_eq!(kind(&job(&app, &id)), "pending");
+    due(&app, at + 2_000.0);
+    assert_eq!(FAILURES.load(std::sync::atomic::Ordering::SeqCst), 1);
+    app.store.write(|w| Ok(w.conn().execute_batch("drop trigger reject_settlement")?)).unwrap();
+    due(&app, at + 5_000.0);
+    assert_eq!(kind(&job(&app, &id)), "failed");
+    assert_eq!(FAILURES.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
