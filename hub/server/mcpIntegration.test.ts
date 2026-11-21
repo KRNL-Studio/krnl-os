@@ -1,6 +1,5 @@
 // Full HTTP/OAuth/tool dispatch, with synthetic identities and an isolated Postgres schema.
-// The handler is booted once; the real-engine harness then selects its own schema. No shared
-// `atlas` schema is created, reset or used by these tests, and no live auth provider is contacted.
+// Each HTTP request uses the same engine scope as that test’s fixture.
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from '../convex/_generated/api';
 import { setup, signIn } from '../tests/setup';
@@ -9,54 +8,60 @@ import { MCP_VERSION } from './mcp';
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 const ORIGIN = 'https://atlas.test';
-const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-  handle(
-    new Request(`${ORIGIN}${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers },
-      body: JSON.stringify(body),
-    }),
-  );
-async function rpc(kind: 'query' | 'mutation', path: string, args: unknown) {
-  const response = await post('/api/rpc', { calls: [{ kind, path, args }] }, { authorization: 'Bearer dev' });
-  expect(response.status).toBe(200);
-  const body = await response.json();
-  expect(body.results[0].status).toBe('success');
-  return body.results[0].value;
-}
-async function mcp(access: string, method: string, params: Record<string, unknown> = {}) {
-  return post(
-    '/api/mcp',
-    {
-      jsonrpc: '2.0',
-      id: 1,
-      method,
-      params: {
-        ...params,
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': MCP_VERSION,
-          'io.modelcontextprotocol/clientCapabilities': {},
+function fixtureClient(t: ReturnType<typeof setup>) {
+  const send = (req: Request) => t.withEngine((root) => handle(req, {
+    waitUntil: (work) => { root.background.push(work); },
+  }));
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+    send(
+      new Request(`${ORIGIN}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }),
+    );
+  async function rpc(kind: 'query' | 'mutation', path: string, args: unknown) {
+    const response = await post('/api/rpc', { calls: [{ kind, path, args }] }, { authorization: 'Bearer dev' });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.results[0].status).toBe('success');
+    return body.results[0].value;
+  }
+  async function mcp(access: string, method: string, params: Record<string, unknown> = {}) {
+    return post(
+      '/api/mcp',
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': MCP_VERSION,
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
         },
       },
-    },
-    {
-      'authorization': `Bearer ${access}`,
-      'accept': 'application/json, text/event-stream',
-      'mcp-protocol-version': MCP_VERSION,
-      'mcp-method': method,
-      ...(typeof params.name === 'string' ? { 'mcp-name': params.name } : {}),
-    },
-  );
-}
-async function call(access: string, name: string, args: Record<string, unknown>) {
-  const response = await mcp(access, 'tools/call', { name, arguments: args });
-  expect([200, 403]).toContain(response.status);
-  const body = await response.json();
-  return body.error
-    ? { error: body.error }
-    : body.result.isError
-      ? { denied: true }
-      : JSON.parse(body.result.content[0].text);
+      {
+        'authorization': `Bearer ${access}`,
+        'accept': 'application/json, text/event-stream',
+        'mcp-protocol-version': MCP_VERSION,
+        'mcp-method': method,
+        ...(typeof params.name === 'string' ? { 'mcp-name': params.name } : {}),
+      },
+    );
+  }
+  async function call(access: string, name: string, args: Record<string, unknown>) {
+    const response = await mcp(access, 'tools/call', { name, arguments: args });
+    expect([200, 403]).toContain(response.status);
+    const body = await response.json();
+    return body.error
+      ? { error: body.error }
+      : body.result.isError
+        ? { denied: true }
+        : JSON.parse(body.result.content[0].text);
+  }
+  return { send, post, rpc, mcp, call };
 }
 
 test('remote HTTP sign-in consent reaches only the live human workspace/folder grants, guards edits and revokes', async () => {
@@ -69,9 +74,9 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
   vi.stubEnv('ATLAS_DEV_AS', 'test|McpGuest');
   vi.stubEnv('VERCEL', undefined);
-  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
-
   const t = setup();
+  const { send, post, rpc, mcp, call } = fixtureClient(t);
+  expect((await send(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
   const owner = await signIn(t, 'McpOwner');
   const guest = await signIn(t, 'McpGuest');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Allowed workspace' });
@@ -123,8 +128,6 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   await owner.action(api.docs.write, { docId: visibleId, markdown: 'Initial content', mode: 'append' });
   await owner.action(api.docs.write, { docId: hiddenId, markdown: 'Private content', mode: 'append' });
   await owner.action(api.docs.write, { docId: otherId, markdown: 'Other content', mode: 'append' });
-  // Re-select the isolated schema after pending seed actions finish.
-  await t.run(async () => null);
 
   const clientResponse = await post('/api/mcp/register', {
     client_name: 'Synthetic cloud client',
@@ -155,7 +158,7 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   });
   const issue = async (scope: 'read' | 'write') => {
     const authorization = await rpc('mutation', 'mcpOAuth:consent', { ...request, workspaceId, scope });
-    const response = await handle(
+    const response = await send(
       new Request(`${ORIGIN}/api/mcp/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -310,11 +313,11 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
   vi.stubEnv('ATLAS_REALTIME', 'off');
   vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
   vi.stubEnv('VERCEL', undefined);
-  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
   const t = setup();
+  const { send, post } = fixtureClient(t);
+  expect((await send(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
   const owner = await signIn(t, 'AgentInviteOwner');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Agent invite workspace' });
-  await t.run(async () => null);
   const { code } = await owner.mutation(api.keys.startPairing, {
     workspaceId,
     label: 'Grok',
@@ -367,8 +370,9 @@ test('a cloud client approved as an agent joins as its own member, keeps its nam
   vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
   vi.stubEnv('ATLAS_DEV_AS', 'test|AgentConnectOwner');
   vi.stubEnv('VERCEL', undefined);
-  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
   const t = setup();
+  const { send, post, mcp, call } = fixtureClient(t);
+  expect((await send(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
   const owner = await signIn(t, 'AgentConnectOwner');
   await signIn(t, 'AgentConnectMember');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Agent connect workspace' });
@@ -402,7 +406,7 @@ test('a cloud client approved as an agent joins as its own member, keeps its nam
   const connect = async (agentName: string) => {
     const authorization = await consent({ as: 'agent', agentName });
     expect(authorization.status).toBe('success');
-    const response = await handle(
+    const response = await send(
       new Request(`${ORIGIN}/api/mcp/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
