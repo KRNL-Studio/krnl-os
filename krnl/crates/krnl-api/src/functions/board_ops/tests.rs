@@ -51,3 +51,28 @@ fn replay_reaches_the_typescript_nesting_guard_past_jsons_default_limit() {
     let snapshot = format!("{}0{}", "{\"next\":".repeat(202), "}".repeat(202));
     assert_eq!(replay_board(&snapshot, &[]).unwrap_err().to_string(), "Board nesting is too deep");
 }
+
+// Not in TS (krnl/DECISIONS.md, "board JSON past 512 levels is refused unread").
+#[test]
+fn json_nested_past_the_limit_is_refused_unread() {
+    let arrays = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let objects = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
+    // The deepest text that is read, on a stack the size of a tokio worker's.
+    let (deepest_arrays, deepest_objects) = (arrays(MAX_JSON_DEPTH), objects(MAX_JSON_DEPTH));
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            assert!(Node::parse(&deepest_arrays).is_ok());
+            assert!(Node::parse(&deepest_objects).is_ok());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    for deep in [arrays(MAX_JSON_DEPTH + 1), arrays(200_000), objects(100_000)] {
+        assert!(Node::parse(&deep).is_err());
+        assert_eq!(replay_board(&deep, &[]).unwrap_err().to_string(), "Invalid board snapshot");
+        assert_eq!(replay_board("{}", &[deep]).unwrap_err().to_string(), "Invalid board change");
+    }
+    // Brackets inside a string are text, not nesting.
+    assert!(Node::parse(&format!("\"{}\"", "[".repeat(10_000))).is_ok());
+}

@@ -1,6 +1,7 @@
 import { v } from 'convex/values';
 import { internalMutation } from './_generated/server';
-import { purge, rootOf } from './lib/purge';
+import { purge, recoverPurges, rootOf } from './lib/purge';
+import { activeDeletion } from './lib/access';
 
 /*
  * Deleting for good, as the rest of the service will call it. Internal only: no client, agent or MCP
@@ -46,7 +47,20 @@ export const step = internalMutation({
   handler: async (ctx, { deletionId }) => {
     const log = await ctx.db.get('deletions', deletionId);
     const root = log && !log.finishedAt ? rootOf(ctx, log) : null;
-    if (!log || !root) return { deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    if (!log || !root || log.next !== (scheduledFunctionId ?? undefined) ||
+      deletionId !== (await activeDeletion(ctx, log.rootId))?._id) return { deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
     return await purge(ctx, root, { deletionId });
+  },
+});
+
+
+/** Gives interrupted purges another batch even after their normal pages are closed. */
+export const sweep = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    await recoverPurges(ctx);
+    return null;
   },
 });

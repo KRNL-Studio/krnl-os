@@ -382,7 +382,8 @@ async fn attachment_bytes_cannot_cross_workspaces_or_be_rebound_to_another_docum
     let steal = |who: &Identity, doc: &str| {
         f.w.refused(who, "filesAccess:attach", json!({ "docId": doc, "storageId": id, "name": "steal.pdf" }))
     };
-    assert_eq!(steal(&f.outsider, &f.foreign_doc), "This file belongs to another attachment");
+    // Someone else's upload is answered as one that is not there, attached or not (KOB-440).
+    assert_eq!(steal(&f.outsider, &f.foreign_doc), "No valid recent upload");
     assert_eq!(steal(&f.w.owner, &f.other_doc), "This file belongs to another attachment");
     // The same page again gives the attachment it has, without a second claim.
     let again = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": id, "name": "new.pdf" }));
@@ -992,4 +993,152 @@ fn every_media_table_the_core_has_is_claimed_through_its_storage_index() {
     assert_eq!(f.read(&f.w.owner, &id), Value::Null);
     let ctx = Ctx::new(f.app(), &f.w.owner);
     assert_eq!(f.app().store.read(|r| Ok(authorize(&ctx, r, &id, None)?)).unwrap(), None);
+}
+
+// TS: hub/server/files.test.ts:476
+#[tokio::test]
+async fn copying_a_pasted_attachment_checks_both_pages_and_gives_the_destination_its_own_claim() {
+    let f = files("copy-paste");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let copy = |who: &Identity, to: &str| f.w.call(who, "filesAccess:copy", json!({ "docId": to, "storageId": id }));
+    assert_eq!(copy(&f.w.owner, &f.doc).unwrap(), id);
+    assert_eq!(copy(&f.outsider, &f.other_doc).unwrap_err().to_string(), "No access to that workspace");
+    assert_eq!(copy(&f.outsider, &f.foreign_doc).unwrap_err().to_string(), "No access to that file");
+    f.restrict(Some(vec![]));
+    assert_eq!(copy(&f.viewer, &f.other_doc).unwrap_err().to_string(), "No access to that file");
+    f.restrict(None);
+    let copied = copy(&f.viewer, &f.other_doc).unwrap();
+    assert_ne!(copied, id);
+    assert_eq!(f.list(&f.w.owner, &f.doc)[0]["storageId"], id);
+    let attachments = f.list(&f.viewer, &f.other_doc);
+    assert_eq!(attachments[0]["storageId"], copied);
+    assert_eq!(attachments[0]["name"], file["name"]);
+    assert_eq!(attachments[0]["size"], file["size"]);
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    let response = download(&f, url_of(&attachments[0])).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, b"private binary attachment");
+}
+
+fn seed_attachments(f: &Files, count: usize) {
+    f.app()
+        .store
+        .write(|w| {
+            for _ in 0..count {
+                w.insert(
+                    Table::DocMedia,
+                    fields(json!({ "docId": f.other_doc, "workspaceId": f.w.ws,
+                        "storageId": krnl_core::id::new_id(Table::Storage), "createdBy": f.w.me,
+                        "name": "Existing", "size": 1, "contentType": "image/png" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: hub/server/files-r2.test.ts:113
+#[test]
+fn paste_checks_size_and_capacity_before_accessing_bytes() {
+    let f = files("copy-preflight");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let copy = || f.w.call(&f.w.owner, "filesAccess:copy", json!({ "docId": f.other_doc, "storageId": id }));
+    f.app()
+        .store
+        .write(|w| {
+            let meta = w.get(Table::Storage, id)?.unwrap();
+            w.conn().execute("delete from fileChunks where id = ?1", [str_of(&meta, "path")])?;
+            w.patch(Table::Storage, id, fields(json!({ "size": storage::ATTACHMENT_MAX_BYTES + 1 })))
+        })
+        .unwrap();
+    assert_eq!(copy().unwrap_err().to_string(), "No valid recent upload");
+    seed_attachments(&f, 500);
+    f.app().store.write(|w| w.patch(Table::Storage, id, fields(json!({ "size": file["size"] })))).unwrap();
+    assert_eq!(copy().unwrap_err().to_string(), "Document has too many attachments");
+}
+
+// TS: hub/server/files-r2.test.ts:130
+#[test]
+fn a_paste_that_needs_two_slots_leaves_the_last_slot_available() {
+    let f = files("copy-batch-capacity");
+    let first = f.uploaded(&f.w.owner)["storageId"].clone();
+    let second = f.uploaded(&f.w.owner)["storageId"].clone();
+    seed_attachments(&f, 499);
+    let copy = |ids| f.w.call(&f.w.owner, "filesAccess:copyBatch", json!({ "docId": f.other_doc, "storageIds": ids }));
+    assert_eq!(copy(vec![first.clone(), second]).unwrap_err().to_string(), "Document has too many attachments");
+    assert_eq!(copy(vec![first.clone(); 21]).unwrap_err().to_string(), "Paste between 1 and 20 attachments at a time");
+    let copied = copy(vec![first.clone()]).unwrap();
+    assert_eq!(copied.as_array().unwrap().len(), 1);
+    assert_ne!(copied[0], first);
+}
+
+// TS: hub/server/handler-r2.test.ts:83
+#[tokio::test]
+async fn a_readable_claim_with_missing_bytes_returns_the_same_rpc_error_as_r2() {
+    let f = files("copy-missing-bytes");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.app()
+        .store
+        .write(|w| {
+            let meta = w.get(Table::Storage, id)?.unwrap();
+            w.conn().execute("delete from fileChunks where id = ?1", [str_of(&meta, "path")])?;
+            Ok(())
+        })
+        .unwrap();
+    let body = json!({ "calls": [
+        { "kind": "mutation", "path": "filesAccess:copy", "args": { "docId": f.other_doc, "storageId": id } },
+        { "kind": "mutation", "path": "filesAccess:copyBatch", "args": { "docId": f.other_doc, "storageIds": [id] } },
+    ] });
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", f.app().token).parse().unwrap());
+    let response = crate::rpc(State(f.app().clone()), None, headers, body.to_string().into()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let error = json!({ "status": "error",
+        "errorMessage": r#"{"code":"not_found","message":"That file is no longer stored"}"#,
+        "errorData": { "code": "not_found", "message": "That file is no longer stored" } });
+    assert_eq!(value, json!({ "results": [error, error], "receipts": true }));
+}
+
+// TS: hub/server/files.test.ts:498
+#[tokio::test]
+async fn a_files_property_of_a_row_keeps_its_attachment_until_the_cell_is_cleared() {
+    let mut f = files("detach-row");
+    let o = &f.w.owner;
+    let database_id = f.w.ok(o, "databases:create", json!({
+        "workspaceId": f.w.ws, "name": "Files",
+        "properties": [{"id": "title", "name": "Name", "type": "title"}, {"id": "files", "name": "Files", "type": "files"}]
+    }));
+    let added = f.w.ok(o, "databases:rowsAdd", json!({"databaseId": database_id, "rows": [{ "title": "Item" }]}));
+    let row_id = &added["ids"][0];
+    let page = f.w.ok(o, "databases:ensurePage", json!({"databaseId": database_id, "rowId": row_id}));
+    f.doc = page.as_str().unwrap().to_owned();
+    let file = f.uploaded(o);
+    let id = file["storageId"].as_str().unwrap();
+    let detach = || f.w.call(o, "filesAccess:detach", json!({"docId": f.doc, "storageId": id}));
+    f.w.ok(
+        o,
+        "databases:appendFiles",
+        json!({
+            "databaseId": database_id, "rowId": row_id, "propertyId": "files", "storageIds": [id],
+        }),
+    );
+    assert_eq!(
+        detach().unwrap_err().to_string(),
+        "A Files property of this row still lists that file. Remove it there first."
+    );
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    f.w.ok(
+        o,
+        "databases:rowsUpdate",
+        json!({
+            "databaseId": database_id, "edits": [{"rowId": row_id, "values": {"files": []}}],
+        }),
+    );
+    assert_eq!(detach().unwrap(), Value::Null);
+    assert_ne!(download(&f, url_of(&file)).await.status, StatusCode::OK);
 }

@@ -53,7 +53,9 @@ export async function onAgentAddressed(
   if (a.session) {
     const s = await ctx.db.get('liveSessions', a.session);
     const device = s && s.agentId === a.agent._id ? await deviceFor(ctx, a.agent) : null;
-    if (s && device && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS && (await mayPush(ctx, device.key, a.by._id))) return;
+    // Issue comments already resolved the claim session with the inbox's liveness window.
+    const there = a.comment !== undefined || (!!s && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS);
+    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await mayPush(ctx, device.key, a.by._id))) return;
   }
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
@@ -122,7 +124,7 @@ export async function onAgentAddressed(
   if (queued && joined !== undefined && joined.length <= JOINED_MAX) {
     if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
     await heard(queued._id, 'It was added to the run waiting to start.');
-    return;
+    return true;
   }
   if (!prompt) return;
   // It waits for the run before it in this conversation: the one waiting, or the one running.
@@ -146,6 +148,7 @@ export async function onAgentAddressed(
     await notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id,
       title: `${a.agent.name} could not start`, preview: result.error.message, channelId, messageId, issueId: a.issueId });
   }
+  return typeof result === 'string';
 }
 
 /** The longest prompt a waiting run grows to as more is added to it. */

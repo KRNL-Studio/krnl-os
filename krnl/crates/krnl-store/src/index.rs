@@ -87,13 +87,18 @@ impl Index {
 }
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
-fn columns(field: &str) -> [String; 2] {
+pub(crate) fn columns(field: &str) -> [String; 2] {
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
 
+/// The order of rows within equal index fields, which Convex lets a range bound once every field
+/// of the index is equal.
+const CREATED: &str = "_creationTime";
+
 /// Part of an index, as Convex's `withIndex` range: equal values for its first fields in order,
-/// then at most one lower and one upper bound on the next field. A mistake (a field out of order,
-/// two lower bounds) is reported by `Read::walk`, as Convex reports it when the query runs.
+/// then at most one lower and one upper bound on the next field, or on `_creationTime` after the
+/// last (a number). A mistake (a field out of order, two lower bounds) is reported by `Read::walk`,
+/// as Convex reports it when the query runs.
 #[derive(Clone, Debug)]
 pub struct IndexRange {
     index: &'static Index,
@@ -135,7 +140,12 @@ impl IndexRange {
     }
 
     fn bound(mut self, field: &str, value: Value, lower: bool, inclusive: bool) -> IndexRange {
-        if !self.expect(field) {
+        let created = self.eq.len() == self.index.fields.len() && field == CREATED;
+        if !created && !self.expect(field) {
+            return self;
+        }
+        if created && !value.is_number() {
+            self.fail(format!("{CREATED} bounded by {value}, not a number"));
             return self;
         }
         let taken = if lower { self.lower.is_some() } else { self.upper.is_some() };
@@ -199,6 +209,10 @@ impl Cursor {
         let (Some(created), Some(id), true) = (created, id, self.keys.len() == n + 2) else {
             bail!("the cursor is not one of {}.{}", index.table.name(), index.name)
         };
+        // TS compares every decoded cursor key, including keys fixed by the range's equal prefix.
+        for value in self.keys.iter().flatten() {
+            crate::docs::refuse_nul(value, true)?;
+        }
         let mut out = Vec::with_capacity(2 * (n - eq) + 2);
         for k in &self.keys[eq..n] {
             let (t, v) = sort_key(k.as_ref());
@@ -235,7 +249,7 @@ fn sort_key(v: Option<&Value>) -> (i64, Sql) {
 }
 
 /// The key of a value a caller gives, where null means the field is absent.
-fn arg_key(v: &Value) -> (i64, Sql) {
+pub(crate) fn arg_key(v: &Value) -> (i64, Sql) {
     sort_key(Some(v).filter(|v| !v.is_null()))
 }
 
@@ -258,11 +272,29 @@ fn cmp_keys(a: &[Option<Value>], b: &[Option<Value>]) -> Ordering {
     Ordering::Equal
 }
 
+/// Whether the (created, id) key `a` is further along a walk in `order` than `b`, as SQLite orders
+/// them: numbers by value, then text by its bytes, then blobs.
+fn further(a: &[Sql], b: &[Sql], order: Order) -> bool {
+    let number = |s: &Sql| match s {
+        Sql::Integer(i) => *i as f64,
+        Sql::Real(f) => *f,
+        _ => 0.0,
+    };
+    let id = |s: &Sql| match s {
+        Sql::Text(t) => (0, t.clone()),
+        _ => (1, String::new()),
+    };
+    let o =
+        number(&a[0]).partial_cmp(&number(&b[0])).unwrap_or(Ordering::Equal).then_with(|| id(&a[1]).cmp(&id(&b[1])));
+    o == if order == Order::Asc { Ordering::Greater } else { Ordering::Less }
+}
+
 /// Rows of an index range, fetched a batch at a time, each batch resuming after the last row by
 /// its key columns.
 pub(crate) struct IndexScan<'r, 'c> {
     read: &'r Read<'c>,
     table: Table,
+    index: &'static str,
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
     bounds: Vec<(String, Vec<Sql>)>,
@@ -285,7 +317,13 @@ impl IndexScan<'_, '_> {
             .as_ref()
             .map(|keys| (format!("({}) {cmp} ({})", self.sort.join(", "), marks(keys.len())), keys.clone()));
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
-        let mut sql = format!("select id, created, doc, {} from {} where 1", self.sort.join(", "), self.table.name());
+        // Named, as SQLite may take a shorter index on the same fields once every field is equal.
+        let mut sql = format!(
+            "select id, created, doc, {} from {t} indexed by {t}_{} where 1",
+            self.sort.join(", "),
+            self.index,
+            t = self.table.name()
+        );
         for (term, _) in &terms {
             sql += " and ";
             sql += term;
@@ -346,6 +384,10 @@ impl<'c> Read<'c> {
         if let Some(m) = &range.mistake {
             bail!("{}.{}: {m}", index.table.name(), index.name);
         }
+        for value in range.eq.iter().chain(range.lower.iter().map(|(v, _)| v)).chain(range.upper.iter().map(|(v, _)| v))
+        {
+            crate::docs::refuse_nul(value, true)?;
+        }
         let eq: Vec<(String, Value)> =
             index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, index.table, &eq)?;
@@ -374,19 +416,40 @@ impl<'c> Read<'c> {
             })
             .collect();
         let mut bounds = Vec::new();
-        if let Some(f) = rest.first() {
+        let mut start = None;
+        for (bound, lower, inclusive_op, op) in [(&range.lower, true, ">=", ">"), (&range.upper, false, "<=", "<")] {
+            let Some((value, inclusive)) = bound else { continue };
+            let op = if *inclusive { inclusive_op } else { op };
+            let Some(f) = rest.first() else {
+                // A bound on _creationTime, checked to be a number in `bound`.
+                let at = Sql::Real(value.as_f64().unwrap_or(0.0));
+                if lower == (order == Order::Asc) {
+                    // Where the walk starts, as a key to walk past like a cursor's: SQLite seeks to
+                    // only one of the two, so the walk starts past the one further on. An id sorts
+                    // above '' and below any blob: past (at, '') takes rows at `at` in, past (at, x'')
+                    // leaves them out.
+                    let id = if *inclusive == lower { Sql::Text(String::new()) } else { Sql::Blob(Vec::new()) };
+                    start = Some(vec![at, id]);
+                } else {
+                    bounds.push((format!("created {op} ?"), vec![at]));
+                }
+                continue;
+            };
             let [t, c] = columns(f);
-            for (bound, inclusive_op, op) in [(&range.lower, ">=", ">"), (&range.upper, "<=", "<")] {
-                let Some((value, inclusive)) = bound else { continue };
-                let op = if *inclusive { inclusive_op } else { op };
-                let (kind, v) = arg_key(value);
-                bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
-            }
+            let (kind, v) = arg_key(value);
+            bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
         }
-        let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        let mut after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        if let Some(start) = start {
+            after = Some(match after {
+                Some(cursor) if further(&cursor, &start, order) => cursor,
+                _ => start,
+            });
+        }
         Ok(IndexScan {
             read: self,
             table: index.table,
+            index: index.name,
             eq: eq_terms,
             bounds,
             sort,
@@ -457,8 +520,9 @@ mod tests {
                             for f in &index.fields[..eq] {
                                 range = range.eq(f, "x");
                             }
-                            if let Some(f) = index.fields.get(eq) {
-                                range = range.gt(f, 1).lte(f, 9);
+                            match index.fields.get(eq) {
+                                Some(f) => range = range.gt(f, 1).lte(f, 9),
+                                None => range = range.gt("_creationTime", 1).lte("_creationTime", 9),
                             }
                             let pairs: Vec<(String, Value)> =
                                 index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
@@ -574,6 +638,143 @@ mod tests {
         assert_eq!(titles(col.clone().lt("rank", 2048), Order::Desc), vec![json!(1024), json!("none")]);
         assert_eq!(titles(col.clone().lte("rank", 2048).gt("rank", 1024), Order::Desc), vec![json!(2048)]);
         assert_eq!(titles(col.clone().gt("rank", Value::Null), Order::Asc).len(), 3);
+    }
+
+    /// A bound on _creationTime once every field is equal, as Convex's
+    /// `.withIndex(i, q => q.eq(...).gt('_creationTime', t))`: strict and inclusive, ties on the same
+    /// millisecond in id order, in both orders, and resumed from a cursor as any walk is.
+    #[test]
+    fn a_walk_starts_after_a_creation_time() {
+        let store = Store::open(&temp_db("index-created"), &[19u8; 32]).unwrap();
+        let mut rows: Vec<(String, f64, &str)> = Vec::new();
+        store
+            .write(|w| {
+                for (board, hid, created) in [
+                    ("b", "a", 10.0),
+                    ("b", "t1", 20.0),
+                    ("b", "t2", 20.0),
+                    ("b", "t3", 20.0),
+                    ("b", "z", 30.0),
+                    ("c", "other", 25.0),
+                ] {
+                    let id = w.insert(Table::BoardOps, obj(json!({"boardId": board, "hid": hid})))?;
+                    w.conn()
+                        .execute("update boardOps set created = ?1 where id = ?2", rusqlite::params![created, id])?;
+                    if board == "b" {
+                        rows.push((id, created, hid));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Ties are walked by id: work out that order rather than assume it.
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let ties: Vec<Value> = rows.iter().filter(|r| r.1 == 20.0).map(|r| json!(r.2)).collect();
+        let board = Index::get(Table::BoardOps, "by_boardId").unwrap().eq("boardId", "b");
+        let hids = |range: IndexRange, order| walk_all(&store, &range, order, "hid");
+        let reversed = |mut v: Vec<Value>| {
+            v.reverse();
+            v
+        };
+
+        assert_eq!(hids(board.clone().gt("_creationTime", 20), Order::Asc), [json!("z")]);
+        assert_eq!(hids(board.clone().gt("_creationTime", 20.0), Order::Desc), [json!("z")]);
+        assert_eq!(
+            hids(board.clone().gt("_creationTime", 19.5), Order::Asc),
+            [ties.clone(), vec![json!("z")]].concat()
+        );
+        let from = [ties.clone(), vec![json!("z")]].concat();
+        assert_eq!(hids(board.clone().gte("_creationTime", 20), Order::Asc), from);
+        assert_eq!(hids(board.clone().gte("_creationTime", 20), Order::Desc), reversed(from));
+        assert_eq!(hids(board.clone().gt("_creationTime", 10).lt("_creationTime", 30), Order::Asc), ties);
+        assert_eq!(
+            hids(board.clone().lte("_creationTime", 20), Order::Desc),
+            [reversed(ties.clone()), vec![json!("a")]].concat()
+        );
+        // Empty ranges: past the newest, and a bound that meets itself.
+        assert!(hids(board.clone().gt("_creationTime", 30), Order::Asc).is_empty());
+        assert!(hids(board.clone().gt("_creationTime", 20).lt("_creationTime", 20), Order::Desc).is_empty());
+        assert!(hids(board.clone().lt("_creationTime", 10), Order::Asc).is_empty());
+
+        // A page resumes after its cursor inside the bound, in a tie as anywhere.
+        let range = board.clone().gt("_creationTime", 10);
+        let index = range.index();
+        for order in [Order::Asc, Order::Desc] {
+            let (first, rest) = store
+                .read(|r| {
+                    let (first, _) = r.walk(&range, order, None)?.visible_page(&anyone(), &all, 2);
+                    let cursor = index.cursor(first[1].get());
+                    let (rest, more) = r.walk(&range, order, Some(&cursor))?.visible_page(&anyone(), &all, 10);
+                    assert!(!more);
+                    let hid = |d: &Visible<Doc>| d.get()["hid"].clone();
+                    Ok((first.iter().map(hid).collect::<Vec<_>>(), rest.iter().map(hid).collect::<Vec<_>>()))
+                })
+                .unwrap();
+            let all_of = hids(range.clone(), order);
+            assert_eq!([first, rest].concat(), all_of);
+        }
+
+        // A cursor outside the bound: the walk starts at whichever of the two is further on.
+        let at = |hid: &str| {
+            let (id, created, hid) = rows.iter().find(|r| r.2 == hid).unwrap();
+            index.cursor(&obj(json!({"_id": id, "_creationTime": created, "boardId": "b", "hid": hid})))
+        };
+        let from = |range: &IndexRange, order, cursor: &Cursor| -> Vec<Value> {
+            store
+                .read(|r| {
+                    let (rows, _) = r.walk(range, order, Some(cursor))?.visible_page(&anyone(), &all, 100);
+                    Ok(rows.iter().map(|d| d.get()["hid"].clone()).collect())
+                })
+                .unwrap()
+        };
+        assert_eq!(from(&board.clone().gt("_creationTime", 20), Order::Asc, &at("a")), [json!("z")]);
+        assert_eq!(
+            from(&board.clone().gte("_creationTime", 20), Order::Asc, &at("a")),
+            [ties.clone(), vec![json!("z")]].concat()
+        );
+        assert_eq!(
+            from(&board.clone().lte("_creationTime", 20), Order::Desc, &at("z")),
+            [reversed(ties.clone()), vec![json!("a")]].concat()
+        );
+        assert_eq!(from(&board.clone().gte("_creationTime", 20), Order::Asc, &at(ties[0].as_str().unwrap())).len(), 3);
+
+        // Every field of a longer index equal first.
+        store
+            .write(|w| {
+                for (rank, created) in [(1, 5.0), (1, 6.0), (2, 7.0)] {
+                    let id = w.insert(
+                        Table::Issues,
+                        obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": created})),
+                    )?;
+                    w.conn().execute("update issues set created = ?1 where id = ?2", rusqlite::params![created, id])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let col = Index::get(Table::Issues, "by_projectId_and_status_and_rank")
+            .unwrap()
+            .eq("projectId", "p")
+            .eq("status", "todo")
+            .eq("rank", 1);
+        assert_eq!(walk_all(&store, &col.clone().gt("_creationTime", 5), Order::Asc, "title"), [json!(6.0)]);
+        assert_eq!(walk_all(&store, &col.gte("_creationTime", 5), Order::Desc, "title"), [json!(6.0), json!(5.0)]);
+    }
+
+    /// Convex bounds _creationTime only once every field of the index is equal, and by a number.
+    #[test]
+    fn a_creation_time_bound_needs_every_field_equal() {
+        let store = Store::open(&temp_db("index-created-mistakes"), &[20u8; 32]).unwrap();
+        let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
+        let board = Index::get(Table::BoardOps, "by_boardId").unwrap();
+        for range in [
+            board.all().gt("_creationTime", 1),
+            index.eq("projectId", "p").eq("status", "todo").gt("_creationTime", 1),
+            board.eq("boardId", "b").gt("_creationTime", "1"),
+            board.eq("boardId", "b").gt("_creationTime", 1).gte("_creationTime", 2),
+            board.eq("boardId", "b").gt("_creationTime", 1).eq("hid", "h"),
+        ] {
+            assert!(store.read(|r| r.walk(&range, Order::Asc, None).map(|_| ())).is_err(), "{range:?}");
+        }
     }
 
     /// A workspace's channels: those in no project first, then by project, each in creation order.
@@ -802,5 +1003,110 @@ mod tests {
         );
         let other = Cursor::decode(r#"["\"w\"",null,"1","\"c\""]"#).unwrap();
         assert!(store.read(|r| r.walk(&index.all(), Order::Asc, Some(&other)).map(|_| ())).is_err());
+    }
+    #[test]
+    fn signed_zero_creation_bounds_and_cursors_compare_numbers_before_ids() {
+        let store = Store::open(&temp_db("index-zero"), &[25u8; 32]).unwrap();
+        store
+            .write(|w| {
+                for (id, created) in [("before", -1.0), ("a", 0.0), ("b", 0.0), ("after", 1.0)] {
+                    w.conn().execute(
+                        "insert into boardOps (id,created,doc) values (?1,?2,?3)",
+                        rusqlite::params![id, created, json!({"boardId":"board"}).to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId").unwrap();
+        for zero in [-0.0, 0.0] {
+            for bound in 0..4 {
+                let base = index.eq("boardId", "board");
+                let range = match bound {
+                    0 => base.gt(CREATED, zero),
+                    1 => base.gte(CREATED, zero),
+                    2 => base.lt(CREATED, zero),
+                    _ => base.lte(CREATED, zero),
+                };
+                for order in [Order::Asc, Order::Desc] {
+                    for cursor_zero in [-0.0, 0.0] {
+                        for cursor in [
+                            None,
+                            Some(index.cursor(&obj(json!({"boardId":"board","_creationTime":cursor_zero,"_id":"a"})))),
+                        ] {
+                            let mut want: Vec<&str> = [("before", -1.0), ("a", 0.0), ("b", 0.0), ("after", 1.0)]
+                                .into_iter()
+                                .filter(|(id, t)| {
+                                    let within = match bound {
+                                        0 => *t > 0.0,
+                                        1 => *t >= 0.0,
+                                        2 => *t < 0.0,
+                                        _ => *t <= 0.0,
+                                    };
+                                    within
+                                        && (cursor.is_none()
+                                            || match order {
+                                                Order::Asc => *t > 0.0 || (*t == 0.0 && *id > "a"),
+                                                Order::Desc => *t < 0.0 || (*t == 0.0 && *id < "a"),
+                                            })
+                                })
+                                .map(|(id, _)| id)
+                                .collect();
+                            if order == Order::Desc {
+                                want.reverse();
+                            }
+                            let got: Vec<String> = store
+                                .read(|r| {
+                                    Ok(r.walk(&range, order, cursor.as_ref())?
+                                        .visible_take(&anyone(), &all, 100)
+                                        .iter()
+                                        .map(|d| d.get().get("_id").unwrap().as_str().unwrap().to_owned())
+                                        .collect())
+                                })
+                                .unwrap();
+                            assert_eq!(got, want, "{zero} {bound} {order:?} {cursor:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_cursor_values_refuse_nul_even_in_the_equal_prefix() {
+        let store = Store::open(&temp_db("cursor-nul"), &[32u8; 32]).unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
+        let valid = index.cursor(&obj(json!({"boardId":"b","hid":"a","_creationTime":0,"_id":"id"})));
+        let log = store.ops_since(0, 10000).unwrap();
+        for (key, value) in
+            [(0, json!("b\u{0}")), (1, json!("a\u{0}")), (1, json!({"bad\u{0}key":"a"})), (3, json!("id\u{0}"))]
+        {
+            let mut cursor = valid.clone();
+            cursor.keys[key] = Some(value);
+            let cursor = Cursor::decode(&cursor.encode()).unwrap();
+            for range in [index.all(), index.eq("boardId", "b"), index.eq("boardId", "b").eq("hid", "a")] {
+                for order in [Order::Asc, Order::Desc] {
+                    let error = store.read(|r| r.walk(&range, order, Some(&cursor)).map(|_| ())).unwrap_err();
+                    assert!(error.to_string().contains("U+0000"), "{error:#}");
+                }
+            }
+        }
+        let mut literal = valid;
+        literal.keys[1] = Some(json!(r"a\u0000"));
+        assert!(store.read(|r| r.walk(&index.all(), Order::Asc, Some(&literal)).map(|_| ())).is_ok());
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+    }
+
+    #[test]
+    fn raw_query_values_are_refused_instead_of_storage_normalised() {
+        let store = Store::open(&temp_db("index-nul-query"), &[26u8; 32]).unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
+        for range in [
+            index.eq("boardId", "b").eq("hid", "h\u{0}id"),
+            index.eq("boardId", "b").gt("hid", "h\u{0}id"),
+            index.eq("boardId", "b").lt("hid", json!({"bad\u{0}key":"x"})),
+        ] {
+            assert!(store.read(|r| r.walk(&range, Order::Asc, None).map(|_| ())).is_err());
+        }
     }
 }

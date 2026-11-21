@@ -75,6 +75,13 @@ const recent = new Map<string, { at: number; held: number }>();
 export const SERVER_REPORTS_PER_MINUTE = 30;
 let minute = { from: 0, reported: 0 };
 
+/** Whether a failed call is the caller's own doing and not ours to record: arguments the function does not take,
+ *  sent with no sign-in. Anyone can send those, each report is a write, and they would use up the minute's
+ *  reports that a real error needs (kob-499). The app's own wrong arguments, sent signed in, are still recorded. */
+export function callersOwn(identity: unknown, error: unknown): boolean {
+  return !identity && error instanceof Error && error.message.startsWith('ArgumentValidationError:');
+}
+
 /** Report an RPC call that failed with an error the function did not mean to throw. Resolves when it is
  *  recorded (or held back, or dropped), never rejects. */
 export function reportServerError(udfPath: string, error: unknown, now = Date.now()): Promise<void> {

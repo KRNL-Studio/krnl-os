@@ -270,6 +270,17 @@ fn board_write_refusals_keep_their_order_and_messages() {
             "Only things in a project go in its folders",
         ),
         ("boards:create", json!({"workspaceId":w.ws,"board":"{"}), "Board is not valid JSON"),
+        // Not in TS (krnl/DECISIONS.md, "board JSON past 512 levels is refused unread").
+        (
+            "boards:create",
+            json!({"workspaceId":w.ws,"board":format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))}),
+            "Board is not valid JSON",
+        ),
+        (
+            "boards:saveSnapshot",
+            json!({"boardId":b,"at":1,"board":format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))}),
+            "Board is not valid JSON",
+        ),
         ("boards:create", json!({"workspaceId":w.ws,"board":"x".repeat(MAX_BOARD+1)}), "That board is too large"),
         ("boards:appendOps", json!({"boardId":b,"ops":vec![op("x");201]}), "Too many ops at once"),
         (
@@ -439,4 +450,141 @@ fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
     assert_eq!(hids, [json!("two"), json!("three")]);
     let last = all[2]["_creationTime"].clone();
     assert_eq!(w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":last})), json!([]));
+}
+
+// TS: hub/convex/boards.ts:250, a split UTF-16 pair is refused by the raw JSONB lookup.
+#[test]
+fn split_surrogate_hids_refuse_instead_of_colliding_with_the_shorter_prefix() {
+    let w = World::new("board-split-hid");
+    let b = create(&w, "Plan");
+    let prefix = "p".repeat(79);
+    append(&w, &b, vec![op(&prefix)]);
+    let before = ops(&w, &b);
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let split = op(&format!("{prefix}😀"));
+    for batch in [vec![split.clone(), split.clone()], vec![split.clone()], vec![op("staged"), split.clone()]] {
+        assert!(matches!(
+            w.call(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":batch})),
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(ops(&w, &b), before);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    let mut invalid = op("invalid");
+    invalid["inv"] = json!("{");
+    assert_eq!(
+        w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[split,invalid]})),
+        "That change is not valid JSON"
+    );
+    let intact = format!("{}😀", "p".repeat(78));
+    append(&w, &b, vec![op(&format!("{intact}suffix")), op(&intact)]);
+    assert_eq!(
+        ops(&w, &b).iter().map(|v| v.get("hid").unwrap().clone()).collect::<Vec<_>>(),
+        vec![json!(prefix), json!(intact)]
+    );
+}
+
+// TS: hub/convex/boards.ts:250-253, sent IDs skip label slicing; new rows hit JSONB validation.
+#[test]
+fn split_surrogate_labels_refuse_only_after_duplicate_lookup_and_roll_back() {
+    let w = World::new("board-split-label");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("existing")]);
+    let label = format!("{}😀", "l".repeat(79));
+    let mut duplicate = op("existing");
+    duplicate["label"] = json!(label);
+    append(&w, &b, vec![duplicate]);
+    let before = ops(&w, &b);
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let mut bad = op("new");
+    bad["label"] = json!(label);
+    for batch in [vec![bad.clone()], vec![op("staged"), bad.clone()]] {
+        assert!(matches!(
+            w.call(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":batch})),
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(ops(&w, &b), before);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    let mut invalid = op("invalid");
+    invalid["inv"] = json!("{");
+    assert_eq!(
+        w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[bad,invalid]})),
+        "That change is not valid JSON"
+    );
+    let mut valid = op("intact");
+    let intact = format!("{}😀", "l".repeat(78));
+    valid["label"] = json!(format!("{intact}suffix"));
+    append(&w, &b, vec![valid]);
+    assert_eq!(ops(&w, &b)[1]["label"], intact);
+}
+
+// TS: hub/convex/boards.ts:135-151 and :297-300; name slicing fails only at the write boundary.
+#[test]
+fn split_surrogate_names_preserve_board_validation_order_and_atomicity() {
+    let w = World::new("board-split-name");
+    let b = create(&w, "Plan");
+    let name = format!("  {}😀  ", "n".repeat(119));
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    assert!(matches!(
+        w.call(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":name})),
+        Err(AppError::Internal(_))
+    ));
+    assert!(matches!(
+        w.call(&w.owner, "boards:update", json!({"boardId":b,"name":name,"archived":true})),
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(
+        w.refused(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":name,"board":"{"})),
+        "Board is not valid JSON"
+    );
+    assert_eq!(
+        w.refused(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":name,"board":"x".repeat(MAX_BOARD+1)})),
+        "That board is too large"
+    );
+    assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    let intact = format!("{}😀", "n".repeat(118));
+    let created = create(&w, &format!("{intact}suffix"));
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":created}))["name"], intact);
+}
+
+// TS: hub/convex/boards.ts:236-260 validates the entire batch before raw JSONB index lookups.
+#[test]
+fn nul_hids_refuse_duplicates_retries_and_roll_back_earlier_ops_after_validation() {
+    let w = World::new("board-nul-hid");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("existing")]);
+    let before = ops(&w, &b);
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let nul = op("exis\u{0}ting");
+    for batch in [vec![nul.clone(), nul.clone()], vec![nul.clone()], vec![op("staged"), nul.clone()]] {
+        assert!(matches!(
+            w.call(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":batch})),
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(ops(&w, &b), before);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    let mut invalid = op("invalid");
+    invalid["inv"] = json!("{");
+    assert_eq!(
+        w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[nul,invalid]})),
+        "That change is not valid JSON"
+    );
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    // 40 astral characters use all 80 UTF-16 units. The suffix is never queried or stored.
+    let prefix = "😀".repeat(40);
+    append(&w, &b, vec![op(&format!("{prefix}\u{0}")), op(&prefix), op("existing")]);
+    assert_eq!(
+        ops(&w, &b).iter().map(|v| v.get("hid").unwrap().clone()).collect::<Vec<_>>(),
+        vec![json!("existing"), json!(prefix)]
+    );
 }

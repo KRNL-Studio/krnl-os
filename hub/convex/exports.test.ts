@@ -263,7 +263,7 @@ async function world() {
   });
 
   const file = async (name: string, owner: Id<'members'>, workspaceId: Id<'workspaces'>) =>
-    (await recordUpload({
+    (await t.withEngine(() => recordUpload({
       path: name,
       store: 'postgres',
       key: name,
@@ -272,7 +272,7 @@ async function world() {
       size: 3,
       sha256: 'test',
       contentType: 'image/png',
-    })) as Id<'_storage'>;
+    }))) as Id<'_storage'>;
 
   const SECRET = {
     hint: 'HINTSECRET1234',

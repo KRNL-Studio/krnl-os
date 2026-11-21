@@ -36,8 +36,8 @@
 # UPDATE_TEST_CI_MAC=1 (Blacksmith's), where the login keychain must hold no KRNL OS entry at the start.
 #
 # `build-live` builds 0.0.1 alone, as people get it but for that version: the key pinned in
-# tauri.conf.json and its release channel, app.json on KRNL-Studio/krnl-os-releases' `updates`
-# release. `live` installs it as `run` does and opens it: it must install X.Y.Z, the release the
+# tauri.conf.json and its release channel, updates/app.json on KRNL-Studio/krnl-os-releases'
+# main branch. `live` installs it as `run` does and opens it: it must install X.Y.Z, the release the
 # channel offers now (on Linux, the very AppImage app.json names), and then start as X.Y.Z, up to
 # date. The release workflow runs it once a tag's release is published.
 set -euo pipefail

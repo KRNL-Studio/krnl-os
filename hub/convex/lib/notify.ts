@@ -45,7 +45,7 @@ export async function notify(
     sessionId?: Id<'liveSessions'>;
     /** The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself. */
     actorSessionId?: Id<'liveSessions'>;
-  },
+  }, resolved?: { sessionId: Id<'liveSessions'> | undefined },
 ) {
   const { actorSessionId, ...item } = n;
   const sibling = n.sessionId !== undefined && n.sessionId !== actorSessionId;
@@ -53,7 +53,7 @@ export async function notify(
   const target = await ctx.db.get('members', to);
   // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
   if (!target || target.removed || target.archivedAt || target.workspaceId !== n.workspaceId) return;
-  const sessionId = target.kind === 'agent' ? await sessionFor(ctx, target._id, n) : undefined;
+  const sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
   // A sibling session that has gone: the agent would only be telling itself.
   if (n.actorId === to && !sessionId) return;
   await ctx.db.insert('notifications', {

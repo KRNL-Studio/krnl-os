@@ -322,7 +322,8 @@ pub(crate) fn move_many_for(
     if let Some(f) = folder_id {
         visible_folder(&access(ctx, w, me), f, Some(project_id))?;
     }
-    let place = Place { project_id: Some(project_id.to_owned()), folder_id: folder_id.map(str::to_owned) };
+    let place =
+        Place { project_id: Some(project_id.to_owned()), folder_id: folder_id.map(str::to_owned), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
     let ids = ids_of(issue_ids)?;
     if ids.len() > MOVE_MAX {

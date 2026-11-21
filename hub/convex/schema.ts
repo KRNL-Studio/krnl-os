@@ -368,8 +368,9 @@ export default defineSchema({
     total: v.number(),
     received: v.number(),
     // Rows checked while `checking`, rows added while `writing`.
-    done: v.number(),
+    done: v.number(), sourceNeeded: v.optional(v.number()), workerId: v.optional(v.id('_scheduled_functions')),
     columns: v.array(v.union(v.string(), v.null())),
+    headers: v.optional(v.array(v.string())),
     keyProperty: v.optional(v.string()),
     added: v.number(),
     updated: v.number(),
@@ -383,7 +384,7 @@ export default defineSchema({
   databaseImportChunks: defineTable({
     importId: v.id('databaseImports'),
     offset: v.number(),
-    records: v.array(v.array(v.string())),
+    records: v.union(v.string(), v.array(v.array(v.string()))), originalRecords: v.optional(v.string()),
   }).index('by_importId_and_offset', ['importId', 'offset']),
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;
@@ -1707,5 +1708,7 @@ export default defineSchema({
     bytes: v.number(),
     // The job removing the next batch, while one is due.
     next: v.optional(v.id('_scheduled_functions')),
-  }).index('by_workspaceId', ['workspaceId']),
+    retryAt: v.optional(v.number()), supersededBy: v.optional(v.id('deletions')),
+  }).index('by_workspaceId', ['workspaceId']).index('by_rootId_and_finishedAt', ['rootId', 'finishedAt'])
+    .index('by_finishedAt_and_retryAt', ['finishedAt', 'retryAt']),
 });

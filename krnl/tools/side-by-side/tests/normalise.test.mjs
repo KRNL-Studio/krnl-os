@@ -55,3 +55,56 @@ test('import status endpoints normalise only their own top-level clock readings'
   }
   assert.notDeepEqual(answer({ startedAt: 1000 }, 'databases:view'), answer({ startedAt: 2000 }, 'databases:view'));
 });
+
+test('the live feed normalises only each item’s ISO clock and retains order and preview text', () => {
+  const path = 'agentLive:feed';
+  const at = '2026-11-21T12:00:00.001Z';
+  const later = '2026-11-21T12:00:00.002Z';
+  const first = { id: 'first', at, text: at };
+  const second = { id: 'second', at: later, text: 'Second message' };
+  const feed = (items, endpoint = path, status = 'success') => answer(items, endpoint, status);
+  const out = feed([first, second]);
+  assert.deepEqual(out.value, [{ ...first, at: '<time>' }, { ...second, at: '<time>' }]);
+  assert.deepEqual(diff(out, feed([{ ...first, at: later }, second])), []);
+  for (const item of [
+    { id: 'first', text: at },
+    { ...first, at: null },
+    { ...first, at: 1000 },
+    { ...first, at: 'broken' },
+    { ...first, at: '<time>' },
+    { ...first, at: '2026-02-30T12:00:00.001Z' },
+    { ...first, text: later },
+    { ...first, id: 'other' },
+  ]) {
+    assert.notDeepEqual(out, feed([item, second]));
+  }
+  assert.notDeepEqual(feed([{ at: 1000 }]), feed([{ at: 2000 }]));
+  assert.notDeepEqual(feed([{ at: '<time>' }]), feed([{ at: '<time><time>' }]));
+  assert.notDeepEqual(out, feed([second, first]));
+  assert.equal(feed([{ nested: { at } }]).value[0].nested.at, at);
+  assert.equal(feed([first], 'agentLive:sessionPush').value[0].at, at);
+  assert.equal(feed([first], path, 'error').value[0].at, at);
+});
+
+test('the runs list normalises only finite order and end clocks directly under run', () => {
+  const path = 'runs:list';
+  const first = { run: { _id: 'first', order: 1000, endedAt: 2000, releasedAt: 3000, heartbeatAt: 4000 }, order: 1 };
+  const second = { run: { _id: 'second', order: 1001 } };
+  const list = (rows, endpoint = path, status = 'success') => answer(rows, endpoint, status);
+  const out = list([first, second]);
+  assert.deepEqual(out.value, [
+    { ...first, run: { ...first.run, order: '<time>', endedAt: '<time>' } },
+    { run: { _id: 'second', order: '<time>' } },
+  ]);
+  assert.deepEqual(diff(out, list([{ ...first, run: { ...first.run, order: 5000, endedAt: 6000 } }, second])), []);
+  for (const fields of [{ order: '1000' }, { order: '<time>' }, { endedAt: null }, { order: Infinity }, { endedAt: NaN }, { releasedAt: 5000 }, { heartbeatAt: 5000 }, { _id: 'other' }]) {
+    assert.notDeepEqual(out, list([{ ...first, run: { ...first.run, ...fields } }, second]));
+  }
+  assert.notDeepEqual(out, list([{ ...first, order: 2 }, second]));
+  assert.deepEqual(list([{ run: { order: { at: 1000 } } }]).value[0].run.order, { at: 1000 });
+  assert.notDeepEqual(out, list([second, first]));
+  assert.notDeepEqual(out, list([first, { run: { ...second.run, endedAt: 2001 } }]));
+  assert.equal(list([{ run: { nested: { order: 1000, endedAt: 2000 } } }]).value[0].run.nested.order, 1000);
+  assert.equal(list([first], 'runs:other').value[0].run.order, 1000);
+  assert.equal(list([first], path, 'error').value[0].run.endedAt, 2000);
+});

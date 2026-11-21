@@ -134,7 +134,7 @@ async function world() {
         `insert into ${schema}.files (id, content, content_type, size) values ($1, $2, 'image/png', $3)`,
         [key, Buffer.from(bytes), bytes.length],
       );
-    const id = await recordUpload({
+    const id = await t.withEngine(() => recordUpload({
       path,
       store,
       key,
@@ -143,7 +143,7 @@ async function world() {
       size: bytes.length,
       sha256: createHash('sha256').update(bytes).digest('base64'),
       contentType: 'image/png',
-    });
+    }));
     files.set(id, { store, key });
     tag(id, tags);
     return id as Id<'_storage'>;
@@ -1307,7 +1307,7 @@ describe('the walk', () => {
         `insert into ${t.schema}.files (id, content, content_type, size) values ($1, 'x', 'image/png', 1)`,
         [key],
       );
-      const storageId = await recordUpload({
+      const storageId = await t.withEngine(() => recordUpload({
         path: key,
         store: 'postgres',
         key,
@@ -1316,7 +1316,7 @@ describe('the walk', () => {
         size: 1,
         sha256: 'x',
         contentType: 'image/png',
-      });
+      }));
       await t.run((ctx) =>
         ctx.db.insert('docMedia', {
           workspaceId,
@@ -1380,9 +1380,9 @@ describe('the walk', () => {
   test('nothing public reaches it', async () => {
     // The same check /api/rpc makes: a function is callable from outside only if it is public.
     const module = await appModules.deletions();
-    expect(Object.keys(module).sort()).toEqual(['start', 'step']);
+    expect(Object.keys(module).sort()).toEqual(['start', 'step', 'sweep']);
     const flag = (fn: unknown) => !!(fn as { isPublic?: boolean }).isPublic;
     expect(flag((await appModules.users()).me), 'the check tells a public function apart').toBe(true);
-    for (const name of ['start', 'step']) expect(flag(module[name]), name).toBe(false);
+    for (const name of ['start', 'step', 'sweep']) expect(flag(module[name]), name).toBe(false);
   });
 });

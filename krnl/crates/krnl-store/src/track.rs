@@ -91,7 +91,7 @@ fn scopes_of(read: &Read, table: Table, doc: &Doc) -> Result<Vec<String>> {
 }
 
 pub(crate) fn note_doc_read(read: &Read, table: Table, doc: &Doc) -> Result<()> {
-    // A database or one of its rows is pinned to its own id. TS: runtime.ts:245
+    // A database or one of its rows is pinned to its own id. TS: runtime.ts:248
     if matches!(table, Table::Databases | Table::DatabaseRows) {
         let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default();
         read.reads.borrow_mut().add(format!("id:{id}"), table.name());
@@ -123,13 +123,13 @@ pub(crate) fn note_range_read(read: &Read, table: Table, eq: &[(String, Value)])
     Ok(false)
 }
 
-/// The fields of a database whose change makes its open views out of date. TS: runtime.ts:285
+/// The fields of a database whose change makes its open views out of date. TS: runtime.ts:288
 const DATABASE_SCHEMA_FIELDS: [&str; 7] =
     ["properties", "name", "description", "archived", "projectId", "folderId", "storedComputed"];
 
 pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: Option<&Doc>) -> Result<()> {
     // Only a change of a database, before and after, can say its schema changed: today's insert and delete note
-    // one document. TS: runtime.ts:285
+    // one document. TS: runtime.ts:288
     if let (Table::Databases, Some(b), Some(a)) = (table, before, after) {
         if DATABASE_SCHEMA_FIELDS.iter().any(|k| b.get(*k) != a.get(*k)) {
             let id = a.get("_id").and_then(Value::as_str).unwrap_or_default();
@@ -139,7 +139,7 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
     for doc in [before, after].into_iter().flatten() {
         let scopes = scopes_of(w, table, doc)?;
         let mut writes = w.writes.borrow_mut();
-        // TS: runtime.ts:288-289
+        // TS: runtime.ts:291-292
         let id = || doc.get("_id").and_then(Value::as_str).unwrap_or_default();
         if table == Table::Databases {
             writes.add(format!("id:{}", id()), table.name());
@@ -229,7 +229,7 @@ mod tests {
     }
 
     /// A database and its rows are pinned to their own ids, a row's write is announced to its database by the
-    /// row's id, and only a change of what a view shows of a database is a schema change. TS: runtime.ts:245, :285
+    /// row's id, and only a change of what a view shows of a database is a schema change. TS: runtime.ts:248, :288
     #[test]
     fn database_reads_and_writes_are_pinned_to_their_ids() {
         let store = Store::open(&temp_db("track-databases"), &[4u8; 32]).unwrap();
@@ -289,7 +289,7 @@ mod tests {
     }
 
     /// Announcing a row, as a computed value that changed does, wakes its database by the row's id and the row's
-    /// own readers, and writes nothing. TS: runtime.ts:1646 announceDatabaseRows
+    /// own readers, and writes nothing. TS: runtime.ts:1664 announceDatabaseRows
     #[test]
     fn announcing_a_row_wakes_its_database_and_its_readers() {
         let store = Store::open(&temp_db("track-announce"), &[4u8; 32]).unwrap();

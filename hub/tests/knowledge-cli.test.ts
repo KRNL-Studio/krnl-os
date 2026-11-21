@@ -170,7 +170,7 @@ test('scoped discovery skips links and hidden files, and a changed link cannot e
     expect(() => prepare(path.join(allowed, 'link.md'))).toThrow(/Symlink/);
     expect(() => allowedDirectory(os.homedir())).toThrow(/scoped/);
     expect(() => allowedDirectory(path.dirname(os.homedir()))).toThrow(/scoped/);
-    expect(allowedDirectory(allowed)).toBe(allowed);
+    expect(allowedDirectory(allowed)).toBe(fs.realpathSync(allowed));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -11,7 +11,7 @@
 //! lost. krnld keeps that deadline and keeps the reports instead of waiting longer.
 //!
 //! Sending one twice is safe: run_update answers a run that has ended with its status, and a
-//! release that matches still lets go of it (TS: hub/convex/agentApi.ts:2997).
+//! release that matches still lets go of it (TS: hub/convex/agentApi.ts:2998).
 
 use std::fs;
 use std::io;

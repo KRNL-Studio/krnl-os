@@ -4,6 +4,142 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: batch run links can arrive before their runs
+
+KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
+tombstone. The Issues scope can deliver the link before the Workspace scope delivers the run.
+The hosted backend removes a link when its run is missing (`hub/convex/lib/agentHooks.ts:203`).
+When the core's claim check reaches its cleanup budget, an indexed lookup checks for a confirmed
+run in the same transaction. A retained link alone cannot hold the claim, and older unresolved
+links cannot hide a run that would block it. The core can grant the claim on that check when the
+hosted walk would wait for another cleanup batch.
+
+## 21 Nov 2026: the native title bar follows the app's appearance setting
+
+Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
+page colours. System clears the native override so the operating system can drive both.
+Only the desktop windows on the launched loopback origin may call the appearance command.
+Open desktop windows on that origin also follow each other's saved appearance changes.
+
+## 21 Nov 2026: the macOS application menu opens workspace settings
+
+Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
+the current workspace's Settings in the focused window. The Help menu opens the existing
+command menu. The native menu sends these actions to the same React shell that the hosted app uses.
+Settings opens only when the current window has no open modal.
+
+## 21 Nov 2026: an MCP connection is reviewed in the app, not the browser
+
+Decided by the orchestrator after the Mac walk and review of KOB-187.
+
+An MCP client (Claude Code, Codex) sends the person to `/api/mcp/authorize`, which redirects to
+`/connect/mcp`, in their default browser. On `main` the browser is where they are signed in. On the
+desktop it is not: the launch token is handed only to the app's own windows (`token_script` in
+`krnl-desktop/src/main.rs`), and a browser must never get it, so the page there was a dead end. Inside the
+window, sending the person on to the client's address was refused too, as the window never leaves the core's
+origin.
+
+The desktop core serves these routes in `krnl/crates/krnl-api/src/mcp_handoff.rs`.
+
+- `POST /api/native/mcp-handoff` accepts the current page's OAuth query as JSON, capped at 32 KiB.
+  The core reads up to four start bodies at once, each with a five-second deadline. It checks the
+  live client registration and exact redirect before taking the single review slot and opening
+  `/connect/mcp#review-mcp=<review-id>` in the app. A waiting review expires after ten minutes on
+  either clock. If the window cannot open, the core releases the slot and returns `unavailable`.
+- `GET /api/native/mcp-handoff` requires the launch token and returns the waiting review ID and query.
+  The desktop matches the review ID to the page it opened. The polling credential goes only to the
+  browser that started the hand-off.
+- `POST /api/native/mcp-handoff/<review-id>/done` requires the launch token. The person can discard
+  the review, freeing the slot immediately. Approval and cancellation check the live registration
+  and exact redirect before preparing a callback. Approval runs the existing consent mutation with
+  the parked OAuth parameters and the person's workspace and access choices. Consent rolls back if
+  review expires in the transaction. Cancellation writes no grant. An invalid registration ends the
+  hand-off and clears the slot without a callback.
+- `GET /api/native/mcp-handoff/poll` takes the browser's credential in `X-KRNL-MCP-Poll`. Approval or
+  cancellation frees the review slot immediately. The browser can collect the same answer until the
+  code expires or, for cancellation, for two minutes. The core keeps up to sixteen such answers and
+  checks the live registration and exact redirect again on each delivery. After three consecutive
+  failed polls, the browser page says KRNL OS is not answering and offers **Start again**.
+- `GET /api/native/mcp-handoff/<review-id>/done` requires the launch token. The desktop shows
+  **Approved** after consent and **Connected** once the client exchanges the code successfully.
+
+All routes require the configured host. Starting also requires an exact match to the configured
+`Origin`. The other routes reject foreign origins and browser fetch metadata, and polling needs a
+custom header that cross-origin pages cannot send
+without CORS permission. Responses are served with `no-store`. The hosted consent flow still sends
+the signed-in browser directly to the OAuth client. In the desktop app, a consent link pasted
+directly into the window tells the person to start from their MCP client and use the browser hand-off.
+
+## 21 Nov 2026: the per-caller call limit is counted in memory
+
+Decided by the orchestrator (m-rpc-rate-limit).
+
+The hosted app counts each caller's `/api/rpc` calls a minute in Postgres (`hub/server/rpcLimit.ts`),
+so all its instances share one count, and forgets callers in its jobs sweep. A device is one
+process: the core keeps the same count in memory (`rpc_limit.rs`), with the same limit, windows,
+caller keys and refusal, and forgets callers not seen for an hour when the table grows. The count
+starts again when the app does. A request with no sign-in that asks for anything but the agent
+kit's live queries is refused unrun, as before, and is not counted.
+
+## 21 Nov 2026: removing a folder also moves rows an import kept aside
+
+The hosted app moves the folder's live contents to its parent (`hub/convex/folders.ts:262`).
+The core also moves any rows of the workspace still in `importedRows`, in batches, so they
+reach their live tables with the same folder assignment. Removing a top-level folder clears
+the kept rows' folder id.
+
+## 21 Nov 2026: marks on inline nodes and null attributes are kept in the Yjs encoding
+
+Decided by the orchestrator for KOB-365.
+
+In y-prosemirror 1.3.7 (`src/plugins/sync-plugin.js`), `createTypeFromElementNode` writes an
+element's non-null attributes and omits its marks. `updateYFragment` removes attributes set to
+null. The TypeScript backend stores ProseMirror JSON, which keeps both values.
+
+The core stores each element mark as a Y.XmlElement attribute named `_mark_` plus the key from
+`marks_to_attributes`, including any `--hash` suffix, with the same value used for a text mark.
+The reader decodes those attributes as marks and checks them against the schema. The writer sets
+and removes them in place. A node attribute set to null is stored as an explicit Yjs null when
+its schema default differs from null. A null value with a null default is omitted as before.
+Pages without either feature are stored exactly as before.
+
+## 21 Nov 2026: board JSON past 512 levels is refused unread
+
+Decided by the orchestrator (register issue: a deeply nested board could stop the app).
+
+On `main` a board's snapshot and each change are read with `JSON.parse`, which has no nesting limit,
+and the checks after it refuse anything nested past 200 levels with "Board nesting is too deep"
+(`hub/convex/lib/boardOps.ts`, `safeIds`). The core read the same text with serde_json's nesting limit
+turned off, and its reader takes a stack frame for every level: text nested deeply enough runs the
+thread out of stack (serde_json's own documentation of `disable_recursion_limit` warns of it), which
+stops the whole app, not the one call.
+
+Board text that nests deeper than 512 levels is now refused before it is read, as JSON that does not
+parse: "Invalid board snapshot", "Invalid board change", "Board is not valid JSON" or "That change is
+not valid JSON", by where it arrived. It is the limit pages already have
+(`krnl/crates/krnl-docs/src/document.rs`, `MAX_STORED_JSON_DEPTH`), counted without parsing. Between
+201 and 512 levels the answer is still `main`'s "Board nesting is too deep". Past 512, `main` would say
+"Board nesting is too deep" where its other checks pass, and the core says the text is not valid. No
+board the app makes nests past a few dozen levels.
+
+## 21 Nov 2026: an open work queue job comes back as it was
+
+Decided by the orchestrator.
+
+krnl-import moves an issue whose work queue job is still open (queued, working, in review) in without
+its `workQueue` field and keeps the field aside (`krnl/crates/krnl-import/src/lib.rs`, `QUEUE_JOBS`),
+from before the core had the work queue. Nothing put it back, so a job that was waiting when the
+workspace was exported never returned. `workQueue:moveIn`
+(`krnl/crates/krnl-api/src/functions/work_queue_move_in.rs`), run at start and every five minutes with
+the other move-ins, patches the kept job back onto its issue through the change log.
+
+The job comes back in the state it was exported in. A job left `working` stays `working`: nothing in
+the work queue starts or retries a job by itself on either backend (`hub/convex/workQueue.ts` has no
+sweep), so it cannot run twice because it moved in. Its worker carries on, or a person uses Recover, as
+on `main` after the worker went away. A kept job is dropped instead when its issue has had a job set
+here since, or was deleted for good. One whose issue this device never had, or that is stamped with
+another workspace, stays kept. `main` has no move-in: an export there is never read back in.
+
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.
@@ -80,6 +216,36 @@ The desktop listener is bound to loopback, so GitHub cannot deliver webhooks to 
 (`krnl/crates/krnl-desktop/src/main.rs:229-242`, `krnl/crates/krnl-api/src/lib.rs:536-540`).
 Device Flow would supply a user sign-in and polling would bring changes to the desktop.
 
+## 21 Nov 2026: Google Sheets redirects return from their headers
+
+On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
+successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
+headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
+success-only body buffering with the 20 MB cap
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
+`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
+without waiting for the response body.
+
+## 21 Nov 2026: legacy sync changes with U+0000 keys
+
+Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade
+and sync replay, drop each legacy object entry whose key contains U+0000, at any depth, and apply
+the rest of the value at the original change's clock. A change whose field name contains U+0000
+cannot address a field and is excluded from the merge. Warnings identify the table, row and
+field. The original log and signed batches retain their original values. Tombstones always
+delete their row, regardless of any value they carry.
+
+## 20 Nov 2026: outbound redirects use HTTPS only
+
+Recorded in the KOB-187 GitHub port review.
+
+On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
+(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
+The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
+time and fail the outbound request if a redirect points to HTTP. When that failure reaches
+the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
+`server_error`, and the setup callback redirects with `github=failed`.
+
 ## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
 
 Decided in the KOB-187 G5 review brief.
@@ -92,6 +258,27 @@ verification and returns HTTP 413 with `FUNCTION_PAYLOAD_TOO_LARGE` as plain tex
 This bounds unauthenticated buffering in the core and adds the hosted limit when running without Vercel.
 With the webhook secret unset the core still returns 503 before reading the body. The setup route reads
 only the URL query.
+
+## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
+
+The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
+shared database before deleting. On the desktop, file metadata and its claims can arrive in different
+sync batches. Deleting the metadata writes a tombstone that removes it on every device.
+
+The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
+leave it alone, and the change log carries only the document fields. The desktop sweep requires local
+file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
+transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
+for a file that arrived by sync, each kept claim stays until a live row claims the same file.
+
+## 20 Nov 2026: outbound answers have a default size limit
+
+Recorded in the KOB-187 outbound client review (T0).
+
+On `main`, calls such as `gh` (`hub/convex/lib/github.ts:147-167`) read the full answer at any
+size with `res.text()` or `res.json()`. The Rust client's default cap is 32 MiB per response body
+to bound memory use. A request can set its own cap with `Request::limit`. The client returns
+`Failure::TooLarge` when the response body exceeds that request's cap.
 
 ## 20 Nov 2026: an answer from GitHub in the wrong shape is a server error
 
@@ -129,34 +316,47 @@ check still gets 503 from an unconfigured core.
 configuration, it uses `http://127.0.0.1:<bound port>`. Both addresses come from the core under D7. On
 `main`, pairing uses the request URL's parsed origin (`hub/convex/http.ts:198`).
 
-## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
+## 20 Nov 2026: the file sweep has no R2 notes to work on
 
-Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
+Decided by the orchestrator in the KOB-187 lane brief (S4).
 
-The core now has `main`'s ten GitHub and release tables (`hub/convex/schema.ts:849-1043`). Before it
-had them, krnl-import kept the installations, repositories, release feeds, pull request links and
-changelog entries of an export aside in `importedRows`. An import now writes them straight into their
-tables. The rows an earlier import kept are moved in by `github:moveIn`, a job `main` has no copy of,
-which runs at start and every five minutes with the other periodic jobs
-(`krnl/crates/krnl-api/src/functions/github_move_in.rs`). Each row keeps its id and creation time and
-goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
-reads it with the live rows and deleting for good takes it with its project, issue or workspace.
+On `main`, `sweepFiles` (`hub/server/files.ts:234`) has four steps. Steps 2 and 3 remove the R2
+objects named in `file_blobs`: a deletion's bytes, and an upload's whose metadata never committed.
+The core keeps local file bytes in its own encrypted database (`fileChunks`), as `main` does for a
+file whose `store` is `postgres`, and deletes them in the same write as their metadata
+(`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
+(`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
+other two.
 
-Which rows sync (D9): installations, repositories, release feeds, the records of the tries on their way
-to what changed? (`releaseSends`) and the pull requests no connected repository sent go with the
-workspace's structure; pull request links, changelog entries and proposals go with its issues. Handled
-webhook deliveries and the changes waiting for what changed? stay on the device that handled the
-delivery and sends them. The tries' records sync so that no device deletes a project for good while a
-try another device began may still reach what changed? (decided by the orchestrator during R4).
+## 20 Nov 2026: write receipts go when the next one is kept
 
-On `main` a feed takes its changes with it in the same write (`hub/convex/lib/releaseFeeds.ts`
-`dropFeed`). Here a feed turned off or disconnected on another device arrives by sync without the
-changes this device holds for it. One still waiting is forgotten when its next try begins, as `main`
-forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
-had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
-changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
-need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
-cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
+Decided by the KOB-187 port lane L5 (S4), under the brief's rule: the code stays unless an answer
+differs.
+
+On `main`, a write sent with an `opId` keeps its first answer as a receipt, and a resend gets that
+answer. `cleanupWriteReceipts` (`hub/server/engine/runtime.ts:1114`) deletes receipts older than 24
+hours, the 5,000 oldest on each five-minute run of `/api/jobs`. The core deletes every receipt older
+than 24 hours each time it keeps one (`krnl/crates/krnl-api/src/rpc.rs:246`). Neither looks at a
+receipt's age when it replays it. So they differ only in when a receipt over 24 hours old goes: on
+`main` within five minutes (later when more than 5,000 are waiting), in the core at the next write
+that keeps a receipt.
+
+Only a resend more than 24 hours after its write could see that. The one client that sends `opId`s
+(`hub/src/backend/client.ts:184-246`) tries a write at most four times, 0.3 to 1.2 seconds apart, each
+try within 90 seconds. No periodic job was added. A computer asleep for a day between two tries is
+the one case left: `main` would run that write again, and the core would give its first answer.
+
+## 20 Nov 2026: no count of RPC calls to purge
+
+Recorded by the KOB-187 port lane L5 (S4).
+
+On `main`, `takeRpcCalls` (`hub/server/rpcLimit.ts:17`) counts each caller's `/api/rpc` calls a minute
+in the `rpc_calls` table, so every server instance shares one count, and `purgeRpcCalls` (`:43`, the
+first thing `/api/jobs` runs, `hub/server/handler.ts:417`) forgets callers not seen for an hour. The
+core has no `rpc_calls` table and counts no `/api/rpc` calls: it listens on 127.0.0.1 for the one
+window holding its launch token. Its only count by caller, the client error reports'
+(`krnl/crates/krnl-api/src/functions/client_errors/report.rs` `Reporting`), is kept in memory until
+the app quits. There is nothing to purge, so `purgeRpcCalls` is not ported.
 
 ## 20 Nov 2026: Enable releases is off in the core
 
@@ -192,6 +392,47 @@ token, enable stops there before it takes the project's lease, and a command or 
 saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
 scope key, so that every member's device can open a link, and the seam is where that goes. The core's
 tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
+
+## 20 Nov 2026: half a surrogate pair in a sheet's tab name
+
+Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
+
+On `main`, a tab's name is read from Google's page with `JSON.parse` and its `&#…;` entities are
+replaced (`hub/server/googleSheets.ts:145-170`), and JavaScript keeps half of a UTF-16 surrogate pair
+as it is. A Rust string holds only whole characters. In the core
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs`), an entity that names half a pair becomes
+U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so it is listed only if
+one of the page's links names it, where `main` lists it either way. Google writes whole characters,
+so only a page made to do this meets it.
+
+## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
+
+Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
+
+The core now has `main`'s ten GitHub and release tables (`hub/convex/schema.ts:849-1043`). Before it
+had them, krnl-import kept the installations, repositories, release feeds, pull request links and
+changelog entries of an export aside in `importedRows`. An import now writes them straight into their
+tables. The rows an earlier import kept are moved in by `github:moveIn`, a job `main` has no copy of,
+which runs at start and every five minutes with the other periodic jobs
+(`krnl/crates/krnl-api/src/functions/github_move_in.rs`). Each row keeps its id and creation time and
+goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
+reads it with the live rows and deleting for good takes it with its project, issue or workspace.
+
+Which rows sync (D9): installations, repositories, release feeds, the records of the tries on their way
+to what changed? (`releaseSends`) and the pull requests no connected repository sent go with the
+workspace's structure; pull request links, changelog entries and proposals go with its issues. Handled
+webhook deliveries and the changes waiting for what changed? stay on the device that handled the
+delivery and sends them. The tries' records sync so that no device deletes a project for good while a
+try another device began may still reach what changed? (decided by the orchestrator during R4).
+
+On `main` a feed takes its changes with it in the same write (`hub/convex/lib/releaseFeeds.ts`
+`dropFeed`). Here a feed turned off or disconnected on another device arrives by sync without the
+changes this device holds for it. One still waiting is forgotten when its next try begins, as `main`
+forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
+had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
+changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
+need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
+cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
 
 ## 20 Nov 2026: what's true? on the desktop holds no token and enables nothing
 
@@ -230,102 +471,6 @@ an import brought has neither. On `main` every link has a credential (`hub/conve
   wants a credential.
 - `whatsTrue:overview` and the docs tools answer `not_configured` "what's true? encryption is not
   configured on this KRNL OS", where `main`'s `unseal(undefined, ...)` would throw.
-
-## 20 Nov 2026: outbound answers have a default size limit
-
-Recorded in the KOB-187 outbound client review (T0).
-
-On `main`, calls such as `gh` (`hub/convex/lib/github.ts:147-167`) read the full answer at any
-size with `res.text()` or `res.json()`. The Rust client's default cap is 32 MiB per response body
-to bound memory use. A request can set its own cap with `Request::limit`. The client returns
-`Failure::TooLarge` when the response body exceeds that request's cap.
-
-## 20 Nov 2026: outbound redirects use HTTPS only
-
-Recorded in the KOB-187 GitHub port review.
-
-On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
-(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
-The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
-time and fail the outbound request if a redirect points to HTTP. When that failure reaches
-the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
-`server_error`, and the setup callback redirects with `github=failed`.
-
-## 21 Nov 2026: Google Sheets redirects return from their headers
-
-On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
-successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
-headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
-success-only body buffering with the 20 MB cap
-(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
-`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
-without waiting for the response body.
-
-## 20 Nov 2026: half a surrogate pair in a sheet's tab name
-
-Recorded by the KOB-187 port lane L5 (S2), for the orchestrator to confirm.
-
-On `main`, a tab's name is read from Google's page with `JSON.parse` and its `&#…;` entities are
-replaced (`hub/server/googleSheets.ts:145-170`), and JavaScript keeps half of a UTF-16 surrogate pair
-as it is. A Rust string holds only whole characters. In the core
-(`krnl/crates/krnl-api/src/functions/google_sheets.rs`), an entity that names half a pair becomes
-U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so it is listed only if
-one of the page's links names it, where `main` lists it either way. Google writes whole characters,
-so only a page made to do this meets it.
-
-## 20 Nov 2026: the file sweep has no R2 notes to work on
-
-Decided by the orchestrator in the KOB-187 lane brief (S4).
-
-On `main`, `sweepFiles` (`hub/server/files.ts:234`) has four steps. Steps 2 and 3 remove the R2
-objects named in `file_blobs`: a deletion's bytes, and an upload's whose metadata never committed.
-The core keeps local file bytes in its own encrypted database (`fileChunks`), as `main` does for a
-file whose `store` is `postgres`, and deletes them in the same write as their metadata
-(`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
-(`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
-other two.
-
-## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
-
-The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
-shared database before deleting. On the desktop, file metadata and its claims can arrive in different
-sync batches. Deleting the metadata writes a tombstone that removes it on every device.
-
-The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
-leave it alone, and the change log carries only the document fields. The desktop sweep requires local
-file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
-transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
-for a file that arrived by sync, each kept claim stays until a live row claims the same file.
-
-## 20 Nov 2026: write receipts go when the next one is kept
-
-Decided by the KOB-187 port lane L5 (S4), under the brief's rule: the code stays unless an answer
-differs.
-
-On `main`, a write sent with an `opId` keeps its first answer as a receipt, and a resend gets that
-answer. `cleanupWriteReceipts` (`hub/server/engine/runtime.ts:1114`) deletes receipts older than 24
-hours, the 5,000 oldest on each five-minute run of `/api/jobs`. The core deletes every receipt older
-than 24 hours each time it keeps one (`krnl/crates/krnl-api/src/rpc.rs:246`). Neither looks at a
-receipt's age when it replays it. So they differ only in when a receipt over 24 hours old goes: on
-`main` within five minutes (later when more than 5,000 are waiting), in the core at the next write
-that keeps a receipt.
-
-Only a resend more than 24 hours after its write could see that. The one client that sends `opId`s
-(`hub/src/backend/client.ts:184-246`) tries a write at most four times, 0.3 to 1.2 seconds apart, each
-try within 90 seconds. No periodic job was added. A computer asleep for a day between two tries is
-the one case left: `main` would run that write again, and the core would give its first answer.
-
-## 20 Nov 2026: no count of RPC calls to purge
-
-Recorded by the KOB-187 port lane L5 (S4).
-
-On `main`, `takeRpcCalls` (`hub/server/rpcLimit.ts:17`) counts each caller's `/api/rpc` calls a minute
-in the `rpc_calls` table, so every server instance shares one count, and `purgeRpcCalls` (`:43`, the
-first thing `/api/jobs` runs, `hub/server/handler.ts:417`) forgets callers not seen for an hour. The
-core has no `rpc_calls` table and counts no `/api/rpc` calls: it listens on 127.0.0.1 for the one
-window holding its launch token. Its only count by caller, the client error reports'
-(`krnl/crates/krnl-api/src/functions/client_errors/report.rs` `Reporting`), is kept in memory until
-the app quits. There is nothing to purge, so `purgeRpcCalls` is not ported.
 
 ## 20 Nov 2026: an imported attachment moves into storage without reserving any
 

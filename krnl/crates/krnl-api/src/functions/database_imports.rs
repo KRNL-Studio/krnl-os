@@ -1,5 +1,7 @@
 //! Literal server import port of hub/convex/databaseImports.ts. Work is an action; each chunk's
 //! process is its own transaction, so a later failure keeps earlier committed writing chunks.
+use std::borrow::Cow;
+
 use krnl_core::access::{check, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
@@ -12,7 +14,7 @@ use super::database_relations::resolve_relations;
 use super::database_shared::{automatic, field, string};
 use super::database_values::{validate_cell, validate_values};
 use super::databases::{add_for, database_for, properties_arg, properties_for, AddRows};
-use super::js::{js_len, js_number, js_slice, truthy};
+use super::js::{js_len, js_number, js_slice, js_trim, truthy};
 use super::prosemirror::take_rows;
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
@@ -32,10 +34,14 @@ pub(super) const JOBS: Jobs = &[
     ("databaseImports:work", Job::Action(work)),
     ("databaseImports:process", Job::Mutation(process)),
     ("databaseImports:stop", Job::Mutation(stop)),
+    ("databaseImports:cleanChunks", Job::Mutation(clean_chunks)),
 ];
 const IMPORT_MAX_ROWS: f64 = 50_000.0;
 const IMPORT_CHUNK_ROWS: usize = 500;
+// TS: hub/shared/databaseImport.ts:4
+const IMPORT_HEADER_LIMIT: usize = 200;
 const CHUNK_CHARS: usize = 2_000_000;
+const CLEANUP_CHUNKS: usize = 16;
 const ERRORS_KEPT: usize = 100;
 const STALE_MS: f64 = 30.0 * 60_000.0;
 const STALE_UPLOAD_MS: f64 = 5.0 * 60_000.0;
@@ -49,14 +55,14 @@ fn number(d: &Doc, key: &str) -> f64 {
 fn active(job: &Doc) -> bool {
     matches!(str_of(job, "status"), "uploading" | "checking" | "writing")
 }
-// TS: hub/convex/databaseImports.ts:36 (messageOf)
+// TS: hub/convex/databaseImports.ts:39 (messageOf)
 fn message_of(error: &AppError) -> String {
     message_text(&error.to_string())
 }
 fn message_text(text: &str) -> String {
     js_slice(if text.is_empty() { "Something went wrong" } else { text }, 300).to_owned()
 }
-// TS: hub/convex/databaseImports.ts:48 (mineFor)
+// TS: hub/convex/databaseImports.ts:51 (mineFor)
 fn mine_for(ctx: &Ctx, r: &Read, id: &str) -> AppResult<(Doc, Doc)> {
     let job = r.get(Table::DatabaseImports, id)?.ok_or_else(|| fail("not_found", "No such import"))?;
     let me = require_member(ctx, r, str_of(&job, "workspaceId"))?;
@@ -65,7 +71,7 @@ fn mine_for(ctx: &Ctx, r: &Read, id: &str) -> AppResult<(Doc, Doc)> {
     }
     Ok((job, me))
 }
-// TS: hub/convex/databaseImports.ts:57 (mappingOf)
+// TS: hub/convex/databaseImports.ts:60 (mappingOf)
 fn mapping_of<'a>(properties: &'a [Value], columns: &[Option<String>]) -> Vec<Option<&'a Value>> {
     columns
         .iter()
@@ -74,7 +80,29 @@ fn mapping_of<'a>(properties: &'a [Value], columns: &[Option<String>]) -> Vec<Op
         })
         .collect()
 }
-// TS: hub/convex/databaseImports.ts:62 (rowFor)
+// TS: hub/shared/databaseImport.ts:7 (importHeaderLabel)
+fn import_header_label(header: &str) -> String {
+    let mut label = String::new();
+    let mut length = 0;
+    for ch in header.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        length += ch.len_utf16();
+        if length > IMPORT_HEADER_LIMIT {
+            break;
+        }
+        label.push(ch);
+    }
+    label
+}
+// TS: hub/convex/databaseImports.ts:64 (matchesReference)
+fn matches_reference(property: &Value, key: Option<&Value>) -> bool {
+    key.is_some_and(|key| field(key, "id") == field(property, "id"))
+        || matches!(string(field(property, "type")), "person" | "relation" | "select" | "status" | "multi_select")
+}
+
+// TS: hub/convex/databaseImports.ts:69 (rowFor)
 #[allow(clippy::too_many_arguments, reason = "literal rowFor arguments shared by both passes")]
 fn row_for(
     ctx: &Ctx,
@@ -86,7 +114,32 @@ fn row_for(
     record: &[String],
     key: Option<&Value>,
 ) -> Result<Value, String> {
-    let values = csv_values(record, mapping, members).map_err(|s| message_text(&s))?;
+    let cleaned = if record.iter().any(|cell| cell.contains('\0')) {
+        Cow::Owned(record.iter().map(|cell| cell.replace('\0', "")).collect::<Vec<_>>())
+    } else {
+        Cow::Borrowed(record)
+    };
+    let values = csv_values(&cleaned, mapping, members).map_err(|s| message_text(&s))?;
+    for (i, property) in mapping.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
+        let kind = string(field(property, "type"));
+        if !matches_reference(property, key) {
+            continue;
+        }
+        let cell = record.get(i).map_or("", String::as_str);
+        let name = string(field(property, "name"));
+        if !cell.contains('\0') {
+            continue;
+        }
+        let id = string(field(property, "id"));
+        // A reference with a null character cannot be an ID or be looked up as a title in the hosted store.
+        if kind != "relation"
+            && csv_values(&record[i..=i], &[Some(property)], members)
+                .is_ok_and(|original| original.get(id) == values.get(id))
+        {
+            continue;
+        }
+        return Err(format!("{name}: A null character changes the imported value."));
+    }
     // csvValues inserts in column order; serde_json maps sort their keys. Keep the TS first refusal.
     for mapped in mapping.iter().flatten().filter(|p| !automatic(field(p, "type"))) {
         let id = string(field(mapped, "id"));
@@ -119,7 +172,7 @@ fn row_for(
     .map_err(|e| message_of(&e))?;
     validate_values(properties, &Value::Object(resolved)).map_err(|e| message_of(&e))
 }
-// TS: hub/convex/databaseImports.ts:95 (membersOf)
+// TS: hub/convex/databaseImports.ts:115 (membersOf)
 fn members_of(r: &Read, me: &Doc) -> AppResult<Vec<Value>> {
     let range = Index::get(Table::Members, "by_workspaceId_and_kind")?.eq("workspaceId", str_of(me, "workspaceId"));
     let rows = take_visible(
@@ -132,14 +185,25 @@ fn members_of(r: &Read, me: &Doc) -> AppResult<Vec<Value>> {
     .0;
     Ok(rows.into_iter().map(|m| json!({"id": m.get().get("_id"), "name": m.get().get("name")})).collect())
 }
-// TS: hub/convex/databaseImports.ts:104 (dropChunks)
+// TS: hub/convex/databaseImports.ts:124 (dropChunks)
 fn drop_chunks(w: &Write, id: &str) -> AppResult<()> {
     let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id);
-    for chunk in take_rows(w.walk(&range, Order::Asc, None)?, 101) {
-        w.delete(Table::DatabaseImportChunks, str_of(&chunk, "_id"))?;
+    let chunks = take_rows(w.walk(&range, Order::Asc, None)?, CLEANUP_CHUNKS);
+    for chunk in &chunks {
+        w.delete(Table::DatabaseImportChunks, str_of(chunk, "_id"))?;
+    }
+    if chunks.len() == CLEANUP_CHUNKS {
+        scheduler::run_after(w, 0.0, "databaseImports:cleanChunks", json!({"importId": id}))?;
     }
     Ok(())
 }
+
+// TS: hub/convex/databaseImports.ts:134 (cleanChunks)
+fn clean_chunks(_: &App, w: &Write, a: Value) -> AppResult<Value> {
+    drop_chunks(w, &import_args(a)?)?;
+    Ok(Value::Null)
+}
+
 fn indian_count(n: f64) -> String {
     let digits = format!("{n:.0}");
     let mut out = String::new();
@@ -152,7 +216,7 @@ fn indian_count(n: f64) -> String {
     }
     out
 }
-// TS: hub/convex/databaseImports.ts:113 (stopJob)
+// TS: hub/convex/databaseImports.ts:144 (stopJob)
 fn stop_job(w: &Write, job: &Doc, message: &str) -> AppResult<()> {
     if !active(job) {
         return Ok(());
@@ -166,7 +230,7 @@ fn stop_job(w: &Write, job: &Doc, message: &str) -> AppResult<()> {
     w.patch(
         Table::DatabaseImports,
         str_of(job, "_id"),
-        fields(json!({"status":"failed", "message":message, "finishedAt":js_number(now_ms())})),
+        fields(json!({"status":"failed", "sourceNeeded":null, "workerId":null, "message":message, "finishedAt":js_number(now_ms())})),
     )?;
     drop_chunks(w, str_of(job, "_id"))
 }
@@ -177,11 +241,13 @@ struct StartArgs {
     batch_id: String,
     total: f64,
     columns: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "optional")]
+    headers: Option<Vec<String>>,
     new_properties: Value,
     #[serde(default, deserialize_with = "optional")]
     key_property: Option<String>,
 }
-// TS: hub/convex/databaseImports.ts:124 (start)
+// TS: hub/convex/databaseImports.ts:155 (start)
 fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: StartArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -192,7 +258,13 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !a.total.is_finite() || a.total.fract() != 0.0 || !(1.0..=IMPORT_MAX_ROWS).contains(&a.total) {
         return Err(fail("bad_request", "Import 1 to 50,000 rows at a time"));
     }
-    if a.batch_id.is_empty() || js_len(&a.batch_id) > 200 || a.columns.len() > 100 {
+    if a.batch_id.is_empty()
+        || js_len(&a.batch_id) > 200
+        || a.columns.len() > 100
+        || a.headers.as_ref().is_some_and(|headers| {
+            headers.len() != a.columns.len() || headers.iter().any(|header| js_len(header) > IMPORT_HEADER_LIMIT)
+        })
+    {
         return Err(fail("bad_request", "Invalid import"));
     }
     let now = now_ms();
@@ -238,6 +310,22 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let mut job = fields(
         json!({"workspaceId": me.get("workspaceId"), "databaseId":a.database_id, "createdBy":me.get("_id"), "batchId":a.batch_id, "status":"uploading", "total":js_number(a.total), "received":0, "done":0, "columns":a.columns, "added":0, "updated":0, "errors":[], "errorCount":0, "startedAt":js_number(now)}),
     );
+    if let Some(headers) = a.headers {
+        // TS: hub/shared/databaseImport.ts:17 (importHeaderLabels)
+        let labels: Vec<_> =
+            headers
+                .iter()
+                .zip(&a.columns)
+                .map(|(header, column)| {
+                    if column.as_deref().is_none_or(str::is_empty) {
+                        String::new()
+                    } else {
+                        import_header_label(header)
+                    }
+                })
+                .collect();
+        job.insert("headers".into(), json!(labels));
+    }
     if let Some(key) = a.key_property.filter(|s| !s.is_empty()) {
         job.insert("keyProperty".into(), json!(key));
     }
@@ -260,24 +348,39 @@ struct ChunkArgs {
     offset: f64,
     records: Vec<Vec<String>>,
 }
-// TS: hub/convex/databaseImports.ts:185 (addChunk)
+// TS: hub/convex/databaseImports.ts:219 (scheduleWork)
+fn schedule_work(w: &Write, import_id: &str, mut patch: Doc) -> AppResult<()> {
+    let worker = scheduler::run_after(w, 0.0, "databaseImports:work", json!({"importId":import_id}))?;
+    patch.insert("workerId".into(), json!(worker));
+    w.patch(Table::DatabaseImports, import_id, patch)?;
+    Ok(())
+}
+
+fn public_job(mut job: Doc) -> Value {
+    job.remove("workerId");
+    Value::Object(job)
+}
+
+// TS: hub/convex/databaseImports.ts:228 (addChunk)
 fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: ChunkArgs = args(a)?;
     id_arg(&a.import_id, Table::DatabaseImports, "importId")?;
-    let (job, _) = mine_for(ctx, w, &a.import_id)?;
-    if str_of(&job, "status") != "uploading" {
+    let (job, me) = mine_for(ctx, w, &a.import_id)?;
+    let status = str_of(&job, "status");
+    let restoring = job.contains_key("sourceNeeded") && matches!(status, "checking" | "writing");
+    if status != "uploading" && !restoring {
         return Err(fail("conflict", "This import is no longer taking rows"));
     }
     let received = number(&job, "received");
-    if a.offset < received {
+    if !restoring && a.offset < received {
         return Ok(json!({"received":js_number(received)}));
     }
-    if a.offset != received {
+    if a.offset != if restoring { number(&job, "done") } else { received } {
         return Err(fail("bad_request", "Rows arrived out of order"));
     }
     if a.records.is_empty()
         || a.records.len() > IMPORT_CHUNK_ROWS
-        || received + a.records.len() as f64 > number(&job, "total")
+        || a.offset + a.records.len() as f64 > number(&job, "total")
     {
         return Err(fail("bad_request", "Invalid chunk of rows"));
     }
@@ -294,19 +397,60 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if chars > CHUNK_CHARS {
         return Err(fail("bad_request", "These rows are too large to send together"));
     }
-    // The hosted store drops U+0000 from every string it keeps (hub/server/engine/runtime.ts:100 storedJson),
-    // so the records are kept without it, after the checks above counted them as sent.
-    let records: Vec<Vec<String>> =
-        a.records.into_iter().map(|row| row.into_iter().map(|s| s.replace('\0', "")).collect()).collect();
-    let received = received + records.len() as f64;
+    let next_received = received + a.records.len() as f64;
+    let has_nuls = a.records.iter().flatten().any(|cell| cell.contains('\0'));
+    if has_nuls || restoring {
+        let database = database_for(ctx, w, &me, str_of(&job, "databaseId"), Level::Edit)?;
+        let properties = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
+        let mapping = mapping_of(properties, &columns);
+        let key = properties.iter().find(|p| p.get("id") == job.get("keyProperty"));
+        for (row, record) in a.records.iter().enumerate() {
+            for (cell, property) in record.iter().zip(&mapping) {
+                if let Some(property) = property.filter(|p| matches_reference(p, key) && cell.contains('\0')) {
+                    let row = a.offset + row as f64 + 2.0;
+                    let name = string(field(property, "name"));
+                    return Err(fail(
+                        "bad_request",
+                        format!("Row {row}: {name}: A null character changes the imported value."),
+                    ));
+                }
+            }
+        }
+    }
+    // Older workers read the array. Escape original text separately if storage would change it.
+    let original = if has_nuls { serde_json::to_string(&a.records)? } else { String::new() };
+    let records: Vec<Vec<String>> = if has_nuls {
+        a.records.iter().map(|row| row.iter().map(|cell| cell.replace('\0', "")).collect()).collect()
+    } else {
+        a.records
+    };
+    if restoring {
+        let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?
+            .eq("importId", a.import_id.as_str())
+            .eq("offset", js_number(a.offset));
+        let staged = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop();
+        let Some(staged) = staged.filter(|chunk| {
+            !chunk.contains_key("originalRecords")
+                && number(&job, "sourceNeeded") == records.len() as f64
+                && chunk.get("records") == Some(&json!(records))
+        }) else {
+            return Err(fail("conflict", "These rows do not match the staged import. Choose the original source."));
+        };
+        w.patch(Table::DatabaseImportChunks, str_of(&staged, "_id"), fields(json!({"originalRecords":original})))?;
+        schedule_work(w, &a.import_id, fields(json!({"sourceNeeded":null})))?;
+        return Ok(json!({"received":js_number(number(&job, "received"))}));
+    }
     w.insert(
         Table::DatabaseImportChunks,
-        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records})),
+        fields(
+            json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records,"originalRecords":original}),
+        ),
     )?;
-    w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(received)})))?;
-    Ok(json!({"received":js_number(received)}))
+    w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(next_received)})))?;
+    Ok(json!({"received":js_number(next_received)}))
 }
-// TS: hub/convex/databaseImports.ts:209 (run)
+// TS: hub/convex/databaseImports.ts:276 (run)
 fn run(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let id = import_args(a)?;
     let (job, _) = mine_for(ctx, w, &id)?;
@@ -316,16 +460,15 @@ fn run(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if number(&job, "received") != number(&job, "total") {
         return Err(fail("bad_request", "Not every row arrived. Start the import again."));
     }
-    w.patch(Table::DatabaseImports, &id, fields(json!({"status":"checking", "done":0})))?;
-    scheduler::run_after(w, 0.0, "databaseImports:work", json!({"importId":id}))?;
+    schedule_work(w, &id, fields(json!({"status":"checking", "done":0})))?;
     Ok(Value::Null)
 }
-// TS: hub/convex/databaseImports.ts:222 (get)
+// TS: hub/convex/databaseImports.ts:288 (get)
 fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let id = import_args(a)?;
     let (job, me) = mine_for(ctx, r, &id)?;
     check(&viewer_for(&me), job, &in_workspace)
-        .map(|d| d.map(Value::Object))
+        .map(|d| d.map(public_job))
         .ok_or_else(|| fail("not_found", "No such import"))
 }
 #[derive(Deserialize)]
@@ -333,7 +476,7 @@ fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 struct DatabaseArgs {
     database_id: String,
 }
-// TS: hub/convex/databaseImports.ts:229 (latest)
+// TS: hub/convex/databaseImports.ts:295 (latest)
 fn latest(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
@@ -350,37 +493,66 @@ fn latest(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         Some(50),
     )
     .0;
-    Ok(rows.into_iter().next().map_or_else(|| Visible::empty().map(|()| Value::Null), |d| d.map(Value::Object)))
+    Ok(rows.into_iter().next().map_or_else(|| Visible::empty().map(|()| Value::Null), |d| d.map(public_job)))
 }
-// TS: hub/convex/databaseImports.ts:250 (work)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkerArgs {
+    import_id: String,
+    #[serde(default)]
+    scheduled_id: Option<String>,
+    #[serde(default)]
+    handoff: bool,
+}
+
+// TS: hub/convex/databaseImports.ts:316 (work)
 fn work(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
-    let id = import_args(a)?;
+    let WorkerArgs { import_id, scheduled_id, .. } = args(a)?;
+    id_arg(&import_id, Table::DatabaseImports, "importId")?;
     let began = now_ms();
     let result = (|| -> AppResult<()> {
         loop {
-            let step = ctx.write(|w| process(ctx.app, w, json!({"importId":id})))?;
+            let handoff = now_ms() - began > WORKER_MS;
+            let step = ctx.write(|w| {
+                process(ctx.app, w, json!({"importId":import_id,"scheduledId":scheduled_id,"handoff":handoff}))
+            })?;
             if step.get("finished") == Some(&Value::Bool(true)) {
-                return Ok(());
-            }
-            if now_ms() - began > WORKER_MS {
-                ctx.write(|w| scheduler::run_after(w, 0.0, "databaseImports:work", json!({"importId":id})))?;
                 return Ok(());
             }
         }
     })();
     if let Err(e) = result {
-        ctx.write(|w| stop(ctx.app, w, json!({"importId":id, "message":message_of(&e)})))?;
+        ctx.write(|w| {
+            stop(ctx.app, w, json!({"importId":import_id,"scheduledId":scheduled_id,"message":message_of(&e)}))
+        })?;
     }
     Ok(Value::Null)
 }
-// TS: hub/convex/databaseImports.ts:272 (process)
+// TS: hub/convex/databaseImports.ts:335 (process)
 fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    let id = import_args(a)?;
+    let WorkerArgs { import_id: id, scheduled_id, handoff } = args(a)?;
+    id_arg(&id, Table::DatabaseImports, "importId")?;
     let Some(job) = w.get(Table::DatabaseImports, &id)? else {
         return Ok(json!({"finished":true}));
     };
-    if !matches!(str_of(&job, "status"), "checking" | "writing") {
+    if job.contains_key("sourceNeeded") || !matches!(str_of(&job, "status"), "checking" | "writing") {
         return Ok(json!({"finished":true}));
+    }
+    let worker = job.get("workerId").and_then(Value::as_str);
+    if worker.is_some() && worker != scheduled_id.as_deref() {
+        return Ok(json!({"finished":true}));
+    }
+    if let (None, Some(id_of_worker)) = (worker, scheduled_id.as_deref()) {
+        if scheduler::has_later_import_worker(w, &id, id_of_worker)? {
+            return Ok(json!({"finished":true}));
+        }
+    }
+    if handoff {
+        schedule_work(w, &id, Doc::new())?;
+        return Ok(json!({"finished":true}));
+    }
+    if let (None, Some(id_of_worker)) = (worker, scheduled_id.as_deref()) {
+        w.patch(Table::DatabaseImports, &id, fields(json!({"workerId":id_of_worker})))?;
     }
     let me = w
         .get(Table::Members, str_of(&job, "createdBy"))?
@@ -388,6 +560,29 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         .ok_or_else(|| fail("forbidden", "The member who started this import has left the workspace"))?;
     let ctx = Ctx::new(app, &app.identity);
     let database = database_for(&ctx, w, &me, str_of(&job, "databaseId"), Level::Edit)?;
+    let properties = database.get("properties").cloned().unwrap_or(Value::Null);
+    let props = properties.as_array().map(Vec::as_slice).unwrap_or_default();
+    let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
+    let mapping = mapping_of(props, &columns);
+    for (i, (column, property)) in columns.iter().zip(&mapping).enumerate() {
+        if column.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        let reason = match property {
+            None => "its property was removed.",
+            Some(p) if automatic(field(p, "type")) => "its property is now filled in automatically.",
+            Some(_) => continue,
+        };
+        let header = job
+            .get("headers")
+            .and_then(|headers| headers.get(i))
+            .and_then(Value::as_str)
+            .map(import_header_label)
+            .filter(|header| !header.is_empty())
+            .unwrap_or_else(|| (i + 1).to_string());
+        stop_job(w, &job, &format!("The column {header} can no longer be imported: {reason}"))?;
+        return Ok(json!({"finished":true}));
+    }
     let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?
         .eq("importId", id.as_str())
         .eq("offset", js_number(number(&job, "done")));
@@ -395,17 +590,34 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         .into_iter()
         .next()
         .ok_or_else(|| fail("conflict", "Some of the rows were lost. Start the import again."))?;
-    let properties = database.get("properties").cloned().unwrap_or(Value::Null);
-    let props = properties.as_array().map(Vec::as_slice).unwrap_or_default();
-    let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
-    let mapping = mapping_of(props, &columns);
     let key = job
         .get("keyProperty")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .and_then(|key| props.iter().find(|p| field(p, "id") == key));
+    let staged = chunk.get("records").unwrap_or(&Value::Null);
+    let original = staged.as_str().or_else(|| chunk.get("originalRecords").and_then(Value::as_str));
+    let records: Vec<Vec<String>> = if let Some(original) = original.filter(|s| !s.is_empty()) {
+        serde_json::from_str(original)?
+    } else {
+        serde_json::from_value(staged.clone())?
+    };
+    if original.is_none()
+        && records.iter().any(|row| {
+            mapping.iter().enumerate().any(|(i, p)| {
+                p.is_some_and(|p| {
+                    matches_reference(p, key)
+                        && (key.is_some_and(|key| field(key, "id") == field(p, "id"))
+                            || row.get(i).is_some_and(|cell| !js_trim(cell).is_empty()))
+                })
+            })
+        })
+    {
+        // Old arrays cannot prove which matches changed when storage dropped null characters.
+        w.patch(Table::DatabaseImports, &id, fields(json!({"sourceNeeded": records.len()})))?;
+        return Ok(json!({"finished":true}));
+    }
     let members = members_of(w, &me)?;
-    let records: Vec<Vec<String>> = serde_json::from_value(chunk.get("records").cloned().unwrap_or(Value::Null))?;
     let done = number(&job, "done") + records.len() as f64;
     let rows: Vec<_> = records
         .iter()
@@ -430,7 +642,7 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         let last = !more;
         let finished = last && error_count != 0.0;
         if last && error_count != 0.0 {
-            patch.extend(fields(json!({"status":"failed", "message":"Nothing was imported. Fix the rows below and import the file again.", "finishedAt":js_number(now_ms())})));
+            patch.extend(fields(json!({"status":"failed", "workerId":null, "message":"Nothing was imported. Fix the rows below and import the file again.", "finishedAt":js_number(now_ms())})));
         } else if last {
             patch.extend(fields(json!({"status":"writing", "done":0})));
         }
@@ -462,7 +674,7 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         json!({"done":js_number(done), "added":js_number(number(&job, "added") + field(&added, "added").as_f64().unwrap_or(f64::NAN)), "updated":js_number(number(&job, "updated") + field(&added, "updated").as_f64().unwrap_or(f64::NAN))}),
     );
     if finished {
-        patch.extend(fields(json!({"status":"done", "finishedAt":js_number(now_ms())})));
+        patch.extend(fields(json!({"status":"done", "workerId":null, "finishedAt":js_number(now_ms())})));
     }
     w.patch(Table::DatabaseImports, &id, patch)?;
     Ok(json!({"finished":finished}))
@@ -472,17 +684,26 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
 struct StopArgs {
     import_id: String,
     message: String,
+    #[serde(default)]
+    scheduled_id: Option<String>,
 }
-// TS: hub/convex/databaseImports.ts:338 (stop)
+// TS: hub/convex/databaseImports.ts:428 (stop)
 fn stop(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let a: StopArgs = args(a)?;
     id_arg(&a.import_id, Table::DatabaseImports, "importId")?;
-    if let Some(job) = w.get(Table::DatabaseImports, &a.import_id)? {
-        stop_job(w, &job, &a.message)?;
+    if let Some(job) = w.get(Table::DatabaseImports, &a.import_id)?.filter(|job| !job.contains_key("sourceNeeded")) {
+        let current = match (job.get("workerId").and_then(Value::as_str), a.scheduled_id.as_deref()) {
+            (Some(worker), scheduled) => Some(worker) == scheduled,
+            (None, Some(scheduled)) => !scheduler::has_later_import_worker(w, &a.import_id, scheduled)?,
+            (None, None) => true,
+        };
+        if current {
+            stop_job(w, &job, &a.message)?;
+        }
     }
     Ok(Value::Null)
 }
-// TS: hub/convex/databaseImports.ts:349 (cancel)
+// TS: hub/convex/databaseImports.ts:443 (cancel)
 fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let id = import_args(a)?;
     stop_job(w, &mine_for(ctx, w, &id)?.0, "The import was cancelled.")?;

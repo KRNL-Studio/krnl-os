@@ -25,7 +25,7 @@ import { databaseReachable, engineSchema } from './engine/runtime';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { checkConfig } from './configCheck';
 import { deployedCommit } from './version';
-import { handleClientError, reportServerError } from './clientErrors';
+import { callersOwn, handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { isDocsTool } from '../convex/lib/whatsTrue';
 import { appModules, moduleLoaders } from './modules';
@@ -117,7 +117,7 @@ async function runCall(root: Root, call: Call) {
     return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : await writesOf(root) };
   } catch (e) {
     // An error the function threw on purpose (ConvexError) is the app talking. Anything else is a bug or an outage.
-    if (!(e && typeof e === 'object' && Symbol.for('ConvexError') in e)) root.background.push(reportServerError(call.path, e));
+    if (!(e && typeof e === 'object' && Symbol.for('ConvexError') in e) && !callersOwn(root.identity, e)) root.background.push(reportServerError(call.path, e));
     return errorBody(e);
   }
 }
@@ -420,6 +420,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       const ran = await runDueJobs();
+      await runMutation(newRoot(null), { component: '', udfPath: 'deletions:sweep' }, {}).catch((error) =>
+        console.error('purge recovery failed', error),
+      );
       // Changes on their way to what changed? whose try was lost with the server that ran it (convex/releaseFeeds.ts).
       await runMutation(newRoot(null), { component: '', udfPath: 'releaseFeeds:sweep' }, {}).catch((error) =>
         console.error('release feed sweep failed', error),

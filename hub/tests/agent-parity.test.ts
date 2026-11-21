@@ -163,6 +163,8 @@ const PEOPLE: Record<string, string> = {
     "Undoes a batch from the toast that follows it. An agent's writes share one undo batch that a person can undo.",
   'devmode.connect':
     "Approves one person's browser to pin on one site and gives its token once. The browser being trusted is the person's own.",
+  'filesAccess.copyBatch':
+    "The editor copies attachments when a person pastes between pages. Agents can read the source file and upload it to the destination page.",
   'github.connectUrl':
     "Installing the GitHub App on a GitHub account happens on GitHub, signed in as that account's owner.",
   'historyWeb.ingestMine':

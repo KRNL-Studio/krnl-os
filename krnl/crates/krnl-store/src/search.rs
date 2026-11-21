@@ -239,6 +239,12 @@ impl<'c> Read<'c> {
     fn hits(&self, query: &SearchQuery) -> Result<Vec<Hit>> {
         // TS: runtime.ts:826, no words means no rows.
         let Some(tsquery) = engine_query(&query.text) else { return Ok(Vec::new()) };
+        // TS builds/casts filter parameters only after the no-words return.
+        for (_, want) in &query.eq {
+            if let Want::Equal(value) = want {
+                crate::docs::refuse_nul(value, true)?;
+            }
+        }
         let probes = probes(&tsquery);
         if probes.is_empty() {
             return Ok(Vec::new());
@@ -443,15 +449,21 @@ fn jsonb_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Gives `conn` the function the words tables' triggers call, `krnl_search_lexemes(json)`: the
-/// lexemes of a field from its JSON (`doc -> '$.field'`, null when the row has no such field), as a
-/// JSON array. Every connection has it, so every write keeps the words tables (`search!`).
+/// Registers the search triggers' lexeme extractor and JSONB equality for compound scan keys.
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function("krnl_search_lexemes", 1, flags, |ctx| {
         let json = ctx.get_raw(0).as_str_or_null().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         let words = lexemes(json).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         Ok(Value::from(words).to_string())
+    })?;
+    conn.create_scalar_function("krnl_jsonb_eq", 2, flags, |ctx| {
+        let Some(left) = ctx.get::<Option<String>>(0)? else {
+            return Ok(false);
+        };
+        let right: String = ctx.get(1)?;
+        let parse = |text: &str| serde_json::from_str(text).map_err(|e| rusqlite::Error::UserFunctionError(e.into()));
+        Ok(jsonb_eq(&parse(&left)?, &parse(&right)?))
     })
 }
 
@@ -710,6 +722,31 @@ mod tests {
             SearchIndex::get(Table::Messages, "search_title").unwrap_err().to_string(),
             "Search index \"search_title\" is not declared on \"messages\""
         );
+    }
+
+    #[test]
+    fn raw_nul_filters_refuse_only_when_search_has_words() {
+        let store = Store::open(&temp_db("search-nul-filter"), &[36u8; 32]).unwrap();
+        let id = store
+            .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId":"w","channelId":"c","body":"alpha"}))))
+            .unwrap();
+        let log = store.ops_since(0, 10000).unwrap();
+        for value in [json!("c\u{0}"), json!(["c\u{0}"]), json!({"bad\u{0}key":"c"})] {
+            for text in ["alpha", "no_matches"] {
+                let query = in_w(text).eq("channelId", value.clone());
+                let error = store.read(|r| r.search(&query).map(|_| ())).unwrap_err();
+                assert!(error.to_string().contains("U+0000"), "{error:#}");
+            }
+            for text in ["", "!!!"] {
+                assert!(found(&store, &in_w(text).eq("channelId", value.clone())).is_empty());
+            }
+        }
+        assert!(found(&store, &in_w("alpha").eq("channelId", r"c\u0000")).is_empty());
+        assert_eq!(found(&store, &in_w("alpha").eq("channelId", "c\u{0}").eq("channelId", "c")), [id]);
+        let wrong_field = in_w("alpha").eq("channelId", "c\u{0}").eq("body", "x");
+        let error = store.read(|r| r.search(&wrong_field).map(|_| ())).unwrap_err();
+        assert!(error.to_string().contains("not one of the index's filter fields"));
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
     }
 
     /// At most 1024 rows, and a `.filter()` after the search sees only those.

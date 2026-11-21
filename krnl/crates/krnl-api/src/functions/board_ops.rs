@@ -89,8 +89,25 @@ impl<'de> Deserialize<'de> for Node {
         d.deserialize_any(V)
     }
 }
+/// How deep a board's or a change's JSON may nest before it is read. `JSON.parse` has no limit of its
+/// own, and today's checks then refuse anything past 200 levels (`safe_ids`) in JavaScript that
+/// recurses as this does. Here reading takes a stack frame a level, so text deeper than this is
+/// refused unread, as JSON that does not parse: the limit pages have (krnl-docs
+/// `MAX_STORED_JSON_DEPTH`), which fits a tokio worker's stack in a debug build too.
+/// krnl/DECISIONS.md, "board JSON past 512 levels is refused unread".
+pub(crate) const MAX_JSON_DEPTH: usize = krnl_docs::document::MAX_STORED_JSON_DEPTH;
+
+/// serde_json's error for text that nests past `MAX_JSON_DEPTH`.
+pub(crate) fn too_deep(s: &str) -> Option<serde_json::Error> {
+    (!krnl_docs::document::nests_within(s, MAX_JSON_DEPTH))
+        .then(|| <serde_json::Error as de::Error>::custom("JSON nests too deep to read"))
+}
+
 impl Node {
     pub fn parse(s: &str) -> Result<Self, serde_json::Error> {
+        if let Some(refused) = too_deep(s) {
+            return Err(refused);
+        }
         let mut de = serde_json::Deserializer::from_str(s);
         de.disable_recursion_limit();
         let value = Self::deserialize(&mut de)?;

@@ -159,7 +159,13 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                 <strong>{creating ? 'Creating…' : 'New inline database'}</strong>
                 <span>An empty table in this project, shown here.</span>
               </button>
-              <button type="button" className="db-linked-choice" onClick={() => setLinking(true)}>
+              <button
+                type="button"
+                className="db-linked-choice"
+                // Focusing the button on press shows the editor toolbar and moves it before click.
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setLinking(true)}
+              >
                 <strong>Link existing database</strong>
                 <span>Show a view of a database you can already see.</span>
               </button>
@@ -177,6 +183,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
               className="db-cell-input max-md:min-h-11"
               aria-label="Find a database"
               placeholder="Find a database"
+              autoFocus
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />

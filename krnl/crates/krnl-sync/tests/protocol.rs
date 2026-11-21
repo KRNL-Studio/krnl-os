@@ -7,6 +7,138 @@ use krnl_core::Table;
 use krnl_identity::{Role, SignedCard};
 use serde_json::json;
 
+#[test]
+fn legacy_text_upgrade_matches_replay_and_keeps_signed_history() {
+    let mut a = owner("legacy-text");
+    let b = join_direct(&a, Role::Member, "replay-text");
+    let legacy = obj(json!({
+        "title": "re\0lease",
+        "description": {"lines": ["a\0b", "\\u0000", null]}
+    }));
+    let id = a
+        .store
+        .write(|w| {
+            let id = w.insert(Table::Issues, legacy.clone())?;
+            // Model the pre-upgrade writer, which kept these values in both stores of the data.
+            w.conn().execute("delete from migrations where name = 'normalizeText/001-strip-nul'", [])?;
+            w.conn().execute("update issues set doc = ?2 where id = ?1", [&id, &serde_json::to_string(&legacy)?])?;
+            for (field, value) in &legacy {
+                w.conn().execute(
+                    "update ops set value = ?3 where id = ?1 and field = ?2",
+                    [&id, field, &value.to_string()],
+                )?;
+            }
+            Ok(id)
+        })
+        .unwrap();
+    let row = |device: &Device| {
+        device
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row("select created, cast(doc as blob) from issues where id = ?1", [&id], |row| {
+                    Ok((row.get::<_, f64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?)
+            })
+            .unwrap()
+    };
+    let words = |device: &Device| {
+        device
+            .store
+            .read(|r| {
+                let mut stmt =
+                    r.conn().prepare("select lexeme from issues_search_title where id = ?1 order by lexeme")?;
+                let words = stmt.query_map([&id], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(words)
+            })
+            .unwrap()
+    };
+    let unupgraded_words = words(&a);
+    let before = a.store.ops_since(0, 100_000).unwrap();
+    a.seal_new().unwrap();
+    let hello = b.hello().unwrap();
+    let original = a.pack_for(&hello).unwrap();
+    assert!(original.batches.iter().any(|batch| batch.peek().unwrap().scope == krnl_sync::Scope::Issues));
+    assert_eq!(issue(&a, &id).unwrap()["title"], "re\0lease");
+    a.close();
+    a.reopen();
+
+    assert_eq!(a.store.ops_since(0, 100_000).unwrap(), before);
+    assert_eq!(a.seal_new().unwrap(), 0);
+    assert_eq!(a.pack_for(&hello).unwrap().batches, original.batches);
+    let replayed = b.receive(&original).unwrap();
+    assert!(replayed.refused.is_empty(), "{replayed:?}");
+    assert_eq!(row(&a), row(&b));
+    let replayed = issue(&b, &id).unwrap();
+    assert_eq!(replayed["title"], "release");
+    assert_eq!(replayed["description"], json!({"lines": ["ab", "\\u0000", null]}));
+    assert_ne!(words(&b), unupgraded_words);
+    assert_eq!(words(&a), words(&b));
+}
+
+#[test]
+fn legacy_nul_keys_are_dropped_from_values_without_losing_edits_or_the_batch_chain() {
+    let mut a = owner("legacy-key");
+    let b = join_direct(&a, Role::Member, "replay-key");
+    let id =
+        a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "before", "description": "keep me"})))).unwrap();
+    send(&a, &b);
+    let hello = b.hello().unwrap();
+
+    let earlier = json!({"nested": [{"bad\0key": 1, "keep": "first"}]});
+    let latest = json!({"nested": [{"bad\0key": 1, "keep": "latest", "bad": "valid"}], "also\0bad": 2});
+    a.store
+        .write(|w| {
+            w.patch(Table::Issues, &id, obj(json!({"title": "first"})))?;
+            w.patch(Table::Issues, &id, obj(json!({"description": "placeholder"})))?;
+            w.conn()
+                .execute("update ops set value = ?1 where seq = (select max(seq) from ops)", [earlier.to_string()])?;
+            w.patch(Table::Issues, &id, obj(json!({"status": "third"})))?;
+            w.conn().execute_batch(
+                "delete from migrations where name = 'normalizeText/002-skip-nul-keys';
+                 drop view merge_ops;
+                 drop table ignored_nul_ops;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+    a.store
+        .write(|w| {
+            w.patch(Table::Issues, &id, obj(json!({"priority": 2})))?;
+            w.patch(Table::Issues, &id, obj(json!({"description": "later placeholder"})))?;
+            w.conn()
+                .execute("update ops set value = ?1 where seq = (select max(seq) from ops)", [latest.to_string()])?;
+            let legacy = json!({"title": "first", "description": latest, "status": "third", "priority": 2});
+            w.conn().execute("update issues set doc = ?2 where id = ?1", [&id, &legacy.to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+    let original = a.pack_for(&hello).unwrap();
+    assert_eq!(original.batches.len(), 2);
+    let history = a.store.ops_since(0, 100_000).unwrap();
+    a.close();
+    a.reopen();
+
+    let mut later = original.clone();
+    later.batches.remove(0);
+    let waiting = b.receive(&later).unwrap();
+    assert_eq!((waiting.batches, waiting.not_yet), (0, 1), "{waiting:?}");
+    let report = b.receive(&original).unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!((report.batches, report.rows_changed, report.not_yet), (2, 5, 0), "{report:?}");
+    assert_eq!(b.receive(&original).unwrap().rows_changed, 0);
+    assert_eq!(b.pack_for(&hello).unwrap().batches, original.batches);
+    assert_eq!(a.store.ops_since(0, 100_000).unwrap(), history);
+    assert!(b.store.ops_since(0, 100_000).unwrap().0.iter().any(|op| op.value.as_ref() == Some(&latest)));
+    let replayed = issue(&b, &id).unwrap();
+    assert_eq!(replayed["title"], "first");
+    assert_eq!(replayed["description"], json!({"nested": [{"keep": "latest", "bad": "valid"}]}));
+    assert_eq!(replayed["status"], "third");
+    assert_eq!(replayed["priority"], 2);
+    assert_eq!(issue(&a, &id).unwrap(), replayed);
+}
+
 /// Changed batches are refused, gaps wait, and receiving the same batches twice changes nothing.
 #[test]
 fn batches_arriving_out_of_order_twice_or_changed_in_transit() {

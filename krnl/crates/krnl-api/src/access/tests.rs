@@ -454,6 +454,8 @@ fn a_member_sees_the_projects_they_were_let_into_and_an_agent_only_those_its_own
     // A workspace-wide grant of nothing at all lets into no project.
     w.grant(&s.ws, &s.sam, None, Perms::NONE);
     w.grant(&s.ws, &s.sam, Some(s.q.as_str()), VIEW_CHAT);
+    // And nor does a project's own grant of nothing (kob-451).
+    w.grant(&s.ws, &s.sam, Some(s.p.as_str()), Perms::NONE);
     assert_eq!(sees(&s.sam), Projects::Only(vec![s.q.clone()]));
     assert_eq!(sees(&s.rohit), Projects::All);
     let sams = w.put(
@@ -505,7 +507,7 @@ fn a_folder_lets_in_only_who_every_restriction_above_it_names_and_admins() {
     assert!(!widens(&folders, Some(open.as_str()), Some(sams.as_str())));
     // The checks a member's access makes of each thing, where it is filed.
     let ac_sam = |place: Place| w.ask(|ctx, r| access(ctx, r, &sam).can(&place, Feature::Issues, Level::View)).unwrap();
-    let at = |f: &str| Place { project_id: Some(s.p.clone()), folder_id: Some(f.to_owned()) };
+    let at = |f: &str| Place { project_id: Some(s.p.clone()), folder_id: Some(f.to_owned()), ..Place::default() };
     assert!(ac_sam(at(&deeper)));
     assert!(!ac_sam(at(&narrowed)));
     assert!(!ac_sam(at("missing")));
@@ -548,7 +550,7 @@ fn a_folder_that_shuts_out_an_agents_owner_shuts_out_the_agent() {
     let shared = folder(&w, &s, "Shared", None, Some(vec![s.sam.as_str(), bot.as_str()]));
     let bot = w.row(Table::Members, &bot);
     let can = |f: &str| {
-        let at = Place { project_id: Some(s.p.clone()), folder_id: Some(f.to_owned()) };
+        let at = Place { project_id: Some(s.p.clone()), folder_id: Some(f.to_owned()), ..Place::default() };
         w.ask(|ctx, r| access(ctx, r, &bot).can(&at, Feature::Issues, Level::View)).unwrap()
     };
     assert!(!can(&only_bot));
@@ -577,7 +579,7 @@ fn an_agents_folders_are_its_owners_and_its_runs_starters_too() {
     w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
     let rohits = folder(&w, &s, "Rohit's", None, Some(vec![s.rohit.as_str(), s.codex.as_str()]));
     let codex = w.row(Table::Members, &s.codex);
-    let at = Place { project_id: Some(s.p.clone()), folder_id: Some(rohits) };
+    let at = Place { project_id: Some(s.p.clone()), folder_id: Some(rohits), ..Place::default() };
     assert!(w.ask(|ctx, r| access(ctx, r, &codex).can(&at, Feature::Issues, Level::Edit)).unwrap());
     // While Sam's run is held on the device, Sam's folders are its folders.
     w.foreign_run(&s, &s.sam);
@@ -598,8 +600,11 @@ fn a_child_page_is_filed_where_its_top_page_is() {
         let doc = w.row(Table::Docs, d);
         w.ask(|ctx, r| access(ctx, r, &rohit).doc_place(&doc, None)).unwrap()
     };
-    assert_eq!(place(&child), Place { project_id: Some(s.p.clone()), folder_id: Some(f) });
-    assert_eq!(place(&orphan), Place { project_id: Some(s.p.clone()), folder_id: Some(UNRESOLVED.into()) });
+    assert_eq!(place(&child), Place { project_id: Some(s.p.clone()), folder_id: Some(f), row_id: Some(child.clone()) });
+    assert_eq!(
+        place(&orphan),
+        Place { project_id: Some(s.p.clone()), folder_id: Some(UNRESOLVED.into()), row_id: Some(orphan.clone()) }
+    );
     // Owners and admins are never shut out of a folder, but a place no folder has is not open to anyone else.
     let sam = w.row(Table::Members, &s.sam);
     w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
@@ -853,4 +858,40 @@ fn a_page_whose_check_fails_stops_there_and_fails() {
     );
     assert!(failed.is_err());
     assert_eq!(asked.get(), 2, "no row after the failed check is asked about");
+}
+
+// TS: hub/convex/lib/access.ts:355,376 queries absent projectId, not JSON null.
+#[test]
+fn explicit_null_import_shape_is_not_a_workspace_grant() {
+    let w = World::new("null-grant");
+    let s = w.studio();
+    let grant = krnl_core::new_id(Table::Grants);
+    // Apply the malformed grant through sync to exercise materialized data. The importer checks the hosted schema.
+    let shape = json!({"workspaceId":s.ws,"memberId":s.sam,"projectId":null,
+        "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}});
+    let changes: Vec<krnl_store::Op> = shape
+        .as_object()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, (field, value))| krnl_store::Op {
+            hlc: krnl_core::Hlc { millis: 1, counter: i as u32, device: 91 }.encode(),
+            table: Table::Grants.number(),
+            id: grant.clone(),
+            field: field.clone(),
+            value: Some(value.clone()),
+        })
+        .collect();
+    w.app.store.write(|db| db.apply(&changes)).unwrap();
+    assert_eq!(w.row(Table::Grants, &grant).get("projectId"), Some(&Value::Null));
+    let member = w.row(Table::Members, &s.sam);
+    assert_eq!(w.perms(&s.sam, None), Perms::NONE);
+    assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::NONE);
+    assert_eq!(w.perms(&s.sam, Some(&s.q)), Perms::NONE);
+    assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::Only(vec![]));
+    // True absent-project grant control, with the malformed grant still present.
+    w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
+    assert_eq!(w.perms(&s.sam, None), Perms::ALL_EDIT);
+    assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::ALL_EDIT);
+    assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::All);
 }

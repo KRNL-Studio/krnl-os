@@ -181,6 +181,7 @@ fn tell_workspace(ctx: &Ctx, w: &Write, workspace: &Doc, now: f64) -> AppResult<
                 let place = Place {
                     project_id: Some(str_of(project, "_id").to_owned()),
                     folder_id: s.issue.get("folderId").and_then(Value::as_str).map(str::to_owned),
+                    ..Place::default()
                 };
                 if ac.can(&place, Feature::Issues, Level::View)? {
                     seen.push(s);
@@ -215,7 +216,7 @@ fn tell_workspace(ctx: &Ctx, w: &Write, workspace: &Doc, now: f64) -> AppResult<
 /// in creation order, from just after the cursor, with the cursor of the page's last row while
 /// another follows it, and done with `_end_cursor` once none does. The cursor is this core's
 /// (`Page`), as paging.rs gives out; the row keeping it never leaves the device.
-/// TS: hub/server/engine/runtime.ts:903
+/// TS: hub/server/engine/runtime.ts:906
 fn workspaces_page(w: &Write, cursor: Option<&str>) -> AppResult<(Vec<Doc>, bool, String)> {
     let end = || "_end_cursor".to_owned();
     let after = match cursor {
@@ -242,7 +243,7 @@ fn workspaces_page(w: &Write, cursor: Option<&str>) -> AppResult<(Vec<Doc>, bool
 }
 
 /// The job: /api/jobs runs it every five minutes (`functions::PERIODIC`), after the error digest.
-/// TS: issueAging.ts:123, hub/server/handler.ts:432
+/// TS: issueAging.ts:123, hub/server/handler.ts:435
 fn digest_job(app: &App, w: &Write, _args: Value) -> AppResult<Value> {
     digest(app, w, now_ms())
 }

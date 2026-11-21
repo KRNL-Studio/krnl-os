@@ -5,6 +5,7 @@ import { ConvexProvider, ConvexReactClient } from '../../src/backend/react';
 import { ImportExport } from '../../src/databases/ImportExport';
 import type { Doc } from '../../convex/_generated/dataModel';
 import '../../src/index.css';
+import '../../src/mobile.css';
 
 // Stands in for the database page's ⋯ menu, which opens the import with a mode.
 function Harness() {

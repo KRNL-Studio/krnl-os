@@ -51,9 +51,9 @@ fn defined(m: &Map<String, Value>) -> Map<String, Value> {
     m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-// TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from all string values as they are written.
+// TS: hub/server/engine/runtime.ts:97-106 (storedJson). Strip NULs from all string values as they are written.
 pub(super) fn stored(mut row: Doc) -> AppResult<Doc> {
-    // TS: hub/server/engine/runtime.ts:1446,1469. A split surrogate fails the jsonb write.
+    // TS: hub/server/engine/runtime.ts:1471,1494. A split surrogate fails the jsonb write.
     fn clean(value: &mut Value) -> AppResult<()> {
         if split_prefix(value).is_some() {
             return Err(anyhow::anyhow!("GitHub field ends in an unpaired UTF-16 surrogate").into());
@@ -429,7 +429,7 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
             if !had.insert(issue_id.to_owned()) {
                 continue;
             }
-            // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1446. A split surrogate fails the jsonb insert.
+            // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1471. A split surrogate fails the jsonb insert.
             let first_line = c.message.as_str().split('\n').next().unwrap_or_default();
             let title = WebhookText::slice(first_line, 300);
             let mut link = fields(json!({

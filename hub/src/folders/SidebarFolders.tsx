@@ -8,6 +8,7 @@ import { SidebarMenuSubButton, SidebarMenuSubItem } from '@/components/ui/sideba
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { reveal } from '@/lib/reveal';
+import { useSidebarBranch } from '@/lib/desktopNavigation';
 import { FolderLock, FolderMenu, FolderNameDialog } from './FolderUI';
 import { dragProps, useCanOrganise, useDropInto, useFolders, type Folder, type FolderTree, type ItemKind } from './model';
 
@@ -64,10 +65,7 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
   // Open when you are in it, or in something filed below it.
   const inside = tree.within(folder._id);
   const here = [...inside].some((id) => pathname.startsWith(`${root}/f/${id}`)) || items.some((i) => inside.has(i.folderId) && pathname.startsWith(`${root}/${ROUTE[i.kind]}/${i.id}`));
-  const [open, setOpen] = useState(here);
-  useEffect(() => {
-    if (here) setOpen(true);
-  }, [here]);
+  const [open, setOpen] = useSidebarBranch('folder', folder._id, here);
   const drop = useDropInto(folder.projectId, folder._id);
   const canOrganise = useCanOrganise(folder.projectId);
   const empty = !children.length && !mine.length;
@@ -94,7 +92,7 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
           aria-label={open ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
           aria-expanded={open}
           disabled={empty}
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => setOpen(!open)}
           className="flex size-6 shrink-0 items-center justify-center rounded-md text-sidebar-foreground/50 hover:text-foreground disabled:opacity-0 max-md:size-11"
         >
           <ChevronRight className={cn('size-3.5 transition-transform max-md:size-4', open && 'rotate-90')} aria-hidden />

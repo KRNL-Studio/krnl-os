@@ -1,5 +1,4 @@
-// Every download follows an attachment's current document/board ACL. A storage ID
-// alone never grants access; credential hashes are accepted only by internal calls.
+// Downloads follow the attachment's current ACL. Only internal calls accept credential hashes.
 import { takeVisible } from './lib/scan';
 import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
@@ -10,7 +9,8 @@ import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
-
+import { copyStoredFiles } from '../server/engine/runtime';
+import { MAX_PASTED_FILES, TOO_MANY_PASTED_FILES } from '../shared/fileCopy';
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
 export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
@@ -104,12 +104,14 @@ export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   const meta = await ctx.db.system.get('_storage', a.storageId);
   if (!meta || meta.size > 100 * 1024 * 1024 || Date.now() - meta._creationTime > 60 * 60_000) fail('bad_request', 'No valid recent upload');
   const { docMedia: claims, count } = await claimsOf(ctx, a.storageId);
-  if (count !== claims.length || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
-  if (claims[0]) return await readFileFor(ctx, me, { storageId: a.storageId });
+  // The same page again gives the attachment it has, without a second claim.
+  if (count === claims.length && claims.length === 1 && claims[0].docId === doc._id) return await readFileFor(ctx, me, { storageId: a.storageId });
   // Only the person who uploaded it may claim an upload, and only in its own workspace: a storage id
-  // alone must not bring another workspace's file under this page's access (KOB-407).
+  // alone must not bring another workspace's file under this page's access (KOB-407). Someone else's
+  // upload is answered the same whether or not it is attached somewhere (KOB-440).
   const stored = meta as typeof meta & { workspaceId?: string; owner?: string };
   if (stored.workspaceId !== doc.workspaceId || stored.owner !== me._id) fail('bad_request', 'No valid recent upload');
+  if (count) fail('forbidden', 'This file belongs to another attachment');
   const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
   if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
   const name = attachmentName(a.name);
@@ -250,6 +252,16 @@ export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   const claim = claims.find(c => c.docId === doc._id);
   if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');
   if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
+  if (doc.databaseRowId) {
+    const row = await ctx.db.get('databaseRows', doc.databaseRowId);
+    if (row?.pageId === doc._id) {
+      const database = await ctx.db.get('databases', row.databaseId);
+      if (database?.properties.some((p) => {
+        const value = row.values[p.id];
+        return p.type === 'files' && Array.isArray(value) && value.includes(a.storageId);
+      })) fail('bad_request', 'A Files property of this row still lists that file. Remove it there first.');
+    }
+  }
   if ((await revisionUses(ctx, doc._id, a.storageId)) || (await elsewhereUses(ctx, doc, a.storageId))) {
     await ctx.db.patch('docMedia', claim._id, { removedAt: Date.now() });
     await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
@@ -271,3 +283,40 @@ export const attach = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
   handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },
 });
+
+/** Pasting a file into another page gives the new page its own attachment. */
+export const copy = mutation({
+  args: { docId: v.id('docs'), storageId: v.id('_storage') }, returns: v.id('_storage'),
+  handler: async (ctx, a) => (await copyAttachments(ctx, a.docId, [a.storageId]))[0],
+});
+
+export const copyBatch = mutation({
+  args: { docId: v.id('docs'), storageIds: v.array(v.id('_storage')) }, returns: v.array(v.id('_storage')),
+  handler: async (ctx, a) => {
+    if (!a.storageIds.length || a.storageIds.length > MAX_PASTED_FILES) fail('bad_request', TOO_MANY_PASTED_FILES);
+    return copyAttachments(ctx, a.docId, a.storageIds);
+  },
+});
+
+async function copyAttachments(ctx: MutationCtx, docId: Id<'docs'>, storageIds: Id<'_storage'>[]) {
+  const { me } = await uploadTarget(ctx, docId);
+  const sources: { storageId: Id<'_storage'>; name: string }[] = [];
+  for (const storageId of new Set(storageIds)) {
+    const source = await readFileFor(ctx, me, { storageId });
+    const claims = await claimsOf(ctx, storageId);
+    if (claims.docMedia[0]?.docId === docId) continue;
+    if (source.size > 100 * 1024 * 1024) fail('bad_request', 'No valid recent upload');
+    sources.push(source);
+  }
+  if (!sources.length) return storageIds;
+  const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', docId)).take(500);
+  if (existing.length + sources.length > 500) fail('bad_request', 'Document has too many attachments');
+  const copies = new Map<Id<'_storage'>, Id<'_storage'>>();
+  const copied = await copyStoredFiles(sources.map(source => source.storageId), { workspaceId: me.workspaceId, owner: me._id });
+  for (const [index, source] of sources.entries()) {
+    const storageId = copied[index] as Id<'_storage'>;
+    await attachFile(ctx, me, { docId, storageId, name: source.name });
+    copies.set(source.storageId, storageId);
+  }
+  return storageIds.map(storageId => copies.get(storageId) ?? storageId);
+}

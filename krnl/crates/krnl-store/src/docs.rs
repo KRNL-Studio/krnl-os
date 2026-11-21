@@ -87,6 +87,66 @@ fn body_of(doc: &Doc) -> Doc {
     doc.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// Drops U+0000 from every string in a value, at any depth, as today's backend stores a row:
+/// Postgres cannot hold it (hub/server/engine/runtime.ts:100, storedJson). Keys are left as they
+/// are. Returns whether a string changed.
+pub fn strip_nul(v: &mut Value) -> bool {
+    match v {
+        Value::String(s) if s.contains('\0') => {
+            s.retain(|c| c != '\0');
+            true
+        }
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| strip_nul(item) | changed),
+        Value::Object(fields) => fields.values_mut().fold(false, |changed, value| strip_nul(value) | changed),
+        _ => false,
+    }
+}
+
+/// Checks what Postgres JSONB can represent. Writes can clean string values, but object
+/// keys and values used in raw queries or read from a hosted export must be representable as is.
+// TS: hub/server/engine/runtime.ts:100 and hub/server/engine/sql.ts:172.
+pub fn refuse_nul(value: &Value, strings: bool) -> Result<()> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) if strings && text.contains('\0') => bail!("U+0000 in a JSON value"),
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    check_key(key)?;
+                    pending.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_key(key: &str) -> Result<()> {
+    anyhow::ensure!(!key.contains('\0'), "U+0000 in a JSON object key");
+    Ok(())
+}
+
+fn clean_fields(body: &mut Doc) -> Result<()> {
+    for (key, value) in body {
+        check_key(key)?;
+        refuse_nul(value, false)?;
+        strip_nul(value);
+    }
+    Ok(())
+}
+
+// Like an index walk, a scan compares raw JSONB values; storage cleanup never applies to a lookup.
+fn query_eq(eq: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
+    eq.iter()
+        .map(|(field, value)| {
+            refuse_nul(value, true)?;
+            Ok(((*field).to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 /// Rows along an index, fetched a batch at a time, in creation order.
 pub struct Scan<'r, 'c> {
     read: &'r Read<'c>,
@@ -100,18 +160,91 @@ pub struct Scan<'r, 'c> {
 
 pub(crate) const BATCH: usize = 64;
 
+/// Generated-column indexes whose leading fields all have equality filters.
+fn matching_keys(table: Table, eq: &[(String, Value)]) -> impl Iterator<Item = &'static crate::Index> + '_ {
+    crate::schema::indexes().filter(move |i| {
+        !eq.is_empty()
+            && i.table() == table
+            && i.fields()
+                .get(..eq.len())
+                .is_some_and(|prefix| prefix.iter().all(|f| eq.iter().any(|(k, _)| k.as_str() == *f)))
+    })
+}
+
+/// An equality on any of these fields can seek an expression index in creation order.
+/// Additional filters can be checked as rows stream out of the index.
+fn ordered_expression(table: Table, eq: &[(String, Value)]) -> bool {
+    eq.iter().any(|(field, value)| {
+        !value.is_array()
+            && !value.is_object()
+            && matches!(
+                (table, field.as_str()),
+                (Table::AgentStatus, "memberId" | "workspaceId")
+                    | (Table::Issues | Table::IssueViews, "projectId")
+                    | (Table::IssueActivity, "issueId")
+                    | (Table::Members, "workspaceId" | "userId")
+                    | (Table::Messages, "parentId")
+                    | (Table::Projects | Table::Channels | Table::Folders, "workspaceId")
+                    | (Table::Notifications, "recipientId")
+            )
+    })
+}
+
+// TS: hub/server/engine/sql.ts:172 compares exact JSON kinds, including absent fields.
+// Equality includes the JSON kind, whether a seek uses generated keys or an expression index.
+fn conditions(keyed: bool, eq: &[(String, Value)], sql: &mut String, params: &mut Vec<Sql>) {
+    for (f, v) in eq {
+        if v.is_array() || v.is_object() {
+            // JSONB compares nested numbers by value. An index stores the original JSON text.
+            let (kind, value) = crate::index::arg_key(v);
+            if keyed {
+                let [t, _] = crate::index::columns(f);
+                *sql += &format!(" and {t} = {kind}");
+            }
+            let json = field(f).replacen("->>", "->", 1);
+            params.push(value);
+            *sql += &format!(" and krnl_jsonb_eq({json}, ?{})", params.len());
+            continue;
+        }
+        if keyed {
+            let [t, c] = crate::index::columns(f);
+            let (kind, value) = crate::index::arg_key(v);
+            params.push(value);
+            *sql += &format!(" and {t} = {kind} and {c} = ?{}", params.len());
+        } else {
+            let kind = format!("json_type(doc, '$.{f}')");
+            let types = match v {
+                Value::Null => {
+                    *sql += &format!(" and {} is null and {kind} is null", field(f));
+                    continue;
+                }
+                Value::Bool(_) => "'true', 'false'",
+                Value::Number(_) => "'integer', 'real'",
+                Value::String(_) => "'text'",
+                Value::Array(_) => "'array'",
+                Value::Object(_) => "'object'",
+            };
+            params.push(to_sql(v));
+            *sql += &format!(" and {kind} in ({types}) and {} = ?{}", field(f), params.len());
+        }
+    }
+}
+
 impl<'r, 'c> Scan<'r, 'c> {
-    fn fill(&mut self) -> Result<()> {
+    /// Seek expression indexes that can stream in creation order, or use the generated keys
+    /// when they give the best available prefix.
+    fn query(&self) -> (String, Vec<Sql>) {
         let mut sql = format!("select id, created, doc from {} where 1", self.table.name());
         let mut params: Vec<Sql> = Vec::new();
-        for (f, v) in &self.eq {
-            if v.is_null() {
-                sql += &format!(" and {} is null", field(f));
-            } else {
-                params.push(to_sql(v));
-                sql += &format!(" and {} = ?{}", field(f), params.len());
-            }
-        }
+        let mut indexes = matching_keys(self.table, &self.eq);
+        let keyed = if ordered_expression(self.table, &self.eq) {
+            // Any unfixed key before (created, id) would require sorting the matches.
+            self.eq.iter().all(|(_, v)| !v.is_array() && !v.is_object())
+                && indexes.any(|i| i.fields().len() == self.eq.len())
+        } else {
+            indexes.next().is_some()
+        };
+        conditions(keyed, &self.eq, &mut sql, &mut params);
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         if let Some(p) = &self.after {
             params.push(Sql::Real(p.created));
@@ -119,6 +252,11 @@ impl<'r, 'c> Scan<'r, 'c> {
             sql += &format!(" and (created, id) {cmp} (?{}, ?{})", params.len() - 1, params.len());
         }
         sql += &format!(" order by created {dir}, id {dir} limit {BATCH}");
+        (sql, params)
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        let (sql, params) = self.query();
         let mut stmt = self.read.conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
@@ -170,6 +308,30 @@ impl<'c> Read<'c> {
         Ok(Some(doc))
     }
 
+    /// Rows by id within one parent, in creation order. The read is pinned to that parent,
+    /// as it would be when walking all its rows.
+    pub fn get_by_ids(&self, table: Table, ids: &[Value], parent: (&str, &str)) -> Result<Vec<Doc>> {
+        let (key, value) = parent;
+        let pinned = track::note_range_read(self, table, &[(key.to_owned(), Value::from(value))])?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "select id, created, doc from {}
+             where id in (select value from json_each(?1) where type = 'text') and {} = ?2
+             order by created, id",
+            table.name(),
+            field(key),
+        ))?;
+        let mut rows = stmt.query((serde_json::to_string(ids)?, value))?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let doc = row_to_doc(row.get(0)?, row.get(1)?, &row.get::<_, String>(2)?)?;
+            if !pinned {
+                track::note_doc_read(self, table, &doc)?;
+            }
+            docs.push(doc);
+        }
+        Ok(docs)
+    }
+
     /// Rows whose fields equal `eq` (a null means the field is absent), walked in creation order
     /// from `after`. It is a `Walk`: the only way to a page of it is through an access check.
     pub fn scan<'r>(
@@ -179,7 +341,7 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<Page>,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         let pinned = track::note_range_read(self, table, &eq)?;
         let scan = Scan { read: self, table, eq, order, after, batch: Vec::new().into_iter(), done: false };
         Ok(Walk::new(Tracked::new(self, table, pinned, Rows::Scan(scan))))
@@ -187,7 +349,7 @@ impl<'c> Read<'c> {
 
     /// The first row matching `eq`, for lookups by a unique field. Not a listing: the caller checks access.
     pub fn first(&self, table: Table, eq: &[(&str, Value)]) -> Result<Option<Doc>> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         let pinned = track::note_range_read(self, table, &eq)?;
         let mut scan =
             Scan { read: self, table, eq, order: Order::Asc, after: None, batch: Vec::new().into_iter(), done: false };
@@ -203,18 +365,11 @@ impl<'c> Read<'c> {
 
     /// How many rows match `eq`, without reading them.
     pub fn count(&self, table: Table, eq: &[(&str, Value)]) -> Result<u64> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         track::note_range_read(self, table, &eq)?;
         let mut sql = format!("select count(*) from {} where 1", table.name());
         let mut params = Vec::new();
-        for (f, v) in &eq {
-            if v.is_null() {
-                sql += &format!(" and {} is null", field(f));
-            } else {
-                params.push(to_sql(v));
-                sql += &format!(" and {} = ?{}", field(f), params.len());
-            }
-        }
+        conditions(matching_keys(table, &eq).next().is_some(), &eq, &mut sql, &mut params);
         Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?
             as u64)
     }
@@ -289,16 +444,18 @@ impl<'c> Write<'c> {
         fields.keys().try_for_each(|k| own_field(table, k))?;
         let id = new_id(table);
         let created = self.created();
-        let body = body_of(&fields);
+        let mut body = body_of(&fields);
+        clean_fields(&mut body)?;
+        let text = Value::Object(body.clone()).to_string();
         self.conn
             .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, Value::Object(body.clone()).to_string()])?;
+            .execute(rusqlite::params![id, created, text])?;
         let hlc = self.tick();
         self.log(&hlc, table, &id, "_creationTime", Some(&created_value(created)))?;
         for (k, v) in &body {
             self.log_change(table, &id, k, None, Some(v))?;
         }
-        let doc = row_to_doc(id.clone(), created, &Value::Object(body).to_string())?;
+        let doc = row_to_doc(id.clone(), created, &text)?;
         track::note_write(self, table, None, Some(&doc))?;
         Ok(id)
     }
@@ -317,16 +474,18 @@ impl<'c> Write<'c> {
         if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
             bail!("{} {id} is here already", table.name());
         }
-        let body = body_of(&fields);
+        let mut body = body_of(&fields);
+        clean_fields(&mut body)?;
+        let text = Value::Object(body.clone()).to_string();
         self.conn
             .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, Value::Object(body.clone()).to_string()])?;
+            .execute(rusqlite::params![id, created, text])?;
         let hlc = self.tick();
         self.log(&hlc, table, id, "_creationTime", Some(&created_value(created)))?;
         for (k, v) in &body {
             self.log_change(table, id, k, None, Some(v))?;
         }
-        let doc = row_to_doc(id.to_owned(), created, &Value::Object(body).to_string())?;
+        let doc = row_to_doc(id.to_owned(), created, &text)?;
         track::note_write(self, table, None, Some(&doc))?;
         Ok(())
     }
@@ -335,7 +494,7 @@ impl<'c> Write<'c> {
     pub fn moved_in_already(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn
-            .prepare_cached("select 1 from ops where id = ?1 limit 1")?
+            .prepare_cached("select 1 from merge_ops where id = ?1 limit 1")?
             .query_row([id], |_| Ok(()))
             .optional()?
             .is_some())
@@ -343,17 +502,34 @@ impl<'c> Write<'c> {
 
     /// Change fields of a row: a value sets the field, null removes it. Returns the row after.
     pub fn patch(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
+        self.write_fields(table, id, fields, false)
+    }
+
+    /// Replaces the whole body, keeping explicit nulls and removing omitted fields.
+    // TS: hub/server/engine/runtime.ts:571 (replaceDocuments).
+    pub fn replace(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
+        self.write_fields(table, id, fields, true)
+    }
+
+    fn write_fields(&self, table: Table, id: &str, fields: Doc, replace: bool) -> Result<Doc> {
         let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
         let mut after = before.clone();
+        if replace {
+            after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
+        }
         for (k, v) in &fields {
             if k.starts_with('_') {
                 bail!("{k} cannot be changed");
             }
             own_field(table, k)?;
-            if v.is_null() {
+            check_key(k)?;
+            if v.is_null() && !replace {
                 after.remove(k);
             } else {
-                after.insert(k.clone(), v.clone());
+                refuse_nul(v, false)?;
+                let mut v = v.clone();
+                strip_nul(&mut v);
+                after.insert(k.clone(), v);
             }
         }
         if after == before {
@@ -365,6 +541,11 @@ impl<'c> Write<'c> {
         for k in fields.keys() {
             if before.get(k) != after.get(k) {
                 self.log_change(table, id, k, before.get(k), after.get(k))?;
+            }
+        }
+        if replace {
+            for (key, value) in before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k)) {
+                self.log_change(table, id, key, Some(value), None)?;
             }
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
@@ -442,7 +623,7 @@ impl<'c> Write<'c> {
 mod tests {
     use super::*;
     use crate::{temp_db, Store};
-    use krnl_core::access::Viewer;
+    use krnl_core::access::{Viewer, Visible};
     use serde_json::json;
 
     fn obj(v: Value) -> Doc {
@@ -637,5 +818,410 @@ mod tests {
         });
         assert!(format!("{:#}", read.expect_err("a read with a read it could not note answered"))
             .contains("reading issueActivity"));
+    }
+
+    /// The plan SQLite makes for a scan of `table` by `eq`, from a cursor.
+    fn scan_plan(store: &Store, table: Table, eq: &[(&str, Value)]) -> String {
+        store
+            .read(|r| {
+                let eq = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+                let after = Some(Page { created: 1.0, id: "x".into() });
+                let scan =
+                    Scan { read: r, table, eq, order: Order::Asc, after, batch: Vec::new().into_iter(), done: false };
+                let (sql, params) = scan.query();
+                let plan: Vec<String> = r
+                    .conn()
+                    .prepare(&format!("explain query plan {sql}"))?
+                    .query_map(rusqlite::params_from_iter(params), |row| row.get(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(plan.join("; "))
+            })
+            .unwrap()
+    }
+
+    /// A scan by equal fields seeks the index that starts with them, as today's backend reads the
+    /// same rows through an index: without it a lookup that finds nothing reads the whole table.
+    #[test]
+    fn a_scan_seeks_the_index_that_starts_with_its_fields() {
+        let store = Store::open(&temp_db("docs-scan-plan"), &[8u8; 32]).unwrap();
+        for eq in [
+            vec![("boardId", json!("b")), ("name", json!("a.png"))],
+            vec![("name", json!("a.png")), ("boardId", json!("b"))],
+        ] {
+            let plan = scan_plan(&store, Table::BoardMedia, &eq);
+            assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_boardId_and_name ("), "{plan}");
+            assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!("s"))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        // Booleans use one exact kind and retain the index seek.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!(true))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        // A field no index starts with is filtered as before.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("name", json!("a.png"))]);
+        assert!(plan.starts_with("SCAN boardMedia"), "{plan}");
+    }
+
+    #[test]
+    fn creation_ordered_expression_index_list_covers_the_schema() {
+        let store = Store::open(&temp_db("ordered-expression-coverage"), &[8u8; 32]).unwrap();
+        store
+            .read(|r| {
+                // PRAGMA reports a null column name for an expression. Index key order
+                // distinguishes these indexes from ones that need another equality filter.
+                let mut indexes = r.conn().prepare(
+                    "select tbl_name, name, sql from sqlite_schema as s where type = 'index'
+                     and (select group_concat(coalesce(name, '<expr>'), ',')
+                            from (select name from pragma_index_info(s.name) order by seqno)) = '<expr>,created,id'",
+                )?;
+                let mut indexes = indexes.query([])?;
+                let mut checked = 0;
+                while let Some(row) = indexes.next()? {
+                    let table: String = row.get(0)?;
+                    let index: String = row.get(1)?;
+                    let sql: String = row.get(2)?;
+                    let (_, path) =
+                        sql.split_once("'$.").unwrap_or_else(|| panic!("unrecognized expression in {index}"));
+                    let (field, _) = path.split_once('\'').unwrap();
+                    let table = Table::ALL.iter().copied().find(|t| t.name() == table).unwrap();
+                    assert!(ordered_expression(table, &[(field.into(), json!("key"))]), "missing {index} ({field})");
+                    checked += 1;
+                }
+                assert!(checked > 0, "no ordered expression indexes found");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn scans_seek_expression_indexes_in_creation_order() {
+        let store = Store::open(&temp_db("ordered-expression-scans"), &[8u8; 32]).unwrap();
+        for (table, field, index) in [
+            (Table::Issues, "projectId", "issues_by_project"),
+            (Table::Members, "workspaceId", "members_by_workspace"),
+            (Table::Members, "userId", "members_by_user"),
+            (Table::Projects, "workspaceId", "projects_by_workspace"),
+            (Table::Channels, "workspaceId", "channels_by_workspace"),
+            (Table::Folders, "workspaceId", "folders_by_workspace"),
+            (Table::IssueViews, "projectId", "issueViews_by_project"),
+            (Table::Notifications, "recipientId", "notifications_by_recipient"),
+        ] {
+            let plan = scan_plan(&store, table, &[(field, json!("key"))]);
+            assert!(plan.starts_with(&format!("SEARCH {} USING INDEX {index} (", table.name())), "{plan}");
+            assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let plan = scan_plan(&store, Table::Messages, &[("channelId", json!("channel")), ("parentId", Value::Null)]);
+        assert!(plan.starts_with("SEARCH messages USING INDEX messages_by_channel ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn an_issue_scan_by_project_and_status_streams_in_creation_order() {
+        let store = Store::open(&temp_db("ordered-issue-status-scan"), &[8u8; 32]).unwrap();
+        let plan = scan_plan(&store, Table::Issues, &[("projectId", json!("project")), ("status", json!("todo"))]);
+        assert!(plan.starts_with("SEARCH issues USING INDEX issues_by_project ("), "{plan}");
+        assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    // TS: hub/server/engine/sql.ts:172 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
+    #[test]
+    fn scans_first_and_count_use_typed_equality_across_batches_and_cursors() {
+        let store = Store::open(&temp_db("docs-scan-typed"), &[9u8; 32]).unwrap();
+        let values = [
+            json!(1),
+            json!(1.0),
+            json!(true),
+            json!(0),
+            json!(false),
+            json!([1]),
+            json!("[1]"),
+            json!({"a":1}),
+            json!("{\"a\":1}"),
+            json!(null),
+        ];
+        store
+            .write(|w| {
+                for _ in 0..BATCH + 2 {
+                    for value in &values {
+                        w.insert(Table::BoardMedia, obj(json!({"storageId":value,"probe":value})))?;
+                    }
+                    w.insert(Table::BoardMedia, Doc::new())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let all: Vec<Doc> = store
+            .read(|r| {
+                Ok(r.scan(Table::BoardMedia, &[], Order::Asc, None)?
+                    .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                    .into_iter()
+                    .map(Visible::into_inner)
+                    .collect())
+            })
+            .unwrap();
+        for field in ["storageId", "probe"] {
+            for (probe, stored) in [(json!([1.0]), json!([1])), (json!({"a":1.0}), json!({"a":1}))] {
+                let eq = [(field, probe)];
+                store
+                    .read(|r| {
+                        assert_eq!(r.count(Table::BoardMedia, &eq)?, (BATCH + 2) as u64);
+                        assert_eq!(r.first(Table::BoardMedia, &eq)?.unwrap()[field], stored);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            // indexed and unindexed
+            for value in values.iter().chain([json!("missing")].iter()) {
+                let mut want: Vec<Doc> = all
+                    .iter()
+                    .filter(|doc| {
+                        if value.is_null() {
+                            return !doc.contains_key(field);
+                        }
+                        match (doc.get(field), value) {
+                            (Some(Value::Number(a)), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                            (Some(a), b) => a == b,
+                            _ => false,
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let eq = [(field, value.clone())];
+                store
+                    .read(|r| {
+                        assert_eq!(r.first(Table::BoardMedia, &eq)?, want.first().cloned());
+                        assert_eq!(r.count(Table::BoardMedia, &eq)?, want.len() as u64);
+                        Ok(())
+                    })
+                    .unwrap();
+                for order in [Order::Asc, Order::Desc] {
+                    if order == Order::Desc {
+                        want.reverse();
+                    }
+                    let got: Vec<Doc> = store
+                        .read(|r| {
+                            Ok(r.scan(Table::BoardMedia, &eq, order, None)?
+                                .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                                .into_iter()
+                                .map(Visible::into_inner)
+                                .collect())
+                        })
+                        .unwrap();
+                    assert_eq!(got, want, "{field} {value} {order:?}");
+                    if let Some(at) = want.get(BATCH) {
+                        let after = Page {
+                            created: at.get("_creationTime").unwrap().as_f64().unwrap(),
+                            id: at.get("_id").unwrap().as_str().unwrap().to_owned(),
+                        };
+                        let rest: Vec<Doc> = store
+                            .read(|r| {
+                                Ok(r.scan(Table::BoardMedia, &eq, order, Some(after))?
+                                    .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                                    .into_iter()
+                                    .map(Visible::into_inner)
+                                    .collect())
+                            })
+                            .unwrap();
+                        assert_eq!(rest, want[BATCH + 1..]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The row as it is stored, as text.
+    fn stored(store: &Store, table: Table, id: &str) -> String {
+        let sql = format!("select doc from {} where id = ?1", table.name());
+        store.read(|r| Ok(r.conn().query_row(&sql, [id], |row| row.get::<_, String>(0))?)).unwrap()
+    }
+
+    /// The values the change log holds for one field of a row, oldest first.
+    fn logged(store: &Store, id: &str, field: &str) -> Vec<Option<String>> {
+        store
+            .read(|r| {
+                let mut stmt = r.conn().prepare("select value from ops where id = ?1 and field = ?2 order by seq")?;
+                let rows = stmt.query_map([id, field], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+
+    /// Today's backend drops U+0000 from every string as it stores a row (runtime.ts:100,
+    /// storedJson): at the top, nested and inside lists, whatever wrote it. Keys containing NUL are refused.
+    // TS: hub/server/engine/nulCharacter.test.ts:10
+    #[test]
+    fn text_is_stored_without_u0000_by_insert_patch_and_a_moved_row() {
+        let store = Store::open(&temp_db("docs-nul"), &[5u8; 32]).unwrap();
+        let with = json!({"body": "a\u{0}b", "meta": {"note": "\u{0}x\u{0}", "n": 1}, "tags": ["p\u{0}q", 2, null]});
+        let without = json!({"body": "ab", "meta": {"note": "x", "n": 1}, "tags": ["pq", 2, null]});
+        let id = store.write(|w| w.insert(Table::Messages, obj(with.clone()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stored(&store, Table::Messages, &id)).unwrap(), without);
+        let got = store.read(|r| r.get(Table::Messages, &id)).unwrap().unwrap();
+        assert_eq!(got.get("body"), Some(&json!("ab")));
+        // Sync sends what is stored.
+        assert_eq!(logged(&store, &id, "body"), [Some("\"ab\"".to_owned())]);
+        assert_eq!(logged(&store, &id, "tags"), [Some("[\"pq\",2,null]".to_owned())]);
+
+        // A patch strips the new values and leaves other fields alone.
+        store
+            .write(|w| w.patch(Table::Messages, &id, obj(json!({"body": "c\u{0}", "meta": {"deep": ["\u{0}"]}}))))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored(&store, Table::Messages, &id)).unwrap(),
+            json!({"body": "c", "meta": {"deep": [""]}, "tags": ["pq", 2, null]})
+        );
+        // A patch that only writes what stripping makes of the row as it is changes nothing.
+        let before = logged(&store, &id, "body").len();
+        store.write(|w| w.patch(Table::Messages, &id, obj(json!({"body": "c\u{0}\u{0}"})))).unwrap();
+        assert_eq!(logged(&store, &id, "body").len(), before);
+
+        // A row moved in from importedRows, with its own id.
+        let moved = new_id(Table::Messages);
+        store.write(|w| w.insert_moved(Table::Messages, &moved, 5.0, obj(with.clone()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stored(&store, Table::Messages, &moved)).unwrap(), without);
+    }
+
+    /// A row with no U+0000 is stored byte for byte as before, and nothing in it is rewritten.
+    #[test]
+    fn text_without_u0000_is_stored_as_it_came() {
+        let store = Store::open(&temp_db("docs-no-nul"), &[6u8; 32]).unwrap();
+        let fields = json!({"body": "a \\u0000 b \\\\u0000 é \u{1}", "meta": {"z": [1.5, "\n"], "a": true}, "literal\\u0000key": "ok"});
+        let id = store.write(|w| w.insert(Table::Messages, obj(fields.clone()))).unwrap();
+        assert_eq!(stored(&store, Table::Messages, &id), fields.to_string());
+        store.write(|w| w.patch(Table::Messages, &id, obj(json!({"extra": "\\u0000"})))).unwrap();
+        let mut want = fields.clone();
+        want["extra"] = json!("\\u0000");
+        assert_eq!(stored(&store, Table::Messages, &id), want.to_string());
+    }
+
+    /// A change from another device is stored without U+0000 too; the change log keeps it as it came,
+    /// so it is passed on as it was sent.
+    #[test]
+    fn a_synced_change_is_stored_without_u0000() {
+        let store = Store::open(&temp_db("docs-nul-sync"), &[7u8; 32]).unwrap();
+        let id = new_id(Table::Messages);
+        let ops = [
+            crate::Op {
+                hlc: krnl_core::Hlc { millis: 1, counter: 0, device: 9 }.encode(),
+                table: Table::Messages.number(),
+                id: id.clone(),
+                field: "body".into(),
+                value: Some(json!({"text": "a\u{0}b", "list": ["\u{0}"]})),
+            },
+            crate::Op {
+                hlc: krnl_core::Hlc { millis: 2, counter: 0, device: 9 }.encode(),
+                table: Table::DatabaseRows.number(),
+                id: new_id(Table::DatabaseRows),
+                field: "values".into(),
+                value: Some(json!({"p1": "x\u{0}"})),
+            },
+        ];
+        store.write(|w| w.apply(&ops)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored(&store, Table::Messages, &id)).unwrap(),
+            json!({"body": {"text": "ab", "list": [""]}})
+        );
+        assert_eq!(stored(&store, Table::DatabaseRows, &ops[1].id), r#"{"values":{"p1":"x"}}"#);
+        assert_eq!(logged(&store, &id, "body"), [Some(json!({"text": "a\u{0}b", "list": ["\u{0}"]}).to_string())]);
+        // A cell changed to what the row holds once stripped changes nothing.
+        let again = crate::Op {
+            hlc: krnl_core::Hlc { millis: 3, counter: 0, device: 9 }.encode(),
+            field: "values.p1".into(),
+            value: Some(json!("x\u{0}")),
+            ..ops[1].clone()
+        };
+        assert_eq!(store.write(|w| w.apply(&[again])).unwrap(), 0);
+    }
+
+    // TS: hub/server/engine/sql.ts:172 compare casts raw query values to JSONB.
+    #[test]
+    fn scans_first_and_count_refuse_raw_nul_query_values() {
+        let store = Store::open(&temp_db("scan-nul-query"), &[27u8; 32]).unwrap();
+        store.write(|w| w.insert(Table::BoardMedia, obj(json!({"storageId":"ab","probe":"ab"})))).unwrap();
+        let log = store.ops_since(0, 10000).unwrap();
+        for field in ["storageId", "probe"] {
+            for value in [json!("a\u{0}b"), json!(["a\u{0}b"]), json!({"bad\u{0}key":"x"})] {
+                let eq = [(field, value)];
+                store
+                    .read(|r| {
+                        assert!(r.scan(Table::BoardMedia, &eq, Order::Asc, None).is_err());
+                        assert!(r.first(Table::BoardMedia, &eq).is_err());
+                        assert!(r.count(Table::BoardMedia, &eq).is_err());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(store.read(|r| r.count(Table::BoardMedia, &[(field, json!("ab"))])).unwrap(), 1);
+            assert_eq!(store.read(|r| r.count(Table::BoardMedia, &[(field, json!(r"a\u0000b"))])).unwrap(), 0);
+        }
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+    }
+
+    #[test]
+    fn nul_keys_refuse_local_mutations_and_are_dropped_from_received_values() {
+        let store = Store::open(&temp_db("docs-key-refusal"), &[13u8; 32]).unwrap();
+        let id = store.write(|w| w.insert(Table::Messages, obj(json!({"body":"before"})))).unwrap();
+        let before = stored(&store, Table::Messages, &id);
+        let log = store.ops_since(0, 10000).unwrap();
+        for invalid in [json!({"k\u{0}ey":"x"}), json!({"meta":[{"deep":{"k\u{0}ey":"x"}}]})] {
+            for kind in 0..3 {
+                let moved = new_id(Table::Messages);
+                assert!(store
+                    .write(|w| {
+                        w.patch(Table::Messages, &id, obj(json!({"body":"staged"})))?;
+                        match kind {
+                            0 => w.insert(Table::Messages, obj(invalid.clone())).map(|_| ()),
+                            1 => w.insert_moved(Table::Messages, &moved, 1.0, obj(invalid.clone())),
+                            _ => w.patch(Table::Messages, &id, obj(invalid.clone())).map(|_| ()),
+                        }
+                    })
+                    .unwrap_err()
+                    .to_string()
+                    .contains("U+0000"));
+                assert_eq!(stored(&store, Table::Messages, &id), before);
+                assert!(store.read(|r| r.get(Table::Messages, &moved)).unwrap().is_none());
+                assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+                assert_eq!(store.read(|r| r.count(Table::Messages, &[])).unwrap(), 1);
+            }
+        }
+        let mut expected_log = log.0;
+        for (counter, (table, field, value, expected)) in [
+            (Table::Messages, "bad\u{0}field", json!("x"), None),
+            (Table::Messages, "meta", json!([{"bad\u{0}key": "x", "good": "y"}]), Some(json!([{"good": "y"}]))),
+            (Table::DatabaseRows, "values", json!({"bad\u{0}cell": "x", "good": "y"}), Some(json!({"good": "y"}))),
+            (Table::DatabaseRows, "values.bad\u{0}cell", json!("x"), None),
+            (
+                Table::DatabaseRows,
+                "values.cell",
+                json!({"bad\u{0}key": "x", "good": "y"}),
+                Some(json!({"cell": {"good": "y"}})),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = crate::Op {
+                hlc: krnl_core::Hlc { millis: 2, counter: counter as u32, device: 23 }.encode(),
+                table: table.number(),
+                id: new_id(table),
+                field: field.into(),
+                value: Some(value),
+            };
+            assert_eq!(store.write(|w| w.apply(std::slice::from_ref(&op))).unwrap(), usize::from(expected.is_some()));
+            assert_eq!(stored(&store, Table::Messages, &id), before);
+            let row = store.read(|r| r.get(table, &op.id)).unwrap();
+            if let Some(expected) = expected {
+                let field = field.split_once('.').map_or(field, |(field, _)| field);
+                assert_eq!(row.unwrap()[field], expected);
+                expected_log.push(op);
+            } else {
+                assert!(row.is_none());
+            }
+            assert_eq!(store.ops_since(0, 10000).unwrap().0, expected_log);
+        }
     }
 }

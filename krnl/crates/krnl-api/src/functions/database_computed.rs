@@ -20,7 +20,7 @@ use super::database_runtime::{
 };
 use super::database_shared::{computed, display_value, field, instant_ms, js_string, result_type, stable_serialize};
 use super::database_values::error_text;
-use super::js::{js_number, to_iso_string, truthy};
+use super::js::{engine_number, js_number, number_in, to_iso_string, truthy};
 use super::now_ms;
 use crate::access::{access, Access, Feature, Level, Place};
 use crate::rpc::Ctx;
@@ -72,6 +72,7 @@ pub(super) fn can(a: &Access, database: &Value, need: Level) -> AppResult<bool> 
     let place = Place {
         project_id: database.get("projectId").and_then(Value::as_str).map(str::to_owned),
         folder_id: database.get("folderId").and_then(Value::as_str).map(str::to_owned),
+        row_id: database.get("_id").and_then(Value::as_str).map(str::to_owned),
     };
     a.can(&place, Feature::Docs, need)
 }
@@ -185,12 +186,13 @@ pub fn rollup_value(property: &Value, values: &[Value], count: usize) -> Result<
         Some(op @ ("earliest" | "latest")) => {
             let mut dates: Vec<Option<Value>> = Vec::with_capacity(present.len());
             for v in &present {
-                dates.push(match v {
-                    Value::Object(o) => o.get("start").cloned(),
-                    Value::Number(n) => {
-                        Some(json!(to_iso_string(n.as_f64().unwrap()).ok_or("Invalid time value".to_owned())?))
+                dates.push(if let Some(n) = number_in(v) {
+                    Some(json!(to_iso_string(n).ok_or("Invalid time value".to_owned())?))
+                } else {
+                    match v {
+                        Value::Object(o) => o.get("start").cloned(),
+                        v => Some(json!(js_string(Some(v)))),
                     }
-                    v => Some(json!(js_string(Some(v)))),
                 });
             }
             if dates.is_empty() {
@@ -212,20 +214,21 @@ pub fn rollup_value(property: &Value, values: &[Value], count: usize) -> Result<
         }
         _ => {}
     }
-    let numbers: Vec<f64> = present.iter().filter_map(|v| v.as_f64()).collect();
+    let numbers: Vec<f64> = present.iter().filter_map(|v| number_in(v)).collect();
     if numbers.len() != present.len() {
         return Err("Rollup needs numeric values".into());
     }
     if operation == Some("sum") {
-        return Ok(js_number(numbers.iter().fold(0.0, |a, b| a + b)));
+        return Ok(engine_number(numbers.iter().fold(0.0, |a, b| a + b)));
     }
     if numbers.is_empty() {
         return Ok(Value::Null);
     }
     match operation {
-        Some("average") => Ok(js_number(numbers.iter().fold(0.0, |a, b| a + b) / numbers.len() as f64)),
-        Some("min") => Ok(js_number(numbers.iter().copied().fold(f64::INFINITY, f64::min))),
-        Some("max") => Ok(js_number(numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max))),
+        Some("average") => Ok(engine_number(numbers.iter().fold(0.0, |a, b| a + b) / numbers.len() as f64)),
+        Some("min" | "max") if numbers.iter().any(|n| n.is_nan()) => Ok(engine_number(f64::NAN)),
+        Some("min") => Ok(engine_number(numbers.iter().copied().fold(f64::INFINITY, f64::min))),
+        Some("max") => Ok(engine_number(numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max))),
         _ => Err("Unknown rollup operation".into()),
     }
 }
@@ -1183,5 +1186,17 @@ mod tests {
             let want = if operation == "earliest" { "2026-10-01" } else { "2026-10-02" };
             assert_eq!(rollup_value(&rollup(operation), &dates, 2).unwrap(), json!({ "start": want }));
         }
+    }
+
+    #[test]
+    fn an_overflowing_rollup_remains_a_number_for_a_dependent_formula() {
+        let sum = rollup_value(&rollup("sum"), &[json!(f64::MAX), json!(f64::MAX)], 2).unwrap();
+        assert_eq!(sum, json!({ "$float": "AAAAAAAA8H8=" }));
+        assert_eq!(rollup_value(&rollup("sum"), &[sum.clone(), json!(1)], 2).unwrap(), sum);
+        let prop = |_: &str| Ok(formula_input(&rollup("sum"), Some(&sum)));
+        let related = |_: &str, _: &str| Ok(vec![]);
+        let context = FormulaContext { prop: &prop, related: &related, now: None, steps: None };
+        let direct = parse_formula(r#"prop("R")"#).unwrap();
+        assert_eq!(evaluate_formula(&direct, &context).unwrap_err(), "Math result is not finite");
     }
 }

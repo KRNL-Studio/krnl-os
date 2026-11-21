@@ -84,7 +84,9 @@ release key (minisign `0D5AD7D70F58B556`, which krnld pins too); its private hal
 OS, `KRNL_RELEASES_SIGNING_KEY` and its `_PASSWORD`) and in the repository secrets
 `TAURI_SIGNING_PRIVATE_KEY` and its `_PASSWORD`. Releases are published in the public repository
 `KRNL-Studio/krnl-os-releases` (with the repository secret `KRNL_RELEASES_TOKEN`), and the app reads
-`app.json` on its `updates` release. `tools/update-test.sh` proves it: it builds 0.0.1 and 0.0.2 with
+`updates/app.json` on that repository's main branch. The daemon uses `updates/krnld.json`. Installing
+a release built with these endpoints once moves older installs off the frozen GitHub release assets.
+`tools/update-test.sh` proves the updater: it builds 0.0.1 and 0.0.2 with
 a key of its own and a release channel on 127.0.0.1, then checks that the installed 0.0.1 refuses
 0.0.2 signed with another key, installs it signed with the pinned one, and starts as 0.0.2. The
 Desktop release workflow runs it on a clean Linux runner and a clean Mac, and on a tag, once the

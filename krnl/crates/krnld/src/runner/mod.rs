@@ -149,7 +149,7 @@ pub struct Runner {
     launcher: Arc<dyn Launcher>,
     /// TS: RUNNER_ID
     runner_id: String,
-    /// TS: CLAIMS_PATH, beside the config.
+    /// TS: CLAIMS_PATH, in this config's state folder.
     claims_path: PathBuf,
     state: Mutex<State>,
     stopping: AtomicBool,
@@ -168,7 +168,9 @@ impl Runner {
     /// A runner for `cfg` that starts its runs with `launcher`. A claim left by a runner that
     /// stopped before its answer came is forgotten here, as the TS runner does when it starts.
     pub fn new(cfg: Config, launcher: Arc<dyn Launcher>) -> anyhow::Result<Runner> {
-        let claims_path = cfg.path.parent().unwrap_or(Path::new("/")).join("claims.json");
+        let claims_dir = state_dir(&cfg, true)
+            .ok_or_else(|| anyhow::anyhow!("cannot use the claims folder {}", state_path(&cfg).display()))?;
+        let claims_path = claims_dir.join("claims.json");
         let runner = Runner {
             hub: Arc::new(Hub::new(cfg)?),
             timing: Timing::from_env(),
@@ -244,8 +246,7 @@ impl Runner {
 
 /// Where the runner keeps its own state for one config: `.<config's name>.krnld/` beside it, so
 /// two configs in one folder (one for each of two hubs) keep theirs apart, and no file can be
-/// both the config and the runner's state. It holds `scratch.json` (cwd.rs) and `reports/`
-/// (outbox.rs).
+/// both the config and the runner's state. It holds `claims.json`, `scratch.json` and `reports/`.
 fn state_path(cfg: &Config) -> PathBuf {
     let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = cfg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

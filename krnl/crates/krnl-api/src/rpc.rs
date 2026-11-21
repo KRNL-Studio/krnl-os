@@ -9,7 +9,7 @@ use anyhow::anyhow;
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
 use krnl_store::sign_in::{self, Binding};
-use krnl_store::{Read, Scopes, Write};
+use krnl_store::{refuse_nul, strip_nul, Read, Scopes, Write};
 use serde_json::{json, Value};
 
 use crate::functions::{self, sha256_hex, Run};
@@ -234,17 +234,24 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
             out.add(s.clone(), t);
         }
     }
-    Ok(Some((serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?, out)))
+    let mut result = serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?;
+    // Receipts from before normalization can still be retried until they expire.
+    strip_nul(&mut result);
+    Ok(Some((result, out)))
 }
 
+// TS: hub/server/engine/runtime.ts:1184-1189 stores a cleaned copy and answers with the original.
 fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
+    refuse_nul(v, false)?;
+    let mut result = v.clone();
+    strip_nul(&mut result);
     let scopes = w.writes();
     let writes: BTreeMap<&String, Vec<&str>> =
         scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as f64;
     w.conn().execute(
         "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
-        krnl_store::rusqlite::params![owner, op, path, v.to_string(), serde_json::to_string(&writes)?, now],
+        krnl_store::rusqlite::params![owner, op, path, result.to_string(), serde_json::to_string(&writes)?, now],
     )?;
     w.conn().execute("delete from receipts where at < ?1", [now - 24.0 * 3600.0 * 1000.0])?;
     Ok(())
@@ -289,9 +296,9 @@ pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>
 
 /// The access of an agent key (a device's key as the agent kit sends it, or a workspace API key):
 /// the workspace it belongs to, and no user, so it hears no person's own topics. None for a key the
-/// agent API would refuse. TS: runtime.ts:421 agentTopicAccess, which asks only that the key is not
-/// revoked; here a workspace API key that has expired, or a key whose workspace is being deleted, is
-/// refused too (keys.ts keyFor), so it cannot go on listening once its calls are refused.
+/// agent API would refuse: a revoked key, a workspace API key that has expired, or a key whose workspace
+/// is being deleted (keys.ts keyFor), so it cannot go on listening once its calls are refused.
+/// TS: runtime.ts:421 agentTopicAccess
 pub(crate) fn agent_topic_access(r: &Read, token: &str) -> AppResult<Option<TopicAccess>> {
     if token.is_empty() {
         return Ok(None);
@@ -315,7 +322,7 @@ fn is_agent_live(call: &Value) -> bool {
     call["path"].as_str().is_some_and(|p| p.starts_with("agentLive:"))
 }
 
-fn calls_of(body: &Value) -> Vec<Value> {
+pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
     body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
 }
 

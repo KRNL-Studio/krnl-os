@@ -36,6 +36,7 @@ export type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, neve
 
 /** Whose upload this is, which workspace and board it may be put on. Recorded with the file. */
 export type UploadGrant = { target: string; owner: string; workspace: string };
+type Rollback = () => void | Promise<void>;
 
 /** The file operations that touch bytes. Implemented in server/files.ts over server/blobs.ts. */
 export type Storage = {
@@ -43,8 +44,8 @@ export type Storage = {
   publicUrl(path: string, storageId?: string, context?: StorageContext): string;
   /** Inside the caller's transaction: the bytes go when the metadata row does. */
   remove(db: Tx, file: StoredFile): Promise<void>;
-  /** Inside the caller's transaction: copy the bytes to a new object in `workspaceId`. */
-  copy(db: Tx, file: StoredFile, workspaceId: string): Promise<{ path: string; store: StoreName; key: string }>;
+  /** Inside the caller's transaction: copy bytes into `workspaceId`, in input order. */
+  copy(db: Tx, files: StoredFile[], workspaceId: string, onRollback?: (cleanup: Rollback) => void): Promise<{ path: string; store: StoreName; key: string }[]>;
 };
 
 /** The verified caller follows file links so access can be checked again at download time. */
@@ -66,28 +67,24 @@ export type EngineConfig = {
 };
 
 let config: EngineConfig | null = null;
-/** The notify that reaches listeners. */
-let deliver: NonNullable<EngineConfig['notify']> = defaultNotify;
-/** Notices waiting for their transaction to commit, by transaction. */
-const queued = new WeakMap<object, [string, string[]][]>();
+const engineScope = new AsyncLocalStorage<EngineConfig>();
+
 export function configure(c: EngineConfig) {
-  deliver = c.notify ?? defaultNotify;
-  // A mutation hands over its notices inside its transaction (mutate). They are only queued there
-  // and sent once it has committed (announce): a retried attempt sends nothing, the transaction
-  // writes nothing to Realtime, and a failed notice cannot undo a change already made.
-  config = {
-    ...c,
-    notify: async (tx, topic, tables) => {
-      let list = queued.get(tx);
-      if (!list) queued.set(tx, (list = []));
-      list.push([topic, tables]);
-    },
-  };
+  config = c;
   installGlobal();
 }
+
+/** Start a fixture request without inheriting an outer request's transaction. Nested calls and jobs
+ *  inherit the fixture configuration. */
+export function withEngineConfig<T>(c: EngineConfig, run: () => T): T {
+  installGlobal();
+  return engineScope.run(c, () => als.exit(run));
+}
+
 const cfg = () => {
-  if (!config) throw new Error('Engine not configured');
-  return config;
+  const active = engineScope.getStore() ?? config;
+  if (!active) throw new Error('Engine not configured');
+  return active;
 };
 /** The Postgres schema the engine is configured with. */
 export const engineSchema = () => cfg().schema ?? 'atlas';
@@ -112,6 +109,7 @@ export type Root = {
   credential?: StorageContext['credential'];
   /** The caller's network address, as the transport determined it. */
   client?: { ip: string | null };
+  scheduledFunctionId?: string;
   reads: Map<string, Set<string>>;
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
@@ -142,6 +140,7 @@ type Exec = {
   nextStream: number;
   writes: Map<string, Set<string>>;
   jobs: string[];
+  rollback?: Rollback[];
   paginated: number;
 };
 
@@ -416,14 +415,14 @@ export async function databaseReachable(): Promise<void> {
   await cfg().sql.unsafe('select 1');
 }
 
-/** The access of a live agent key (a device's key, as the agent kit sends it): the workspace
- *  it belongs to, while the key is not revoked. */
+/** The access of a live agent key (a device's key or a workspace API key): the workspace it belongs to. None for a key the
+ *  agent API would refuse (keys.ts keyFor): revoked, expired, or of a workspace waiting to be deleted (kob-498). */
 export async function agentTopicAccess(token: string): Promise<TopicAccess> {
   if (!token) return null;
   const hash = createHash('sha256').update(token).digest('hex');
   const rows = (await cfg().sql.unsafe(
-    `select doc->>'workspaceId' as w from ${D()} where tbl = 'apiKeys' and doc->'tokenHash' = to_jsonb($1::text) and coalesce((doc->>'revoked')::boolean, false) = false limit 1`,
-    [hash],
+    `select k.doc->>'workspaceId' as w from ${D()} k where k.tbl = 'apiKeys' and k.doc->'tokenHash' = to_jsonb($1::text) and coalesce((k.doc->>'revoked')::boolean, false) = false and coalesce((k.doc->'scope'->>'expiresAt')::float8 > $2::float8, true) and not exists (select 1 from ${D()} w where w.tbl = 'workspaces' and w.id = k.doc->>'workspaceId' and w.doc->'deletion'->>'at' is not null) limit 1`,
+    [hash, Date.now()],
   )) as unknown as { w: string | null }[];
   return rows[0]?.w ? { userId: null, workspaces: new Set([rows[0].w]) } : null;
 }
@@ -458,36 +457,35 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   await tx.unsafe(`select atlas_private.announce_private($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
-/** Send the notices a mutation queued in its transaction (see configure), now that it has
+/** Send the notices a mutation collected in its transaction, now that it has
  *  committed. A notice that fails is logged: the change itself has already been made.
  *  Sending one is a write (realtime.send inserts into realtime.messages), so it begins `read write` like every other
  *  write: on a pooled connection left read only, realtime.send only warns, and every notice was lost unseen. */
-async function announce(tx: Tx | null) {
-  const notices = tx && queued.get(tx);
-  if (!notices) return;
-  queued.delete(tx);
+async function announce(notices: { topic: string; tables: string[] }[]) {
+  if (!notices.length) return;
+  const deliver = cfg().notify ?? defaultNotify;
   try {
     await transact(WRITE, async (out) => {
-      for (const [topic, tables] of notices) await deliver(out, topic, tables);
+      for (const { topic, tables } of notices) await deliver(out, topic, tables);
     });
   } catch (err) {
     console.error('[engine] change notices failed after commit', err);
   }
 }
 
-/** Scoped batch lookup after the app has checked the database ACL and validated keys. */
-/** Live rows of a database, by id or by a key property. `withArchived` also finds archived ones, to restore them. */
+/** Scoped batch lookup after the app checks access and validates keys. `withArchived` includes rows to restore. */
 export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[]; withArchived?: boolean }) {
   const e = current();
   const values: any[] = [databaseId];
+  const rowIds = selector.rowIds && selector.rowIds.length <= 500 ? selector.rowIds : undefined;
   let selection: string;
-  if (selector.rowIds && selector.rowIds.length <= 500) { values.push(selector.rowIds); selection = 'id = any($2::text[])'; }
+  if (rowIds) { values.push(rowIds); selection = 'id = any($2::text[])'; }
   else if (selector.keyProperty && properties.some((p) => p.id === selector.keyProperty) && selector.keyValues && selector.keyValues.length <= 500) {
     values.push(selector.keyProperty, JSON.stringify(selector.keyValues));
     selection = `(doc->'values'->$2::text) = any(select value from jsonb_array_elements($3::text::jsonb))`;
   } else throw new Error('Invalid row lookup');
   addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
-  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 ${selector.withArchived ? '' : `and doc->'archived' = 'false'::jsonb`} and ${selection} limit 1001`, values);
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 ${selector.withArchived ? '' : `and doc->'archived' = 'false'::jsonb`} and ${selection} ${rowIds ? 'order by creation_time, id collate "C"' : ''} limit 1001`, values);
   if (rows.length > 1000) throw new Error('Key matches too many rows');
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
 }
@@ -1138,8 +1136,9 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
   if (parent?.tx && parent.kind === 'mutation') {
     const tx = dbOf(parent) as TransactionSql<Record<string, never>>;
     const gate: Gate = { open: true, parent: parent.gate };
-    return await tx.savepoint(async (sp) => {
-      const e = exec(root, 'mutation', component, sp, gate);
+    let e: Exec | undefined;
+    const value = await tx.savepoint(async (sp) => {
+      e = exec(root, 'mutation', component, sp, gate);
       const v = await invoke(e).catch((err: unknown) => {
         gate.open = false; // before the savepoint rolls back: nothing more from this call may write
         throw err as Error;
@@ -1147,13 +1146,18 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       for (const [s, ts] of e.writes) for (const t of ts) addTo(parent.writes, s, t);
       parent.jobs.push(...e.jobs);
       return v;
-    }).finally(() => {
-      gate.open = false;
+    }).finally(() => { gate.open = false; }).catch(async (error: unknown) => {
+      await rollback(e);
+      throw error;
     });
+    adoptRollback(parent, e);
+    return value;
   }
   for (let attempt = 1; ; attempt++) {
     let e: Exec | null = null;
     let replayed: [string, string[]][] | null = null;
+    let notices: Awaited<ReturnType<typeof topicsOf>> = [];
+    let committing = false;
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
     try {
@@ -1175,8 +1179,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
-        const notify = cfg().notify ?? defaultNotify;
-        for (const { topic, tables } of await topicsOf(e.writes, tx, root.topicHomes)) await notify(tx, topic, tables);
+        notices = await topicsOf(e.writes, tx, root.topicHomes);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
           // A copy of this write that commits first makes Postgres fail this insert with a conflict
@@ -1186,15 +1189,15 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
             [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
           );
         }
+        committing = true;
         return v;
-      }).finally(() => {
-        gate.open = false;
-      });
+      }).finally(() => { gate.open = false; });
       // A replay changes nothing, but the caller's views of what the first run wrote still refresh.
       for (const [s, ts] of (replayed ?? []) as [string, string[]][]) for (const t of ts) addTo(root.writes, s, t);
       const done = e as Exec | null;
       if (done) {
-        await announce(done.tx);
+        done.rollback = undefined;
+        await announce(notices);
         // Evidence for docs/contention.md: how often mutations collide in production.
         if (attempt >= 4) console.warn(`[engine] mutation in ${component || 'app'} committed after ${attempt} attempts`);
         for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);
@@ -1202,7 +1205,10 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       }
       return value;
     } catch (err) {
-      if (isConflict(err) || isConflict(root.conflict)) {
+      const conflict = isConflict(err);
+      // When the commit outcome is unknown, the durable upload intent lets the sweep check later.
+      if (!committing || conflict) await rollback(e);
+      if (conflict || isConflict(root.conflict)) {
         conflicts.set(component || 'app', (conflicts.get(component || 'app') ?? 0) + 1);
         if (attempt < MAX_ATTEMPTS) {
           // Exponential backoff with full jitter, so writers to the same rows spread out.
@@ -1309,6 +1315,7 @@ export async function runJob(id: string): Promise<void> {
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
   const root = newRoot(null);
+  root.scheduledFunctionId = id;
   try {
     await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
     await setJob(id, { kind: 'success' });
@@ -1344,13 +1351,26 @@ export async function recoverJobs(limit = 50): Promise<number> {
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
     console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await transact(WRITE, (tx) =>
+    const settle = (tx: Tx) =>
       tx.unsafe(
         `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
-        retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
-      ),
-    );
+           where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $5) < $4`,
+        [id, JSON.stringify(state), interrupted, now, JOB_LEASE_MS],
+      );
+    const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
+    if (typeof importId === 'string') {
+      const root = newRoot(null);
+      root.scheduledFunctionId = id;
+      await runInlineMutation(root, async () => {
+        const e = current();
+        if ((await settle(dbOf(e))).count)
+          await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
+            importId, message: 'The import stopped before it finished.',
+          }, e);
+      });
+      await Promise.allSettled(root.background);
+    } else await transact(WRITE, settle);
   }
   return rows.length;
 }
@@ -1536,7 +1556,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/getFunctionMetadata':
       return out({ name: 'unknown', componentPath: e.component });
     case '1.0/getRequestMetadata':
-      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: null, authToken: null });
+      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: e.root.scheduledFunctionId ?? null, authToken: null });
     case '1.0/getDeploymentMetadata':
       return out({ name: 'atlas', region: 'ap-south-1', class: 's16' });
     case '1.0/auditLog':
@@ -1600,14 +1620,7 @@ export async function recordUpload(meta: UploadRecord): Promise<string> {
 
 /** Copy a stored file's bytes for a new owner in `target`'s workspace (template attachments). */
 export async function copyStoredFile(storageId: string, target: { workspaceId: string; owner: string }): Promise<string> {
-  const e = current();
-  const row = await readRow(e, storageId);
-  if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
-  const source = storedFileOf({ ...(row.doc as Record<string, any>) });
-  const s = cfg().storage;
-  if (!s) throw new Error('File storage is not configured');
-  const copied = await s.copy(dbOf(e), source, target.workspaceId);
-  return recordUpload({ ...copied, workspaceId: target.workspaceId, owner: target.owner, size: source.size, sha256: source.sha256, contentType: source.contentType });
+  return (await copyStoredFiles([storageId], target))[0];
 }
 
 /** Up to `limit` stored files recorded against a workspace, by the `storage_by_workspace` index. For
@@ -1668,4 +1681,73 @@ export async function clearDatabaseComputed(databaseId: string, propertyIds: str
   const tx = needTx(e);
   if (!propertyIds.length || propertyIds.length > 100) return;
   await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}
+
+async function rollback(e: Exec | null | undefined) {
+  for (const cleanup of e?.rollback ?? []) {
+    try { await cleanup(); } catch (error) { console.error('[engine] mutation rollback cleanup failed', error); }
+  }
+}
+
+function adoptRollback(parent: Exec, child: Exec | undefined) {
+  if (child?.rollback) (parent.rollback ??= []).push(...child.rollback);
+}
+
+/** Copy a batch of stored files in the current mutation, keeping the input order. */
+export async function copyStoredFiles(storageIds: string[], target: { workspaceId: string; owner: string }): Promise<string[]> {
+  const e = current();
+  const sources: StoredFile[] = [];
+  for (const id of storageIds) {
+    const row = await readRow(e, id);
+    if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+    sources.push(storedFileOf({ ...(row.doc as Record<string, any>) }));
+  }
+  const s = cfg().storage;
+  if (!s) throw new Error('File storage is not configured');
+  const copies = await s.copy(needTx(e), sources, target.workspaceId, (cleanup) => (e.rollback ??= []).push(cleanup));
+  const ids: string[] = [];
+  for (const [index, source] of sources.entries()) {
+    ids.push(await recordUpload({ ...copies[index], ...target, size: source.size, sha256: source.sha256, contentType: source.contentType }));
+  }
+  return ids;
+}
+
+/** A predecessor from before imports recorded their current worker may have already handed off. */
+export async function hasLaterImportWorker(importId: string, predecessor: string): Promise<boolean> {
+  const [row] = await needTx(current()).unsafe(`select exists (
+    select 1 from ${D()} next join ${D()} old on old.id = $2
+    where next.tbl = '_scheduled_functions' and next.doc->>'name' = 'databaseImports:work'
+      and next.doc#>>'{args,0,importId}' = $1 and next.doc->'state'->>'kind' in ('pending', 'inProgress')
+      and (next.creation_time, next.id) > (old.creation_time, old.id)) as found`, [importId, predecessor]);
+  return row.found;
+}
+
+/** Charge both pairing buckets together, using the rows written by the previous limiter. */
+export async function spendPairingAttempt(caller: string, now: number) {
+  const tx = needTx(current());
+  const period = 60_000;
+  const pairing = "tbl = 'rateLimiter/rateLimits' and doc->>'name' in ('redeemPairing', 'redeemPairingAll')";
+  await tx.unsafe(`delete from ${D()} where id in (
+    select id from ${D()} where ${pairing} and (doc->>'ts')::float8 <= $1
+    order by (doc->>'ts')::float8, id limit 32)`, [now - period]);
+  type Bucket = { name: string; key?: string; shard: number; value: number; ts: number };
+  const read = async (name: string, key: string | undefined, capacity: number) => {
+    const [row] = await tx.unsafe<{ id: string; doc: Bucket }[]>(`select id, doc from ${D()} where ${pairing}
+      and doc->>'name' = $1 and coalesce(doc->>'key', '') = $2 and doc->>'shard' = '0'`, [name, key ?? '']);
+    const held = row?.doc.value ?? capacity;
+    const ts = row?.doc.ts ?? now;
+    const balance = Math.min(capacity, held + Math.max(0, now - ts) * (capacity / period));
+    return { id: row?.id, name, key, ts, balance };
+  };
+  const global = await read('redeemPairingAll', undefined, 200);
+  const local = await read('redeemPairing', caller, 20);
+  const admitted = global.balance >= 1 && local.balance >= 1;
+  for (const bucket of [global, local]) {
+    if (!admitted && bucket.ts <= now) continue;
+    const doc = storedJson({ name: bucket.name, key: bucket.key, shard: 0, value: bucket.balance - Number(admitted), ts: now });
+    if (bucket.id) await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [bucket.id, doc]);
+    else await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, 'rateLimiter/rateLimits', $2, $3::text::jsonb)`,
+      [newId(tableFor('rateLimiter', 'rateLimits').number), creationTime(), doc]);
+  }
+  return admitted;
 }

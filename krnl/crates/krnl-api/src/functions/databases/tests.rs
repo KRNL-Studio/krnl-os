@@ -132,6 +132,19 @@ fn find<'a>(history: &'a [Value], property: &str) -> &'a Value {
     history.iter().find(|c| c["propertyId"] == property).unwrap_or_else(|| panic!("no {property} change"))
 }
 
+// TS: hub/convex/databases.test.ts:35
+#[test]
+fn an_unchanged_property_save_records_no_batch_and_the_rename_remains_reversible() {
+    let d = fixture("undo-rename");
+    let row_id = &ids(&d.add(json!([{ "title": "Before", "text": "Already set" }])))[0];
+    let rename = d.update(json!([{ "rowId": row_id, "values": { "title": "After" } }]));
+    let unchanged = d.update(json!([{ "rowId": row_id, "values": { "text": "Already set" } }]));
+    assert_eq!(rename["changed"], true);
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(d.undo(&rename["batchId"], "undo-rename")["restored"], 1);
+    assert_eq!(d.row(row_id)["values"]["title"], "Before");
+}
+
 #[test]
 fn typed_rows_nested_filters_numeric_sorts_groups_aggregates_search_and_keysets() {
     let d = fixture("typed-rows");
@@ -1859,7 +1872,7 @@ fn filled(w: &World, ws: &str, place: Value, name: &str) -> (String, Vec<Value>)
 /// Purging a project takes the databases filed in it and in its folders, with their rows, row pages and
 /// files, views, comments, relation edges and history; a database of the workspace outside the project
 /// stays, and so does every row of another workspace. Purging the workspace then takes the rest of its
-/// databases. TS: hub/convex/lib/purge.ts:364 (the databases' part of the map)
+/// databases. TS: hub/convex/lib/purge.ts:366 (the databases' part of the map)
 #[test]
 fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_workspace() {
     let w = World::new("purge-databases");

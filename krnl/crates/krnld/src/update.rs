@@ -23,10 +23,9 @@ use serde::Deserialize;
 
 use crate::daemon::{Daemon, Held};
 
-/// Where krnld's releases are announced: `krnld.json`, an asset of the rolling `updates` release
-/// of KRNL-Studio/krnl-os-releases, the public repository that holds KRNL's release files and no
-/// source (GATE-RELEASES).
-pub const MANIFEST_URL: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/download/updates/krnld.json";
+/// Where krnld's releases are announced: a file in the public releases repository (GATE-RELEASES).
+pub const MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/KRNL-Studio/krnl-os-releases/refs/heads/main/updates/krnld.json";
 
 /// The public half of KRNL's release signing key as `tauri signer generate` writes it, base64 of
 /// a minisign public key. It is the desktop app's (`plugins.updater.pubkey` in

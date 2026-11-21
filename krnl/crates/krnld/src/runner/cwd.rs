@@ -1,6 +1,6 @@
 //! Where a run may work (TS: atlas-runner.mjs).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -74,7 +74,7 @@ pub(super) fn scratch_name(id: &str) -> String {
         .collect()
 }
 
-// The entries of `runs/` the runner made, by name, in its state folder (`state_dir`, KOB-414).
+// The entries of `runs/` the runner made, with their device and inode, in its state folder.
 // The sweep removes only these: a config given with --config may sit beside a `runs/` folder of
 // someone else's, and a folder there that the TS runner made is the TS runner's to sweep. The
 // list is not inside `runs/`, where the TS runner's sweep would remove it a week after its last
@@ -93,20 +93,32 @@ pub(super) fn our_name(name: &str) -> bool {
     !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn read_made(cfg: &Config) -> BTreeSet<String> {
-    if state_dir(cfg, false).is_none() {
-        return BTreeSet::new();
-    }
-    let Ok(text) = fs::read(made_path(cfg)) else { return BTreeSet::new() };
-    let names: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
-    names.into_iter().filter(|n| our_name(n)).collect()
+type Identity = (u64, u64);
+type Made = BTreeMap<String, Option<Identity>>;
+
+fn identity(st: &fs::Metadata) -> Identity {
+    (st.dev(), st.ino())
 }
 
-fn write_made(cfg: &Config, names: &BTreeSet<String>) -> io::Result<()> {
+fn read_made(cfg: &Config) -> Made {
+    if state_dir(cfg, false).is_none() {
+        return Made::new();
+    }
+    let Ok(text) = fs::read(made_path(cfg)) else { return Made::new() };
+    let mut names: Made = serde_json::from_slice(&text).unwrap_or_else(|_| {
+        // Older ledgers listed only names. Keep their existing sweep behaviour.
+        let legacy: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
+        legacy.into_iter().map(|name| (name, None)).collect()
+    });
+    names.retain(|name, _| our_name(name));
+    names
+}
+
+fn write_made(cfg: &Config, names: &Made) -> io::Result<()> {
     write_private(&made_path(cfg), serde_json::to_string(names)?.as_bytes())
 }
 
-fn change_made(cfg: &Config, change: impl FnOnce(&mut BTreeSet<String>)) {
+fn change_made(cfg: &Config, change: impl FnOnce(&mut Made)) {
     let _one = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if state_dir(cfg, true).is_none() {
         return;
@@ -119,9 +131,9 @@ fn change_made(cfg: &Config, change: impl FnOnce(&mut BTreeSet<String>)) {
 }
 
 /// Notes an entry of `runs/` the runner has just made, so its sweep may remove it later.
-pub(super) fn made(cfg: &Config, name: &str) {
+pub(super) fn made(cfg: &Config, name: &str, st: &fs::Metadata) {
     change_made(cfg, |names| {
-        names.insert(name.to_owned());
+        names.insert(name.to_owned(), Some(identity(st)));
     });
 }
 
@@ -132,7 +144,11 @@ pub(super) async fn scratch_for(cfg: &Config, run: &Run) -> io::Result<PathBuf> 
     let name = scratch_name(&run.id);
     let dir = PathBuf::from(join(&[&root.to_string_lossy(), &name]));
     match tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await {
-        Ok(()) => made(cfg, &name),
+        Ok(()) => {
+            if let Some(st) = fs::symlink_metadata(&dir).ok().filter(fs::Metadata::is_dir) {
+                made(cfg, &name, &st);
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tokio::fs::metadata(&dir).await?.is_dir() => {}
         Err(e) => return Err(e),
     }
@@ -202,7 +218,7 @@ pub(super) fn sweep_scratch<'a>(
     let root = scratch(cfg);
     let busy = busy_names(&root, active);
     let mut gone = Vec::new();
-    for name in read_made(cfg) {
+    for (name, recorded) in read_made(cfg) {
         if busy.contains(&name) {
             continue;
         }
@@ -213,11 +229,14 @@ pub(super) fn sweep_scratch<'a>(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
                 st => st?,
             };
+            if recorded.is_some_and(|entry| entry != identity(&st)) {
+                return Ok(true);
+            }
             let prompt = starting && name.ends_with(".stdin") && st.is_file();
             if !prompt && now - mtime_ms(&st) <= SCRATCH_KEEP_MS {
                 return Ok(false);
             }
-            // A link the run put in place of its folder is removed, not what it points at.
+            // For a legacy entry the link itself can be swept, as before.
             let result = if st.is_dir() { fs::remove_dir_all(&dir) } else { fs::remove_file(&dir) };
             match result {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -225,15 +244,17 @@ pub(super) fn sweep_scratch<'a>(
             }
         };
         match remove() {
-            Ok(true) => gone.push(name),
+            Ok(true) => gone.push((name, recorded)),
             Ok(false) => {}
             Err(e) => tracing::debug!("could not remove {}: {e}", dir.display()),
         }
     }
     if !gone.is_empty() {
         change_made(cfg, |names| {
-            for name in &gone {
-                names.remove(name);
+            for (name, recorded) in &gone {
+                if names.get(name) == Some(recorded) {
+                    names.remove(name);
+                }
             }
         });
     }
@@ -467,12 +488,12 @@ mod tests {
         let recent = scratch_for(&cfg, &run_of("recent")).await.unwrap();
         let file = t.0.join("runs/old-file.stdin");
         fs::write(&file, "old").unwrap();
-        made(&cfg, "old-file.stdin");
+        made(&cfg, "old-file.stdin", &fs::metadata(&file).unwrap());
         let external = t.dir("external");
         fs::write(external.join("keep"), "kept").unwrap();
         // A run that put a link where its folder was.
         let link = scratch_for(&cfg, &run_of("link")).await.unwrap();
-        fs::remove_dir(&link).unwrap();
+        fs::rename(&link, t.0.join("original-link-dir")).unwrap();
         symlink(&external, &link).unwrap();
         for path in [&stale, &busy, &file] {
             old(path);
@@ -481,12 +502,32 @@ mod tests {
         sweep_scratch(&cfg, [("busy/run", None)], false);
         assert!(!stale.exists());
         assert!(!file.exists());
-        assert!(fs::symlink_metadata(link).is_err());
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
         assert!(busy.exists());
         assert!(recent.exists());
         assert!(external.join("keep").exists());
-        assert_eq!(read_made(&cfg), ["busy_run".to_owned(), "recent".to_owned()].into());
+        assert_eq!(read_made(&cfg).into_keys().collect::<Vec<_>>(), ["busy_run", "recent"]);
         assert_eq!(fs::metadata(made_path(&cfg)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn scratch_sweeping_keeps_a_replacement_and_still_removes_a_legacy_entry() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        state_dir(&cfg, true).unwrap();
+        fs::write(made_path(&cfg), r#"["legacy"]"#).unwrap();
+        let legacy = t.dir("runs/legacy");
+        let path = scratch_for(&cfg, &run_of("replaced")).await.unwrap();
+        fs::rename(&path, t.0.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "replacement").unwrap();
+        old(&legacy);
+        old(&path);
+
+        sweep_scratch(&cfg, [], false);
+        assert!(path.join("keep").exists());
+        assert!(!legacy.exists());
+        assert!(read_made(&cfg).is_empty());
     }
 
     // KOB-414: a config beside a `runs/` folder of someone else's, or one the TS runner made.
@@ -513,7 +554,7 @@ mod tests {
         assert!(their_file.exists());
         assert!(before.exists());
         assert!(external.exists());
-        assert_eq!(read_made(&cfg), BTreeSet::new());
+        assert!(read_made(&cfg).is_empty());
     }
 
     #[tokio::test]
@@ -536,7 +577,7 @@ mod tests {
         fs::set_permissions(state_path(&named), fs::Permissions::from_mode(0o777)).unwrap();
         sweep_scratch(&named, [], false);
         assert!(theirs.exists());
-        assert_eq!(read_made(&named), BTreeSet::new());
+        assert!(read_made(&named).is_empty());
     }
 
     #[tokio::test]
@@ -566,7 +607,7 @@ mod tests {
         // the first one, before any run is going, removes it.
         let prompt = t.0.join("runs/cut.stdin");
         fs::write(&prompt, "secret prompt").unwrap();
-        made(&cfg, "cut.stdin");
+        made(&cfg, "cut.stdin", &fs::metadata(&prompt).unwrap());
         sweep_scratch(&cfg, [], false);
         assert!(prompt.exists());
         sweep_scratch(&cfg, [("cut", None)], true);

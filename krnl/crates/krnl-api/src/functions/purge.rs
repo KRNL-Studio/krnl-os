@@ -28,13 +28,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::is_deleted;
+use super::delete_forever::stalled;
 use super::files_access::claims_of;
 use super::js::js_number;
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of};
+use crate::access::active_deletion;
 use crate::{scheduler, storage};
 
-/// What a purge can start from. TS: lib/purge.ts:23 ROOTS.
+/// What a purge can start from. TS: lib/purge.ts:25 ROOTS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RootKind {
@@ -82,7 +84,7 @@ impl RootKind {
     }
 }
 
-/// A root: its kind and its row's id. TS: lib/purge.ts:36 PurgeRoot
+/// A root: its kind and its row's id. TS: lib/purge.ts:38 PurgeRoot
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Root {
@@ -95,7 +97,7 @@ pub(crate) const PURGE_BATCH: i64 = 500;
 /// The most children read at once from a table that has none of its own.
 const READ_BATCH: i64 = 100;
 
-/// How a table's rows are found from a parent. TS: lib/purge.ts:50 Link
+/// How a table's rows are found from a parent. TS: lib/purge.ts:52 Link
 /// - `Under`: `eq` names the fields to fix, each with the parent field that supplies the value (`_id`
 ///   is the parent's own id). A link with `keep` is followed for reachability only: those rows stay
 ///   when the parent goes, and the reason is the text.
@@ -127,7 +129,7 @@ impl Link {
     }
 }
 
-/// One table of the map. TS: lib/purge.ts:75 Entry. What an export does with a table (`export`) is
+/// One table of the map. TS: lib/purge.ts:77 Entry. What an export does with a table (`export`) is
 /// krnl-import's and the export's, and is not repeated here.
 #[cfg_attr(not(test), allow(dead_code, reason = "roots, references and reasons are checked by the tests"))]
 pub(crate) struct Entry {
@@ -147,19 +149,19 @@ pub(crate) struct Entry {
 const ENTRY: Entry =
     Entry { table: Table::Workspaces, root: None, parents: &[], files: &[], references: &[], unowned: None };
 
-/// Rows whose `field` holds the parent's id. TS: lib/purge.ts:91 under
+/// Rows whose `field` holds the parent's id. TS: lib/purge.ts:93 under
 macro_rules! under {
     ($parent:ident, $index:literal, $field:literal) => {
         Link::Under { parent: Table::$parent, index: $index, eq: &[($field, "_id")], keep: None }
     };
 }
-/// TS: lib/purge.ts:92 inWorkspace
+/// TS: lib/purge.ts:94 inWorkspace
 macro_rules! in_workspace {
     ($index:literal) => {
         under!(Workspaces, $index, "workspaceId")
     };
 }
-/// Rows found through an index that starts with the workspace and then the project. TS: lib/purge.ts:94
+/// Rows found through an index that starts with the workspace and then the project. TS: lib/purge.ts:96
 macro_rules! in_project {
     ($index:literal) => {
         Link::Under {
@@ -170,11 +172,11 @@ macro_rules! in_project {
         }
     };
 }
-/// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:100
+/// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:102
 const IN_FOLDER: Link = under!(Folders, "by_folderId", "folderId");
 
 /// Every table of today's map, the ones the core lacks too, in today's order: the order a census meets the
-/// tables under one parent, the ones krnl-import kept rows of among them. TS: lib/purge.ts:106 cascade, its keys
+/// tables under one parent, the ones krnl-import kept rows of among them. TS: lib/purge.ts:108 cascade, its keys
 pub(crate) static ORDER: &[&str] = &[
     "apiKeys",
     "runRefusals",
@@ -264,7 +266,7 @@ fn position(table: &str) -> usize {
 
 /// Every table, in the order a walk visits them under one parent: today's order, the tables the core lacks left
 /// out, and the core's own (deviceSignIns) beside its nearest sibling. Ways in come first, so a purge cuts
-/// access before it removes what that access led to. TS: lib/purge.ts:106 cascade
+/// access before it removes what that access led to. TS: lib/purge.ts:108 cascade
 pub(crate) static CASCADE: &[Entry] = &[
     // Ways in: keys, connections, codes and grants.
     Entry {
@@ -414,7 +416,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::IssueActivity, parents: &[under!(Issues, "by_issueId", "issueId")], ..ENTRY },
-    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins.
+    // TS: lib/purge.ts:250. An issue's screenshots, from dev mode pins.
     Entry {
         table: Table::IssueMedia,
         files: &["storageId"],
@@ -437,7 +439,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Projects, "by_projectId_and_memberId", "projectId")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:259-267. Sites and pins export as workspace rows; connections are secrets only.
+    // TS: lib/purge.ts:261-269. Sites and pins export as workspace rows; connections are secrets only.
     Entry { table: Table::Sites, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
     Entry {
         table: Table::SiteConnections,
@@ -450,7 +452,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     // GitHub. The installation belongs to the workspace; a repository and its links to a project.
-    // TS: lib/purge.ts:269-271
+    // TS: lib/purge.ts:271-273
     Entry { table: Table::GithubInstallations, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry { table: Table::GithubRepos, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
     // Exports as workspaceRows(), as in lib/purge.ts:272.
@@ -462,7 +464,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
-    // What a repository sends to a linked what changed? product, and what is on its way there. TS: lib/purge.ts:279-291
+    // What a repository sends to a linked what changed? product, and what is on its way there. TS: lib/purge.ts:281-293
     Entry {
         table: Table::ReleaseFeeds,
         parents: &[
@@ -473,7 +475,7 @@ pub(crate) static CASCADE: &[Entry] = &[
     },
     Entry { table: Table::ReleaseFeedQueue, parents: &[under!(ReleaseFeeds, "by_feedId_and_state", "feedId")], ..ENTRY },
     Entry { table: Table::ReleaseSends, parents: &[under!(Projects, "by_projectId_and_until", "projectId")], ..ENTRY },
-    // TS: lib/purge.ts:292-314
+    // TS: lib/purge.ts:294-316
     Entry {
         table: Table::GithubLinks,
         parents: &[
@@ -501,7 +503,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     // The what's true? product a project's docs are kept true in. Its sealed token never leaves the server.
-    // TS: lib/purge.ts:315-323
+    // TS: lib/purge.ts:317-325
     Entry { table: Table::WhatsTrueLinks, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
     Entry {
         table: Table::WhatsTrueEvents,
@@ -509,7 +511,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("issueId", "the issue an event opened; a close finds it gone and moves nothing")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:325-329
+    // TS: lib/purge.ts:327-331
     Entry {
         table: Table::GithubDeliveries,
         unowned: Some("webhook deliveries already handled, kept a week; they name no workspace"),
@@ -576,9 +578,9 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::DatabaseViews, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
-    // TS: hub/convex/lib/purge.ts:388
+    // TS: hub/convex/lib/purge.ts:390
     Entry { table: Table::DatabaseForms, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
-    // TS: hub/convex/lib/purge.ts:392
+    // TS: hub/convex/lib/purge.ts:394
     Entry { table: Table::DatabaseTemplates, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     Entry {
         table: Table::DatabaseConfirmations,
@@ -586,7 +588,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
-    // TS: hub/convex/lib/purge.ts:398-406
+    // TS: hub/convex/lib/purge.ts:400-408
     // Export leaves these out: the issues keep the changes after the job is forgotten.
     Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
@@ -595,7 +597,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
-    // TS: hub/convex/lib/purge.ts:407-414. Transient, export-leftOut rows.
+    // TS: hub/convex/lib/purge.ts:409-416. Transient, export-leftOut rows.
     Entry { table: Table::DatabaseImports, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     Entry {
         table: Table::DatabaseImportChunks,
@@ -615,7 +617,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-437. Boards, ops and media export as workspaceRows, comments as sharedRows;
+    // TS: lib/purge.ts:428-439. Boards, ops and media export as workspaceRows, comments as sharedRows;
     // media carries its file.
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
@@ -663,7 +665,7 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry { table: Table::HistoryItems, parents: &[under!(HistorySessions, "by_sessionId", "sessionId")], ..ENTRY },
     // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
     Entry { table: Table::ClientErrors, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
-    // TS: lib/purge.ts:470
+    // TS: lib/purge.ts:472
     Entry {
         table: Table::StaleDigests,
         unowned: Some("the days the stale-issue digest ran, for every workspace at once; a row names no person"),
@@ -711,7 +713,7 @@ pub(crate) static CASCADE: &[Entry] = &[
     },
 ];
 
-/// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:531
+/// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:533
 /// engineTables, with the editor component's text as the core keeps it.
 #[cfg(test)]
 pub(crate) const ENGINE_TABLES: &[(Table, &str)] = &[
@@ -733,7 +735,7 @@ pub(crate) fn entry(table: Table) -> Option<&'static Entry> {
     CASCADE.iter().find(|e| e.table == table)
 }
 
-/// What is found under a table: the links followed when a parent goes, in map order. TS: lib/purge.ts:553
+/// What is found under a table: the links followed when a parent goes, in map order. TS: lib/purge.ts:555
 pub(crate) fn edges_of(table: Table) -> Vec<(Table, &'static Link)> {
     CASCADE
         .iter()
@@ -747,7 +749,7 @@ fn is_leaf(table: Table) -> bool {
     edges_of(table).is_empty() && kept_under(table.name()).is_empty()
 }
 
-/// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:558
+/// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:560
 pub(crate) fn reachable_from(table: Table) -> Vec<Table> {
     let mut seen = vec![table];
     let mut i = 0;
@@ -764,7 +766,7 @@ pub(crate) fn reachable_from(table: Table) -> Vec<Table> {
 
 /* ------------------------------------------------------------------ the walk */
 
-/// What a purge removed. TS: lib/purge.ts:567 Counts
+/// What a purge removed. TS: lib/purge.ts:569 Counts
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Counts {
     pub rows: i64,
@@ -795,7 +797,7 @@ fn cost(table: Table) -> i64 {
 }
 
 /// The rows a link finds under a frame, at most `take`. Purge is internal: no member is asking, so
-/// access refuses nothing, and it reads every row. TS: lib/purge.ts:588 children
+/// access refuses nothing, and it reads every row. TS: lib/purge.ts:590 children
 fn children(r: &Read, child: Table, eq: &[(&str, &str)], frame: &Frame, take: i64) -> AppResult<Vec<Doc>> {
     let mut fixed: Vec<(&str, Value)> = Vec::new();
     for (field, from) in eq {
@@ -818,7 +820,7 @@ fn id_of(row: &Doc) -> String {
 }
 
 /// A file goes when the last row that claims it does: a live media row, or one krnl-import kept aside, in any
-/// workspace. TS: lib/purge.ts:609 dropFile
+/// workspace. TS: lib/purge.ts:611 dropFile
 fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> {
     if claims_of(w, storage_id)?.count > 0 || kept_claim(w, storage_id)? {
         return Ok(());
@@ -834,7 +836,7 @@ fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> 
 /// it (`deleteDocument`), and the editor's copy of it krnl-import kept aside (its snapshots and steps, until
 /// docContent:moveIn moves them in). Like today's, none of it is counted in what the purge removed, nor
 /// against the call's room, nor in the census: today the component removes its own rows with the page, apart
-/// from the walk (TS: lib/purge.ts:623, and :534 engineTables).
+/// from the walk (TS: lib/purge.ts:625, and :534 engineTables).
 fn remove_editor_text(w: &Write, page: &Doc) -> AppResult<()> {
     let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", str_of(page, "_id"));
     for update in take_rows(w.walk(&range, Order::Asc, None)?, usize::MAX) {
@@ -856,8 +858,9 @@ fn kept_editor_text_sql() -> String {
 }
 
 /// An issue's work queue job that was still open when the workspace was exported: krnl-import keeps it aside by
-/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until the work queue is ported. Today it is a field
-/// of the issue, so it goes with the issue and is not counted apart from it, in the purge or in the census.
+/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until `workQueue:moveIn` puts it back on the issue
+/// (work_queue_move_in.rs). It is a field of the issue, so it goes with the issue and is not counted apart from
+/// it, in the purge or in the census.
 fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
     w.conn()
         .execute("delete from importedRows where id = ?1 and tbl = 'issues.workQueue'", [issue_id])
@@ -865,7 +868,7 @@ fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// TS: lib/purge.ts:619 removeRow
+/// TS: lib/purge.ts:621 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
     w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
@@ -1073,7 +1076,7 @@ fn drop_kept_file(w: &Write, file: &str, counts: &mut Counts) -> AppResult<()> {
 }
 
 /// The live page a kept row holds, which goes with it as a live row's held page does (the map's `held` links,
-/// TS: lib/purge.ts:665): only a page of the row's workspace that names the row back as its own, by
+/// TS: lib/purge.ts:667): only a page of the row's workspace that names the row back as its own, by
 /// database_move_in.rs's `holds_its_page` rule (a template's page by `databaseTemplateId`). A page that does
 /// not stays.
 fn held_page(r: &Read, kept: &Kept, workspace: &str) -> AppResult<Option<Doc>> {
@@ -1189,7 +1192,7 @@ fn drop_kept_under(
 }
 
 /// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
-/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:632
+/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:634
 fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
     let files = storage::stored_files_in(w, workspace_id, room as f64)?;
     for file in &files {
@@ -1239,7 +1242,7 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
 /// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
 /// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
-/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:649 pass
+/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:651 pass
 fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bool> {
     let root_table = root.kind.table();
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: w.get(root_table, &root.id)?, edge: 0 }];
@@ -1329,12 +1332,12 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
 
 /* ------------------------------------------------------------------ what a purge would take */
 
-/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:717
+/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:719
 pub(crate) const CENSUS_ROWS: i64 = 2000;
 /// The page titles a census keeps, for the confirm dialog to name.
 const CENSUS_PAGES: usize = 10;
 
-/// TS: lib/purge.ts:721 Census
+/// TS: lib/purge.ts:723 Census
 #[derive(Debug, Default)]
 pub(crate) struct Census {
     /// Rows beneath the root, the root itself left out, by table name, in the order each table was first met.
@@ -1360,7 +1363,7 @@ impl Census {
 
 /// What a purge from `root` would remove, found through the links the walk takes, with nothing
 /// removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
-/// TS: lib/purge.ts:736 census
+/// TS: lib/purge.ts:738 census
 pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
     let root_table = root.kind.table();
     let mut tally = Tally::new(limit, (root_table.name(), root.id.clone()));
@@ -1554,7 +1557,7 @@ pub(crate) const LIVE_RUNS_SHOWN: usize = 100;
 /// Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
 /// the walk goes down: a link where the row holds its parent's id in a field. Links that point down
 /// from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
-/// since every row is in one. TS: lib/purge.ts:782 isBeneath
+/// since every row is in one. TS: lib/purge.ts:784 isBeneath
 fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet<(Table, String)>) -> AppResult<bool> {
     if !seen.insert((table, id_of(row))) {
         return Ok(false);
@@ -1581,7 +1584,7 @@ fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet
 /// The queued and running runs beneath the root, and whether there are more than were counted. Purge
 /// deletes runs with everything else, and a run that a device is working on would vanish under its
 /// runner. Reading every run of the workspace in those two states is bounded by what can be live at
-/// once; each is then placed under the root or not. TS: lib/purge.ts:803 liveRunsUnder
+/// once; each is then placed under the root or not. TS: lib/purge.ts:805 liveRunsUnder
 ///
 /// Decided: a run krnl-import kept aside because it had not ended does not refuse the purge as a live one
 /// does. It came in inert, nothing on this device runs or can stop it, so it goes with its issue or project.
@@ -1620,7 +1623,7 @@ fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
 }
 
 /// Why this root cannot be purged now, or None. Checked when a purge starts, before anything is
-/// written, so a refusal changes nothing. TS: lib/purge.ts:835 refusalFor
+/// written, so a refusal changes nothing. TS: lib/purge.ts:837 refusalFor
 /// - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
 ///   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
 /// - A live run beneath the root: stop it first.
@@ -1643,7 +1646,7 @@ fn replies_to(r: &Read, id: &str) -> AppResult<Vec<Doc>> {
 
 /* ------------------------------------------------------------------ calls */
 
-/// How far a purge got. TS: lib/purge.ts:850 PurgeProgress
+/// How far a purge got. TS: lib/purge.ts:852 PurgeProgress
 #[derive(Debug)]
 pub(crate) struct Progress {
     pub deletion_id: String,
@@ -1671,10 +1674,40 @@ fn number(d: &Doc, field: &str) -> f64 {
     d.get(field).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+const PURGE_RETRY_MS: f64 = 5.0 * 60_000.0;
+const MERGE_LOGS: usize = 32;
+
+// TS: hub/convex/lib/purge.ts:863 queuePurgeStep
+fn queue_purge_step(w: &Write, deletion_id: &str) -> AppResult<Doc> {
+    let next = scheduler::run_after(w, 0.0, "deletions:step", json!({"deletionId":deletion_id}))?;
+    Ok(fields(json!({"next":next, "retryAt":js_number(now_ms() + PURGE_RETRY_MS)})))
+}
+
+// TS: hub/convex/lib/purge.ts:868 recoverPurges
+pub(super) fn recover_purges(w: &Write) -> AppResult<()> {
+    let now = now_ms();
+    let range = Index::get(Table::Deletions, "by_finishedAt_and_retryAt")?
+        .eq("finishedAt", Value::Null)
+        .lte("retryAt", js_number(now));
+    for log in take_rows(w.walk(&range, Order::Asc, None)?, 16) {
+        let deletion_id = id_of(&log);
+        let current = active_deletion(w, str_of(&log, "rootId"))?;
+        let retry =
+            current.as_ref().is_some_and(|current| id_of(current) == deletion_id) && stalled(w, log.get("next"))?;
+        let patch = if retry {
+            queue_purge_step(w, &deletion_id)?
+        } else {
+            fields(json!({"retryAt":js_number(now + PURGE_RETRY_MS)}))
+        };
+        w.patch(Table::Deletions, &deletion_id, patch)?;
+    }
+    Ok(())
+}
+
 /// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
-/// kind and id, who asked, and how much went. TS: lib/purge.ts:864 purge
+/// kind and id, who asked, and how much went. TS: hub/convex/lib/purge.ts:887 purge
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
     purge_within(w, root, options, None)
 }
@@ -1682,13 +1715,17 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
 /// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
 /// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
 pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
-    let found = match &options.deletion_id {
-        Some(id) => w.get(Table::Deletions, id)?,
-        None => None,
-    };
-    // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
-    if let (Some(id), None) = (&options.deletion_id, &found) {
-        return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+    let found = active_deletion(w, &root.id)?;
+    // A superseded step or a log that went with its workspace has no work left.
+    if let Some(id) = &options.deletion_id {
+        if found.as_ref().is_none_or(|log| id_of(log) != *id) {
+            return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+        }
+    }
+    if let (None, Some(log)) = (&options.deletion_id, &found) {
+        if !stalled(w, log.get("next"))? {
+            return Ok(Progress { deletion_id: id_of(log), done: false, removed: Counts::default() });
+        }
     }
     let log = match found {
         Some(log) => log,
@@ -1718,6 +1755,25 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
         }
     };
     let log_id = id_of(&log);
+    // Old writers could leave multiple logs. Roll their committed counts into the current one, in batches.
+    let range = Index::get(Table::Deletions, "by_rootId_and_finishedAt")?
+        .eq("rootId", root.id.as_str())
+        .eq("finishedAt", Value::Null);
+    let logs = take_rows(w.walk(&range, Order::Desc, None)?, MERGE_LOGS + 1);
+    let (mut rows, mut files, mut bytes) = (number(&log, "rows"), number(&log, "files"), number(&log, "bytes"));
+    for duplicate in logs.iter().skip(1) {
+        rows += number(duplicate, "rows");
+        files += number(duplicate, "files");
+        bytes += number(duplicate, "bytes");
+        w.patch(
+            Table::Deletions,
+            &id_of(duplicate),
+            fields(json!({
+                "rows":0, "files":0, "bytes":0, "finishedAt":js_number(now_ms()), "next":null, "retryAt":null,
+                "supersededBy":log_id,
+            })),
+        )?;
+    }
     // A reply's row goes last, in whichever call finishes it; its thread is seen to then (`reply_gone`).
     let parent_id = match root.kind {
         RootKind::Message => w
@@ -1726,25 +1782,23 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
         _ => None,
     };
     let mut removed = Counts::default();
-    let done = pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
+    let done =
+        logs.len() <= MERGE_LOGS && pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
     if let Some(left) = budget {
         *left -= removed.rows + removed.files;
     }
     // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
-    let next = match done {
-        true => Value::Null,
-        false => json!(scheduler::run_after(w, 0.0, "deletions:step", json!({ "deletionId": log_id }))?),
+    let mut patch = if done {
+        fields(json!({"next":null, "retryAt":null, "finishedAt":js_number(now_ms())}))
+    } else {
+        queue_purge_step(w, &log_id)?
     };
-    let mut patch = json!({
-        "rows": js_number(number(&log, "rows") + removed.rows as f64),
-        "files": js_number(number(&log, "files") + removed.files as f64),
-        "bytes": js_number(number(&log, "bytes") + removed.bytes),
-        "next": next,
-    });
-    if done {
-        patch["finishedAt"] = js_number(now_ms());
-    }
-    w.patch(Table::Deletions, &log_id, fields(patch))?;
+    patch.extend(fields(json!({
+        "rows": js_number(rows + removed.rows as f64),
+        "files": js_number(files + removed.files as f64),
+        "bytes": js_number(bytes + removed.bytes),
+    })));
+    w.patch(Table::Deletions, &log_id, patch)?;
     if let (true, Some(parent)) = (done, parent_id) {
         let by = options.by.or_else(|| log.get("by").and_then(Value::as_str).map(str::to_owned));
         reply_gone(w, &parent, by)?;
@@ -1753,7 +1807,7 @@ pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Opt
 }
 
 /// A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes
-/// too (KOB-35). TS: lib/purge.ts:919 replyGone
+/// too (KOB-35). TS: hub/convex/lib/purge.ts:955 replyGone
 fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
     let empty = is_deleted(&root) && replies_to(w, root_id)?.is_empty();
@@ -1767,7 +1821,7 @@ fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
     Ok(())
 }
 
-/// The root a log row started from. TS: lib/purge.ts:933 rootOf
+/// The root a log row started from. TS: hub/convex/lib/purge.ts:969 rootOf
 pub(crate) fn root_of(log: &Doc) -> Option<Root> {
     let kind: RootKind = serde_json::from_value(log.get("kind")?.clone()).ok()?;
     let id = log.get("rootId").and_then(Value::as_str)?;

@@ -41,6 +41,8 @@ export const Cell = memo(function Cell({
   open,
   upload,
   wrap = false,
+  selectOnEdit,
+  onFinishEditing,
 }: {
   property: Property;
   error?: string;
@@ -53,6 +55,8 @@ export const Cell = memo(function Cell({
   upload?: (files: File[]) => void;
   /** Long values wrap instead of truncating (the record page). */
   wrap?: boolean;
+  selectOnEdit?: boolean;
+  onFinishEditing?: () => void;
 }) {
   if (error)
     return (
@@ -125,6 +129,8 @@ export const Cell = memo(function Cell({
       commit={commit}
       open={open}
       wrap={wrap}
+      selectOnEdit={selectOnEdit}
+      onFinishEditing={onFinishEditing}
     />
   );
 });
@@ -331,6 +337,8 @@ function TextCell({
   commit,
   open,
   wrap,
+  selectOnEdit,
+  onFinishEditing,
 }: {
   property: Property;
   value?: CellValue;
@@ -339,15 +347,21 @@ function TextCell({
   commit: (value: CellValue) => void;
   open?: () => void;
   wrap: boolean;
+  selectOnEdit?: boolean;
+  onFinishEditing?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [problem, setProblem] = useState('');
   const focusAfterEditing = useRef<HTMLElement | null>(null);
+  const afterEditing = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     if (!editing) {
       focusAfterEditing.current?.focus({ preventScroll: true });
       focusAfterEditing.current = null;
+      const finish = afterEditing.current;
+      afterEditing.current = undefined;
+      finish?.();
     }
   }, [editing]);
   const names = Object.fromEntries(members.map((m) => [m.id, m.name]));
@@ -360,6 +374,7 @@ function TextCell({
   };
   const finish = (input?: HTMLInputElement) => {
     focusAfterEditing.current = input?.closest<HTMLElement>('[role="treegrid"]') ?? null;
+    afterEditing.current = onFinishEditing;
     setEditing(false);
   };
   const save = (input?: HTMLInputElement) => {
@@ -389,6 +404,7 @@ function TextCell({
           aria-invalid={!!problem}
           className="db-cell-input w-full"
           value={draft}
+          onFocus={selectOnEdit ? (event) => event.currentTarget.select() : undefined}
           onChange={(e) => {
             setDraft(e.target.value);
             setProblem('');

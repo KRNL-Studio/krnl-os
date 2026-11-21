@@ -1,14 +1,11 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import postgres from 'postgres';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import * as docsNode from './docsNode';
 import { blocksNode, documentBlocks } from './lib/document';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
-import { configure, newRoot, pathOf, recordUpload, runAction } from '../server/engine/runtime';
-import { moduleLoaders } from '../server/modules';
-import { fileStorage } from '../server/files';
+import { pathOf, recordUpload, runAction } from '../server/engine/runtime';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -484,7 +481,7 @@ test('an export page holds the number of documents asked for, one by default, an
 test('exports include owned attachment metadata and canonicalize only recognized live media/link destinations', async () => {
   const { t, owner, workspaceId, keyId, caller, create, read } = await world();
   const page = await create('Attachment page');
-  const storageId = await recordUpload({
+  const storageId = await t.withEngine(() => recordUpload({
     path: 'transport-attachment',
     store: 'postgres',
     key: 'transport-attachment',
@@ -493,7 +490,7 @@ test('exports include owned attachment metadata and canonicalize only recognized
     size: 3,
     contentType: 'image/png',
     sha256: 'abc',
-  });
+  }));
   const ownerId = (await owner.query(api.workspaces.get, { workspaceId }))!.me._id;
   await t.run((ctx) =>
     ctx.db.insert('docMedia', {
@@ -515,26 +512,13 @@ test('exports include owned attachment metadata and canonicalize only recognized
       content: [{ type: 'link', href: oldUrl, content: text('Download') }, ...text(`Literal ${oldUrl}`)],
     },
     { id: 'external', type: 'video', props: { url: 'https://example.com/video', caption: 'External media' } },
+    // Another site's address that starts with a slash is not this page's file.
+    { id: 'elsewhere', type: 'video', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
   ];
   await owner.action(internal.docsNode.writeDocument, { docId: page.id, blocks, expectedRevision: page.revision });
   await owner.mutation(api.docs.update, { docId: page.id, archived: true });
   const live = await read(page.id);
-  // The general pgTest harness intentionally has no storage provider. Give this
-  // real engine action private storage and the verified transport credential.
-  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', {
-    max: 2,
-    prepare: false,
-  });
-  try {
-    configure({
-      sql,
-      schema: t.schema,
-      modules: moduleLoaders(),
-      topicSecret: 'test-secret',
-      storage: fileStorage(sql, t.schema, 'test-file-secret'),
-      notify: async () => {},
-    });
-    const root = newRoot(null);
+  await t.withEngine(async (root) => {
     root.credential = caller;
     const docs: any[] = [];
     let cursor: string | null = null;
@@ -562,11 +546,10 @@ test('exports include owned attachment metadata and canonicalize only recognized
       { id: 'image', props: { url: `atlas://file/${storageId}`, caption: `Literal ${oldUrl}` } },
       { id: 'download', content: [{ href: `atlas://file/${storageId}` }, { text: `Literal ${oldUrl}` }] },
       { id: 'external', props: { url: 'https://example.com/video' } },
+      { id: 'elsewhere', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
     ]);
     expect(docs[0].markdown).toContain(`atlas://file/${storageId}`);
-  } finally {
-    await sql.end();
-  }
+  });
   expect((await t.run((ctx) => ctx.db.get('apiKeys', keyId)))!.revoked).toBe(false);
 });
 

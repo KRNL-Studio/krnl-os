@@ -27,7 +27,7 @@ use crate::access::{access, device_for, folders_of, lets, perms_for, unique, vie
 use crate::rpc::Ctx;
 
 /// The longest prompt a waiting run grows to as more is added to it.
-// TS: hub/convex/lib/agentHooks.ts:152
+// TS: hub/convex/lib/agentHooks.ts:155
 const JOINED_MAX: usize = 40_000;
 
 /// Where and how an agent was addressed (`onAgentAddressed`'s `a`, without `batch`).
@@ -51,16 +51,16 @@ pub(crate) struct Addressed<'a> {
 /// device of the agent it runs as), it gets a queued run; otherwise the inbox item is the hand-off, read at its next
 /// check-in. Only people who may use agents here can set one going.
 // TS: hub/convex/lib/agentHooks.ts:20
-pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResult<()> {
-    let (Some(agent), Some(by)) = (a.agent, a.by) else { return Ok(()) };
+pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResult<bool> {
+    let (Some(agent), Some(by)) = (a.agent, a.by) else { return Ok(false) };
     // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off, and summon refuses
     // a chain that has handed off too often (runs.ts, chainFor).
     if id(by) == id(agent) {
-        return Ok(());
+        return Ok(false);
     }
     // An archived agent hears nothing new and starts nothing, wherever its name still comes up.
     if truthy(agent.get("archivedAt")) {
-        return Ok(());
+        return Ok(false);
     }
     let issue = match a.issue_id {
         Some(issue_id) => w.get(Table::Issues, issue_id)?,
@@ -72,14 +72,14 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         .or_else(|| issue.as_ref().and_then(|i| text(i, "projectId")))
         .map(str::to_owned);
     if perms_for(ctx, w, by, project_id.as_deref())?.agents < Level::Edit {
-        return Ok(());
+        return Ok(false);
     }
     // An agent that cannot see where it was addressed (a folder it is not in) is not handed the words. Whoever
     // addressed it is the run's starter, so the run reaches no more than they can (lib/access.ts).
     if let Some(place) = a.channel.or(issue.as_ref()) {
         let folders = folders_of(ctx, w, str_of(agent, "workspaceId"))?;
         if !lets(ctx, w, &folders, text(place, "folderId"), agent)? {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -91,11 +91,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             let device = if s.get("agentId") == Some(&json!(id(agent))) { device_for(ctx, w, agent)? } else { None };
             if let Some(device) = device {
                 let last_seen = s.get("lastSeenAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
-                if !s.contains_key("endedAt")
-                    && now_ms() - last_seen < RESUME_QUIET_MS
+                let there =
+                    a.comment.is_some() || (!s.contains_key("endedAt") && now_ms() - last_seen < RESUME_QUIET_MS);
+                if there
+                    && (a.comment.is_none() || s.get("keyId") == device.key.get("_id"))
                     && may_push(w, &device.key, Some(id(by)))?
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -105,7 +107,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     let runs_on = host.unwrap_or_else(|| json!(id(agent)));
     let status = unique(w, Table::AgentStatus, &[("memberId", runs_on)])?;
     if !status.is_some_and(|s| truthy(s.get("runner"))) {
-        return Ok(());
+        return Ok(false);
     }
 
     // What was said, and the prompt a new run would get.
@@ -233,11 +235,12 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             if joined != was {
                 w.patch(Table::Runs, id(queued), fields(json!({ "prompt": joined })))?;
             }
-            return heard(id(queued), "It was added to the run waiting to start.");
+            heard(id(queued), "It was added to the run waiting to start.")?;
+            return Ok(true);
         }
     }
     if prompt.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // It waits for the run before it in this conversation: the one waiting, or the one running.
     let result = summon(
@@ -265,7 +268,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             if running.is_some() {
                 heard(&run_id, "It is busy here, so it picks this up when its current run ends.")?;
             }
-            return Ok(());
+            return Ok(true);
         }
         Err(refused) => refused,
     };
@@ -312,13 +315,14 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         issue_id: a.issue_id.map(str::to_owned),
         ..Notice::default()
     };
-    notify(w, &viewer_for(by), id(by), notice)
+    notify(w, &viewer_for(by), id(by), notice)?;
+    Ok(false)
 }
 
 /// Where `(<@agent>)\s*/new\b` first matches in a body: the end of the mention and the end of the match, so the
 /// words between them can be dropped as `body.replace(restart, '$1')` does. `\s` is JavaScript's whitespace, and
 /// `\b` an ASCII word boundary.
-// TS: hub/convex/lib/agentHooks.ts:79
+// TS: hub/convex/lib/agentHooks.ts:81
 pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
     let mention = format!("<@{agent_id}>");
     body.match_indices(mention.as_str()).find_map(|(at, m)| {
@@ -335,7 +339,7 @@ pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
 /// An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,
 /// naming them all by key, so a run never carries what one folder's audience can see into another's. Each run is about
 /// the first issue of its folder, which decides who can see the run. One issue alone is addressed as usual.
-// TS: hub/convex/lib/agentHooks.ts:310
+// TS: hub/convex/lib/agentHooks.ts:313
 pub(crate) fn on_agent_given_issues(ctx: &Ctx, w: &Write, agent: &Doc, by: &Doc, issues: &[Doc]) -> AppResult<()> {
     let mut places: Vec<(String, Vec<Doc>)> = Vec::new();
     for i in issues {
@@ -360,7 +364,7 @@ pub(crate) fn on_agent_given_issues(ctx: &Ctx, w: &Write, agent: &Doc, by: &Doc,
 
 /// Files the issues of a new batch run under it, besides its first, so the next mention of one finds it. A batch
 /// never joins another run, so a run covers at most the issues of one bulk change.
-// TS: hub/convex/lib/agentHooks.ts:209
+// TS: hub/convex/lib/agentHooks.ts:212
 fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
     let run = w.get(Table::Runs, run_id)?.expect("the run summon made exists");
     for issue in batch {
@@ -377,7 +381,7 @@ fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
 
 /// This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a
 /// batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed.
-// TS: hub/convex/lib/agentHooks.ts:156
+// TS: hub/convex/lib/agentHooks.ts:159
 fn conversation_runs(
     w: &Write,
     agent_id: &str,
@@ -442,18 +446,24 @@ fn conversation_runs(
     Ok(found)
 }
 
-// Remove a row once its run ends or disappears, so later walks only have live runs to read.
-// TS: hub/convex/lib/agentHooks.ts:200
+// A run may arrive after its link from the Issues scope. Only confirmed endings remove the link.
+// TS: hub/convex/lib/agentHooks.ts:203
 fn live_run_of(w: &Write, x: &Doc) -> AppResult<Option<Doc>> {
-    let run = w.get(Table::Runs, str_of(x, "runId"))?;
-    if run.as_ref().is_some_and(|run| matches!(str_of(run, "status"), "queued" | "running")) {
-        return Ok(run);
+    let run_id = str_of(x, "runId");
+    match w.get(Table::Runs, run_id)? {
+        Some(run) if matches!(str_of(&run, "status"), "queued" | "running") => return Ok(Some(run)),
+        Some(run) if matches!(str_of(&run, "status"), "done" | "failed" | "cancelled") => {
+            w.delete(Table::RunIssues, id(x))?;
+        }
+        None if w.tombstoned(run_id)? => {
+            w.delete(Table::RunIssues, id(x))?;
+        }
+        _ => {}
     }
-    w.delete(Table::RunIssues, id(x))?;
     Ok(None)
 }
 
-// TS: hub/convex/lib/agentHooks.ts:219
+// TS: hub/convex/lib/agentHooks.ts:222
 pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
     let mut mine: Vec<String> = text(run, "issueId").map(str::to_owned).into_iter().collect();
     let viewer = anyone();
@@ -498,7 +508,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         }
         read.set(0);
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
-            .eq("issueId", issue_id)
+            .eq("issueId", issue_id.as_str())
             .eq("agentId", str_of(run, "agentId"))
             .lte("runOrder", js_number(order));
         let failed = RefCell::new(None);
@@ -519,16 +529,41 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         if let Some(e) = failed.into_inner() {
             return Err(e);
         }
-        if held {
+        if held && (read.get() < 500 || confirmed_batch_run_ahead(w, run, &issue_id)?) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+// The Issues scope can precede Workspace. After a full cleanup batch, look for a confirmed blocker
+// in the same transaction, so unresolved links neither hold the claim nor hide a live run behind them.
+fn confirmed_batch_run_ahead(w: &Write, run: &Doc, issue_id: &str) -> AppResult<bool> {
+    Ok(w.conn()
+        .prepare_cached(
+            "select exists (select 1 from runs r indexed by runs_by_agentId_and_status
+             where r.ix_agentId_t = 4 and r.ix_agentId_v = ?2 and r.ix_status_t = 4
+               and r.ix_status_v in ('running', 'queued') and r.id <> ?4
+               and (r.ix_status_v = 'running' or
+                 (case when r.ix_order_t = 2 then r.ix_order_v else r.created end, r.id) < (?3, ?4))
+               and exists (select 1 from runIssues link indexed by runIssues_by_runId
+                 where link.ix_runId_t = 4 and link.ix_runId_v = r.id
+                   and link.ix_issueId_t = 4 and link.ix_issueId_v = ?1
+                   and link.ix_agentId_t = 4 and link.ix_agentId_v = ?2
+                   and (link.ix_runOrder_t < 2 or (link.ix_runOrder_t = 2 and link.ix_runOrder_v <= ?3))))",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(
+                krnl_store::rusqlite::params![issue_id, str_of(run, "agentId"), order_of(run), id(run)],
+                |r| r.get(0),
+            )
+        })
+        .map_err(anyhow::Error::from)?)
+}
+
 /// The issues a run about several was given besides its first that are left with no run: still its
 /// agent's, on no other run of it, and seen by its requester. Called once the run has ended.
-/// TS: hub/convex/lib/agentHooks.ts:249
+/// TS: hub/convex/lib/agentHooks.ts:252
 fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> {
     let theirs = access(ctx, w, by);
     // Every row is read: a run is given at most BULK_MAX issues (cover).
@@ -558,7 +593,7 @@ fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> 
 
 /// Whether a run of this agent waits or goes on this issue, as its first or another of a batch. One
 /// past the read budget counts as none: the issue is named as left, since a run given it again only
-/// waits behind one there, and an issue left unsaid is lost. TS: hub/convex/lib/agentHooks.ts:265
+/// waits behind one there, and an issue left unsaid is lost. TS: hub/convex/lib/agentHooks.ts:268
 fn on_any_run(w: &Write, agent_id: &str, issue_id: &str) -> AppResult<bool> {
     let all = |_: &Viewer, _: &Doc| true;
     for status in ["queued", "running"] {
@@ -602,7 +637,7 @@ fn on_any_run(w: &Write, agent_id: &str, issue_id: &str) -> AppResult<bool> {
 /// Tells whoever gave a batch run that ended before it started which of its other issues are left
 /// with no run, apart from the run, which follows its first issue and may be out of their sight.
 /// Starting runs here would start more than they agreed to, as them. Nothing for a run about one
-/// issue. TS: hub/convex/lib/agentHooks.ts:286
+/// issue. TS: hub/convex/lib/agentHooks.ts:289
 pub(crate) fn tell_left(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
     let by = w.get(Table::Members, str_of(run, "requestedBy"))?;
     let agent = w.get(Table::Members, str_of(run, "agentId"))?;
@@ -853,9 +888,38 @@ mod tests {
         assert_eq!(f.links(&batch), 1);
     }
 
-    // TS: hub/convex/issueBulk.test.ts:607, adapted to all ended statuses and a missing run.
     #[test]
-    fn run_issue_rows_of_ended_or_missing_runs_are_removed() {
+    fn unresolved_links_neither_stall_a_claim_nor_hide_a_confirmed_blocker() {
+        let f = Fixture::new("hooks-unresolved-budget");
+        let run = f.run(&f.b, &f.agent, Some(20.0), "queued");
+        let older = f.run(&f.a, &f.agent, Some(10.0), "queued");
+        let late = krnl_core::new_id(Table::Runs);
+        f.w.app
+            .store
+            .write(|w| {
+                for _ in 0..501 {
+                    w.insert(
+                        Table::RunIssues,
+                        fields(json!({
+                            "workspaceId":f.ws, "runId":late, "agentId":f.agent, "issueId":f.b, "runOrder":0,
+                        })),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 501);
+        f.link(&older, &f.b, 10.0, 1);
+        assert!(f.waits(&run));
+        f.w.patch(Table::Runs, &older, json!({"status":"done"}));
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 501);
+    }
+
+    // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
+    #[test]
+    fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
         let f = Fixture::new("hooks-stale-rows");
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
@@ -864,17 +928,37 @@ mod tests {
             f.link(&id, &f.b, 0.0, 1);
             ended.push(id);
         }
-        let missing = krnl_core::new_id(Table::Runs);
-        f.w.put(
+        let late = krnl_core::new_id(Table::Runs);
+        let link = f.w.put(
             Table::RunIssues,
             json!({
-                "workspaceId": f.ws, "runId": missing, "agentId": f.agent, "issueId": f.b, "runOrder": 0,
+                "workspaceId": f.ws, "runId": late, "agentId": f.agent, "issueId": f.b, "runOrder": 0,
             }),
         );
         assert!(!f.waits(&run));
         for id in ended {
             assert_eq!(f.links(&id), 0);
         }
-        assert_eq!(f.links(&missing), 0);
+        assert_eq!(f.links(&late), 1);
+
+        f.w.app
+            .store
+            .write(|w| w.insert_moved(Table::Runs, &late, now_ms(), fields(json!({"workspaceId":f.ws}))))
+            .unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 1);
+        f.w.patch(
+            Table::Runs,
+            &late,
+            json!({
+                "agentId":f.agent, "issueId":f.a, "order":0, "status":"running", "expiresAt":now_ms() + 60_000.0,
+            }),
+        );
+        assert!(f.waits(&run));
+
+        f.w.app.store.write(|w| w.delete(Table::Runs, &late)).unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 0);
+        assert!(f.w.app.store.read(|r| r.tombstoned(&link)).unwrap());
     }
 }

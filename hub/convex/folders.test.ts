@@ -3,7 +3,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
-import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
+import { depsOf, pathOf, runQuery } from '../server/engine/runtime';
 
 /** Rohit owns the workspace; Priya and Sam are members; an agent checks in with a full key. */
 async function world() {
@@ -268,17 +268,37 @@ test('deleting a folder moves what is in it up to its parent', async () => {
   expect((await owner.query(api.workspaces.get, { workspaceId: ws }))!.folders.map((f) => f.name)).toEqual(['Q4']);
 });
 
+test('deleting a large folder moves archived pages in batches', async () => {
+  const { t, ws, res, priya, priyaId } = await world();
+  const parent = await priya.mutation(api.folders.create, { projectId: res, name: 'Parent' });
+  const folderId = await priya.mutation(api.folders.create, { projectId: res, parentId: parent, name: 'Large' });
+  const pages = await t.run(async (ctx) => {
+    const ids: Id<'docs'>[] = [];
+    for (let i = 0; i < 1001; i++) ids.push(await ctx.db.insert('docs', {
+      workspaceId: ws, projectId: res, folderId, title: `Page ${i}`, markdown: '',
+      createdBy: priyaId, updatedBy: priyaId, updatedAt: Date.now(), archived: true,
+    }));
+    return ids;
+  });
+
+  expect(await priya.mutation(api.folders.remove, { folderId })).toEqual({ moved: 500 });
+  await t.finishAllScheduledFunctions(() => {});
+  await t.run(async (ctx) => {
+    expect(await ctx.db.get('folders', folderId)).toBeNull();
+    for (const page of pages) expect((await ctx.db.get('docs', page))?.folderId).toBe(parent);
+  });
+});
+
 test('restricting a folder, or filing into one, wakes the live views that showed what is in it', async () => {
   const { t, owner, ws, res, priya, sam, priyaId } = await world();
   const folder = await owner.mutation(api.folders.create, { projectId: res, name: 'Ops' });
   const channel = await priya.mutation(api.channels.create, { workspaceId: ws, projectId: res, folderId: folder, name: 'ops' });
   const issue = await priya.mutation(api.issues.create, { projectId: res, title: 'Rota' });
-  await sam.query(api.users.me, {});
-  const SAM = { tokenIdentifier: 'test|Sam', subject: 'Sam', issuer: 'test' };
   const wakes = async (ref: Parameters<typeof pathOf>[0], args: Record<string, unknown>, write: () => Promise<unknown>) => {
-    const root = newRoot(SAM);
-    await runQuery(root, pathOf(ref), args);
-    const deps = await depsOf(root);
+    const deps = await sam.withEngine(async (root) => {
+      await runQuery(root, pathOf(ref), args);
+      return depsOf(root);
+    });
     t.notices.length = 0;
     await write();
     return t.notices.some((n) => deps.some((d) => d.topic === n.topic && d.tables.some((x) => n.tables.includes(x))));
@@ -362,4 +382,24 @@ test('the access dialog offers someone who joined after 500 people outside the p
   await late.mutation(api.rooms.enter, { code: display });
   const folderId = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
   expect((await owner.query(api.folders.audience, { folderId }))!.people.map((p) => p.name)).toContain('Late');
+});
+
+test('removing a folder leaves a purging database filed there until it is gone', async () => {
+  const { t, owner, ws, res } = await world();
+  const folderId = await owner.mutation(api.folders.create, { projectId: res, name: 'Folder' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId, name: 'Purging' });
+  const kept = await owner.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId, name: 'Kept' });
+  await t.run((ctx) => ctx.db.insert('deletions', {
+    kind: 'database', rootId: databaseId, workspaceId: ws, startedAt: Date.now(), rows: 0, files: 0, bytes: 0,
+  }));
+  expect(await owner.mutation(api.folders.remove, { folderId })).toEqual({ moved: 1 });
+  expect(await t.run((ctx) => ctx.db.get('databases', databaseId))).toMatchObject({ folderId });
+  expect((await t.run((ctx) => ctx.db.get('databases', kept)))?.folderId).toBeUndefined();
+  expect(await t.run((ctx) => ctx.db.get('folders', folderId))).not.toBeNull();
+  await t.mutation(internal.deletions.sweep, {});
+  await t.finishAllScheduledFunctions(() => {});
+  await t.mutation(internal.folders.removeRest, { folderId });
+  expect(await t.run((ctx) => ctx.db.get('databases', databaseId))).toBeNull();
+  expect(await t.run((ctx) => ctx.db.get('folders', folderId))).toBeNull();
+  expect(await t.run((ctx) => ctx.db.get('databases', kept))).not.toBeNull();
 });

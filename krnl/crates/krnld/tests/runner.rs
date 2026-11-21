@@ -45,7 +45,8 @@ impl Device {
     }
 
     fn claims(&self) -> PathBuf {
-        self.dir.join("claims.json")
+        let name = self.config.file_name().unwrap().to_string_lossy();
+        self.dir.join(format!(".{name}.krnld")).join("claims.json")
     }
 
     fn runner(&self, launcher: Arc<dyn Launcher>) -> Arc<Runner> {
@@ -212,6 +213,21 @@ fn a_config_other_accounts_can_read_is_refused() {
 }
 
 #[tokio::test]
+async fn a_claim_never_removes_a_config_named_claims_json() {
+    let hub = FakeHub::start(|_, _| won()).await;
+    let mut device = Device::new(&hub.url, 1);
+    let renamed = device.dir.join("claims.json");
+    std::fs::rename(&device.config, &renamed).unwrap();
+    device.config = renamed;
+    let original = std::fs::read(&device.config).unwrap();
+
+    let runner = device.runner(Arc::new(Unported));
+    assert!(device.config.exists(), "startup must leave the config in place");
+    assert!(runner.claim_run("r1").await.unwrap().won);
+    assert_eq!(std::fs::read(&device.config).unwrap(), original);
+}
+
+#[tokio::test]
 async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     let seen: Arc<Mutex<Option<(Value, u32)>>> = Arc::default();
     let (hold, slot) = (Arc::new(Mutex::new(PathBuf::new())), seen.clone());
@@ -230,10 +246,18 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     .await;
     let device = Device::new(&hub.url, 1);
     *hold.lock().unwrap() = device.claims();
-    // A claim left by a runner that stopped is forgotten when the next one starts.
-    std::fs::write(device.claims(), r#"{"id":"old","nonce":"x","at":1}"#).unwrap();
+    let legacy = device.dir.join("claims.json");
+    let leftover = r#"{"id":"old","nonce":"x","at":1}"#;
+    // The runner leaves a legacy claim to the hub's sweep when it has no new journal.
+    std::fs::write(&legacy, leftover).unwrap();
+    device.runner(Arc::new(Unported));
+    assert!(!legacy.exists());
+    // With both journals present, startup handles only this config's own journal.
+    std::fs::write(device.claims(), leftover).unwrap();
+    std::fs::write(&legacy, leftover).unwrap();
     let runner = device.runner(Arc::new(Unported));
     assert!(!device.claims().exists());
+    assert!(legacy.exists());
 
     let claim = runner.claim_run("r1").await.unwrap();
     assert!(claim.won);
@@ -250,7 +274,7 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     assert_eq!((&file["id"], &file["nonce"], mode), (&json!("r1"), &json!(nonce), 0o600));
     assert!(file["at"].as_u64().is_some());
     assert!(!device.claims().exists());
-    assert!(!device.dir.join("claims.json.tmp").exists());
+    assert_eq!(std::fs::read_dir(device.claims().parent().unwrap()).unwrap().count(), 0);
 }
 
 #[tokio::test]

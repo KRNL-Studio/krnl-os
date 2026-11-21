@@ -166,7 +166,7 @@ fn uri_component(s: &str) -> String {
 
 /// Whether a pass may go to the realtime server at `realtime`, which is told it in the socket's
 /// frames: over https or wss always, and in the clear only to the host the hub itself is reached
-/// at in the clear, where the key already goes. TS connects to whatever it is told (KOB-505).
+/// at in the clear, where the key already goes. TS: atlas-live.mjs maySendPass (KOB-505).
 fn may_send_pass(hub: &str, realtime: &str) -> bool {
     let (Ok(hub), Ok(rt)) = (reqwest::Url::parse(hub), reqwest::Url::parse(realtime)) else { return false };
     match rt.scheme() {
@@ -182,7 +182,7 @@ impl Live {
     pub async fn start(hub: &Hub) -> Option<Live> {
         let base = hub.cfg.url.trim_end_matches('/').to_owned();
         // As the agent API's calls: no proxy from the environment. Nor a redirect, which would send
-        // the key in a query's arguments on to wherever it pointed (TS's fetch follows it; KOB-505).
+        // the key in a query's arguments on to wherever it pointed (TS: redirect: 'error'; KOB-505).
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
         let http = Http { base, key: hub.cfg.key.clone(), client };
         let config = async {

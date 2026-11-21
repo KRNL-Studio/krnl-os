@@ -33,7 +33,7 @@ use anyhow::{bail, Context, Result};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
-pub use docs::{Doc, Order, Page, Tracked};
+pub use docs::{refuse_nul, strip_nul, Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;
@@ -106,7 +106,7 @@ impl<'c> std::ops::Deref for Write<'c> {
 impl<'c> Write<'c> {
     /// Tells the readers of `doc` that it changed, without writing it: a value worked out when the row is read (a
     /// formula, a rollup) changes when what it reads changes. Shared store code: any module may call it.
-    /// TS: hub/server/engine/runtime.ts:1646 announceDatabaseRows and :1654 announceRelationSources.
+    /// TS: hub/server/engine/runtime.ts:1664 announceDatabaseRows and :1672 announceRelationSources.
     pub fn announce(&self, table: Table, doc: &Doc) -> Result<()> {
         track::note_write(self, table, None, Some(doc))
     }
@@ -371,6 +371,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         let done = (|| -> Result<()> {
             conn.execute_batch(m.sql)?;
             sign_in::adopt(conn, m.name, !ran.is_empty())?;
+            match m.name {
+                schema::normalize_text::NAME => schema::normalize_text::run(conn)?,
+                schema::normalize_text::SKIP_KEYS => ops::ignore_legacy_nul_keys(conn)?,
+                _ => {}
+            }
             conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
             Ok(())
         })();

@@ -98,7 +98,7 @@ mod knowledge_restore;
 mod knowledge_transport;
 mod many;
 pub(crate) mod mcp_config;
-mod mcp_oauth;
+pub(crate) mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
@@ -117,6 +117,7 @@ mod what_changed;
 pub(crate) mod whats_true;
 mod whats_true_move_in;
 mod work_queue;
+mod work_queue_move_in;
 mod work_queue_state;
 mod working_rules;
 #[cfg(test)]
@@ -280,6 +281,7 @@ const MODULE_JOBS: &[Jobs] = &[
     docs_node::JOBS,
     file_move_in::JOBS,
     file_sweep::JOBS,
+    folders::JOBS,
     github_move_in::JOBS,
     history::JOBS,
     inbox::JOBS,
@@ -292,6 +294,7 @@ const MODULE_JOBS: &[Jobs] = &[
     revision_maintenance::JOBS,
     runs::JOBS,
     whats_true_move_in::JOBS,
+    work_queue_move_in::JOBS,
     workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
@@ -308,6 +311,8 @@ const MODULE_JOBS: &[Jobs] = &[
 /// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
 ///   (github_move_in.rs).
 /// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
+/// - `workQueue:moveIn` (core only): open work queue jobs an import kept aside, back onto their issues
+///   (work_queue_move_in.rs).
 pub const PERIODIC: &[&str] = &[
     "files:sweep",
     "releaseFeeds:sweep",
@@ -318,6 +323,7 @@ pub const PERIODIC: &[&str] = &[
     "files:moveIn",
     "github:moveIn",
     "whatsTrue:moveIn",
+    "workQueue:moveIn",
 ];
 
 /// The job at `path`, for the scheduler.

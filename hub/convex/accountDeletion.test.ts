@@ -97,7 +97,7 @@ test('for 7 days the account reaches nothing, and cancelling brings it all back'
   await w.rohit.mutation(api.messages.send, { channelId: w.general, body: 'back' });
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.now() + 8 * DAY);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect(await w.rohit.query(api.users.me, {})).not.toBeNull();
 });
 
@@ -116,7 +116,7 @@ test('on the day: "Deleted user" in shared workspaces, their own workspace and H
   });
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at + 1);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   await w.t.finishAllScheduledFunctions(() => {});
 
   // Priya still sees the message, now from "Deleted user", who is no longer a member.
@@ -164,11 +164,11 @@ test('a login WorkOS will not delete yet is tried again later', async () => {
   vi.stubGlobal('fetch', async () => new Response(null, { status: ++tries === 1 ? 503 : 200 }));
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at + 1);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   await w.t.finishAllScheduledFunctions(() => {});
   expect(tries).toBe(1);
   vi.setSystemTime(at + 2 * 60 * MINUTE);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   await w.t.finishAllScheduledFunctions(() => {});
   expect(tries).toBe(2);
 });

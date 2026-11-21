@@ -4,7 +4,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { convexToJson, jsonToConvex } from 'convex/values';
 import { api } from '../convex/_generated/api';
 import { ConvexReactClient, nameOf } from '../src/backend/client';
-import { depsOf, newRoot, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
+import { depsOf, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
 import { setup, signIn } from './setup';
 
 const broadcasts = vi.hoisted(() => new Map<string, (msg: any) => void>());
@@ -41,17 +41,17 @@ async function world() {
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'ROG Coordination' });
   const { id: issueId, key: issueKey } = await owner.mutation(api.issues.create, { projectId, title: 'Delete me' });
-  const identity = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
   const requests: string[] = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
     const { calls } = JSON.parse(init!.body as string);
     const results = [];
     for (const call of calls) {
       requests.push(call.path);
-      const root = newRoot(identity);
-      const args = jsonToConvex(call.args) as Record<string, any>;
-      const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
-      results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
+      await owner.withEngine(async (root) => {
+        const args = jsonToConvex(call.args) as Record<string, any>;
+        const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
+        results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
+      });
     }
     return Response.json({ results });
   });

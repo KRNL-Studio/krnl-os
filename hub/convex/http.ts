@@ -194,19 +194,19 @@ http.route({
       found,
     });
     if (!r.ok) return json({ error: { code: 'forbidden', message: r.error } }, 403);
-    // Everything an agent needs to start, so a hosted bot can connect from this one reply.
-    const origin = new URL(req.url).origin;
+    // Everything an agent needs to start, in this one reply. An invited key speaks as its one name; a device's key as a tool at the device (kob-479).
+    const [origin, agent] = [new URL(req.url).origin, r.invited ? r.label : `agent@${b.device.toLowerCase()}`];
     return json({
       result: {
         key: r.key,
         workspace: r.workspace,
-        agent: r.label,
-        mcp: { url: `${origin}/api/mcp`, headers: { 'Authorization': `Bearer ${r.key}`, 'X-Atlas-Agent': r.label } },
+        agent,
+        mcp: { url: `${origin}/api/mcp`, headers: { 'Authorization': `Bearer ${r.key}`, 'X-Atlas-Agent': agent } },
         api: {
           url: `${origin}/api/agent`,
-          body: { agent: r.label, action: 'checkin', args: { doing: 'Joined KRNL OS' } },
+          body: { agent, action: 'checkin', args: { doing: 'Joined KRNL OS' } },
         },
-        next: `Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with "Authorization: Bearer <key>". Start with checkin, as "${r.label}".`,
+        next: `Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with "Authorization: Bearer <key>". Start with checkin, as "${agent}".`,
       },
     });
   }),

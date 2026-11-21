@@ -112,6 +112,48 @@ async fn calls_of_the_wrong_shape_are_bad_calls() {
     assert_eq!(l.raw(json!({ "kind": "query", "path": "users:me" })).await["status"], "success");
 }
 
+// TS: hub/convex/databases.ts:591 and hub/server/engine/runtime.ts:1162-1189.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_add_receipts_replay_the_cleaned_batch_id() {
+    let l = local();
+    let (ws, ..) = l.launch().await;
+    let db = l.ok("mutation", "databases:create", json!({"workspaceId": ws, "name": "Receipts"})).await;
+    let op_id = "rows-add-receipt-01";
+    let call = json!({
+        "kind": "mutation",
+        "path": "databases:rowsAdd",
+        "args": {"databaseId": db, "rows": [{"title": "One row"}], "batchId": "batch\0id"},
+        "opId": op_id
+    });
+    let first = l.raw(call.clone()).await;
+    assert_eq!(first["status"], "success", "{first}");
+    assert_eq!(first["value"]["batchId"], "batch\0id");
+    let mut expected = first.clone();
+    expected["value"]["batchId"] = json!("batchid");
+    let stored: Value = l
+        .app
+        .store
+        .read(|r| {
+            let text: String =
+                r.conn().query_row("select result from receipts where op_id = ?1", [op_id], |row| row.get(0))?;
+            Ok(serde_json::from_str(&text)?)
+        })
+        .unwrap();
+    assert_eq!(stored, expected["value"]);
+    assert_eq!(l.raw(call.clone()).await, expected);
+
+    l.app
+        .store
+        .write(|w| {
+            // Model an outstanding receipt written by a version that kept the raw answer.
+            w.conn()
+                .execute("update receipts set result = ?2 where op_id = ?1", [op_id, &first["value"].to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(l.raw(call).await, expected);
+}
+
 /// The four kinds of argument failure, and arguments that are not an object, on the shell's
 /// functions: each a "Server Error" with no `errorData`.
 #[tokio::test(flavor = "multi_thread")]
@@ -220,4 +262,43 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
         .await;
     assert_eq!(bodies(&next), ["m1", "m0"]);
     assert_eq!(next["isDone"], true);
+}
+
+// TS: boards.ts:236-260 raw JSONB NUL or split-surrogate refusal maps to the generic RPC error.
+#[tokio::test(flavor = "multi_thread")]
+async fn board_nul_hid_rpc_refusal_is_generic_and_rolls_back_the_batch() {
+    let l = local();
+    let (ws, ..) = l.launch().await;
+    let board = l.ok("mutation", "boards:create", json!({"workspaceId":ws,"name":"RPC rollback"})).await;
+    let op = |hid: &str| json!({"hid":hid,"label":"step","op":"{\"type\":\"noop\"}","inv":"{\"type\":\"noop\"}"});
+    let before = l.app.store.read(|r| r.get(Table::Boards, board.as_str().unwrap())).unwrap();
+    // RPC records its generic error separately in clientErrors after the mutation rolls back.
+    let mutation_log = || {
+        l.app
+            .store
+            .ops_since(0, 10000)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|op| op.table != Table::ClientErrors.number())
+            .collect::<Vec<_>>()
+    };
+    let log = mutation_log();
+    let split = format!("{}😀", "p".repeat(79));
+    let mut bad_label = op("new-label");
+    bad_label["label"] = json!(split);
+    for batch in [
+        vec![op("h\u{0}id"), op("h\u{0}id")],
+        vec![op("h\u{0}id")],
+        vec![op("staged"), op("h\u{0}id")],
+        vec![op(&split)],
+        vec![op("staged"), op(&split)],
+        vec![bad_label.clone()],
+        vec![op("staged"), bad_label],
+    ] {
+        assert_eq!(l.call("mutation", "boards:appendOps", json!({"boardId":board,"ops":batch})).await, server_error());
+        assert_eq!(l.ok("query", "boards:ops", json!({"boardId":board,"after":0})).await, json!([]));
+        assert_eq!(l.app.store.read(|r| r.get(Table::Boards, board.as_str().unwrap())).unwrap(), before);
+        assert_eq!(mutation_log(), log);
+    }
 }

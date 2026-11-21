@@ -98,7 +98,7 @@ fn fixture() -> Fixture {
         row(
             Table::Boards,
             &board,
-            json!({"workspaceId":ws,"projectId":project,"name":"Board","theme":"opaque","board":"opaque board\0","snapshotAt":0,"createdBy":me,"updatedBy":me,"updatedAt":0,"archived":false}),
+            json!({"workspaceId":ws,"projectId":project,"name":"Board","theme":"opaque","board":"opaque board","snapshotAt":0,"createdBy":me,"updatedBy":me,"updatedAt":0,"archived":false}),
         ),
         row(
             Table::Docs,
@@ -581,7 +581,7 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     // Two claims, so nothing reads it, as today (TS: filesAccess.ts:50).
     assert!(fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file})).is_null());
 
-    // Purging the issue takes its claim; the page's still holds the file (TS: lib/purge.ts:610).
+    // Purging the issue takes its claim; the page's still holds the file (TS: lib/purge.ts:612).
     let target = json!({"target":{"kind":"issue","id":fx.issue},"confirm":"PRO-1"});
     fx.w.ok(&fx.w.owner, "deleteForever:remove", target);
     for _ in 0..5 {
@@ -591,7 +591,7 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     let read = fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file}));
     assert_eq!(get(&fx.w.app, read["url"].as_str().unwrap(), None).await, (StatusCode::OK, fx.bytes[1].clone()));
 
-    // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:260). The
+    // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:272). The
     // exported claim was taken off the page in the list before; here it is shown in the list again.
     fx.w.patch(Table::DocMedia, first, json!({"removedAt":null}));
     let key = stored(&fx, file).unwrap()["key"].as_str().unwrap().to_owned();

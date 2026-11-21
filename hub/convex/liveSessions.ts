@@ -119,7 +119,7 @@ export const mine = query({
 async function claimedBy(ctx: QueryCtx, sessionId: Id<'liveSessions'>, issueId: Id<'issues'>, sees: ReturnType<typeof access>) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue?.claim || issue.claim.sessionId !== sessionId || Date.now() >= (await claimLapsesAt(ctx, issue.claim))) return undefined;
-  if (!(await sees.open(issue.folderId))) return undefined;
+  if (!(await sees.can(issue, 'issues', 'view'))) return undefined;
   const project = await ctx.db.get('projects', issue.projectId);
   return project ? { _id: issue._id, projectId: project._id, key: `${project.key}-${issue.number}`, title: issue.title } : undefined;
 }

@@ -60,6 +60,21 @@ export default [
   m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.b1, s.b2] })),
   by('bea', q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob }))),
 
+  // The synchronous call uses the raw selector. Scheduled work reads it after storage cleanup.
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'Fresh label handoff', labels: ['x', String.raw`literal\u0000`] }), 'freshBulkLabels', idOf),
+  update((s) => ({ issueIds: [s.freshBulkLabels], removeLabels: ['x\0'] })),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.freshBulkLabels], removeLabels: ['x\0'], addLabels: ['Y\0'] }), 'freshBulkJob'),
+  jobs(),
+  q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.freshBulkJob })),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  m('issueBulk:undoJob', (s) => ({ workspaceId: s.ws, jobId: s.freshBulkJob }), 'freshBulkUndo'),
+  jobs(),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  update((s) => ({ issueIds: [s.freshBulkLabels], removeLabels: [String.raw`literal\u0000`] }), 'freshLiteralUndo', (v) => v.undo),
+  undo((s) => s.freshLiteralUndo),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+
   // Moving issues: each once, with a new key there; one from another workspace is skipped.
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Elsewhere' }), 'elsewhere'),
   m('issueBulk:move', (s) => ({ issueIds: [s.b1, s.b1, s.far], projectId: s.elsewhere })),

@@ -56,11 +56,11 @@ const post = (body: unknown, ip = '203.0.113.7') =>
     { remoteAddress: ip, waitUntil: (p) => later.push(p) },
   );
 
-const rpc = (calls: unknown[]) =>
+const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
   handle(
     new Request('https://atlas.test/api/rpc', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ calls }),
     }),
     { remoteAddress: '198.51.100.20', waitUntil: (p) => later.push(p) },
@@ -102,7 +102,12 @@ test('an RPC call that fails with a server error is recorded, with its function 
   process.env.VERCEL_GIT_COMMIT_SHA = 'abc1234def';
   try {
     // Arguments the function does not take: the engine throws a plain Error, which the client sees as "Server Error".
-    const res = await rpc([{ kind: 'query', path: 'users:me', args: { surprise: 'Ana Rao' } }]);
+    // Sent with no sign-in, it is the caller's own doing and anyone can send it: nothing is recorded (kob-499).
+    const anonymous = await rpc([{ kind: 'query', path: 'users:me', args: { surprise: 'Ana Rao' } }]);
+    expect(((await anonymous.json()) as { results: unknown[] }).results).toEqual([expect.objectContaining({ status: 'error', errorMessage: 'Server Error' })]);
+    expect(await saved()).toEqual([]);
+    process.env.ATLAS_DEV_AS = 'test|client-errors-signed-in';
+    const res = await rpc([{ kind: 'query', path: 'users:me', args: { surprise: 'Ana Rao' } }], { authorization: 'Bearer dev' });
     const { results } = (await res.json()) as { results: { status: string; errorMessage: string }[] };
     expect(results).toEqual([expect.objectContaining({ status: 'error', errorMessage: 'Server Error' })]);
     const [row, ...others] = await saved();
@@ -111,6 +116,7 @@ test('an RPC call that fails with a server error is recorded, with its function 
     expect(row.message).toContain('ArgumentValidationError');
     expect(row.message).not.toContain('Ana Rao');
   } finally {
+    delete process.env.ATLAS_DEV_AS;
     delete process.env.VERCEL_GIT_COMMIT_SHA;
   }
 });

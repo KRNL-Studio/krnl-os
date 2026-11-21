@@ -78,8 +78,8 @@ async function start(bytes: Uint8Array, a: { docId?: string; sha256?: string; as
 type Session = Awaited<ReturnType<typeof start>>;
 const chunk = (session: Session, index: number, bytes: Uint8Array, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/chunk/${index}`, as, { method: 'PUT', headers: { 'x-atlas-upload-key': key }, body: bytes as BodyInit });
 const finish = (session: Session, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/finish`, as, { method: 'POST', headers: { 'x-atlas-upload-key': key } });
-async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner') {
-  const session = await start(bytes, { as });
+async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner', target = docId) {
+  const session = await start(bytes, { as, docId: target });
   for (let offset = 0, index = 0; offset < bytes.length; offset += session.chunkBytes, index++) expect((await chunk(session, index, bytes.subarray(offset, offset + session.chunkBytes), as)).status).toBe(200);
   const done = await finish(session, as); expect(done.status).toBe(200);
   return { session, file: await done.json() as { storageId: Id<'_storage'>; url: string; size: number; name: string; contentType: string } };
@@ -148,7 +148,8 @@ test('a previously minted URL stops working after folder or workspace access is 
 test('attachment bytes cannot cross workspaces or be rebound to another document or board', async () => {
   const { file } = await uploaded();
   expect(await query(outsider, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
-  await expect(runMutation(newRoot(outsider), { component: '', udfPath: 'filesAccess:attach' }, { docId: foreignDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
+  // Someone else's upload is answered as one that is not there, attached or not (KOB-440).
+  await expect(runMutation(newRoot(outsider), { component: '', udfPath: 'filesAccess:attach' }, { docId: foreignDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow('No valid recent upload');
   await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:attach' }, { docId: otherDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
   const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
   await expect(runMutation(newRoot(owner), { component: '', udfPath: 'boards:addMedia' }, { boardId, storageId: file.storageId, name: 'a'.repeat(40) + '.png' })).rejects.toThrow(/another attachment/);
@@ -470,4 +471,45 @@ test('archived attachment bytes stay readable and exportable under their current
   expect((await download(file.url)).status).toBe(403);
   expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
   await expect(runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId })).rejects.toThrow(/cannot read/);
+});
+
+test('copying a pasted attachment checks both pages and gives the destination its own bytes and claim', async () => {
+  const bytes = Buffer.from('pasted image bytes');
+  const { file } = await uploaded(bytes);
+  const copy = (as: Identity, to: Id<'docs'>) =>
+    runMutation(newRoot(as), { component: '', udfPath: 'filesAccess:copy' }, { docId: to, storageId: file.storageId });
+  expect(await copy(owner, docId)).toBe(file.storageId);
+  await expect(copy(outsider, otherDocId)).rejects.toThrow('No access to that workspace');
+  await expect(copy(outsider, foreignDocId)).rejects.toThrow('No access to that file');
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  await expect(copy(viewer, otherDocId)).rejects.toThrow('No access to that file');
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: undefined }); return null; });
+  const copied = await copy(viewer, otherDocId);
+  expect(copied).not.toBe(file.storageId);
+  expect(await query(owner, 'filesAccess:list', { docId })).toMatchObject([{ storageId: file.storageId }]);
+  const attachments = await query(viewer, 'filesAccess:list', { docId: otherDocId });
+  expect(attachments).toMatchObject([{ storageId: copied, name: file.name, size: file.size }]);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  const response = await download(attachments[0].url);
+  expect(response.status).toBe(200);
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+});
+
+test('a Files property of a row keeps its attachment until the cell is cleared', async () => {
+  const mutate = (udfPath: string, args: Record<string, unknown>) =>
+    runMutation(newRoot(owner), { component: '', udfPath }, args);
+  const databaseId = await mutate('databases:create', {
+    workspaceId: ws, name: 'Files',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }, { id: 'files', name: 'Files', type: 'files' }],
+  });
+  const { ids: [rowId] } = await mutate('databases:rowsAdd', { databaseId, rows: [{ title: 'Item' }] });
+  const pageId = await mutate('databases:ensurePage', { databaseId, rowId });
+  const { file } = await uploaded(undefined, 'owner', pageId);
+  const detach = () => mutate('filesAccess:detach', { docId: pageId, storageId: file.storageId });
+  await mutate('databases:appendFiles', { databaseId, rowId, propertyId: 'files', storageIds: [file.storageId] });
+  await expect(detach()).rejects.toThrow('A Files property of this row still lists that file. Remove it there first.');
+  expect((await download(file.url)).status).toBe(200);
+  await mutate('databases:rowsUpdate', { databaseId, edits: [{ rowId, values: { files: [] } }] });
+  expect(await detach()).toBeNull();
+  expect((await download(file.url)).status).not.toBe(200);
 });

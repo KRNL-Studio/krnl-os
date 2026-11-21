@@ -16,7 +16,7 @@ import { plural } from '@/lib/selection';
 import { cn } from '@/lib/utils';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
-import { importMapping } from '../../shared/databaseImport';
+import { importHeaderLabels, importMapping } from '../../shared/databaseImport';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { OptionSelect } from '@/components/OptionSelect';
 import { typeLabel } from './propertyTypes';
@@ -72,7 +72,7 @@ async function watchImport(
       continue;
     }
     show(job);
-    if (job.status === 'done' || job.status === 'failed') return job;
+    if (job.status === 'done' || job.status === 'failed' || job.sourceNeeded !== undefined) return job;
     const now = `${job.status}:${job.received}:${job.done}`;
     if (now !== mark) {
       mark = now;
@@ -104,6 +104,8 @@ function statusBody({
   );
   if (sending) return progress('Sending rows:', sending.sent, sending.total);
   if (!job) return null;
+  if (job.sourceNeeded !== undefined)
+    return <p role="status">Choose the original source to resume this import from row {(job.done + 2).toLocaleString('en-IN')}.</p>;
   if (job.status === 'uploading') return progress('Sending rows:', job.received, job.total);
   if (job.status === 'checking') return progress('Checking rows:', job.done, job.total);
   if (job.status === 'writing') return progress('Adding rows:', job.done, job.total);
@@ -142,14 +144,43 @@ function statusBody({
   );
 }
 /** The status sits under a long column list, so when an import ends it is scrolled into view. */
-function ImportStatus(props: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+function ImportStatus(props: Parameters<typeof statusBody>[0] & { undoImport?: (batchId: string) => Promise<void> }) {
   const end = useRef<HTMLDivElement>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [undoneBatch, setUndoneBatch] = useState<string>();
   const ended = !props.sending && !props.earlier && (props.job?.status === 'done' || props.job?.status === 'failed');
   useEffect(() => {
     if (ended) end.current?.scrollIntoView?.({ block: 'nearest' });
   }, [ended]);
   const body = statusBody(props);
-  return body ? <div ref={end}>{body}</div> : null;
+  if (!body) return null;
+  const { job, undoImport } = props;
+  const partial = !props.sending && job?.status === 'failed' && job.added + job.updated > 0 ? job : undefined;
+  return (
+    <div ref={end}>
+      {body}
+      {partial && undoImport && partial.batchId !== undoneBatch && (
+        <Button
+          className="mt-2"
+          variant="outline"
+          disabled={undoing}
+          onClick={async () => {
+            setUndoing(true);
+            try {
+              await undoImport(partial.batchId);
+              setUndoneBatch(partial.batchId);
+            } catch (error) {
+              toast.error(errorText(error));
+            } finally {
+              setUndoing(false);
+            }
+          }}
+        >
+          {undoing ? 'Undoing…' : 'Undo import'}
+        </Button>
+      )}
+    </div>
+  );
 }
 export function ImportExport({
   database,
@@ -157,6 +188,7 @@ export function ImportExport({
   visible,
   editable,
   imported,
+  undoImport,
   members,
   mode,
   onClose,
@@ -170,6 +202,7 @@ export function ImportExport({
   visible: Property[];
   editable: boolean;
   imported: (batchId: string) => void;
+  undoImport: (batchId: string) => Promise<void>;
   members: { id: string; name: string }[];
 }) {
   const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });
@@ -269,6 +302,44 @@ export function ImportExport({
   // How the last import ended, for a person who closed the window or reloaded while it ran.
   const recent = (last: ImportJob | null | undefined) =>
     last && (last.finishedAt === undefined || openedAt - last.finishedAt < 24 * 60 * 60_000) ? last : undefined;
+  const shown = job ?? recent(lastImport);
+  const paused = shown?.sourceNeeded !== undefined ? shown : undefined;
+  const resume = async () => {
+    if (!parsed || !paused) return;
+    setBusy(true);
+    setNotice('');
+    setJob(paused);
+    try {
+      if (parsed.records.length !== paused.total) throw new ImportProblem('Choose the original source with the same number of rows.');
+      let step = paused;
+      while (step.sourceNeeded !== undefined) {
+        const { _id: importId, done: offset, sourceNeeded } = step;
+        await send({ importId, offset, records: parsed.records.slice(offset, offset + sourceNeeded) });
+        step = await watchImport(backend, importId, setJob);
+      }
+      if (step.status === 'done') {
+        imported(step.batchId);
+        toast.success(`${plural(step.added + step.updated, 'row')} imported`);
+      }
+    } catch (error) {
+      setNotice(error instanceof ImportProblem ? error.message : errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const cancelPaused = async () => {
+    if (!paused) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await cancel({ importId: paused._id });
+      setJob(await backend.query(api.databaseImports.get, { importId: paused._id }));
+    } catch (error) {
+      setNotice(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   const start = async () => {
     if (!parsed) return;
     setBusy(true);
@@ -283,12 +354,14 @@ export function ImportExport({
         throw new ImportProblem('Map each property once.');
       const fresh = mapping.flatMap((p) => (p && !database.properties.some((old) => old.id === p.id) ? [p] : []));
       const batchId = crypto.randomUUID();
+      const columns = mapping.map((p) => p?.id ?? null);
       // The server checks every row, adds them as one batch, and ends the import as done or failed.
       const importId = await begin({
         databaseId: database._id,
         batchId,
         total: parsed.records.length,
-        columns: mapping.map((p) => p?.id ?? null),
+        columns,
+        headers: importHeaderLabels(parsed.headers, columns),
         newProperties: fresh,
         ...(keyProperty ? { keyProperty } : {}),
       });
@@ -510,12 +583,12 @@ export function ImportExport({
           setKeyProperty('');
         }}
       >
-        <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
-          <SheetHeader>
+        <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl!">
+          <SheetHeader className="shrink-0">
             <SheetTitle>{source === 'sheet' ? 'Import from Google Sheets' : 'Import CSV'}</SheetTitle>
             <SheetDescription>Match columns and choose a key to update existing rows.</SheetDescription>
           </SheetHeader>
-          <div className="p-5 space-y-4 db-controls">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-5 db-controls">
             {source === 'sheet' ? (
               <fieldset disabled={busy || fetching} className="space-y-3">
                 <label className="block space-y-2 text-sm font-medium">
@@ -745,16 +818,18 @@ export function ImportExport({
                     </TableBody>
                   </Table>
                 </Card>
-                <Button disabled={busy || job?.status === 'done'} onClick={() => void start()}>
-                  {busy ? 'Importing…' : 'Import rows'}
+                <Button disabled={busy || job?.status === 'done'} onClick={() => void (paused ? resume() : start())}>
+                  {busy ? 'Importing…' : paused ? 'Resume import' : 'Import rows'}
                 </Button>
               </>
             )}
             <ImportStatus
-              job={job ?? (parsed || busy ? undefined : recent(lastImport))}
+              job={paused ?? job ?? (parsed || busy ? undefined : shown)}
               earlier={!job && !parsed && !busy}
               sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
+              undoImport={editable ? undoImport : undefined}
             />
+            {paused && <Button variant="outline" disabled={busy} onClick={() => void cancelPaused()}>Cancel import</Button>}
             {notice && (
               <p className="text-sm text-destructive" role="alert">
                 {notice}

@@ -24,9 +24,12 @@ pub(super) fn csv_values(
         let mut value = parse_cell(record.get(i).map(String::as_str).unwrap_or(""), p, &json!({}))?;
         if field(p, "type") == "person" {
             if let Some(values) = value.as_array_mut() {
+                values.retain(|v| !js_trim(string(v)).is_empty());
                 for v in values {
+                    let token = string(v).to_lowercase();
                     if let Some(member) = members.iter().find(|m| {
-                        field(m, "id") == v || string(field(m, "name")).to_lowercase() == string(v).to_lowercase()
+                        let name = string(field(m, "name"));
+                        field(m, "id") == v || (!js_trim(name).is_empty() && name.to_lowercase() == token)
                     }) {
                         *v = field(member, "id").clone();
                     }

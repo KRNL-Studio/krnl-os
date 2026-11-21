@@ -1,6 +1,9 @@
 // The shortcut rules in src/lib/keys.ts that need no page: the modifier and input-method checks.
 import { expect, test, vi } from 'vitest';
-import { composing, isMac, modifierShortcut } from '../src/lib/keys';
+
+// The first set of cases uses Ctrl, regardless of the host's Node navigator.
+vi.stubGlobal('navigator', { platform: 'Linux x86_64' });
+const { composing, isMac, modifierShortcut } = await import('../src/lib/keys').finally(() => vi.unstubAllGlobals());
 
 const key = (over: Partial<KeyboardEvent>) =>
   ({ key: 'k', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, defaultPrevented: false, repeat: false, preventDefault: vi.fn(), ...over }) as KeyboardEvent;

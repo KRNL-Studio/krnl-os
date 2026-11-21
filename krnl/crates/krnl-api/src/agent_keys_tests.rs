@@ -175,7 +175,7 @@ async fn realtime_passes_name_only_the_callers_workspaces_for_people_and_for_age
     assert_eq!(claims_of(t.app(), &token.unwrap())["atlas_workspaces"], json!({ t.b.ws.clone(): true }));
 
     // A workspace API key that has expired gets none, as the agent API refuses its calls (keys.ts
-    // keyFor); today's agentTopicAccess still gives it one.
+    // keyFor). TS: runtime.ts:421 agentTopicAccess
     let expired = expired_key(&t);
     assert_eq!(t.pass(Some(&format!("Bearer {expired}"))).await.0, 401);
 

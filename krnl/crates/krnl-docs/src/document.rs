@@ -450,7 +450,7 @@ pub fn blocks_node(blocks: &Value) -> AppResult<Node> {
 pub const MAX_STORED_JSON_DEPTH: usize = 512;
 
 /// Whether JSON text nests no deeper than `limit`, counted without parsing it.
-fn nests_within(text: &str, limit: usize) -> bool {
+pub fn nests_within(text: &str, limit: usize) -> bool {
     let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
     for b in text.bytes() {
         if in_string {

@@ -2,6 +2,7 @@
 // Postgres; the bytes go to R2 (server/blobs.ts). Every download still runs through the app's
 // authorization: a link is only a signed pointer, and the bytes are streamed by this server.
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { ConvexError } from 'convex/values';
 import type { Id } from '../convex/_generated/dataModel';
 import { attachmentName, attachFile, uploadTarget } from '../convex/filesAccess';
 import { MEDIA_TABLES } from '../convex/lib/media';
@@ -70,15 +71,32 @@ export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blob
     async remove(db, file) {
       await dropBytes(db, schema, file);
     },
-    async copy(db, file, workspaceId) {
-      await reserveStorage(db, schema, blobs, workspaceId, file.size);
+    async copy(db, files, workspaceId, onRollback) {
+      const release = await reserveStorage(db, schema, blobs, workspaceId, files.reduce((size, file) => size + file.size, 0));
+      if (release) onRollback?.(release);
       const target = blobs.driver(blobs.write);
-      const fileId = randomUUID(); const key = target.key(fileId, workspaceId);
-      const info = { size: file.size, sha256: hexOfBase64(file.sha256), contentType: file.contentType ?? 'application/octet-stream' };
-      if (target.store === 'r2') await sql.begin('read write', (tx) => noteBlob(tx, schema, 'upload', key, fileId, workspaceId));
-      if (target.store === file.store) await target.copy(db, file.key, key, info);
-      else await target.put(db, key, await blobs.driver(file.store).open(file.key, file.size, { start: 0, end: file.size - 1 }), info);
-      return { path: fileId, store: target.store, key };
+      const copies = [];
+      try {
+        for (const file of files) {
+          if (!await blobs.driver(file.store).head(file.key, db)) throw missingCopySource();
+        }
+        for (const file of files) {
+          const fileId = randomUUID(); const key = target.key(fileId, workspaceId);
+          const info = { size: file.size, sha256: hexOfBase64(file.sha256), contentType: file.contentType ?? 'application/octet-stream' };
+          if (target.store === 'r2') {
+            await sql.begin('read write', (tx) => noteBlob(tx, schema, 'upload', key, fileId, workspaceId));
+            onRollback?.(async () => { await settleObjectUpload(sql, schema, blobs, key, fileId); });
+          }
+          if (target.store === file.store) await target.copy(db, file.key, key, info);
+          else await target.put(db, key, await blobs.driver(file.store).open(file.key, file.size, { start: 0, end: file.size - 1 }), info);
+          copies.push({ path: fileId, store: target.store, key });
+        }
+      } catch (error) {
+        if (!onRollback) release?.();
+        if (error instanceof ConvexError && error.data?.code === 'not_found') throw missingCopySource();
+        throw error;
+      }
+      return copies;
     },
   };
 }
@@ -266,9 +284,7 @@ export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 
   const uploads = await sql.unsafe(`select object_key, file_id from ${schema}.file_blobs where action = 'upload' and created_at < $1 order by created_at limit $2`, [new Date(cutoff), batch]) as unknown as { object_key: string; file_id: string }[];
   for (const u of uploads) {
     try {
-      const committed = await sql.unsafe(`select 1 from ${schema}.documents where tbl = '_storage' and doc->>'path' = $1`, [u.file_id]);
-      if (!committed.length) { await blobs.driver('r2').remove(u.object_key); objectsRemoved++; }
-      await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [u.object_key]));
+      if (await settleObjectUpload(sql, schema, blobs, u.object_key, u.file_id)) objectsRemoved++;
       intentsCleared++;
     } catch (e) { console.error('file sweep: could not clear an upload', e); }
   }
@@ -276,6 +292,18 @@ export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 
   // 4. Upload links expire after an hour; their nonces are only needed for that long.
   await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_upload_nonces where created_at < now() - interval '2 hours'`));
   return { released, objectsRemoved, intentsCleared };
+}
+
+function missingCopySource() {
+  return new ConvexError({ code: 'not_found', message: 'That file is no longer stored' });
+}
+
+/** Keep the durable upload intent if removing or checking a rolled back object fails. */
+async function settleObjectUpload(sql: Db, schema: string, blobs: Blobs, key: string, path: string) {
+  const committed = await sql.unsafe(`select 1 from ${schema}.documents where tbl = '_storage' and doc->>'path' = $1`, [path]);
+  if (!committed.length) await blobs.driver('r2').remove(key);
+  await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [key]));
+  return !committed.length;
 }
 
 export async function handleAttachment(req: Request, deps: AttachmentDeps): Promise<Response | null> {

@@ -276,7 +276,7 @@ pub(crate) fn move_for(ctx: &Ctx, w: &Write, me: &Doc, a: MoveArgs) -> AppResult
         }
     }
     let project_id = doc.get("projectId").and_then(Value::as_str).map(str::to_owned);
-    let destination = Place { project_id, folder_id: folder_id.clone() };
+    let destination = Place { project_id, folder_id: folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &destination, Feature::Docs, Level::Edit, "destination")?;
     let folders = ac.folders()?;
     if !is_admin(me)

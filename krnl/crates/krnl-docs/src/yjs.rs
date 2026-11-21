@@ -1,7 +1,7 @@
-//! A document as Yjs data, laid out the way y-prosemirror 1.3.7 lays it out, so binding the editor
-//! to Yjs later needs no change to stored data. One `XmlFragment` named "document-store" holds the
-//! doc's content; each node is a `Y.XmlElement` named for its type, carrying its non-null
-//! attributes; each run of text nodes is one `Y.XmlText`, with marks as formatting attributes
+//! A document as Yjs data, using the y-prosemirror 1.3.7 layout with the extensions below.
+//! One `XmlFragment` named "document-store" holds the
+//! doc's content; each non-text child is a `Y.XmlElement` named for its type, carrying its
+//! attributes. Each run of text nodes is one `Y.XmlText`, with marks as formatting attributes
 //! (`{markName: mark.attrs}`).
 //!
 //! Reading follows y-prosemirror's `createNodeFromYElement`, except that it never deletes
@@ -11,8 +11,9 @@
 //! document. Writing follows its `updateYFragment`: the smallest change that makes the Yjs data
 //! match the new document, so edits from two devices merge.
 //!
-//! Where this differs from y-prosemirror, on purpose (the stored layout is the same; only which
-//! changes are made differs):
+//! Where this differs from y-prosemirror, on purpose:
+//! - Elements carry marks as `_mark_` attributes with the same keys and values as text marks.
+//!   A null node attribute is stored explicitly when the schema default differs from null.
 //! - Blocks are matched by block id, not by position. y-prosemirror rewrote a moved block's
 //!   neighbours in place, so another device's edit to one of them landed in the wrong block.
 //!   Child groups that two devices each added stay apart in Yjs and are written as one list.
@@ -65,7 +66,7 @@ pub enum Repair {
     Wrapped,
     /// A missing or repeated block id was replaced with one derived from the block's Yjs id.
     BlockId,
-    /// Text carried marks that exclude each other; the later ones were dropped.
+    /// A node carried marks that exclude each other.
     Marks,
     /// Required content was missing and was filled in (an empty table cell, say).
     Filled,
@@ -244,11 +245,6 @@ fn object_of_any(a: &Any) -> JsObject {
     }
 }
 
-fn node_attrs(n: &Node) -> JsObject {
-    let specs = &schema().node(n.ty).attrs;
-    specs.iter().zip(n.attrs.iter()).map(|(a, v)| (a.name.clone(), v.clone())).collect()
-}
-
 fn mark_attrs(m: &Mark) -> JsObject {
     let specs = &schema().mark(m.ty).attrs;
     specs.iter().zip(m.attrs.iter()).map(|(a, v)| (a.name.clone(), v.clone())).collect()
@@ -285,17 +281,21 @@ fn equal_attrs(pattrs: &JsObject, yattrs: Option<&JsObject>) -> bool {
             break;
         }
         let r = yattrs.and_then(|y| get(y, key)).and_then(|v| v.as_ref());
-        let l = l.as_ref();
-        eq = key == "ychange"
-            || strict_eq(l, r)
-            || (is_object(l)
-                && is_object(r)
-                && equal_attrs(&object_of_value(l).unwrap_or_default(), object_of_value(r).as_ref()));
+        eq = equal_attr(key, l.as_ref(), r);
     }
     eq
 }
 
+fn equal_attr(key: &str, l: Option<&Value>, r: Option<&Value>) -> bool {
+    key == "ychange"
+        || strict_eq(l, r)
+        || (is_object(l)
+            && is_object(r)
+            && equal_attrs(&object_of_value(l).unwrap_or_default(), object_of_value(r).as_ref()))
+}
+
 const HASHED_SUFFIX: usize = 10;
+const ELEMENT_MARK_PREFIX: &str = "_mark_";
 
 /// TS: y-prosemirror sync-plugin.js yattr2markname: `bold--AbCd1234` is `bold` (marks that may
 /// overlap get a hash; none in today's schema do).
@@ -317,6 +317,23 @@ fn marks_to_attributes(marks: &[Mark]) -> Attrs {
         let value: HashMap<String, Any> = mark_attrs(m).iter().map(|(k, v)| (k.clone(), attr_any(v))).collect();
         attrs.insert(m.name().into(), Any::Map(Arc::new(value)));
     }
+    attrs
+}
+
+fn element_attrs(n: &Node) -> Vec<(String, Any)> {
+    let mut attrs: Vec<_> = n
+        .node_type()
+        .attrs
+        .iter()
+        .zip(n.attrs.iter())
+        .filter(|(spec, value)| {
+            spec.name != "ychange" && !matches!((value, &spec.default), (Some(Value::Null), Some(Value::Null)))
+        })
+        .map(|(spec, value)| (spec.name.clone(), attr_any(value)))
+        .collect();
+    attrs.extend(
+        marks_to_attributes(&n.marks).into_iter().map(|(key, value)| (format!("{ELEMENT_MARK_PREFIX}{key}"), value)),
+    );
     attrs
 }
 
@@ -405,7 +422,7 @@ impl<T: ReadTxn> Reader<'_, T> {
     fn root(&mut self, root: &XmlFragmentRef) -> Node {
         let s = schema();
         let group_ty = s.id("blockGroup");
-        let (children, _) = self.children(root);
+        let (children, _) = self.children(root, s.top);
         let group = if children.len() == 1 && children[0].node.ty == group_ty {
             children.into_iter().next().unwrap().node
         } else {
@@ -445,13 +462,13 @@ impl<T: ReadTxn> Reader<'_, T> {
         }
     }
 
-    fn children(&mut self, parent: &impl XmlFragment) -> (Vec<Child>, bool) {
+    fn children(&mut self, parent: &impl XmlFragment, parent_ty: NodeTypeId) -> (Vec<Child>, bool) {
         let mut out = Vec::new();
         let mut faithful = true;
         for child in parent.children(self.txn) {
             match child {
                 XmlOut::Element(e) => {
-                    let (nodes, f) = self.element(&e);
+                    let (nodes, f) = self.element(&e, parent_ty);
                     faithful &= f;
                     out.extend(nodes);
                 }
@@ -470,7 +487,7 @@ impl<T: ReadTxn> Reader<'_, T> {
     }
 
     /// TS: y-prosemirror sync-plugin.js createNodeFromYElement, repairing instead of deleting.
-    fn element(&mut self, el: &XmlElementRef) -> (Vec<Child>, bool) {
+    fn element(&mut self, el: &XmlElementRef, parent_ty: NodeTypeId) -> (Vec<Child>, bool) {
         let s = schema();
         let name: &str = el.tag();
         let origin = item_id(el);
@@ -478,8 +495,15 @@ impl<T: ReadTxn> Reader<'_, T> {
             self.repairs.push(Repair::Dropped(format!("node {name}")));
             return (Vec::new(), false);
         };
-        let mut attrs = self.attributes(el);
-        let mut faithful = true;
+        let (mut attrs, mark_attrs) = self.attributes(el);
+        let (mut marks, mut faithful) = self.marks(Some(&mark_attrs));
+        let parent = s.node(parent_ty);
+        let mark_count = marks.len();
+        marks.retain(|m| parent.allows_mark_type(m.ty));
+        if marks.len() != mark_count {
+            self.repairs.push(Repair::Dropped(format!("marks in {}", parent.name)));
+            faithful = false;
+        }
         if t.in_group("bnBlock") {
             let usable = |id: &str, ids: &HashSet<String>| !id.is_empty() && len16(id) <= 200 && !ids.contains(id);
             match attrs.get("id") {
@@ -494,31 +518,33 @@ impl<T: ReadTxn> Reader<'_, T> {
                 }
             }
         }
-        let (children, children_faithful) = self.children(el);
+        let (children, children_faithful) = self.children(el, t.id);
         faithful &= children_faithful;
         let attrs = Value::Object(attrs);
         let content = Fragment::from_array(children.iter().map(|c| c.node.clone()).collect());
-        match Node::create_checked(t.id, Some(&attrs), content, vec![]) {
+        match Node::create_checked(t.id, Some(&attrs), content, marks.clone()) {
             Ok(node) => {
                 if faithful {
                     self.mapping.0.insert(branch_id(el), Mapped::Node(node.clone()));
                 }
                 (vec![Child { node, origin }], faithful)
             }
-            Err(_) => (self.repair(t.id, &attrs, children, origin), false),
+            Err(_) => (self.repair(t.id, &attrs, children, origin, marks), false),
         }
     }
 
-    fn attributes(&self, el: &impl Xml) -> Map<String, Value> {
-        let mut out = Map::new();
+    fn attributes(&self, el: &impl Xml) -> (Map<String, Value>, Attrs) {
+        let mut attrs = Map::new();
+        let mut marks = Attrs::new();
         for (key, value) in el.attributes(self.txn) {
-            if let Out::Any(a) = value {
-                if let Some(v) = any_to_json(&a) {
-                    out.insert(key.to_string(), v);
-                }
+            let Out::Any(value) = value else { continue };
+            if let Some(mark) = key.strip_prefix(ELEMENT_MARK_PREFIX) {
+                marks.insert(mark.into(), value);
+            } else if let Some(value) = any_to_json(&value) {
+                attrs.insert(key.to_string(), value);
             }
         }
-        out
+        (attrs, marks)
     }
 
     /// TS: y-prosemirror sync-plugin.js createTextNodesFromYText.
@@ -541,7 +567,7 @@ impl<T: ReadTxn> Reader<'_, T> {
         (nodes, faithful)
     }
 
-    /// TS: y-prosemirror sync-plugin.js attributesToMarks, keeping the text when a mark is unknown,
+    /// TS: y-prosemirror sync-plugin.js attributesToMarks, keeping the node when a mark is unknown,
     /// and keeping only marks that can be together (in rank order, as ProseMirror adds them).
     fn marks(&mut self, attributes: Option<&Attrs>) -> (Vec<Mark>, bool) {
         let mut marks = Vec::new();
@@ -568,7 +594,14 @@ impl<T: ReadTxn> Reader<'_, T> {
         (set, ok)
     }
 
-    fn repair(&mut self, ty: NodeTypeId, attrs: &Value, children: Vec<Child>, origin: Option<ID>) -> Vec<Child> {
+    fn repair(
+        &mut self,
+        ty: NodeTypeId,
+        attrs: &Value,
+        children: Vec<Child>,
+        origin: Option<ID>,
+        marks: Vec<Mark>,
+    ) -> Vec<Child> {
         match schema().node(ty).name.as_str() {
             "blockContainer" => self.repair_block(ty, attrs, children, origin),
             "blockGroup" => {
@@ -587,7 +620,7 @@ impl<T: ReadTxn> Reader<'_, T> {
                 let node = Node::create_checked(ty, None, Fragment::new(blocks), vec![]).expect("blocks fit a group");
                 vec![Child { node, origin }]
             }
-            _ => self.repair_other(ty, attrs, children, origin),
+            _ => self.repair_other(ty, attrs, children, origin, marks),
         }
     }
 
@@ -638,7 +671,14 @@ impl<T: ReadTxn> Reader<'_, T> {
 
     /// Any other node: keep the children its content allows, in order, with the marks it allows,
     /// then fill in required content where an empty node can do it.
-    fn repair_other(&mut self, ty: NodeTypeId, attrs: &Value, children: Vec<Child>, origin: Option<ID>) -> Vec<Child> {
+    fn repair_other(
+        &mut self,
+        ty: NodeTypeId,
+        attrs: &Value,
+        children: Vec<Child>,
+        origin: Option<ID>,
+        marks: Vec<Mark>,
+    ) -> Vec<Child> {
         let s = schema();
         let mut m = s.node(ty).content;
         let mut kept = Vec::new();
@@ -665,7 +705,7 @@ impl<T: ReadTxn> Reader<'_, T> {
             m = next;
             kept.push(filler);
         }
-        match Node::create_checked(ty, Some(attrs), Fragment::from_array(kept), vec![]) {
+        match Node::create_checked(ty, Some(attrs), Fragment::from_array(kept), marks) {
             Ok(node) => vec![Child { node, origin }],
             Err(_) => {
                 self.repairs.push(Repair::Dropped(format!("node {}", s.node(ty).name)));
@@ -945,17 +985,17 @@ impl Writer<'_, '_> {
         }
     }
 
-    fn y_attrs(&self, el: &XmlElementRef) -> JsObject {
-        el.attributes(&*self.txn)
-            .map(|(k, v)| {
-                let v = match v {
-                    Out::Any(a) => any_to_json(&a),
-                    // A shared type as an attribute: an object, equal to nothing here.
-                    _ => Some(Value::Object(Map::new())),
-                };
-                (k.to_string(), v)
+    fn equal_element_attrs(&self, el: &XmlElementRef, n: &Node) -> bool {
+        let attrs = element_attrs(n);
+        el.attributes(&*self.txn).count() == attrs.len()
+            && attrs.iter().all(|(key, value)| {
+                let Some(Out::Any(stored)) = el.get_attribute(&*self.txn, key) else { return false };
+                if key.starts_with(ELEMENT_MARK_PREFIX) {
+                    stored == *value
+                } else {
+                    equal_attr(key, any_to_json(&stored).as_ref(), any_to_json(value).as_ref())
+                }
             })
-            .collect()
     }
 
     /// TS: y-prosemirror sync-plugin.js equalYTypePNode.
@@ -965,7 +1005,7 @@ impl Writer<'_, '_> {
                 let ys = normalize_y(&*self.txn, &YParent::El(e.clone()));
                 let ps = normalize_p(n);
                 ys.len() == ps.len()
-                    && equal_attrs(&self.y_attrs(e), Some(&node_attrs(n)))
+                    && self.equal_element_attrs(e, n)
                     && ys.iter().zip(&ps).all(|(a, b)| self.equal_y_p(a, b))
             }
             (YChild::Texts(t), PChild::Texts(ns)) => self.equal_texts(t, ns),
@@ -1325,24 +1365,22 @@ impl Writer<'_, '_> {
 
     /// TS: y-prosemirror sync-plugin.js updateYFragment (attributes).
     fn update_attrs(&mut self, el: &XmlElementRef, p: &Node) {
-        let y = self.y_attrs(el);
-        let pattrs = node_attrs(p);
-        for (key, value) in &pattrs {
-            if !matches!(value, Some(Value::Null)) {
-                let current = get(&y, key).and_then(|v| v.as_ref());
-                let present = get(&y, key).is_some();
-                // `yDomAttrs[key] !== pAttrs[key]`: a missing key reads as undefined.
-                let same = if present { strict_eq(current, value.as_ref()) } else { value.is_none() };
-                if !same && key != "ychange" {
-                    el.insert_attribute(self.txn, key.as_str(), attr_any(value));
-                }
-            } else {
-                el.remove_attribute(self.txn, key);
+        let old_keys: Vec<_> = el.attributes(&*self.txn).map(|(key, _)| key.to_owned()).collect();
+        let attrs = element_attrs(p);
+        for (key, value) in &attrs {
+            let same = match el.get_attribute(&*self.txn, key) {
+                Some(Out::Any(stored)) if key.starts_with(ELEMENT_MARK_PREFIX) => stored == *value,
+                Some(Out::Any(stored)) => strict_eq(any_to_json(&stored).as_ref(), any_to_json(value).as_ref()),
+                None => matches!(value, Any::Undefined),
+                _ => false,
+            };
+            if !same {
+                el.insert_attribute(self.txn, key.as_str(), value.clone());
             }
         }
-        for (key, _) in &y {
-            if !matches!(get(&pattrs, key), Some(Some(_))) {
-                el.remove_attribute(self.txn, key);
+        for key in old_keys {
+            if !attrs.iter().any(|(name, value)| *name == key && !matches!(value, Any::Undefined)) {
+                el.remove_attribute(self.txn, &key);
             }
         }
     }
@@ -1448,10 +1486,8 @@ impl Writer<'_, '_> {
             }
             PChild::Node(n) => {
                 let e = parent.insert_element(self.txn, at, n.type_name());
-                for (key, value) in node_attrs(n) {
-                    if !matches!(value, Some(Value::Null)) && key != "ychange" {
-                        e.insert_attribute(self.txn, key, attr_any(&value));
-                    }
+                for (key, value) in element_attrs(n) {
+                    e.insert_attribute(self.txn, key, value);
                 }
                 let parent = YParent::El(e.clone());
                 for (i, c) in normalize_p(n).iter().enumerate() {
@@ -1512,3 +1548,6 @@ pub fn simple_diff(a: &str, b: &str) -> (usize, usize, String) {
     let insert = String::from_utf16(&b[left..b.len() - right]).expect("cut between characters");
     (left, a.len() - left - right, insert)
 }
+
+#[cfg(test)]
+mod tests;

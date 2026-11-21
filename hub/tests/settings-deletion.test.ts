@@ -7,8 +7,7 @@ import { ConvexError } from 'convex/values';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import localProfile from '../src/pages/localProfileConfirm.txt?raw';
 
-// A document for React to render into. The test runs in Node, as the rest do, because Vite leaves the '@' imports
-// the mocks below stand in for to the mocker there (it refuses them in a browser environment).
+// A document for React to render into.
 const dom = await vi.hoisted(async () => {
   const { Window } = await import('happy-dom');
   const window = new Window({ url: 'http://localhost/settings' });
@@ -51,27 +50,21 @@ const ui = vi.hoisted(() => {
   };
 });
 
-// Tests have no '@' alias (vitest.config.ts), so the dialogs' own components and helpers are loaded by path.
-vi.mock('@/lib/utils', () => import('../src/lib/utils'));
-vi.mock('@/lib/errors', () => import('../src/lib/errors'));
-vi.mock('@/lib/keys', () => import('../src/lib/keys'));
-vi.mock('@/components/ui/button', () => import('../src/components/ui/button'));
-vi.mock('@/components/ui/input', () => import('../src/components/ui/input'));
-vi.mock('@/components/ui/label', () => import('../src/components/ui/label'));
-vi.mock('convex/react', () => ({
+// Mock the modules the app's tsconfig resolves to from src/.
+vi.mock('../src/backend/react', () => ({
   useMutation: (ref: FunctionReference<'mutation'>) => (args: unknown) => ui.calls[getFunctionName(ref)](args),
   useQuery: (ref: FunctionReference<'query'>) =>
     getFunctionName(ref) === 'accountDeletion:preview' ? ui.preview : undefined,
 }));
-vi.mock('@/auth', () => ({ useAuth: () => ({ reauthenticate: ui.reauthenticate }) }));
-vi.mock('@/shell/workspace', () => ({
+vi.mock('../src/auth/index', () => ({ useAuth: () => ({ reauthenticate: ui.reauthenticate }) }));
+vi.mock('../src/shell/workspace', () => ({
   // Read through useSyncExternalStore, as the app's own client does, so a schedule's write renders first.
   useWorkspace: () => ({
     workspace: useSyncExternalStore(ui.subscribe, ui.workspace),
     me: { kind: 'human', role: 'owner' },
   }),
 }));
-vi.mock('@/shell/ClosingBanner', () => ({
+vi.mock('../src/shell/ClosingBanner', () => ({
   CancelWorkspaceDeletion: () =>
     createElement(
       'button',
@@ -85,7 +78,7 @@ vi.mock('react-router', () => {
   return { useLocation: () => ({ pathname: '/settings' }), useSearchParams: () => [params, setParams] };
 });
 vi.mock('sonner', () => ({ toast: { success: ui.toast, error: vi.fn() } }));
-vi.mock('@/components/ui/dialog', () => {
+vi.mock('../src/components/ui/dialog', () => {
   const part = (tag: string) => (props: { children?: unknown }) => createElement(tag, null, props.children as never);
   return {
     Dialog: (props: { open: boolean; children?: unknown }) =>

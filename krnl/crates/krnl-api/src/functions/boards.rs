@@ -33,6 +33,9 @@ pub const FUNCTIONS: Functions = &[
     ("boards:media", Run::Query(media)),
 ];
 fn parse_json(text: &str) -> serde_json::Result<Value> {
+    if let Some(refused) = super::board_ops::too_deep(text) {
+        return Err(refused);
+    }
     let mut de = serde_json::Deserializer::from_str(text);
     de.disable_recursion_limit();
     let value = Value::deserialize(&mut de)?;
@@ -258,14 +261,18 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
         }
         visible_folder(&access(ctx, w, me), f, a.project_id.as_deref())?;
     }
-    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone() };
+    let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
-    let name = clean_name(a.name.as_deref().unwrap_or(""));
-    let board = a.board.unwrap_or_else(|| starter(&name));
+    let raw_name = a.name.as_deref().unwrap_or("");
+    let starter_name = js_slice(js_trim(raw_name), 120);
+    let board =
+        a.board.unwrap_or_else(|| starter(if starter_name.is_empty() { "Untitled board" } else { starter_name }));
     if js_len(&board) > MAX_BOARD {
         return Err(bad("That board is too large"));
     }
     let theme = theme_of(&board, a.theme.as_ref().map(|s| json!(s)).unwrap_or(json!("paper")), a.theme.is_some())?;
+    // The host rejects a sliced lone surrogate on insertion, after board size/JSON checks.
+    let name = clean_name(raw_name)?;
     let mut row = fields(
         json!({"workspaceId":me["workspaceId"],"name":name,"theme":theme,"board":board,"snapshotAt":0,"createdBy":me["_id"],"updatedBy":me["_id"],"updatedAt":js_number(now_ms()),"archived":false}),
     );
@@ -277,12 +284,15 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
     }
     Ok(w.insert(Table::Boards, row)?)
 }
-fn clean_name(s: &str) -> String {
-    let s = js_slice(js_trim(s), 120);
+fn jsonb_slice(s: &str, units: usize) -> AppResult<String> {
+    String::from_utf16(&s.encode_utf16().take(units).collect::<Vec<_>>()).map_err(|e| AppError::Internal(e.into()))
+}
+fn clean_name(s: &str) -> AppResult<String> {
+    let s = jsonb_slice(js_trim(s), 120)?;
     if s.is_empty() {
-        "Untitled board".into()
+        Ok("Untitled board".into())
     } else {
-        s.into()
+        Ok(s)
     }
 }
 fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
@@ -349,8 +359,8 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let HistoryArgs { board_id, at } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
     let Some((b, _, _)) = readable(ctx, r, &board_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str());
-    let mut rows = crate::access::take(r.walk(&range, Order::Desc, None)?, 301, |o| number(o, "_creationTime") <= at);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str()).lte("_creationTime", at);
+    let mut rows = take_rows(r.walk(&range, Order::Desc, None)?, 301);
     if rows.len() > 300 {
         let cut = rows.pop().unwrap();
         if let Some(cut) = step_of(str_of(&cut, "hid")).filter(|s| !s.is_empty()) {
@@ -381,13 +391,8 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let A { board_id, after } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
     let Some((b, _, _)) = readable(ctx, r, &board_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str());
-    // TS bounds the index at `after`; this store cannot bound _creationTime, so it walks back from the
-    // newest and stops at `after`, reading only the ops a subscriber has not seen.
-    let newer = r.walk(&range, Order::Desc, None)?.take_while(|o| number(o, "_creationTime") > after);
-    let mut rows = crate::access::take(newer, usize::MAX, |_| true);
-    rows.reverse();
-    rows.truncate(1000);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str()).gt("_creationTime", after);
+    let rows = take_rows(r.walk(&range, Order::Asc, None)?, 1000);
     let out: Vec<_> = rows
         .into_iter()
         .map(|mut b| {
@@ -435,12 +440,19 @@ fn append_ops(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         check_op_json(&o.inv)?;
     }
     for o in ops {
-        let hid = js_slice(&o.hid, 80);
-        let range = Index::get(Table::BoardOps, "by_boardId_and_hid")?.eq("boardId", board_id.as_str()).eq("hid", hid);
+        // TS slice can leave a lone surrogate, which its raw JSONB lookup refuses. Do not drop
+        // that unit and accidentally deduplicate against a different, shorter operation ID.
+        let hid = jsonb_slice(&o.hid, 80)?;
+        let range =
+            Index::get(Table::BoardOps, "by_boardId_and_hid")?.eq("boardId", board_id.as_str()).eq("hid", hid.as_str());
         if !take_rows(w.walk(&range, Order::Asc, None)?, 1).is_empty() {
             continue;
         }
-        w.insert(Table::BoardOps,fields(json!({"boardId":board_id,"hid":hid,"by":me["_id"],"label":js_slice(&o.label,80),"op":o.op,"inv":o.inv})))?;
+        let label = jsonb_slice(&o.label, 80)?;
+        w.insert(
+            Table::BoardOps,
+            fields(json!({"boardId":board_id,"hid":hid,"by":me["_id"],"label":label,"op":o.op,"inv":o.inv})),
+        )?;
     }
     w.patch(Table::Boards, &board_id, fields(json!({"updatedAt":js_number(now_ms()),"updatedBy":me["_id"]})))?;
     Ok(Value::Null)
@@ -497,7 +509,7 @@ pub(crate) fn update_board(
     assert_can_at(ctx, w, me, &Place::of(b), Feature::Boards, Level::Edit, "board")?;
     let mut patch = fields(json!({"updatedAt":js_number(now_ms()),"updatedBy":me["_id"]}));
     if let Some(n) = name {
-        patch.insert("name".into(), json!(clean_name(n)));
+        patch.insert("name".into(), json!(clean_name(n)?));
     }
     if let Some(a) = archived {
         patch.insert("archived".into(), json!(a));

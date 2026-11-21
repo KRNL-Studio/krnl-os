@@ -108,6 +108,7 @@ mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
+pub(crate) mod normalize_text;
 mod people;
 mod projects;
 mod reviews;
@@ -183,6 +184,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &database_imports::SCHEMA,
     &issues::SCHEMA,
     &github::SCHEMA,
+    &normalize_text::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,
     &issue_moves::SCHEMA,

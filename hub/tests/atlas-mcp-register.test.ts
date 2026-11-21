@@ -70,7 +70,8 @@ function machine(
   cli: { claude?: Record<string, Server>; codex?: Record<string, Server> },
   kitFolder = '.atlas',
 ): Machine {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-mcp-register-'));
+  // Node resolves the subprocess's module path through macOS's temporary directory symlink.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'atlas-mcp-register-'));
   tempDirs.push(dir);
   const kit = path.join(dir, kitFolder);
   const bin = path.join(dir, 'bin');

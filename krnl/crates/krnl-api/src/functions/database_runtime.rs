@@ -38,7 +38,7 @@ pub(crate) fn edges_to(r: &Read, row_id: &str) -> AppResult<Vec<Doc>> {
 
 /// The rows that hold computed values reading these rows, through relations their database computes over
 /// (`computedRelations`), however many hops away, with the rows themselves: at most 50000, archived ones too.
-/// TS: runtime.ts:1630 databaseDependents
+/// TS: runtime.ts:1648 databaseDependents
 pub(crate) fn database_dependents(r: &Read, row_ids: &[String]) -> AppResult<Vec<Value>> {
     if row_ids.is_empty() || row_ids.len() > 500 {
         return Err(engine_error("Invalid refresh rows"));
@@ -88,7 +88,7 @@ pub(crate) fn database_dependents(r: &Read, row_ids: &[String]) -> AppResult<Vec
 }
 
 /// Tells the readers of these rows that they changed, for computed cells shown on a page but not stored.
-/// TS: runtime.ts:1646 announceDatabaseRows
+/// TS: runtime.ts:1664 announceDatabaseRows
 pub(crate) fn announce_database_rows(w: &Write, rows: &[Value]) -> AppResult<()> {
     for row in rows {
         if let Value::Object(doc) = row {
@@ -99,7 +99,7 @@ pub(crate) fn announce_database_rows(w: &Write, rows: &[Value]) -> AppResult<()>
 }
 
 /// Tells the readers of every row that links to these rows that it changed: a relation's labels show the linked
-/// rows' titles, even where no computed property reads them. TS: runtime.ts:1654 announceRelationSources
+/// rows' titles, even where no computed property reads them. TS: runtime.ts:1672 announceRelationSources
 pub(crate) fn announce_relation_sources(w: &Write, row_ids: &[String]) -> AppResult<()> {
     if row_ids.len() > 500 {
         return Err(engine_error("Invalid relation refresh"));
@@ -130,7 +130,7 @@ pub(crate) fn announce_relation_sources(w: &Write, row_ids: &[String]) -> AppRes
 }
 
 /// A database's rows whose `ancestors` hold `row_id`, archived ones too, at most 50001 of them.
-/// TS: runtime.ts:339 databaseDescendants
+/// TS: runtime.ts:342 databaseDescendants
 pub(crate) fn database_descendants(r: &krnl_store::Read, database_id: &str, row_id: &str) -> AppResult<Vec<Value>> {
     let mut rows = database_rows(r, database_id)?;
     rows.retain(|row| {
@@ -149,7 +149,7 @@ pub(crate) struct RowSelector<'a> {
     pub with_archived: bool,
 }
 
-/// A database's live rows, by id or by the value of a key property. TS: runtime.ts:480 databaseRowsFor
+/// A database's live rows, by id or by the value of a key property. TS: runtime.ts:482 databaseRowsFor
 pub(crate) fn database_rows_for(
     r: &krnl_store::Read,
     database_id: &str,
@@ -157,32 +157,46 @@ pub(crate) fn database_rows_for(
     selector: &RowSelector,
 ) -> AppResult<Vec<Value>> {
     enum By<'a> {
-        Ids(HashSet<&'a str>),
+        Ids(&'a [Value]),
         Key(&'a str, &'a [Value]),
     }
     let by = match (selector.row_ids, selector.key_property, selector.key_values) {
-        (Some(ids), _, _) if ids.len() <= 500 => By::Ids(ids.iter().filter_map(Value::as_str).collect()),
+        (Some(ids), _, _) if ids.len() <= 500 => By::Ids(ids),
         (_, Some(key), Some(values))
             if !key.is_empty()
                 && values.len() <= 500
                 && properties.as_array().is_some_and(|p| p.iter().any(|p| field(p, "id") == key)) =>
         {
+            // TS: hub/server/engine/runtime.ts:490 casts raw key values to JSONB.
+            for value in values {
+                krnl_store::refuse_nul(value, true)?;
+            }
             By::Key(key, values)
         }
         _ => return Err(engine_error("Invalid row lookup")),
     };
-    let mut rows = database_rows(r, database_id)?;
-    rows.retain(|row| {
-        (selector.with_archived || field(row, "archived") == &Value::Bool(false))
-            && match &by {
-                By::Ids(ids) => ids.contains(string(field(row, "_id"))),
+    let live = |row: &Value| selector.with_archived || field(row, "archived") == &Value::Bool(false);
+    let rows = match by {
+        // TS: hub/server/engine/runtime.ts:493. ID lookups return creation time, then ID order.
+        By::Ids(ids) => r
+            .get_by_ids(Table::DatabaseRows, ids, ("databaseId", database_id))?
+            .into_iter()
+            .map(Value::Object)
+            .filter(live)
+            .collect(),
+        By::Key(key, values) => {
+            let mut rows = database_rows(r, database_id)?;
+            rows.retain(|row| {
                 // (doc->'values'->key) = any(the key values), jsonb's equality.
-                By::Key(key, values) => row
-                    .get("values")
-                    .and_then(|v| v.get(*key))
-                    .is_some_and(|cell| values.iter().any(|v| jsonb_cmp(cell, v).is_eq())),
-            }
-    });
+                live(row)
+                    && row
+                        .get("values")
+                        .and_then(|v| v.get(key))
+                        .is_some_and(|cell| values.iter().any(|v| jsonb_cmp(cell, v).is_eq()))
+            });
+            rows
+        }
+    };
     if rows.len() > 1000 {
         return Err(engine_error("Key matches too many rows"));
     }
@@ -190,7 +204,7 @@ pub(crate) fn database_rows_for(
 }
 
 /// How many of a database's rows, archived ones too, hold each option id of a select, status or multi-select property.
-/// A list counts each of its items as text, a single choice only a string. TS: runtime.ts:496 databaseOptionUsage
+/// A list counts each of its items as text, a single choice only a string. TS: runtime.ts:499 databaseOptionUsage
 pub(crate) fn database_option_usage(
     r: &krnl_store::Read,
     database_id: &str,
@@ -221,7 +235,7 @@ pub(crate) fn database_option_usage(
 }
 
 /// Writes rows back whole, as they were read and changed: fields left out are removed. A row that is gone stays
-/// gone, and its readers are still told. At most 500 at once. TS: runtime.ts:571 replaceDocuments
+/// gone, and its readers are still told. At most 500 at once. TS: runtime.ts:574 replaceDocuments
 pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> AppResult<()> {
     if documents.is_empty() {
         return Ok(());
@@ -230,7 +244,7 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
         return Err(engine_error("Batch is too large"));
     }
     for document in documents {
-        // TS: runtime.ts:702 tableOfId
+        // TS: runtime.ts:705 tableOfId
         let id = document.get("_id").and_then(Value::as_str).unwrap_or_default();
         match table_number_of(id).and_then(Table::from_number) {
             None => return Err(engine_error(&format!("Invalid argument `id`: \"{id}\" is not an ID"))),
@@ -247,13 +261,10 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
     for document in documents {
         let id = string(&document["_id"]);
         match w.get(table, id)? {
-            Some(before) => {
-                let mut fields: Doc =
-                    before.keys().filter(|k| !k.starts_with('_')).map(|k| (k.clone(), Value::Null)).collect();
-                for (k, v) in document.iter().filter(|(k, _)| !k.starts_with('_')) {
-                    fields.insert(k.clone(), v.clone());
-                }
-                w.patch(table, id, fields)?;
+            Some(_) => {
+                let fields =
+                    document.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect();
+                w.replace(table, id, fields)?;
             }
             None => w.announce(table, document)?,
         }
@@ -262,7 +273,7 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
 }
 
 /// Drops computed cells, and their errors, from every row of a database, when no saved view needs them stored. At
-/// most 100 properties, else nothing. TS: runtime.ts:1666 clearDatabaseComputed
+/// most 100 properties, else nothing. TS: runtime.ts:1684 clearDatabaseComputed
 pub(crate) fn clear_database_computed(w: &Write, database_id: &str, property_ids: &[&str]) -> AppResult<()> {
     if property_ids.is_empty() || property_ids.len() > 100 {
         return Ok(());
@@ -304,7 +315,7 @@ fn absent_or_false(d: &Doc, key: &str) -> bool {
 /// Archives the rows a batch created that nothing has touched since, at once, after the app's database ACL check:
 /// rows with a page, a parent, sub-items, incoming relations, comments or a later change are left to the ordinary
 /// undo. Returns how many it archived, and whether nothing else of the batch is left to undo.
-/// TS: runtime.ts:593 archiveCreatedRows
+/// TS: runtime.ts:596 archiveCreatedRows
 pub(crate) fn archive_created_rows(
     w: &Write,
     database_id: &str,
@@ -394,7 +405,7 @@ pub(crate) fn archive_created_rows(
 }
 
 /// Writes the values a conversion staged on each row of the database, and makes its changes history.
-/// TS: runtime.ts:637 finishPropertyConversion
+/// TS: runtime.ts:640 finishPropertyConversion
 pub(crate) fn finish_property_conversion(
     w: &Write,
     database_id: &str,
@@ -493,6 +504,57 @@ mod tests {
         ids
     }
 
+    // TS: hub/server/engine/readwrite.test.ts:150. Also count SQLite VM work so the old walk fails.
+    #[test]
+    fn id_lookup_keeps_creation_order_without_walking_the_database() {
+        use krnl_store::rusqlite::ffi::sqlite3_progress_handler;
+        use std::cell::Cell;
+        use std::ffi::{c_int, c_void};
+
+        thread_local! { static HUNDREDS_OF_STEPS: Cell<u32> = const { Cell::new(0) }; }
+        unsafe extern "C" fn count_steps(_: *mut c_void) -> c_int {
+            HUNDREDS_OF_STEPS.with(|count| count.set(count.get() + 1));
+            0
+        }
+
+        let x = fixture("row-id-lookup-work");
+        x.store
+            .write(|w| {
+                w.conn().execute(
+                    "insert into databaseRows (id, created, doc) values
+                     ('lookup_a', 2, ?1), ('lookup_c', 1, ?1), ('lookup_b', 1, ?1)",
+                    [json!({"databaseId": x.database, "archived": false}).to_string()],
+                )?;
+                w.conn().execute(
+                    "with recursive filler(n) as (select 1 union all select n + 1 from filler where n < 10000)
+                     insert into databaseRows (id, created, doc)
+                     select 'filler_' || n, n + 2, json_object('databaseId', ?1, 'archived', json('false')) from filler",
+                    [&x.database],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ids = [json!("lookup_c"), json!("lookup_a"), json!("lookup_b")];
+        let selector = RowSelector { row_ids: Some(&ids), key_property: None, key_values: None, with_archived: false };
+        let rows = x
+            .store
+            .read(|r| {
+                HUNDREDS_OF_STEPS.set(0);
+                // The connection is held for this read, and the callback uses only thread-local state.
+                let conn = unsafe { r.conn().handle() };
+                unsafe { sqlite3_progress_handler(conn, 100, Some(count_steps), std::ptr::null_mut()) };
+                let rows = database_rows_for(r, &x.database, &json!([]), &selector);
+                unsafe { sqlite3_progress_handler(conn, 0, None, std::ptr::null_mut()) };
+                Ok(rows?)
+            })
+            .unwrap();
+        let returned: Vec<_> = rows.iter().map(|row| string(&row["_id"])).collect();
+        assert_eq!(returned, ["lookup_b", "lookup_c", "lookup_a"]);
+        let steps = HUNDREDS_OF_STEPS.get() * 100;
+        assert!(steps < 1_000, "looking up three IDs took at least {steps} SQLite VM steps");
+    }
+
     #[test]
     fn rows_are_found_by_id_or_by_a_key_and_archived_ones_only_when_asked() {
         let x = fixture("rows-for");
@@ -506,16 +568,24 @@ mod tests {
             x.store
                 .read(|r| database_rows_for(r, &x.database, &properties, selector).map_err(|e| anyhow::anyhow!("{e}")))
         };
-        let ids = [json!(a), json!(c), json!(d)];
+        let ids = [json!(d), json!(c), json!(b), json!(a), json!(a), json!(1)];
         let by_id = RowSelector { row_ids: Some(&ids), key_property: None, key_values: None, with_archived: false };
-        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), vec![a.clone()]);
+        let (rows, reads) =
+            x.store.read_tracked(|r| Ok(database_rows_for(r, &x.database, &properties, &by_id)?)).unwrap();
+        let returned: Vec<_> = rows.iter().map(|row| row["_id"].as_str().unwrap()).collect();
+        assert_eq!(returned, [a.as_str(), b.as_str()]);
+        assert_eq!(reads.0.keys().collect::<Vec<_>>(), [&format!("id:{}", x.database)]);
         let by_id = RowSelector { with_archived: true, ..by_id };
-        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), sorted(vec![a.clone(), c.clone()]));
+        assert_eq!(Fixture::ids(&find(&by_id).unwrap()), sorted(vec![a.clone(), b.clone(), c.clone()]));
         // jsonb's equality: 2 is 2.0.
         let values = [json!(2)];
         let by_key =
             RowSelector { row_ids: None, key_property: Some("key"), key_values: Some(&values), with_archived: false };
         assert_eq!(Fixture::ids(&find(&by_key).unwrap()), vec![b.clone()]);
+        // TS: hub/server/engine/runtime.ts:490 refuses a raw NUL during the JSONB cast.
+        let nul = [json!("Same\0")];
+        let nul_key = RowSelector { key_values: Some(&nul), ..by_key };
+        assert!(find(&nul_key).unwrap_err().to_string().contains("U+0000"));
         let unknown = RowSelector { key_property: Some("nope"), ..by_key };
         assert_eq!(find(&unknown).unwrap_err().to_string(), "Invalid row lookup");
         let too_many: Vec<Value> = (0..501).map(|_| json!(a)).collect();
@@ -594,5 +664,54 @@ mod tests {
         assert_eq!(get(&a)["computedErrors"], json!({ "g": "bad" }));
         assert_eq!(get(&b)["values"], json!({}));
         assert_eq!(get(&b)["computedErrors"], json!({}));
+    }
+
+    #[test]
+    fn replacement_distinguishes_null_and_absence() {
+        let x = fixture("boundary-replace-null");
+        let id = x.row(&x.database, json!({"pageId":krnl_core::new_id(Table::Docs)}));
+        let mut row = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        row.remove("pageId");
+        row.insert("computedErrors".into(), Value::Null);
+        x.store
+            .write(|w| replace_documents(w, Table::DatabaseRows, &[row.clone()]).map_err(anyhow::Error::from))
+            .unwrap();
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), row);
+        x.store
+            .write(|w| {
+                w.patch(Table::DatabaseRows, &id, serde_json::from_value(json!({"computedErrors":null})).unwrap())
+            })
+            .unwrap();
+        assert!(!x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap().contains_key("computedErrors"));
+    }
+
+    #[test]
+    fn replacement_checks_the_batch_before_writes() {
+        let x = fixture("boundary-replace-batch");
+        let id = x.row(&x.database, json!({"computedErrors":null}));
+        let before = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        let log = x.store.ops_since(0, 10000).unwrap();
+        let mut changed = before.clone();
+        changed.insert("searchText".into(), json!("must roll back"));
+        let mut invalid = before.clone();
+        invalid.insert("_id".into(), json!(x.database));
+        let error = x
+            .store
+            .write(|w| {
+                replace_documents(w, Table::DatabaseRows, &[changed.clone(), invalid.clone()])
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("expected an ID in table"));
+        let too_many = vec![invalid; 501];
+        assert_eq!(
+            x.store
+                .write(|w| replace_documents(w, Table::DatabaseRows, &too_many).map_err(anyhow::Error::from))
+                .unwrap_err()
+                .to_string(),
+            "Batch is too large"
+        );
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), before);
+        assert_eq!(x.store.ops_since(0, 10000).unwrap(), log);
     }
 }

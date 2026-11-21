@@ -17,7 +17,7 @@ name: Desktop release
 # built, opened and updated above, the sign job signs the three update packages with the release key
 # on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
 # signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
-# (krnl/tools/release-assets.mjs, release-publish.sh), and app.json on its rolling `updates` release,
+# (krnl/tools/release-assets.mjs, release-publish.sh), and app.json at `updates/app.json` on its main branch,
 # which installed apps read (GATE-RELEASES). Then the update-live jobs check that an installed older
 # build updates itself from that release. No job that builds or runs anything built ever has the
 # release key or the token that publishes.
@@ -56,7 +56,7 @@ env:
   # Each build's update packages, made with a key of that runner's own (see above).
   UPDATER: '{"bundle":{"createUpdaterArtifacts":true}}'
   # Where releases are published: this repository is private, so installed apps could not download
-  # from it. The app reads app.json on this repository's `updates` release (tauri.conf.json).
+  # from it. The app reads `updates/app.json` on this repository's main branch (tauri.conf.json).
   RELEASES_REPO: KRNL-Studio/krnl-os-releases
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
@@ -728,7 +728,7 @@ jobs:
   # A tag's release, once every package has been built, opened, updated and signed above: the
   # packages under names with no spaces, the update packages' signatures (each checked against the
   # pinned key, this file and this version) and app.json, on a release of the tag in
-  # KRNL-Studio/krnl-os-releases, the repository's latest; then app.json on its `updates` release,
+  # KRNL-Studio/krnl-os-releases, the repository's latest; then `updates/app.json` on its main branch,
   # which is when installed apps are offered it (krnl/tools/release-publish.sh). Only the step that
   # publishes has the token.
   publish:

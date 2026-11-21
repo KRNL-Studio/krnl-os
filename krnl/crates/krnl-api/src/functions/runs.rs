@@ -27,8 +27,8 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at, require_member,
-    sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
+    access, active_deletion, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at,
+    require_member, sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -375,7 +375,7 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     let issue = get(w, Table::Issues, a.issue_id.as_deref())?;
     if a.issue_id.is_some() {
         let found = match &issue {
-            Some(i) => ours(i) && ac.open(text(i, "folderId"))?,
+            Some(i) => ours(i) && ac.open(text(i, "folderId"))? && active_deletion(w, id(i))?.is_none(),
             None => false,
         };
         if !found {
@@ -393,7 +393,7 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     let asked = get(w, Table::Channels, channel_id.as_deref())?;
     if channel_id.as_deref().is_some_and(|c| !c.is_empty()) {
         let found = match &asked {
-            Some(c) => ours(c) && ac.open(text(c, "folderId"))?,
+            Some(c) => ours(c) && ac.open(text(c, "folderId"))? && active_deletion(w, id(c))?.is_none(),
             None => false,
         };
         if !found {
@@ -410,6 +410,17 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     for p in projects.into_iter().flatten().filter(|p| !p.is_empty()) {
         if live_project(w, p)?.is_none() {
             return Err(fail("not_found", "No such project"));
+        }
+    }
+    // TS: runs.ts:152-155. The project named is the one checked, so an issue or a named channel of another is
+    // refused (KOB-520).
+    if let Some(named) = a.project_id.as_deref() {
+        if issue.as_ref().is_some_and(|i| text(i, "projectId") != Some(named)) {
+            return Err(fail("bad_request", "That issue is not in that project"));
+        }
+        let channel_project = asked.as_ref().and_then(|c| text(c, "projectId")).filter(|p| !p.is_empty());
+        if a.channel_id.is_some() && channel_project.is_some_and(|p| p != named) {
+            return Err(fail("bad_request", "That channel is not in that project"));
         }
     }
     let folders = ac.folders()?;
@@ -609,7 +620,7 @@ pub(crate) const SILENT: &str =
     "Not started: its device has not been heard from in over 30 minutes. Ask its owner to start its runner.";
 pub(crate) const EXPIRED: &str = "Not started: it waited in the queue past its time.";
 
-/// End a run that never started, and tell whoever asked for it. TS: hub/convex/runs.ts:252
+/// End a run that never started, and tell whoever asked for it. TS: hub/convex/runs.ts:256
 pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResult<()> {
     w.patch(Table::Runs, id(run), fields(json!({ "status": "failed", "endedAt": js_number(now_ms()), "tail": why })))?;
     let agent = w.get(Table::Members, str_of(run, "agentId"))?;
@@ -626,12 +637,12 @@ pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResu
         ..Notice::default()
     };
     notify(w, &anyone(), str_of(run, "requestedBy"), notice)?;
-    // TS: hub/convex/runs.ts:265
+    // TS: hub/convex/runs.ts:269
     super::agent_hooks::tell_left(ctx, w, run)
 }
 
 /// Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone
-/// quiet. TS: hub/convex/runs.ts:270
+/// quiet. TS: hub/convex/runs.ts:274
 fn device_gone(r: &Read, run: &Doc, now: f64) -> AppResult<Option<&'static str>> {
     let key = get(r, Table::ApiKeys, text(run, "deviceKeyId"))?;
     if key.is_none_or(|k| truthy(k.get("revoked"))) {
@@ -664,7 +675,7 @@ fn run_arg(a: Value) -> AppResult<String> {
 }
 
 /// A queued run's check on its device: ended if the device is gone or its time is up, otherwise
-/// checked again later. TS: hub/convex/runs.ts:280
+/// checked again later. TS: hub/convex/runs.ts:284
 fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)?.filter(|r| str_of(r, "status") == "queued") else {
@@ -714,7 +725,7 @@ fn start_args(a: Value) -> AppResult<StartArgs> {
     Ok(a)
 }
 
-/// `queue`, the internal mutation `start` runs as its caller. TS: hub/convex/runs.ts:302
+/// `queue`, the internal mutation `start` runs as its caller. TS: hub/convex/runs.ts:306
 fn queue(ctx: &Ctx, w: &Write, a: &StartArgs) -> AppResult<Result<String, Refused>> {
     let Some(agent) = w.get(Table::Members, &a.agent_id)? else { return Err(fail("not_found", "No such agent")) };
     let me = require_member(ctx, w, str_of(&agent, "workspaceId"))?;
@@ -730,7 +741,7 @@ fn queue(ctx: &Ctx, w: &Write, a: &StartArgs) -> AppResult<Result<String, Refuse
 }
 
 /// The queue mutation commits refusal notifications before the caller hears an error. The run itself
-/// and its quota check remain one transaction. TS: hub/convex/runs.ts:315
+/// and its quota check remain one transaction. TS: hub/convex/runs.ts:319
 pub fn start(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a = start_args(a)?;
     match ctx.mutation(|ctx, w| queue(ctx, w, &a))? {
@@ -757,7 +768,7 @@ struct CancelManyArgs {
 }
 
 /// Cancel several runs at once (KOB-147), each as one cancel does it. One that has ended is skipped.
-/// TS: hub/convex/runs.ts:337
+/// TS: hub/convex/runs.ts:341
 pub fn cancel_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let CancelManyArgs { workspace_id, run_ids } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -776,7 +787,7 @@ pub fn cancel_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Cancel a queued or running run, as the app and the agent API both do it. Returns whether it was
-/// going. TS: hub/convex/runs.ts:351
+/// going. TS: hub/convex/runs.ts:355
 pub(crate) fn cancel_run(ctx: &Ctx, w: &Write, me: &Doc, run: &Doc) -> AppResult<bool> {
     let key = get(w, Table::ApiKeys, text(run, "deviceKeyId"))?;
     // A run I could not see in the list is not there for me: one about something in a folder I cannot
@@ -814,7 +825,7 @@ pub(crate) fn cancel_run(ctx: &Ctx, w: &Write, me: &Doc, run: &Doc) -> AppResult
 /// killed, or whose process left something going, so it was never let go of. Only its owner may, from
 /// a signed-in session (never with the device key, which a run's process can read): they are saying
 /// nothing the run started is still going on that device. A run not yet ended is cancelled too.
-/// TS: hub/convex/runs.ts:370
+/// TS: hub/convex/runs.ts:374
 pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)? else { return Err(fail("not_found", "No such run")) };
@@ -832,7 +843,7 @@ struct DeviceArgs {
 
 /// Release every run a device is held to, a batch at a time: for when there are more than Atlas reads,
 /// and the device reaches nothing restricted until they are gone. Returns how many were let go of.
-/// TS: hub/convex/runs.ts:385
+/// TS: hub/convex/runs.ts:389
 pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DeviceArgs { key_id } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
@@ -853,7 +864,7 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(n))
 }
 
-/// TS: hub/convex/runs.ts:400
+/// TS: hub/convex/runs.ts:404
 fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
     let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
     let me = require_member(ctx, w, str_of(&key, "workspaceId"))?;
@@ -863,7 +874,7 @@ fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
     Ok(key)
 }
 
-/// TS: hub/convex/runs.ts:408
+/// TS: hub/convex/runs.ts:412
 fn let_go(w: &Write, run: &Doc) -> AppResult<bool> {
     if !held_run(run) {
         if truthy(run.get("heldOn")) {
@@ -890,7 +901,7 @@ struct ListArgs {
     issue_id: Option<String>,
 }
 
-/// Recent runs in a workspace, or for one issue. TS: hub/convex/runs.ts:426
+/// Recent runs in a workspace, or for one issue. TS: hub/convex/runs.ts:430
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ListArgs { workspace_id, issue_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -961,7 +972,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /* ------------------------------------------------------------------ the end of a run */
 
 /// Where a run reports when it ends: where it was asked, if that is no wider than its issue
-/// (folders.ts `reportChannel`). TS: hub/convex/folders.ts:304
+/// (folders.ts `reportChannel`). TS: hub/convex/folders.ts:309
 fn report_channel(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<String>> {
     let issue = get(r, Table::Issues, text(run, "issueId"))?;
     let asked = get(r, Table::Channels, text(run, "channelId"))?;
@@ -976,7 +987,7 @@ fn report_channel(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<String>> {
 }
 
 /// A run ended. If the agent said nothing itself, say it for it: a finished run always leaves a trace
-/// where it was asked for, and the person who started it hears. TS: hub/convex/runs.ts:459
+/// where it was asked for, and the person who started it hears. TS: hub/convex/runs.ts:463
 pub(crate) fn finish(
     ctx: &Ctx,
     w: &Write,
@@ -1050,7 +1061,7 @@ pub(crate) fn finish(
 }
 
 /// The channel a run's end is reported in when nothing narrower is asked for: the project's (or the
-/// workspace's) #general, or else its first channel. TS: hub/convex/runs.ts:497
+/// workspace's) #general, or else its first channel. TS: hub/convex/runs.ts:501
 pub(crate) fn default_channel(r: &Read, workspace_id: &str, project_id: Option<&str>) -> AppResult<Option<String>> {
     let range = index(Table::Channels, "by_workspaceId_and_projectId")?
         .eq("workspaceId", workspace_id)
@@ -1064,7 +1075,7 @@ pub(crate) fn default_channel(r: &Read, workspace_id: &str, project_id: Option<&
 
 /// Whether this run's agent posted in the channel while this run was going. A post made with this
 /// run's token is this run's own. Older posts carry no run: they count only in the run's own thread,
-/// when it has one. TS: hub/convex/runs.ts:508
+/// when it has one. TS: hub/convex/runs.ts:512
 fn agent_spoke_since(r: &Read, channel_id: &str, run: &Doc) -> AppResult<bool> {
     let since = given(run, "startedAt").and_then(Value::as_f64).unwrap_or_else(|| created(run));
     let after = move |m: &Doc| created(m) >= since;
@@ -1340,6 +1351,29 @@ mod tests {
         x.start(&x.rohit, a).unwrap().as_str().unwrap().to_owned()
     }
 
+    // TS: runs.test.ts "a run about an issue or in a channel of another project than the one named is refused"
+    #[test]
+    fn a_run_about_an_issue_or_in_a_channel_of_another_project_than_the_one_named_is_refused() {
+        // KOB-520.
+        let x = World::new("kob-520");
+        let issue = x.issue(None);
+        let other = x.put(
+            Table::Projects,
+            json!({ "workspaceId": x.ws, "name": "Other", "key": "OTH", "color": "#222", "status": "active",
+                    "nextIssueNumber": 1, "order": 2 }),
+        );
+        let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": other, "issueId": issue });
+        let refused = x.start(&x.rohit, a).unwrap_err();
+        assert_eq!(app_error(refused), ("bad_request".into(), "That issue is not in that project".into()));
+        let channel = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": other, "name": "other-talk" }));
+        let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": x.project, "channelId": channel });
+        let refused = x.start(&x.rohit, a).unwrap_err();
+        assert_eq!(app_error(refused), ("bad_request".into(), "That channel is not in that project".into()));
+        // The issue's own project, named or not, starts the run.
+        let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": x.project, "issueId": issue });
+        assert!(x.start(&x.rohit, a).unwrap().is_string());
+    }
+
     #[test]
     fn a_project_editor_outside_a_restricted_folder_can_neither_see_nor_cancel_its_runs() {
         // AG-4.
@@ -1353,6 +1387,42 @@ mod tests {
         assert_eq!(x.list(&x.rohit)[0]["run"]["status"], json!("queued"));
         x.mutate(&x.rohit, cancel, json!({ "runId": run_id })).unwrap();
         assert_eq!(x.list(&x.rohit)[0]["run"]["status"], json!("cancelled"));
+    }
+
+    // TS: runs.test.ts "a run about an issue or asked for in a channel is seen only by those who may see that, …"
+    #[test]
+    fn a_run_is_seen_only_by_those_who_may_see_its_issue_and_its_channel() {
+        // kob-513, kob-490.
+        let x = World::new("kob-513");
+        let issue = x.issue(None);
+        let channel =
+            x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "pay-talk" }));
+        let start = |a: Value| x.start(&x.rohit, a).unwrap().as_str().unwrap().to_owned();
+        let about = start(json!({ "agentId": x.agent, "prompt": "Work out the salary bands", "issueId": issue }));
+        let plain = start(json!({ "agentId": x.agent, "prompt": "Tidy the notes", "projectId": x.project }));
+        let asked = start(json!({ "agentId": x.agent, "prompt": "Answer the thread", "channelId": channel }));
+        let grant = x.rows(Table::Grants, "memberId", &x.person).remove(0);
+        let seen = |issues: &str, chat: &str| {
+            let perms = json!({ "chat": chat, "issues": issues, "docs": "edit", "boards": "edit", "agents": "edit" });
+            x.patch(Table::Grants, grant["_id"].as_str().unwrap(), json!({ "perms": perms }));
+            let mut ids: Vec<Value> = x.list(&x.priya).iter().map(|r| r["run"]["_id"].clone()).collect();
+            ids.sort_by_key(Value::to_string);
+            ids
+        };
+        let of = |ids: &[&String]| {
+            let mut ids: Vec<Value> = ids.iter().map(|id| json!(id)).collect();
+            ids.sort_by_key(Value::to_string);
+            ids
+        };
+        assert_eq!(seen("view", "view"), of(&[&about, &plain, &asked]));
+        // With Agents access and no Issues access, the run about the issue is not hers to see or stop.
+        assert_eq!(seen("none", "view"), of(&[&plain, &asked]));
+        let refused = x.mutate(&x.priya, cancel, json!({ "runId": about })).unwrap_err();
+        assert_eq!(app_error(refused).1, "No such run");
+        // And with no Chat access, the run a channel asked for.
+        assert_eq!(seen("view", "none"), of(&[&about, &plain]));
+        let refused = x.mutate(&x.priya, cancel, json!({ "runId": asked })).unwrap_err();
+        assert_eq!(app_error(refused).1, "No such run");
     }
 
     /// AG-2's first half: while the run waits, it stays out of Priya's sight and reach, and its owner

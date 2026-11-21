@@ -114,3 +114,22 @@ fn documents_round_trip_through_yjs_in_y_prosemirrors_layout() {
         std::fs::write(path, serde_json::to_string(&Value::Object(out)).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn a_legacy_yjs_page_reads_back_unchanged_and_writes_no_update() {
+    // The fixture predates element marks and includes cells whose colwidth defaults to null.
+    let all = fixtures();
+    let case = all["cases"].as_array().unwrap().iter().find(|case| case["name"] == "table cells").unwrap();
+    let update = b64(case["yjs"].as_str().unwrap());
+    let y = YDoc::load(2, &[&update]).unwrap();
+    let expected = case["pmString"].as_str().unwrap();
+    let read = y.read();
+    assert!(read.repairs.is_empty());
+    assert_eq!(read.doc.to_json_string(), expected);
+    assert_eq!(y.dump(), case["ydump"]);
+
+    let before = y.state();
+    let rewritten = y.write(&parse_document(expected).unwrap(), &mut Mapping::default());
+    assert_eq!(rewritten, [0, 0]);
+    assert_eq!(y.state(), before);
+}

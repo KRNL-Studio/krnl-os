@@ -13,7 +13,7 @@ name: krnld release
 # update requires), on a fresh runner where nothing of the build has run, and once every check has
 # passed the publish job puts the archives, their signatures and krnld.json on a release of that tag
 # (krnl/tools/krnld-assets.mjs, which checks each archive and signature as krnld will first), in the
-# public repository KRNL-Studio/krnl-os-releases, and krnld.json on its rolling `updates` release,
+# public repository KRNL-Studio/krnl-os-releases, and `updates/krnld.json` on its main branch,
 # which installed krnlds read (krnld's MANIFEST_URL), as the desktop app's are (krnl-release.yml,
 # krnl/tools/release-publish.sh, GATE-RELEASES).
 on:
@@ -280,8 +280,8 @@ jobs:
 
   # A tag's release, once every archive has been built, run and signed above: the archives, their
   # signatures (each checked against the pinned key, its archive and this version) and krnld.json,
-  # on a release of the tag in KRNL-Studio/krnl-os-releases; then krnld.json on its `updates`
-  # release, which is when installed krnlds are offered it (krnl/tools/release-publish.sh). Each
+  # on a release of the tag in KRNL-Studio/krnl-os-releases; then `updates/krnld.json` on its main
+  # branch, which is when installed krnlds are offered it (krnl/tools/release-publish.sh). Each
   # target's archive and its signature stay in that target's folder, which must hold them alone. Only
   # the step that publishes has the token.
   publish:

@@ -752,15 +752,13 @@
   .db-list-row > [data-row-actions] {
     display: none;
   }
-  /* One line of values. One that does not fit wraps onto a second line, which is hidden, so it drops out whole and
-     a value is never cut part-way (40000 read as 4). */
+  /* Each value under its property's name, on one line that scrolls sideways, so a value is never cut part-way
+     (40000 read as 4) and none is left out. */
   .db-list-properties {
     width: 100%;
     max-width: none;
-    flex-wrap: wrap;
-    max-height: 32px;
-    overflow: hidden;
-    gap: 8px 12px;
+    overflow-x: auto;
+    gap: 12px;
   }
   .db-list-properties > div {
     min-width: 0;

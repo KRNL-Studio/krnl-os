@@ -79,6 +79,17 @@ pub(crate) struct Notice {
 /// `notify`: drop something in member `to`'s inbox. Never notifies you about yourself, or an
 /// archived agent, and agents only when a runner will act on it.
 pub(crate) fn notify(w: &Write, viewer: &Viewer, to: &str, n: Notice) -> AppResult<()> {
+    notify_routed(w, viewer, to, n, None)
+}
+
+// TS: hub/convex/lib/notify.ts:25. A resolved route may be shared, so it can contain no session.
+pub(crate) fn notify_routed(
+    w: &Write,
+    viewer: &Viewer,
+    to: &str,
+    n: Notice,
+    resolved: Option<Option<String>>,
+) -> AppResult<()> {
     let sibling = n.session_id.is_some() && n.session_id != n.actor_session_id;
     let actor_is_to = n.actor_id.as_deref() == Some(to);
     if actor_is_to && !to.is_empty() && !sibling {
@@ -94,12 +105,16 @@ pub(crate) fn notify(w: &Write, viewer: &Viewer, to: &str, n: Notice) -> AppResu
     }
     let session_id = match target.get("kind").and_then(Value::as_str) {
         Some("agent") => {
-            let about = About {
-                session_id: n.session_id.as_deref(),
-                issue_id: n.issue_id.as_deref(),
-                message_id: n.message_id.as_deref(),
-            };
-            session_for(w, viewer, to, about)?
+            if let Some(session) = resolved {
+                session
+            } else {
+                let about = About {
+                    session_id: n.session_id.as_deref(),
+                    issue_id: n.issue_id.as_deref(),
+                    message_id: n.message_id.as_deref(),
+                };
+                session_for(w, viewer, to, about)?
+            }
         }
         _ => None,
     };

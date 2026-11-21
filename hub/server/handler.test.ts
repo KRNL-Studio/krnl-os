@@ -442,6 +442,29 @@ test('Realtime passes name only the caller’s workspaces, for people and for ag
     const stranger = await rpc([{ kind: 'query', path: 'agentLive:runnerWatch', args: { token: 'atlas_wrong', agent: 'realtime@test', device: 'test' } }]);
     const strangerResults = ((await stranger.json()) as { results: { deps?: unknown[] }[] }).results;
     expect(strangerResults[0].deps ?? []).toEqual([]);
+
+    // kob-498: a workspace API key gets a pass only until it expires, as its calls are refused from then.
+    const projectId = await signedRpc<string>('mutation', 'projects:create', { workspaceId, name: 'Realtime project' });
+    const scoped = await signedRpc<{ key: string }>('mutation', 'keys:createWorkspaceKey', { workspaceId, name: 'Scoped listener', projectIds: [projectId], level: 'read', days: 1 });
+    expect((await passFor(`Bearer ${scoped.key}`)).status).toBe(200);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000);
+    try {
+      expect((await passFor(`Bearer ${scoped.key}`)).status).toBe(401);
+      expect((await passFor(`Bearer ${key}`)).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
+    // And no key of a workspace waiting to be deleted gets one.
+    const sql = postgres(DB, { max: 1, onnotice: () => {} });
+    try {
+      const deletion = (to: string) => sql.unsafe(`update ${SCHEMA}.documents set doc = ${to} where tbl = 'workspaces' and id = $1`, [workspaceId]);
+      await deletion(`jsonb_set(doc, '{deletion}', '{"at": 1, "requestedAt": 1}')`);
+      expect((await passFor(`Bearer ${key}`)).status).toBe(401);
+      await deletion(`doc - 'deletion'`);
+      expect((await passFor(`Bearer ${key}`)).status).toBe(200);
+    } finally {
+      await sql.end();
+    }
   } finally {
     if (previous.as === undefined) delete process.env.ATLAS_DEV_AS;
     else process.env.ATLAS_DEV_AS = previous.as;

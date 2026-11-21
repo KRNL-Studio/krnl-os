@@ -120,7 +120,7 @@ test('for 14 days it is read-only: nothing is written, keys stop, nobody joins; 
   // The cancelled purge never runs.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.now() + 15 * DAY);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect(await w.rohit.query(api.workspaces.get, { workspaceId: w.ws })).not.toBeNull();
 });
 
@@ -137,7 +137,7 @@ test('on the day, every row and file of the workspace goes, and nothing of anyon
     `insert into ${w.t.schema}.files (id, content, content_type, size) values ($1, $2, 'image/png', $3)`,
     [fileKey, Buffer.from(bytes), bytes.length],
   );
-  await recordUpload({
+  await w.t.withEngine(() => recordUpload({
     path: fileKey,
     store: 'postgres',
     key: fileKey,
@@ -146,7 +146,7 @@ test('on the day, every row and file of the workspace goes, and nothing of anyon
     size: bytes.length,
     sha256: createHash('sha256').update(bytes).digest('base64'),
     contentType: 'image/png',
-  });
+  }));
   // Someone else's workspace, which stays.
   const other = await w.priya.mutation(api.workspaces.create, { name: 'Priya’s own' });
 
@@ -162,11 +162,11 @@ test('on the day, every row and file of the workspace goes, and nothing of anyon
   // A day early, nothing happens.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at - DAY);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect((await rowsOf(w.ws)).length).toBeGreaterThan(10);
 
   vi.setSystemTime(at + 1);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   await w.t.finishAllScheduledFunctions(() => {});
   expect(await rowsOf(w.ws)).toEqual([]);
   const left = (await sql.unsafe(`select id from ${w.t.schema}.files where id = $1`, [fileKey])) as unknown[];

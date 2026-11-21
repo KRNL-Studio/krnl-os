@@ -152,15 +152,11 @@ pub(crate) fn board_threads(ctx: &Ctx, r: &Read, me: &Doc, board: &Doc) -> AppRe
 
 // TS: hub/convex/boardComments.ts:89 (cardNameOf)
 /// What a card is called in an inbox item: the first words on it, as the canvas names it (cardName).
+// TS: hub/convex/boardComments.ts:89
 fn card_name_of(w: &Write, board: &Doc, card_id: &str) -> AppResult<String> {
     let snapshot_at = number(board, "snapshotAt");
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", id(board));
-    // TS reads the first changes after the snapshot through the index; this store cannot bound
-    // _creationTime, so it walks back from the newest and stops at the snapshot.
-    let newer = w.walk(&range, Order::Desc, None)?.take_while(|o| number(o, "_creationTime") > snapshot_at);
-    let mut later = take_rows(newer, usize::MAX);
-    later.reverse();
-    later.truncate(MAX_OPS_TO_NAME);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", id(board)).gt("_creationTime", snapshot_at);
+    let later = take_rows(w.walk(&range, Order::Asc, None)?, MAX_OPS_TO_NAME);
     let ops: Vec<String> = later.iter().map(|o| str_of(o, "op").to_owned()).collect();
     // A board too long to replay still gets its notice, without the card's words.
     Ok(card_words(str_of(board, "board"), &ops, card_id).unwrap_or_else(|| "Untitled card".to_owned()))

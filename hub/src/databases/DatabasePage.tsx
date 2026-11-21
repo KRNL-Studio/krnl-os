@@ -46,6 +46,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { bulkBatches, type BulkEdit } from './bulk';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
+import { useLastDatabaseChange } from './lastChange';
 import {
   groupId,
   localDay,
@@ -590,7 +591,6 @@ export function DatabaseView({
   const [peekId, setPeekId] = useState<Id<'databaseRows'> | null>(null);
   const [matched, setMatched] = useState<number>();
   const rowQueue = useRef(new Map<string, Promise<{ batchId: string }>>());
-  const [lastBatch, setLastBatch] = useState<string>();
   const [confirmSave, setConfirmSave] = useState(false);
   const { getAccessToken } = useAuth();
   const ensurePage = useMutation(api.databases.ensurePage);
@@ -602,6 +602,7 @@ export function DatabaseView({
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
   const w = useWorkspace();
+  const { batch: lastBatch, remember: setLastBatch, forget } = useLastDatabaseChange(databaseId, w.me._id);
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
   // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
@@ -678,7 +679,7 @@ export function DatabaseView({
     };
     run.then(clear, clear);
     void run.then(
-      (r) => setLastBatch(r.batchId),
+      (r) => { if (r.changed) setLastBatch(r.batchId); },
       (e) => toast.error(errorText(e)),
     );
   };
@@ -739,6 +740,7 @@ export function DatabaseView({
     hidden: HiddenRows,
   ) => {
     const batchId = crypto.randomUUID();
+    let changed = false;
     const seen = new Set(rows.map((r) => r._id));
     // A hidden row is one inside a collapsed group or subtree. Context-only ancestors are never written.
     const writable = (row: DatabaseRow) =>
@@ -761,11 +763,17 @@ export function DatabaseView({
         }
         const selectedRows = available.splice(0, chunk.length);
         const edits = selectedRows.map((row, j) => ({ rowId: row._id as Id<'databaseRows'>, values: chunk[j] }));
-        if (edits.length) await update({ databaseId, edits, batchId });
+        if (edits.length) {
+          const result = await update({ databaseId, edits, batchId });
+          changed ||= result.changed;
+        }
         const fresh = chunk.slice(selectedRows.length);
-        if (fresh.length) await add({ databaseId, rows: fresh, batchId });
+        if (fresh.length) {
+          await add({ databaseId, rows: fresh, batchId });
+          changed = true;
+        }
       }
-      setLastBatch(batchId);
+      if (changed) setLastBatch(batchId);
     } catch (e) {
       toast.error(errorText(e));
     }
@@ -779,25 +787,29 @@ export function DatabaseView({
       cursor = result.cursor ?? undefined;
       conflicts += result.conflicts;
     } while (cursor);
+    forget(batchId);
     toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Undone');
   };
   // Bulk actions on checked rows: one batch, so Undo reverts the whole action.
   const bulkWrite = async (rows: DatabaseRow[], change: BulkEdit, done: string) => {
     const batchId = crypto.randomUUID();
+    let changed = false;
     try {
       for (const edits of bulkBatches(
         rows.map((r) => r._id as Id<'databaseRows'>),
         change,
-      ))
-        await update({ databaseId, batchId, edits });
+      )) {
+        const result = await update({ databaseId, batchId, edits });
+        changed ||= result.changed;
+      }
     } catch (e) {
       toast.error(errorText(e));
       throw e;
     } finally {
-      setLastBatch(batchId);
+      if (changed) setLastBatch(batchId);
     }
     toast.success(done, {
-      action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) },
+      ...(changed ? { action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) } } : {}),
     });
   };
   const rowCount = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'row' : 'rows'}`;
@@ -828,8 +840,19 @@ export function DatabaseView({
     workspaceId: data.database.workspaceId,
   };
   const filtersOn = !!config.filters || !!search;
-  const newRow = useNewRow(databaseId, add, setLastBatch);
   const phone = useIsMobile();
+  const [newRowId, setNewRowId] = useState<Id<'databaseRows'>>();
+  const inlineTitle = view.type === 'table' && !phone && visible.some((property) => property.type === 'title');
+  const newRecord: DatabaseRow | null | undefined = useQuery(
+    api.databases.row,
+    newRowId && inlineTitle ? { databaseId, rowId: newRowId } : 'skip',
+  );
+  const newRow = useNewRow(databaseId, add, ({ batchId, ids }) => {
+    setLastBatch(batchId);
+    if (view.type !== 'table' || !ids[0]) return;
+    setNewRowId(ids[0]);
+    if (!inlineTitle) setPeekId(ids[0]);
+  });
   const templateActions = useRef<TemplateActions>(null);
   const draftRemoves = draft ? removedBySave(draft) : [];
   return (
@@ -916,7 +939,6 @@ export function DatabaseView({
                     if (!lastBatch) return;
                     try {
                       await undoBatch(lastBatch);
-                      setLastBatch(undefined);
                     } catch (e) {
                       toast.error(errorText(e));
                     }
@@ -982,7 +1004,12 @@ export function DatabaseView({
           }
           trailing={
             data.canEdit && !embedded ? (
-              <TemplateMenu ref={templateActions} database={data.database} added={setLastBatch} />
+              <TemplateMenu
+                ref={templateActions}
+                database={data.database}
+                create={(template) => void newRow.create(template)}
+                creating={newRow.pending}
+              />
             ) : undefined
           }
         />
@@ -1023,6 +1050,7 @@ export function DatabaseView({
             visible={visible}
             editable={data.canEdit && !data.database.conversion}
             imported={setLastBatch}
+            undoImport={undoBatch}
             members={members}
           />
         </div>
@@ -1062,7 +1090,7 @@ export function DatabaseView({
                   Earlier rows
                 </Button>
               )}
-              {rows.metadata && rows.metadata.total === 0 ? (
+              {rows.metadata && rows.metadata.total === 0 && !newRecord ? (
                 <EmptyView
                   noRows={data.database.rowCount === 0}
                   canEdit={data.canEdit && !data.database.conversion}
@@ -1083,6 +1111,8 @@ export function DatabaseView({
                     properties={visible}
                     config={config}
                     metadata={rows.metadata}
+                    newRow={newRecord}
+                    onLeaveNewRow={() => setNewRowId(undefined)}
                     editable={data.canEdit && !data.database.conversion}
                     members={members}
                     loading={rows.loading}
@@ -1148,7 +1178,10 @@ export function DatabaseView({
       <Sheet
         open={!!peekId}
         onOpenChange={(open) => {
-          if (!open) setPeekId(null);
+          if (!open) {
+            setPeekId(null);
+            if (!inlineTitle) setNewRowId(undefined);
+          }
         }}
       >
         <SheetContent showCloseButton={false} className="db-row-peek w-full! max-w-2xl! overflow-y-auto p-0">
@@ -1158,7 +1191,15 @@ export function DatabaseView({
           </SheetHeader>
           {peekId && (
             <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
-              <RowContent key={peekId} data={data} rowId={peekId} side onOpenRow={setPeekId} />
+              <RowContent
+                key={peekId}
+                data={data}
+                rowId={peekId}
+                side
+                onOpenRow={setPeekId}
+                focusTitle={peekId === newRowId}
+                onFinishTitle={peekId === newRowId ? () => setNewRowId(undefined) : undefined}
+              />
             </Suspense>
           )}
         </SheetContent>
@@ -1170,20 +1211,19 @@ export function DatabaseView({
 /** A "New" action that cannot create two rows: a second press while one is pending does nothing. */
 function useNewRow(
   databaseId: Id<'databases'>,
-  add: (args: { databaseId: Id<'databases'>; rows: Values[] }) => Promise<{ batchId: string }>,
-  setLastBatch: (batch: string) => void,
+  add: (args: { databaseId: Id<'databases'>; rows: Values[]; template?: string }) => Promise<{ batchId: string; ids: Id<'databaseRows'>[] }>,
+  added: (result: { batchId: string; ids: Id<'databaseRows'>[] }) => void,
 ) {
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
   return {
     pending,
-    create: async () => {
+    create: async (template?: string) => {
       if (inFlight.current) return;
       inFlight.current = true;
       setPending(true);
       try {
-        const result = await add({ databaseId, rows: [{}] });
-        setLastBatch(result.batchId);
+        added(await add({ databaseId, rows: [{}], template }));
       } catch (e) {
         toast.error(errorText(e));
       } finally {

@@ -4,7 +4,7 @@ import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
-import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
+import { depsOf, pathOf, runQuery } from '../server/engine/runtime';
 
 type Role = 'owner' | 'admin' | 'member' | 'guest';
 
@@ -28,12 +28,10 @@ async function device() {
     return { as, id };
   };
   /** The tables runnerWatch's result depends on: a write to any other never re-runs it. */
-  const watchTables = async () => {
-    await watch(); // points the engine at this test's database
-    const root = newRoot(null);
+  const watchTables = () => t.withEngine(async (root) => {
     await runQuery(root, pathOf(api.agentLive.runnerWatch), { token: key, agent: 'claude-code@rog', device: 'rog' });
     return new Set((await depsOf(root)).flatMap((d) => d.tables));
-  };
+  });
   return { t, owner, workspaceId, keyId, poll, watch, watchTables, statusOf, join };
 }
 

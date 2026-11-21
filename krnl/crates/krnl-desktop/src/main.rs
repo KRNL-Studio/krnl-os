@@ -7,10 +7,9 @@
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
-//! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
-//! page in the window can do nothing a page in a browser holding the token could not. The updater
-//! and dialog plugins add commands, but no capability grants them to a window (there is no
-//! `capabilities/` folder), so only the Rust side calls them (src/update.rs).
+//! The UI talks to the core the way it talks to today's backend. Its only native command sets the
+//! app appearance, scoped to the core's loopback origin. Rust calls the updater and dialog plugins
+//! directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -33,9 +32,11 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod menu;
 mod native_auth;
 mod startup;
 mod update;
+mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
@@ -171,7 +172,7 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
         .on_navigation(move |url| {
             let ok = url.as_str().starts_with(&format!("{allowed}/"));
             if !ok {
-                tracing::info!("not following {url} inside the window");
+                tracing::info!("blocked navigation outside the core");
             }
             ok
         })
@@ -182,6 +183,46 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
         })
         .build()?;
     Ok(())
+}
+
+fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let core = tauri::Url::parse(origin).ok()?;
+    let target = core.join(path).ok()?;
+    (target.origin() == core.origin() && target.username().is_empty() && target.password().is_none()).then_some(target)
+}
+
+/// Open the core's page and show the app's first window on the main thread. Focus is best effort
+/// on window managers that restrict it.
+async fn show_in_window(handle: tauri::AppHandle, origin: String, path: String) -> bool {
+    let Some(url) = window_url(&origin, &path) else { return false };
+    let window = handle
+        .get_webview_window("main-0")
+        .or_else(|| handle.webview_windows().into_values().find(|window| window.label().starts_with("main-")));
+    let Some(window) = window else { return false };
+    let shown = window.clone();
+    let (send, result) = tokio::sync::oneshot::channel();
+    if window
+        .run_on_main_thread(move || {
+            if send.is_closed() {
+                return;
+            }
+            let opened = shown.navigate(url).is_ok() && shown.show().is_ok();
+            if opened {
+                let _ = shown.unminimize();
+                let _ = shown.set_focus();
+            } else {
+                tracing::warn!("could not show the MCP connection review");
+            }
+            let _ = send.send(opened);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    result.await.unwrap_or(false)
 }
 
 /// The core's own async runtime, so a start that fails once the core is serving can stop it: dropping
@@ -277,12 +318,17 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let core = Core::start()?;
     let (listener, port) = core.block_on(listen(&db))?;
     let origin = format!("http://127.0.0.1:{port}");
+    if let Err(error) = window_theme::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable the native window theme");
+    }
     let mut app = App::new(store, identity, Some(ui));
     app.started = started;
     // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
+    let (opener_handle, opener_origin) = (handle.clone(), origin.clone());
+    app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
     let app = Arc::new(app);
     // The server task runs until the core stops (`Core`); its handle is not needed.
     let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
@@ -313,7 +359,9 @@ fn main() -> Result<()> {
         .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
-    let app = tauri::Builder::default()
+    let shell = tauri::Builder::default();
+    let shell = if cfg!(target_os = "macos") { shell.menu(menu::build).on_menu_event(menu::handle) } else { shell };
+    let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {
@@ -333,6 +381,18 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+
+    #[test]
+    fn mcp_handoff_window_navigation_stays_on_the_core() {
+        let origin = "http://127.0.0.1:12345";
+        let to = window_url(origin, "/connect/mcp#review-mcp=request-id").unwrap();
+        assert_eq!(to.path(), "/connect/mcp");
+        assert_eq!(to.fragment(), Some("review-mcp=request-id"));
+        for path in ["https://example.test", "//example.test/connect/mcp", r"/\example.test", "//user@127.0.0.1:12345"]
+        {
+            assert!(window_url(origin, path).is_none());
+        }
+    }
 
     /// A folder of a test's own in the temp folder, removed with everything in it when dropped.
     pub(crate) struct Scratch(PathBuf);

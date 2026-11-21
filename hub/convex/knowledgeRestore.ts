@@ -222,7 +222,7 @@ function docUrl(value: string): { id: string; suffix: string; atlas: boolean } |
   const path = /^(?:https?:\/\/[^/]+)?\/(?:w\/[^/]+\/(?:p\/[^/]+\/)?)?docs\/([^/?#]+)([?#].*)?$/.exec(value);
   return path ? { id: path[1], suffix: path[2] ?? '', atlas: false } : null;
 }
-function fileId(value: string): string | undefined {
+export function fileId(value: string): string | undefined {
   const atlas = /^atlas:\/\/file\/([^/?#]+)(?:[?#].*)?$/.exec(value);
   if (atlas) return atlas[1];
   try {

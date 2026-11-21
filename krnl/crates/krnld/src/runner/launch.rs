@@ -239,6 +239,8 @@ struct Entry {
     /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
     /// not read back from the session's log, so a full disk cannot keep it out of the report.
     ring: Arc<Mutex<String>>,
+    /// TS: entry.secrets, what a tail never carries: the run's token and the device key (KOB-401).
+    secrets: Vec<String>,
     state: Mutex<EntryState>,
 }
 
@@ -337,7 +339,9 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
         }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
         let guard = StdinFile(Some(path));
-        made(cfg, &name);
+        if let Ok(st) = file.metadata().await {
+            made(cfg, &name, &st);
+        }
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
         args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\""));
@@ -437,6 +441,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             started,
             owner: Arc::downgrade(&owner),
             ring,
+            secrets: claim.token.iter().cloned().chain([hub.cfg.key.clone()]).collect(),
             state: Mutex::new(EntryState {
                 last_tail: String::new(),
                 last_sent: now_ms(),
@@ -493,7 +498,7 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         if state.done {
             return;
         }
-        let tail = tail_of(&lock(&entry.ring));
+        let tail = tail_of(&lock(&entry.ring), &entry.secrets);
         let fresh = !tail.is_empty() && tail != state.last_tail;
         if !fresh && now_ms() - state.last_sent < owner.timing.beat.as_secs_f64() * 1000.0 {
             continue;
@@ -546,6 +551,48 @@ fn minutes_text(minutes: f64) -> String {
     }
 }
 
+// Names Node uses for child-process exits (src/api/utils.cc, signo_string).
+fn node_signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGURG => "SIGURG",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGVTALRM => "SIGVTALRM",
+        libc::SIGPROF => "SIGPROF",
+        libc::SIGWINCH => "SIGWINCH",
+        libc::SIGIO => "SIGIO",
+        libc::SIGSYS => "SIGSYS",
+        #[cfg(target_os = "linux")]
+        libc::SIGPWR => "SIGPWR",
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        libc::SIGSTKFLT => "SIGSTKFLT",
+        #[cfg(target_os = "macos")]
+        libc::SIGINFO => "SIGINFO",
+        _ => return None,
+    })
+}
+
 // TS: atlas-runner.mjs launch.end
 async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: Claim, cwd: PathBuf, stdin: StdinFile) {
     let tail_timer = tokio::spawn(tails(owner.clone(), hub.clone(), entry.clone()));
@@ -580,7 +627,10 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
     };
     drop(stdin);
     let code = exit.as_ref().and_then(|e| e.code).map(|c| c as i32);
-    let signal = exit.as_ref().and_then(|e| e.signal.as_deref()).unwrap_or("null");
+    let signal = exit
+        .as_ref()
+        .and_then(|e| e.signal_number.and_then(node_signal_name).or(e.signal.as_deref()))
+        .unwrap_or("null");
     let resumed = lock(&entry.session).resumed;
     let killed = lock(&entry.state).killed;
     let ring = lock(&entry.ring).clone();
@@ -638,7 +688,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
     if inside(scratch(&hub.cfg), &cwd) {
         touch_scratch(&hub.cfg, cwd).await;
     }
-    let tail = tail_of(&lock(&entry.ring));
+    let tail = tail_of(&lock(&entry.ring), &entry.secrets);
     let killed = lock(&entry.state).killed;
     let note = |text: &str| {
         if tail.is_empty() {

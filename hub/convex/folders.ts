@@ -14,12 +14,13 @@
  * The access rule itself is in lib/access.ts (`access`).
  */
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
+import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
 import {
-  access,
+  access, activeDeletion,
   audienceChanges,
   audienceOf,
   currentMembers,
@@ -245,6 +246,20 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
     for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
     if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
   }
+  return await removeBatch(ctx, f, all);
+}
+
+export const removeRest = internalMutation({
+  args: { folderId: v.id('folders') },
+  returns: v.null(),
+  handler: async (ctx, { folderId }): Promise<null> => {
+    const f = await ctx.db.get('folders', folderId);
+    if (f) await removeBatch(ctx, f, await foldersOf(ctx, f.workspaceId));
+    return null;
+  },
+});
+
+async function removeBatch(ctx: MutationCtx, f: Doc<'folders'>, all: Map<Id<'folders'>, Doc<'folders'>>): Promise<{ moved: number }> {
   const up = f.parentId;
   let moved = 0;
   let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
@@ -258,19 +273,29 @@ export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderI
   const docs = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
   const boards = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
   const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-  if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
-    fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
+  let more = false;
+  for (const rows of [issues, channels, docs, boards, databases]) {
+    if (rows.length > FOLDER_CONTENTS) {
+      rows.pop();
+      more = true;
+    }
   }
-  for (const i of issues) {
-    await ctx.db.patch('issues', i._id, { folderId: up });
-    await touchIssue(ctx, i._id);
+  let waiting = false;
+  for (const [table, rows] of [
+    ['issues', issues], ['channels', channels], ['docs', docs], ['boards', boards], ['databases', databases],
+  ] as const) {
+    for (const row of rows) {
+      if (await activeDeletion(ctx, row._id)) {
+        waiting = true;
+        continue;
+      }
+      await ctx.db.patch(table, row._id, { folderId: up });
+      if (table === 'issues') await touchIssue(ctx, row._id as Id<'issues'>);
+      moved++;
+    }
   }
-  for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
-  for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
-  for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
-  for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
-  moved += issues.length + channels.length + docs.length + boards.length + databases.length;
-  await ctx.db.delete('folders', f._id);
+  if (more || waiting) await ctx.scheduler.runAfter(waiting ? 60_000 : 0, internal.folders.removeRest, { folderId: f._id });
+  else await ctx.db.delete('folders', f._id);
   return { moved };
 }
 
@@ -317,7 +342,7 @@ async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
 /** File a channel, issue, doc or board in a folder of its project, or with none take it out. */
 export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemKind, id: string, folderId: Id<'folders'> | undefined) {
   const item = await itemOf(ctx, kind, id);
-  if (!item || item.workspaceId !== me.workspaceId) fail('not_found', `No such ${kind}`);
+  if (!item || item.workspaceId !== me.workspaceId || await activeDeletion(ctx, item._id)) fail('not_found', `No such ${kind}`);
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
   if (kind === 'doc' && ((item as Doc<'docs'>).databaseRowId || (item as Doc<'docs'>).databaseTemplateId)) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');

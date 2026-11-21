@@ -79,3 +79,45 @@ test('the cron route runs the file sweep and the error digest, and refuses calle
     await sql.end();
   }
 });
+
+test('copying a readable attachment with missing bytes returns the same RPC error as the desktop', async () => {
+  vi.stubEnv('ATLAS_DEV_AS', 'test|missing-attachment-owner');
+  type Call = { kind: 'mutation' | 'query'; path: string; args: Record<string, unknown> };
+  const rpcCalls = async (calls: Call[]) => {
+    const waiting: Promise<unknown>[] = [];
+    const response = await handle(new Request('https://atlas.test/api/rpc', {
+      method: 'POST',
+      headers: { authorization: 'Bearer dev', 'content-type': 'application/json' },
+      body: JSON.stringify({ calls }),
+    }), { waitUntil: (promise) => { waiting.push(promise); } });
+    await Promise.all(waiting);
+    expect(response.status).toBe(200);
+    return await response.json() as unknown;
+  };
+  const rpc = async <T>(kind: Call['kind'], path: string, args: Call['args'] = {}) =>
+    (await rpcCalls([{ kind, path, args }]) as { results: T[] }).results[0];
+  const sql = postgres(DB, { max: 1 });
+  try {
+    await rpc('mutation', 'users:ensure');
+    const { value: workspaceId } = await rpc<{ value: string }>('mutation', 'workspaces:create', { name: 'Missing bytes' });
+    const { value: { me } } = await rpc<{ value: { me: { _id: string } } }>('query', 'workspaces:get', { workspaceId });
+    const { value: sourceId } = await rpc<{ value: string }>('mutation', 'docs:create', { workspaceId, title: 'Source' });
+    const { value: docId } = await rpc<{ value: string }>('mutation', 'docs:create', { workspaceId, title: 'Destination' });
+    const link = await fileStorageFor(sql, SCHEMA, 'handler-r2-test-secret').uploadUrl({ target: sourceId, owner: me._id, workspace: workspaceId });
+    const upload = await handle(new Request(link, { method: 'POST', body: 'image' }));
+    expect(upload.status).toBe(200);
+    const { storageId } = (await upload.json()) as { storageId: string };
+    expect(await rpc('mutation', 'filesAccess:attach', { docId: sourceId, storageId, name: 'Image' })).toMatchObject({ status: 'success' });
+    const [row] = await sql.unsafe(`select doc->>'key' as key from ${SCHEMA}.documents where id = $1`, [storageId]);
+    expect(fake.objects.delete(String(row.key))).toBe(true);
+    const errorData = { code: 'not_found', message: 'That file is no longer stored' };
+    const error = { status: 'error', errorMessage: JSON.stringify(errorData), errorData };
+    expect(await rpcCalls([
+      { kind: 'mutation', path: 'filesAccess:copy', args: { docId, storageId } },
+      { kind: 'mutation', path: 'filesAccess:copyBatch', args: { docId, storageIds: [storageId] } },
+    ])).toEqual({ results: [error, error], receipts: true });
+  } finally {
+    vi.unstubAllEnvs();
+    await sql.end();
+  }
+});

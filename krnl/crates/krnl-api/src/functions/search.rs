@@ -5,7 +5,7 @@
 //!
 //! Board names are still missing from command-menu search (KOB-500, TS: search.ts:79), and kept database rows
 //! appear after move-in puts them in the searched table. Template pages are placed by their database through
-//! `Access::list_place` (TS: lib/access.ts:570-575).
+//! `Access::list_place` (TS: lib/access.ts:580-585).
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.
@@ -253,6 +253,8 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(before.zip(rows).zip(after).map(|((mut all, rows), after)| {
         all.extend(rows);
         all.extend(after);
+        // TS: hub/convex/search.ts:125
+        all.sort_by_key(|hit| js_trim(hit["title"].as_str().unwrap_or_default()).to_lowercase() != lower);
         Value::from(all)
     }))
 }

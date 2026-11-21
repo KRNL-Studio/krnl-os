@@ -144,8 +144,10 @@ impl World {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
         let call = Call { token_hash, agent, action, args: &args, session_id: None };
-        let ran = self.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)));
-        ran.unwrap()
+        self.app
+            .store
+            .write(|w| handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner).map_err(anyhow::Error::from))
+            .map_err(crate::rpc::app_error)
     }
 
     pub(crate) fn ok(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Value {
@@ -253,6 +255,16 @@ fn an_agent_key_creates_its_member_and_revocation_stops_later_calls() {
     // keys.ts `revoke`.
     w.patch(Table::ApiKeys, &id, json!({ "revoked": true }));
     assert!(message(w.call(&key, "codex@test", "checkin", json!({})).unwrap_err()).contains("not valid"));
+}
+
+#[test]
+fn a_refused_first_agent_call_rolls_back_its_member() {
+    let w = World::new("first-call-rollback");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let error = w.call(&key, "codex@test", "issue", json!({})).unwrap_err();
+    assert!(message(error).contains("Pass the issue key or id"));
+    assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!("codex@test"))]).is_none());
 }
 
 // TS: agentApi.test.ts:35. Priya's workspace is put in the store as workspaces.create makes it, with a
@@ -559,7 +571,7 @@ fn a_first_read_under_a_new_name_makes_the_member_then_reads() {
 }
 
 #[test]
-fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
+fn invalid_keys_and_unknown_actions_answer_with_their_status() {
     let w = World::new("errors");
     let s = w.studio("Atlas");
     let (_, key) = w.key(&s, "Test device");
@@ -573,13 +585,15 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert_eq!((code.as_str(), status), ("bad_request", 400));
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
-    // An action not ported yet says so, while there is one: the ports take them one by one.
-    if let Some(unported) = ACTIONS.into_iter().find(|a| action_of(a).is_none()) {
-        let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", unported, json!({})) else {
-            panic!()
-        };
-        let said = format!("agentApi:{unported} is not in the desktop app yet");
-        assert_eq!((code.as_str(), status, message.as_str()), ("unported", 501, said.as_str()));
+}
+
+#[test]
+fn every_registered_agent_action_is_implemented() {
+    for action in ACTIONS {
+        assert!(
+            matches!(action_of(action), Some(Action::Read(_) | Action::ReadThatWrites(_, _) | Action::Write(_))),
+            "{action} has no implementation"
+        );
     }
 }
 

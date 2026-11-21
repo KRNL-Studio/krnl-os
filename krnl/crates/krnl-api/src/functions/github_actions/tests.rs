@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use crate::access::DECIDE_IN_A_RUN;
 use crate::functions::agent_api::shapes::iso;
 use crate::functions::agent_api::tests::{message, sha256};
+use crate::functions::agent_dispatch::tests::{agent_tool, AgentRoute};
 use crate::functions::agent_dispatch::Reply;
 use crate::functions::github::tests::{AS, G, INSTALLATION};
 use crate::functions::now_ms;
@@ -142,7 +143,7 @@ fn picking_repositories_and_importing_their_open_issues() {
     );
 }
 
-// TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1446.
+// TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1471.
 #[test]
 fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
     let g = G::new("github-split-import");
@@ -184,7 +185,7 @@ fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {
     }
 }
 
-// TS: hub/convex/github.ts:797-805 and hub/server/engine/runtime.ts:1446.
+// TS: hub/convex/github.ts:797-805 and hub/server/engine/runtime.ts:1471.
 #[test]
 fn an_issue_label_cut_through_an_emoji_rolls_back_only_its_import_page() {
     let g = G::new("github-split-import-label");
@@ -295,8 +296,8 @@ fn github_failing_while_reading_what_merged_still_connects_the_repository() {
 
 // TS: hub/convex/github.ts:254-326 and :728-773: with the App not set up here (D1), each says so before anything
 // else, and asks GitHub nothing.
-#[test]
-fn with_the_app_not_set_up_here_each_says_so_and_asks_github_nothing() {
+#[tokio::test]
+async fn with_the_app_not_set_up_here_each_says_so_and_asks_github_nothing() {
     let g = G::new("github-not-set-up");
     let connected = g.connect(&g.project, true);
     let routes = github(&g, vec![("GET /installation/repositories", json!({ "repositories": [repo()] }))]);
@@ -316,14 +317,27 @@ fn with_the_app_not_set_up_here_each_says_so_and_asks_github_nothing() {
         ("github_link", json!({ "project": "Atlas", "repo": "krnl/site" })),
         ("github_import_issues", json!({ "project": "Atlas", "repo": "krnl/atlas" })),
     ] {
-        assert_eq!(g.tool(&g.hash, action, a).unwrap_err(), NOT_SET_UP, "{action}");
+        let key = g.w.raw_key("MacBook");
+        let (status, reply) = agent_tool(&g.w.app, &key, AS, action, a.clone()).await;
+        assert_eq!(
+            (status, reply["error"].clone()),
+            (400, json!({ "code": "bad_request", "message": NOT_SET_UP })),
+            "{action}"
+        );
+        assert_eq!(AgentRoute::Mcp.call(&g.w.app, &key, AS, action, a).await.unwrap_err(), NOT_SET_UP, "{action}");
     }
     assert_eq!(routes.keys(), Vec::<String>::new());
 }
 
 // TS: hub/convex/github.test.ts:854-909
-#[test]
-fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_what_merged_before() {
+#[tokio::test]
+async fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_what_merged_before() {
+    for route in [AgentRoute::Http, AgentRoute::Mcp] {
+        github_agent_connects_and_imports(route).await;
+    }
+}
+
+async fn github_agent_connects_and_imports(route: AgentRoute) {
     let g = G::new("github-agent-connects");
     g.installed();
     set_up(&g);
@@ -348,23 +362,24 @@ fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_wha
             ),
         ],
     );
-    g.agent("checkin", json!({}));
-    let call = |action: &str, a: Value| g.tool(&g.hash, action, a);
+    let key = g.w.raw_key("MacBook");
+    route.call(&g.w.app, &key, AS, "checkin", json!({})).await.unwrap();
+    let call = |action: &'static str, args| route.call(&g.w.app, &key, AS, action, args);
 
     assert_eq!(
-        call("github_repos", json!({ "project": "Atlas" })).unwrap(),
+        call("github_repos", json!({ "project": "Atlas" })).await.unwrap(),
         json!([
             { "repo": "krnl/atlas", "account": "krnl", "private": true, "connected": false },
             { "repo": "krnl/site", "account": "krnl", "private": false, "connected": false },
         ])
     );
-    let nowhere = call("github_link", json!({ "project": "Atlas", "repo": "krnl/nowhere" })).unwrap_err();
+    let nowhere = call("github_link", json!({ "project": "Atlas", "repo": "krnl/nowhere" })).await.unwrap_err();
     assert!(nowhere.contains("cannot reach krnl/nowhere"), "{nowhere}");
     assert_eq!(
-        call("github_link", json!({ "project": "Atlas", "repo": "KRNL/Atlas" })).unwrap(),
+        call("github_link", json!({ "project": "Atlas", "repo": "KRNL/Atlas" })).await.unwrap(),
         json!({ "repo": "krnl/atlas", "connected": true })
     );
-    let status = call("github_status", json!({ "project": "ATL" })).unwrap();
+    let status = call("github_status", json!({ "project": "ATL" })).await.unwrap();
     assert_eq!(
         (&status["canManage"], &status["repos"][0]["repo"], &status["repos"][0]["automation"]),
         (&json!(true), &json!("krnl/atlas"), &json!(true))
@@ -372,7 +387,7 @@ fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_wha
     assert_eq!(status["accounts"], json!([{ "account": "krnl", "type": "Organization", "suspended": false }]));
 
     // What merged before connecting comes back as a proposal, and accepting it moves the issue as the merge would have.
-    let proposals = call("github_proposals", json!({ "project": "Atlas" })).unwrap()["proposals"].clone();
+    let proposals = call("github_proposals", json!({ "project": "Atlas" })).await.unwrap()["proposals"].clone();
     let first = &proposals[0];
     assert_eq!(
         (&first["pull"], &first["issue"], &first["accepting"]),
@@ -381,27 +396,30 @@ fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_wha
     let both = call(
         "github_proposals_decide",
         json!({ "project": "Atlas", "accept": [first["id"]], "dismiss": [first["id"]] }),
-    );
+    )
+    .await;
     assert!(both.unwrap_err().contains("accepted and dismissed at once"));
     assert_eq!(
-        call("github_proposals_decide", json!({ "project": "Atlas", "accept": [first["id"]] })).unwrap(),
+        call("github_proposals_decide", json!({ "project": "Atlas", "accept": [first["id"]] })).await.unwrap(),
         json!({ "accepted": 1, "dismissed": 0 })
     );
     assert_eq!(g.status(&g.one), "done");
 
     assert_eq!(
-        call("github_import_issues", json!({ "project": "Atlas", "repo": "krnl/atlas" })).unwrap(),
+        call("github_import_issues", json!({ "project": "Atlas", "repo": "krnl/atlas" })).await.unwrap(),
         json!({ "created": 1, "skipped": 0, "more": false })
     );
-    let site = call("github_import_issues", json!({ "project": "Atlas", "repo": "krnl/site" })).unwrap_err();
+    let site = call("github_import_issues", json!({ "project": "Atlas", "repo": "krnl/site" })).await.unwrap_err();
     assert!(site.contains("krnl/site is not connected to this project. Connected: krnl/atlas"), "{site}");
 
     assert_eq!(
-        call("github_automation", json!({ "project": "Atlas", "repo": "krnl/atlas", "automation": false })).unwrap(),
+        call("github_automation", json!({ "project": "Atlas", "repo": "krnl/atlas", "automation": false }))
+            .await
+            .unwrap(),
         json!({ "repo": "krnl/atlas", "automation": false })
     );
     assert_eq!(
-        call("github_no_repository", json!({ "project": "Atlas", "no_repository": true })).unwrap(),
+        call("github_no_repository", json!({ "project": "Atlas", "no_repository": true })).await.unwrap(),
         json!({ "project": "Atlas", "noRepository": true })
     );
     let page = g.w.ui("github:forProject", json!({ "projectId": g.project }));
@@ -410,7 +428,7 @@ fn an_agent_connects_a_repository_by_its_name_imports_its_issues_and_settles_wha
         (&json!(true), &json!("krnl/atlas"), &json!(false))
     );
     assert_eq!(
-        call("github_unlink", json!({ "project": "Atlas", "repo": "krnl/atlas" })).unwrap(),
+        call("github_unlink", json!({ "project": "Atlas", "repo": "krnl/atlas" })).await.unwrap(),
         json!({ "ok": true, "repo": "krnl/atlas", "connected": false })
     );
     assert_eq!(g.w.ui("github:forProject", json!({ "projectId": g.project }))["repos"], json!([]));

@@ -146,7 +146,9 @@ test('template attachments are privately copied and survive template removal', a
           blocksNode([
             { type: 'image', props: { url: `atlas://file/${storageId}` } },
             // A download link names the file too, and is copied to the copy's file (KOB-406).
-            { type: 'image', props: { url: `https://atlas.test/api/storage/template-image?storageId=${storageId}` } },
+            { type: 'image', props: { url: `https://atlas.test/api/storage/template-image?storageId=${storageId}&token=old-token` } },
+            { type: 'image', props: { url: `https://example.com/image?storageId=${storageId}` } },
+            { type: 'paragraph', content: `Literal storageId=${storageId}` },
           ]).toJSON(),
         ),
         baseVersion: live.version,
@@ -206,8 +208,12 @@ test('template attachments are privately copied and survive template removal', a
       ).page,
     ).toMatchObject([{ propertyId: '__created', kind: 'created' }]);
     const copiedPage = await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, pageId)).doc));
-    expect(copiedPage).toContain(`atlas://file/${attachment!.storageId}`);
-    expect(copiedPage).toContain(`storageId=${attachment!.storageId}`);
+    expect(copiedPage.split(`atlas://file/${attachment!.storageId}`)).toHaveLength(3);
+    expect(copiedPage).not.toContain('/api/storage/template-image');
+    expect(copiedPage).not.toContain('old-token');
+    // Other text that names the source's file names the copy: the page shows only files it holds (KOB-406).
+    expect(copiedPage).toContain(`https://example.com/image?storageId=${attachment!.storageId}`);
+    expect(copiedPage).toContain(`Literal storageId=${attachment!.storageId}`);
     expect(copiedPage).not.toContain(sourceMedia!.storageId);
     await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: id });
     expect(await owner.query(api.docs.get, { docId: pageId })).toBeTruthy();

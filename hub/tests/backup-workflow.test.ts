@@ -38,6 +38,17 @@ beforeAll(() => {
     chmodSync(join(dir, 'bin', name), 0o755);
   };
   stand('gh', GH_STAND_IN);
+  // The workflow runs on Ubuntu. Use the equivalent system commands when its scripts run on macOS.
+  if (process.platform === 'darwin') {
+    stand('stat', `if [ "$1 $2" = '-c %s' ]; then exec /usr/bin/stat -f %z "$3"; fi
+exec /usr/bin/stat "$@"`);
+    stand('date', `case "$1 $2" in
+  '-u -d')
+    if [ "$3" = '30 days ago' ]; then exec /bin/date -u -v-30d "$4"; fi
+    exec /bin/date -u -j -f '%Y-%m-%d %H:%M:%S' "$3 00:00:00" "$4" ;;
+  *) exec /bin/date "$@" ;;
+esac`);
+  }
   // Notes the call, and answers like the Postgres tools in the image would. Docker passes a container's output
   // on in pieces as they come, so a listing can arrive in two parts (catalogue, then catalogue.later).
   stand(

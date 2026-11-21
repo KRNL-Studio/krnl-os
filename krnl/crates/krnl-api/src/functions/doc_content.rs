@@ -274,12 +274,10 @@ fn insert(
         None => (YDoc::new(client_id()), Mapping::default(), 0),
     };
     let update = ydoc.write(doc, &mut mapping);
-    // review-330 finding 1: y-prosemirror's encoding keeps no marks on nodes other than text and
-    // leaves out attributes set to null (KOB-365). Stored anyway, the page would read back changed,
-    // and an editor that replays the accepted steps would hold a page the store does not. Until the
-    // encoding keeps them, such content is refused and nothing is written.
+    // For example, a mark on the document root passes check_document, but the root is a Yjs
+    // fragment. Refuse a write if the stored page would differ from the accepted document.
     if !reads_back(&ydoc, doc) {
-        krnl_core::unported!("storing marks on inline nodes or null attributes (KOB-365)");
+        krnl_core::unported!("storing document content that does not round-trip through Yjs");
     }
     let update = base64::engine::general_purpose::STANDARD.encode(update);
     let mut row = fields(json!({ "docId": doc_id, "workspaceId": workspace_id, "update": update, "steps": steps }));
@@ -291,8 +289,7 @@ fn insert(
     Ok(version + steps)
 }
 
-/// Whether `doc` reads back unchanged once stored as Yjs data (y-prosemirror's encoding keeps no
-/// marks on nodes other than text, and leaves out attributes set to null).
+/// Whether `doc` reads back unchanged once stored as Yjs data.
 pub(crate) fn round_trips(doc: &Node) -> bool {
     let ydoc = YDoc::new(client_id());
     let mut mapping = Mapping::default();
@@ -306,5 +303,35 @@ fn reads_back(ydoc: &YDoc, doc: &Node) -> bool {
     match check_document(ydoc.read().doc) {
         Ok(read) => read.to_json_string() == doc.to_json_string(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krnl_docs::document::parse_document;
+
+    use super::*;
+    use crate::functions::world::World;
+
+    #[test]
+    fn a_write_that_would_lose_a_root_mark_is_refused() {
+        let w = World::new("doc-content-marked-root");
+        let page = w.put(
+            Table::Docs,
+            json!({ "workspaceId": w.ws, "title": "Page", "markdown": "", "archived": false,
+                    "createdBy": w.me, "updatedBy": w.me, "updatedAt": 0 }),
+        );
+        let doc = parse_document(
+            &json!({ "type": "doc", "marks": [{ "type": "bold" }], "content": [{
+                "type": "blockGroup", "content": [{ "type": "blockContainer", "attrs": { "id": "block" },
+                    "content": [{ "type": "paragraph" }] }]
+            }] })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!round_trips(&doc));
+        let result = w.app.store.write(|t| Ok(write_content(t, &page, &w.ws, None, &doc, 1)?));
+        assert!(matches!(result.unwrap_err().downcast_ref::<AppError>(), Some(AppError::Unported(_))));
+        assert!(w.app.store.read(|r| Ok(live_content(r, &page)?.is_none())).unwrap());
     }
 }

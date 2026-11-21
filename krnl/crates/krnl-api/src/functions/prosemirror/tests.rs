@@ -369,11 +369,9 @@ fn old_steps_go_only_once_newer_typing_settles() {
     assert_eq!(typed["clientIds"], json!(["editor"]));
 }
 
-// review-330 finding 1 (KOB-365): content the Yjs encoding would change is refused, not stored
-// changed, so an editor replaying its accepted steps never holds a page the store does not.
 #[test]
-fn typing_that_the_yjs_encoding_would_change_is_refused_and_stores_nothing() {
-    let (w, id) = typing("typing-lossy");
+fn typing_a_bold_mention_stores_and_reads_back_its_mark() {
+    let (w, id) = typing("typing-bold-mention");
     let (_, version) = live(&w, &w.owner, &id);
     let mention =
         json!({ "type": "mention", "attrs": { "memberId": w.me, "name": "Rohit" }, "marks": [{ "type": "bold" }] });
@@ -381,11 +379,10 @@ fn typing_that_the_yjs_encoding_would_change_is_refused_and_stores_nothing() {
                         "content": [{ "type": "paragraph", "content": [mention] }] });
     let step = json!({ "stepType": "replace", "from": 1, "to": 1, "slice": { "content": [block] } }).to_string();
     let a = json!({ "id": id, "version": version, "clientId": "editor", "steps": [step] });
-    let refused = w.call(&w.owner, "prosemirror:submitSteps", a).unwrap_err();
-    assert!(matches!(refused, AppError::Unported(_)), "{refused}");
-    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(version));
-    let edits = w.app.store.read(|r| r.count(Table::DocEdits, &[("docId", json!(id))])).unwrap();
-    assert_eq!(edits, 0);
+    assert_eq!(w.ok(&w.owner, "prosemirror:submitSteps", a), synced());
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(version + 1));
+    let stored = w.app.store.read(|r| Ok(doc_content::live_content(r, &id)?.unwrap())).unwrap();
+    assert_eq!(stored.doc.child(0).child(0).child(0).child(0).to_json(), mention);
 }
 
 // TS: documentEditing.test.ts:502

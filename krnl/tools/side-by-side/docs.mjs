@@ -106,6 +106,15 @@ function writing() {
     q('docs:revision', (s) => ({ docId: s.docsPage, revision: s.docsVersion.revision })),
     restore((s) => ({ revision: 999999, expectedRevision: s.docsVersion.revision })),
     restore((s) => ({ revision: s.docsCreatedRevision })),
+    // JSON-encoded bodies retain fresh NUL text. Hosted storage cleans decoded history fields.
+    write((s) => ({
+      blocks: [{ id: 'docs-fresh-encoded', type: 'paragraph', content: text('Fresh\0body literal\\u0000') }],
+      expectedRevision: s.docsVersion.revision,
+    }), 'docsVersion'),
+    q('docs:revision', (s) => ({ docId: s.docsPage, revision: s.docsVersion.revision })),
+    history(),
+    restore((s) => ({ revision: s.docsVersion.revision, expectedRevision: s.docsVersion.revision }), 'docsVersion'),
+    get('docsPage'),
   ];
 }
 

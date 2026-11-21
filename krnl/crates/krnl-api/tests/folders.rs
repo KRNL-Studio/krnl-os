@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use krnl_api::functions::{find, Run};
+use krnl_api::functions::{find, job, Job, Run};
 use krnl_api::rpc::{Ctx, Identity};
 use krnl_api::App;
 use krnl_core::{AppError, Table};
@@ -547,6 +547,92 @@ fn deleting_a_folder_moves_what_is_in_it_up_to_its_parent() {
     assert_eq!(w.issue(o, &issue)["issue"].get("folderId"), None);
     assert_eq!(w.issue_titles(o, &w.res), ["Ads"]);
     assert_eq!(w.folder_names(o), ["Q4"]);
+}
+
+// TS: hub/convex/folders.test.ts:271
+#[test]
+fn deleting_a_large_folder_moves_archived_pages_in_batches() {
+    let w = world("delete-large");
+    let parent = w.make(&w.priya, &w.res, None, "Parent");
+    let folder = w.make(&w.priya, &w.res, Some(&parent), "Large");
+    let pages =
+        w.l.app
+            .store
+            .write(|tx| {
+                (0..1001)
+                    .map(|i| {
+                        tx.insert(Table::Docs, doc(json!({
+            "workspaceId": w.ws, "projectId": w.res, "folderId": folder, "title": format!("Page {i}"),
+            "markdown": "", "createdBy": w.priya_id, "updatedBy": w.priya_id, "updatedAt": now(), "archived": true,
+        })))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+            .unwrap();
+    let args = json!({ "folderId": folder });
+    assert_eq!(w.l.m(&w.priya, "folders:remove", args.clone()), json!({ "moved": 500 }));
+    assert_eq!(w.l.row(Table::Folders, &folder)["parentId"], parent);
+    let child = w.make(&w.priya, &w.res, Some(&folder), "Late child");
+    let Some(Job::Mutation(rest)) = job("folders:removeRest") else { panic!("missing continuation") };
+    let step = || {
+        w.l.app
+            .store
+            .write(|tx| {
+                let scheduled = tx.first(Table::ScheduledFunctions, &[("name", json!("folders:removeRest"))])?.unwrap();
+                tx.delete(Table::ScheduledFunctions, scheduled["_id"].as_str().unwrap())?;
+                assert_eq!(scheduled["args"][0], args);
+                Ok(rest(&w.l.app, tx, scheduled["args"][0].clone())?)
+            })
+            .unwrap()
+    };
+    step();
+    assert_eq!(w.l.row(Table::Folders, &folder)["parentId"], parent);
+    assert_eq!(w.l.row(Table::Folders, &child)["parentId"], parent);
+    step();
+    w.l.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Folders, &folder)?.is_none());
+            for page in &pages {
+                assert_eq!(r.get(Table::Docs, page)?.unwrap()["folderId"], parent);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn deleting_folders_moves_rows_an_import_kept_aside() {
+    let w = world("delete-kept");
+    let parent = w.make(&w.priya, &w.res, None, "Parent");
+    let folder = w.make(&w.priya, &w.res, Some(&parent), "Child");
+    let kept = krnl_core::new_id(Table::Databases);
+    w.l.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, workspaceId, doc) values (?1, 'databases', 1, ?2, ?3)",
+                (&kept, &w.ws, json!({ "folderId": folder }).to_string()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let folder_of_kept = || {
+        w.l.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select json_extract(doc, '$.folderId') from importedRows where id = ?1",
+                    [&kept],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    w.l.m(&w.priya, "folders:remove", json!({ "folderId": folder }));
+    assert_eq!(folder_of_kept(), Some(parent.clone()));
+    w.l.m(&w.priya, "folders:remove", json!({ "folderId": parent }));
+    assert_eq!(folder_of_kept(), None);
 }
 
 #[test]

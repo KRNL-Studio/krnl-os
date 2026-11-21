@@ -74,20 +74,14 @@ struct Pending {
 }
 
 // TS: hub/convex/agentApi.ts:726 (liveBoard): the board as it stands, its snapshot plus every op
-// since, replayed exactly as the canvas replays them. TS takes the oldest 2,001 past the snapshot;
-// this store cannot bound _creationTime, so it walks back from the newest and stops at the snapshot,
-// which reads the same ops when there are 2,000 or fewer and refuses the same boards when there are more.
+// since, replayed exactly as the canvas replays them.
 fn live_board(r: &Read, b: &Doc) -> AppResult<(Node, Pending)> {
     let snapshot_at = b.get("snapshotAt").and_then(Value::as_f64).unwrap_or(0.0);
-    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", id(b));
-    let later = r
-        .walk(&range, Order::Desc, None)?
-        .take_while(|o| o.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0) > snapshot_at);
-    let mut later = crate::access::take(later, MAX_PENDING_OPS + 1, |_| true);
+    let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", id(b)).gt("_creationTime", snapshot_at);
+    let later = crate::access::take(r.walk(&range, Order::Asc, None)?, MAX_PENDING_OPS + 1, |_| true);
     if later.len() > MAX_PENDING_OPS {
         return Err(bad("This board has too many unsaved changes; open it in KRNL OS to save it"));
     }
-    later.reverse();
     let operations: Vec<String> = later.iter().map(|o| str_of(o, "op").to_owned()).collect();
     let chars = operations.iter().map(|o| js_len(o)).sum();
     Ok((replay_board(str_of(b, "board"), &operations)?, Pending { ops: later.len(), chars }))
@@ -315,6 +309,7 @@ pub(super) fn board_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifie
     let place = Place {
         project_id: project.as_ref().map(|p| id(p).to_owned()),
         folder_id: folder.as_ref().map(|f| id(f).to_owned()),
+        ..Place::default()
     };
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
     let name = need_max(a, "name", 120)?;
@@ -669,7 +664,7 @@ pub(super) fn board_comment_delete(
     Ok(plain(json!({ "ok": true })))
 }
 
-// TS: hub/convex/agentApi.ts:3037 (board_update)
+// TS: hub/convex/agentApi.ts:3038 (board_update)
 pub(super) fn board_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let archived = bool(a, "archived")?;
     // Read here too, as board_for reads it: a restore by id never reaches board_for.

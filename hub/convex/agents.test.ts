@@ -307,6 +307,18 @@ test('a claim sent again with its nonce wins again with new secrets; another non
   expect(released!.heldOn).toBeUndefined();
 });
 
+// KOB-384: the nonce stands for a lost answer. A runner that has reported on the run had its answer.
+test('a claim sent again with its nonce after the runner has reported wins nothing and changes no secret', async () => {
+  const { t, as, scout, priya } = await movable();
+  const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  const first = await claim(as, runId, 'nonce-started');
+  await as('claude-code@macbook', 'run_update', { id: runId, tail: 'working' });
+  expect(await claim(as, runId, 'nonce-started')).toEqual({ won: false, status: 'running' });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({
+    status: 'running', tokenHash: await sha256(first.token), releaseHash: await sha256(first.release),
+  });
+});
+
 test('a claim with no nonce, from a runner from before nonces, is won once as before', async () => {
   const { t, owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});

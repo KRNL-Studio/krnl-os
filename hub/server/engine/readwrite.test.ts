@@ -17,6 +17,7 @@ import {
   cleanupWriteReceipts,
   configure,
   copyStoredFile,
+  databaseRowsFor,
   newRoot,
   pathOf,
   purgeJobs,
@@ -27,6 +28,7 @@ import {
   runInlineMutation,
   runMutation,
   runQuery,
+  runStorageMutation,
   type Identity,
 } from './runtime';
 import { ddl } from './sql';
@@ -143,6 +145,24 @@ test('a mutation that calls another mutation commits too', async () => {
     ctx.runMutation(api.projects.create, { workspaceId, name: 'Inner' }),
   );
   expect(await other.unsafe(`select 1 from ${schema}.documents where id = $1`, [project])).toHaveLength(1);
+});
+
+test('database row IDs are looked up in creation order with ties broken by ID', async () => {
+  const databaseId = 'row-lookup-test';
+  await other.unsafe(
+    `insert into ${schema}.documents (id, tbl, creation_time, doc) values
+      ('lookup_a', 'databaseRows', 2, $1::text::jsonb),
+      ('lookup_c', 'databaseRows', 1, $1::text::jsonb),
+      ('lookup_b', 'databaseRows', 1, $1::text::jsonb)`,
+    [JSON.stringify({ databaseId, archived: false })],
+  );
+  const ids = await runStorageMutation(newRoot(null), async (_ctx, tx) => {
+    // With a sequential scan the old lookup returns physical insertion order.
+    await tx.unsafe('set local enable_indexscan = off; set local enable_bitmapscan = off');
+    const rows = await databaseRowsFor(databaseId, [], { rowIds: ['lookup_c', 'lookup_a', 'lookup_b'] });
+    return rows.map((row) => row._id);
+  });
+  expect(ids).toEqual(['lookup_b', 'lookup_c', 'lookup_a']);
 });
 
 test('work scheduled from an action is stored, claimed and run', async () => {
@@ -298,4 +318,83 @@ test('an upload to R2 notes its bytes, then stores them, on a pool that defaults
     await pool.end();
     await fake.close();
   }
+});
+
+test.each(['checking', 'writing'] as const)('recovering an interrupted import while %s ends the import and retains its batch', async (status) => {
+  const own = newRoot(rohit);
+  const databaseId = await runMutation(own, pathOf(api.databases.create), {
+    workspaceId, name: 'Interrupted import', properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  const batchId = 'interrupted-import';
+  const importId = await runMutation(own, pathOf(api.databaseImports.start), {
+    databaseId, batchId, total: 2, columns: ['title'], newProperties: [],
+  });
+  for (const [offset, title] of ['First row', 'Second row'].entries())
+    await runMutation(own, pathOf(api.databaseImports.addChunk), { importId, offset, records: [[title]] });
+  await runInlineMutation(own, (ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  if (status === 'writing')
+    for (let i = 0; i < 3; i++)
+      await runMutation(newRoot(null), pathOf(internal.databaseImports.process), { importId });
+  const interrupted = {
+    name: 'databaseImports:work', component: '', args: [{ importId }],
+    scheduledTime: Date.now() - 5000, state: { kind: 'inProgress', leaseUntil: Date.now() - 1000 },
+  };
+  const id = `job_${randomUUID().replaceAll('-', '')}`;
+  await other.unsafe(
+    `insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, '_scheduled_functions', $2, $3::text::jsonb)`,
+    [id, Date.now(), JSON.stringify(interrupted)],
+  );
+  expect(await recoverJobs()).toBe(1);
+  const [job] = await other.unsafe(`select doc->'state'->>'kind' as status from ${schema}.documents where id = $1`, [id]);
+  expect(job.status).toBe('failed');
+  const added = status === 'writing' ? 1 : 0;
+  const importJob = await runQuery(own, pathOf(api.databaseImports.latest), { databaseId });
+  expect(importJob).toMatchObject({
+    status: 'failed', batchId, added,
+    message: status === 'writing'
+      ? 'The import stopped before it finished. 1 rows were already added; Undo removes them.'
+      : 'The import stopped before it finished.',
+  });
+  expect((await other.unsafe(`select 1 from ${schema}.documents where tbl = 'databaseImportChunks' and doc->>'importId' = $1`, [importId]))).toHaveLength(0);
+  if (added)
+    expect(await runMutation(own, pathOf(api.databases.undo), { databaseId, batchId, undoId: 'undo-interrupted' }))
+      .toMatchObject({ restored: 1, conflicts: 0 });
+});
+
+test.each([false, true])('recovery leaves the import and chunks with its successor after a committed handoff (tracked: %s)', async (tracked) => {
+  const own = newRoot(rohit);
+  const databaseId = await runMutation(own, pathOf(api.databases.create), {
+    workspaceId, name: 'Import handoff', properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  const importId = await runMutation(own, pathOf(api.databaseImports.start), {
+    databaseId, batchId: 'handoff', total: 2, columns: ['title'], newProperties: [],
+  });
+  for (const [offset, title] of ['First row', 'Second row'].entries())
+    await runMutation(own, pathOf(api.databaseImports.addChunk), { importId, offset, records: [[title]] });
+  await runInlineMutation(own, (ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  for (let i = 0; i < 3; i++)
+    await runMutation(newRoot(null), pathOf(internal.databaseImports.process), { importId });
+  const { newId } = await import('./ids');
+  const predecessor = newId(20002);
+  const successor = newId(20002);
+  const time = Date.now();
+  for (const [id, created, state] of [
+    [predecessor, time - 5_000, { kind: 'inProgress', leaseUntil: time - 1_000 }],
+    [successor, time, { kind: 'pending' }],
+  ] as const) {
+    const doc = { name: 'databaseImports:work', component: '', args: [{ importId }], scheduledTime: created, state };
+    await other.unsafe(
+      `insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, '_scheduled_functions', $2, $3::text::jsonb)`,
+      [id, created, JSON.stringify(doc)],
+    );
+  }
+  if (tracked) await other.unsafe(`update ${schema}.documents set doc = doc || jsonb_build_object('workerId', $2::text) where id = $1`,
+    [importId, successor]);
+  expect(await recoverJobs()).toBe(1);
+  expect(await runQuery(own, pathOf(api.databaseImports.get), { importId })).toMatchObject({ status: 'writing', added: 1 });
+  const old = newRoot(null);
+  old.scheduledFunctionId = predecessor;
+  expect(await runMutation(old, pathOf(internal.databaseImports.process), { importId })).toEqual({ finished: true });
+  expect(await runDueJobs()).toBeGreaterThan(0);
+  expect(await runQuery(own, pathOf(api.databaseImports.get), { importId })).toMatchObject({ status: 'done', added: 2 });
 });

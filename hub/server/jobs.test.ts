@@ -23,7 +23,7 @@ async function world() {
 }
 
 test('a job whose instance died mid-run is run again, or failed if it is an action, and a live one is left alone', async () => {
-  const { job, stateOf } = await world();
+  const { t, job, stateOf } = await world();
   const expired = { kind: 'inProgress', leaseUntil: Date.now() - 1000 };
   const mutation = await job('history:clearBatch', expired);
   const action = await job('docsNode:prepareDocument', expired);
@@ -31,7 +31,7 @@ test('a job whose instance died mid-run is run again, or failed if it is an acti
   const live = await job('history:clearBatch', { kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
   const hopeless = await job('history:clearBatch', expired, { interrupted: 2 });
 
-  await runDueJobs();
+  await t.withEngine(() => runDueJobs());
   expect((await stateOf(mutation)).state.kind).toBe('success');
   expect((await stateOf(legacy)).state.kind).toBe('success');
   expect((await stateOf(action)).state).toMatchObject({ kind: 'failed', error: expect.stringContaining('Interrupted') });
@@ -60,7 +60,7 @@ test('the sweep reads due jobs through an index, and purges finished jobs past t
   const legacy = await job('history:clearBatch', { kind: 'failed', error: 'x' }, { scheduledTime: old });
   const recent = await job('history:clearBatch', { kind: 'success' }, { completedTime: Date.now() });
   const pending = await job('history:clearBatch', { kind: 'pending' }, { scheduledTime: Date.now() + 60 * 60_000 });
-  await runDueJobs();
+  await t.withEngine(() => runDueJobs());
   expect(await stateOf(purged)).toBeUndefined();
   expect(await stateOf(legacy)).toBeUndefined();
   expect(await stateOf(recent)).toBeDefined();

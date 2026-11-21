@@ -1259,7 +1259,7 @@ test('an enable nothing could end stays recorded, the project cannot be deleted 
   // Once the enable's lease is over, the try booked for then ends it, in Asha's name.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.now() + 3 * 60_000 + 10_000);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect(w.standin.liveTokens()).toEqual([]);
   expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', args: { enableId: open.id }, identity: { sub: PEOPLE.asha.sub } });
   expect(await openEnables(w)).toEqual([]);
@@ -1274,11 +1274,11 @@ test('a later try that fails books the next, and keeps going until one works', a
   await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.now() + 3 * 60_000 + 10_000);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect((await openEnables(w))[0].tries).toBe(1);
   expect(w.standin.liveTokens()).toHaveLength(1);
   vi.setSystemTime(Date.now() + 5 * 60_000 + 1000);
-  await runDueJobs();
+  await w.t.withEngine(() => runDueJobs());
   expect(await openEnables(w)).toEqual([]);
   expect(w.standin.liveTokens()).toEqual([]);
   vi.useRealTimers();

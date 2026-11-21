@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Publishes a release in the public releases repository (GATE-RELEASES) and points its rolling
-# `updates` release at it.
+# Publishes a release in the public releases repository (GATE-RELEASES) and points its update
+# manifest at it.
 #
 #   krnl/tools/release-publish.sh TAG TITLE NOTES_FILE DIR
 #
@@ -11,7 +11,7 @@
 # this repository. The workflows run one publish of each product at a time (their publish jobs'
 # concurrency), so nothing below races another release of the same product.
 #
-# 1. Never back to an older version: when `updates` already offers a newer one, nothing is changed.
+# 1. Never back to an older version: refuse when the update channel offers a newer one.
 # 2. The release TAG is made there, on its main, holding every file in DIR: the app's is the
 #    repository's latest release, krnld's never is. Its files go up to a draft, which no one but the
 #    repository's writers sees, and the draft is then published whole. A published release is never
@@ -19,9 +19,9 @@
 #    these very files, its manifest differing at most in pub_date, or nothing is changed.
 # 3. Every file of TAG is downloaded from the public address an installed app would use, with no
 #    token, and must have the bytes published.
-# 4. The manifest is put on `updates` (made, as a prerelease, if it is not there yet), in place of
-#    the one there. That is the moment installed apps or krnlds are offered the release. Then it is
-#    downloaded from its public address in the same way.
+# 4. One GitHub Contents API commit replaces the manifest at updates/<manifest> on main. Clients
+#    can read the whole previous or replacement file throughout. The legacy release asset stays
+#    available to installs that still use it.
 set -euo pipefail
 
 RELEASES_REPO=${RELEASES_REPO:-KRNL-Studio/krnl-os-releases}
@@ -45,6 +45,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 repo="repos/$RELEASES_REPO"
 base="https://github.com/$RELEASES_REPO/releases/download"
+channel="$repo/contents/updates/$manifest"
+channel_url="https://raw.githubusercontent.com/$RELEASES_REPO/refs/heads/main/updates/$manifest"
 
 # GET from GitHub's API, printing the answer. Returns 4 when GitHub says 404, and fails on any other
 # error, so a check never takes an error for "not there". Call it as `x=$(get P) || absent`.
@@ -60,30 +62,42 @@ absent() { local rc=$?; [ "$rc" -eq 4 ] || exit 1; }
 asset_id() { jq -r --arg n "$2" '.assets[] | select(.name == $n) | .id' <<< "$1"; }
 # Downloads asset $1 to file $2.
 download() { gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$1" > "$2"; }
+# If GitHub applied a rename but the reply was lost, the asset's ID is still the same.
+rename_update_asset() {
+  local id=$1 name=$2 state
+  if gh api -X PATCH "$repo/releases/assets/$id" -f name="$name" > /dev/null; then return 0; fi
+  state=$(get "$repo/releases/tags/updates") || return 1
+  [ "$(asset_id "$state" "$name")" = "$id" ]
+}
 
 # The manifest offered at the end: DIR's, or on a re-run the one already published with TAG.
 cp "$dir/$manifest" "$work/manifest"
 
-# 1. What `updates` offers now, and the newest release of this product published here, which is
-# what `updates` offers unless a run failed between publishing and switching it.
+# 1. What the channel offers now, and the newest published release of this product.
 newer() { [ "$1" != "$version" ] && [ "$(printf '%s\n%s\n' "$1" "$version" | sort -V | tail -n1)" = "$1" ]; }
 prefix=${tag%%-v*}-v
-newest=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft | not) | .tag_name" | sed -n "s/^$prefix\([0-9]*\.[0-9]*\.[0-9]*\)\$/\1/p" | sort -V | tail -n1)
-if [ -n "$newest" ] && newer "$newest"; then
-  fail "$prefix$newest is already published, newer than $version: nothing is changed"
-fi
+previous="$manifest.prev"
 updates=$(get "$repo/releases/tags/updates") || { absent; updates=; }
 offered_id=
 if [ -n "$updates" ]; then
   offered_id=$(asset_id "$updates" "$manifest")
+  if [ -z "$offered_id" ]; then
+    offered_id=$(asset_id "$updates" "$previous")
+    if [ -n "$offered_id" ]; then
+      rename_update_asset "$offered_id" "$manifest" || fail "could not restore $previous on updates"
+    fi
+  fi
+fi
+newest=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft | not) | .tag_name" | sed -n "s/^$prefix\([0-9]*\.[0-9]*\.[0-9]*\)\$/\1/p" | sort -V | tail -n1)
+if [ -n "$newest" ] && newer "$newest"; then
+  fail "$prefix$newest is already published, newer than $version: nothing is changed"
 fi
 if [ -n "$offered_id" ]; then
-  download "$offered_id" "$work/offered"
-  offered=$(jq -r .version "$work/offered")
+  download "$offered_id" "$work/legacy"
+  offered=$(jq -er .version "$work/legacy")
   if newer "$offered"; then
-    fail "updates already offers $offered, newer than $version: nothing is changed"
+    fail "the legacy channel already offers $offered, newer than $version"
   fi
-  echo "updates offers $offered now"
 fi
 
 # 2. The release.
@@ -125,57 +139,46 @@ else
   echo "published $tag in $RELEASES_REPO"
 fi
 
-# 3 and 4: as the public sees them. A download address answers with a redirect to GitHub's file store,
-# and a new file there can take a minute or two to show (the manifest on `updates` took 75 seconds
-# when this was tried, 8 Nov 2026).
+# 3 and 4: as the public sees them. CDN caches can take a minute or two to show a new file.
 public() {
   local name=$1 file=$2 i
   for i in $(seq 40); do
-    if curl -fsL -o "$work/got" "$base/$name" 2> /dev/null && cmp -s "$work/got" "$file"; then return 0; fi
-    [ "$i" = 1 ] && echo "waiting for $base/$name"
+    if curl -fsL -o "$work/got" "$name" 2> /dev/null && cmp -s "$work/got" "$file"; then return 0; fi
+    [ "$i" = 1 ] && echo "waiting for $name"
     sleep 15
   done
-  fail "$base/$name did not download as published within 10 minutes"
+  fail "$name did not download as published within 10 minutes"
 }
 for f in "$dir"/*; do
   if [ "$(basename "$f")" = "$manifest" ]; then
-    public "$tag/$manifest" "$work/manifest"
+    public "$base/$tag/$manifest" "$work/manifest"
   else
-    public "$tag/$(basename "$f")" "$f"
+    public "$base/$tag/$(basename "$f")" "$f"
   fi
 done
 echo "every file of $tag downloads from $base/$tag/ as published"
 
-# 4. `updates`, a prerelease, so the repository's latest release stays the app's newest. The app's and
-# krnld's release may run at once, and only one of them makes it.
-if [ -z "$updates" ]; then
-  gh release create updates --repo "$RELEASES_REPO" --target main --prerelease --latest=false --title "Updates" \
-    --notes "What installed KRNL OS apps (app.json) and krnlds (krnld.json) read: each names the newest release's files and their signatures." ||
-    echo "updates was made meanwhile"
-fi
-updates=$(get "$repo/releases/tags/updates")
-# The new manifest goes up beside the old one first, so a failed upload changes nothing. Then the old
-# one is deleted and the new one renamed: for that moment there is none, and an app looking then
-# finds no update and looks again later.
-next="$manifest.next"
-stale=$(asset_id "$updates" "$next")
-[ -z "$stale" ] || gh api -X DELETE "$repo/releases/assets/$stale"
-mkdir "$work/next"
-cp "$work/manifest" "$work/next/$next"
-gh release upload updates "$work/next/$next" --repo "$RELEASES_REPO"
-updates=$(get "$repo/releases/tags/updates")
-next_id=$(asset_id "$updates" "$next")
-old_id=$(asset_id "$updates" "$manifest")
-[[ "$next_id" =~ ^[0-9]+$ ]] || fail "the upload of $next is not on updates"
-[ -z "$old_id" ] || gh api -X DELETE "$repo/releases/assets/$old_id"
-if ! gh api -X PATCH "$repo/releases/assets/$next_id" -f name="$manifest" > /dev/null; then
-  # Put the old manifest back, so installed apps are offered what they were.
-  if [ -f "$work/offered" ]; then
-    mkdir "$work/back" && cp "$work/offered" "$work/back/$manifest"
-    gh release upload updates "$work/back/$manifest" --repo "$RELEASES_REPO" || true
+# 4. Replace the file in one commit. The old SHA is a precondition so a stale publisher cannot
+# overwrite another publisher's manifest. If the response is lost, read back the bytes.
+current=$(get "$channel?ref=main") || { absent; current=; }
+sha=
+if [ -n "$current" ]; then
+  sha=$(jq -er .sha <<< "$current")
+  jq -er .content <<< "$current" | tr -d '\n' | base64 -d > "$work/offered"
+  offered=$(jq -er .version "$work/offered")
+  if newer "$offered"; then
+    fail "the update channel already offers $offered, newer than $version"
   fi
-  fail "could not rename $next to $manifest on updates"
 fi
-echo "updates now offers $tag ($manifest)"
-public "updates/$manifest" "$work/manifest"
-echo "$base/updates/$manifest is this release's"
+if [ -z "$sha" ] || ! cmp -s "$work/offered" "$work/manifest"; then
+  jq -n --arg message "Offer $tag to installed clients" --arg sha "$sha" \
+    --arg content "$(base64 -w0 "$work/manifest")" \
+    '{message: $message, branch: "main", content: $content} + (if $sha == "" then {} else {sha: $sha} end)' > "$work/request"
+  if ! gh api -X PUT "$channel" --input "$work/request" > /dev/null; then
+    state=$(get "$channel?ref=main") || fail "could not switch $channel_url"
+    jq -er .content <<< "$state" | tr -d '\n' | base64 -d > "$work/readback"
+    cmp -s "$work/readback" "$work/manifest" || fail "could not switch $channel_url"
+  fi
+fi
+public "$channel_url" "$work/manifest"
+echo "$channel_url is this release's"

@@ -84,8 +84,11 @@ fn ansi_len(text: &[u8]) -> usize {
     0
 }
 
+/// A run's output is shown to everyone who may see the run, so the run's token and the device key
+/// never go up in it, however the agent came to print them (KOB-401). Whole values only, once the
+/// escape codes are out of the way.
 // TS: atlas-runner.mjs tailOf
-pub(super) fn tail_of(ring: &str) -> String {
+pub(super) fn tail_of(ring: &str, secrets: &[String]) -> String {
     let mut clean = String::new();
     let mut at = 0;
     while at < ring.len() {
@@ -106,6 +109,9 @@ pub(super) fn tail_of(ring: &str) -> String {
             '\0' => {}
             _ => text.push(c),
         }
+    }
+    for secret in secrets.iter().filter(|s| s.encode_utf16().count() >= 8) {
+        text = text.replace(secret.as_str(), "[redacted]");
     }
     let clean = text.trim_end_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
     // JS slices UTF-16 units, including a lone surrogate if it cuts an astral character in half.
@@ -244,31 +250,41 @@ mod tests {
             "\x1b^",
             "\x1b_",
         ] {
-            assert_eq!(tail_of(&format!("before{escape}after")), "beforeafter", "{escape:?}");
+            assert_eq!(tail_of(&format!("before{escape}after"), &[]), "beforeafter", "{escape:?}");
         }
-        assert_eq!(tail_of("é\x1b]title😀\x07中"), "é中");
-        assert_eq!(tail_of("\x1b]unfinished"), "unfinished");
-        assert_eq!(tail_of("\x1b[12\x1b!\x1ba"), "\x1b[12\x1b!\x1ba");
+        assert_eq!(tail_of("é\x1b]title😀\x07中", &[]), "é中");
+        assert_eq!(tail_of("\x1b]unfinished", &[]), "unfinished");
+        assert_eq!(tail_of("\x1b[12\x1b!\x1ba", &[]), "\x1b[12\x1b!\x1ba");
     }
 
     #[test]
     fn tail_normalises_returns_removes_nuls_and_uses_js_trim_end() {
-        assert_eq!(tail_of("  a\rb\r\nc\0d\n \t\u{a0}\u{feff}"), "  a\nb\r\ncd");
-        assert_eq!(tail_of("a\u{85}"), "a\u{85}");
-        assert_eq!(tail_of("\0\x1b[31m \r\n\t"), "");
-        assert_eq!(tail_of("a\r\0\nb"), "a\n\nb");
+        assert_eq!(tail_of("  a\rb\r\nc\0d\n \t\u{a0}\u{feff}", &[]), "  a\nb\r\ncd");
+        assert_eq!(tail_of("a\u{85}", &[]), "a\u{85}");
+        assert_eq!(tail_of("\0\x1b[31m \r\n\t", &[]), "");
+        assert_eq!(tail_of("a\r\0\nb", &[]), "a\n\nb");
+    }
+
+    #[test]
+    fn tail_never_carries_the_runs_token_or_the_device_key() {
+        let secrets = ["atlasrun_the-run-token".to_owned(), "atlas_device-key".to_owned(), "short".to_owned()];
+        let ring = "token=atlas\x1b[31mrun_the-run-token key=atlas_device-key short again atlasrun_the-run-token\n";
+        assert_eq!(tail_of(ring, &secrets), "token=[redacted] key=[redacted] short again [redacted]");
+        // The cut comes after, so no part of a value is left at the start of a long tail.
+        let long = format!("atlasrun_the-run-token{}", "x".repeat(TAIL_BYTES - 5));
+        assert_eq!(tail_of(&long, &secrets), format!("…{}", &format!("[redacted]{}", "x".repeat(TAIL_BYTES - 5))[5..]));
     }
 
     #[test]
     fn tail_cuts_after_cleaning_at_three_thousand_utf16_units() {
         let exact = "x".repeat(TAIL_BYTES);
-        assert_eq!(tail_of(&exact), exact);
-        assert_eq!(tail_of(&format!("before{exact}\x1b[31m\n")), format!("…{exact}"));
+        assert_eq!(tail_of(&exact, &[]), exact);
+        assert_eq!(tail_of(&format!("before{exact}\x1b[31m\n"), &[]), format!("…{exact}"));
         let wide = "界".repeat(TAIL_BYTES);
-        assert_eq!(tail_of(&wide), wide);
+        assert_eq!(tail_of(&wide, &[]), wide);
         let ring = format!("😀{}", "x".repeat(TAIL_BYTES - 1));
         let mut expected = vec!['…' as u16, 0xde00];
         expected.extend("x".repeat(TAIL_BYTES - 1).encode_utf16());
-        assert_eq!(tail_of(&ring), String::from_utf16_lossy(&expected));
+        assert_eq!(tail_of(&ring, &[]), String::from_utf16_lossy(&expected));
     }
 }

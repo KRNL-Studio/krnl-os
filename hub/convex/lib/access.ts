@@ -1,9 +1,9 @@
-import { ConvexError } from 'convex/values';
-import type { Infer } from 'convex/values';
+import { ConvexError, type Infer } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
+import { takeVisible } from './scan';
 import { isDeleted } from './threads';
 import { closingText } from '../../shared/deletion';
 
@@ -317,7 +317,14 @@ async function refuse(ctx: Ctx, m: Doc<'members'>, feature: Feature, need: Level
  *  nothing in it is read, added to or run while it goes. */
 export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
   const project = await ctx.db.get('projects', projectId);
-  return project && !project.deletingAt ? project : null;
+  return project && !project.deletingAt && !(await activeDeletion(ctx, projectId)) ? project : null;
+}
+
+/** The unfinished purge of a root, if there is one. Finished log rows do not close access. */
+export function activeDeletion(ctx: Ctx, rootId: string) {
+  return ctx.db.query('deletions')
+    .withIndex('by_rootId_and_finishedAt', (q) => q.eq('rootId', rootId).eq('finishedAt', undefined))
+    .order('desc').first();
 }
 
 /** What a member may reach in a project for good: their own grants and, for an agent, its device owner's too. Runs
@@ -382,10 +389,10 @@ async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'project
     .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
     .unique();
   if (wide && FEATURES.some((f) => wide.perms[f] !== 'none')) return 'all';
-  const scoped = await ctx.db
-    .query('grants')
-    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined))
-    .take(500);
+  const { rows: scoped } = await takeVisible(
+    ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined)),
+    500, (g) => FEATURES.some((f) => g.perms[f] !== 'none'), // a grant of nothing shows no project, as workspace-wide (kob-451)
+  );
   return new Set(scoped.map((g) => g.projectId!));
 }
 
@@ -412,7 +419,7 @@ export async function actor(ctx: Ctx, workspaceId: Id<'workspaces'>, projectId: 
    (or `permsAt`, `assertCanAt`): the project's perms, or nothing at all inside a folder
    that shuts the member out. Nothing checks folders any other way. */
 
-export type Place = { projectId?: Id<'projects'>; folderId?: Id<'folders'> };
+export type Place = { projectId?: Id<'projects'>; folderId?: Id<'folders'>; _id?: string };
 export type Audience = 'all' | Set<Id<'members'>>;
 
 const MAX_DEPTH = 32;
@@ -556,15 +563,18 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       return (await a.folders()).has(folderId) && !c.ids.has(folderId);
     },
     /** The perms for one thing where it is filed: none at all inside a folder that shuts them out. */
-    at: async (place: Place): Promise<Perms> => ((await a.open(place.folderId)) ? await a.perms(place.projectId) : NONE),
+    at: async (place: Place): Promise<Perms> =>
+      (await a.open(place.folderId)) && !(place._id && await activeDeletion(ctx, place._id)) ? await a.perms(place.projectId) : NONE,
     can: async (place: Place, feature: Feature, need: Level) => atLeast((await a.at(place))[feature], need),
     /** Where a doc is: a child page is filed wherever its top page is. A page whose top page
      *  cannot be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list. */
     docPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
       let top = doc;
+      let rootId: string = doc._id;
       for (let i = 0; top.parentId; i++) {
         const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
-        if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
+        if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED, _id: rootId };
+        if (await activeDeletion(ctx, parent._id)) rootId = parent._id;
         top = parent;
       }
       if (top.databaseTemplateId) {
@@ -572,7 +582,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         const database = template ? await ctx.db.get('databases', template.databaseId) : null;
         if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
           fail('not_found', 'No such template page');
-        return { projectId: database.projectId, folderId: database.folderId };
+        return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
       }
       if (top.databaseRowId) {
         const row = await ctx.db.get('databaseRows', top.databaseRowId);
@@ -586,9 +596,9 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
           database.workspaceId !== doc.workspaceId
         )
           fail('not_found', 'No such row page');
-        return { projectId: database.projectId, folderId: database.folderId };
+        return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
       }
-      return { projectId: doc.projectId, folderId: top.folderId };
+      return { projectId: doc.projectId, folderId: top.folderId, _id: rootId };
     },
     /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
      *  so the list skips it, while a direct read still fails with not_found. */
@@ -596,7 +606,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       try {
         return await a.docPlace(doc, known);
       } catch {
-        return { projectId: doc.projectId, folderId: UNRESOLVED };
+        return { projectId: doc.projectId, folderId: UNRESOLVED, _id: doc._id };
       }
     },
     /** Whether a run's source is still there and in a folder this member can open. A run whose issue or
@@ -611,13 +621,15 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       return true;
     },
     /** Whether this member may see a run: agents access to its project and to the projects its issue and channel
-     *  are in (a run asked for from a channel names no project of its own), and its sources open to them. The
-     *  browser and the agent API both ask this, so they cannot disagree. */
+     *  are in (a run asked for from a channel names no project of its own), its sources open to them, and its issue
+     *  and channel theirs to see. The browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
       // Its own project first, which settles most refusals without reading where the run came from.
       if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
       const issue = await source(run, 'issue');
       const channel = await source(run, 'channel');
+      if (issue && !(await a.can(issue, 'issues', 'view'))) return false; // its prompt quotes the issue (kob-513)
+      if (channel && !(await a.can(channel, 'chat', 'view'))) return false; // and the message that asked (kob-490)
       const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
       for (const projectId of projects.size ? projects : [undefined])
         if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
@@ -628,7 +640,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     seesNotice: async (n: Doc<'notifications'>) => {
       for (const id of n.issueId ? [n.issueId, ...(n.issueIds ?? [])] : (n.issueIds ?? [])) {
         const i = await ctx.db.get('issues', id);
-        if (!i || !(await a.can({ projectId: i.projectId, folderId: i.folderId }, 'issues', 'view'))) return false;
+        if (!i || !(await a.can(i, 'issues', 'view'))) return false;
       }
       let channelId = n.channelId;
       // A deleted message takes its inbox items with it: their previews quote it.
@@ -639,7 +651,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);
-        if (!c || c.archivedAt || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view')))
+        if (!c || c.archivedAt || !(await a.can(c, 'chat', 'view')))
           return false;
       }
       if (n.docId) {
@@ -669,7 +681,7 @@ export async function permsAt(ctx: Ctx, m: Doc<'members'>, place: Place) {
 /** assertCan for one thing where it is filed. Inside a folder that shuts them out, it is not there at all. */
 export async function assertCanAt(ctx: Ctx, m: Doc<'members'>, place: Place, feature: Feature, need: Level, noun = 'item') {
   const ac = access(ctx, m);
-  if (!(await ac.open(place.folderId))) fail('not_found', `No such ${noun}`);
+  if (!(await ac.open(place.folderId)) || (place._id && await activeDeletion(ctx, place._id))) fail('not_found', `No such ${noun}`);
   const p = await ac.perms(place.projectId);
   if (!atLeast(p[feature], need)) await refuse(ctx, m, feature, need);
 }

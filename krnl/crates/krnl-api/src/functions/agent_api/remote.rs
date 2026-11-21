@@ -1,4 +1,4 @@
-//! A person's MCP connection (agentApi.ts:3143-3181). Remote OAuth calls carry the current human's grants.
+//! A person's MCP connection (agentApi.ts:3144-3182). Remote OAuth calls carry the current human's grants.
 //! They never create a device or agent, read private history, drive a runner, or get a person's review
 //! authority through MCP.
 
@@ -11,7 +11,7 @@ use super::{action_of, read_that_writes, Action, Args, Verified};
 use crate::functions::mcp_oauth::principal_with;
 use crate::rpc::Ctx;
 
-// TS: agentApi.ts:3153 REMOTE_READ_ACTIONS
+// TS: agentApi.ts:3154 REMOTE_READ_ACTIONS
 const REMOTE_READ_ACTIONS: [&str; 19] = [
     "knowledge_search",
     "knowledge_fetch",
@@ -34,7 +34,7 @@ const REMOTE_READ_ACTIONS: [&str; 19] = [
     "db_row_page",
 ];
 
-// TS: agentApi.ts:3154 REMOTE_WRITE_ACTIONS
+// TS: agentApi.ts:3155 REMOTE_WRITE_ACTIONS
 const REMOTE_WRITE_ACTIONS: [&str; 11] = [
     "doc_metadata",
     "doc_move",
@@ -63,7 +63,7 @@ fn knowledge_record(args: &Value) -> AppResult<Args> {
 }
 
 /// The person a live connection speaks for, if it may take this action. `resource` is mcpResource(), from
-/// the configuration the request was served with. TS: agentApi.ts:3155 remoteMember
+/// the configuration the request was served with. TS: agentApi.ts:3156 remoteMember
 pub(crate) fn remote_member(
     r: &Read,
     token_hash: &str,
@@ -97,7 +97,7 @@ pub(crate) fn remote_member(
     Ok(principal.member)
 }
 
-/// One read as the person. TS: agentApi.ts:3166 remoteRead
+/// One read as the person. TS: agentApi.ts:3167 remoteRead
 pub(crate) fn remote_read(
     ctx: &Ctx,
     r: &Read,
@@ -118,7 +118,7 @@ pub(crate) fn remote_read(
     }
 }
 
-/// One write as the person. TS: agentApi.ts:3174 remoteCall
+/// One write as the person. TS: agentApi.ts:3175 remoteCall
 pub(crate) fn remote_call(
     ctx: &Ctx,
     w: &Write,

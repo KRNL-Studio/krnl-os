@@ -284,7 +284,7 @@ fn atlas(name: &str) -> Atlas {
         json!({ "kind": "doc", "rootId": "older", "workspaceId": ws, "startedAt": now, "finishedAt": now, "rows": 3, "files": 0, "bytes": 0 }),
         &w_,
     );
-    // TS: hub/convex/lib/purge.ts:398-405
+    // TS: hub/convex/lib/purge.ts:400-407
     let bulk_job = x.insert(
         Table::IssueBulkJobs,
         json!({ "workspaceId": ws, "by": me, "kind": "update", "total": 0, "pieces": 1,
@@ -1060,13 +1060,13 @@ fn a_purge_that_starts_again_after_its_root_went_still_removes_what_was_left_ben
 // TS: purge.test.ts:1380
 #[test]
 fn nothing_public_reaches_it() {
-    for name in ["deletions:start", "deletions:step"] {
+    for name in ["deletions:start", "deletions:step", "deletions:sweep"] {
         assert!(job(name).is_some(), "{name}");
         assert!(["query", "mutation", "action"].iter().all(|k| find(name, k).is_none()), "{name}");
     }
 }
 
-// TS: deletions.ts:43. A finished deletion, or one whose log went with its workspace, has nothing left.
+// TS: deletions.ts:44. A finished deletion, or one whose log went with its workspace, has nothing left.
 #[test]
 fn a_step_for_a_finished_or_gone_deletion_does_nothing() {
     let w = World::new("purge-step");
@@ -1270,7 +1270,7 @@ fn a_message_does_not_take_its_replies_and_every_root_has_something_beneath_it()
     }
 }
 
-// TS: lib/purge.ts:341,392: a project's database takes its templates and their held pages.
+// TS: lib/purge.ts:343,394: a project's database takes its templates and their held pages.
 #[test]
 fn purging_a_databases_project_takes_its_templates() {
     let w = World::new("purge-templates");
@@ -1296,7 +1296,7 @@ fn purging_a_databases_project_takes_its_templates() {
         .unwrap();
 }
 
-// TS: hub/convex/lib/purge.ts:106 `cascade`, its keys in order (copied from :106 to :525). ORDER is the whole list,
+// TS: hub/convex/lib/purge.ts:108 `cascade`, its keys in order (copied from :108 to :527). ORDER is the whole list,
 // as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
 // with deviceSignIns, the core's own, after users. So at the census's limit the same rows are met first, and equal
 // counts come out in the same order.

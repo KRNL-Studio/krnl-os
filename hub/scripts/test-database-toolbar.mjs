@@ -41,25 +41,57 @@ after(async () => {
   if (assets) await rm(assets, { recursive: true, force: true });
 });
 
-async function openToolbar(t, width) {
-  const page = await browser.newPage({ viewport: { width, height: 850 } });
+async function openToolbar(t, width, layout = '') {
+  const table = layout.startsWith('table');
+  const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: layout === 'agents' });
   t.after(() => page.close());
+  const undo = layout.includes('&undo');
+  let firstTitle = 'Row 1';
+  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: {
+    title: i === 121 ? 'Untitled' : i === 1 ? firstTitle : `Row ${i}`,
+    ...(undo && i === 1 ? { notes: 'Already set' } : {}),
+  } });
+  let added = false;
+  const rows = () => table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+    : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
+    : [];
   await page.route('**/*', async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/rpc') {
       const results = route
         .request()
         .postDataJSON()
-        .calls.map(({ path: name }) => ({
-          status: 'success',
-          value: name === 'databases:view' ? { rows: [], total: 1, cursor: null, groups: [], aggregates: {} } : null,
-        }));
+        .calls.map(({ path: name, args }) => {
+          let value = null;
+          if (name === 'databases:view')
+            value = { rows: rows(), total: table ? 120 + Number(added) : 1, cursor: table && !undo ? 'more' : null, groups: [], aggregates: {} };
+          if (name === 'databases:rowsAdd') {
+            added = true;
+            value = { batchId: 'add', ids: ['row-121'] };
+          }
+          if (name === 'databases:row' && added) value = row(121);
+          if (undo && name === 'databases:row' && args.rowId === 'row-1') value = row(1);
+          if (undo && name === 'databases:rowsUpdate') {
+            const title = args.edits[0].values.title;
+            const changed = typeof title === 'string' && title !== firstTitle;
+            if (changed) firstTitle = title;
+            value = { batchId: changed ? 'rename' : 'unchanged', changed };
+          }
+          if (undo && name === 'databases:undo') {
+            const changed = args.batchId === 'rename';
+            if (changed) firstTitle = 'Row 1';
+            value = { cursor: null, restored: Number(changed), conflicts: 0 };
+          }
+          if (name === 'filesAccess:copyBatch') value = ['destination'];
+          const changes = undo ? [{ topic: 'test', tables: ['databaseRows'] }] : undefined;
+          return { status: 'success', value, deps: changes, writes: changes };
+        });
       return route.fulfill({ json: { results } });
     }
     const file = path.join(assets, pathname.startsWith('/assets/') ? pathname : entry);
     return route.fulfill({ path: file });
   });
-  await page.goto('https://krnl.test/toolbar');
+  await page.goto(`https://krnl.test/toolbar${layout ? `?${layout}` : ''}`);
   return page;
 }
 
@@ -89,4 +121,143 @@ test('the filter summary reads correctly when one row out of one matches', async
   const page = await openToolbar(t, 1100);
   await page.getByRole('button', { name: 'Filter', exact: true }).click();
   await expect(page.locator('.db-panel-foot')).toHaveText(/1 matching row out of 1/);
+});
+
+test('New scrolls to and edits a title past the currently loaded rows', async (t) => {
+  const page = await openToolbar(t, 1100, 'table');
+  const grid = page.getByRole('treegrid');
+  await expect(grid).toBeVisible();
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  const title = grid.getByRole('textbox', { name: 'Name' });
+  await expect(title).toBeFocused();
+  await expect(title).toBeInViewport();
+  await expect(title).toHaveValue('Untitled');
+  await page.keyboard.type('New record');
+  await expect(title).toHaveValue('New record');
+});
+
+for (const key of ['Enter', 'Escape']) {
+  test(`finishing a filtered new row with ${key} clears its temporary reveal`, async (t) => {
+    const page = await openToolbar(t, 1100, 'table&filtered');
+    const grid = page.getByRole('treegrid');
+    await expect(grid).toBeVisible();
+    await page.getByRole('button', { name: 'New', exact: true }).click();
+    const title = grid.getByRole('textbox', { name: 'Name' });
+    await expect(title).toBeFocused();
+    const revealed = grid.locator('[id$="-row-121-title"]');
+    await expect(revealed).toHaveCount(1);
+    let nextPage = false;
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/rpc') && request.postDataJSON().calls.some(call =>
+        call.path === 'databases:view' && call.args.request.cursor === 'more')) nextPage = true;
+    });
+    if (key === 'Enter') await page.keyboard.type('Named record');
+    await page.keyboard.press(key);
+    await expect(grid).toBeFocused();
+    await expect(revealed).toHaveCount(0);
+    await expect.poll(() => nextPage).toBe(true);
+  });
+}
+
+for (const [width, layout] of [[390, 'table'], [1100, 'table&hidden']]) {
+  test(`new row peek selects Untitled at ${width}px (${layout})`, async (t) => {
+    const page = await openToolbar(t, width, layout);
+    await page.getByRole('button', { name: width < 768 ? 'New row' : 'New', exact: true }).click();
+    const title = page.getByRole('dialog', { name: 'Row page' }).getByRole('textbox', { name: 'Row name' });
+    await expect(title).toBeFocused();
+    await expect(title).toHaveValue('Untitled');
+    await page.keyboard.type('Named record');
+    await expect(title).toHaveValue('Named record');
+  });
+}
+
+test('toolbar Undo reverts a peek rename after an unchanged property edit', async (t) => {
+  const page = await openToolbar(t, 1100, 'table&undo');
+  const grid = page.getByRole('treegrid');
+  const peek = page.getByRole('dialog', { name: 'Row page' });
+  const title = peek.getByRole('textbox', { name: 'Row name' });
+  const openFirst = async () => {
+    await grid.focus();
+    await grid.getByRole('button', { name: 'Open', exact: true }).click();
+  };
+  const update = () => page.waitForResponse(response => response.url().endsWith('/api/rpc') &&
+    response.request().postDataJSON().calls.some(call => call.path === 'databases:rowsUpdate'));
+  await openFirst();
+  await expect(title).toHaveValue('Row 1');
+  await title.fill('Renamed in peek');
+  await Promise.all([update(), title.press('Enter')]);
+  await peek.getByRole('button', { name: 'Edit Notes' }).click();
+  const notes = peek.getByRole('textbox', { name: 'Notes' });
+  await expect(notes).toHaveValue('Already set');
+  await Promise.all([update(), notes.press('Enter')]);
+  await expect(title).toHaveValue('Renamed in peek');
+  await peek.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Database actions' }).click();
+  await page.getByRole('menuitem', { name: 'Undo last change' }).click();
+  await openFirst();
+  await expect(title).toHaveValue('Row 1');
+});
+
+test('one click opens the picker in an unfocused database block', async (t) => {
+  const page = await openToolbar(t, 1100, 'doc');
+  await page.getByRole('button', { name: /Link existing database/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Find a database' })).toBeFocused();
+});
+
+test('at phone width list properties show names and can scroll sideways', async (t) => {
+  const page = await openToolbar(t, 390, 'properties');
+  const properties = page.locator('.db-list-properties');
+  await expect(properties.getByText('City', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Venue', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Two halls', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Notes', { exact: true })).not.toBeInViewport({ ratio: 1 });
+  await properties.hover();
+  await page.mouse.wheel(400, 0);
+  // Not 1: the scroller's edge can fall a fraction of a pixel inside the last name.
+  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 0.99 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test('both device run limit checkboxes extend their tap targets past the visible squares', async (t) => {
+  const page = await openToolbar(t, 390, 'agents');
+  await page.locator('details > summary').click();
+  await expect(page.locator('details')).toHaveAttribute('open', '');
+  for (const name of ['Priya on Studio', 'Priya can message your running sessions on Studio']) {
+    // The label names the box (DeviceRunLimits), so it is found by that name.
+    const checkbox = page.getByRole('checkbox', { name, exact: true });
+    await checkbox.scrollIntoViewIfNeeded();
+    const target = await checkbox.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const area = getComputedStyle(element, '::after');
+      return {
+        width: rect.width - parseFloat(area.left) - parseFloat(area.right),
+        height: rect.height - parseFloat(area.top) - parseFloat(area.bottom),
+        x: rect.x + rect.width / 2,
+        y: rect.y - 5,
+      };
+    });
+    expect(target.width).toBeGreaterThanOrEqual(24);
+    expect(target.height).toBeGreaterThanOrEqual(24);
+    await page.touchscreen.tap(target.x, target.y);
+    await expect(checkbox).toHaveAttribute('aria-checked', 'true');
+  }
+});
+
+test('the document editor pastes an image with the destination attachment ID', async (t) => {
+  const page = await openToolbar(t, 1100, 'paste');
+  const editor = page.locator('[aria-label="Document content"]');
+  await editor.getByText('Database notes').click();
+  await editor.evaluate((element) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/html', '<img src="atlas://file/source" alt="Copied image">');
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await expect.poll(() => page.evaluate(() => {
+    let url;
+    window.documentEditor.forEachBlock((block) => {
+      if (block.type === 'image') url = block.props.url;
+      return !url;
+    });
+    return url;
+  })).toBe('atlas://file/destination');
 });
