@@ -71,6 +71,7 @@ test('the live feed normalises only each item’s ISO clock and retains order an
     { ...first, at: null },
     { ...first, at: 1000 },
     { ...first, at: 'broken' },
+    { ...first, at: '<time>' },
     { ...first, at: '2026-02-30T12:00:00.001Z' },
     { ...first, text: later },
     { ...first, id: 'other' },
@@ -78,6 +79,7 @@ test('the live feed normalises only each item’s ISO clock and retains order an
     assert.notDeepEqual(out, feed([item, second]));
   }
   assert.notDeepEqual(feed([{ at: 1000 }]), feed([{ at: 2000 }]));
+  assert.notDeepEqual(feed([{ at: '<time>' }]), feed([{ at: '<time><time>' }]));
   assert.notDeepEqual(out, feed([second, first]));
   assert.equal(feed([{ nested: { at } }]).value[0].nested.at, at);
   assert.equal(feed([first], 'agentLive:sessionPush').value[0].at, at);
@@ -95,10 +97,11 @@ test('the runs list normalises only finite order and end clocks directly under r
     { run: { _id: 'second', order: '<time>' } },
   ]);
   assert.deepEqual(diff(out, list([{ ...first, run: { ...first.run, order: 5000, endedAt: 6000 } }, second])), []);
-  for (const fields of [{ order: '1000' }, { endedAt: null }, { order: Infinity }, { endedAt: NaN }, { releasedAt: 5000 }, { heartbeatAt: 5000 }, { _id: 'other' }]) {
+  for (const fields of [{ order: '1000' }, { order: '<time>' }, { endedAt: null }, { order: Infinity }, { endedAt: NaN }, { releasedAt: 5000 }, { heartbeatAt: 5000 }, { _id: 'other' }]) {
     assert.notDeepEqual(out, list([{ ...first, run: { ...first.run, ...fields } }, second]));
   }
   assert.notDeepEqual(out, list([{ ...first, order: 2 }, second]));
+  assert.deepEqual(list([{ run: { order: { at: 1000 } } }]).value[0].run.order, { at: 1000 });
   assert.notDeepEqual(out, list([second, first]));
   assert.notDeepEqual(out, list([first, { run: { ...second.run, endedAt: 2001 } }]));
   assert.equal(list([{ run: { nested: { order: 1000, endedAt: 2000 } } }]).value[0].run.nested.order, 1000);

@@ -272,6 +272,13 @@ function conversionCursor(value, name) {
   }
 }
 
+// Escape the marker prefix in malformed strings so a backend returning it cannot match a clock.
+function fixtureClock(value, valid) {
+  const marker = '<time>';
+  if (valid) return marker;
+  return typeof value === 'string' && value.startsWith(marker) ? marker + value : value;
+}
+
 /** A call's answer, normalised. `deps` and `writes` are left out: their topics are keyed hashes made
  *  with each backend's own secret, so they never match. The tables they name are compared on their
  *  own (`tablesOf`). The envelope's keys are compared as a set and their order is counted on its own:
@@ -301,13 +308,16 @@ export function answerOf(result, name, path) {
       const ms = typeof at === 'string' ? Date.parse(at) : NaN;
       // Both engines return toISOString() here. Keep malformed values, including numeric ones,
       // even though the general normaliser handles numeric at fields in other response shapes.
-      out.value[i].at = Number.isFinite(ms) && new Date(ms).toISOString() === at ? '<time>' : at;
+      out.value[i].at = fixtureClock(at, Number.isFinite(ms) && new Date(ms).toISOString() === at);
     }
   }
-  if (path === 'runs:list' && result.status === 'success' && Array.isArray(out.value)) {
-    for (const row of out.value) {
+  if (path === 'runs:list' && result.status === 'success' && Array.isArray(result.value)) {
+    for (const [i, row] of result.value.entries()) {
+      if (row?.run == null) continue;
       for (const key of ['order', 'endedAt']) {
-        if (Number.isFinite(row?.run?.[key])) row.run[key] = '<time>';
+        if (!Object.hasOwn(row.run, key)) continue;
+        const value = row.run[key];
+        out.value[i].run[key] = fixtureClock(value, Number.isFinite(value));
       }
     }
   }
