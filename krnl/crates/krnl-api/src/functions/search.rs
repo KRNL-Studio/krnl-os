@@ -115,7 +115,10 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
     // Each kind walks its matches and keeps the first few the member can see, so hits they cannot see do not crowd
     // them out, within the search index's 1024 candidates (as in TS).
-    let issues = r.search(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?)?;
+    let issues = r.search_projected(
+        &matching(Table::Issues, "search_title", "title", text, &workspace_id)?,
+        &["workspaceId", "projectId", "folderId", "title", "number"],
+    )?;
     let (issues, _) = ask_page(issues, &viewer, |i| Ok(at(i)?.issues >= Level::View), 10)?;
     for i in issues {
         let (name, key) = projects.get(r, str_of(i.get(), "projectId"))?;
@@ -140,13 +143,25 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
         Ok(ac.at(&ac.list_place(d, None)?)?.docs >= Level::View)
     };
-    let titled = r.search(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?)?;
+    let doc_fields = [
+        "workspaceId",
+        "projectId",
+        "folderId",
+        "parentId",
+        "databaseRowId",
+        "databaseTemplateId",
+        "archived",
+        "title",
+    ];
+    let titled =
+        r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
     let (by_title, _) =
         ask_page(titled, &viewer, |d| Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?), 5)?;
     for d in &by_title {
         seen.borrow_mut().insert(str_of(d.get(), "_id").to_owned());
     }
-    let written = r.search(&matching(Table::Docs, "search_markdown", "markdown", text, &workspace_id)?)?;
+    let written =
+        r.search_projected(&matching(Table::Docs, "search_markdown", "markdown", text, &workspace_id)?, &doc_fields)?;
     let (by_text, _) = ask_page(written, &viewer, doc_visible, 10)?;
     for d in by_title.into_iter().chain(by_text) {
         let row = d.get();
@@ -229,7 +244,10 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
 
     let channels: RefCell<HashMap<String, Doc>> = RefCell::default();
-    let said = r.search(&matching(Table::Messages, "search_body", "body", text, &workspace_id)?)?;
+    let said = r.search_projected(
+        &matching(Table::Messages, "search_body", "body", text, &workspace_id)?,
+        &["workspaceId", "channelId"],
+    )?;
     let (messages, _) = ask_page(
         said,
         &viewer,
@@ -246,10 +264,12 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     )?;
     let channels = channels.into_inner();
     for m in messages {
-        let row = m.get();
-        let id = str_of(row, "_id");
+        let id = str_of(m.get(), "_id");
+        let row = r
+            .get(Table::Messages, id)?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Search result disappeared")))?;
         let channel = &channels[id];
-        let author = r.get(Table::Members, str_of(row, "authorId"))?;
+        let author = r.get(Table::Members, str_of(&row, "authorId"))?;
         let mut names = HashMap::new();
         for x in row.get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             if let Some(member) = r.get(Table::Members, x)? {
@@ -261,7 +281,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             None => format!("#{}", str_of(channel, "name")),
         };
         let who = author.as_ref().and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("someone");
-        let title = one_line(&plain(str_of(row, "body"), &names));
+        let title = one_line(&plain(str_of(&row, "body"), &names));
         let shown = hit(
             "message",
             id,
@@ -270,7 +290,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             &[
                 ("projectId", opt(channel, "projectId")),
                 ("channelId", Some(str_of(channel, "_id"))),
-                ("threadId", Some(opt(row, "parentId").unwrap_or(id))),
+                ("threadId", Some(opt(&row, "parentId").unwrap_or(id))),
             ],
         );
         out.push(m.map(|_| shown));

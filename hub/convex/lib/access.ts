@@ -413,6 +413,7 @@ export async function actor(ctx: Ctx, workspaceId: Id<'workspaces'>, projectId: 
    that shuts the member out. Nothing checks folders any other way. */
 
 export type Place = { projectId?: Id<'projects'>; folderId?: Id<'folders'> };
+type DocLocation = Pick<Doc<'docs'>, '_id' | 'workspaceId' | 'projectId' | 'folderId' | 'parentId' | 'databaseRowId' | 'databaseTemplateId'>;
 export type Audience = 'all' | Set<Id<'members'>>;
 
 const MAX_DEPTH = 32;
@@ -560,7 +561,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     can: async (place: Place, feature: Feature, need: Level) => atLeast((await a.at(place))[feature], need),
     /** Where a doc is: a child page is filed wherever its top page is. A page whose top page
      *  cannot be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list. */
-    docPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
+    docPlace: async (doc: DocLocation, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
       let top = doc;
       for (let i = 0; top.parentId; i++) {
         const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
@@ -592,7 +593,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     },
     /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
      *  so the list skips it, while a direct read still fails with not_found. */
-    listPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
+    listPlace: async (doc: DocLocation, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
       try {
         return await a.docPlace(doc, known);
       } catch {

@@ -2,7 +2,7 @@
 //! search reads messages by.
 
 use super::{Migration, Schema};
-use crate::search::search_ranking;
+use crate::search::{scoped_search, search_ranking};
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -26,6 +26,10 @@ pub(super) static SCHEMA: Schema = Schema {
         Migration {
             name: "chat/003-rank-vectors",
             sql: search_ranking!("messages", "search_body", "body", "workspaceId"),
+        },
+        Migration {
+            name: "chat/004-scoped-postings",
+            sql: scoped_search!("messages", "search_body", "body", "workspaceId"),
         },
     ],
     indexes: &[

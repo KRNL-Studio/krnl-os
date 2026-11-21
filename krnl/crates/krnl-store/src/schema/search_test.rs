@@ -3,7 +3,7 @@
 //! the chat module can declare the real one with its own migration.
 
 use super::{Migration, Schema};
-use crate::search::search_ranking;
+use crate::search::{scoped_search, search_ranking};
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -13,6 +13,10 @@ pub(super) static SCHEMA: Schema = Schema {
         Migration {
             name: "search_test/002-rank-vectors",
             sql: search_ranking!("messages", "search_test_body", "body", "workspaceId", "channelId"),
+        },
+        Migration {
+            name: "search_test/003-scoped-postings",
+            sql: scoped_search!("messages", "search_test_body", "body", "workspaceId"),
         },
     ],
     indexes: &[] as &[Index],

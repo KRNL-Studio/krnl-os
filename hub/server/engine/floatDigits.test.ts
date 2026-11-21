@@ -30,6 +30,9 @@ const viewRow = (i: number) => `view_row_${String(i).padStart(3, '0')}`;
 
 // Functions the app does not have: a page of a table, every row of it, and a page of a database view.
 const probe = {
+  tiedSearch: queryGeneric({
+    handler: async (ctx) => (await ctx.db.query('messages').withSearchIndex('search_body', (q) => q.search('body', 'tied')).take(2)).map((row) => row._id),
+  }),
   page: queryGeneric({
     handler: async (
       ctx: any,
@@ -103,6 +106,7 @@ beforeAll(async () => {
     `insert into ${schema}.documents (id, tbl, creation_time, doc) select x.id, 'databaseRows', x.time, x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, time double precision, doc jsonb)`,
     [JSON.stringify(rows)],
   );
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ('tie_a', 'messages', 1, '{"body":"tied"}'), ('tie_z', 'messages', 1, '{"body":"tied"}')`);
 });
 afterAll(async () => {
   await sql.unsafe(`drop schema if exists ${schema} cascade`);
@@ -129,6 +133,10 @@ const asBefore = (at: number) => (cursor: string) => {
   keys[at] = JSON.stringify(cut(JSON.parse(keys[at])));
   return JSON.stringify(keys);
 };
+
+test('equal rank and creation time sort by descending document ID', async () => {
+  expect(await query('tiedSearch')).toEqual(['tie_z', 'tie_a']);
+});
 
 test('the database prints doubles with 15 digits, as production does, and the test rows need more', async () => {
   expect((await sql.unsafe('show extra_float_digits'))[0].extra_float_digits).toBe('0');

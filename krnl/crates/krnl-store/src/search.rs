@@ -33,7 +33,7 @@
 //! refills both tables so earlier rows are ranked with the same rules.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use krnl_core::access::Walk;
@@ -224,6 +224,15 @@ impl<'c> Read<'c> {
     /// noteRangeRead): pinned on the first filter that is an id, otherwise row by row, and as a
     /// global read when it is pinned to nothing and finds nothing.
     pub fn search<'r>(&'r self, query: &SearchQuery) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.search_body(query, "doc".into())
+    }
+
+    /// Read just the metadata used for access and display in a scoped search.
+    pub fn search_projected<'r>(&'r self, query: &SearchQuery, fields: &[&str]) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.search_body(query, crate::docs::projection(fields))
+    }
+
+    fn search_body<'r>(&'r self, query: &SearchQuery, body: String) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = query.index;
         if let Some(m) = &query.mistake {
             bail!("{}.{}: {m}", index.table.name(), index.name);
@@ -246,7 +255,7 @@ impl<'c> Read<'c> {
         if hits.is_empty() && !pinned {
             self.reads.borrow_mut().add("global", index.table.name());
         }
-        Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Search(hits.into_iter()))))
+        Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Search(hits.into_iter(), body))))
     }
 
     /// The rows that match, best first, at most `SEARCH_LIMIT`.
@@ -262,7 +271,12 @@ impl<'c> Read<'c> {
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         // Keep the worst hit at the top so a new hit can displace it without growing the heap.
         let mut hits = BinaryHeap::new();
+        let mut retained = HashSet::new();
         'rows: while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            if retained.contains(id) {
+                continue;
+            }
             for (i, (_, want)) in query.eq.iter().enumerate() {
                 if !want.admits(row.get_ref(3 + i)?.as_str_or_null()?)? {
                     continue 'rows;
@@ -273,20 +287,23 @@ impl<'c> Read<'c> {
                 continue;
             }
             // `+ 0.0` makes a negative zero positive, as Postgres orders the two as equal.
-            let hit = Hit { rank: rank(&vector, &tsquery) + 0.0, id: row.get(0)?, created: row.get(1)? };
+            let hit = Hit { rank: rank(&vector, &tsquery) + 0.0, id: id.to_owned(), created: row.get(1)? };
             if hits.len() < SEARCH_LIMIT {
+                retained.insert(hit.id.clone());
                 hits.push(hit);
             } else if let Some(mut worst) = hits.peek_mut().filter(|worst| hit < **worst) {
+                retained.remove(&worst.id);
+                retained.insert(hit.id.clone());
                 *worst = hit;
             }
         }
         Ok(hits.into_sorted_vec())
     }
 
-    pub(crate) fn search_row(&self, table: Table, hit: Hit) -> Result<Doc> {
+    pub(crate) fn search_row(&self, table: Table, hit: Hit, projection: &str) -> Result<Doc> {
         let body: String = self
             .conn
-            .prepare_cached(&format!("select doc from {} where id = ?1", table.name()))?
+            .prepare_cached(&format!("select {projection} from {} where id = ?1", table.name()))?
             .query_row([&hit.id], |r| r.get(0))?;
         row_to_doc(hit.id, hit.created, &body)
     }
@@ -297,6 +314,26 @@ impl<'c> Read<'c> {
 fn candidates(query: &SearchQuery, probes: &[String]) -> (String, Vec<Sql>) {
     let index = query.index;
     let mut params = Vec::new();
+    let scope = query.eq.iter().find_map(|(f, want)| match want {
+        Want::Equal(Value::String(value)) if Some(f) == index.filter_fields.first() => Some(value),
+        _ => None,
+    });
+    if let Some(value) = scope {
+        params.push(Sql::Text(value.clone()));
+    }
+    let rank = index.rank_table();
+    let words_table = index.sql_name();
+    let table = if scope.is_some() { format!("scope_{words_table}") } else { words_table };
+    let mut columns = format!("{rank}.id, created, vector");
+    let mut filters = String::new();
+    for (field, want) in &query.eq {
+        columns += &format!(", filter_{field}");
+        if let Want::Equal(Value::String(value)) = want {
+            params.push(Sql::Text(value.clone()));
+            filters +=
+                &format!(" and json_type(filter_{field}) = 'text' and (filter_{field} ->> '$') = ?{}", params.len());
+        }
+    }
     let mut words = Vec::new();
     for p in probes {
         params.push(Sql::Text(p.clone()));
@@ -305,22 +342,13 @@ fn candidates(query: &SearchQuery, probes: &[String]) -> (String, Vec<Sql>) {
             params.push(Sql::Text(end));
             range += &format!(" and lexeme < ?{}", params.len());
         }
-        words.push(format!("select id from {} where {range}", index.sql_name()));
+        let scope = if scope.is_some() { "scope = ?1 and " } else { "" };
+        // A row can match several postings. Stream them and deduplicate in the bounded heap.
+        words.push(format!(
+            "select {columns} from {table} cross join {rank} on {rank}.id = {table}.id where {scope}{range}{filters}"
+        ));
     }
-    let mut sql = String::from("select id, created, vector");
-    for (f, _) in &query.eq {
-        sql += &format!(", filter_{f}");
-    }
-    sql += &format!(" from {} where id in ({})", index.rank_table(), words.join(" union all "));
-    // A string filter is asked of SQLite too, so rows of other workspaces never leave it.
-    // The JSON is the field when it is a string, so this only drops rows `admits` would.
-    for (f, want) in &query.eq {
-        if let Want::Equal(Value::String(s)) = want {
-            params.push(Sql::Text(s.clone()));
-            sql += &format!(" and json_type(filter_{f}) = 'text' and (filter_{f} ->> '$') = ?{}", params.len());
-        }
-    }
-    (sql, params)
+    (words.join(" union all "), params)
 }
 
 /// The words to look up: the query's operands (all prefixes), leaving out any that another of them
@@ -480,6 +508,34 @@ macro_rules! search_ranking {
     };
 }
 pub(crate) use search_ranking;
+
+/// Postings keyed by their first scope filter, so a prefix seeks inside one workspace or user.
+#[rustfmt::skip]
+macro_rules! scoped_search {
+    ($table:literal, $name:literal, $field:literal, $scope:literal) => {
+        concat!(
+            "create table scope_", $table, "_", $name,
+            " (scope text not null, lexeme text not null, id text not null, primary key (scope, lexeme, id)) without rowid;\n",
+            "insert into scope_", $table, "_", $name,
+            " select t.doc ->> '$.", $scope, "', w.lexeme, w.id from ", $table, "_", $name,
+            " w join ", $table, " t on t.id = w.id where json_type(t.doc, '$.", $scope, "') = 'text';\n",
+            "create trigger scope_", $table, "_", $name, "_insert after insert on ", $table, " begin",
+            " insert into scope_", $table, "_", $name, " select new.doc ->> '$.", $scope, "', value, new.id",
+            " from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')) where json_type(new.doc, '$.", $scope, "') = 'text'; end;\n",
+            "create trigger scope_", $table, "_", $name, "_update after update of doc on ", $table,
+            " when old.doc -> '$.", $field, "' is not new.doc -> '$.", $field, "' or old.doc -> '$.", $scope,
+            "' is not new.doc -> '$.", $scope, "' begin",
+            " delete from scope_", $table, "_", $name, " where scope = old.doc ->> '$.", $scope, "' and id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "')));",
+            " insert into scope_", $table, "_", $name, " select new.doc ->> '$.", $scope, "', value, new.id",
+            " from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')) where json_type(new.doc, '$.", $scope, "') = 'text'; end;\n",
+            "create trigger scope_", $table, "_", $name, "_delete after delete on ", $table, " begin",
+            " delete from scope_", $table, "_", $name, " where scope = old.doc ->> '$.", $scope, "' and id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "'))); end;\n",
+        )
+    };
+}
+pub(crate) use scoped_search;
 
 #[cfg(test)]
 mod tests {
@@ -674,11 +730,15 @@ mod tests {
             let table = index.rank_table();
             assert!(plan.contains(&format!("SEARCH {table} USING PRIMARY KEY (id=?)")), "{plan}");
             assert_eq!(
-                plan.matches(&format!("SEARCH {words} USING PRIMARY KEY (lexeme>? AND lexeme<?)")).count(),
+                plan.matches(&format!("SEARCH scope_{words} USING PRIMARY KEY (scope=? AND lexeme>? AND lexeme<?)"))
+                    .count(),
                 2,
                 "{plan}"
             );
-            assert!(!plan.contains("SCAN"), "{plan}");
+            assert!(
+                !plan.contains("SCAN") && !plan.contains("LIST SUBQUERY") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
         }
         assert!(declared > 0);
     }

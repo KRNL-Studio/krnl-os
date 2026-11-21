@@ -2,7 +2,7 @@
 //! search reads issues by.
 
 use super::{Migration, Schema};
-use crate::search::search_ranking;
+use crate::search::{scoped_search, search_ranking};
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -30,6 +30,10 @@ pub(super) static SCHEMA: Schema = Schema {
         Migration {
             name: "issues/003-rank-vectors",
             sql: search_ranking!("issues", "search_title", "title", "workspaceId"),
+        },
+        Migration {
+            name: "issues/004-scoped-postings",
+            sql: scoped_search!("issues", "search_title", "title", "workspaceId"),
         },
     ],
     indexes: &[

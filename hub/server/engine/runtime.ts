@@ -28,7 +28,7 @@ import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { currentRequestId } from '../requestLog';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import type { Doc, Id, TableNames } from '../../convex/_generated/dataModel';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -848,7 +848,7 @@ async function fillStream(e: Exec, s: Stream) {
     const tq = `to_tsquery('simple', ${p.add(q)})`;
     const lim = Math.min(s.filters.length ? 1024 : (s.limit ?? 1024), 1024);
     const rows = (await db.unsafe(
-      `select id, tbl, creation_time, doc from ${D()} where ${where} and ${tsvExpr(s.search.field)} @@ ${tq} order by ts_rank(${tsvExpr(s.search.field)}, ${tq}) desc, creation_time desc limit ${lim}`,
+      rankedSql('doc', where, s.search.field, tq, lim),
       p.values as never[],
     )) as unknown as Row[];
     s.buffer.push(...rows.map(toDoc));
@@ -864,6 +864,32 @@ async function fillStream(e: Exec, s: Stream) {
   const docs = rows.map(toDoc);
   if (docs.length) s.last = s.fields.map((f) => fieldValue(docs[docs.length - 1], f));
   s.buffer.push(...docs);
+}
+
+function rankedSql(doc: string, where: string, field: string, tq: string, limit: number) {
+  const vector = tsvExpr(field);
+  return `select id, tbl, creation_time, ${doc} as doc from ${D()} where ${where} and ${vector} @@ ${tq} order by ts_rank(${vector}, ${tq}) desc, creation_time desc, id collate "C" desc limit ${limit}`;
+}
+
+/** The command menu checks access on ranked metadata before loading a body. */
+export async function* projectedSearchRows<T extends TableNames, F extends keyof Doc<T> & string>(
+  table: T, index: string, text: string, workspaceId: Id<'workspaces'>, fields: readonly F[],
+) {
+  const e = current();
+  if (e.component) throw new Error('Workspace search belongs to the app');
+  const t = tableFor('', table);
+  const search = t.searchIndexes.find((s) => s.name === index && s.filterFields.includes('workspaceId'));
+  if (!search) throw new Error(`No workspace search index ${table}.${index}`);
+  await noteRangeRead(e, t, new Map([['workspaceId', workspaceId]]), []);
+  const query = tsQuery(text);
+  if (!query) return;
+  const p = new Params();
+  const where = `tbl = ${p.add(t.key)} and ${compare(p, 'workspaceId', '=', workspaceId)}`;
+  const tq = `to_tsquery('simple', ${p.add(query)})`;
+  const projected = fields.map((field) => { const key = `${p.add(field)}::text`; return `${key}, doc -> ${key}`; });
+  const cols = `jsonb_strip_nulls(jsonb_build_object(${projected.join(', ')}))`;
+  const rows = await dbOf(e).unsafe(rankedSql(cols, where, search.searchField, tq, 1024), p.values as never[]) as unknown as Row[];
+  for (const row of rows) yield toDoc(row) as Pick<Doc<T>, F | '_id' | '_creationTime'>;
 }
 
 async function streamNext(e: Exec, s: Stream): Promise<Record<string, any> | null> {

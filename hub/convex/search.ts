@@ -4,7 +4,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, atLeast, folderPath, memberOf } from './lib/access';
 import { plain } from './lib/mentions';
 import { takeVisible } from './lib/scan';
-import { boardSearchRows } from '../server/engine/runtime';
+import { boardSearchRows, projectedSearchRows } from '../server/engine/runtime';
 
 const hit = v.object({
   kind: v.union(v.literal('issue'), v.literal('doc'), v.literal('message'), v.literal('board'), v.literal('folder'), v.literal('row')),
@@ -40,7 +40,7 @@ export const all = query({
 
     // Each kind walks its matches and keeps the first few I can see, so hits I cannot see never crowd them out.
     const issues = await takeVisible(
-      ctx.db.query('issues').withSearchIndex('search_title', (s) => s.search('title', text).eq('workspaceId', workspaceId)),
+      projectedSearchRows('issues', 'search_title', text, workspaceId, ['workspaceId', 'projectId', 'folderId', 'title', 'number']),
       10,
       async (i) => atLeast((await perms(i)).issues, 'view'),
     );
@@ -52,15 +52,16 @@ export const all = query({
     // Docs match on their title as well as their text.
     const lower = text.toLowerCase();
     const seen = new Set<string>();
-    const docVisible = async (d: Doc<'docs'>) => !seen.has(d._id) && !d.databaseRowId && !d.archived && atLeast((await perms(await ac.listPlace(d))).docs, 'view');
+    const docFields = ['workspaceId', 'projectId', 'folderId', 'parentId', 'databaseRowId', 'databaseTemplateId', 'archived', 'title'] as const;
+    const docVisible = async (d: Pick<Doc<'docs'>, '_id' | typeof docFields[number]>) => !seen.has(d._id) && !d.databaseRowId && !d.archived && atLeast((await perms(await ac.listPlace(d))).docs, 'view');
     const byTitle = await takeVisible(
-      ctx.db.query('docs').withSearchIndex('search_title', (s) => s.search('title', text).eq('workspaceId', workspaceId)),
+      projectedSearchRows('docs', 'search_title', text, workspaceId, docFields),
       5,
       async (d) => d.title.toLowerCase().includes(lower) && (await docVisible(d)),
     );
     for (const d of byTitle.rows) seen.add(d._id);
     const byText = await takeVisible(
-      ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', text).eq('workspaceId', workspaceId)),
+      projectedSearchRows('docs', 'search_markdown', text, workspaceId, docFields),
       10,
       docVisible,
     );
@@ -95,7 +96,7 @@ export const all = query({
 
     const channels = new Map<string, Doc<'channels'>>();
     const messages = await takeVisible(
-      ctx.db.query('messages').withSearchIndex('search_body', (s) => s.search('body', text).eq('workspaceId', workspaceId)),
+      projectedSearchRows('messages', 'search_body', text, workspaceId, ['channelId']),
       10,
       async (m) => {
         const channel = await ctx.db.get('channels', m.channelId);
@@ -105,7 +106,8 @@ export const all = query({
         return true;
       },
     );
-    for (const m of messages.rows) {
+    for (const found of messages.rows) {
+      const m = (await ctx.db.get('messages', found._id))!;
       const channel = channels.get(m._id)!;
       const author = await ctx.db.get('members', m.authorId);
       const names = new Map<string, string>();

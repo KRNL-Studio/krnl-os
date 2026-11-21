@@ -267,7 +267,7 @@ pub(crate) enum Rows<'r, 'c> {
     Scan(Scan<'r, 'c>),
     Index(IndexScan<'r, 'c>),
     /// Ranked ids. Read a document only when the walk reaches it (search.rs).
-    Search(std::vec::IntoIter<crate::search::Hit>),
+    Search(std::vec::IntoIter<crate::search::Hit>, String),
 }
 
 impl<'r, 'c> Tracked<'r, 'c> {
@@ -300,7 +300,7 @@ impl Iterator for Tracked<'_, '_> {
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
-            Rows::Search(s) => s.next().map(|hit| self.read.search_row(self.table, hit)),
+            Rows::Search(s, body) => s.next().map(|hit| self.read.search_row(self.table, hit, body)),
         };
         match next? {
             Ok(d) => {
