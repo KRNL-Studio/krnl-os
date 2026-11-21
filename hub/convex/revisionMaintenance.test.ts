@@ -6,6 +6,7 @@ import { setup, signIn } from '../tests/setup';
 import postgres from 'postgres';
 import { newId } from '../server/engine/ids';
 import { APP_NUMBERS } from '../server/engine/registry';
+import { insertDocuments } from '../server/engine/runtime';
 
 test('a week-long 200 KiB diary automatically stays under 48 MiB and protects legacy restore sources', async () => {
   const t = setup();
@@ -92,3 +93,28 @@ test('a week-long 200 KiB diary automatically stays under 48 MiB and protects le
       '\n',
   );
 }, 120_000);
+
+test('thinning resumes after deleting the boundary of a page of tied snapshots', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Diary' });
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Diary' });
+  await t.finishAllScheduledFunctions(() => {});
+  const first = await t.run(async (ctx) => {
+    const original = await ctx.db.query('docRevisions').withIndex('by_docId_and_revision', (q) => q.eq('docId', docId)).first();
+    await ctx.db.patch('docRevisions', original!._id, { createdAt: 0 });
+    return original!;
+  });
+  const ids = Array.from({ length: 136 }, () => newId(APP_NUMBERS.docRevisions)).sort().reverse();
+  const latest = ids.pop()!;
+  await t.run(() => insertDocuments('docRevisions', [...ids, latest].map((id, i) => ({
+    _id: id, _creationTime: 1, docId, workspaceId, revision: i + 2,
+    createdAt: id === latest ? 1500 : 1000, createdBy: first.createdBy, kind: 'edit',
+  }))));
+  await t.mutation(internal.revisionMaintenance.compact, { docId, cutoff: 2000, phase: 'thin' });
+  await t.finishAllScheduledFunctions(() => {});
+  const kept = await t.run((ctx) =>
+    ctx.db.query('docRevisions').withIndex('by_docId_and_revision', (q) => q.eq('docId', docId)).take(137),
+  );
+  expect(kept.map((row) => row._id)).toEqual([first._id, ids[0], latest]);
+});

@@ -216,6 +216,13 @@ impl Cursor {
         Self::decode_keys(s, usize::MAX)
     }
 
+    /// Decode a full-precision cursor from a job, including when it has deleted the boundary row.
+    pub fn decode_exact(s: &str) -> Option<Cursor> {
+        let mut cursor = Self::decode(s)?;
+        cursor.from_wire = false;
+        Some(cursor)
+    }
+
     fn decode_keys(s: &str, limit: usize) -> Option<Cursor> {
         let Value::Array(items) = serde_json::from_str(s).ok()? else { return None };
         let keys = items

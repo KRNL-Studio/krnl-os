@@ -984,7 +984,11 @@ async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound
   return keys.map((k, i) => (i === place ? time : k));
 }
 
-async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number }) {
+async function queryPage(
+  e: Exec,
+  a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number },
+  exact = false,
+) {
   if (++e.paginated > 1) throw new Error('Only a single paginated query (`.paginate()`) is allowed per function execution.');
   const s = openStream(e, a.query);
   if (s.search) throw new Error('Paginating a search is not supported');
@@ -993,7 +997,11 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   let continueCursor = '_end_cursor';
   let isDone = false;
   if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
-  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor, bound === 'end' ? s.fields.length : undefined), bound) : null);
+  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => {
+    if (!cursor || cursor === '_end_cursor') return null;
+    const keys = decodeCursor(cursor, bound === 'end' ? s.fields.length : undefined);
+    return exact ? keys : exactCursor(db, s, keys, bound);
+  };
   const [first, end] = await Promise.all([resume(a.cursor, 'start'), resume(a.endCursor, 'end')]);
   let lastKeys: (Value | undefined)[] | null = first;
   const scanned: Record<string, any>[] = [];
@@ -1031,6 +1039,17 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   if (continueCursor === '_end_cursor') isDone = true;
   await noteRangeRead(e, s.t, s.eqs, page.length ? page : scanned);
   return { page, isDone, continueCursor, splitCursor: null, pageStatus: null };
+}
+
+/** Revision jobs write full-precision cursors. Thinning can delete the page's boundary row,
+ * so resuming at the exact saved key also avoids revisiting the snapshots the job has kept. */
+export async function revisionPage(docId: Id<'docs'>, cursor: string | null, cutoff?: number) {
+  const range: RangeExpr[] = [{ type: 'Eq', fieldPath: 'docId', value: docId }];
+  if (cutoff !== undefined) range.push({ type: 'Lt', fieldPath: 'createdAt', value: convexToJson(cutoff) });
+  const indexName = cutoff === undefined ? 'docRevisions.by_docId_and_revision' : 'docRevisions.by_docId_and_createdAt';
+  const query: Plan = { source: { type: 'IndexRange', indexName, range, order: 'desc' }, operators: [] };
+  const result = await queryPage(current(), { query, cursor, pageSize: 50 }, true);
+  return { ...result, page: result.page as Doc<'docRevisions'>[] };
 }
 
 /* ---------------------------------------------------------------- functions */
