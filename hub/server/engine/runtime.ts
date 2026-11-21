@@ -283,6 +283,9 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (silent(t)) return;
   if (t.key === 'boards' && quietBoardWrite(docs[0], docs[1])) return;
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
+  const [before, after] = docs;
+  const rankOnly = t.key === 'issues' && before && after && before.rank !== after.rank
+    && [...Object.keys(before), ...Object.keys(after)].every((k) => k === 'rank' || k === '_creationTime' || JSON.stringify(before[k]) === JSON.stringify(after[k]));
   for (const d of docs) {
     if (!d) continue;
     if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
@@ -290,6 +293,11 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
     const scopes = await scopesOf(e, t, d);
     for (const s of scopes) addTo(e.writes, s, t.key);
     if (!scopes.length) addTo(e.writes, 'global', t.key);
+    // Rank maintenance keeps the same column order. Wake the board without naming the moved rows' other references.
+    if (rankOnly) {
+      if (pinnable(d.projectId)) addTo(e.writes, `id:${d.projectId}`, t.key);
+      continue;
+    }
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }

@@ -174,6 +174,11 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
             w.writes.borrow_mut().add(format!("id:{id}"), "databaseSchema");
         }
     }
+    let rank_only = table == Table::Issues
+        && before.zip(after).is_some_and(|(b, a)| {
+            b.get("rank") != a.get("rank")
+                && b.keys().chain(a.keys()).all(|key| key == "rank" || b.get(key) == a.get(key))
+        });
     for doc in [before, after].into_iter().flatten() {
         let scopes = scopes_of(w, table, doc)?;
         let mut writes = w.writes.borrow_mut();
@@ -194,6 +199,13 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
         for s in scopes {
             writes.add(s, table.name());
         }
+        // TS: hub/server/engine/runtime.ts (noteWrite). Wake the board without naming other references.
+        if rank_only {
+            if let Some(project) = doc.get("projectId").and_then(pinnable) {
+                writes.add(format!("id:{project}"), table.name());
+            }
+            continue;
+        }
         for (k, v) in doc {
             if k != "_id" {
                 if let Some(id) = pinnable(v) {
@@ -213,6 +225,26 @@ mod tests {
 
     fn obj(v: Value) -> Doc {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn issue_rank_maintenance_does_not_name_the_restricted_folder() {
+        let store = Store::open(&temp_db("issue-rank-topics"), &[4u8; 32]).unwrap();
+        let (space, project, issue) = store
+            .write(|w| {
+                let space = w.insert(Table::Workspaces, Doc::new())?;
+                let project = w.insert(Table::Projects, obj(json!({ "workspaceId": space })))?;
+                let folder = w.insert(Table::Folders, obj(json!({ "workspaceId": space, "projectId": project })))?;
+                let issue = w.insert(
+                    Table::Issues,
+                    obj(json!({ "workspaceId": space, "projectId": project, "folderId": folder, "rank": 1024 })),
+                )?;
+                Ok((space, project, issue))
+            })
+            .unwrap();
+        let (_, writes) =
+            store.write_tracked(|w| w.patch(Table::Issues, &issue, obj(json!({ "rank": 4096 })))).unwrap();
+        assert_eq!(writes.0.keys().cloned().collect::<Vec<_>>(), [format!("id:{project}"), format!("ws:{space}")]);
     }
 
     // TS: hub/server/engine/runtime.ts:191 (VIA).

@@ -82,8 +82,6 @@ const DUPLICATE_CHOICES: usize = 200;
 const ASSIGNABLE_READ: usize = 1000;
 /// Earlier descriptions kept per issue.
 const DESCRIPTIONS_KEPT: usize = 50;
-/// Cards renumbered when a column runs out of room between ranks.
-const COLUMN_MAX: usize = 5000;
 
 fn status_label(s: &str) -> &'static str {
     match s {
@@ -2092,24 +2090,38 @@ fn neighbour(r: &Read, issue: &Doc, card: &Doc, down: bool) -> AppResult<Option<
     Ok(walk_for_change(r, &range, order, 1, |c| str_of(c, "_id") != id)?.pop())
 }
 
-/// Renumbers a column in its order, with `issue` put just below `above` (at the top when none), so there is room
-/// again between cards.
-fn reorder(w: &Write, ac: &Access, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
+/// Spreads the cards immediately beside a drop until there is room, keeping their relative order.
+fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
     let id = str_of(issue, "_id");
-    let mut order = walk_for_change(w, &column(str_of(issue, "projectId"), status)?, Order::Asc, COLUMN_MAX, |c| {
-        str_of(c, "_id") != id
-    })?;
-    let at = above.and_then(|a| order.iter().position(|c| str_of(c, "_id") == str_of(a, "_id"))).map_or(0, |i| i + 1);
-    order.insert(at, issue.clone());
-    for (i, c) in order.iter().enumerate() {
-        let rank = ((i + 1) * 1024) as f64;
-        if f64_of(c, "rank") == Some(rank) && str_of(c, "_id") != id {
-            continue;
+    let mut pending = id.to_owned();
+    let mut upper = above.map(rank_of);
+    let mut ranks = Vec::new();
+    let mut range = column(str_of(issue, "projectId"), status)?;
+    if let Some(rank) = upper {
+        range = range.gt("rank", js_number(rank));
+    }
+    let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let found = w.walk(&range, Order::Asc, None)?.filter(|card| {
+        if str_of(card, "_id") == id {
+            return false;
         }
-        if !ac.can(&Place::of(c), Feature::Issues, Level::Edit)? {
-            return Err(conflict("That card has moved. Refresh the board and try again"));
+        let lower = rank_of(card);
+        let rank = upper.map_or(lower - 1024.0, |u| (u + lower) / 2.0);
+        if upper.is_none_or(|u| u < rank) && rank < lower {
+            ranks.push((pending.clone(), rank));
+            return true;
         }
-        w.patch(Table::Issues, str_of(c, "_id"), fields(json!({ "rank": js_number(rank) })))?;
+        ranks.push((std::mem::replace(&mut pending, str_of(card, "_id").to_owned()), lower));
+        upper = Some(lower);
+        false
+    });
+    found.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, 1);
+    if ranks.last().is_none_or(|(id, _)| *id != pending) {
+        let upper = upper.unwrap_or(0.0);
+        ranks.push((pending, upper + 1024.0_f64.max(upper.abs() * f64::EPSILON)));
+    }
+    for (id, rank) in ranks {
+        w.patch(Table::Issues, &id, fields(json!({ "rank": js_number(rank) })))?;
     }
     Ok(())
 }
@@ -2149,6 +2161,30 @@ pub(crate) fn move_issue_for(
     let above = before.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
     let below = after.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
     let stays = status == str_of(issue, "status");
+    // TS: hub/convex/issues.ts (moveIssueFor). A hidden card in the gap does not turn a no-op into a write.
+    let at = rank_of(issue);
+    let gap = above.as_ref().map(|card| (rank_of(card), at)).or_else(|| below.as_ref().map(|card| (at, rank_of(card))));
+    if let Some((low, high)) = gap.filter(|(low, high)| stays && low < high) {
+        let range = column(str_of(issue, "projectId"), status)?.gt("rank", js_number(low)).lt("rank", js_number(high));
+        let failed = std::cell::RefCell::new(None);
+        let walk = w.walk(&range, Order::Asc, None)?.take_while(|_| failed.borrow().is_none());
+        let blocker = walk.visible_take(
+            &viewer_for(me),
+            &|_: &Viewer, card: &Doc| {
+                ac.can(&Place::of(card), Feature::Issues, Level::View).unwrap_or_else(|err| {
+                    *failed.borrow_mut() = Some(err);
+                    false
+                })
+            },
+            1,
+        );
+        if let Some(err) = failed.into_inner() {
+            return Err(err);
+        }
+        if blocker.is_empty() {
+            return Ok(());
+        }
+    }
     if !stays {
         update_issue(ctx, w, me, &status_change(issue_id, status, false), false, None)?;
     }
@@ -2163,24 +2199,19 @@ pub(crate) fn move_issue_for(
         (None, Some(below)) => (neighbour(w, issue, &below, false)?, Some(below)),
         (None, None) => return Ok(()),
     };
-    let at = rank_of(issue);
     let fits = |rank: f64| {
         upper.as_ref().is_none_or(|u| rank_of(u) < rank) && lower.as_ref().is_none_or(|l| rank < rank_of(l))
     };
-    // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
-    if stays && fits(at) {
-        return Ok(());
-    }
     let rank = match (&upper, &lower) {
         (Some(u), Some(l)) => (rank_of(u) + rank_of(l)) / 2.0,
         (Some(u), None) => rank_of(u) + 1024.0,
         (None, l) => l.as_ref().map_or(0.0, rank_of) - 1024.0,
     };
-    // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+    // Halving runs out of floating-point room after about 40 drops into one gap. Then nearby ranks are spread out.
     if fits(rank) {
         w.patch(Table::Issues, issue_id, fields(json!({ "rank": js_number(rank) })))?;
     } else {
-        reorder(w, &ac, issue, status, upper.as_ref())?;
+        reorder(w, issue, status, upper.as_ref())?;
     }
     touch_issue(w, issue_id)?;
     Ok(())

@@ -23,6 +23,7 @@ use crate::access::{access, in_workspace, run_starters, visible_project_ids, Fea
 use crate::functions::github::merges_move;
 use crate::functions::github_issue_links::links_of;
 use crate::functions::github_store::project_repos;
+use crate::functions::inbox::notice_visibility;
 use crate::functions::js::{js_len, js_number_text, js_slice, js_trim, truthy};
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
@@ -197,25 +198,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     // A session sees its own items and the shared ones, never another live session's (KOB-13). A call with
     // no session (a run, an older kit) sees them all.
     let session = verified.session.as_deref();
-    // Whether another session that an item is for is still going (lib/sessionRoute.ts `live`), read once each.
-    let elsewhere: RefCell<std::collections::HashMap<String, bool>> = RefCell::default();
-    let held_elsewhere = |id: &str| -> AppResult<bool> {
-        if let Some(held) = elsewhere.borrow().get(id) {
-            return Ok(*held);
-        }
-        let held = crate::functions::session_route::live(r, str_of(me, "_id"), Some(id))?.is_some();
-        elsewhere.borrow_mut().insert(id.to_owned(), held);
-        Ok(held)
-    };
-    // TS: agentApi.ts:1373 mineToSee
-    let mine_to_see = |n: &Doc| -> AppResult<bool> {
-        let Some(s) = session else { return Ok(true) };
-        match n.get("sessionId").and_then(Value::as_str).filter(|x| !x.is_empty()) {
-            None => Ok(true),
-            Some(x) if x == s => Ok(true),
-            Some(x) => Ok(!held_elsewhere(x)?),
-        }
-    };
+    let sees_notice = notice_visibility(ctx, r, me, session);
     // Notices about what this agent can no longer see, or that are another session's, are skipped without using up the 30.
     let inbox_walk = r.scan(
         Table::Notifications,
@@ -224,7 +207,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         None,
     )?;
     let mut take = Take::new(&viewer, 30, 500);
-    take.feed(inbox_walk, &|n| Ok(mine_to_see(n)? && ac.sees_notice(n)?))?;
+    take.feed(inbox_walk, &sees_notice)?;
     let (inbox, _) = take.finish();
     let full = a.get("full") == Some(&Value::Bool(true));
     let look = Lookups::new(r);

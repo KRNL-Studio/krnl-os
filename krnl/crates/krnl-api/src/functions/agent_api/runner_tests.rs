@@ -584,27 +584,29 @@ fn a_run_cannot_mark_its_hidden_notices_done_or_reopen_them() {
 
 // TS: hub/convex/sealedRuns.test.ts:114 (KOB-516).
 #[test]
-fn a_card_move_cannot_renumber_a_hidden_issue() {
+fn a_card_move_into_a_tight_gap_keeps_hidden_cards_in_order() {
     let f = Sealed::new("hidden-rank");
     let above = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Above" }));
     let moving = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Moving" }));
+    let below = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Below" }));
+    let another = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Another hidden card" }));
+    let row = |i: &Value| f.w.app.store.read(|r| r.get(Table::Issues, i["id"].as_str().unwrap())).unwrap().unwrap();
+    f.w.patch(Table::Issues, another["id"].as_str().unwrap(), json!({ "folderId": row(&f.issue)["folderId"] }));
     let hidden_rank = 1024.0 + 1024.0 * f64::EPSILON;
-    for (issue, rank) in [(&above, 1024.0), (&f.issue, hidden_rank), (&moving, 4096.0)] {
+    for (issue, rank) in
+        [(&above, 1024.0), (&f.issue, hidden_rank), (&another, 2048.0), (&below, 3072.0), (&moving, 4096.0)]
+    {
         f.w.patch(Table::Issues, issue["id"].as_str().unwrap(), json!({ "rank": rank }));
     }
-    let args = json!({ "id": moving["key"], "after": above["key"] });
-    assert!(matches!(
-        f.w.dispatch(&f.hash, CODEX, "issue_update", args),
-        Reply::Refused { code, message, .. }
-          if code == "conflict" && message == "That card has moved. Refresh the board and try again"
-    ));
-    let rank_of = |i: &Value| {
-        f.w.app.store.read(|r| r.get(Table::Issues, i["id"].as_str().unwrap())).unwrap().unwrap()["rank"]
-            .as_f64()
-            .unwrap()
-    };
-    assert_eq!(rank_of(&f.issue), hidden_rank);
-    assert_eq!(rank_of(&moving), 4096.0);
+    f.w.ok(&f.hash, CODEX, "issue_update", json!({ "id": moving["key"], "after": above["key"] }));
+    let ranks = [&above, &moving, &f.issue, &another, &below].map(|i| row(i)["rank"].as_f64().unwrap());
+    assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]));
+    for (issue, rank) in [(&f.issue, 2048), (&another, 2050), (&moving, 2500)] {
+        f.w.patch(Table::Issues, issue["id"].as_str().unwrap(), json!({ "rank": rank }));
+    }
+    let before = row(&moving);
+    f.w.ok(&f.hash, CODEX, "issue_update", json!({ "id": moving["key"], "after": above["key"] }));
+    assert_eq!(row(&moving), before);
 }
 
 // TS: hub/convex/liveSessions.test.ts:94 (KOB-516).

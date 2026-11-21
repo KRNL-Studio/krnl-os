@@ -1060,8 +1060,6 @@ export const triage = mutation({
   },
 });
 
-const COLUMN_MAX = 5000;
-
 /** A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile. */
 async function beside(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
   if (id === issue._id) fail('bad_request', 'A card cannot be placed beside itself');
@@ -1071,20 +1069,29 @@ async function beside(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>, id: Id<'i
   return card;
 }
 
-/** Renumbers a column, in its order with `issue` put just below `above` (at the top when null), so there is room again between cards. */
-async function reorder(ctx: MutationCtx, ac: Access, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
-  const order = await ctx.db
-    .query('issues')
-    .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
-    .filter((q) => q.neq(q.field('_id'), issue._id))
-    .take(COLUMN_MAX);
-  order.splice(above ? order.findIndex((c) => c._id === above._id) + 1 : 0, 0, issue);
-  for (const [i, c] of order.entries()) {
-    const rank = (i + 1) * 1024;
-    if (c.rank === rank && c._id !== issue._id) continue;
-    if (!(await ac.can(c, 'issues', 'edit'))) fail('conflict', 'That card has moved. Refresh the board and try again');
-    await ctx.db.patch('issues', c._id, { rank });
+/** Spreads the cards immediately beside a drop until there is room. Their relative order stays the same. */
+async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
+  let pending = issue._id;
+  let upper = above?.rank;
+  const ranks: { id: Id<'issues'>; rank: number }[] = [];
+  const column = ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => {
+    const range = q.eq('projectId', issue.projectId).eq('status', status);
+    return above ? range.gt('rank', above.rank) : range;
+  });
+  for await (const card of column) {
+    if (card._id === issue._id) continue;
+    const rank = upper === undefined ? card.rank - 1024 : (upper + card.rank) / 2;
+    if ((upper === undefined || upper < rank) && rank < card.rank) {
+      ranks.push({ id: pending, rank });
+      break;
+    }
+    ranks.push({ id: pending, rank: card.rank });
+    pending = card._id;
+    upper = card.rank;
   }
+  if (ranks[ranks.length - 1]?.id !== pending)
+    ranks.push({ id: pending, rank: (upper ?? 0) + Math.max(1024, Math.abs(upper ?? 0) * Number.EPSILON) });
+  for (const { id, rank } of ranks) await ctx.db.patch('issues', id, { rank });
 }
 
 /** The card right next to `card` in its whole column, filtered or not: the next one down, or up. */
@@ -1132,6 +1139,19 @@ export async function moveIssueFor(
   const ac = access(ctx, me);
   const above = before ? await beside(ctx, ac, issue, before, status) : null;
   const below = after ? await beside(ctx, ac, issue, after, status) : null;
+  // Dropping back beside the same visible card leaves the issue untouched, even with hidden cards in the gap.
+  const anchor = above ?? below;
+  if (anchor && status === issue.status && (above ? above.rank < issue.rank : issue.rank < anchor.rank)) {
+    const low = Math.min(anchor.rank, issue.rank);
+    const high = Math.max(anchor.rank, issue.rank);
+    const { rows } = await takeVisible(
+      ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) =>
+        q.eq('projectId', issue.projectId).eq('status', status).gt('rank', low).lt('rank', high)),
+      1,
+      (card) => ac.can(card, 'issues', 'view'),
+    );
+    if (!rows.length) return;
+  }
   if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
   // A filtered board shows only some cards, so the cards dropped between may have hidden ones
   // between them. The card goes right after the one above (or right before the one below), between
@@ -1142,12 +1162,10 @@ export async function moveIssueFor(
       ? [await neighbour(ctx, issue, below, false), below]
       : [null, null];
   if (!upper && !lower) return;
-  // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
-  if (status === issue.status && (!upper || upper.rank < issue.rank) && (!lower || issue.rank < lower.rank)) return;
   const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
-  // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+  // Halving runs out of floating-point room after about 40 drops into one gap. Then nearby ranks are spread out.
   if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
-  else await reorder(ctx, ac, issue, status, upper);
+  else await reorder(ctx, issue, status, upper);
   await touchIssue(ctx, issueId);
 }
 

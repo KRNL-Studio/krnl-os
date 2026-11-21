@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{access, in_workspace, require_member, seen_member, Access};
+use crate::access::{access, in_workspace, require_member, seen_member, viewer_for, Access};
 use crate::rpc::{Ctx, Reply};
 use crate::App;
 
@@ -344,6 +344,34 @@ pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
 }
 
+// TS: hub/convex/inbox.ts:190 (noticeVisibility).
+pub(crate) fn notice_visibility<'a>(
+    ctx: &'a Ctx<'a>,
+    r: &'a Read<'a>,
+    me: &Doc,
+    session: Option<&'a str>,
+) -> impl Fn(&Doc) -> AppResult<bool> + 'a {
+    let ac = access(ctx, r, me);
+    let elsewhere: RefCell<HashMap<String, bool>> = RefCell::default();
+    move |n| {
+        if let Some(other) = text(n, "sessionId").filter(|other| session.is_some_and(|mine| mine != *other)) {
+            let cached = elsewhere.borrow().get(other).copied();
+            let held = match cached {
+                Some(held) => held,
+                None => {
+                    let held = super::session_route::live(r, str_of(ac.me(), "_id"), Some(other))?.is_some();
+                    elsewhere.borrow_mut().insert(other.to_owned(), held);
+                    held
+                }
+            };
+            if held {
+                return Ok(false);
+            }
+        }
+        ac.sees_notice(n)
+    }
+}
+
 /// The caller's own item, or a refusal. TS: inbox.ts:188
 fn mine(ctx: &Ctx, w: &Write, id: &str) -> AppResult<Doc> {
     let Some(n) = w.get(Table::Notifications, id)? else {
@@ -352,6 +380,9 @@ fn mine(ctx: &Ctx, w: &Write, id: &str) -> AppResult<Doc> {
     let me = require_member(ctx, w, str_of(&n, "workspaceId"))?;
     if str_of(&n, "recipientId") != str_of(&me, "_id") {
         return Err(AppError::app("forbidden", "Not yours"));
+    }
+    if !notice_visibility(ctx, w, &me, None)(&n)? {
+        return Err(AppError::app("not_found", "Already gone"));
     }
     Ok(n)
 }
@@ -424,19 +455,25 @@ fn once(ids: &[String]) -> Vec<&str> {
 pub fn mark_many_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let (workspace_id, ids) = many_args(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
-    Ok(mark_many_done_for(ctx, w, &me, &ids)?.0)
+    Ok(mark_many_done_for(ctx, w, &me, &ids, None)?.0)
 }
 
 /// markManyDone for the app and the agent API's done: the stamp to undo it by, and how many moved.
 /// TS: inbox.ts:235
-pub(crate) fn mark_many_done_for(ctx: &Ctx, w: &Write, me: &Doc, ids: &[String]) -> AppResult<(Value, usize)> {
+pub(crate) fn mark_many_done_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    ids: &[String],
+    session: Option<&str>,
+) -> AppResult<(Value, usize)> {
     bulk_limit(ids)?;
     let at = js_number(now_ms());
-    let ac = access(ctx, w, me);
+    let sees_notice = notice_visibility(ctx, w, me, session);
     let mut moved = 0;
     for id in ids {
         let Some(n) = w.get(Table::Notifications, id)? else { continue };
-        if str_of(&n, "recipientId") == str_of(me, "_id") && !truthy(n.get("doneAt")) && ac.sees_notice(&n)? {
+        if str_of(&n, "recipientId") == str_of(me, "_id") && !truthy(n.get("doneAt")) && sees_notice(&n)? {
             // An unread item is read at the same moment, so restoreDone can tell which to make
             // unread again. A snooze it was under ends.
             let read = n.get("readAt").cloned().unwrap_or_else(|| at.clone());
@@ -451,17 +488,23 @@ pub(crate) fn mark_many_done_for(ctx: &Ctx, w: &Write, me: &Doc, ids: &[String])
 pub fn reopen_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let (workspace_id, ids) = many_args(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
-    Ok(json!(reopen_many_for(ctx, w, &me, &ids)?))
+    Ok(json!(reopen_many_for(ctx, w, &me, &ids, None)?))
 }
 
 /// reopenMany for the app and the agent API's done with done: false. TS: inbox.ts:258
-pub(crate) fn reopen_many_for(ctx: &Ctx, w: &Write, me: &Doc, ids: &[String]) -> AppResult<usize> {
+pub(crate) fn reopen_many_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    ids: &[String],
+    session: Option<&str>,
+) -> AppResult<usize> {
     bulk_limit(ids)?;
-    let ac = access(ctx, w, me);
+    let sees_notice = notice_visibility(ctx, w, me, session);
     let mut moved = 0;
     for id in once(ids) {
         let Some(n) = w.get(Table::Notifications, id)? else { continue };
-        if str_of(&n, "recipientId") == str_of(me, "_id") && truthy(n.get("doneAt")) && ac.sees_notice(&n)? {
+        if str_of(&n, "recipientId") == str_of(me, "_id") && truthy(n.get("doneAt")) && sees_notice(&n)? {
             w.patch(Table::Notifications, id, fields(json!({ "doneAt": null })))?;
             moved += 1;
         }
@@ -501,9 +544,24 @@ pub fn restore_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("bad_request", "Too late to undo. Move items back from the Done tab."));
     }
     let range = index()?.eq("recipientId", me["_id"].clone()).eq("doneAt", js_number(at));
-    let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
-    let (page, more) =
-        w.walk(&range, Order::Asc, None)?.visible_page(&decides, &|_: &Viewer, _: &Doc| true, BULK_LIMIT);
+    let sees_notice = notice_visibility(ctx, w, &me, None);
+    let viewer = viewer_for(&me);
+    let failed = RefCell::new(None);
+    let walk = w.walk(&range, Order::Asc, None)?.take_while(|_| failed.borrow().is_none());
+    let (page, more) = walk.visible_page(
+        &viewer,
+        &|v: &Viewer, n: &Doc| {
+            in_workspace(v, n)
+                && sees_notice(n).unwrap_or_else(|e| {
+                    *failed.borrow_mut() = Some(e);
+                    false
+                })
+        },
+        BULK_LIMIT,
+    );
+    if let Some(err) = failed.into_inner() {
+        return Err(err);
+    }
     for n in page {
         let n = n.into_inner();
         let patch = if number(&n, "readAt") == Some(at) {
@@ -609,3 +667,56 @@ pub(crate) fn wake(w: &Write, ids: &[String]) -> AppResult<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use crate::functions::agent_api::tests::{message, World};
+
+    // TS: hub/convex/inbox.test.ts:555 (done and undo leave inaccessible notices alone).
+    #[test]
+    fn done_and_undo_leave_inaccessible_notices_alone() {
+        let w = World::new("inbox-undo-access");
+        let s = w.studio("KRNL");
+        let project = w.project(&s, "Project");
+        let issue = w.issue(&s, json!({ "projectId": project, "title": "Source" }));
+        let at = now_ms();
+        let (hidden, open, visible) = w
+            .app
+            .store
+            .write(|tx| {
+                let insert = |done: bool, hidden: bool| {
+                    let mut notice = fields(json!({
+                        "workspaceId": s.ws, "recipientId": s.owner, "kind": "mention", "title": "Notice",
+                    }));
+                    if hidden {
+                        notice.insert("issueId".into(), issue["id"].clone());
+                    }
+                    if done {
+                        notice.insert("doneAt".into(), json!(at));
+                        notice.insert("readAt".into(), json!(at));
+                    }
+                    tx.insert(Table::Notifications, notice)
+                };
+                let hidden = insert(true, true)?;
+                let open = insert(false, true)?;
+                for _ in 0..BULK_LIMIT {
+                    insert(true, true)?;
+                }
+                let visible = insert(true, false)?;
+                tx.delete(Table::Issues, issue["id"].as_str().unwrap())?;
+                Ok((hidden, open, visible))
+            })
+            .unwrap();
+
+        for (id, done) in [(&open, true), (&hidden, false)] {
+            let err = w.ui_as(&w.app.identity, "inbox:setDone", json!({ "id": id, "done": done })).unwrap_err();
+            assert_eq!(message(err), "Already gone");
+        }
+        assert_eq!(w.ui("inbox:restoreDone", json!({ "workspaceId": s.ws, "at": at })), false);
+        let row = |id| w.app.store.read(|r| r.get(Table::Notifications, id)).unwrap().unwrap();
+        assert_eq!(row(&hidden)["doneAt"], at);
+        assert!(!row(&open).contains_key("doneAt"));
+        assert!(!row(&visible).contains_key("doneAt"));
+    }
+}

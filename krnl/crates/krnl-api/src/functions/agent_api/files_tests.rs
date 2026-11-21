@@ -1047,3 +1047,32 @@ fn a_page_title_is_held_to_two_hundred_and_a_row_pages_to_two_thousand() {
     );
     assert_eq!(row(&w, Table::Docs, page_id.as_str().unwrap())["archived"], false);
 }
+
+// TS: hub/convex/liveSessions.test.ts:188 (done and reopen share checkin's session routing).
+#[test]
+fn done_and_reopen_respect_live_session_routing() {
+    let w = World::new("files-session-done-routing");
+    let s = w.studio("KRNL");
+    let (_, key, agent) = sessions(&w, &s);
+    let session = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(A))]).unwrap();
+    let make = |done: bool| {
+        let mut notice = json!({ "workspaceId": s.ws, "recipientId": agent, "kind": "mention", "title": "Routed to A", "sessionId": session["_id"] });
+        if done {
+            notice["doneAt"] = json!(now_ms());
+        }
+        w.put(Table::Notifications, notice)
+    };
+    let open = make(false);
+    let done = make(true);
+    for (notice, mark) in [(&open, true), (&done, false)] {
+        assert!(session_call(&w, &key, B, "done", json!({ "id": notice, "done": mark }))
+            .unwrap_err()
+            .contains("No such inbox item"));
+        let bulk = session_ok(&w, &key, B, "done", json!({ "ids": [notice], "done": mark }));
+        assert_eq!(bulk[if mark { "done" } else { "reopened" }], 0);
+    }
+    session_ok(&w, &key, A, "done", json!({ "id": open }));
+    session_ok(&w, &key, A, "session_end", json!({}));
+    let bulk = session_ok(&w, &key, B, "done", json!({ "ids": [done], "done": false }));
+    assert_eq!(bulk["reopened"], 1);
+}

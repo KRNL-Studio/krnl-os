@@ -185,3 +185,27 @@ test('a run, which has its own token, records no session', async () => {
   expect((await w.http({ agent: 'lead@rog', action: 'checkin', session: { cli: 'claude', id: A } }, token)).status).toBe(200);
   expect(await w.rows()).toEqual([]);
 });
+
+test('done and reopen use the same live session routing as checkin', async () => {
+  const w = await world();
+  const session = (id: string) => ({ cli: 'claude', id });
+  for (const id of [A, B]) await w.http({ action: 'checkin', session: session(id) });
+  const own = (await w.rows()).find((s) => s.cliSessionId === A);
+  const [open, done] = await w.t.run(async (ctx) => {
+    const notice = { workspaceId: w.ws, recipientId: own.agentId, sessionId: own._id, kind: 'mention' as const, title: 'Routed to A' };
+    return [await ctx.db.insert('notifications', notice), await ctx.db.insert('notifications', { ...notice, doneAt: Date.now() })];
+  });
+  for (const [id, mark] of [[open, true], [done, false]] as const) {
+    expect(await w.http({ action: 'done', session: session(B), args: { id, done: mark } })).toMatchObject({
+      status: 404, error: { message: 'No such inbox item' },
+    });
+    expect(await w.http({ action: 'done', session: session(B), args: { ids: [id], done: mark } })).toMatchObject({
+      status: 200, result: mark ? { done: 0 } : { reopened: 0 },
+    });
+  }
+  expect(await w.http({ action: 'done', session: session(A), args: { id: open } })).toMatchObject({ status: 200 });
+  await w.http({ action: 'session_end', session: session(A) });
+  expect(await w.http({ action: 'done', session: session(B), args: { ids: [done], done: false } })).toMatchObject({
+    status: 200, result: { reopened: 1 },
+  });
+});

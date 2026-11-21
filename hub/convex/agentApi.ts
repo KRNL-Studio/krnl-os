@@ -46,7 +46,7 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt, holdsClaim } from './lib/claims';
-import { live, mayPush, SESSION, type SessionRef } from './lib/sessionRoute';
+import { mayPush, SESSION, type SessionRef } from './lib/sessionRoute';
 import { sessionSeen } from './liveSessions';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { acceptProposalsFor, connectedRepo, dismissProposalsFor, dismissStrayFor, forProjectFor, linksOf, proposalsFor, setAutomationFor, setNoRepositoryFor, unlinkRepoFor } from './github';
@@ -1384,17 +1384,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // A session sees its own items and the shared ones, never another live session's (KOB-13). An item for a session
     // that has ended or gone quiet is shared again. A call with no session (a run, an older kit) sees them all.
     const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
-    const elsewhere = new Map<Id<'liveSessions'>, Promise<boolean>>();
-    const heldElsewhere = (id: Id<'liveSessions'>) => {
-      if (!elsewhere.has(id)) elsewhere.set(id, live(ctx, me._id, id).then(Boolean));
-      return elsewhere.get(id)!;
-    };
-    const mineToSee = async (n: Doc<'notifications'>) => !session || !n.sessionId || n.sessionId === session || !(await heldElsewhere(n.sessionId));
+    const { noticeVisibility } = await import('./inbox');
+    const seesNotice = noticeVisibility(ctx, me, session);
     // Notices about what this agent can no longer see, or that are another session's, are skipped without using up the 30.
     const { rows: inbox } = await takeVisible(
       ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
       30,
-      async (n) => (await mineToSee(n)) && ac.seesNotice(n),
+      seesNotice,
       500,
     );
     const full = a.full === true;
@@ -1472,20 +1468,21 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async done(ctx, me, a) {
     const done = bool(a, 'done') ?? true;
+    const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const { markManyDoneFor, noticeVisibility, reopenManyFor } = await import('./inbox');
     if (a.ids !== undefined) {
       // Many at once, as the app's "mark all done" does: only your own items that are still open move.
       if (a.id !== undefined) fail('bad_request', 'Give id or ids, not both');
       const ids = (Array.isArray(a.ids) ? a.ids : fail('bad_request', 'ids must be a list of inbox item IDs')).map(
         (x) => (typeof x === 'string' && ctx.db.normalizeId('notifications', x)) || fail('bad_request', `No such inbox item: ${shown(x)}`),
       );
-      const { markManyDoneFor, reopenManyFor } = await import('./inbox');
       // done: false puts several handled items back, as ticking them on the app's Done tab does (KOB-52).
-      if (!done) return { ok: true, reopened: await reopenManyFor(ctx, me, ids) };
-      return { ok: true, done: (await markManyDoneFor(ctx, me, ids)).moved };
+      if (!done) return { ok: true, reopened: await reopenManyFor(ctx, me, ids, session) };
+      return { ok: true, done: (await markManyDoneFor(ctx, me, ids, session)).moved };
     }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
-    if (!n || n.recipientId !== me._id || !(await access(ctx, me).seesNotice(n))) fail('not_found', 'No such inbox item');
+    if (!n || n.recipientId !== me._id || !(await noticeVisibility(ctx, me, session)(n))) fail('not_found', 'No such inbox item');
     // done: false puts a handled item back in the inbox, as the app's Reopen does.
     await ctx.db.patch(
       'notifications',

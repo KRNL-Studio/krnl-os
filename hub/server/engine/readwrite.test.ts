@@ -100,6 +100,15 @@ afterAll(async () => {
   await other.end();
 });
 
+test('issue rank maintenance wakes the board without naming a restricted folder', async () => {
+  const projectId = await runMutation(newRoot(rohit), pathOf(api.projects.create), { workspaceId, name: 'Rank topics' });
+  const folderId = await runMutation(newRoot(rohit), pathOf(api.folders.create), { projectId, name: 'Restricted' });
+  const { id } = await runMutation(newRoot(rohit), pathOf(api.issues.create), { projectId, folderId, title: 'Card' });
+  const root = newRoot(rohit);
+  await runInlineMutation(root, (ctx) => ctx.db.patch('issues', id, { rank: 4096 }));
+  expect([...root.writes.keys()].sort()).toEqual([`id:${projectId}`, `ws:${workspaceId}`].sort());
+});
+
 test('the connection really refuses writes unless a transaction says read write', async () => {
   expect((await leaked.unsafe('show default_transaction_read_only'))[0].default_transaction_read_only).toBe('on');
   await expect(leaked.begin((tx) => tx.unsafe('create temp table leak_probe (x int)'))).rejects.toThrow(

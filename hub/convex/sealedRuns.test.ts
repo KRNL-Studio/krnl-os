@@ -112,20 +112,32 @@ test('done and reopen skip notices a run cannot see, even when it owns them', as
   expect(rows.map((r) => r.doneAt)).toEqual([undefined, 123]);
 });
 
-test('moving a card refuses a column renumber that would rewrite a hidden issue', async () => {
+test('moving a card into a tight gap preserves the order of hidden cards', async () => {
   const { t, owner, res, issue: hidden, codex } = await world(false);
-  const [above, moving] = await Promise.all(['Above', 'Moving'].map((title) => owner.mutation(api.issues.create, { projectId: res, title })));
-  const hiddenRank = 1024 + 1024 * Number.EPSILON;
+  const [above, moving, below] = await Promise.all(['Above', 'Moving', 'Below'].map((title) => owner.mutation(api.issues.create, { projectId: res, title })));
+  const nextHidden = await owner.mutation(api.issues.create, { projectId: res, title: 'Another hidden card' });
   await t.run(async (ctx: any) => {
+    const source = await ctx.db.get('issues', hidden.id);
     await ctx.db.patch('issues', above.id, { rank: 1024 });
-    await ctx.db.patch('issues', hidden.id, { rank: hiddenRank });
+    await ctx.db.patch('issues', hidden.id, { rank: 1024 + 1024 * Number.EPSILON });
+    await ctx.db.patch('issues', nextHidden.id, { rank: 2048, folderId: source.folderId });
+    await ctx.db.patch('issues', below.id, { rank: 3072 });
     await ctx.db.patch('issues', moving.id, { rank: 4096 });
   });
-  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({
-    status: 409, error: { message: 'That card has moved. Refresh the board and try again' },
+  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({ status: 200 });
+  const ranks = await t.run(async (ctx: any) => Promise.all([above, moving, hidden, nextHidden, below].map(async ({ id }) => (await ctx.db.get('issues', id)).rank)));
+  expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+  expect(new Set(ranks).size).toBe(5);
+  // A hidden neighbour can appear between the same two visible cards without turning the next drop into a write.
+  await t.run(async (ctx: any) => {
+    await ctx.db.patch('issues', hidden.id, { rank: 2048 });
+    await ctx.db.patch('issues', nextHidden.id, { rank: 2050 });
+    await ctx.db.patch('issues', moving.id, { rank: 2500 });
   });
-  const ranks = await t.run(async (ctx: any) => Promise.all([hidden, moving].map(async ({ id }) => (await ctx.db.get('issues', id)).rank)));
-  expect(ranks).toEqual([hiddenRank, 4096]);
+  const read = () => t.run((ctx) => ctx.db.get('issues', moving.id));
+  const before = await read();
+  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({ status: 200 });
+  expect(await read()).toEqual(before);
 });
 
 test("with the device key, every agent on the device is cut to the starters of someone else's runs, until they end", async () => {
