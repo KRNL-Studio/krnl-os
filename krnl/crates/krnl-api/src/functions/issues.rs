@@ -32,6 +32,7 @@ use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
+use super::session_route::{session_for, About};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, ask_page, assert_can_at, current_members, directory_of, in_workspace, require_member, seen_member,
@@ -2440,11 +2441,14 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
         told.insert(str_of(m, "_id").to_owned());
         notify(w, &viewer, str_of(m, "_id"), notice("mention"))?;
         if str_of(m, "kind") == "agent" {
+            let session =
+                session_for(w, &viewer, str_of(m, "_id"), About { issue_id: Some(issue_id), ..Default::default() })?;
             let addressed = Addressed {
                 agent: Some(m),
                 by: Some(me),
                 issue_id: Some(issue_id),
                 comment: Some(text),
+                session: session.as_deref(),
                 ..Addressed::default()
             };
             on_agent_addressed(ctx, w, addressed)?;

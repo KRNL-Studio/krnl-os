@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { paginationOptsValidator, paginationResultValidator } from 'convex/server';
-import { mutation, query } from './_generated/server';
-import type { MutationCtx, QueryCtx } from './_generated/server';
+import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { sessionFor } from './lib/sessionRoute';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
 import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember } from './lib/access';
@@ -1141,7 +1141,7 @@ export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: I
   for (const m of mentioned) {
     told.add(m._id);
     await notify(ctx, m._id, { workspaceId: issue.workspaceId, kind: 'mention', actorId: me._id, title: `${key} ${issue.title}`, preview, issueId });
-    if (m.kind === 'agent') await onAgentAddressed(ctx, { agent: m, by: me, issueId, comment: text });
+    if (m.kind === 'agent') await onAgentAddressed(ctx, { agent: m, by: me, issueId, comment: text, session: await sessionFor(ctx, m._id, { issueId }) });
   }
   for (const to of [issue.assigneeId, issue.creatorId]) {
     if (!to || told.has(to)) continue;
