@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: revocation cuts prove the retained branch backward
+
+Decided for KOB-447 and KOB-462. A signed cut names the exact retained head. Proof progress
+walks from it toward sequence one, requiring the expected hash and sequence at each step.
+Proofs are indexed by stream and a BLAKE3 hash of the little-endian sequence followed by the
+32-byte head. Retained proofs remain available when membership replay voids a cut.
+
+An uncut stream freezes at the first competing sequence. Incomplete proofs keep the cut
+blocked. If both membership and scope controls pin a stream, their common verified prefix
+bounds replay. The repair transaction publishes the replacement accepted head after it has
+rebuilt the affected app rows and dependencies.
+
 ## 21 Nov 2026: native sync history has indexed, durable pages
 
 Decided for KOB-447 and KOB-462. The encrypted sync database keeps v2 signed history under
