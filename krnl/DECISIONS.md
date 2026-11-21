@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: scoped key wraps bind readers and policy epochs
+
+Decided for KOB-445 and KOB-450. V2 uses one canonical JSON signed HPKE record per recipient.
+Signatures and associated data carry v2 purpose labels. The wrap binds the workspace, place,
+feature, epoch, key ID, epoch's founding policy, issuer and recipient. New readers can get the
+history for their current grant. Forwarding and opening both check the current live reader.
+
+A membership loss that could have exposed the current epoch blocks new use until a signed
+policy advances it. The founding authority derives a stable key from its device key, the
+signed policy and full scope, so concurrent retries agree. A successor may rewrap retained
+history. It advances the epoch to publish a new key under its own device root. Competing
+retained key IDs block key selection until the epoch advances.
+
 ## 21 Nov 2026: v2 batches authenticate the frontier before decryption
 
 Decided for KOB-435, KOB-445, KOB-449 and KOB-450. V2 batches use canonical JSON headers and
