@@ -217,6 +217,12 @@ export function compare(p: Params, path: string, op: '=' | '>' | '>=' | '<' | '<
   return `${lhs} ${op} ${typed(value)}`;
 }
 
+/** Match a string with the typed keys of a document index. `value` is a SQL text expression. */
+export function indexedTextEquals(path: string, alias: string, value: string): string {
+  const [kind, scalar, text] = indexKey(path, `${alias}.${fieldExpr(path)}`);
+  return `(${kind} = 4 and ${scalar} = 'null'::jsonb and ${text} = ${value})`;
+}
+
 export type Order = 'asc' | 'desc';
 
 export function orderBy(fields: string[], order: Order): string {

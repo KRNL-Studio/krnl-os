@@ -22,7 +22,7 @@ import { compareValues, ConvexError, convexToJson, jsonToConvex, type JSONValue,
 import type { Sql, TransactionSql } from 'postgres';
 import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
-import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
+import { after, compare, indexedTextEquals, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { currentRequestId } from '../requestLog';
@@ -652,21 +652,23 @@ export async function archiveCreatedRows(databaseId: string, batchId: string, un
   const mark = databaseProfiler('undoCreated');
   const now = Date.now();
   const automatic = Object.fromEntries(properties.filter((p) => ['edited_time', 'edited_by'].includes(p.type)).map((p) => [p.id, p.type === 'edited_time' ? now : memberId]));
-  // Scope estimates can be stale immediately after import. Fence the ID lookup
-  // before scope/parent checks, so it cannot become a repeated database scan.
+  // Scope estimates can be stale immediately after import. Fence the row
+  // lookup and the per-row checks so the planner keeps the full index seeks.
   const rows = await tx.unsafe(
     `with eligible as materialized (
       select c.id as change_id, r.id as row_id
       from ${D()} c join lateral (select id, creation_time, doc from ${D()} where id = c.doc->>'rowId' and tbl = 'databaseRows' limit 1) r on true
-      where c.tbl = 'databaseChanges' and c.doc->'undoDatabaseId' = to_jsonb($1::text) and c.doc->'batchId' = to_jsonb($2::text)
+      where c.tbl = 'databaseChanges'
+        and ${indexedTextEquals('undoDatabaseId', 'c', '$1::text')}
+        and ${indexedTextEquals('batchId', 'c', '$2::text')}
         and r.doc->'databaseId' = to_jsonb($1::text)
         and c.doc->>'kind' = 'created' and c.doc->>'propertyId' = '__created' and c.doc->'undoneBy' is null
         and coalesce(c.doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(c.doc->'derived', 'false'::jsonb) = 'false'::jsonb
         and r.doc->'archived' = 'false'::jsonb and r.doc->'pageId' is null and r.doc->'parentId' is null
-        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and child.doc->'databaseId' = to_jsonb($1::text) and child.doc->'parentId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and edge.doc->'targetId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} note where note.tbl = 'databaseComments' and note.doc->'rowId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and later.doc->'rowId' = c.doc->'rowId' and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text))
+        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and ${indexedTextEquals('databaseId', 'child', '$1::text')} and ${indexedTextEquals('parentId', 'child', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and ${indexedTextEquals('targetId', 'edge', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} note where note.tbl = 'databaseComments' and ${indexedTextEquals('rowId', 'note', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and ${indexedTextEquals('rowId', 'later', "c.doc->>'rowId'")} and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text) offset 0)
     ), marked as (
       update ${D()} c set doc = c.doc || jsonb_build_object('undoneBy', $3::text) from eligible e where c.id = e.change_id returning c.id
     )
