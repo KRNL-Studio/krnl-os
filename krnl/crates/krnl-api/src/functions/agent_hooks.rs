@@ -51,16 +51,16 @@ pub(crate) struct Addressed<'a> {
 /// device of the agent it runs as), it gets a queued run; otherwise the inbox item is the hand-off, read at its next
 /// check-in. Only people who may use agents here can set one going.
 // TS: hub/convex/lib/agentHooks.ts:20
-pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResult<()> {
-    let (Some(agent), Some(by)) = (a.agent, a.by) else { return Ok(()) };
+pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResult<bool> {
+    let (Some(agent), Some(by)) = (a.agent, a.by) else { return Ok(false) };
     // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off, and summon refuses
     // a chain that has handed off too often (runs.ts, chainFor).
     if id(by) == id(agent) {
-        return Ok(());
+        return Ok(false);
     }
     // An archived agent hears nothing new and starts nothing, wherever its name still comes up.
     if truthy(agent.get("archivedAt")) {
-        return Ok(());
+        return Ok(false);
     }
     let issue = match a.issue_id {
         Some(issue_id) => w.get(Table::Issues, issue_id)?,
@@ -72,14 +72,14 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         .or_else(|| issue.as_ref().and_then(|i| text(i, "projectId")))
         .map(str::to_owned);
     if perms_for(ctx, w, by, project_id.as_deref())?.agents < Level::Edit {
-        return Ok(());
+        return Ok(false);
     }
     // An agent that cannot see where it was addressed (a folder it is not in) is not handed the words. Whoever
     // addressed it is the run's starter, so the run reaches no more than they can (lib/access.ts).
     if let Some(place) = a.channel.or(issue.as_ref()) {
         let folders = folders_of(ctx, w, str_of(agent, "workspaceId"))?;
         if !lets(ctx, w, &folders, text(place, "folderId"), agent)? {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -91,11 +91,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             let device = if s.get("agentId") == Some(&json!(id(agent))) { device_for(ctx, w, agent)? } else { None };
             if let Some(device) = device {
                 let last_seen = s.get("lastSeenAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
-                if !s.contains_key("endedAt")
-                    && now_ms() - last_seen < RESUME_QUIET_MS
+                let there =
+                    a.comment.is_some() || (!s.contains_key("endedAt") && now_ms() - last_seen < RESUME_QUIET_MS);
+                if there
+                    && (a.comment.is_none() || s.get("keyId") == device.key.get("_id"))
                     && may_push(w, &device.key, Some(id(by)))?
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -105,7 +107,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     let runs_on = host.unwrap_or_else(|| json!(id(agent)));
     let status = unique(w, Table::AgentStatus, &[("memberId", runs_on)])?;
     if !status.is_some_and(|s| truthy(s.get("runner"))) {
-        return Ok(());
+        return Ok(false);
     }
 
     // What was said, and the prompt a new run would get.
@@ -233,11 +235,12 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             if joined != was {
                 w.patch(Table::Runs, id(queued), fields(json!({ "prompt": joined })))?;
             }
-            return heard(id(queued), "It was added to the run waiting to start.");
+            heard(id(queued), "It was added to the run waiting to start.")?;
+            return Ok(true);
         }
     }
     if prompt.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // It waits for the run before it in this conversation: the one waiting, or the one running.
     let result = summon(
@@ -265,7 +268,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             if running.is_some() {
                 heard(&run_id, "It is busy here, so it picks this up when its current run ends.")?;
             }
-            return Ok(());
+            return Ok(true);
         }
         Err(refused) => refused,
     };
@@ -312,7 +315,8 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         issue_id: a.issue_id.map(str::to_owned),
         ..Notice::default()
     };
-    notify(w, &viewer_for(by), id(by), notice)
+    notify(w, &viewer_for(by), id(by), notice)?;
+    Ok(false)
 }
 
 /// Where `(<@agent>)\s*/new\b` first matches in a body: the end of the mention and the end of the match, so the
@@ -532,10 +536,6 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
     Ok(false)
 }
 
-/// The issues a run about several was given besides its first that are left with no run: still its
-/// agent's, on no other run of it, and seen by its requester. Called once the run has ended.
-/// TS: hub/convex/lib/agentHooks.ts:249
-fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> {
 // The Issues scope can precede Workspace. After a full cleanup batch, look for a confirmed blocker
 // in the same transaction, so unresolved links neither hold the claim nor hide a live run behind them.
 fn confirmed_batch_run_ahead(w: &Write, run: &Doc, issue_id: &str) -> AppResult<bool> {
@@ -561,6 +561,10 @@ fn confirmed_batch_run_ahead(w: &Write, run: &Doc, issue_id: &str) -> AppResult<
         .map_err(anyhow::Error::from)?)
 }
 
+/// The issues a run about several was given besides its first that are left with no run: still its
+/// agent's, on no other run of it, and seen by its requester. Called once the run has ended.
+/// TS: hub/convex/lib/agentHooks.ts:249
+fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> {
     let theirs = access(ctx, w, by);
     // Every row is read: a run is given at most BULK_MAX issues (cover).
     let range = Index::get(Table::RunIssues, "by_runId")?.eq("runId", id(run));
@@ -884,10 +888,6 @@ mod tests {
         assert_eq!(f.links(&batch), 1);
     }
 
-    // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
-    #[test]
-    fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
-        let f = Fixture::new("hooks-stale-rows");
     #[test]
     fn unresolved_links_neither_stall_a_claim_nor_hide_a_confirmed_blocker() {
         let f = Fixture::new("hooks-unresolved-budget");
@@ -917,6 +917,10 @@ mod tests {
         assert_eq!(f.links(&late), 501);
     }
 
+    // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
+    #[test]
+    fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
+        let f = Fixture::new("hooks-stale-rows");
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
         for status in ["done", "failed", "cancelled"] {

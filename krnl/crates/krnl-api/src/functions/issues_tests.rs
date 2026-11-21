@@ -152,7 +152,7 @@ fn an_issue_mention_goes_to_the_claim_session_without_a_duplicate_run() {
         Table::LiveSessions,
         json!({
             "workspaceId":studio.ws, "agentId":agent_id, "keyId":key, "ownerId":studio.owner,
-            "cli":"claude", "cliSessionId":"claiming-session", "handle":"abcd", "startedAt":now, "lastSeenAt":now,
+            "cli":"claude", "cliSessionId":"claiming-session", "handle":"abcd", "startedAt":now, "lastSeenAt":now - 15.0 * 60_000.0,
         }),
     );
     w.patch(Table::Issues, issue_id, json!({"claim":{"memberId":agent_id,"sessionId":session,"at":now}}));
@@ -168,4 +168,5 @@ fn an_issue_mention_goes_to_the_claim_session_without_a_duplicate_run() {
     comment("Check the updated FAQ");
     let run = w.first(Table::Runs, &[("agentId", json!(agent_id))]).unwrap();
     assert!(run["prompt"].as_str().unwrap().contains("Check the updated FAQ"));
+    assert_eq!(w.app.store.read(|r| r.count(Table::Notifications, &[("recipientId", json!(agent_id))])).unwrap(), 1);
 }

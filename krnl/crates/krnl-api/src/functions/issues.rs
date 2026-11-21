@@ -28,7 +28,7 @@ use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{notify, notify_routed, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
@@ -2439,10 +2439,13 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
     let mut told = HashSet::new();
     for m in &mentioned {
         told.insert(str_of(m, "_id").to_owned());
-        notify(w, &viewer, str_of(m, "_id"), notice("mention"))?;
-        if str_of(m, "kind") == "agent" {
-            let session =
-                session_for(w, &viewer, str_of(m, "_id"), About { issue_id: Some(issue_id), ..Default::default() })?;
+        let agent = str_of(m, "kind") == "agent";
+        let session = if agent {
+            session_for(w, &viewer, str_of(m, "_id"), About { issue_id: Some(issue_id), ..Default::default() })?
+        } else {
+            None
+        };
+        if agent {
             let addressed = Addressed {
                 agent: Some(m),
                 by: Some(me),
@@ -2451,8 +2454,11 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
                 session: session.as_deref(),
                 ..Addressed::default()
             };
-            on_agent_addressed(ctx, w, addressed)?;
+            if on_agent_addressed(ctx, w, addressed)? {
+                continue;
+            }
         }
+        notify_routed(w, &viewer, str_of(m, "_id"), notice("mention"), Some(session))?;
     }
     for to in [opt_str(&issue, "assigneeId"), opt_str(&issue, "creatorId")].into_iter().flatten() {
         if !told.insert(to.to_owned()) {

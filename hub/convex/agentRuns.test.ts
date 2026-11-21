@@ -192,7 +192,7 @@ test('an issue mention goes to the live claim session without starting a duplica
     const now = Date.now();
     const sessionId = await ctx.db.insert('liveSessions', {
       workspaceId: w.ws, agentId: w.ids.lead, keyId: w.keyId, ownerId: w.ids.rohit,
-      cli: 'claude', cliSessionId: 'claiming-session', handle: 'abcd', startedAt: now, lastSeenAt: now,
+      cli: 'claude', cliSessionId: 'claiming-session', handle: 'abcd', startedAt: now, lastSeenAt: now - 15 * 60_000,
     });
     await ctx.db.patch('issues', issue.id, { claim: { memberId: w.ids.lead, sessionId, at: now } });
     return sessionId;
@@ -208,4 +208,7 @@ test('an issue mention goes to the live claim session without starting a duplica
   await w.t.run((ctx) => ctx.db.patch('liveSessions', sessionId, { endedAt: Date.now() }));
   await comment('Check the updated FAQ');
   expect((await w.lastRun(w.ids.lead))?.prompt).toContain('Check the updated FAQ');
+  const notices = await w.t.run((ctx) => ctx.db.query('notifications')
+    .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.lead)).take(2));
+  expect(notices).toHaveLength(1);
 });
