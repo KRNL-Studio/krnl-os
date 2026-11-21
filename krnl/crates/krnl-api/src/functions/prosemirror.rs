@@ -37,6 +37,8 @@ pub const FUNCTIONS: Functions = &[
     ("prosemirror:submitSteps", Run::Mutation(submit_steps)),
     ("prosemirror:nativeRead", Run::Query(native_read)),
     ("prosemirror:nativeSubmit", Run::Mutation(native_submit)),
+    ("prosemirror:nativeDrafts", Run::Query(native_drafts)),
+    ("prosemirror:nativeSaveDraft", Run::Mutation(native_save_draft)),
 ];
 pub const JOBS: Jobs = &[("prosemirror:settle", Job::Mutation(settle))];
 
@@ -1087,10 +1089,7 @@ fn native_submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !doc_content::shared_workspace(w, str_of(&allowed.doc, "workspaceId"))? {
         return Err(AppError::app("conflict", "This document uses the standalone editor"));
     }
-    if a.request_id.len() != 32
-        || !a.request_id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        || a.steps.is_empty()
-    {
+    if !native_id(&a.request_id) || a.steps.is_empty() {
         return Err(AppError::app("bad_request", "A native step request needs an ID and at least one step"));
     }
     let history = NativeHistory::read(w, &a.id)?;
@@ -1107,6 +1106,92 @@ fn native_submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
     let current = NativeHistory::read(w, &a.id)?;
     Ok(json!({ "kind": "accepted", "baseToken": current.token }))
+}
+
+fn native_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn native_draft_prefix(ctx: &Ctx, r: &Read, id: &str) -> AppResult<(String, String)> {
+    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
+    if !doc_content::shared_workspace(r, str_of(&allowed.doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document uses the standalone editor"));
+    }
+    let user = str_of(&allowed.me, "userId").to_owned();
+    id_arg(&user, Table::Users, "userId")?;
+    Ok((format!("native_doc_draft_v1:{user}:{id}:"), user))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeDraftRead {
+    id: String,
+    #[serde(default, deserialize_with = "optional")]
+    session: Option<String>,
+}
+
+fn native_drafts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: NativeDraftRead = args(a)?;
+    let page = check_page(ctx, r, &a.id)?;
+    let (prefix, user) = native_draft_prefix(ctx, r, &a.id)?;
+    let data = (|| -> anyhow::Result<Value> {
+        if let Some(session) = &a.session {
+            use krnl_store::rusqlite::OptionalExtension;
+            anyhow::ensure!(native_id(session), "invalid native editing session");
+            let draft: Option<String> = r
+                .conn()
+                .query_row("select value from meta where key = ?1", [format!("{prefix}{session}")], |row| row.get(0))
+                .optional()?;
+            return Ok(json!({ "user": user, "draft": draft, "sessions": [] }));
+        }
+        let mut query = r.conn().prepare_cached("select key from meta where key >= ?1 and key < ?2 order by key")?;
+        let keys = query.query_map((&prefix, format!("{prefix}~")), |row| row.get::<_, String>(0))?;
+        let sessions = keys
+            .map(|key| {
+                let key = key?;
+                Ok(key[prefix.len()..].to_owned())
+            })
+            .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({ "user": user, "sessions": sessions, "draft": null }))
+    })()?;
+    Ok(page.map(|_| data))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeDraftWrite {
+    id: String,
+    session: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    draft: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    previous: Option<String>,
+}
+
+fn native_save_draft(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: NativeDraftWrite = args(a)?;
+    let (prefix, _) = native_draft_prefix(ctx, w, &a.id)?;
+    if !native_id(&a.session) {
+        return Err(AppError::app("bad_request", "Invalid native editing session"));
+    }
+    let key = format!("{prefix}{}", a.session);
+    if let Some(draft) = a.draft {
+        let parsed: Value = serde_json::from_str(&draft)?;
+        if parsed.get("format") != Some(&json!(1)) {
+            return Err(AppError::app("bad_request", "Unknown document draft format"));
+        }
+        w.conn()
+            .execute(
+                "insert into meta (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value",
+                (key, draft),
+            )
+            .map_err(anyhow::Error::from)?;
+    } else {
+        w.conn()
+            .execute("delete from meta where key = ?1 and (?2 is null or value = ?2)", (key, a.previous))
+            .map_err(anyhow::Error::from)?;
+    }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

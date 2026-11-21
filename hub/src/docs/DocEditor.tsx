@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BlockNoteEditor, docToBlocks } from '@blocknote/core';
+import { BlockNoteEditor, createExtension, docToBlocks } from '@blocknote/core';
 import type { Transaction } from '@tiptap/pm/state';
 import { useConvex, useQuery } from 'convex/react';
 import { sendableSteps } from 'prosemirror-collab';
@@ -25,7 +25,17 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
 import { errorText } from '@/lib/errors';
 import { confirmAction } from '@/lib/confirm';
-import { NativeDocDraft, nativeRead, nativeSubmit, type NativeSnapshot } from './nativeSync';
+import {
+  NativeDocDraft,
+  ProfileDraftBackup,
+  nativeDrafts,
+  nativeHistoryPlugin,
+  nativeRead,
+  nativeSaveDraft,
+  nativeSubmit,
+  submitNativeDraft,
+  type NativeSnapshot,
+} from './nativeSync';
 
 const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
@@ -65,9 +75,15 @@ export function DocEditor(props: DocEditorProps) {
   const desktop = typeof window !== 'undefined' && '__KRNL_LOCAL__' in window;
   const native = useQuery(nativeRead, desktop ? { id: props.docId } : 'skip');
   if (desktop && !native) return <Opening />;
-  if (native?.kind === 'snapshot') {
-    if (native.content === null && !NativeDocDraft.hasStoredDraft(localStorage, props.docId)) return <Opening preparing />;
-    return <NativeDocEditor key={props.docId} {...props} snapshot={native} />;
+  if (native?.kind === 'snapshot' || native?.kind === 'waiting') {
+    return (
+      <NativeSharedEditor
+        key={props.docId}
+        {...props}
+        snapshot={native.kind === 'snapshot' ? native : null}
+        updateToken={native.baseToken}
+      />
+    );
   }
   return <StandaloneDocEditor {...props} />;
 }
@@ -119,6 +135,10 @@ function StandaloneDocEditor(props: DocEditorProps) {
 }
 
 const NATIVE_SYNC = 'krnl-native-doc-sync';
+const NativeHistory = createExtension(() => ({
+  key: 'krnl-native-history',
+  prosemirrorPlugins: [nativeHistoryPlugin()],
+}));
 
 function requestId() {
   return crypto.randomUUID().replace(/-/g, '');
@@ -134,25 +154,133 @@ function showNativeContent(editor: DocumentEditor, draft: NativeDocDraft) {
   );
 }
 
-function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: NativeSnapshot }) {
+function browserDraftKey(user: string, key: string) {
+  return `${user}.${key}`;
+}
+
+const LEGACY_DRAFT = 'previous-browser-draft';
+
+function savedDraftKey(user: string, docId: string, session: string) {
+  if (session === LEGACY_DRAFT) return NativeDocDraft.keyFor(docId, '').slice(0, -1);
+  return browserDraftKey(user, NativeDocDraft.keyFor(docId, session));
+}
+
+function browserDraftSessions(user: string, docId: string) {
+  try {
+    const prefix = browserDraftKey(user, NativeDocDraft.keyFor(docId, ''));
+    const storage = window.localStorage;
+    const sessions = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? '')
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => key.slice(prefix.length));
+    if (storage.getItem(savedDraftKey(user, docId, LEGACY_DRAFT))) sessions.push(LEGACY_DRAFT);
+    return sessions;
+  } catch {
+    return [];
+  }
+}
+
+type NativeEditorProps = DocEditorProps & { snapshot: NativeSnapshot | null; updateToken: string };
+
+function NativeSharedEditor({ snapshot, updateToken, ...props }: NativeEditorProps) {
+  const client = useConvex();
+  const profile = useQuery(nativeDrafts, { id: props.docId });
+  const [initial, setInitial] = useState(snapshot?.content ? snapshot : null);
+  const [session, setSession] = useState(requestId);
+  const [recovered, setRecovered] = useState<{ session: string; value: string }>();
+  const [pending, setPending] = useState(false);
+  const [handled, setHandled] = useState<string[]>([]);
+  if (snapshot?.content && !initial) setInitial(snapshot);
+  if (!profile) return <Opening preparing />;
+
+  const sessions = [...new Set([...profile.sessions, ...browserDraftSessions(profile.user, props.docId)])]
+    .filter((saved) => saved !== session && !handled.includes(saved));
+  const recover = async (session: string) => {
+    try {
+      let value: string | null = null;
+      try {
+        value = window.localStorage.getItem(savedDraftKey(profile.user, props.docId, session));
+      } catch {
+        // The profile journal is independent of the browser's origin or storage settings.
+      }
+      if (session !== LEGACY_DRAFT) value ??= (await client.query(nativeDrafts, { id: props.docId, session })).draft;
+      if (value) {
+        setSession(requestId());
+        setRecovered({ session, value });
+      }
+      setHandled((list) => [...list, session]);
+    } catch (error) {
+      toast.error(errorText(error));
+    }
+  };
+
+  return (
+    <>
+      {sessions.length > 0 && (
+        <div role="status" className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]">
+          <span>This profile has saved edits for this page.</span>
+          {sessions.map((session) => (
+            <Button key={session} size="sm" variant="outline" disabled={pending} onClick={() => void recover(session)}>
+              {session === LEGACY_DRAFT
+                ? 'Recover previous browser draft'
+                : sessions.length === 1 ? 'Recover draft' : `Recover draft ${session.slice(0, 6)}`}
+            </Button>
+          ))}
+        </div>
+      )}
+      {initial || recovered ? (
+        <NativeDocEditor
+          key={session}
+          {...props}
+          session={session}
+          onPendingChange={setPending}
+          user={profile.user}
+          snapshot={initial}
+          updateToken={updateToken}
+          waiting={!snapshot?.content}
+          recovered={recovered}
+        />
+      ) : <Opening preparing />}
+    </>
+  );
+}
+
+function NativeDocEditor({
+  snapshot, updateToken, user, session, waiting, recovered, onPendingChange, ...props
+}: NativeEditorProps & {
+  user: string;
+  session: string;
+  waiting: boolean;
+  recovered?: { session: string; value: string };
+  onPendingChange: (pending: boolean) => void;
+}) {
   const { docId, editable } = props;
   const client = useConvex();
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
-  const [{ editor, draft }] = useState(() => {
+  const [{ editor, draft, backup }] = useState(() => {
+    const storage = {
+      getItem: (key: string) => window.localStorage.getItem(browserDraftKey(user, key)),
+      setItem: (key: string, value: string) => window.localStorage.setItem(browserDraftKey(user, key), value),
+      removeItem: (key: string) => window.localStorage.removeItem(browserDraftKey(user, key)),
+    };
+    const backup = new ProfileDraftBackup(storage, (draft) => client.mutation(nativeSaveDraft, { id: docId, session, draft }));
+    if (recovered) backup.seed(NativeDocDraft.keyFor(docId, session), recovered.value);
     const options = { uploadFile, resolveFileUrl, schema: atlasDocumentSchema };
     const headless = BlockNoteEditor.create({ ...options, _headless: true });
-    const draft = new NativeDocDraft(headless.pmSchema, localStorage, docId, snapshot);
+    const draft = new NativeDocDraft(headless.pmSchema, backup, docId, session, snapshot);
     const doc = headless.pmSchema.nodeFromJSON(JSON.parse(draft.content));
     const blocks = docToBlocks(doc);
     const editor: DocumentEditor = BlockNoteEditor.create({
       ...options,
+      extensions: [NativeHistory()],
       initialContent: blocks.length ? blocks : undefined,
     });
-    return { editor, draft };
+    return { editor, draft, backup };
   });
   const [status, setStatus] = useState<SaveStatus>(draft.pending ? 'saving' : 'saved');
   const [conflict, setConflict] = useState(draft.conflicted);
   const [canDiscard, setCanDiscard] = useState(draft.canUseSyncedVersion());
+  const [memoryOnly, setMemoryOnly] = useState(backup.memoryOnly);
+  const [rejected, setRejected] = useState(draft.rejected);
   const wake = useRef<(delay?: number) => void>(() => {});
   const flush = useMemo(() => () => {
     wake.current();
@@ -173,43 +301,62 @@ function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: Na
       clearTimeout(timer);
       timer = setTimeout(() => void pump(), delay);
     };
-    const pump = async () => {
-      if (stopped || (draft.conflicted && draft.canUseSyncedVersion())) return;
-      if (navigator.onLine === false) {
-        if (draft.pending) setStatus('offline');
-        return;
+    const flushBackup = async () => {
+      try {
+        await backup.flush();
+      } finally {
+        if (!stopped) setMemoryOnly(backup.memoryOnly || draft.memoryOnly);
       }
+    };
+    const pump = async () => {
+      if (stopped) return;
       running = true;
       let delay: number | undefined;
       try {
-        const request = editable ? draft.request(requestId) : null;
-        if (request) {
+        await flushBackup().catch(() => undefined);
+        if (stopped) return;
+        const view = editor._tiptapEditor.view;
+        const send = editable && !draft.conflicted && !draft.rejected && draft.pending;
+        let transaction: Transaction | undefined;
+        if (send) {
           setStatus('saving');
-          const result = await client.mutation(nativeSubmit, request);
-          if (stopped) return;
-          draft.receive(result, request);
-          // A receipt can name a base followed by other writes, even after the last pending step.
-          delay = 0;
-        } else if (!draft.pending || draft.conflicted) {
+          const sent = await submitNativeDraft(draft, requestId, async (request) => {
+            await flushBackup().catch(() => undefined);
+            return client.mutation(nativeSubmit, request);
+          }, () => view.state);
+          transaction = sent?.transaction;
+          delay = sent?.result.kind === 'waiting' ? 1_000 : 0;
+        } else if (!draft.pending || (draft.conflicted && !draft.canUseSyncedVersion())) {
           const result = await client.query(
             nativeRead, draft.conflicted ? { id: docId } : { id: docId, baseToken: draft.baseToken },
           );
           if (stopped) return;
-          if (result.kind !== 'standalone') draft.receive(result);
+          if (result.kind === 'waiting' || (result.kind === 'snapshot' && result.content === null)) {
+            delay = 1_000;
+          } else if (result.kind !== 'standalone') {
+            transaction = draft.receive(result, undefined, view.state);
+          }
         }
-        showNativeContent(editor, draft);
+        if (stopped) return;
+        if (transaction) view.dispatch(transaction.setMeta(NATIVE_SYNC, true));
+        else showNativeContent(editor, draft);
         setConflict(draft.conflicted);
         setCanDiscard(draft.canUseSyncedVersion());
+        setRejected(draft.rejected);
         setStatus(draft.pending ? 'saving' : 'saved');
+        onPendingChange(draft.pending);
         failures = 0;
+        await flushBackup();
       } catch (error) {
         if (stopped) return;
+        setRejected(draft.rejected);
         setStatus('retrying');
         if (errorText(error) === FILE_ELSEWHERE) toast.error(FILE_ELSEWHERE, { id: 'file-elsewhere' });
-        delay = retryDelay(failures++);
+        await flushBackup().catch(() => undefined);
+        if (!draft.rejected) delay = retryDelay(failures++);
       } finally {
         running = false;
-        if (!stopped && !draft.conflicted && (delay !== undefined || again)) schedule(delay ?? 0);
+        if (!stopped && (delay !== undefined || again)) schedule(delay ?? 0);
         again = false;
       }
     };
@@ -222,10 +369,14 @@ function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: Na
       if (!steps.length) return;
       try {
         draft.append(steps, editor._tiptapEditor.state.doc);
-        setStatus(navigator.onLine === false ? 'offline' : 'saving');
+        setStatus('saving');
+        setRejected(draft.rejected);
       } catch {
         setStatus('retrying');
       }
+      setMemoryOnly(backup.memoryOnly || draft.memoryOnly);
+      onPendingChange(draft.pending);
+      void flushBackup().catch(() => undefined);
       schedule(160);
     };
     const reconnect = () => schedule();
@@ -242,9 +393,30 @@ function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: Na
       window.removeEventListener('online', reconnect);
       window.removeEventListener('offline', reconnect);
     };
-  }, [client, docId, draft, editable, editor]);
+  }, [backup, client, docId, draft, editable, editor, onPendingChange]);
 
-  useEffect(() => wake.current(), [snapshot.baseToken]);
+  useEffect(() => {
+    onPendingChange(draft.pending);
+    if (!recovered) return;
+    let active = true;
+    void backup.flush().then(async () => {
+      if (!active) return;
+      if (recovered.session !== LEGACY_DRAFT) {
+        await client.mutation(nativeSaveDraft, {
+          id: docId, session: recovered.session, draft: null, previous: recovered.value,
+        });
+      }
+      try {
+        const key = savedDraftKey(user, docId, recovered.session);
+        if (window.localStorage.getItem(key) === recovered.value) window.localStorage.removeItem(key);
+      } catch {
+        // The recovered copy is already durable in the profile.
+      }
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [backup, client, docId, draft, onPendingChange, recovered, user]);
+
+  useEffect(() => wake.current(), [updateToken]);
 
   const download = () => {
     const url = URL.createObjectURL(new Blob([draft.content], { type: 'application/json' }));
@@ -267,6 +439,9 @@ function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: Na
       setConflict(draft.conflicted);
       setCanDiscard(draft.canUseSyncedVersion());
       setStatus('saved');
+      onPendingChange(draft.pending);
+      setMemoryOnly(backup.memoryOnly);
+      void backup.flush().catch(() => undefined);
       wake.current();
     } catch (error) {
       toast.error(errorText(error));
@@ -275,16 +450,18 @@ function NativeDocEditor({ snapshot, ...props }: DocEditorProps & { snapshot: Na
   return (
     <EditorSurface
       {...props}
-      editable={editable && !conflict}
+      editable={editable && !conflict && !waiting}
       editor={editor}
       flush={flush}
-      status={conflict || draft.memoryOnly ? 'saved' : status}
+      status={conflict || memoryOnly || rejected ? 'saved' : status}
       retry={() => wake.current()}
     >
-      {(conflict || status === 'retrying') && draft.pending && (
+      {(conflict || waiting || rejected || memoryOnly || status === 'retrying') && draft.pending && (
         <div role="alert" className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]">
           {conflict && <span className="min-w-0 flex-1">This page changed on another device. Your draft is available below.</span>}
-          {draft.memoryOnly && (
+          {waiting && <span className="min-w-0 flex-1">Waiting for the rest of this page’s changes.</span>}
+          {rejected && <span className="min-w-0 flex-1">The last edit was refused. Change or undo it to try again.</span>}
+          {memoryOnly && (
             <span className="min-w-0 flex-1">This draft could not be saved on this device. Download it before closing the page.</span>
           )}
           <Button size="sm" variant="outline" onClick={download}>Download draft</Button>

@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the shared native editor saves drafts in the encrypted profile
+
+Decided for KOB-390 and KOB-452. Pending steps, the exact base and draft content, and an
+in-flight request ID are stored by signed-in user, document and editing session in the
+native profile. A browser copy covers writes that have yet to reach the core. An independent
+session can recover a saved draft after a reload or loopback port change. It retires the
+previous copy only after the new one is durable and the old copy still matches.
+An older browser-only draft can be moved from its original origin into the profile.
+
+The editor maps verified remote steps through the mounted transaction so selection and
+undo history follow them. A snapshot with a different token and pending edits creates
+a recoverable conflict. A definite application refusal retires its request and allows a
+corrected draft on the verified base. A lost reply keeps its original request ID.
+Loopback saves run regardless of Internet connectivity, and a memory-only draft can
+always be downloaded while it is pending.
+
 ## 21 Nov 2026: native content move-in commits independently per page
 
 Decided for KOB-442. A page's seed, projections and kept-row consumption share a savepoint.
@@ -74,20 +90,6 @@ tombstone or conflict queues it and its known dependants in the batch receipt.
 Projected fields preserve their underlying shared values in the local
 `sync/004-projection-fields-v2` migration. Ordinary replacements compare shared images
 for both logs. An inbound shared change drops stale projection values and queues repair.
-
-## 21 Nov 2026: the shared native editor saves pending steps and draft locally
-
-Decided for KOB-390 and KOB-452. The desktop uses the exact-base RPCs once the native
-core reports a shared document. A per-page `atlas.native-doc-draft.v1` browser storage
-record holds the base token, base and draft ProseMirror JSON, pending steps and any request
-in flight. The client persists the request before sending and reuses its ID after reload
-or a lost response.
-
-The client maps pending steps across verified continuations. It attempts a snapshot rebase
-only when a ProseMirror replacement reproduces the returned document. If any step cannot
-be mapped, it keeps the original draft and offers an exact JSON download. A synced
-snapshot replaces the editor only after the browser storage write succeeds or the person
-explicitly discards the pending edits.
 
 ## 21 Nov 2026: the baseline source publishes the imported document seed
 

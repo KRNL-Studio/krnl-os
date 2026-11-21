@@ -1,7 +1,8 @@
 import { makeFunctionReference } from 'convex/server';
 import { collab, receiveTransaction, sendableSteps } from 'prosemirror-collab';
-import { EditorState } from '@tiptap/pm/state';
+import { EditorState, Plugin, type Transaction } from '@tiptap/pm/state';
 import { Step, Transform } from '@tiptap/pm/transform';
+import { ConvexError } from 'convex/values';
 import type { Node, Schema } from '@tiptap/pm/model';
 
 export type NativeSnapshot = { kind: 'snapshot'; baseToken: string; version: number; content: string | null };
@@ -12,7 +13,7 @@ type NativeSteps = {
   steps: string[];
   clientIds: (string | number)[];
 };
-type NativeChanges = NativeSnapshot | NativeSteps;
+type NativeChanges = NativeSnapshot | NativeSteps | { kind: 'waiting'; baseToken: string };
 type NativeRequest = { id: string; baseToken: string; requestId: string; clientId: string; steps: string[] };
 type NativeReply = NativeChanges | { kind: 'accepted'; baseToken: string };
 
@@ -23,7 +24,77 @@ export const nativeRead = makeFunctionReference<
 >('prosemirror:nativeRead');
 export const nativeSubmit = makeFunctionReference<'mutation', NativeRequest, NativeReply>('prosemirror:nativeSubmit');
 
-type DraftStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+type ProfileDrafts = { user: string; sessions: string[]; draft: string | null };
+export const nativeDrafts = makeFunctionReference<'query', { id: string; session?: string }, ProfileDrafts>(
+  'prosemirror:nativeDrafts',
+);
+export const nativeSaveDraft = makeFunctionReference<
+  'mutation', { id: string; session: string; draft: string | null; previous?: string }, null
+>('prosemirror:nativeSaveDraft');
+
+export type DraftStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** Synchronously keep the in-flight journal and the browser fallback. Flush exact versions to the profile. */
+export class ProfileDraftBackup implements DraftStore {
+  #pending: { key: string; value: string | null } | undefined;
+  #saving = Promise.resolve();
+  #browserSaved = true;
+  #profileSaved = false;
+
+  constructor(private readonly storage: DraftStore, private readonly persist: (value: string | null) => Promise<unknown>) {}
+
+  get memoryOnly() {
+    return this.#pending !== undefined && this.#pending.value !== null && !this.#browserSaved && !this.#profileSaved;
+  }
+
+  getItem(key: string) {
+    if (this.#pending?.key === key) return this.#pending.value;
+    try {
+      return this.storage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  seed(key: string, value: string) {
+    this.#pending = { key, value };
+    this.#browserSaved = false;
+  }
+
+  setItem(key: string, value: string) {
+    this.#stage(key, value);
+  }
+
+  removeItem(key: string) {
+    this.#stage(key, null);
+  }
+
+  #stage(key: string, value: string | null) {
+    this.#pending = { key, value };
+    this.#browserSaved = false;
+    this.#profileSaved = false;
+    try {
+      if (value === null) this.storage.removeItem(key);
+      else this.storage.setItem(key, value);
+      this.#browserSaved = true;
+    } catch {
+      // The native profile is also available if browser storage is full or disabled.
+    }
+  }
+
+  flush() {
+    const save = this.#saving.then(async () => {
+      const pending = this.#pending;
+      if (!pending || this.#profileSaved) return;
+      await this.persist(pending.value);
+      if (this.#pending === pending && this.#browserSaved) this.#pending = undefined;
+      else if (this.#pending === pending) this.#profileSaved = true;
+    });
+    this.#saving = save.catch(() => undefined);
+    return save;
+  }
+}
+
 type Draft = {
   format: 1;
   baseToken: string;
@@ -32,6 +103,7 @@ type Draft = {
   steps: string[];
   request?: NativeRequest;
   conflict?: NativeSnapshot;
+  rejected?: boolean;
 };
 
 function parseDraft(text: string): Draft {
@@ -59,34 +131,34 @@ function applySteps(doc: Node, steps: Step[]) {
   return transform.doc;
 }
 
-function snapshotSteps(base: Node, current: Node): Step[] {
-  if (base.eq(current)) return [];
-  const start = base.content.findDiffStart(current.content);
-  const end = base.content.findDiffEnd(current.content);
-  if (start === null || !end) throw new Error('Could not map document snapshot');
-  const overlap = Math.max(0, start - Math.min(end.a, end.b));
-  const change = new Transform(base).replace(start, end.a + overlap, current.slice(start, end.b + overlap));
-  if (!change.doc.eq(current)) throw new Error('Could not reproduce document snapshot');
-  return change.steps;
+/** Keep one history map per local step until the native base confirms it. */
+export function nativeHistoryPlugin() {
+  return new Plugin({ historyPreserveItems: true });
 }
 
-function rebase(base: Node, pending: Step[], over: Step[]) {
+function rebase(base: Node, pending: Step[], over: Step[], mounted?: EditorState) {
   let state = EditorState.create({ doc: base, plugins: [collab({ clientID: 'draft' })] });
   const local = state.tr;
   for (const step of pending) local.step(step);
   state = state.apply(local);
-  if (over.length)
-    state = state.apply(
-      receiveTransaction(
-        state,
-        over,
-        over.map(() => 'sync'),
-      ),
-    );
+  let transaction: Transaction | undefined;
+  if (over.length) {
+    const received = receiveTransaction(state, over, over.map(() => 'sync'));
+    state = state.apply(received);
+    if (mounted) {
+      if (!received.before.eq(mounted.doc)) throw new Error('The mounted editor has a different draft');
+      received.setSelection(mounted.selection.map(received.doc, received.mapping));
+      transaction = received;
+    }
+  }
   const mapped = sendableSteps(state)?.steps ?? [];
   // The collaboration plugin normally drops steps it cannot map. Keep the entire draft in that case.
   if (mapped.length !== pending.length) throw new Error('Some pending edits could not be rebased');
-  return { steps: mapped.map((step) => JSON.stringify(step.toJSON())), draftContent: contentOf(state.doc) };
+  return {
+    steps: mapped.map((step) => JSON.stringify(step.toJSON())),
+    draftContent: contentOf(state.doc),
+    transaction,
+  };
 }
 
 function batch(steps: string[]) {
@@ -103,12 +175,8 @@ function batch(steps: string[]) {
 
 /** A page's local journal. Remote changes take effect only after the new journal state is saved. */
 export class NativeDocDraft {
-  static #keyFor(id: string) {
-    return `atlas.native-doc-draft.v1.${id}`;
-  }
-
-  static hasStoredDraft(storage: DraftStore, id: string) {
-    return storage.getItem(NativeDocDraft.#keyFor(id)) !== null;
+  static keyFor(id: string, session: string) {
+    return `atlas.native-doc-draft.v1.${id}.${session}`;
   }
 
   #draft: Draft;
@@ -120,9 +188,10 @@ export class NativeDocDraft {
     private readonly schema: Schema,
     private readonly storage: DraftStore,
     private readonly id: string,
-    initial: NativeSnapshot,
+    session: string,
+    initial: NativeSnapshot | null,
   ) {
-    this.#key = NativeDocDraft.#keyFor(id);
+    this.#key = NativeDocDraft.keyFor(id, session);
     this.#stored = storage.getItem(this.#key);
     if (this.#stored !== null) {
       this.#draft = parseDraft(this.#stored);
@@ -140,7 +209,7 @@ export class NativeDocDraft {
         throw new Error('This device has an unreadable document request');
       }
     } else {
-      if (initial.content === null) throw new Error('Document is being initialized');
+      if (!initial?.content) throw new Error('Document is being initialized');
       this.#draft = {
         format: 1,
         baseToken: initial.baseToken,
@@ -171,10 +240,11 @@ export class NativeDocDraft {
     return this.#memoryOnly;
   }
 
+  get rejected() {
+    return this.#draft.rejected === true;
+  }
+
   #save(next: Draft) {
-    if (this.storage.getItem(this.#key) !== this.#stored) {
-      throw new Error('A different editor has saved a draft for this page');
-    }
     if (next.steps.length || next.conflict) {
       const text = JSON.stringify(next);
       this.storage.setItem(this.#key, text);
@@ -187,45 +257,76 @@ export class NativeDocDraft {
     this.#memoryOnly = false;
   }
 
+  #record(next: Draft) {
+    this.#draft = next;
+    this.#memoryOnly = next.steps.length > 0;
+    this.#save(next);
+  }
+
   append(steps: Step[], doc: Node) {
     if (!steps.length) return;
-    const next = {
+    if (this.rejected) {
+      this.#correct(doc);
+      return;
+    }
+    this.#record({
       ...this.#draft,
       steps: [...this.#draft.steps, ...steps.map((step) => JSON.stringify(step.toJSON()))],
       draftContent: contentOf(doc),
-    };
-    // The editor has already applied these steps. Keep them in memory as well if storage is full.
-    this.#draft = next;
-    this.#memoryOnly = true;
-    this.#save(next);
+    });
+  }
+
+  #correct(doc: Node) {
+    const base = readContent(this.schema, this.#draft.baseContent);
+    const transform = new Transform(base);
+    if (!base.eq(doc)) transform.replaceWith(0, base.content.size, doc.content);
+    this.#record({
+      ...this.#draft,
+      draftContent: contentOf(doc),
+      rejected: false,
+      request: undefined,
+      steps: transform.steps.map((step) => JSON.stringify(step.toJSON())),
+    });
   }
 
   request(newId: () => string): NativeRequest | null {
     const current = this.#draft;
-    if (!this.pending || this.conflicted) return null;
-    if (current.request) {
-      this.#save(current);
-      return current.request;
+    if (!this.pending || this.conflicted || this.rejected) return null;
+    const request = current.request ?? (() => {
+      const requestId = newId();
+      return {
+        id: this.id,
+        baseToken: current.baseToken,
+        requestId,
+        clientId: requestId,
+        steps: batch(current.steps),
+      };
+    })();
+    try {
+      this.#record({ ...current, request });
+    } catch {
+      // Try the local core even when the only pending copy is in memory.
     }
-    const requestId = newId();
-    const request = {
-      id: this.id,
-      baseToken: current.baseToken,
-      requestId,
-      clientId: requestId,
-      steps: batch(current.steps),
-    };
-    this.#save({ ...current, request });
     return request;
   }
 
-  receive(result: NativeReply, request?: NativeRequest) {
+  reject(request: NativeRequest) {
+    if (this.#draft.request?.requestId !== request.requestId) return;
+    if (this.#draft.steps.length > request.steps.length) {
+      this.#correct(readContent(this.schema, this.#draft.draftContent));
+    } else {
+      this.#record({ ...this.#draft, request: undefined, rejected: true });
+    }
+  }
+
+  receive(result: NativeReply, request?: NativeRequest, mounted?: EditorState): Transaction | undefined {
     const current = this.#draft;
     if (request && current.request?.requestId !== request.requestId) return;
+    if (result.kind === 'waiting') return;
     if (result.kind === 'accepted') {
       if (!request) throw new Error('Unexpected document step receipt');
       const doc = applySteps(readContent(this.schema, current.baseContent), readSteps(this.schema, request.steps));
-      this.#save({
+      this.#record({
         ...current,
         baseToken: result.baseToken,
         baseContent: contentOf(doc),
@@ -264,25 +365,36 @@ export class NativeDocDraft {
       draftContent: contentOf(target),
       steps: [],
     };
-    if (this.pending) {
-      try {
-        const over = result.kind === 'steps' ? readSteps(this.schema, result.steps) : snapshotSteps(base, target);
-        Object.assign(next, rebase(base, readSteps(this.schema, current.steps), over));
-      } catch {
-        this.#save({
-          ...current,
-          request: undefined,
-          conflict: {
-            kind: 'snapshot',
-            baseToken: result.baseToken,
-            version: result.version,
-            content: contentOf(target),
-          },
-        });
-        return;
+    let transaction: Transaction | undefined;
+    try {
+      if (result.kind === 'steps') {
+        const mapped = rebase(base, readSteps(this.schema, current.steps), readSteps(this.schema, result.steps), mounted);
+        next.steps = mapped.steps;
+        next.draftContent = mapped.draftContent;
+        transaction = mapped.transaction;
+      } else if (this.pending) {
+        if (result.baseToken !== current.baseToken || !base.eq(target)) {
+          throw new Error('The snapshot has no verified position maps');
+        }
+        next.steps = current.steps;
+        next.draftContent = current.draftContent;
       }
+      next.rejected = current.rejected;
+    } catch {
+      this.#save({
+        ...current,
+        request: undefined,
+        conflict: {
+          kind: 'snapshot',
+          baseToken: result.baseToken,
+          version: result.version,
+          content: contentOf(target),
+        },
+      });
+      return;
     }
     this.#save(next);
+    return transaction;
   }
 
   useSyncedVersion() {
@@ -300,4 +412,24 @@ export class NativeDocDraft {
   canUseSyncedVersion() {
     return this.#draft.conflict?.content != null;
   }
+}
+
+export async function submitNativeDraft(
+  draft: NativeDocDraft,
+  newId: () => string,
+  submit: (request: NativeRequest) => Promise<NativeReply>,
+  state?: () => EditorState,
+) {
+  const request = draft.request(newId);
+  if (!request) return;
+  let result: NativeReply;
+  try {
+    result = await submit(request);
+  } catch (error) {
+    if (error instanceof ConvexError && error.data && typeof error.data === 'object' && 'code' in error.data) {
+      if (['bad_request', 'forbidden', 'not_found'].includes(String(error.data.code))) draft.reject(request);
+    }
+    throw error;
+  }
+  return { result, transaction: draft.receive(result, request, state?.()) };
 }

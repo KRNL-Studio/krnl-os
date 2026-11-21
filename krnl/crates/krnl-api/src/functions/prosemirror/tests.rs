@@ -339,6 +339,38 @@ fn native_read_waits_for_a_missing_yjs_dependency_and_recovers() {
 }
 
 #[test]
+fn native_drafts_survive_a_core_restart_and_are_scoped_to_user_page_and_session() {
+    use std::sync::Arc;
+
+    let (mut w, id) = shared("native-profile-draft");
+    let other = create(&w, "Another page");
+    let path = w.app.store.path().to_owned();
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let raw = json!({"format":1, "draftContent":"unsaved", "request":{"requestId":"same after restart"}}).to_string();
+    for session in [a, b] {
+        w.ok(&w.owner, "prosemirror:nativeSaveDraft", json!({"id":id,"session":session,"draft":raw}));
+    }
+    w.ok(&w.owner, "prosemirror:nativeSaveDraft", json!({"id":id,"session":a,"draft":null}));
+    assert!(w
+        .app
+        .store
+        .read(|r| r.sync_outbox_v2(0, 100))
+        .unwrap()
+        .values()
+        .flatten()
+        .all(|e| { e.mutation.operations.iter().all(|op| !serde_json::to_string(op).unwrap().contains("unsaved")) }));
+    drop(w.app);
+    w.app = Arc::new(crate::App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), w.owner.clone(), None));
+    let reopened = w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id,"session":b}));
+    assert_eq!(reopened["draft"], raw);
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id}))["sessions"], json!([b]));
+    assert!(w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":other,"session":b}))["draft"].is_null());
+    let (peer, _) = w.join("owner");
+    assert!(w.ok(&peer, "prosemirror:nativeDrafts", json!({"id":id,"session":b}))["draft"].is_null());
+}
+
+#[test]
 fn native_history_respects_retention_and_never_fills_a_legacy_gap() {
     let (w, id) = shared("native-retention");
     let first = native_read_at(&w, &id, None);
