@@ -531,7 +531,8 @@ function sweepScratch() {
     const dir = path.join(root, name);
     try {
       const st = fs.lstatSync(dir);
-      if (identity && (st.dev !== identity[0] || st.ino !== identity[1])) made.delete(name);
+      if (!identity) continue; // A name from a legacy ledger does not identify its current entry.
+      if (st.dev !== identity[0] || st.ino !== identity[1]) made.delete(name);
       else if (Date.now() - st.mtimeMs > SCRATCH_KEEP_MS) {
         if (st.isDirectory()) fs.rmSync(dir, { recursive: true });
         else fs.unlinkSync(dir);

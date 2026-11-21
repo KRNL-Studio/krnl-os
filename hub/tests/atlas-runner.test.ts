@@ -393,6 +393,22 @@ test('the scratch sweep only removes old directories this configuration created 
   expect(fs.existsSync(unrelated)).toBe(true);
 });
 
+test('a legacy scratch name cannot authorise deleting a replacement (KOB-420)', async () => {
+  const hub = await fakeHub({ ids: [] });
+  const copy = kitCopy(hub.url, () => '');
+  const replacement = path.join(copy.dir, 'runs', 'legacy');
+  fs.mkdirSync(replacement, { recursive: true });
+  fs.writeFileSync(path.join(replacement, 'keep'), 'replacement');
+  const old = new Date(Date.now() - 8 * 86_400_000);
+  fs.utimesSync(replacement, old, old);
+  const state = path.join(copy.dir, '.agent.json.krnld');
+  fs.mkdirSync(state, { mode: 0o700 });
+  fs.writeFileSync(path.join(state, 'scratch.json'), '["legacy"]', { mode: 0o600 });
+  const runner = startKit(copy, {}, true);
+  expect(await runner.closed, runner.log).toBe(0);
+  expect(fs.readFileSync(path.join(replacement, 'keep'), 'utf8')).toBe('replacement');
+});
+
 test.skipIf(process.platform === 'win32')('a final report lost when the runner stops is sent on restart (KOB-420)', async () => {
   const hub = await fakeHub({ owner: true, dropReports: 1 });
   const first = startRunner(hub.url, (dir) =>
