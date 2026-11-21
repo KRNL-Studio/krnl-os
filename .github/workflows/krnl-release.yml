@@ -53,6 +53,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Public Client ID from the KRNL OS GitHub App registration (a repository variable).
+  KRNL_GITHUB_APP_CLIENT_ID: ${{ vars.KRNL_GITHUB_APP_CLIENT_ID }}
   # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
   # Each build's update packages, made with a key of that runner's own (see above).
