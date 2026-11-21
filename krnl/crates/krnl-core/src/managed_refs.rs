@@ -30,6 +30,8 @@ pub enum ReferenceError {
     Missing(String),
     #[error("Managed attachment references in the same block disagree")]
     ConflictingAttachment,
+    #[error("Managed blocks exceed the archive validation limit")]
+    BlockLimit,
 }
 
 fn decode(text: &str, query: bool) -> Result<Cow<'_, str>, ReferenceError> {
@@ -70,17 +72,35 @@ pub fn parse_url(value: &str) -> Result<Option<ManagedUrl<'_>>, ReferenceError> 
     if let Some(id) = path.strip_prefix("atlas://file/") {
         return Ok(Some(ManagedUrl::Attachment { id: url_id(id, false)? }));
     }
-    let local_path = if let Some(tail) = path.strip_prefix("//") {
-        tail.find('/').map_or("", |i| &tail[i..])
-    } else if let Some((scheme, tail)) = path.split_once("://") {
+    let mut normalized = path.replace('\\', "/");
+    normalized.retain(|c| !matches!(c, '\r' | '\n' | '\t'));
+    let local_path = if let Some(tail) = normalized.strip_prefix("//") {
+        tail.trim_start_matches('/').find('/').map_or("", |i| &tail.trim_start_matches('/')[i..])
+    } else if let Some((scheme, tail)) = normalized.split_once("://") {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return Ok(None);
         }
+        let tail = tail.trim_start_matches('/');
         tail.find('/').map_or("", |i| &tail[i..])
     } else {
-        path
+        normalized.as_str()
     };
-    if local_path.starts_with("/api/storage/") || local_path.starts_with("api/storage/") {
+    let mut segments = Vec::new();
+    for raw in local_path.trim_start_matches('/').split('/') {
+        // Route names and route parameters are decoded once. A malformed unrelated
+        // segment is left literal so that ordinary external links keep working.
+        let part = decode(raw, false).unwrap_or(Cow::Borrowed(raw));
+        match part.as_ref() {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push((raw, part)),
+        }
+    }
+    let keyword =
+        |index: usize, word: &str| segments.get(index).is_some_and(|(_, part)| part.eq_ignore_ascii_case(word));
+    if keyword(0, "api") && keyword(1, "storage") && segments.len() >= 3 {
         let query = suffix.strip_prefix('?').unwrap_or("").split('#').next().unwrap_or("");
         for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
             if decode(key, true)? == "storageId" {
@@ -89,12 +109,21 @@ pub fn parse_url(value: &str) -> Result<Option<ManagedUrl<'_>>, ReferenceError> 
         }
         return Err(ReferenceError::InvalidUrl);
     }
-    let segments: Vec<_> = local_path.split('/').collect();
-    let id = match segments.as_slice() {
-        ["", "docs", id] | ["", "w", _, "docs", id] | ["", "w", _, "p", _, "docs", id] => *id,
-        _ => return Ok(None),
+    let docs = if keyword(0, "docs") {
+        0
+    } else if keyword(0, "w") && keyword(2, "docs") {
+        2
+    } else if keyword(0, "w") && keyword(2, "p") && keyword(4, "docs") {
+        4
+    } else {
+        return Ok(None);
     };
-    Ok(Some(ManagedUrl::Document { id: url_id(id, false)?, suffix, atlas: false }))
+    match segments.get(docs + 1) {
+        Some((id, _)) if !id.is_empty() && segments[docs + 2..].iter().all(|(part, _)| part.is_empty()) => {
+            Ok(Some(ManagedUrl::Document { id: Cow::Owned(url_id(id, false)?.into_owned()), suffix, atlas: false }))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub struct ArchiveTarget<'a> {
@@ -149,9 +178,39 @@ impl Inventory<'_> {
         }
     }
 
+    fn check_budget(value: &Value, depth: usize, nodes: &mut usize, bytes: &mut usize) -> Result<(), ReferenceError> {
+        const MAX_DEPTH: usize = 64;
+        const MAX_NODES: usize = 100_000;
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        *nodes += 1;
+        if depth > MAX_DEPTH || *nodes > MAX_NODES {
+            return Err(ReferenceError::BlockLimit);
+        }
+        match value {
+            Value::Array(items) => {
+                for value in items {
+                    Self::check_budget(value, depth + 1, nodes, bytes)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    *bytes = bytes.saturating_add(key.len());
+                    Self::check_budget(value, depth + 1, nodes, bytes)?;
+                }
+            }
+            Value::String(value) => *bytes = bytes.saturating_add(value.len()),
+            _ => {}
+        }
+        if *bytes > MAX_BYTES {
+            return Err(ReferenceError::BlockLimit);
+        }
+        Ok(())
+    }
+
     /// Checks embedded links and media in BlockNote blocks and editor nodes. Text stays literal.
     /// Returns a rewritten value only when every required target is valid.
     pub fn rewrite_blocks(&self, blocks: &Value) -> Result<Value, ReferenceError> {
+        Self::check_budget(blocks, 0, &mut 0, &mut 0)?;
         let mut result = blocks.clone();
         let mut pending = vec![&mut result];
         while let Some(node) = pending.pop() {
@@ -160,7 +219,8 @@ impl Inventory<'_> {
                 Value::Object(node) => {
                     self.rewrite_node(node)?;
                     pending.extend(node.iter_mut().filter_map(|(key, value)| {
-                        matches!(key.as_str(), "content" | "children" | "rows" | "cells" | "marks").then_some(value)
+                        matches!(key.as_str(), "content" | "children" | "rows" | "cells" | "marks" | "slice" | "mark")
+                            .then_some(value)
                     }));
                 }
                 _ => {}
@@ -170,6 +230,19 @@ impl Inventory<'_> {
     }
 
     fn rewrite_node(&self, node: &mut Map<String, Value>) -> Result<(), ReferenceError> {
+        if node.get("stepType").and_then(Value::as_str) == Some("attr") {
+            match node.get("attr").and_then(Value::as_str) {
+                Some("url" | "href") => self.rewrite_url(node, "value")?,
+                Some("storageId") => {
+                    if let Some(id) = node.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        if !self.available(id, Table::Storage)? {
+                            node.insert("value".into(), Value::Null);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         match node.get("type").and_then(Value::as_str) {
             Some("link") => {
                 self.rewrite_url(node, "href")?;
@@ -227,6 +300,36 @@ mod tests {
         assert_eq!(parse_url("atlas://file/a%252fb").unwrap(), Some(ManagedUrl::Attachment { id: "a%2fb".into() }));
         for invalid in ["atlas://file/%", "atlas://file/a%2fb", "/api/storage/file?storageId=%ff"] {
             assert_eq!(parse_url(invalid), Err(ReferenceError::InvalidUrl));
+        }
+    }
+
+    #[test]
+    fn normalizes_the_routes_resolved_by_the_app() {
+        for url in [
+            "/w/workspace/DoCs/document",
+            "d%6fcs/document",
+            "https://example.test/w/workspace/p/project/before/../docs/document?raw=1#section",
+        ] {
+            assert!(matches!(parse_url(url).unwrap(), Some(ManagedUrl::Document { id, .. }) if id == "document"));
+        }
+        assert_eq!(
+            parse_url("/api/%2e/storage/blob?%73torageId=attachment").unwrap(),
+            Some(ManagedUrl::Attachment { id: "attachment".into() })
+        );
+        assert_eq!(parse_url("/w/workspace/docs/").unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_excessive_depth_width_and_text_before_cloning() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let mut nested = Value::Null;
+        for _ in 0..65 {
+            nested = Value::Array(vec![nested]);
+        }
+        for value in [nested, Value::Array(vec![Value::Null; 100_001]), Value::String("a".repeat(8 * 1024 * 1024 + 1))]
+        {
+            assert!(inventory.rewrite_blocks(&value).is_err());
         }
     }
 }

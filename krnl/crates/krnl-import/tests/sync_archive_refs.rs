@@ -95,3 +95,25 @@ fn refusing_a_required_reference_rolls_back_the_archive_write() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn normalized_routes_are_checked_inside_tables_and_editor_steps() {
+    let foreign = new_id(Table::Docs);
+    let missing = new_id(Table::Storage);
+    let targets =
+        HashMap::from([(foreign.clone(), ArchiveTarget { table: Table::Docs, workspace: "foreign", available: true })]);
+    let inventory = Inventory { workspace: "archive", targets: &targets };
+    for href in [format!("/w/foreign/DoCs/{foreign}"), format!("d%6fcs/{foreign}")] {
+        let nested = json!([{"type":"table","content":{"rows":[{"cells":[[
+            {"type":"link","href":href}
+        ]]}]}}]);
+        assert_eq!(inventory.rewrite_blocks(&nested), Err(ReferenceError::Foreign(foreign.clone())));
+    }
+    let step = json!({"stepType":"replace","slice":{"content":[{"type":"image","attrs":{
+        "url":format!("/api/%2e/storage/blob?%73torageId={missing}")
+    }}]}});
+    assert_eq!(
+        inventory.rewrite_blocks(&step).unwrap().pointer("/slice/content/0/attrs/url"),
+        Some(&json!(UNAVAILABLE_ATTACHMENT))
+    );
+}
