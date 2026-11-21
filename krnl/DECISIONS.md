@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: verified import plan 2 recognizes the archive's link namespace
+
+Decided for KOB-398, KOB-399 and KOB-510. Native treats supersession and archive-group
+links as historical references. The archive must still contain structural parents.
+Version 1 workspace archives carry no source URL, so absolute app routes belong to
+`os.krnl.studio`. The importer also checks local routes and explicit `atlas:` links.
+Literal code and ordinary external links retain their original text. The same
+destination filter applies to the kept editor payloads.
+
+The import plan version is 2. Both devices must attest the same plan before accepting
+a shared import. Local profiles can continue to use their previously imported rows.
+
 ## 21 Nov 2026: native formula clocks use a device-local generation
 
 Decided for KOB-425. The local `databaseRefreshLocal` row keeps the generation, due

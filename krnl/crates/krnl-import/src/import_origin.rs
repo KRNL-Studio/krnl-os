@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Result};
-use krnl_core::managed_refs::{parse_url, ArchiveTarget, Inventory};
+use krnl_core::managed_refs::{ArchiveTarget, Inventory};
 use krnl_core::sync_types::{ImportOrigin, TypedRowId};
 use krnl_core::Table;
 use krnl_store::rusqlite::{params, OptionalExtension};
@@ -11,7 +11,7 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::Value;
 
 /// Increment when the importer's baseline classification or normalization changes.
-pub const IMPORTER_PLAN: u32 = 1;
+pub const IMPORTER_PLAN: u32 = 2;
 
 /// A profile imported before provenance was recorded answers None.
 pub fn workspace_origin(r: &Read, workspace_id: &str) -> Result<Option<ImportOrigin>> {
@@ -114,12 +114,10 @@ pub(super) fn inventory<'a>(
 
 pub(super) fn rewrite(table: &str, fields: &mut Doc, inventory: &Inventory) -> Result<()> {
     if let Some(blocks) = fields.get_mut("blocks") {
-        *blocks = inventory.rewrite_blocks(blocks)?;
+        *blocks = inventory.rewrite_blocks_where(blocks, managed_destination)?;
     }
-    for field in ["supersededBy", "archivedWith", "parentId"] {
-        if let Some(id) = fields.get(field).and_then(Value::as_str) {
-            inventory.require(id, Table::Docs)?;
-        }
+    if let Some(id) = fields.get("parentId").and_then(Value::as_str) {
+        inventory.require(id, Table::Docs)?;
     }
     if let Some(Value::String(url)) = fields.get_mut("sourceUrl") {
         rewrite_url(url, inventory)?;
@@ -148,49 +146,138 @@ fn rewrite_editor(content: &mut String, inventory: &Inventory) -> Result<()> {
     // Legacy archives could retain an opaque editor payload. Such a value cannot
     // be materialized as editor JSON. Keep it available for offline recovery.
     let Ok(parsed) = serde_json::from_str(content.as_str()) else { return Ok(()) };
-    let checked = inventory.rewrite_blocks(&parsed)?;
+    let checked = inventory.rewrite_blocks_where(&parsed, managed_destination)?;
     if checked != parsed {
         *content = checked.to_string();
     }
     Ok(())
 }
 
+// Version 1 hosted archives identify no source URL. Their canonical source is
+// os.krnl.studio. Explicit atlas links and local routes also travel in archives.
+fn managed_destination(value: &str) -> bool {
+    let value = value.trim();
+    if value.starts_with("atlas://") {
+        return true;
+    }
+    let mut normalized = value.replace('\\', "/");
+    normalized.retain(|c| !matches!(c, '\r' | '\n' | '\t'));
+    let host = if let Some(tail) = normalized.strip_prefix("//") {
+        tail
+    } else if let Some((scheme, tail)) = normalized.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        tail
+    } else {
+        return !normalized.split(['/', '?', '#']).next().unwrap_or_default().contains(':');
+    };
+    let authority = host.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+    authority.eq_ignore_ascii_case("os.krnl.studio")
+}
+
 fn rewrite_url(url: &mut String, inventory: &Inventory) -> Result<()> {
-    if parse_url(url)?.is_some() {
-        let block = serde_json::json!({"type": "link", "href": url});
-        let checked = inventory.rewrite_blocks(&block)?;
-        *url = checked["href"].as_str().expect("link href").to_owned();
+    if managed_destination(url) {
+        if let Some(replacement) = inventory.rewrite_destination(url.trim())? {
+            *url = replacement;
+        }
     }
     Ok(())
 }
 
-/// Rewrite exported inline destinations and autolinks, leaving ordinary text intact.
+/// Reads inline destinations and autolinks in the Markdown emitted by the editor.
+/// Copy code and escapes as source bytes, so imports retain the original formatting.
 fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some((start, marker)) = rest.match_indices(['<', ']']).next() {
-        let after = &rest[start + 1..];
-        let (prefix, target, stop) = match marker {
-            "<" => ("<", after, '>'),
-            _ if after.starts_with("(<") => ("](<", &after[2..], '>'),
-            _ if after.starts_with('(') => ("](", &after[1..], ')'),
-            _ => {
-                out.push_str(&rest[..start + 1]);
-                rest = after;
+    let mut fence = None;
+    let mut labels = 0usize;
+    while !rest.is_empty() {
+        if rest.len() == text.len() || text.as_bytes()[text.len() - rest.len() - 1] == b'\n' {
+            let end = rest.find('\n').map_or(rest.len(), |n| n + 1);
+            let line = &rest[..end];
+            if line.trim().is_empty() {
+                labels = 0;
+            }
+            let code = line.trim_start_matches(' ');
+            let mark = code.as_bytes().first().copied().filter(|b| matches!(b, b'`' | b'~'));
+            let open = mark.map(|mark| (mark, code.bytes().take_while(|b| *b == mark).count()));
+            if let Some((mark, width)) = fence {
+                if open.is_some_and(|(b, n)| b == mark && n >= width && code[n..].trim().is_empty()) {
+                    fence = None;
+                }
+                out.push_str(line);
+                rest = &rest[end..];
                 continue;
             }
-        };
-        let end = target.find(|c: char| c == stop || c.is_ascii_whitespace()).unwrap_or(target.len());
-        let mut url = target[..end].to_owned();
-        if !url.is_empty() {
-            rewrite_url(&mut url, inventory)?;
+            if let Some(open) = open.filter(|(_, n)| *n >= 3 && line.len() - code.len() <= 3) {
+                fence = Some(open);
+                out.push_str(line);
+                rest = &rest[end..];
+                continue;
+            }
+            if line.starts_with("    ") || line.starts_with('\t') {
+                out.push_str(line);
+                rest = &rest[end..];
+                continue;
+            }
         }
-        out.push_str(&rest[..start]);
-        out.push_str(prefix);
-        out.push_str(&url);
-        rest = &target[end..];
+
+        let (first, tail) = rest.split_at(rest.chars().next().expect("nonempty Markdown").len_utf8());
+        let consumed = match first {
+            "\\" => first.len() + tail.chars().next().map_or(0, char::len_utf8),
+            "`" => {
+                let width = rest.bytes().take_while(|b| *b == b'`').count();
+                let close = rest[width..].match_indices('`').find_map(|(i, _)| {
+                    let at = width + i;
+                    (rest.as_bytes()[at - 1] != b'`'
+                        && rest.as_bytes()[at..].iter().take_while(|b| **b == b'`').count() == width)
+                        .then_some(at + width)
+                });
+                close.unwrap_or(width)
+            }
+            "<" if tail.find('>').is_some() => {
+                let end = tail.find('>').expect("autolink end");
+                let target = &tail[..end];
+                if !target.contains(char::is_whitespace) && target.contains("://") {
+                    let mut url = target.to_owned();
+                    rewrite_url(&mut url, inventory)?;
+                    out.push('<');
+                    out.push_str(&url);
+                    out.push('>');
+                    rest = &tail[end + 1..];
+                    continue;
+                }
+                1
+            }
+            "[" => {
+                labels += 1;
+                1
+            }
+            "]" if labels > 0 && tail.starts_with('(') => {
+                labels -= 1;
+                let body = &tail[1..];
+                let (prefix, body, stop) = body.strip_prefix('<').map_or(("](", body, ')'), |body| ("](<", body, '>'));
+                let end = body.find(|c: char| c == stop || c.is_ascii_whitespace());
+                if let Some(end) = end {
+                    let mut url = body[..end].to_owned();
+                    rewrite_url(&mut url, inventory)?;
+                    out.push_str(prefix);
+                    out.push_str(&url);
+                    rest = &body[end..];
+                    continue;
+                }
+                1
+            }
+            "]" => {
+                labels = labels.saturating_sub(1);
+                1
+            }
+            _ => first.len(),
+        };
+        out.push_str(&rest[..consumed]);
+        rest = &rest[consumed..];
     }
-    out.push_str(rest);
     Ok(out)
 }
 
@@ -227,6 +314,39 @@ mod tests {
         other.importer_plan = IMPORTER_PLAN;
         assert_eq!(origin.archive_sha256[..8], other.archive_sha256[..8]);
         assert_ne!(operation.id(&RowOrigin::Imported(origin), &row), operation.id(&RowOrigin::Imported(other), &row));
+    }
+
+    #[test]
+    fn historical_doc_references_can_outlive_their_targets() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let missing = new_id(Table::Docs);
+        let mut page = json!({"supersededBy":missing,"archivedWith":missing}).as_object().unwrap().clone();
+        rewrite("docs", &mut page, &inventory).unwrap();
+        assert_eq!(page["supersededBy"], missing);
+        page.insert("parentId".into(), json!(missing));
+        assert!(rewrite("docs", &mut page, &inventory).is_err());
+    }
+
+    #[test]
+    fn external_routes_and_literal_markdown_are_preserved_in_live_and_kept_content() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let file = new_id(Table::Storage);
+        let markdown = format!(
+            "[external](https://example.com/docs/setup)\n`[example](atlas://doc/example)`\n```md\n[example](atlas://doc/example)\n```\n[local](https://os.krnl.studio/api/storage/blob?storageId={file})"
+        );
+        let mut page = json!({"markdown":markdown}).as_object().unwrap().clone();
+        rewrite("docs", &mut page, &inventory).unwrap();
+        let (literal, _) = markdown.rsplit_once("[local]").unwrap();
+        assert_eq!(page["markdown"], format!("{literal}[local](#attachment-unavailable)"));
+        let content =
+            json!({"type":"doc","content":[{"type":"link","attrs":{"href":"https://example.com/docs/setup"}}]})
+                .to_string();
+        let mut snapshot = json!({"content":content}).as_object().unwrap().clone();
+        rewrite("prosemirrorSync/snapshots", &mut snapshot, &inventory).unwrap();
+        assert_eq!(snapshot["content"], content);
+        assert!(rewrite_markdown("[missing](https://os.krnl.studio/docs/missing)", &inventory).is_err());
     }
 
     #[test]

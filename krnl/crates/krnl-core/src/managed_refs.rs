@@ -163,7 +163,7 @@ impl Inventory<'_> {
         Ok(target.available)
     }
 
-    fn url(&self, value: &str) -> Result<Option<String>, ReferenceError> {
+    pub fn rewrite_destination(&self, value: &str) -> Result<Option<String>, ReferenceError> {
         match parse_url(value)? {
             Some(ManagedUrl::Document { id, .. }) => {
                 self.require(&id, Table::Docs)?;
@@ -210,6 +210,16 @@ impl Inventory<'_> {
     /// Checks embedded links and media in BlockNote blocks and editor nodes. Text stays literal.
     /// Returns a rewritten value only when every required target is valid.
     pub fn rewrite_blocks(&self, blocks: &Value) -> Result<Value, ReferenceError> {
+        self.rewrite_blocks_where(blocks, |_| true)
+    }
+
+    /// Checks only URL destinations that belong to this archive's route namespace.
+    /// Typed storage references still require inventory validation.
+    pub fn rewrite_blocks_where(
+        &self,
+        blocks: &Value,
+        managed: impl Fn(&str) -> bool,
+    ) -> Result<Value, ReferenceError> {
         Self::check_budget(blocks, 0, &mut 0, &mut 0)?;
         let mut result = blocks.clone();
         let mut pending = vec![&mut result];
@@ -217,7 +227,7 @@ impl Inventory<'_> {
             match node {
                 Value::Array(items) => pending.extend(items.iter_mut()),
                 Value::Object(node) => {
-                    self.rewrite_node(node)?;
+                    self.rewrite_node(node, &managed)?;
                     pending.extend(node.iter_mut().filter_map(|(key, value)| {
                         matches!(key.as_str(), "content" | "children" | "rows" | "cells" | "marks" | "slice" | "mark")
                             .then_some(value)
@@ -229,10 +239,14 @@ impl Inventory<'_> {
         Ok(result)
     }
 
-    fn rewrite_node(&self, node: &mut Map<String, Value>) -> Result<(), ReferenceError> {
+    fn rewrite_node(
+        &self,
+        node: &mut Map<String, Value>,
+        managed: &impl Fn(&str) -> bool,
+    ) -> Result<(), ReferenceError> {
         if node.get("stepType").and_then(Value::as_str) == Some("attr") {
             match node.get("attr").and_then(Value::as_str) {
-                Some("url" | "href") => self.rewrite_url(node, "value")?,
+                Some("url" | "href") => self.rewrite_url(node, "value", managed)?,
                 Some("storageId") => {
                     if let Some(id) = node.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         if !self.available(id, Table::Storage)? {
@@ -245,15 +259,15 @@ impl Inventory<'_> {
         }
         match node.get("type").and_then(Value::as_str) {
             Some("link") => {
-                self.rewrite_url(node, "href")?;
+                self.rewrite_url(node, "href", managed)?;
                 if let Some(Value::Object(attrs)) = node.get_mut("attrs") {
-                    self.rewrite_url(attrs, "href")?;
+                    self.rewrite_url(attrs, "href", managed)?;
                 }
             }
             Some("image" | "file" | "audio" | "video") => {
                 for key in ["props", "attrs"] {
                     if let Some(Value::Object(props)) = node.get_mut(key) {
-                        self.rewrite_media(props)?;
+                        self.rewrite_media(props, managed)?;
                     }
                 }
             }
@@ -262,19 +276,28 @@ impl Inventory<'_> {
         Ok(())
     }
 
-    fn rewrite_url(&self, props: &mut Map<String, Value>, field: &str) -> Result<(), ReferenceError> {
-        if let Some(value) = props.get(field).and_then(Value::as_str) {
-            if let Some(replacement) = self.url(value)? {
+    fn rewrite_url(
+        &self,
+        props: &mut Map<String, Value>,
+        field: &str,
+        managed: &impl Fn(&str) -> bool,
+    ) -> Result<(), ReferenceError> {
+        if let Some(value) = props.get(field).and_then(Value::as_str).filter(|value| managed(value)) {
+            if let Some(replacement) = self.rewrite_destination(value)? {
                 props.insert(field.into(), Value::String(replacement));
             }
         }
         Ok(())
     }
 
-    fn rewrite_media(&self, props: &mut Map<String, Value>) -> Result<(), ReferenceError> {
+    fn rewrite_media(
+        &self,
+        props: &mut Map<String, Value>,
+        managed: &impl Fn(&str) -> bool,
+    ) -> Result<(), ReferenceError> {
         if let Some(id) = props.get("storageId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             let available = self.available(id, Table::Storage)?;
-            if let Some(url) = props.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(url) = props.get("url").and_then(Value::as_str).filter(|s| managed(s)) {
                 if let Some(ManagedUrl::Attachment { id: from_url }) = parse_url(url)? {
                     if id != from_url {
                         return Err(ReferenceError::ConflictingAttachment);
@@ -287,7 +310,7 @@ impl Inventory<'_> {
                 return Ok(());
             }
         }
-        self.rewrite_url(props, "url")
+        self.rewrite_url(props, "url", managed)
     }
 }
 
