@@ -289,7 +289,7 @@ mod tests {
     }
 
     /// Announcing a row, as a computed value that changed does, wakes its database by the row's id and the row's
-    /// own readers, and writes nothing. TS: runtime.ts:1646 announceDatabaseRows
+    /// own readers, and writes nothing. TS: runtime.ts:1658 announceDatabaseRows
     #[test]
     fn announcing_a_row_wakes_its_database_and_its_readers() {
         let store = Store::open(&temp_db("track-announce"), &[4u8; 32]).unwrap();

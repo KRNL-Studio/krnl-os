@@ -53,7 +53,7 @@ fn defined(m: &Map<String, Value>) -> Map<String, Value> {
 
 // TS: hub/server/engine/runtime.ts:96-105 (storedJson). Strip NULs from all string values as they are written.
 pub(super) fn stored(mut row: Doc) -> AppResult<Doc> {
-    // TS: hub/server/engine/runtime.ts:1446,1469. A split surrogate fails the jsonb write.
+    // TS: hub/server/engine/runtime.ts:1458,1481. A split surrogate fails the jsonb write.
     fn clean(value: &mut Value) -> AppResult<()> {
         if split_prefix(value).is_some() {
             return Err(anyhow::anyhow!("GitHub field ends in an unpaired UTF-16 surrogate").into());

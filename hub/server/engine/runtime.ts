@@ -1344,13 +1344,25 @@ export async function recoverJobs(limit = 50): Promise<number> {
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
     console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await transact(WRITE, (tx) =>
+    const settle = (tx: Tx) =>
       tx.unsafe(
         `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
-        retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
-      ),
-    );
+           where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $5) < $4`,
+        [id, JSON.stringify(state), interrupted, now, JOB_LEASE_MS],
+      );
+    const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
+    if (typeof importId === 'string') {
+      const root = newRoot(null);
+      await runInlineMutation(root, async () => {
+        const e = current();
+        if ((await settle(dbOf(e))).count)
+          await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
+            importId, message: 'The import stopped before it finished.',
+          }, e);
+      });
+      await Promise.allSettled(root.background);
+    } else await transact(WRITE, settle);
   }
   return rows.length;
 }

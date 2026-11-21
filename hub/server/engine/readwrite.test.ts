@@ -299,3 +299,44 @@ test('an upload to R2 notes its bytes, then stores them, on a pool that defaults
     await fake.close();
   }
 });
+
+test.each(['checking', 'writing'] as const)('recovering an interrupted import while %s ends the import and retains its batch', async (status) => {
+  const own = newRoot(rohit);
+  const databaseId = await runMutation(own, pathOf(api.databases.create), {
+    workspaceId, name: 'Interrupted import', properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  const batchId = 'interrupted-import';
+  const importId = await runMutation(own, pathOf(api.databaseImports.start), {
+    databaseId, batchId, total: 2, columns: ['title'], newProperties: [],
+  });
+  for (const [offset, title] of ['First row', 'Second row'].entries())
+    await runMutation(own, pathOf(api.databaseImports.addChunk), { importId, offset, records: [[title]] });
+  await runInlineMutation(own, (ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  if (status === 'writing')
+    for (let i = 0; i < 3; i++)
+      await runMutation(newRoot(null), pathOf(internal.databaseImports.process), { importId });
+  const interrupted = {
+    name: 'databaseImports:work', component: '', args: [{ importId }],
+    scheduledTime: Date.now() - 5000, state: { kind: 'inProgress', leaseUntil: Date.now() - 1000 },
+  };
+  const id = `job_${randomUUID().replaceAll('-', '')}`;
+  await other.unsafe(
+    `insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, '_scheduled_functions', $2, $3::text::jsonb)`,
+    [id, Date.now(), JSON.stringify(interrupted)],
+  );
+  expect(await recoverJobs()).toBe(1);
+  const [job] = await other.unsafe(`select doc->'state'->>'kind' as status from ${schema}.documents where id = $1`, [id]);
+  expect(job.status).toBe('failed');
+  const added = status === 'writing' ? 1 : 0;
+  const importJob = await runQuery(own, pathOf(api.databaseImports.latest), { databaseId });
+  expect(importJob).toMatchObject({
+    status: 'failed', batchId, added,
+    message: status === 'writing'
+      ? 'The import stopped before it finished. 1 rows were already added; Undo removes them.'
+      : 'The import stopped before it finished.',
+  });
+  expect((await other.unsafe(`select 1 from ${schema}.documents where tbl = 'databaseImportChunks' and doc->>'importId' = $1`, [importId]))).toHaveLength(0);
+  if (added)
+    expect(await runMutation(own, pathOf(api.databases.undo), { databaseId, batchId, undoId: 'undo-interrupted' }))
+      .toMatchObject({ restored: 1, conflicts: 0 });
+});

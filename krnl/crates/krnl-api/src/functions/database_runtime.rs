@@ -38,7 +38,7 @@ pub(crate) fn edges_to(r: &Read, row_id: &str) -> AppResult<Vec<Doc>> {
 
 /// The rows that hold computed values reading these rows, through relations their database computes over
 /// (`computedRelations`), however many hops away, with the rows themselves: at most 50000, archived ones too.
-/// TS: runtime.ts:1630 databaseDependents
+/// TS: runtime.ts:1642 databaseDependents
 pub(crate) fn database_dependents(r: &Read, row_ids: &[String]) -> AppResult<Vec<Value>> {
     if row_ids.is_empty() || row_ids.len() > 500 {
         return Err(engine_error("Invalid refresh rows"));
@@ -88,7 +88,7 @@ pub(crate) fn database_dependents(r: &Read, row_ids: &[String]) -> AppResult<Vec
 }
 
 /// Tells the readers of these rows that they changed, for computed cells shown on a page but not stored.
-/// TS: runtime.ts:1646 announceDatabaseRows
+/// TS: runtime.ts:1658 announceDatabaseRows
 pub(crate) fn announce_database_rows(w: &Write, rows: &[Value]) -> AppResult<()> {
     for row in rows {
         if let Value::Object(doc) = row {
@@ -99,7 +99,7 @@ pub(crate) fn announce_database_rows(w: &Write, rows: &[Value]) -> AppResult<()>
 }
 
 /// Tells the readers of every row that links to these rows that it changed: a relation's labels show the linked
-/// rows' titles, even where no computed property reads them. TS: runtime.ts:1654 announceRelationSources
+/// rows' titles, even where no computed property reads them. TS: runtime.ts:1666 announceRelationSources
 pub(crate) fn announce_relation_sources(w: &Write, row_ids: &[String]) -> AppResult<()> {
     if row_ids.len() > 500 {
         return Err(engine_error("Invalid relation refresh"));
@@ -271,7 +271,7 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
 }
 
 /// Drops computed cells, and their errors, from every row of a database, when no saved view needs them stored. At
-/// most 100 properties, else nothing. TS: runtime.ts:1666 clearDatabaseComputed
+/// most 100 properties, else nothing. TS: runtime.ts:1678 clearDatabaseComputed
 pub(crate) fn clear_database_computed(w: &Write, database_id: &str, property_ids: &[&str]) -> AppResult<()> {
     if property_ids.is_empty() || property_ids.len() > 100 {
         return Ok(());

@@ -965,7 +965,7 @@ fn project_purge_removes_sites_connections_pins_and_screenshots() {
     assert!(f.w.app.store.read(|r| r.get(Table::Storage, &shot)).unwrap().is_none());
 }
 // An agent reads an issue as no one: its screenshot links carry the credential the dispatcher verified,
-// so they download for that agent (TS: runtime.ts:1514 puts root.credential in every link), and that
+// so they download for that agent (TS: runtime.ts:1526 puts root.credential in every link), and that
 // credential opens nothing in another workspace.
 #[tokio::test]
 async fn an_agents_screenshot_links_download_with_its_credential() {

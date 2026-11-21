@@ -248,12 +248,12 @@ pub fn public_url(app: &App, path: &str, storage_id: Option<&str>, context: Opti
     )
 }
 
-// TS: hub/server/engine/runtime.ts:1505
+// TS: hub/server/engine/runtime.ts:1517
 pub fn storage_generate_upload_url() -> Result<String> {
     bail!("Upload links need an owner, a target and a workspace")
 }
 
-// TS: hub/server/engine/runtime.ts:1508
+// TS: hub/server/engine/runtime.ts:1520
 pub fn get_url(app: &App, r: &Read, storage_id: &str, context: Option<&StorageContext>) -> Result<Option<String>> {
     let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
     Ok(Some(public_url(app, row.get("path").and_then(Value::as_str).unwrap_or("undefined"), Some(storage_id), context)))
@@ -284,7 +284,7 @@ pub(crate) fn context_of(ctx: &crate::rpc::Ctx) -> StorageContext {
     StorageContext { credential: ctx.credential.clone(), ..context_for(ctx.identity) }
 }
 
-// TS: hub/server/engine/runtime.ts:1517
+// TS: hub/server/engine/runtime.ts:1529
 pub fn get_metadata(r: &Read, storage_id: &str) -> Result<Option<Metadata>> {
     let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
     Ok(Some(Metadata {
@@ -301,7 +301,7 @@ fn drop_bytes(w: &Write, key: &str) -> Result<()> {
     Ok(())
 }
 
-// TS: hub/server/engine/runtime.ts:1523
+// TS: hub/server/engine/runtime.ts:1535
 pub fn delete(w: &Write, storage_id: &str) -> Result<()> {
     let Some(row) = w.get(Table::Storage, storage_id)? else { return Ok(()) };
     let key = row
@@ -313,12 +313,12 @@ pub fn delete(w: &Write, storage_id: &str) -> Result<()> {
     drop_bytes(w, key)
 }
 
-// TS: hub/server/engine/runtime.ts:1572
+// TS: hub/server/engine/runtime.ts:1584
 pub fn mint_upload_url(app: &App, grant: &UploadGrant) -> String {
     upload_url(app, grant)
 }
 
-// TS: hub/server/engine/runtime.ts:1591
+// TS: hub/server/engine/runtime.ts:1603
 pub fn record_upload(w: &Write, meta: &UploadRecord) -> Result<String> {
     w.insert(Table::Storage, serde_json::to_value(meta)?.as_object().expect("upload record is an object").clone())
 }
@@ -347,7 +347,7 @@ fn copy(w: &Write, app: &App, key: &str, workspace_id: &str, size: u64, limits: 
     Ok(path)
 }
 
-// TS: hub/server/engine/runtime.ts:1602
+// TS: hub/server/engine/runtime.ts:1614
 pub fn copy_stored_file(
     w: &Write,
     app: &App,
@@ -380,7 +380,7 @@ pub fn copy_stored_file(
     )
 }
 
-// TS: hub/server/engine/runtime.ts:1613
+// TS: hub/server/engine/runtime.ts:1625
 pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<StoredFileSize>> {
     let mut stmt = r.conn().prepare_cached("select id, coalesce(doc ->> '$.size', 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 order by id limit ?2")?;
     let rows = stmt

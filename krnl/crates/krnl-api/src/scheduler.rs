@@ -34,14 +34,14 @@ use crate::App;
 
 /// How often the periodic jobs run: today's cron calls /api/jobs every five minutes. TS: vercel.json crons
 const PERIODIC_EVERY: Duration = Duration::from_secs(5 * 60);
-/// The most due jobs one pass runs before the loop looks at its periodic jobs again. TS: runtime.ts:1372
+/// The most due jobs one pass runs before the loop looks at its periodic jobs again. TS: runtime.ts:1384
 const PASS: usize = 20;
 /// How long a finished job is kept. TS: runtime.ts:1276 JOB_RETENTION_MS
 pub const JOB_RETENTION_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
-/// The most finished jobs one purge removes. TS: runtime.ts:1359
+/// The most finished jobs one purge removes. TS: runtime.ts:1371
 const PURGE_BATCH: usize = 500;
 /// The most actions running at once. Today's engine runs a pass's jobs together, twenty at most.
-/// TS: runtime.ts:1377
+/// TS: runtime.ts:1389
 const MAX_RUNNING_ACTIONS: usize = PASS;
 /// The most of a failure's message a job keeps. TS: runtime.ts:1317
 const ERROR_MAX: usize = 500;
@@ -87,7 +87,7 @@ pub fn run_at(w: &Write, at_ms: f64, path: &str, args: Value) -> AppResult<Strin
 }
 
 /// `ctx.scheduler.cancel`: the job is marked canceled, whatever its state, as today's engine does. A
-/// pending job then never runs. TS: runtime.ts:1497
+/// pending job then never runs. TS: runtime.ts:1509
 ///
 /// It reaches only a job this device scheduled: jobs never sync (`Table::is_local`), so on another
 /// device of the same workspace the id names nothing and this does nothing. So a job whose work
@@ -192,7 +192,7 @@ pub(crate) struct Pass {
     pub actions: Vec<JoinHandle<()>>,
 }
 
-/// Run up to `PASS` jobs that are due at `now`, earliest first. TS: runtime.ts:1371 runDueJobs
+/// Run up to `PASS` jobs that are due at `now`, earliest first. TS: runtime.ts:1383 runDueJobs
 pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
     let due: Vec<String> = app.store.read(|r| {
         let mut stmt = r.conn().prepare_cached(
@@ -384,7 +384,7 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 /// have done part of its work, so each is marked failed and never run again, whatever its path
 /// names now. Today's engine runs an interrupted mutation again, up to three times; none can be
 /// interrupted here. The rows are found and changed under one write, so nothing changes them
-/// between. TS: runtime.ts:1326 recoverJobs
+/// between. TS: runtime.ts:1328 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
     app.store.write(|w| {
         let running: Vec<String> = {
@@ -398,12 +398,19 @@ fn recover(app: &App) -> anyhow::Result<usize> {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
             tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
             set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
+            let import_id = job.get("args").and_then(|args| args.pointer("/0/importId")).and_then(Value::as_str);
+            if let ("databaseImports:work", Some(import_id)) = (str_of(&job, "name"), import_id) {
+                let Some(Job::Mutation(stop)) = functions::job("databaseImports:stop") else {
+                    return Err(anyhow!("databaseImports:stop is not registered"));
+                };
+                stop(app, w, json!({"importId": import_id, "message": "The import stopped before it finished."}))?;
+            }
         }
         Ok(running.len())
     })
 }
 
-/// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1358 purgeJobs
+/// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1370 purgeJobs
 pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
     app.store.write(|w| {
         let old: Vec<String> = {
@@ -432,7 +439,7 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
     let (before_due, after_due) = functions::PERIODIC.split_at(1);
     run_periodic_jobs(app, before_due);
-    // TS: hub/server/handler.ts:422 and hub/server/engine/runtime.ts:1371-1378. The release sweep
+    // TS: hub/server/handler.ts:422 and hub/server/engine/runtime.ts:1383-1390. The release sweep
     // must see the results of this pass, including any waiting rows settled by a forward action.
     let pass = match run_due(app, now_ms()) {
         Ok(pass) => pass,

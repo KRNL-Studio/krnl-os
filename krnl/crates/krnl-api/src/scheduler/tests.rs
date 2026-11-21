@@ -495,3 +495,86 @@ fn the_periodic_tick_deletes_expired_upload_sessions() {
     assert_eq!(left("select id from fileUploads"), ["open"]);
     assert_eq!(left("select upload_id from fileUploadChunks"), ["open"]);
 }
+
+// TS: hub/server/engine/readwrite.test.ts:303
+#[test]
+fn recovery_ends_an_interrupted_import_and_retains_its_batch() {
+    use crate::functions::world::World;
+
+    for writing in [false, true] {
+        let world = World::new("interrupted-import");
+        let database = world.ok(
+            &world.owner,
+            "databases:create",
+            json!({
+                "workspaceId": world.ws, "name":"Interrupted import",
+                "properties":[{"id":"title","name":"Name","type":"title"}],
+            }),
+        );
+        let batch_id = "interrupted-import";
+        let import = world.ok(
+            &world.owner,
+            "databaseImports:start",
+            json!({
+                "databaseId":database, "batchId":batch_id, "total":2, "columns":["title"], "newProperties":[],
+            }),
+        );
+        let import_id = import.as_str().unwrap();
+        for (offset, title) in ["First row", "Second row"].into_iter().enumerate() {
+            world.ok(
+                &world.owner,
+                "databaseImports:addChunk",
+                json!({
+                    "importId":import, "offset":offset, "records":[[title]],
+                }),
+            );
+        }
+        let app = &world.app;
+        app.store
+            .write(|w| {
+                w.patch(Table::DatabaseImports, import_id, fields(json!({"status":"checking"})))?;
+                Ok(())
+            })
+            .unwrap();
+        let Some(Job::Mutation(process)) = crate::functions::job("databaseImports:process") else {
+            panic!("missing process")
+        };
+        if writing {
+            for _ in 0..3 {
+                app.store.write(|w| Ok(process(app, w, json!({"importId":import}))?)).unwrap();
+            }
+        }
+        let action =
+            app.store.write(|w| Ok(run_after(w, 0.0, "databaseImports:work", json!({"importId":import}))?)).unwrap();
+        set(app, &action, json!({"state":{"kind":"inProgress"}}));
+        assert_eq!(recover(app).unwrap(), 1);
+        assert_eq!(kind(&job(app, &action)), "failed");
+
+        let import = world.ok(&world.owner, "databaseImports:latest", json!({"databaseId":database}));
+        assert_eq!(import["status"], "failed");
+        assert_eq!(import["batchId"], batch_id);
+        assert_eq!(import["added"], i32::from(writing));
+        assert_eq!(
+            import["message"],
+            if writing {
+                "The import stopped before it finished. 1 rows were already added; Undo removes them."
+            } else {
+                "The import stopped before it finished."
+            }
+        );
+        let remaining =
+            app.store.read(|r| r.first(Table::DatabaseImportChunks, &[("importId", json!(import_id))])).unwrap();
+        assert!(remaining.is_none());
+        if writing {
+            let undone = world.ok(
+                &world.owner,
+                "databases:undo",
+                json!({
+                    "databaseId":database,"batchId":batch_id,"undoId":"undo-interrupted",
+                }),
+            );
+            assert_eq!(undone["restored"], 1);
+            assert_eq!(undone["conflicts"], 0);
+        }
+    }
+}
