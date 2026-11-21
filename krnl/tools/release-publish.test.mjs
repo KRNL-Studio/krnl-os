@@ -19,38 +19,41 @@ const state = JSON.parse(fs.readFileSync(file));
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const [command, method, verb, endpoint, flag, value] = args;
 const id = Number(endpoint?.split('/').at(-1));
-const updates = state.updates;
 const reply = (value) => console.log(JSON.stringify(value));
-if (command === 'api' && method === '--paginate') console.log('app-v1.1.0');
+const fault = process.env.KRNL_TEST_RELEASE_FAULT;
+const kill = () => { process.kill(process.ppid, 'SIGKILL'); process.exit(); };
+if (command === 'api' && method === '--paginate') console.log(state.tag);
 else if (command === 'api' && method === '-H') {
   const id = Number(args.at(-1).split('/').at(-1));
-  process.stdout.write([...updates, ...state.published].find((asset) => asset.id === id).body);
+  process.stdout.write([...state.legacy, ...state.published].find((asset) => asset.id === id).body);
+} else if (command === 'api' && method === '-X' && verb === 'PUT') {
+  const put = JSON.parse(fs.readFileSync(value, 'utf8'));
+  if (put.sha !== state.channel.sha) process.exit(1);
+  if (fault === 'stopped-before-switch') kill();
+  if (fault === 'rejected-switch') process.exit(1);
+  state.channel = { sha: 'next', body: Buffer.from(put.content, 'base64').toString() };
+  save();
+  if (fault === 'stopped-after-switch') kill();
+  if (fault === 'lost-reply') process.exit(1);
+  reply({ content: { sha: state.channel.sha } });
+} else if (command === 'api' && method.includes('/contents/updates/')) {
+  reply({ sha: state.channel.sha, content: Buffer.from(state.channel.body).toString('base64') });
 } else if (command === 'api' && method === '-X' && verb === 'DELETE') {
-  state.updates = updates.filter((asset) => asset.id !== id);
+  state.legacy = state.legacy.filter((asset) => asset.id !== id);
   save();
 } else if (command === 'api' && method === '-X' && verb === 'PATCH' && flag === '-f') {
   const name = value.slice('name='.length);
-  const asset = updates.find((asset) => asset.id === id);
-  if (!asset || updates.some((other) => other.id !== id && other.name === name)) process.exit(1);
-  const fault = process.env.KRNL_TEST_RELEASE_FAULT;
-  if (fault === 'reject' && asset.name.endsWith('.next')) process.exit(1);
-  if (fault === 'stopped-after-aside' && name.endsWith('.prev')) {
-    asset.name = name;
-    save();
-    process.kill(process.ppid, 'SIGKILL');
-    process.exit();
-  }
-  if (asset.name.endsWith('.prev') && !name.endsWith('.prev')) state.restores++;
-  const lostReply = fault === 'lost-reply' && asset.name.endsWith('.next');
+  const asset = state.legacy.find((asset) => asset.id === id);
+  if (!asset || state.legacy.some((other) => other.id !== id && other.name === name)) process.exit(1);
   asset.name = name;
   save();
-  if (lostReply) process.exit(1);
+  if (fault === 'stopped-before-switch' && name.endsWith('.prev')) kill();
   reply(asset);
-} else if (command === 'api' && method.endsWith('/tags/updates')) reply({ assets: updates });
-else if (command === 'api' && method.endsWith('/tags/app-v1.1.0')) reply({ assets: state.published });
+} else if (command === 'api' && method.endsWith('/tags/updates')) reply({ assets: state.legacy });
+else if (command === 'api' && method.endsWith('/tags/' + state.tag)) reply({ assets: state.published });
 else if (command === 'release' && method === 'upload' && verb === 'updates') {
   const name = require('node:path').basename(endpoint);
-  updates.push({ id: state.nextId++, name, body: fs.readFileSync(endpoint, 'utf8') });
+  state.legacy.push({ id: 3, name, body: fs.readFileSync(endpoint, 'utf8') });
   save();
 } else {
   console.error('Unexpected fixture command', args);
@@ -62,15 +65,22 @@ const curl = `#!/usr/bin/env node
 const fs = require('node:fs');
 const [, , , , output, url] = process.argv;
 const state = JSON.parse(fs.readFileSync(process.env.KRNL_TEST_RELEASE_STATE));
-const assets = url.includes('/updates/') ? state.updates : state.published;
-const asset = assets.find((asset) => asset.name === url.split('/').at(-1));
-if (!asset) process.exit(22);
-fs.writeFileSync(output, asset.body);
+const name = url.split('/').at(-1);
+if (url.startsWith('https://raw.githubusercontent.com/') && url.endsWith('/refs/heads/main/updates/' + state.name)) {
+  fs.writeFileSync(output, state.channel.body);
+} else {
+  const assets = url.includes('/releases/download/updates/') ? state.legacy : state.published;
+  const asset = assets.find((asset) => asset.name === name);
+  if (!asset) process.exit(22);
+  fs.writeFileSync(output, asset.body);
+}
 `;
 
-function fixture(t) {
+function fixture(t, product) {
   const dir = mkdtempSync(join(tmpdir(), 'krnl-release-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = `${product}.json`;
+  const tag = `${product}-v1.1.0`;
   const bin = join(dir, 'bin');
   const dist = join(dir, 'dist');
   mkdirSync(bin);
@@ -78,50 +88,68 @@ function fixture(t) {
   const notes = join(dir, 'notes.md');
   const state = join(dir, 'state.json');
   writeFileSync(notes, 'Release notes');
-  writeFileSync(join(dist, 'app.json'), next);
+  writeFileSync(join(dist, name), next);
   writeFileSync(join(bin, 'gh'), gh, { mode: 0o755 });
   writeFileSync(join(bin, 'curl'), curl, { mode: 0o755 });
   writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(state, JSON.stringify({
-    updates: [{ id: 1, name: 'app.json', body: old }],
-    published: [{ id: 2, name: 'app.json', body: next }],
-    nextId: 3, restores: 0,
+    name, tag, channel: { sha: 'old', body: old },
+    legacy: [{ id: 1, name, body: old }],
+    published: [{ id: 2, name, body: next }],
   }));
+  const env = {
+    ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: dir, GH_TOKEN: 'fixture',
+    RELEASES_REPO: 'fixture/releases', KRNL_TEST_RELEASE_STATE: state,
+  };
+  const client = (legacy = false) => {
+    const configured = product === 'app'
+      ? JSON.parse(readFileSync(new URL('../crates/krnl-desktop/tauri.conf.json', import.meta.url), 'utf8')).plugins.updater.endpoints[0]
+      : readFileSync(new URL('../crates/krnld/src/update.rs', import.meta.url), 'utf8').match(/MANIFEST_URL: &str = "([^"]+)"/)[1];
+    const url = legacy ? `https://github.com/fixture/releases/releases/download/updates/${name}` :
+      configured.replace('KRNL-Studio/krnl-os-releases', 'fixture/releases');
+    const output = join(dir, 'client.json');
+    const response = spawnSync(join(bin, 'curl'), ['-fsL', '-o', output, url], { env });
+    assert.equal(response.status, 0, `${url} must still answer`);
+    return readFileSync(output, 'utf8');
+  };
   return {
-    read: () => JSON.parse(readFileSync(state)),
-    run: (fault = '') => spawnSync('bash', [script, 'app-v1.1.0', 'Update', notes, dist], {
-      timeout: 20_000,
+    client,
+    run: (fault = '') => spawnSync('bash', [script, tag, 'Update', notes, dist], {
+      timeout: 30_000,
       encoding: 'utf8',
-      env: {
-        ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: dir, GH_TOKEN: 'fixture',
-        RELEASES_REPO: 'fixture/releases', KRNL_TEST_RELEASE_STATE: state, KRNL_TEST_RELEASE_FAULT: fault,
-      },
+      env: { ...env, KRNL_TEST_RELEASE_FAULT: fault },
     }),
   };
 }
 
-test('rerunning a publish restores the aside manifest after the publisher was killed', (t) => {
-  const mock = fixture(t);
-  const stopped = mock.run('stopped-after-aside');
-  assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
-  assert.deepEqual(mock.read().updates.map(({ name }) => name).sort(), ['app.json.next', 'app.json.prev']);
-  assert.equal(mock.read().updates.find(({ id }) => id === 1).body, old);
-  const rerun = mock.run();
-  assert.equal(rerun.status, 0, rerun.stderr);
-  assert.equal(mock.read().restores, 1);
-  assert.deepEqual(mock.read().updates.map(({ name, body }) => ({ name, body })), [{ name: 'app.json', body: next }]);
-});
+for (const product of ['app', 'krnld']) {
+  test(`${product}: killing the publisher before the switch leaves both client URLs available`, (t) => {
+    const mock = fixture(t, product);
+    const stopped = mock.run('stopped-before-switch');
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+    assert.equal(mock.client(), old);
+    assert.equal(mock.client(true), old);
+    const rerun = mock.run();
+    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.equal(mock.client(), next);
+    assert.equal(mock.client(true), old);
+  });
 
-test('a rejected replacement rename restores the old manifest by its asset ID', (t) => {
-  const mock = fixture(t);
-  const failed = mock.run('reject');
+  test(`${product}: killing the publisher after the switch leaves the new manifest available`, (t) => {
+    const mock = fixture(t, product);
+    const stopped = mock.run('stopped-after-switch');
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+    assert.equal(mock.client(), next);
+    assert.equal(mock.client(true), old);
+  });
+}
+
+test('a rejected switch leaves the old manifest live and a lost reply is read back as success', (t) => {
+  const mock = fixture(t, 'app');
+  const failed = mock.run('rejected-switch');
   assert.equal(failed.status, 1, failed.stderr);
-  assert.deepEqual(mock.read().updates.find(({ name }) => name === 'app.json'), { id: 1, name: 'app.json', body: old });
-});
-
-test('a lost reply after the replacement renamed is read back as success', (t) => {
-  const mock = fixture(t);
+  assert.equal(mock.client(), old);
   const published = mock.run('lost-reply');
   assert.equal(published.status, 0, published.stderr);
-  assert.deepEqual(mock.read().updates.map(({ name, body }) => ({ name, body })), [{ name: 'app.json', body: next }]);
+  assert.equal(mock.client(), next);
 });
