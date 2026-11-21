@@ -3,6 +3,7 @@ import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
+import { retainPageFile } from '../filesAccess';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
 import { isDeleted } from './threads';
@@ -357,7 +358,7 @@ export const cascade: Record<TableNames, Entry> = {
   },
   docMedia: {
     export: workspaceRows(),
-    files: ['storageId'],
+    files: ['storageId'], references: { retainedPlace: 'the original access stays restricted if its place goes' },
     parents: [inWorkspace('by_workspaceId'), under('docs', 'by_docId', 'docId')],
   },
 
@@ -697,6 +698,10 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: nu
       }
       for (const row of rows) {
         if (room() < cost(child)) return false;
+        if (child === 'docMedia' && await retainPageFile(ctx, row as Doc<'docMedia'>, stack)) {
+          batch--;
+          continue;
+        }
         await removeRow(ctx, child, row, counts);
       }
       continue;

@@ -5,8 +5,8 @@
     "@convex-dev/rate-limiter": "0.4.0"
   },
   "sources": {
-    "hub/convex/lib/purge.ts": "26c4f99e239ab4262208aa07770eed97483bb475de3514af828ce088672f2ece",
-    "hub/convex/schema.ts": "1b20a63914db84208063cc8c5b5c5abe3feca35343f2f09aefbc0463548e96c3",
+    "hub/convex/lib/purge.ts": "04b16f0030c47d6c73beac703f0a786b6c8bc0984eabe77f0f6aa390b735900f",
+    "hub/convex/schema.ts": "ca22c939ed5b8cec74c157fcfd16ca97e3ba37c526feb64446820bde91996fb0",
     "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
@@ -22,7 +22,7 @@
     "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
-  "digest": "27e6c845e946dddeb3aca914976cc0e9a815fd42472e113fce1a8d8ecf65afbe",
+  "digest": "30e48d872afde88371a1a6aa8a135b326905cbb93e4e2516b68049e29394791a",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,
@@ -1951,6 +1951,37 @@
           "removedAt": {
             "fieldType": {
               "type": "number"
+            },
+            "optional": true
+          },
+          "retainedPlace": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "projectId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "projects"
+                  },
+                  "optional": true
+                },
+                "folderId": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "id",
+                        "tableName": "folders"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "unresolved"
+                      }
+                    ]
+                  },
+                  "optional": true
+                }
+              }
             },
             "optional": true
           }

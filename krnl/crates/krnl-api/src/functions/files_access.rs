@@ -22,7 +22,7 @@ use super::mcp_oauth::{agent_grant_live, principal_for};
 use super::prosemirror::{settle_edits, take_rows};
 use super::run_policy::CHAT_NO_FILES;
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::{access, in_workspace, member_of, viewer_for, Feature, Level, Place, REVOKED_CONNECTION};
+use crate::access::{access, in_workspace, member_of, viewer_for, Access, Feature, Level, Place, REVOKED_CONNECTION};
 use crate::rpc::{Ctx, Reply};
 use crate::storage::{self, StorageCredential};
 
@@ -176,7 +176,11 @@ fn attachment_for(
         }
         let Some(me) = member_in(str_of(&doc, "workspaceId"))? else { return Ok(None) };
         let ac = access(ctx, r, &me);
-        if ac.at(&ac.doc_place(&doc, None)?)?.docs < Level::View {
+        let place = match a.get("retainedPlace").and_then(Value::as_object) {
+            Some(place) => Place::of(place),
+            None => ac.doc_place(&doc, None)?,
+        };
+        if ac.at(&place)?.docs < Level::View {
             return Ok(None);
         }
         return Ok(Some(Attachment { name: str_of(&a, "name").to_owned(), claim: a }));
@@ -638,6 +642,91 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     id_arg(&storage_id, Table::Storage, "storageId")?;
     let (_, me) = upload_target(ctx, w, &doc_id, None)?;
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
+}
+
+/// TS: hub/convex/filesAccess.ts:275 claimPlace
+fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
+    if claim.get("workspaceId") != doc.get("workspaceId") {
+        return Ok(None);
+    }
+    if let Some(place) = claim.get("retainedPlace").and_then(Value::as_object) {
+        return Ok(Some(Place::of(place)));
+    }
+    match Access::resolve_doc_place(r, doc, None) {
+        Ok(place) => Ok(Some(place)),
+        Err(AppError::App { code: "not_found", .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Move the sole claim to a page that already refers to it, keeping its original access scope.
+/// TS: hub/convex/filesAccess.ts:288 retainPageFile
+pub(crate) fn retain_page_file(w: &Write, claim: &Doc, purging: impl Fn(Table, &str) -> bool) -> AppResult<bool> {
+    let workspace_id = str_of(claim, "workspaceId");
+    let doc_id = str_of(claim, "docId");
+    let storage_id = str_of(claim, "storageId");
+    if purging(Table::Workspaces, workspace_id) || claims_of(w, storage_id)?.count != 1 {
+        return Ok(false);
+    }
+    if w.get(Table::Storage, storage_id)?.is_none() {
+        return Ok(false);
+    }
+    let Some(source) = w.get(Table::Docs, doc_id)? else { return Ok(false) };
+    let Some(place) = claim_place(w, claim, &source)? else { return Ok(false) };
+    if place.project_id.as_ref().is_some_and(|id| purging(Table::Projects, id)) {
+        return Ok(false);
+    }
+    let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id);
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let failed = RefCell::new(None);
+    let uses = |_: &Viewer, other: &Doc| {
+        let other_id = str_of(other, "_id");
+        if other_id == doc_id || purging(Table::Docs, other_id) {
+            return false;
+        }
+        existing_page_use(w, other, storage_id).unwrap_or_else(|e| {
+            *failed.borrow_mut() = Some(e);
+            true
+        })
+    };
+    let found = w.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1);
+    if let Some(e) = failed.into_inner() {
+        return Err(e);
+    }
+    let Some(other) = found.first() else { return Ok(false) };
+    let mut retained_place = Doc::new();
+    retained_place.extend(place.project_id.map(|id| ("projectId".into(), Value::String(id))));
+    retained_place.extend(place.folder_id.map(|id| ("folderId".into(), Value::String(id))));
+    w.patch(
+        Table::DocMedia,
+        str_of(claim, "_id"),
+        fields(json!({
+            "docId": str_of(other.get(), "_id"),
+            "removedAt": claim.get("removedAt").filter(|at| !at.is_null()).cloned().unwrap_or_else(|| js_number(now_ms())),
+            "retainedPlace": retained_place,
+        })),
+    )?;
+    Ok(true)
+}
+
+/// TS: hub/convex/filesAccess.ts:304 existingPageUse
+fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
+    if content_uses(doc, storage_id) {
+        return Ok(true);
+    }
+    let doc_id = str_of(doc, "_id");
+    let typing = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
+    if !take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty() {
+        let live = super::prosemirror::live_document(r, doc_id)?;
+        let blocks = Value::Array(krnl_docs::document::document_blocks(&live.doc)?);
+        if shows(None, Some(&blocks), storage_id) {
+            return Ok(true);
+        }
+    }
+    let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let uses = |_: &Viewer, rev: &Doc| shows(rev.get("markdown"), rev.get("blocks"), storage_id);
+    Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1).is_empty())
 }
 
 #[cfg(test)]

@@ -1236,6 +1236,8 @@ export default defineSchema({
     size: v.number(),
     // Taken off the page, but an older revision still shows it, so it stays readable (detachFile).
     removedAt: v.optional(v.number()),
+    // A transferred claim still reads through the purged page's access scope.
+    retainedPlace: v.optional(v.object({ projectId: v.optional(v.id('projects')), folderId: v.optional(v.union(v.id('folders'), v.literal('unresolved'))) })),
   })
     .index('by_docId', ['docId'])
     .index('by_storageId', ['storageId'])

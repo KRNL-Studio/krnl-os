@@ -558,38 +558,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     /** The perms for one thing where it is filed: none at all inside a folder that shuts them out. */
     at: async (place: Place): Promise<Perms> => ((await a.open(place.folderId)) ? await a.perms(place.projectId) : NONE),
     can: async (place: Place, feature: Feature, need: Level) => atLeast((await a.at(place))[feature], need),
-    /** Where a doc is: a child page is filed wherever its top page is. A page whose top page
-     *  cannot be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list. */
-    docPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
-      let top = doc;
-      for (let i = 0; top.parentId; i++) {
-        const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
-        if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
-        top = parent;
-      }
-      if (top.databaseTemplateId) {
-        const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
-        const database = template ? await ctx.db.get('databases', template.databaseId) : null;
-        if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
-          fail('not_found', 'No such template page');
-        return { projectId: database.projectId, folderId: database.folderId };
-      }
-      if (top.databaseRowId) {
-        const row = await ctx.db.get('databaseRows', top.databaseRowId);
-        const database = row ? await ctx.db.get('databases', row.databaseId) : null;
-        if (
-          !row ||
-          row.archived ||
-          row.pageId !== top._id ||
-          !database ||
-          database.archived ||
-          database.workspaceId !== doc.workspaceId
-        )
-          fail('not_found', 'No such row page');
-        return { projectId: database.projectId, folderId: database.folderId };
-      }
-      return { projectId: doc.projectId, folderId: top.folderId };
-    },
+    docPlace: (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>) => docPlace(ctx, doc, known),
     /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
      *  so the list skips it, while a direct read still fails with not_found. */
     listPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
@@ -681,4 +650,36 @@ export async function clearGrants(ctx: MutationCtx, memberId: Id<'members'>) {
     if (!rows.length) return;
     for (const g of rows) await ctx.db.delete('grants', g._id);
   }
+}
+
+/** Where a doc is filed, including the database or top page it belongs to. */
+export async function docPlace(ctx: Ctx, doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> {
+  let top = doc;
+  for (let i = 0; top.parentId; i++) {
+    const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
+    if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
+    top = parent;
+  }
+  if (top.databaseTemplateId) {
+    const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
+    const database = template ? await ctx.db.get('databases', template.databaseId) : null;
+    if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
+      fail('not_found', 'No such template page');
+    return { projectId: database.projectId, folderId: database.folderId };
+  }
+  if (top.databaseRowId) {
+    const row = await ctx.db.get('databaseRows', top.databaseRowId);
+    const database = row ? await ctx.db.get('databases', row.databaseId) : null;
+    if (
+      !row ||
+      row.archived ||
+      row.pageId !== top._id ||
+      !database ||
+      database.archived ||
+      database.workspaceId !== doc.workspaceId
+    )
+      fail('not_found', 'No such row page');
+    return { projectId: database.projectId, folderId: database.folderId };
+  }
+  return { projectId: doc.projectId, folderId: top.folderId };
 }

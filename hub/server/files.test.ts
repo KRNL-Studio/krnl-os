@@ -7,6 +7,7 @@ import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
 import { attachFile } from '../convex/filesAccess';
 import { blocksNode } from '../convex/lib/document';
+import { purge } from '../convex/lib/purge';
 import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
@@ -488,4 +489,33 @@ test('attachments kept for revision reads leave room at the active attachment li
   await expect(attach(fresh)).resolves.toMatchObject({ storageId: fresh });
   await expect(attach(await legacyUpload(ownerId, ws))).rejects.toThrow('Document has too many attachments');
   expect((await download(file.url)).status).toBe(200);
+});
+
+test('purging a page keeps a shared file within the original access scope', async () => {
+  const { file: shared } = await uploaded();
+  const { file: onlyHere } = await uploaded();
+  const { file: foreign } = await uploaded();
+  const image = (id: string) => `![](atlas://file/${id})`;
+  await edit(owner, async ctx => {
+    await ctx.db.patch('folders', folderId, { restrictedTo: [] });
+    await ctx.db.patch('docs', docId, { archived: true, markdown: [shared, onlyHere, foreign].map(f => image(f.storageId)).join('\n') });
+    await ctx.db.patch('docs', otherDocId, { markdown: image(shared.storageId) });
+    await ctx.db.patch('docs', foreignDocId, { markdown: image(foreign.storageId) });
+  });
+  expect(await query(viewer, 'filesAccess:read', { storageId: shared.storageId })).toBeNull();
+  expect((await download(shared.url)).status).toBe(200);
+  const result = await edit(owner, ctx => purge(ctx, { kind: 'doc', id: docId }));
+  expect(result.done).toBe(true);
+  expect(result.removed.files).toBe(2);
+  const kept = await query(owner, 'filesAccess:read', { storageId: shared.storageId });
+  expect(kept).toMatchObject({ storageId: shared.storageId });
+  expect((await download(kept.url)).status).toBe(200);
+  expect(await query(viewer, 'filesAccess:read', { storageId: shared.storageId })).toBeNull();
+  expect(await query(outsider, 'filesAccess:read', { storageId: foreign.storageId })).toBeNull();
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', shared.storageId)).unique();
+    expect(claim?.docId).toBe(otherDocId);
+    expect(await ctx.db.system.get('_storage', onlyHere.storageId)).toBeNull();
+    expect(await ctx.db.system.get('_storage', foreign.storageId)).toBeNull();
+  });
 });

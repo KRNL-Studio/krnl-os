@@ -1032,3 +1032,46 @@ async fn attachments_kept_for_revision_reads_leave_room_at_the_active_limit() {
     assert_eq!(attach(&extra).unwrap_err().to_string(), "Document has too many attachments");
     assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
 }
+
+// TS: hub/server/files.test.ts:494
+#[tokio::test]
+async fn purging_a_page_keeps_a_shared_file_within_the_original_access_scope() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    let f = files("purge-page-files");
+    let shared = f.uploaded(&f.w.owner);
+    let only_here = f.uploaded(&f.w.owner);
+    let foreign = f.uploaded(&f.w.owner);
+    let file_id = |file: &Value| file["storageId"].as_str().unwrap().to_owned();
+    let image = |file: &Value| format!("![](atlas://file/{})", file_id(file));
+    f.restrict(Some(vec![]));
+    let source_markdown = [&shared, &only_here, &foreign].map(image).join("\n");
+    f.w.patch(Table::Docs, &f.doc, json!({ "archived": true, "markdown": source_markdown }));
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": image(&shared) }));
+    f.w.patch(Table::Docs, &f.foreign_doc, json!({ "markdown": image(&foreign) }));
+    assert!(f.read(&f.viewer, &file_id(&shared)).is_null());
+    assert_eq!(download(&f, url_of(&shared)).await.status, StatusCode::OK);
+    let progress = f
+        .app()
+        .store
+        .write(|w| Ok(purge(w, &Root { kind: RootKind::Doc, id: f.doc.clone() }, Options::default())?))
+        .unwrap();
+    assert!(progress.done);
+    assert_eq!(progress.to_json()["removed"]["files"], 2);
+    let kept = f.read(&f.w.owner, &file_id(&shared));
+    assert_eq!(kept["storageId"], shared["storageId"]);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    assert!(f.read(&f.viewer, &file_id(&shared)).is_null());
+    assert!(f.read(&f.outsider, &file_id(&foreign)).is_null());
+    f.app()
+        .store
+        .read(|r| {
+            let claims = claims_of(r, &file_id(&shared))?;
+            assert_eq!(claims.count, 1);
+            assert_eq!(claims.doc_media[0]["docId"], f.other_doc);
+            assert!(r.get(Table::Storage, &file_id(&only_here))?.is_none());
+            assert!(r.get(Table::Storage, &file_id(&foreign))?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}

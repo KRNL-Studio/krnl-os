@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: Purging a page preserves existing file access
+
+Decided in KOB-431 for both backends. A surviving page in the same workspace can
+keep a file it already shows in its body, pending edits or revisions. The sole claim moves as a
+detached claim and keeps the original page's project and folder access. A reference in another
+workspace needs its own existing claim to keep the file.
+
 ## 21 Nov 2026: Yjs compares table widths by array position
 
 Decided in KOB-454. The upstream `y-prosemirror` writer compares arrays as objects and skips null

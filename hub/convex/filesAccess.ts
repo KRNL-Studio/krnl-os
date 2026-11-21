@@ -1,11 +1,11 @@
 // Every download follows an attachment's current document/board ACL. A storage ID
 // alone never grants access; credential hashes are accepted only by internal calls.
 import { takeVisible } from './lib/scan';
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, atLeast, fail, memberOf, REVOKED_CONNECTION, sealedRun } from './lib/access';
+import { access, atLeast, docPlace, fail, memberOf, REVOKED_CONNECTION, sealedRun, type Place } from './lib/access';
 import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
@@ -62,7 +62,7 @@ async function attachmentFor(ctx: Ctx, storageId: Id<'_storage'>, member?: Doc<'
     const me = member ?? await fileMember(ctx, doc.workspaceId, credential);
     if (me.removed || me.workspaceId !== doc.workspaceId) return null;
     const ac = access(ctx, me);
-    if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'view')) return null;
+    if (!atLeast((await ac.at((a.retainedPlace as Place | undefined) ?? await ac.docPlace(doc))).docs, 'view')) return null;
     return { name: a.name, workspaceId: doc.workspaceId };
   }
   const a = boards[0]; const board = await ctx.db.get('boards', a.boardId);
@@ -271,3 +271,45 @@ export const attach = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
   handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },
 });
+
+/** A page without a resolved row or template cannot authorise a download. */
+async function claimPlace(ctx: Ctx, claim: Doc<'docMedia'>, doc: Doc<'docs'>) {
+  if (claim.workspaceId !== doc.workspaceId) return null;
+  if (claim.retainedPlace) return claim.retainedPlace;
+  try {
+    return await docPlace(ctx, doc);
+  } catch (err) {
+    if (err instanceof ConvexError && (err.data as { code?: string })?.code === 'not_found') return null;
+    throw err;
+  }
+}
+
+/** Move the sole claim to a page that already refers to it, keeping its original access scope. */
+export async function retainPageFile(ctx: MutationCtx, claim: Doc<'docMedia'>, purging: { table: string; id: string }[]) {
+  if (purging.some(f => f.table === 'workspaces' && f.id === claim.workspaceId)) return false;
+  if ((await claimsOf(ctx, claim.storageId)).count !== 1) return false;
+  if (!(await ctx.db.system.get('_storage', claim.storageId))) return false;
+  const source = await ctx.db.get('docs', claim.docId);
+  const place = source && await claimPlace(ctx, claim, source);
+  if (!place || purging.some(f => f.table === 'projects' && f.id === place.projectId)) return false;
+  for await (const other of ctx.db.query('docs').withIndex('by_workspaceId', q => q.eq('workspaceId', claim.workspaceId))) {
+    if (other._id === claim.docId || purging.some(f => f.table === 'docs' && f.id === other._id)) continue;
+    if (!(await existingPageUse(ctx, other, claim.storageId))) continue;
+    await ctx.db.patch('docMedia', claim._id, { docId: other._id, removedAt: claim.removedAt ?? Date.now(), retainedPlace: place });
+    return true;
+  }
+  return false;
+}
+
+async function existingPageUse(ctx: MutationCtx, doc: Doc<'docs'>, storageId: Id<'_storage'>) {
+  if (contentUses(doc, storageId)) return true;
+  if (await ctx.db.query('docEdits').withIndex('by_docId', q => q.eq('docId', doc._id)).first()) {
+    const { liveDocument } = await import('./prosemirror');
+    const { documentBlocks } = await import('./lib/document');
+    if (shows('', documentBlocks((await liveDocument(ctx, doc._id)).doc), storageId)) return true;
+  }
+  for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', doc._id))) {
+    if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
+  }
+  return false;
+}
