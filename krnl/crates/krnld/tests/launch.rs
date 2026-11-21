@@ -367,7 +367,8 @@ async fn cancellation_keeps_the_tail_and_the_first_stop_reason() {
     ended(started).await;
     let reports = r.reports();
     assert_eq!(reports[0]["status"], "cancelled");
-    assert_eq!(reports[0]["tail"], "waiting\n[atlas-runner] cancelled");
+    assert_eq!(reports[0]["retain"], true);
+    assert!(reports[0]["tail"].as_str().unwrap().starts_with("waiting\n[atlas-runner] cancelled\n"));
     assert!(reports[0].get("exit").is_none());
 }
 
@@ -424,10 +425,11 @@ async fn a_timeout_reports_the_configured_minutes() {
         ended(r.start(&run, claim()).await).await;
         let reports = r.reports();
         assert_eq!(reports[0]["status"], "failed");
+        assert_eq!(reports[0]["retain"], true);
         assert!(reports[0]["tail"]
             .as_str()
             .unwrap()
-            .ends_with(&format!("[atlas-runner] timed out after {text} minute(s)")));
+            .contains(&format!("[atlas-runner] timed out after {text} minute(s)\n")));
     }
 }
 
@@ -535,7 +537,7 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn manually_ending_a_run_stops_a_separate_job_group_and_reports_cancelled() {
+async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_the_hold() {
     let r = Rig::new(
         "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
          ps -o pgid= -p $! > job.group; echo $$ > run.group; exec sleep 60",
@@ -556,6 +558,10 @@ async fn manually_ending_a_run_stops_a_separate_job_group_and_reports_cancelled(
     ended(started).await;
     assert_eq!(r.reports()[0]["status"], "cancelled");
     assert!(!pid_alive(pid), "the job was stopped with the rest of its run");
+    let report = &r.reports()[0];
+    assert_eq!(report["status"], "cancelled");
+    assert_eq!(report["retain"], true);
+    assert!(report["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
     std::fs::remove_file(r.code.join("left.pid")).unwrap();
 }
 
@@ -667,7 +673,8 @@ async fn manually_ending_a_run_reports_it_as_cancelled() {
     ended(started).await;
     let reports = r.reports();
     assert_eq!(reports[0]["status"], "cancelled");
-    assert_eq!(reports[0]["tail"], "[atlas-runner] cancelled");
+    assert_eq!(reports[0]["retain"], true);
+    assert!(reports[0]["tail"].as_str().unwrap().starts_with("[atlas-runner] cancelled\n"));
 }
 
 #[tokio::test]

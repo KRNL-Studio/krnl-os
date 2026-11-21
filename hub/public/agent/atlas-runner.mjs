@@ -853,7 +853,7 @@ function boxFor(run, p) {
       opts: {},
       unit,
       what: unit,
-      alive: async () => !['inactive', 'failed'].includes(await scopeStatus(unit)),
+      alive: async () => (await scopeStatus(unit)) !== 'inactive',
       signal: (sig) => {
         void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]);
         return true;
@@ -1281,10 +1281,13 @@ async function launch(run, started, claim, pending) {
     try {
       const ended = { status, exit, tail: out, ...kept };
       if (err) return await finalReport(ended);
-      if (process.platform === 'darwin' && !box.unit && (held || entry.killed)) {
+      const unverified = async () => {
         const message = 'could not verify that every process stopped. The run is held.';
         say(`run ${run.id}: ${message}`);
-        await Promise.all([finalReport({ ...ended, retain: true, tail: out ? `${out}\n[atlas-runner] ${message}` : note(message) }, false), reap(box)]);
+        await finalReport({ ...ended, retain: true, tail: out ? `${out}\n[atlas-runner] ${message}` : note(message) }, false);
+      };
+      if (!box.unit && !WIN && (entry.killed || (process.platform === 'darwin' && held))) {
+        await Promise.all([unverified(), reap(box)]);
         return;
       }
       if (!(await box.alive())) return await finalReport(ended);
@@ -1295,7 +1298,8 @@ async function launch(run, started, claim, pending) {
         return await finalReport(ended);
       }
       if (!held) {
-        await Promise.all([finalReport(ended), reap(box)]);
+        if (await reap(box)) await finalReport(ended);
+        else await unverified();
         return;
       }
       // The child is gone but something it started is not. The run ends now (its token stops working);

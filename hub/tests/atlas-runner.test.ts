@@ -756,6 +756,8 @@ for (const mode of modes) {
     expect(alive(busyAgent)).toBe(false);
     expect(alive(busyLeft)).toBe(false);
     expect(reports(hub.calls).find((c) => c.args.id === busy)!.args).toMatchObject({ status: 'failed', tail: expect.stringContaining('runner stopped') });
+    if (mode.name === 'process group') expect(reports(hub.calls).find((c) => c.args.id === busy)!.args)
+      .toMatchObject({ retain: true, tail: expect.stringContaining('could not verify that every process stopped') });
     // What the finished run started lives on.
     expect(alive(kept)).toBe(true);
     if (mode.name === 'systemd') {

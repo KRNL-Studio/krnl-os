@@ -239,7 +239,7 @@ impl RunBox {
     // TS: atlas-runner.mjs boxFor.alive
     pub(super) async fn alive(&self) -> bool {
         if let Some(unit) = &self.unit {
-            return !matches!(scope_status(unit).await.as_str(), "inactive" | "failed");
+            return scope_status(unit).await != "inactive";
         }
         if cfg!(windows) {
             return false;

@@ -744,16 +744,18 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         ((now_ms() - entry.started) / 1000.0).round()
     );
     let report = Report { status: status.into(), exit, tail: out, session: kept, ..Report::default() };
-    if cfg!(target_os = "macos") && entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
+    let retain = || {
         let message = "could not verify that every process stopped. The run is held.";
         tracing::info!("run {}: {message}", entry.run.id);
-        let retained = Report {
+        Report {
             retain: Some(true),
             tail: format!("{outcome}\n[atlas-runner] {message}", outcome = report.tail),
-            ..report
-        };
+            ..report.clone()
+        }
+    };
+    if entry.processes.scope().is_none() && (killed.is_some() || (cfg!(target_os = "macos") && entry.held)) {
         tokio::join!(
-            hub.final_report(&entry.run, &claim, retained, false),
+            hub.final_report(&entry.run, &claim, retain(), false),
             boxes::reap(&entry.processes, owner.timing.left_grace)
         );
     } else if !entry.processes.alive().await {
@@ -762,10 +764,11 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         tracing::info!("run {} left processes going in {}; they keep running", entry.run.id, entry.processes.what);
         hub.final_report(&entry.run, &claim, report, true).await;
     } else if !entry.held {
-        tokio::join!(
-            hub.final_report(&entry.run, &claim, report, true),
-            boxes::reap(&entry.processes, owner.timing.left_grace)
-        );
+        if boxes::reap(&entry.processes, owner.timing.left_grace).await {
+            hub.final_report(&entry.run, &claim, report, true).await;
+        } else {
+            hub.final_report(&entry.run, &claim, retain(), false).await;
+        }
     } else {
         tracing::info!(
             "run {} left processes going in {}; letting go of it once they end",
