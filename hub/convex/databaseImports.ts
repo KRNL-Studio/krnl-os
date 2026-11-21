@@ -10,7 +10,7 @@ import { validateCell, validateValues } from './lib/databaseValues';
 import { resolveRelations } from './lib/databaseRelations';
 import { automatic, stableSerialize, type Property, type Values } from '../shared/databases';
 import { csvValues } from '../shared/databaseCsv';
-
+import { IMPORT_HEADER_LIMIT, importHeaderLabel, importHeaderLabels } from '../shared/databaseImport';
 /**
  * A CSV or Sheets import runs here, on the server, so it cannot hang in the browser: the dialog sends the
  * rows in chunks, then watches a record that ends as `done` or `failed`. Every row is checked first, and a
@@ -171,8 +171,8 @@ export const start = mutation({
     const database = await databaseFor(ctx, me, a.databaseId, 'edit');
     if (!Number.isInteger(a.total) || a.total < 1 || a.total > IMPORT_MAX_ROWS)
       fail('bad_request', `Import 1 to ${IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows at a time`);
-    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100 || (a.headers && a.headers.length !== a.columns.length))
-      fail('bad_request', 'Invalid import');
+    if (!a.batchId || a.batchId.length > 200 || a.columns.length > 100 || (a.headers &&
+      (a.headers.length !== a.columns.length || a.headers.some((header) => header.length > IMPORT_HEADER_LIMIT)))) fail('bad_request', 'Invalid import');
     const now = Date.now();
     const lately = await takeVisible(
       ctx.db.query('databaseImports').withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId)).order('desc'),
@@ -204,7 +204,7 @@ export const start = mutation({
       received: 0,
       done: 0,
       columns: a.columns,
-      ...(a.headers ? { headers: a.headers } : {}),
+      ...(a.headers ? { headers: importHeaderLabels(a.headers, a.columns) } : {}),
       ...(a.keyProperty ? { keyProperty: a.keyProperty } : {}),
       added: 0,
       updated: 0,
@@ -318,7 +318,7 @@ export const process = internalMutation({
       if (!id) continue;
       const property = mapping[i];
       if (property && !automatic(property.type)) continue;
-      const header = job.headers?.[i] || String(i + 1);
+      const header = importHeaderLabel(job.headers?.[i] ?? '') || String(i + 1);
       const reason = property ? 'its property is now filled in automatically.' : 'its property was removed.';
       await stopJob(ctx, job, `The column ${header} can no longer be imported: ${reason}`);
       return { finished: true };

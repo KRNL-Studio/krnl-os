@@ -878,6 +878,64 @@ fn skipped_columns_and_an_unrelated_new_property_import() {
     assert_eq!(t.rows()[0]["values"]["title"], "Keep");
 }
 
+// TS: hub/convex/databaseImports.test.ts:273. Also cover old jobs that stored the raw NUL.
+#[test]
+fn headers_with_only_nul_use_the_column_number() {
+    for legacy in [true, false] {
+        let t = ImportWorld::new();
+        let mut a = t.start_args(1);
+        a["columns"] = json!(["title", "notes"]);
+        a["headers"] = json!(["Company", "\0"]);
+        a["newProperties"] = json!([{"id":"notes","name":"Notes","type":"text"}]);
+        let id = t.call("start", a).as_str().unwrap().to_owned();
+        if legacy {
+            t.patch(Table::DatabaseImports, &id, json!({"headers":["Company","\0"]}));
+        } else {
+            assert_eq!(t.job(&id)["headers"], json!(["Company", ""]));
+        }
+        t.upload(&id, 0, json!([["Acme", "Keep this"]]));
+        t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":properties()}));
+        t.call("run", json!({"importId":id}));
+        t.work(&id);
+        let job = t.job(&id);
+        assert_eq!(job["status"], "failed");
+        assert_eq!(job["added"], 0);
+        assert_eq!(job["message"], "The column 2 can no longer be imported: its property was removed.");
+        assert!(t.rows().is_empty());
+    }
+}
+
+// TS: hub/convex/databaseImports.test.ts:293. The client sends the compact labels.
+#[test]
+fn headers_for_skipped_columns_are_stored_as_empty_placeholders() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", null, "email"]);
+    let label = "😀".repeat(100);
+    a["headers"] = json!(["Name", "Skipped", label]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Acme", "ignore", "lead@example.com"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    let job = t.job(&id);
+    assert_eq!(job["headers"], json!(["Name", "", label]));
+    assert_eq!(job["status"], "done");
+    assert_eq!(job["added"], 1);
+    assert_eq!(t.rows()[0]["values"]["title"], "Acme");
+}
+
+// TS: hub/convex/databaseImports.test.ts:312
+#[test]
+fn headers_over_the_start_limit_are_refused_for_mapped_and_skipped_columns() {
+    let t = ImportWorld::new();
+    for column in [Some("email"), None] {
+        let mut a = t.start_args(1);
+        a["columns"] = json!(["title", column]);
+        a["headers"] = json!(["Name", "😀".repeat(101)]);
+        t.refuses("start", a, "Invalid import");
+    }
+}
+
 // TS: hub/convex/databaseImports.test.ts:180
 #[test]
 fn a_property_removed_after_start_stops_checking() {

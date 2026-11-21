@@ -3,7 +3,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { readCsv } from '../shared/databaseCsv';
-import { importMapping } from '../shared/databaseImport';
+import { importHeaderLabels, importMapping } from '../shared/databaseImport';
 import type { Property } from '../shared/databases';
 
 const option = (id: string, name: string) => ({ id, name, color: 'blue' });
@@ -269,3 +269,50 @@ test.each(['relation title', 'relation ID', 'option name', 'option ID', 'multi-s
     }
   },
 );
+
+test('uses the column number when a removed property had a NUL-only header', async () => {
+  const { t, owner, databaseId } = await world();
+  const columns = ['title', 'notes'];
+  const headers = ['Company', '\0'];
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId, batchId: 'nul-header', total: 1, columns, headers,
+    newProperties: [{ id: 'notes', name: 'Notes', type: 'text' }],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Acme', 'Keep this']] });
+  await owner.mutation(api.databases.properties, { databaseId, properties });
+  await owner.mutation(api.databaseImports.run, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
+    headers: ['Company', ''], status: 'failed', added: 0,
+    message: 'The column 2 can no longer be imported: its property was removed.',
+  });
+  expect(await titles(owner, databaseId)).toEqual([]);
+  expect(importHeaderLabels(headers, columns)).toEqual(['Company', '']);
+});
+
+test('imports one row when its skipped CSV header would exceed the native request limit', async () => {
+  const { t, owner, databaseId } = await world();
+  const prefix = 'a'.repeat(199);
+  const csv = readCsv(`Name,${'x'.repeat(3 * 1024 * 1024)},${prefix}\0😀tail\nAcme,ignore,lead@example.com`);
+  const columns = ['title', null, 'email'];
+  const args = {
+    databaseId, batchId: 'skipped-header', total: 1, columns,
+    headers: importHeaderLabels(csv.headers, columns), newProperties: [],
+  };
+  expect(Buffer.byteLength(JSON.stringify(args))).toBeLessThan(2 * 1024 * 1024);
+  expect(args.headers).toEqual(['Name', '', prefix]);
+  const importId = await owner.mutation(api.databaseImports.start, args);
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: csv.records });
+  await owner.mutation(api.databaseImports.run, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({ headers: args.headers, status: 'done', added: 1 });
+  expect(await titles(owner, databaseId)).toEqual(['Acme']);
+});
+
+test.each(['email', null])('rejects an overlong start label with a column mapped to %s', async (column) => {
+  const { owner, databaseId } = await world();
+  await expect(owner.mutation(api.databaseImports.start, {
+    databaseId, batchId: 'oversized-label', total: 1, columns: ['title', column],
+    headers: ['Name', '😀'.repeat(101)], newProperties: [],
+  })).rejects.toThrow('Invalid import');
+});

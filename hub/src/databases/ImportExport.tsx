@@ -13,7 +13,7 @@ import { errorText } from '@/lib/errors';
 import { plural } from '@/lib/selection';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
 import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
-import { importMapping } from '../../shared/databaseImport';
+import { importHeaderLabels, importMapping } from '../../shared/databaseImport';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
 type Parsed = ReturnType<typeof readCsv>;
@@ -298,13 +298,14 @@ export function ImportExport({
         throw new ImportProblem('Map each property once.');
       const fresh = mapping.flatMap((p) => (p && !database.properties.some((old) => old.id === p.id) ? [p] : []));
       const batchId = crypto.randomUUID();
+      const columns = mapping.map((p) => p?.id ?? null);
       // The server checks every row, adds them as one batch, and ends the import as done or failed.
       const importId = await begin({
         databaseId: database._id,
         batchId,
         total: parsed.records.length,
-        columns: mapping.map((p) => p?.id ?? null),
-        headers: parsed.headers,
+        columns,
+        headers: importHeaderLabels(parsed.headers, columns),
         newProperties: fresh,
         ...(keyProperty ? { keyProperty } : {}),
       });

@@ -38,6 +38,8 @@ pub(super) const JOBS: Jobs = &[
 ];
 const IMPORT_MAX_ROWS: f64 = 50_000.0;
 const IMPORT_CHUNK_ROWS: usize = 500;
+// TS: hub/shared/databaseImport.ts:4
+const IMPORT_HEADER_LIMIT: usize = 200;
 const CHUNK_CHARS: usize = 2_000_000;
 const CLEANUP_CHUNKS: usize = 16;
 const ERRORS_KEPT: usize = 100;
@@ -77,6 +79,22 @@ fn mapping_of<'a>(properties: &'a [Value], columns: &[Option<String>]) -> Vec<Op
             id.as_deref().filter(|id| !id.is_empty()).and_then(|id| properties.iter().find(|p| field(p, "id") == id))
         })
         .collect()
+}
+// TS: hub/shared/databaseImport.ts:7 (importHeaderLabel)
+fn import_header_label(header: &str) -> String {
+    let mut label = String::new();
+    let mut length = 0;
+    for ch in header.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        length += ch.len_utf16();
+        if length > IMPORT_HEADER_LIMIT {
+            break;
+        }
+        label.push(ch);
+    }
+    label
 }
 // TS: hub/convex/databaseImports.ts:64 (rowFor)
 #[allow(clippy::too_many_arguments, reason = "literal rowFor arguments shared by both passes")]
@@ -243,7 +261,9 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if a.batch_id.is_empty()
         || js_len(&a.batch_id) > 200
         || a.columns.len() > 100
-        || a.headers.as_ref().is_some_and(|headers| headers.len() != a.columns.len())
+        || a.headers.as_ref().is_some_and(|headers| {
+            headers.len() != a.columns.len() || headers.iter().any(|header| js_len(header) > IMPORT_HEADER_LIMIT)
+        })
     {
         return Err(fail("bad_request", "Invalid import"));
     }
@@ -291,7 +311,20 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         json!({"workspaceId": me.get("workspaceId"), "databaseId":a.database_id, "createdBy":me.get("_id"), "batchId":a.batch_id, "status":"uploading", "total":js_number(a.total), "received":0, "done":0, "columns":a.columns, "added":0, "updated":0, "errors":[], "errorCount":0, "startedAt":js_number(now)}),
     );
     if let Some(headers) = a.headers {
-        job.insert("headers".into(), json!(headers));
+        // TS: hub/shared/databaseImport.ts:17 (importHeaderLabels)
+        let labels: Vec<_> =
+            headers
+                .iter()
+                .zip(&a.columns)
+                .map(|(header, column)| {
+                    if column.as_deref().is_none_or(str::is_empty) {
+                        String::new()
+                    } else {
+                        import_header_label(header)
+                    }
+                })
+                .collect();
+        job.insert("headers".into(), json!(labels));
     }
     if let Some(key) = a.key_property.filter(|s| !s.is_empty()) {
         job.insert("keyProperty".into(), json!(key));
@@ -457,8 +490,9 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
             .get("headers")
             .and_then(|headers| headers.get(i))
             .and_then(Value::as_str)
+            .map(import_header_label)
             .filter(|header| !header.is_empty())
-            .map_or_else(|| (i + 1).to_string(), str::to_owned);
+            .unwrap_or_else(|| (i + 1).to_string());
         stop_job(w, &job, &format!("The column {header} can no longer be imported: {reason}"))?;
         return Ok(json!({"finished":true}));
     }
