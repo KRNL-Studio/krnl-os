@@ -329,6 +329,8 @@ export async function channelWithin(
 
 /** Where a run reports when it ends: where it was asked, if that is no wider than its issue. */
 export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
+  // A channel alone cannot prove who may see every source of a hand-off. Its output stays on the run and in the asker's inbox.
+  if (run.parentRunId) return undefined;
   const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
   const asked = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
   const projectId = asked ? asked.projectId : (issue?.projectId ?? run.projectId);

@@ -116,6 +116,7 @@ pub(super) fn update_many(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &V
         remove_labels: labels("remove_labels")?,
         runs: None,
         session_id: verified.session.clone(),
+        run_id: verified.run.clone(),
     };
     let fields = change.status.is_some()
         || change.priority.is_some()
@@ -207,7 +208,7 @@ fn undo_item_of(x: &Value) -> AppResult<UndoItem> {
 /// Put back what a bulk issue_update changed, from the undo list it returned (KOB-148). An issue changed since is
 /// kept as it is, and counted.
 // TS: hub/convex/agentApi.ts:1921 (issue_undo)
-pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     let list = match a.get("undo") {
         Some(Value::Array(list)) if !list.is_empty() => list,
@@ -215,7 +216,7 @@ pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
     };
     fewer("undo", list.len(), BULK_MAX)?;
     let items = list.iter().map(undo_item_of).collect::<AppResult<Vec<_>>>()?;
-    let done = undo_many_for(ctx, w, me, &items)?;
+    let done = undo_many_for(ctx, w, me, &items, verified)?;
     let ac = access(ctx, r, me);
     let mut skipped = Vec::new();
     for x in &done.skipped {
@@ -236,8 +237,8 @@ pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
 }
 
 /// Move issues to another project, into a folder of it or none. Their old keys keep working (KOB-148).
-// TS: hub/convex/agentApi.ts:1908 (issue_move)
-pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+// TS: hub/convex/agentApi.ts:1918 (issue_move)
+pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     let project = project_for(ctx, r, me, Some(need(a, "project")?))?.expect("a project named is found or refused");
     let folder = folder_for(&access(ctx, r, me), Some(&project), str(a, "folder", 200)?)?;
@@ -246,7 +247,7 @@ pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
         Moves { moved: Vec::new(), skipped: Vec::new() }
     } else {
         let ids: Vec<String> = named.found.iter().map(|i| id(i).to_owned()).collect();
-        move_many_for(ctx, w, me, &ids, &project, folder.as_ref().map(id))?
+        move_many_for(ctx, w, me, &ids, &project, folder.as_ref().map(id), verified)?
     };
     let key = |issue_id: &str| named.key_of.get(issue_id).map_or(Value::Null, |k| json!(k));
     let mut skipped = named.skipped.clone();

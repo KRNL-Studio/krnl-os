@@ -283,6 +283,9 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (silent(t)) return;
   if (t.key === 'boards' && quietBoardWrite(docs[0], docs[1])) return;
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
+  const [before, after] = docs;
+  const rankOnly = t.key === 'issues' && before && after && before.rank !== after.rank
+    && [...Object.keys(before), ...Object.keys(after)].every((k) => k === 'rank' || k === '_creationTime' || JSON.stringify(before[k]) === JSON.stringify(after[k]));
   for (const d of docs) {
     if (!d) continue;
     if (t.key === 'databases') {
@@ -295,6 +298,11 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
     const scopes = await scopesOf(e, t, d);
     for (const s of scopes) addTo(e.writes, s, t.key);
     if (!scopes.length) addTo(e.writes, 'global', t.key);
+    // Rank maintenance keeps the same column order. Wake the board without naming the moved rows' other references.
+    if (rankOnly) {
+      if (pinnable(d.projectId)) addTo(e.writes, `id:${d.projectId}`, t.key);
+      continue;
+    }
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
@@ -419,10 +427,10 @@ export async function homesOf(scopes: Iterable<string>, db: Sql | Tx = cfg().sql
 async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?: Map<string, TopicHome | null>) {
   const homes = await homesOf(scoped.keys(), db, cache);
   const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
-  for (const [scope, tables] of scoped) {
+  for (const scope of [...scoped.keys()].sort()) {
     const home = homes.get(scope);
     // Old write receipts may still carry the row-specific event key.
-    if (home) out.push({ topic: topicFor(scope, home), tables: [...new Set([...tables].map((table) => table.startsWith('databaseRow:') ? 'databaseRows' : table))], home });
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...new Set([...scoped.get(scope)!].map((table) => table.startsWith('databaseRow:') ? 'databaseRows' : table))].sort(), home });
   }
   return out;
 }
@@ -1162,6 +1170,8 @@ export type WriteReceipt = { owner: string; opId: string };
 type Receipt = WriteReceipt & { path: string };
 type JobClaim = { id: string; token: string };
 const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
+// These mutations return a credential once and otherwise keep only its hash.
+const ONE_TIME_RESULTS = new Set(['devmode:connect', 'keys:create', 'keys:createWorkspaceKey', 'keys:startPairing', 'mcpOAuth:consent']);
 /** How long a write's result is kept for a resend: far longer than any client retries. */
 export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
 
@@ -1177,13 +1187,16 @@ export async function runMutation(root: Root, path: FunctionPath, args: Record<s
 
 /** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
 export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
-  const rows = await transact(WRITE, (tx) =>
-    tx.unsafe(
+  const rows = await transact(WRITE, async (tx) => {
+    await tx.unsafe(
+      `update ${schema}.write_receipts set result = 'null'::jsonb where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where path = any($1::text[]) and result <> 'null'::jsonb order by created_at limit $2)`,
+      [[...ONE_TIME_RESULTS], batch],
+    );
+    return tx.unsafe(
       `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
       [RECEIPT_TTL_MS / 1000, batch],
-    ),
-    sql,
-  );
+    );
+  }, sql);
   return rows.length;
 }
 
@@ -1245,6 +1258,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           }[];
           if (prior) {
             if (prior.path !== receipt.path) throw new ConvexError({ code: 'bad_request', message: 'This operation id was already used for a different change.' });
+            if (ONE_TIME_RESULTS.has(receipt.path)) throw new ConvexError({ code: 'conflict', message: 'This operation already issued its one-time credential. Start a new operation to get another.' });
             replayed = prior.writes;
             return jsonToConvex(prior.result);
           }
@@ -1265,7 +1279,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           // (40001, as the select above read the key), so the retry replays that copy's result.
           await tx.unsafe(
             `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
-            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
+            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(ONE_TIME_RESULTS.has(receipt.path) ? null : v)), JSON.stringify(writes)],
           );
         }
         committing = true;

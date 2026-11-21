@@ -450,3 +450,27 @@ async fn the_ui_socket_still_speaks_arrays() {
     ws.send(json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "x" })).await;
     assert!(ws.next(Duration::from_millis(500)).await.is_none());
 }
+
+#[tokio::test]
+async fn a_lagged_socket_catches_up_with_public_dependencies_only() {
+    let t = two("socket-catch-up").await;
+    let (_, pass) = t.pass(Some(&format!("Bearer {}", t.key_a))).await;
+    let topic = t.w.app.topics.topic(&format!("ws:{}", t.a.ws), &format!("w{}", t.a.ws));
+    let mut ws = Socket::open(t.port, "1.0.0").await;
+    assert!(ws.join(&topic, &pass.unwrap(), 1).await);
+    // The test runs on one runtime thread, so the socket cannot consume any of this burst.
+    for _ in 0..4097 {
+        t.w.app.hub.send(crate::live::Notice {
+            topic: "unjoined".into(),
+            event: "changed".into(),
+            payload: Value::Null,
+            from: None,
+        });
+    }
+    let frame = ws.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(frame["topic"], format!("realtime:{topic}"));
+    let tables = frame["payload"]["payload"]["tables"].as_array().unwrap();
+    assert!(tables.contains(&json!("runs")));
+    assert!(tables.iter().all(|table| !table.as_str().unwrap().starts_with('_')));
+    assert!(tables.windows(2).all(|pair| pair[0].as_str() < pair[1].as_str()));
+}

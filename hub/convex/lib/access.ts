@@ -592,10 +592,14 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  are in (a run asked for from a channel names no project of its own), its sources open to them, and its issue
      *  and channel theirs to see. The browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
-      // Its own project first, which settles most refusals without reading where the run came from.
-      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
-      const issue = await source(run, 'issue');
-      const channel = await source(run, 'channel');
+      const chain = await runLineage(ctx, run);
+      if (!chain) return false;
+      for (const part of chain) if (!(await a.runSourceVisible(part))) return false;
+      return true;
+    },
+    runSourceVisible: async (run: Doc<'runs'>) => {
+      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false; // settles most
+      const [issue, channel] = [await source(run, 'issue'), await source(run, 'channel')];
       if (issue && !(await a.can(issue, 'issues', 'view'))) return false; // its prompt quotes the issue (kob-513)
       if (channel && !(await a.can(channel, 'chat', 'view'))) return false; // and the message that asked (kob-490)
       const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
@@ -695,4 +699,16 @@ export async function docPlace(ctx: Ctx, doc: DocLocation, known?: Map<string, D
     return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
   }
   return { projectId: doc.projectId, folderId: top.folderId, _id: rootId };
+}
+
+/** A hand-off carries the access restrictions of every run it came from, including older rows. */
+export async function runLineage(ctx: Ctx, run: Doc<'runs'>) {
+  const chain = [run];
+  while (run.parentRunId) {
+    const parent = await ctx.db.get('runs', run.parentRunId);
+    if (!parent || parent.workspaceId !== run.workspaceId || chain.length === 4) return null;
+    chain.push(parent);
+    run = parent;
+  }
+  return chain;
 }

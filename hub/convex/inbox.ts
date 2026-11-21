@@ -7,6 +7,7 @@ import { internal } from './_generated/api';
 import schema from './schema';
 import { access, fail, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { live } from './lib/sessionRoute';
 import { BULK_LIMIT, formOf, isOlder, isSnoozed, OPEN_LIMIT, SNOOZE_LIMIT_MS } from '../shared/inbox';
 
 /** Where an item came from. Items with the same key are one row in the inbox, and one dot in the badge. */
@@ -185,11 +186,26 @@ export const unreadCount = query({
   },
 });
 
+/** A live session sees its own and shared notices. A notice is shared once its session goes quiet. */
+export function noticeVisibility(ctx: QueryCtx, me: Doc<'members'>, session?: Id<'liveSessions'>) {
+  const ac = access(ctx, me);
+  const elsewhere = new Map<Id<'liveSessions'>, Promise<boolean>>();
+  return async (n: Doc<'notifications'>) => {
+    if (session && n.sessionId && n.sessionId !== session) {
+      const id = n.sessionId;
+      if (!elsewhere.has(id)) elsewhere.set(id, live(ctx, me._id, id).then(Boolean));
+      if (await elsewhere.get(id)) return false;
+    }
+    return ac.seesNotice(n);
+  };
+}
+
 async function mine(ctx: MutationCtx, id: Id<'notifications'>): Promise<Doc<'notifications'>> {
   const n = await ctx.db.get('notifications', id);
   if (!n) fail('not_found', 'Already gone');
   const me = await requireMember(ctx, n.workspaceId);
   if (n.recipientId !== me._id) fail('forbidden', 'Not yours');
+  if (!(await noticeVisibility(ctx, me)(n))) fail('not_found', 'Already gone');
   return n;
 }
 
@@ -232,13 +248,14 @@ export const markManyDone = mutation({
 });
 
 /** markManyDone for the app and the agent API's done: the stamp to undo it by, and how many moved. */
-export async function markManyDoneFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
+export async function markManyDoneFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[], session?: Id<'liveSessions'>) {
   if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
   const at = Date.now();
+  const seesNotice = noticeVisibility(ctx, me, session);
   let moved = 0;
   for (const id of ids) {
     const n = await ctx.db.get('notifications', id);
-    if (n && n.recipientId === me._id && !n.doneAt) {
+    if (n && n.recipientId === me._id && !n.doneAt && (await seesNotice(n))) {
       await moveToDone(ctx, n, at);
       moved++;
     }
@@ -255,12 +272,13 @@ export const reopenMany = mutation({
 });
 
 /** reopenMany for the app and the agent API's done with done: false. Returns how many moved back. */
-export async function reopenManyFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
+export async function reopenManyFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[], session?: Id<'liveSessions'>) {
   if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
+  const seesNotice = noticeVisibility(ctx, me, session);
   let moved = 0;
   for (const id of new Set(ids)) {
     const n = await ctx.db.get('notifications', id);
-    if (n && n.recipientId === me._id && n.doneAt) {
+    if (n && n.recipientId === me._id && n.doneAt && (await seesNotice(n))) {
       await ctx.db.patch('notifications', id, { doneAt: undefined });
       moved++;
     }
@@ -293,18 +311,19 @@ export const restoreDone = mutation({
   handler: async (ctx, { workspaceId, at }) => {
     const me = await requireMember(ctx, workspaceId);
     if (Date.now() - at > UNDO_MS) fail('bad_request', 'Too late to undo. Move items back from the Done tab.');
-    const page = await ctx.db
-      .query('notifications')
-      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', at))
-      .paginate({ numItems: BULK_LIMIT, cursor: null });
-    for (const n of page.page) {
+    const { rows, truncated } = await takeVisible(
+      ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', at)),
+      BULK_LIMIT,
+      noticeVisibility(ctx, me),
+    );
+    for (const n of rows) {
       await ctx.db.patch(
         'notifications',
         n._id,
         n.readAt === at ? { doneAt: undefined, readAt: undefined } : { doneAt: undefined },
       );
     }
-    return !page.isDone;
+    return truncated;
   },
 });
 

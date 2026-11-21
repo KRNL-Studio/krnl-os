@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, activeDeletion, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
+import { access as reach, activeDeletion, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -37,7 +37,7 @@ export const deviceFull = (label: string, limit: number) =>
   `Agents on ${label} have started ${limit} ${limit === 1 ? 'run' : 'runs'} in the last 24 hours, the most its owner allows them. ${CONTINUE}`;
 
 type Chain =
-  | { depth: number; threadId?: Id<'messages'>; parentRunId?: Id<'runs'>; chainRootId?: Id<'runs'>; requesterKeyId?: Id<'apiKeys'> }
+  | { depth: number; threadId?: Id<'messages'>; threadQuotaId?: Id<'messages'>; parentRunId?: Id<'runs'>; chainRootId?: Id<'runs'>; requesterKeyId?: Id<'apiKeys'> }
   | { error: { code: string; message: string } };
 
 /** Where a run starts in a chain of agents, or why it may not. */
@@ -45,26 +45,42 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
   if (by.kind !== 'agent') return { depth: 0, threadId: a.threadId };
   const parent = sealedRun(ctx, by);
   const depth = (parent?.depth ?? 0) + 1;
-  // A hand-off made with summon from a run stays in its parent's thread, so the backstop still counts it.
   const threadId = a.threadId ?? parent?.threadId;
+  // A hand-off can report in another conversation, while the parent's thread keeps the charge.
+  const quota = parent?.threadQuotaId ?? parent?.threadId ?? threadId;
+  const threadQuotaId = quota === threadId ? undefined : quota;
   if (depth > MAX_HANDOFFS) return { error: { code: 'forbidden', message: HANDED_OFF } };
   const chainRootId = parent ? (parent.chainRootId ?? parent._id) : undefined;
   const inChain = chainRootId ? ctx.db.query('runs').withIndex('by_chainRootId', (q) => q.eq('chainRootId', chainRootId)) : null;
   if (inChain && (await inChain.filter((q) => q.gt(q.field('depth'), 0)).take(CHAIN_RUNS_MAX)).length >= CHAIN_RUNS_MAX) return { error: { code: 'rate_limited', message: CHAIN_FULL } };
   const since = Date.now() - DAY;
-  const started = threadId
-    ? ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', threadId).gt('_creationTime', since))
-    : a.issueId
-      ? ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', a.issueId).gt('_creationTime', since))
-      : null;
-  if (started && (await started.filter((q) => q.gt(q.field('depth'), 0)).take(THREAD_RUNS_MAX)).length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  if (quota) {
+    const { rows: forwarded } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_threadQuotaId', (q) => q.eq('threadQuotaId', quota).gt('_creationTime', since)),
+      THREAD_RUNS_MAX, (run) => (run.depth ?? 0) > 0,
+    );
+    const remaining = THREAD_RUNS_MAX - forwarded.length;
+    if (remaining === 0) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+    const { rows: here } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', quota).gt('_creationTime', since)),
+      remaining, (run) => run.threadQuotaId === undefined && (run.depth ?? 0) > 0,
+    );
+    if (here.length >= remaining) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  } else if (a.issueId) {
+    const issueId = a.issueId;
+    const { rows } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', issueId).gt('_creationTime', since)),
+      THREAD_RUNS_MAX, (run) => (run.depth ?? 0) > 0,
+    );
+    if (rows.length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  }
   // An agent with no device is refused below (starterFor), so there is always a key to count against.
   const device = await deviceFor(ctx, by);
   if (device) {
     const cap = await agentRunsOn(ctx, device.key);
     if (cap.used >= cap.limit) return { error: { code: 'rate_limited', message: deviceFull(device.key.label, cap.limit) } };
   }
-  return { depth, threadId, parentRunId: parent?._id, chainRootId, requesterKeyId: device?.key._id };
+  return { depth, threadId, threadQuotaId, parentRunId: parent?._id, chainRootId, requesterKeyId: device?.key._id };
 }
 
 /** The fixed words in front of every summoned request: who asked, about what, and how to report back.
@@ -132,17 +148,16 @@ export type SummonArgs = {
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
-export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Id<'runs'> | { error: { code: string; message: string } }> {
+export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs, join?: { run: Doc<'runs'>; prompt: string }): Promise<Id<'runs'> | { error: { code: string; message: string } }> {
   const agent = await ctx.db.get('members', a.agentId);
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   if (agent.archivedAt) fail('forbidden', `${agent.name} is archived. Restore it on the Agents page to start a run.`);
+  // A hand-off carries every source in its chain. Any channel supplied by a mention is an additional source.
+  const parent = by.kind === 'agent' ? sealedRun(ctx, by) : null;
+  if (!a.issueId && parent?.issueId) a = { ...a, issueId: parent.issueId };
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)) || await activeDeletion(ctx, issue._id))) fail('not_found', 'No such issue');
-  // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
-  // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
-  // channel, and it may not be about an issue more people can see. A mention is already in a channel.
-  const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null;
   const channelId = a.channelId ?? parent?.channelId;
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
   const asked = channelId ? await ctx.db.get('channels', channelId) : null;
@@ -155,12 +170,16 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (a.projectId && a.channelId && asked?.projectId && asked.projectId !== a.projectId) fail('bad_request', 'That channel is not in that project');
   const folders = await reach(ctx, by).folders();
   if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
-  if (parent?.issueId) {
-    const about = await ctx.db.get('issues', parent.issueId);
-    if (!about || !(await lets(ctx, folders, about.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this run is in`);
-    if (issue && widens(folders, about.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
+  if (parent) {
+    const chain = await runLineage(ctx, parent);
+    if (!chain) fail('not_found', 'No such run');
+    for (const from of chain) {
+      const about = from.issueId ? await ctx.db.get('issues', from.issueId) : null;
+      const where = from.channelId ? await ctx.db.get('channels', from.channelId) : null;
+      if ((from.issueId && !about) || (from.channelId && !where) || !(await lets(ctx, folders, about?.folderId, agent)) || !(await lets(ctx, folders, where?.folderId, agent)))
+        fail('forbidden', `${agent.name} is not in the folder this run is in`);
+    }
   }
-  if (parent && asked && issue && widens(folders, asked.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;
@@ -198,6 +217,17 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const root = chain.threadId ? await ctx.db.get('messages', chain.threadId) : null;
   const where = root ? await ctx.db.get('channels', root.channelId) : asked;
   const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
+  // Check a join under exactly the policy for a new run, and keep its attribution and access scope.
+  if (join && !a.fresh && !a.session) {
+    const r = join.run;
+    if (r.requestedBy === by._id && r.starterId === starter._id && r.deviceKeyId === device.key._id &&
+        r.projectId === projectId && r.issueId === a.issueId && r.channelId === channelId &&
+        r.threadId === chain.threadId && r.threadQuotaId === chain.threadQuotaId && r.parentRunId === chain.parentRunId && r.requesterKeyId === chain.requesterKeyId &&
+        r.conversation === session?.conversation && r.audience === session?.audience) {
+      if (join.prompt !== r.prompt) await ctx.db.patch('runs', r._id, { prompt: join.prompt });
+      return r._id;
+    }
+  }
   const named = a.session && !a.fresh ? await ctx.db.get('liveSessions', a.session) : null;
   const resume = mayResumeLive(named, agent._id, device.key, accountable.people.map((p) => p._id))
     ? { sessionId: named.cliSessionId, live: named._id }
@@ -226,6 +256,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
+    threadQuotaId: chain.threadQuotaId,
     chainRootId: chain.chainRootId,
     requesterKeyId: chain.requesterKeyId,
     ...(session ? { conversation: session.conversation, audience: session.audience } : {}),
@@ -270,11 +301,12 @@ export async function failQueued(ctx: MutationCtx, run: Doc<'runs'>, why: string
   await tellLeft(ctx, run);
 }
 
-/** Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone quiet. */
+/** The current device a queued run waits for. The last authorised key still records whose policy the run passed. */
 async function deviceGone(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
-  const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
-  if (!key || key.revoked) return DISCONNECTED;
   const agent = await ctx.db.get('members', run.agentId);
+  const keyId = agent?.agent?.keyId ?? run.deviceKeyId;
+  const key = keyId ? await ctx.db.get('apiKeys', keyId) : null;
+  if (!key || key.revoked) return DISCONNECTED;
   const status = agent ? await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent.agent?.hostId ?? agent._id)).unique() : null;
   if (!status?.runner || now - status.lastSeen > QUEUE_CHECK_MS) return SILENT;
   return null;
@@ -282,15 +314,40 @@ async function deviceGone(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
 
 /** A queued run's check on its device: ended if the device is gone or its time is up, otherwise checked again later. */
 export const checkQueued = internalMutation({
-  args: { runId: v.id('runs') },
+  args: { runId: v.id('runs'), requeuedAt: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { runId }) => {
+  handler: async (ctx, { runId, requeuedAt }) => {
     const run = await ctx.db.get('runs', runId);
-    if (!run || run.status !== 'queued') return null;
+    if (!run || run.status !== 'queued' || run.requeuedAt !== requeuedAt) return null;
+    await checkQueuedRun(ctx, run, Date.now());
+    return null;
+  },
+});
+
+async function checkQueuedRun(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
+  const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
+  if (why) await failQueued(ctx, run, why);
+  else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, {
+    runId: run._id, requeuedAt: run.requeuedAt,
+  });
+}
+
+/** Older runners cleared deviceKeyId and left no check. Give each such queued run one current check. */
+export const repairLegacyQueue = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const { rows } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', undefined).eq('status', 'queued')),
+      100,
+      (run) => run.requeuedAt === undefined,
+    );
     const now = Date.now();
-    const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
-    if (why) await failQueued(ctx, run, why);
-    else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, { runId });
+    for (const run of rows) {
+      // Each repair invalidates any old check that happens still to be pending.
+      await ctx.db.patch('runs', run._id, { requeuedAt: now });
+      await checkQueuedRun(ctx, { ...run, requeuedAt: now }, now);
+    }
     return null;
   },
 });
@@ -451,7 +508,7 @@ export const list = query({
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.
       // So do who a run's session is for, and where on the device it lives.
-      const { tokenHash: _t, releaseHash: _r, heldOn: _h, audience: _a, resume, ...shown } = run;
+      const { tokenHash: _t, releaseHash: _r, heldOn: _h, audience: _a, threadQuotaId: _q, resume, ...shown } = run;
       out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone', resumed: !!resume });
     }
     return out.sort((a, b) => b.run._creationTime - a.run._creationTime);

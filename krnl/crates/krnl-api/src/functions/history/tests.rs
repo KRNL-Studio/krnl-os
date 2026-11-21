@@ -143,7 +143,7 @@ impl Hist {
     fn agent(&self, key: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = crate::rpc::Ctx::new(&self.w.app, &nobody);
-        let call = Call { token_hash: key, agent, action, args: &args, session_id: None };
+        let call = Call { token_hash: key, agent, action, args: &args, session: None };
         let ran = self.w.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(|v| v.into_inner())));
         ran.unwrap()
     }

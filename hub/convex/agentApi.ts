@@ -9,25 +9,26 @@
  */
 import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
+import { internal } from './_generated/api';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
-import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
+import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runLineage, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
+import { CHAT_NO_FILES, deviceFor, movedRunRefusal, refuseMovedRun, runLevelOf, startersLive } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor } from './messages';
+import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor, messageBody } from './messages';
 import { deciderFor, deleteForeverFor, removeManyFor as deleteManyForever } from './deleteForever';
 import { archiveManyFor, type Archivable } from './archive';
 import { MANY_MAX } from './lib/many';
-import { removeMemberFor, setAccessFor, setRoleFor } from './members';
+import { ASKER_LEFT, removeMemberFor, setAccessFor, setRoleFor } from './members';
 import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
 import { normaliseRoomCode } from '../shared/roomCode';
 import type { Target } from './deleteForever';
 import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, triageIsOn, updateIssue, validPriority, type CreateIssueArgs } from './issues';
 import { duplicatesOf, openTitles, wordsOf, type Candidate } from './lib/duplicates';
 import { addActivity } from './lib/issueActivity';
-import { CHILDREN_MAX, keyOf } from './lib/subIssues';
+import { keyOf, visibleParent, visibleChildren, childTotals, visibleFamilyActivity } from './lib/subIssues';
 import { checklistOf } from '../shared/checklist';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc, updateDoc } from './docs';
@@ -38,14 +39,15 @@ import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX
 import { mintUploadUrl } from '../server/engine/runtime';
 import { archiveChannel, createChannel, updateChannel } from './channels';
 import { channelWithin, createFolder, fileItem, fileManyFor, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
-import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, summon, TAIL_MAX } from './runs';
+import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, QUEUE_CHECK_MS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
-import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
-import { live, mayPush } from './lib/sessionRoute';
+import { assertMayMoveClaimed, claimHolder, claimLapsesAt, holdsClaim } from './lib/claims';
+import { mayPush, SESSION, type SessionRef } from './lib/sessionRoute';
+import { sessionSeen } from './liveSessions';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { acceptProposalsFor, connectedRepo, dismissProposalsFor, dismissStrayFor, forProjectFor, linksOf, proposalsFor, setAutomationFor, setNoRepositoryFor, unlinkRepoFor } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -605,10 +607,11 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
 
 /** Its parent's key, when it is a sub-issue the agent can see the parent of, and how far its own sub-issues are (KOB-127). */
 async function familyOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
-  const parent = i.parentId ? await ctx.db.get('issues', i.parentId) : null;
+  const parent = await visibleParent(ctx, ac, i);
+  const totals = i.children ? childTotals(await visibleChildren(ctx, ac, i)) : undefined;
   return {
-    ...(parent && (await ac.open(parent.folderId)) ? { parent: await keyOf(ctx, parent) } : {}),
-    ...(i.children ? { sub_issues_done: `${i.children.done} of ${i.children.total}` } : {}),
+    ...(parent ? { parent: await keyOf(ctx, parent) } : {}),
+    ...(totals ? { sub_issues_done: `${totals.done} of ${totals.total}` } : {}),
   };
 }
 
@@ -690,7 +693,7 @@ async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = loo
   const channel = await look.channel(m.channelId);
   const project = channel?.projectId ? await look.project(channel.projectId) : null;
   const folder = channel?.folderId ? await look.folder(channel.folderId) : '';
-  const text = plain(m.body, names);
+  const text = plain(messageBody(m), names);
   return {
     id: m._id,
     by: (await look.member(m.authorId))?.name,
@@ -857,7 +860,7 @@ async function updateMany(ctx: Ctx, me: Doc<'members'>, a: Args) {
   const fields = Object.values(change).some((x) => x !== undefined);
   if (!fields && !comment) fail('bad_request', 'Choose what to change: status, priority, assignee, due, add_labels, remove_labels or comment');
   const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
-  const r = fields && found.length ? await updateManyFor(ctx, me, { issueIds: found.map((i) => i._id), ...change, ...(sessionId ? { sessionId } : {}) }) : { updated: 0, skipped: [], undo: [] };
+  const r = fields && found.length ? await updateManyFor(ctx, me, { issueIds: found.map((i) => i._id), ...change, sessionId, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined }) : { updated: 0, skipped: [], undo: [] };
   const refused = new Set(r.skipped.map((x) => x.issueId));
   if (comment) {
     const body = await linkMentions(ctx, me, comment);
@@ -1017,19 +1020,28 @@ type Spot = { place: Place; feature?: Feature };
 
 /** What a run is about: its issue, its channel, and its project when neither is in it. Null when its
  *  issue or channel is gone. */
-async function spotsOf(ctx: Ctx, run: Doc<'runs'>): Promise<Spot[] | null> {
-  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
-  const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
-  if ((run.issueId && !issue) || (run.channelId && !channel)) return null;
+async function spotsOf(ctx: QueryCtx, run: Doc<'runs'>): Promise<Spot[] | null> {
+  const chain = await runLineage(ctx, run);
+  if (!chain) return null;
   const out: Spot[] = [];
-  if (issue) out.push({ place: { projectId: issue.projectId, folderId: issue.folderId }, feature: 'issues' });
-  if (channel) out.push({ place: { projectId: channel.projectId, folderId: channel.folderId }, feature: 'chat' });
-  if (run.projectId && !out.some((x) => x.place.projectId === run.projectId)) out.push({ place: { projectId: run.projectId } });
+  for (const from of chain) {
+    const issue = from.issueId ? await ctx.db.get('issues', from.issueId) : null;
+    const channel = from.channelId ? await ctx.db.get('channels', from.channelId) : null;
+    if ((from.issueId && !issue) || (from.channelId && !channel)) return null;
+    if (issue) out.push({ place: issue, feature: 'issues' });
+    if (channel) out.push({ place: channel, feature: 'chat' });
+    const projects = new Set([from.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
+    if (from !== run) {
+      for (const projectId of projects.size ? projects : [undefined]) out.push({ place: { projectId }, feature: 'agents' });
+    } else if (from.projectId && issue?.projectId !== from.projectId && channel?.projectId !== from.projectId) {
+      out.push({ place: { projectId: from.projectId } });
+    }
+  }
   return out;
 }
 
 /** Everyone can see every spot, on their own access (null: someone who cannot be resolved). */
-async function allSee(ctx: Ctx, folders: Folders, people: (Doc<'members'> | null)[], spots: Spot[]) {
+async function allSee(ctx: QueryCtx, folders: Folders, people: (Doc<'members'> | null)[], spots: Spot[]) {
   for (const m of people) for (const { place, feature } of spots) if (!m || !(await seesOwn(ctx, folders, m, place, feature))) return false;
   return true;
 }
@@ -1037,7 +1049,7 @@ async function allSee(ctx: Ctx, folders: Folders, people: (Doc<'members'> | null
 /** A queued run is handed over only while what it is about is still visible to the agent, its device
  *  owner and whoever started it: by folder lists and by project access. Otherwise it fails, saying
  *  nothing of what it was. */
-async function stillVisible(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>, folders: Folders) {
+export async function stillVisible(ctx: QueryCtx, run: Doc<'runs'>, agent: Doc<'members'>, folders: Folders) {
   const spots = await spotsOf(ctx, run);
   const owner = (await deviceFor(ctx, agent))?.owner;
   if (!spots || !owner) return false;
@@ -1050,7 +1062,7 @@ async function stillVisible(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>, f
  *  any are held, a run is handed to the device only when everyone who started a run someone other
  *  than the owner started there (and this run's starters, if it is one) can see what all of them
  *  are about. Until then it waits in the queue; it is not failed. */
-async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: Doc<'runs'>) {
+export async function fitsDevice(ctx: QueryCtx, key: Doc<'apiKeys'>, folders: Folders, run: Doc<'runs'>) {
   const held = await heldRuns(ctx, key._id);
   if (!held) return false;
   const owners = foreignRun(run, key) ? await ownerRuns(ctx, key) : [];
@@ -1058,10 +1070,15 @@ async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: 
   const others = [...held, ...owners].filter((h) => h._id !== run._id);
   if (!others.length) return true;
   const people = [...(await foreignStarters(ctx, key))];
-  const spots = (await spotsOf(ctx, run)) ?? [];
+  const spots = await spotsOf(ctx, run);
+  if (!spots) return false;
   if (foreignRun(run, key)) {
     for (const id of startersOf(run)) people.push(await ctx.db.get('members', id));
-    for (const h of others) spots.push(...((await spotsOf(ctx, h)) ?? []));
+    for (const h of others) {
+      const heldSpots = await spotsOf(ctx, h);
+      if (!heldSpots) return false;
+      spots.push(...heldSpots);
+    }
   }
   return await allSee(ctx, folders, people, spots);
 }
@@ -1132,9 +1149,10 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
         await ctx.db.patch('runs', run._id, { endedAt: now, releasedAt: now, heldOn: undefined, unstarted: undefined, tail: 'Cancelled before its runner started it.' });
       } else {
         await ctx.db.patch('runs', run._id, {
-          status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, deviceKeyId: undefined,
+          status: 'queued', device: undefined, claimedBy: undefined, startedAt: undefined, heartbeatAt: undefined, requeuedAt: now,
           heldOn: undefined, foreignHold: undefined, unstarted: undefined, tokenHash: undefined, releaseHash: undefined, claimNonceHash: undefined, releasedAt: undefined,
         });
+        await ctx.scheduler.runAfter(Math.max(0, Math.min(QUEUE_CHECK_MS, run.expiresAt - now)), internal.runs.checkQueued, { runId: run._id, requeuedAt: now });
       }
     }
   }
@@ -1251,11 +1269,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async docs_page(ctx, me, a) {
-    const { pageFor } = await import('./knowledge');
+    const { agentPageFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     if (a.archived !== undefined && typeof a.archived !== 'boolean') fail('bad_request', 'archived must be a boolean');
-    const result = await pageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+    const result = await agentPageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
       paginationOpts: knowledgePagination(a), archived: a.archived,
       docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES), status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES),
       tag: knowledgeText(a, 'tag', 100), folderId: folder?._id });
@@ -1263,20 +1281,22 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async doc_details(ctx, me, a) {
-    const { detailsFor } = await import('./knowledge');
+    const { detailsFor, projectAgentDetails } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     const result = await detailsFor(ctx, me, { docId: doc._id });
     if (!result) fail('not_found', 'No such document');
-    // Metadata only: doc_read returns the content.
-    const { markdown: _markdown, blocks: _blocks, ...metadata } = result.doc;
-    return { ...result, doc: metadata };
+    // Project metadata for the page and its visible references.
+    // The agent reads the page content through doc_read.
+    return projectAgentDetails(result);
   },
 
   async doc_metadata(ctx, me, a) {
     const { updateMetadataFor } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     if (a.expectedRevision !== undefined && (typeof a.expectedRevision !== 'number' || !Number.isSafeInteger(a.expectedRevision) || a.expectedRevision < 0)) fail('bad_request', 'Invalid expectedRevision');
+    if (a.expectedMetadataVersion !== undefined && (typeof a.expectedMetadataVersion !== 'number' || !Number.isSafeInteger(a.expectedMetadataVersion) || a.expectedMetadataVersion < 0)) fail('bad_request', 'Invalid metadata version');
     if (a.tags !== undefined && (!Array.isArray(a.tags) || !a.tags.every((tag) => typeof tag === 'string'))) fail('bad_request', 'tags must be an array of text');
+    if (a.tags !== undefined && a.expectedMetadataVersion === undefined) fail('bad_request', 'expectedMetadataVersion is required when replacing tags');
     if (a.reviewDueAt !== undefined && a.reviewDueAt !== null && (typeof a.reviewDueAt !== 'number' || !Number.isFinite(a.reviewDueAt))) fail('bad_request', 'Invalid reviewDueAt');
     if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
     let supersededBy: Id<'docs'> | null | undefined;
@@ -1287,7 +1307,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       supersededBy = (await docFor(ctx, me, ctx.db.normalizeId('docs', next) ? { id: next } : { id: next, project: a.project }))._id;
     }
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
-      expectedRevision: a.expectedRevision,
+      expectedRevision: a.expectedRevision, expectedMetadataVersion: a.expectedMetadataVersion,
       status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
       reviewDueAt: a.reviewDueAt, sourceUrl: a.sourceUrl, supersededBy });
     return { ok: true, docId: doc._id };
@@ -1344,9 +1364,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!session || !key) return { waiting: [] };
     const ac = access(ctx, me);
     const { rows } = await takeVisible(
-      ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
+      ctx.db.query('notifications').withIndex('by_recipientId_and_sessionId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('sessionId', session).eq('doneAt', undefined)).order('desc'),
       10,
-      async (n) => n.sessionId === session && (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
+      async (n) => (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
       200,
     );
     return { waiting: rows.map((n) => ({ id: n._id, title: n.title, ...(n.preview ? { preview: n.preview.slice(0, 200) } : {}) })) };
@@ -1365,17 +1385,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // A session sees its own items and the shared ones, never another live session's (KOB-13). An item for a session
     // that has ended or gone quiet is shared again. A call with no session (a run, an older kit) sees them all.
     const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
-    const elsewhere = new Map<Id<'liveSessions'>, Promise<boolean>>();
-    const heldElsewhere = (id: Id<'liveSessions'>) => {
-      if (!elsewhere.has(id)) elsewhere.set(id, live(ctx, me._id, id).then(Boolean));
-      return elsewhere.get(id)!;
-    };
-    const mineToSee = async (n: Doc<'notifications'>) => !session || !n.sessionId || n.sessionId === session || !(await heldElsewhere(n.sessionId));
+    const { noticeVisibility } = await import('./inbox');
+    const seesNotice = noticeVisibility(ctx, me, session);
     // Notices about what this agent can no longer see, or that are another session's, are skipped without using up the 30.
     const { rows: inbox } = await takeVisible(
       ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
       30,
-      async (n) => (await mineToSee(n)) && ac.seesNotice(n),
+      seesNotice,
       500,
     );
     const full = a.full === true;
@@ -1453,20 +1469,21 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async done(ctx, me, a) {
     const done = bool(a, 'done') ?? true;
+    const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const { markManyDoneFor, noticeVisibility, reopenManyFor } = await import('./inbox');
     if (a.ids !== undefined) {
       // Many at once, as the app's "mark all done" does: only your own items that are still open move.
       if (a.id !== undefined) fail('bad_request', 'Give id or ids, not both');
       const ids = (Array.isArray(a.ids) ? a.ids : fail('bad_request', 'ids must be a list of inbox item IDs')).map(
         (x) => (typeof x === 'string' && ctx.db.normalizeId('notifications', x)) || fail('bad_request', `No such inbox item: ${shown(x)}`),
       );
-      const { markManyDoneFor, reopenManyFor } = await import('./inbox');
       // done: false puts several handled items back, as ticking them on the app's Done tab does (KOB-52).
-      if (!done) return { ok: true, reopened: await reopenManyFor(ctx, me, ids) };
-      return { ok: true, done: (await markManyDoneFor(ctx, me, ids)).moved };
+      if (!done) return { ok: true, reopened: await reopenManyFor(ctx, me, ids, session) };
+      return { ok: true, done: (await markManyDoneFor(ctx, me, ids, session)).moved };
     }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
-    if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
+    if (!n || n.recipientId !== me._id || !(await noticeVisibility(ctx, me, session)(n))) fail('not_found', 'No such inbox item');
     // done: false puts a handled item back in the inbox, as the app's Reopen does.
     await ctx.db.patch(
       'notifications',
@@ -1519,7 +1536,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
     const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined });
     // A result is the end of the work, so its claim goes (KOB-14).
-    if (kind === 'result' && issue?.claim?.memberId === me._id) await ctx.db.patch('issues', issue._id, { claim: undefined });
+    if (kind === 'result' && issue?.claim && holdsClaim(issue.claim, me, a[VERIFIED_RUN] as Id<'runs'> | undefined, a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined)) await ctx.db.patch('issues', issue._id, { claim: undefined });
     // Say who it missed, so the agent can ask someone who can see the channel instead.
     return {
       id,
@@ -1700,25 +1717,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue(ctx, me, a) {
     const i = await issueFor(ctx, me, issueRef(a));
     const ac = access(ctx, me);
-    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
+    const { rows: activity } = await takeVisible(ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)), 200, (entry) => visibleFamilyActivity(ctx, ac, entry), 1000);
     const projectKey = (await ctx.db.get('projects', i.projectId))?.key;
+    const children = i.children ? await visibleChildren(ctx, ac, i) : [];
     return {
       ...(await issueOut(ctx, i, ac)),
       activity: await Promise.all(activity.map(async (x) => ({ by: x.github ? `${x.github.login ?? 'someone'} on GitHub` : await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
       ...(await githubOf(ctx, i)),
       ...(await pinsForAgent(ctx, i)),
       ...(checklistOf(i.description).length ? { checklist: await checklistOut(ctx, i) } : {}),
-      ...(i.children
-        ? {
-            sub_issues: (
-              await takeVisible(
-                ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', i._id)),
-                CHILDREN_MAX,
-                (c) => ac.can(c, 'issues', 'view'),
-              )
-            ).rows.map((c) => ({ key: `${projectKey}-${c.number}`, title: c.title, status: c.status })),
-          }
-        : {}),
+      ...(children.length ? { sub_issues: children.map((c) => ({ key: `${projectKey}-${c.number}`, title: c.title, status: c.status })) } : {}),
     };
   },
 
@@ -1834,6 +1842,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const before = beforeRef ? await issueFor(ctx, me, beforeRef) : undefined;
     if (after && before) fail('bad_request', 'Give after or before, not both');
     const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
@@ -1852,9 +1861,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
         }
         // Checked here as well as in updateIssue, which sees no change when another session of this agent holds it.
-        if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, sessionId);
-        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', sessionId });
-        const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
+        if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, runId, sessionId);
+        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', runId, sessionId });
         await ctx.db.patch('issues', i._id, {
           claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), ...(runId ? { runId } : {}), at: Date.now() },
         });
@@ -1875,7 +1883,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
       labels,
-      sessionId,
+      runId, sessionId,
     });
     const beside = after ?? before;
     if (beside) {
@@ -1909,7 +1917,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project')))!;
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     const { found, skipped, keyOf } = await issuesNamed(ctx, me, a, MOVE_MAX);
-    const r = found.length ? await moveManyFor(ctx, me, { issueIds: found.map((i) => i._id), project, folderId: folder?._id }) : { moved: [], skipped: [] };
+    const r = found.length ? await moveManyFor(ctx, me, { issueIds: found.map((i) => i._id), project, folderId: folder?._id }, { runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined }) : { moved: [], skipped: [] };
     return {
       moved: r.moved.map((m) => ({ from: keyOf.get(m.issueId), to: m.key })),
       skipped: [...skipped, ...r.skipped.map((x) => ({ issue: keyOf.get(x.issueId), reason: x.reason }))],
@@ -1922,7 +1930,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!Array.isArray(a.undo) || !a.undo.length) fail('bad_request', 'undo must be the undo list a bulk issue_update returned');
     fewer('undo', a.undo, BULK_MAX);
     const items = a.undo.map((x) => undoItemOf(ctx, x));
-    const r = await undoManyFor(ctx, me, items);
+    const r = await undoManyFor(ctx, me, items, { runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined });
     const skipped = [];
     for (const x of r.skipped) {
       const issue = await ctx.db.get('issues', x.issueId);
@@ -2132,7 +2140,22 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!agent || agent.kind !== 'agent') fail('bad_request', 'You can only summon an agent');
     const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
     const project = await projectFor(ctx, me, str(a, 'project'));
-    const runId = await summon(ctx, me, { agentId: agent._id, prompt: need(a, 'prompt'), issueId: issue?._id, projectId: project?._id ?? issue?.projectId, cwd: str(a, 'cwd', 500) });
+    const prompt = need(a, 'prompt');
+    const cwd = str(a, 'cwd', 500);
+    const thread = optionalRef(a, 'thread', 200);
+    const parent = sealedRun(ctx, me);
+    let root: Doc<'messages'> | null = null;
+    let channel: Doc<'channels'> | null = null;
+    if (thread) {
+      const id = ctx.db.normalizeId('messages', thread);
+      const message = id ? await ctx.db.get('messages', id) : null;
+      root = message?.parentId ? await ctx.db.get('messages', message.parentId) : message;
+      channel = root ? await ctx.db.get('channels', root.channelId) : null;
+      if (!message || !root || root.channelId !== message.channelId || !channel || channel.workspaceId !== me.workspaceId ||
+          (parent && parent.channelId !== channel._id) || !(await access(ctx, me).can(channel, 'chat', 'view')))
+        fail('not_found', 'No such thread');
+    }
+    const runId = await summon(ctx, me, { agentId: agent._id, prompt, issueId: issue?._id, projectId: project?._id ?? issue?.projectId ?? channel?.projectId, cwd, threadId: root?._id, channelId: parent ? undefined : channel?._id });
     return typeof runId === 'string' ? { run: runId } : runId;
   },
 
@@ -2855,6 +2878,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           async (r) => {
             // Read once per poll (and only when something is queued), however many runs are checked.
             const folders = await foldersOf(ctx, me.workspaceId);
+            if (!(await startersLive(ctx, r))) {
+              await failQueued(ctx, r, ASKER_LEFT);
+              return false;
+            }
             if (!(await stillVisible(ctx, r, agent, folders))) {
               await withhold(ctx, r, agent);
               return false;
@@ -2908,10 +2935,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const run = id ? await ctx.db.get('runs', id) : null;
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
-    if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
+    if (!agent || agent.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
+    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    const folders = await foldersOf(ctx, run.workspaceId);
+    // Poll retires refused runs. A direct claim reveals neither their IDs nor their state.
+    if (!(await startersLive(ctx, run)) || !(await stillVisible(ctx, run, agent, folders)) || await movedRunRefusal(ctx, key, run) || !(await fitsDevice(ctx, key, folders, run)))
+      fail('not_found', 'No such run');
     // A runner whose answer to a claim was lost asks again with the same nonce. This device already won the run with
     // it, so the same win comes back with a fresh token (and release secret). The lost ones were never handed out, and
-    // the new ones replace the old, which stop working at once. Nothing else is re-checked: the run is already theirs.
+    // the new ones replace the old, which stop working at once. A departed starter leaves the original hold in place.
     // Once the runner has reported on the run its answer did arrive, so the nonce wins nothing more (KOB-384).
     const nonce = str(a, 'nonce', 200);
     const nonceHash = nonce ? await sha256(nonce) : undefined;
@@ -2920,23 +2952,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
     // Archiving cancels an agent's queued runs, a batch at a time. One the batches have not reached yet never starts.
-    if (agent!.archivedAt) {
+    if (agent.archivedAt) {
       await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
       return { won: false, status: 'cancelled' };
     }
-    // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
-    if (run.expiresAt <= Date.now()) {
-      await expireRun(ctx, run);
+    const expired = run.expiresAt <= Date.now();
+    if (expired) {
+      await failQueued(ctx, run, EXPIRED);
       return { won: false, status: 'failed' };
     }
-    const folders = await foldersOf(ctx, run.workspaceId);
-    if (!(await stillVisible(ctx, run, agent!, folders))) {
-      await withhold(ctx, run, agent!);
-      return { won: false, status: 'failed' };
-    }
-    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
-    // A run moved here from another device is started only under this device's own policy.
-    if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
     // A session that no longer fits is dropped, and the run is offered again to start fresh.
     if (!(await resumeStillFits(ctx, run, key))) {
       await ctx.db.patch('runs', run._id, { resume: undefined });
@@ -2957,10 +2981,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await waitFor(ctx, run, OLD_KIT_LEVELS);
       return { won: false, status: 'queued' };
     }
-    if (!(await fitsDevice(ctx, key, folders, run))) {
-      await waitFor(ctx, run, SHARED);
-      return { won: false, status: 'queued' };
-    }
     const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     // The run's own token goes to its process instead of the device key. For someone else's run, a
     // runner that asks to hold it also gets a secret it keeps to itself: only its last report lets go
@@ -2975,7 +2995,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
       unstarted: true, claimNonceHash: nonceHash, level,
     });
-    await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
+    await setStatus(ctx, agent, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
     return { won: true, token, level, ...(release ? { release } : {}) };
   },
 
@@ -3114,21 +3134,25 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   return legacyMatch ?? missing();
 }
 
-type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; sessionId?: Id<'liveSessions'> };
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; session?: SessionRef };
 
 /** The body of `call`, exported so tests can measure what one call reads and writes. */
-export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, sessionId }: CallArgs) {
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, session }: CallArgs) {
   const fn = ACTIONS[action];
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { caller, me } = await agentFor(ctx, tokenHash, agent, RUNNER_ACTIONS.has(action));
   refuse(caller, action);
+  const sessionId = !caller.run && session && action !== 'summon' ? await sessionSeen(ctx, me, caller.key, session) : undefined;
   // The runner's own calls are about its runs, so they keep no claim alive.
-  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {}, !caller.run && !sessionId && !RUNNER_ACTIONS.has(action));
+  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {}, !caller.run && !session && !RUNNER_ACTIONS.has(action));
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
   // posts is recorded against that run.
-  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: caller.run ? undefined : sessionId });
+  const result = await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: sessionId });
+  if (!caller.run && session && action === 'summon' && !(result && typeof result === 'object' && 'error' in result))
+    await sessionSeen(ctx, me, caller.key, session);
+  return result;
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
@@ -3200,7 +3224,7 @@ export const read = internalQuery({
 
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), sessionId: v.optional(v.id('liveSessions')) },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), session: v.optional(SESSION) },
   returns: v.any(),
   handler: (ctx, a) => handleCall(ctx, a),
 });

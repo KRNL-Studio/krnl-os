@@ -1893,3 +1893,20 @@ fn sparse_export_pages_keep_scanning_after_an_empty_bounded_active_page() {
     assert_eq!(remaining[0]["_id"], visible["id"]);
     assert_eq!(remaining[0]["markdown"], "Current live body\n");
 }
+
+// TS: hub/convex/knowledge.test.ts:1275
+#[test]
+fn a_knowledge_export_keeps_content_and_hides_an_inaccessible_successor() {
+    let f = Fx::new("hidden-successor-export");
+    let visible = f.create("Old plan", "A visible plan");
+    let successor = f.create("New plan", "Private context");
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Private" }));
+    f.w.patch(Table::Docs, successor["id"].as_str().unwrap(), json!({ "folderId": folder }));
+    f.w.ui("knowledge:updateMetadata", json!({ "docId": visible["id"], "supersededBy": successor["id"] }));
+    f.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    let exported = result(f.call("knowledge_export", json!({ "project": f.project, "limit": 10 })));
+    let rows = exported["documents"].as_array().unwrap();
+    let doc = rows.iter().find(|row| row["id"] == visible["id"]).unwrap();
+    assert!(doc["markdown"].as_str().unwrap().contains("A visible plan"));
+    assert!(doc.get("supersededBy").is_none());
+}

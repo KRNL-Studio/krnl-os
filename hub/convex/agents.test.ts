@@ -237,21 +237,36 @@ async function movable() {
   const keyOf = (label: string) => keys.find((k) => k.label === label)!._id;
   const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: id('claude-code@macbook') });
   await owner.mutation(api.runLimits.update, { keyId: keyOf('MacBook'), settings: { allowed: [id('Priya')], dailyLimit: 20, overrides: [] } });
-  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya') };
+  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya'), desktopKey: r.key };
 }
 
 test('a queued run moved to another device starts only under that device policy (AG-3)', async () => {
   const { t, owner, priya, desktop, scout, keyOf, desktopHost, priyaId } = await movable();
   const refused = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
-  const allowed = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout again' });
+  const oldHost = (await t.run((ctx) => ctx.db.get('members', scout)))!.agent!.hostId!;
   await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
-  // The desktop never allowed Priya: its claim is refused, and the run does not start there.
-  expect(await desktop('run_claim', { id: refused, device: 'desktop', runner: 'r1' })).toMatchObject({ won: false, status: 'failed' });
+  // The desktop never allowed Priya. A direct claim cannot tell whether her run exists.
+  await expect(desktop('run_claim', { id: refused, device: 'desktop', runner: 'r1' })).rejects.toThrow('No such run');
+  expect(await t.run((ctx) => ctx.db.get('runs', refused))).toMatchObject({ status: 'queued' });
+  await desktop('runner_poll', { device: 'desktop', agents: ['claude-code@desktop'], sealed: true, levels: true });
   expect(await t.run((ctx) => ctx.db.get('runs', refused))).toMatchObject({ status: 'failed', deviceKeyId: keyOf('MacBook') });
   // Once the desktop's owner allows her, the same kind of run is handed over under the desktop's own limits.
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: oldHost });
+  const allowed = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout again' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
   await owner.mutation(api.runLimits.update, { keyId: keyOf('Desktop'), settings: { allowed: [priyaId], dailyLimit: 20, overrides: [] } });
   expect(await desktop('run_claim', { id: allowed, device: 'desktop', runner: 'r1', hold: true, levels: true })).toMatchObject({ won: true });
   expect(await t.run((ctx) => ctx.db.get('runs', allowed))).toMatchObject({ status: 'running', deviceKeyId: keyOf('Desktop') });
+});
+
+test('a moved queued run follows the new device when keys are revoked', async () => {
+  const { t, owner, priya, scout, keyOf, desktopHost } = await movable();
+  const runId = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  await owner.mutation(api.keys.revoke, { keyId: keyOf('MacBook') });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'queued' });
+  await owner.mutation(api.keys.revoke, { keyId: keyOf('Desktop') });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'failed', tail: 'Not started: its device was disconnected.' });
 });
 
 test('an agent cannot move devices while a run it has is still held on the old one (AG-9)', async () => {
@@ -346,8 +361,24 @@ test('a claim the runner never reported on goes back to the queue after 30 minut
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   const back = await t.run((ctx) => ctx.db.get('runs', foreign));
   expect(back).toMatchObject({ status: 'queued' });
-  for (const k of ['heldOn', 'deviceKeyId', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
+  for (const k of ['heldOn', 'tokenHash', 'releaseHash', 'claimNonceHash', 'unstarted'] as const) expect(back![k]).toBeUndefined();
   expect(await claim(as, foreign, 'nonce-again')).toMatchObject({ won: true });
+});
+
+test('a requeued run keeps its device and can be ended by revoking its key', async () => {
+  const { t, owner, as, scout, keyOf } = await movable();
+  const t0 = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+  const runId = await owner.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  expect(await claim(as, runId)).toMatchObject({ won: true });
+  // The original queue check saw the run while it was held and did not re-arm itself.
+  await t.mutation(internal.runs.checkQueued, { runId });
+  spy.mockReturnValue(t0 + 31 * 60_000);
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  const keyId = keyOf('MacBook');
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'queued', deviceKeyId: keyId });
+  await owner.mutation(api.keys.revoke, { keyId });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'failed', tail: 'Not started: its device was disconnected.' });
 });
 
 test('a claim the runner has reported on is never released by the sweep (AG-8)', async () => {
@@ -377,4 +408,67 @@ test('a cancelled claim the runner never started is ended after 30 minutes, not 
   spy.mockReturnValue(t0 + 31 * 60_000);
   await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
+});
+
+// kob-471: the runner's watch names no queued run its poll would refuse: one moved to a device that may not start it,
+// or one about what its agent may no longer see.
+test("the runner's watch names no run its poll would refuse, as moved there or out of its agent's sight", async () => {
+  const { t, owner, workspaceId, priya, scout, desktopHost, desktopKey } = await movable();
+  const watch = async () => (await t.query(api.agentLive.runnerWatch, { token: desktopKey, agent: 'claude-code@desktop', device: 'desktop' })).queued.map((q) => q.id);
+  const moved = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  const issue = await owner.mutation(api.issues.create, { projectId, folderId, title: 'Salary review' });
+  const hidden = await owner.action(api.runs.start, { agentId: desktopHost, prompt: 'Work out the bands', issueId: issue.id });
+  const plain = await owner.action(api.runs.start, { agentId: desktopHost, prompt: 'Tidy the notes' });
+  // The desktop never allowed Priya, so the run moved there with Scout is not named (its poll would fail it).
+  expect((await watch()).sort()).toEqual([hidden, plain].sort());
+  expect(await watch()).not.toContain(moved);
+  // Nor, once the desktop's agent comes off the folder's list, the run about the issue in it.
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  expect(await watch()).toEqual([plain]);
+});
+
+test('runner watch and poll withhold work incompatible with a guest’s active device hold', async () => {
+  const { t, owner, workspaceId, priya, keyOf } = await movable();
+  const key = await t.run((ctx) => ctx.db.get('apiKeys', keyOf('MacBook')));
+  const { key: token, id } = await owner.mutation(api.keys.create, { workspaceId, label: 'Hold test' });
+  const runner = 'claude-code@hold';
+  const runnerArgs = { device: 'hold', agents: [runner], sealed: true, levels: true };
+  const tokenHash = await sha256(token);
+  const call = (action: string, args: object) => t.mutation(internal.agentApi.call, { tokenHash, agent: runner, action, args }) as Promise<any>;
+  await call('runner_poll', runnerArgs);
+  const agentId = (await owner.query(api.members.list, { workspaceId })).find(({ member }) => member.name === runner)!.member._id;
+  await owner.mutation(api.runLimits.update, { keyId: id, settings: key!.runSettings! });
+  const guest = await priya.action(api.runs.start, { agentId, prompt: 'Guest work' });
+  expect(await call('run_claim', { id: guest, device: 'hold', hold: true, levels: true })).toMatchObject({ won: true });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Hold project' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  await owner.mutation(api.folders.setAccess, { folderId, members: [agentId] });
+  const issue = await owner.mutation(api.issues.create, { projectId, folderId, title: 'Owner only' });
+  const hidden = await owner.action(api.runs.start, { agentId, prompt: 'Private work', issueId: issue.id });
+  const watch = () => t.query(api.agentLive.runnerWatch, { token, agent: runner, device: 'hold' });
+  expect((await watch()).queued).toEqual([]);
+  expect((await call('runner_poll', runnerArgs)).runs).toEqual([]);
+  expect(await t.run((ctx) => ctx.db.get('runs', hidden))).toMatchObject({ status: 'queued' });
+  await owner.mutation(api.runs.release, { runId: guest });
+  expect((await watch()).queued.map((r) => r.id)).toContain(hidden);
+  expect((await call('runner_poll', runnerArgs)).runs.map((r: { id: string }) => r.id)).toContain(hidden);
+});
+
+test('a claim of a run that has become hidden returns the missing-run response', async () => {
+  const { t, owner, workspaceId, desktop, desktopHost } = await movable();
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Claim project' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  const issue = await owner.mutation(api.issues.create, { projectId, folderId, title: 'Owner only' });
+  const id = await owner.action(api.runs.start, { agentId: desktopHost, prompt: 'Private work', issueId: issue.id });
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  const claim = (id: string) => desktop('run_claim', { id, device: 'desktop', runner: 'r1' });
+  await expect(claim('missing')).rejects.toThrow('No such run');
+  await expect(claim(id)).rejects.toThrow('No such run');
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'queued' });
+  await desktop('runner_poll', { device: 'desktop', agents: ['claude-code@desktop'] });
+  expect(await t.run((ctx) => ctx.db.get('runs', id))).toMatchObject({ status: 'failed' });
+  await expect(claim(id)).rejects.toThrow('No such run');
 });

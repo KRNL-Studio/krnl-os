@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::super::tests::{message, Studio, World};
 use crate::access::{foreign_run, held_runs, perms_for, run_starters, seal_to};
 use crate::functions::agent_api::{handle_call, Call};
+use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply, Session};
 use crate::functions::keys::sha256;
 use crate::functions::world::person;
 use crate::functions::{fields, now_ms};
@@ -414,6 +415,40 @@ fn foreign_holds_remain_indexed_when_the_quota_starter_becomes_the_device_owner(
     assert_eq!(held["heldOn"], source.id);
 }
 
+// TS: hub/convex/agents.test.ts:363 (a requeued run keeps its device).
+#[test]
+fn a_requeued_run_keeps_its_key_and_rearms_the_queue_check() {
+    let f = Sealed::new("runner-requeued-device");
+    let run = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Go" }));
+    f.claim(&run);
+    f.w.patch(Table::Runs, &run, json!({ "startedAt": now_ms() - 31.0 * 60_000.0 }));
+    f.runner("runner_poll", json!({ "device": "mac", "agents": [CODEX], "sealed": true, "levels": true }));
+    let queued = f.run_of(&run);
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["deviceKeyId"], f.key_id);
+    let at = queued["requeuedAt"].clone();
+    assert!(at.is_number());
+    let scheduled =
+        f.w.app
+            .store
+            .read(|r| {
+                let jobs = r.scan(
+                    Table::ScheduledFunctions,
+                    &[("name", json!("runs:checkQueued"))],
+                    krnl_store::Order::Asc,
+                    None,
+                )?;
+                Ok(crate::functions::prosemirror::take_rows(jobs, 100)
+                    .iter()
+                    .any(|job| job["args"][0]["runId"] == run && job["args"][0]["requeuedAt"] == at))
+            })
+            .unwrap();
+    assert!(scheduled);
+    f.w.ui("keys:revoke", json!({ "keyId": f.key_id }));
+    assert_eq!(f.run_of(&run)["status"], "failed");
+    assert_eq!(f.run_of(&run)["tail"], "Not started: its device was disconnected.");
+}
+
 // TS: hub/convex/sealedRuns.test.ts:519. Its last line, that scout still reads the Admin doc, is left out:
 // docs:create is not ported, so there is no doc here to read.
 #[test]
@@ -439,20 +474,21 @@ fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
     let mine =
         f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Review the salaries", "issueId": f.issue["id"] }));
     let agents = json!({ "device": "mac", "agents": [RUNNER, SCOUT, CODEX] });
+    let watch = || f.w.ui("agentLive:runnerWatch", json!({ "token": f.key, "agent": RUNNER, "device": "mac" }));
+    let claim = |id: &str| {
+        f.raw(&f.key, "run_claim", json!({ "id": id, "device": "mac", "hold": true, "levels": true }), Some(RUNNER))
+    };
+    assert_eq!(watch()["queued"], json!([]));
     assert_eq!(f.runner("runner_poll", agents.clone())["runs"], json!([]));
-    assert_eq!(
-        f.runner("run_claim", json!({ "id": mine, "device": "mac", "hold": true, "levels": true })),
-        json!({ "won": false, "status": "queued" })
-    );
+    assert!(matches!(claim(&mine), Err(AppError::App { code: "not_found", .. })));
+    assert_eq!(f.run_of(&mine)["status"], "queued");
     f.runner("run_update", json!({ "id": sam_run, "status": "done", "release": held.release }));
+    assert_eq!(watch()["queued"][0]["id"], mine);
     let offered = f.runner("runner_poll", agents);
     assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(mine)]);
     f.claim(&mine);
     let later = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look again" }));
-    assert_eq!(
-        f.runner("run_claim", json!({ "id": later, "device": "mac", "hold": true, "levels": true })),
-        json!({ "won": false, "status": "queued" })
-    );
+    assert!(matches!(claim(&later), Err(AppError::App { code: "not_found", .. })));
 }
 
 // TS: hub/convex/agents.test.ts "a claim sent again with its nonce wins again with new secrets" and "a claim
@@ -477,6 +513,143 @@ fn a_claim_sent_again_with_its_nonce_wins_again_only_until_the_runner_reports() 
     f.runner("run_update", json!({ "id": run, "tail": "working" }));
     assert_eq!(claim(), json!({ "won": false, "status": "running" }));
     assert_eq!(f.run_of(&run)["tokenHash"], hash(&second));
+}
+
+// TS: hub/convex/claims.test.ts:137, 202 (KOB-514).
+#[test]
+fn only_the_run_that_holds_a_claim_can_move_it_or_release_it_with_a_result() {
+    let f = Sealed::new("runner-scoped-claim");
+    let issue = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Check claim identity" }));
+    let key = issue["key"].clone();
+    let run = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Check the claim" }));
+    let held = f.claim(&run);
+    let as_run = |action, args| f.raw(&held.token, action, args, None).unwrap();
+    let as_session = |action, args: Value| {
+        dispatch(
+            &f.w.app,
+            &Dispatch {
+                token_hash: &f.hash,
+                agent: CODEX,
+                action,
+                args: &args,
+                arg_keys: vec![],
+                grant_token_hash: None,
+                session: Some(Session {
+                    cli: "claude".into(),
+                    id: "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f".into(),
+                    cwd: None,
+                }),
+            },
+        )
+    };
+    as_run("issue_update", json!({ "id": key, "claim": true }));
+    assert!(matches!(as_session("issue_update", json!({ "id": key, "claim": true })),
+        Reply::Refused { code, .. } if code == "conflict"));
+    refusal(f.w.call(&f.hash, CODEX, "issue_update", json!({ "id": key, "status": "done" })), "conflict", None);
+    assert_eq!(as_run("issue_update", json!({ "id": key, "status": "in_review" }))["status"], "in_review");
+    let result = json!({ "text": "Work is done.", "kind": "result", "issue": key });
+    assert!(matches!(as_session("post", result.clone()), Reply::Result(_)));
+    let claim = || f.w.app.store.read(|r| r.get(Table::Issues, issue["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(claim()["claim"]["runId"], run);
+    as_run("post", result);
+    assert!(claim().get("claim").is_none());
+}
+
+// TS: hub/convex/sealedRuns.test.ts:98 (KOB-516).
+#[test]
+fn a_run_cannot_mark_its_hidden_notices_done_or_reopen_them() {
+    let f = Sealed::new("hidden-done");
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Review the inbox" }));
+    let held = f.claim(&run);
+    for done in [true, false] {
+        let original = (!done).then_some(123);
+        let notice = f.w.put(
+            Table::Notifications,
+            json!({
+                "workspaceId": f.s.ws, "recipientId": f.ids.scout, "kind": "comment",
+                "title": "A private issue", "issueId": f.issue["id"], "doneAt": original,
+            }),
+        );
+        refusal(
+            f.raw(&held.token, "done", json!({ "id": notice, "done": done }), None),
+            "not_found",
+            Some("No such inbox item"),
+        );
+        let bulk = f.raw(&held.token, "done", json!({ "ids": [notice], "done": done }), None).unwrap();
+        assert_eq!(bulk[if done { "done" } else { "reopened" }], 0);
+        let row = f.w.app.store.read(|r| r.get(Table::Notifications, &notice)).unwrap().unwrap();
+        assert_eq!(row.get("doneAt").and_then(Value::as_i64), original);
+    }
+}
+
+// TS: hub/convex/sealedRuns.test.ts:114 (KOB-516).
+#[test]
+fn a_card_move_into_a_tight_gap_keeps_hidden_cards_in_order() {
+    let f = Sealed::new("hidden-rank");
+    let above = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Above" }));
+    let moving = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Moving" }));
+    let below = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Below" }));
+    let another = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Another hidden card" }));
+    let row = |i: &Value| f.w.app.store.read(|r| r.get(Table::Issues, i["id"].as_str().unwrap())).unwrap().unwrap();
+    f.w.patch(Table::Issues, another["id"].as_str().unwrap(), json!({ "folderId": row(&f.issue)["folderId"] }));
+    let hidden_rank = 1024.0 + 1024.0 * f64::EPSILON;
+    for (issue, rank) in
+        [(&above, 1024.0), (&f.issue, hidden_rank), (&another, 2048.0), (&below, 3072.0), (&moving, 4096.0)]
+    {
+        f.w.patch(Table::Issues, issue["id"].as_str().unwrap(), json!({ "rank": rank }));
+    }
+    f.w.ok(&f.hash, CODEX, "issue_update", json!({ "id": moving["key"], "after": above["key"] }));
+    let ranks = [&above, &moving, &f.issue, &another, &below].map(|i| row(i)["rank"].as_f64().unwrap());
+    assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]));
+    for (issue, rank) in [(&f.issue, 2048), (&another, 2050), (&moving, 2500)] {
+        f.w.patch(Table::Issues, issue["id"].as_str().unwrap(), json!({ "rank": rank }));
+    }
+    let before = row(&moving);
+    f.w.ok(&f.hash, CODEX, "issue_update", json!({ "id": moving["key"], "after": above["key"] }));
+    assert_eq!(row(&moving), before);
+}
+
+// TS: hub/convex/liveSessions.test.ts:94 (KOB-516).
+#[test]
+fn a_refused_call_leaves_the_session_heartbeat_unchanged() {
+    use crate::functions::agent_limits::{limit, Limit};
+    let f = Sealed::new("refused-heartbeat");
+    let cli_session = "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+    let call = |hash, agent, action, args: Value| {
+        dispatch(
+            &f.w.app,
+            &Dispatch {
+                token_hash: hash,
+                agent,
+                action,
+                args: &args,
+                arg_keys: vec![],
+                grant_token_hash: None,
+                session: Some(Session { cli: "claude".into(), id: cli_session.into(), cwd: None }),
+            },
+        )
+    };
+    assert!(matches!(call(&f.hash, CODEX, "checkin", json!({})), Reply::Result(_)));
+    let session = || f.w.first(Table::LiveSessions, &[("cliSessionId", json!(cli_session))]).unwrap();
+    let old = now_ms() - 3.0 * 60_000.0;
+    f.w.patch(Table::LiveSessions, session()["_id"].as_str().unwrap(), json!({ "lastSeenAt": old }));
+    let change = json!({ "id": "MISSING-1", "status": "done" });
+    assert!(matches!(call(&f.hash, CODEX, "issue_update", change.clone()), Reply::Refused { status: 404, .. }));
+    assert_eq!(session()["lastSeenAt"], old);
+    let read_only = f.w.ui(
+        "keys:createWorkspaceKey",
+        json!({
+            "workspaceId": f.s.ws, "name": "Reader", "projectIds": [f.res], "level": "read", "days": 1,
+        }),
+    );
+    let read_hash = sha256(read_only["key"].as_str().unwrap());
+    assert!(matches!(call(&read_hash, "Reader", "issue_update", change), Reply::Refused { status: 403, .. }));
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::LiveSessions, &[])).unwrap(), 1);
+    for _ in 0..60 {
+        limit(Limit::AgentRead, &f.hash).unwrap();
+    }
+    assert!(matches!(call(&f.hash, CODEX, "issues", json!({})), Reply::Refused { status: 429, .. }));
+    assert_eq!(session()["lastSeenAt"], old);
 }
 
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
@@ -633,19 +806,18 @@ fn runner_poll_reads_the_folders_once_however_many_runs_are_queued() {
     }
     let hash = sha256(&f.key);
     let args = json!({ "device": "mac", "agents": [RUNNER, SCOUT] });
-    let (out, reads) = f
-        .w
-        .app
-        .store
-        .write(|w| {
-            let queries = FolderQueries::start(w.conn());
-            let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
-            let ctx = Ctx::new(&f.w.app, &nobody);
-            let call = Call { token_hash: &hash, agent: RUNNER, action: "runner_poll", args: &args, session_id: None };
-            let out = handle_call(&ctx, w, &call, || Ok(()))?.into_inner();
-            Ok((out, queries.count.load(Ordering::Relaxed)))
-        })
-        .unwrap();
+    let (out, reads) =
+        f.w.app
+            .store
+            .write(|w| {
+                let queries = FolderQueries::start(w.conn());
+                let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+                let ctx = Ctx::new(&f.w.app, &nobody);
+                let call = Call { token_hash: &hash, agent: RUNNER, action: "runner_poll", args: &args, session: None };
+                let out = handle_call(&ctx, w, &call, || Ok(()))?.into_inner();
+                Ok((out, queries.count.load(Ordering::Relaxed)))
+            })
+            .unwrap();
     assert_eq!(out["runs"].as_array().unwrap().len(), 8);
     assert_eq!(reads, 1);
 }
@@ -685,4 +857,122 @@ fn thread_returns_the_newest_replies_of_a_long_thread() {
     assert_eq!(texts[0], "Long one");
     assert_eq!(texts.last(), Some(&"reply 229"));
     assert_eq!(texts[1], "reply 30");
+}
+
+// TS: hub/convex/handoffs.test.ts:346
+#[test]
+fn removing_or_merging_an_agent_fails_its_queued_requests() {
+    for merge in [false, true] {
+        let f = Sealed::new("runner-member-end");
+        let asked = f.w.ok(&f.hash, SCOUT, "summon", json!({ "to": CODEX, "prompt": "check the changelog" }));
+        let id = asked["run"].as_str().unwrap();
+        let queued = f.run_of(id);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["requestedBy"], f.ids.scout);
+        if merge {
+            f.w.app
+                .store
+                .write(|w| {
+                    crate::functions::members::merge_agents(w, &f.s.ws, CODEX, &[SCOUT.to_owned()], false)
+                        .map_err(anyhow::Error::from)
+                })
+                .unwrap();
+        } else {
+            f.w.ui("members:remove", json!({ "memberId": f.ids.scout }));
+        }
+        let failed = f.run_of(id);
+        assert_eq!(failed["status"], "failed", "merge={merge}");
+        assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
+    }
+}
+
+// TS: hub/convex/handoffs.test.ts:355, :447
+#[test]
+fn issue_less_work_from_a_missing_starter_is_hidden_and_retired_by_poll() {
+    let f = Sealed::new("runner-asker-gone");
+    let queued = f.w.ok(&f.hash, CODEX, "summon", json!({ "to": RUNNER, "prompt": "tidy up" }));
+    let left = queued["run"].as_str().unwrap();
+    f.w.patch(Table::Members, &f.ids.codex, json!({ "removed": true }));
+    let claim =
+        f.raw(&f.key, "run_claim", json!({ "id": left, "device": "mac", "hold": true, "levels": true }), Some(RUNNER));
+    assert!(matches!(claim, Err(AppError::App { code: "not_found", .. })));
+    assert_eq!(f.run_of(left)["status"], "queued");
+    assert_eq!(
+        f.w.ui("agentLive:runnerWatch", json!({ "device": "mac", "agent": RUNNER, "token": f.key }))["queued"],
+        json!([])
+    );
+    let offered =
+        f.runner("runner_poll", json!({ "device": "mac", "agents": [RUNNER], "sealed": true, "levels": true }));
+    assert_eq!(offered["runs"], json!([]));
+    let failed = f.run_of(left);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["tail"], "Not started: whoever asked for it left the workspace.");
+}
+
+// TS: hub/convex/agents.test.ts:460
+#[test]
+fn claim_of_a_run_that_became_hidden_returns_the_missing_run_response() {
+    let f = Sealed::new("hidden-run-claim");
+    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Private work", "issueId": f.issue["id"] }));
+    f.w.ui("folders:setAccess", json!({ "folderId": f.admin_folder, "members": [] }));
+    let claim = |id: &str| {
+        f.raw(&f.key, "run_claim", json!({ "id": id, "device": "mac", "hold": true, "levels": true }), Some(RUNNER))
+    };
+    for id in ["missing", &run] {
+        assert!(matches!(claim(id), Err(AppError::App { code: "not_found", message }) if message == "No such run"));
+    }
+    assert_eq!(f.run_of(&run)["status"], "queued");
+    assert_eq!(
+        f.runner("runner_poll", json!({ "device": "mac", "agents": [SCOUT], "sealed": true, "levels": true }))["runs"],
+        json!([])
+    );
+    assert_eq!(f.run_of(&run)["status"], "failed");
+    assert!(matches!(claim(&run), Err(AppError::App { code: "not_found", message }) if message == "No such run"));
+}
+
+// TS: hub/convex/handoffs.test.ts:420
+#[test]
+fn a_lost_claim_stays_held_after_its_requesting_agent_leaves() {
+    let f = Sealed::new("lost-claim-asker-gone");
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Look around" }));
+    f.w.patch(Table::Runs, &run, json!({ "requestedBy": f.ids.codex }));
+    let claim = || {
+        f.raw(
+            &f.key,
+            "run_claim",
+            json!({ "id": run, "device": "mac", "nonce": "lost", "hold": true, "levels": true }),
+            Some(RUNNER),
+        )
+    };
+    assert_eq!(claim().unwrap()["won"], true);
+    let before = f.run_of(&run);
+    f.w.ui("members:remove", json!({ "memberId": f.ids.codex }));
+    assert!(matches!(claim(), Err(AppError::App { code: "not_found", .. })));
+    let row = f.run_of(&run);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["unstarted"], true);
+    for field in ["heldOn", "tokenHash", "releaseHash"] {
+        assert_eq!(row[field], before[field]);
+    }
+}
+
+// TS: hub/convex/handoffs.test.ts:435
+#[test]
+fn removing_a_device_owner_ends_requests_from_agents_moved_onto_the_device() {
+    let f = Sealed::new("removed-device-owner-requests");
+    f.sams_device();
+    let source = f.w.member(&f.s, RUNNER);
+    let destination = f.w.member(&f.s, "codex@sam");
+    let named = f.w.ui("agents:createAgent", json!({ "workspaceId": f.s.ws, "name": "Delegate", "hostId": source }));
+    f.w.ui("members:setAccess", json!({ "memberId": named, "perms": crate::access::Perms::ALL_EDIT }));
+    let asked = f.w.ok(&f.hash, "Delegate", "summon", json!({ "to": SCOUT, "prompt": "Review the log" }));
+    let run = asked["run"].as_str().unwrap();
+    let queued = f.run_of(run);
+    assert_eq!(queued["requesterOwnerId"], f.ids.rohit);
+    assert_eq!(queued["requestedBy"], named);
+    f.w.ui("agents:updateAgent", json!({ "memberId": named, "hostId": destination }));
+    f.w.ui("members:remove", json!({ "memberId": f.ids.sam }));
+    let row = f.run_of(run);
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["tail"], "Not started: whoever asked for it left the workspace.");
 }

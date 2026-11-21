@@ -545,6 +545,45 @@ test('the same write sent twice at once commits once', async () => {
   }
 });
 
+test('a Dev Mode connection receipt keeps only the operation marker and refuses to replay a secret', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  const who = 'test|receipt-dev';
+  try {
+    await writeAs(who, [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt Dev' } }]);
+    const change = async (path: string, args: object) => (await writeAs(who, [{ kind: 'mutation', path, args }])).results[0].value;
+    const workspaceId = await change('workspaces:create', { name: 'Dev Mode receipts' });
+    const projectId = await change('projects:create', { workspaceId, name: 'Receipt project' });
+    const origin = 'https://app.test';
+    const siteId = await change('devmode:saveSite', { projectId, name: 'Receipt site', origins: [origin] });
+    const call = { kind: 'mutation', path: 'devmode:connect', args: { siteId, origin }, opId: opId() };
+    const first = (await writeAs(who, [call])).results[0];
+    expect(first.status).toBe('success');
+    expect(typeof first.value).toBe('string');
+    const [receipt] = await sql.unsafe(`select result = 'null'::jsonb as redacted from ${SCHEMA}.write_receipts where op_id = $1`, [call.opId]);
+    expect(receipt?.redacted).toBe(true);
+
+    // A receipt from before this rule must give the same refusal.
+    await sql.unsafe(`update ${SCHEMA}.write_receipts set result = '"old-token"'::jsonb where op_id = $1`, [call.opId]);
+    const malformed = (await writeAs(who, [{ ...call, args: { siteId } }])).results[0];
+    expect(malformed).toMatchObject({ status: 'error', errorMessage: 'Server Error' });
+    expect(malformed.errorData).toBeUndefined();
+
+    const replay = (await writeAs(who, [call])).results[0];
+    expect({ status: replay.status, code: replay.errorData?.code }).toEqual({ status: 'error', code: 'conflict' });
+    expect(replay.value === undefined).toBe(true);
+    expect(await sql.unsafe(`select 1 from ${SCHEMA}.documents where tbl = 'siteConnections' and doc->>'siteId' = $1`, [siteId as string])).toHaveLength(1);
+    const { cleanupWriteReceipts } = await import('./engine/runtime');
+    await cleanupWriteReceipts(sql as never, SCHEMA);
+    const [cleaned] = await sql.unsafe(`select result = 'null'::jsonb as redacted from ${SCHEMA}.write_receipts where op_id = $1`, [call.opId]);
+    expect(cleaned?.redacted).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+    await sql.end();
+  }
+});
+
 test('a failed write keeps no receipt, and ids are checked', async () => {
   const previous = process.env.ATLAS_DEV_AS;
   const sql = postgres(DB, { max: 1, onnotice: () => {} });

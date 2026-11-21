@@ -302,7 +302,7 @@ fn an_agent_reads_only_files_attached_to_docs_it_can_see() {
     let args = json!({ "storageId": shown });
     let nobody = crate::Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
     let ctx = crate::rpc::Ctx::new(&w.app, &nobody);
-    let read = super::Call { token_hash: &key, agent: BOT, action: "file_read", args: &args, session_id: None };
+    let read = super::Call { token_hash: &key, agent: BOT, action: "file_read", args: &args, session: None };
     let result = w.app.store.read(|r| Ok(super::handle_read(&ctx, r, &read).unwrap())).unwrap();
     assert!(matches!(result, super::Answered::Done(v) if v.get()["url"].is_string()));
     refusal(&w, &key, "file_read", json!({ "storageId": kept }), "forbidden", "No access to that file");
@@ -802,21 +802,30 @@ fn session_waiting_filters_before_its_limit_and_keeps_the_ts_shape() {
         .unwrap();
 }
 
+// TS: hub/convex/sessionPush.test.ts:102 (a Codex session hears only what is meant for it).
 #[test]
-fn session_waiting_does_not_scan_beyond_two_hundred_notices() {
+fn session_waiting_keeps_its_budget_for_its_own_session() {
     let w = World::new("files-session-budget");
     let s = w.studio("KRNL");
     let (_, key, agent) = sessions(&w, &s);
     let own = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(A))]).unwrap();
     let id = own["_id"].as_str().unwrap();
-    w.put(Table::Notifications, json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "sessionId": id, "kind": "mention", "title": "Too far back" }));
+    let sibling = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(B))]).unwrap();
+    let asked = w.put(
+        Table::Notifications,
+        json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner,
+        "sessionId": id, "kind": "mention", "title": "For you" }),
+    );
     w.app.store.write(|db| {
         for _ in 0..200 {
-            db.insert(Table::Notifications, fields(json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "kind": "mention", "title": "Shared" })))?;
+            db.insert(Table::Notifications, fields(json!({ "workspaceId": s.ws, "recipientId": agent, "actorId": s.owner, "kind": "mention", "title": "Another session", "sessionId": sibling["_id"] })))?;
         }
         Ok(())
     }).unwrap();
-    assert_eq!(session_ok(&w, &key, A, "session_waiting", json!({})), json!({ "waiting": [] }));
+    assert_eq!(
+        session_ok(&w, &key, A, "session_waiting", json!({})),
+        json!({ "waiting": [{ "id": asked, "title": "For you" }] })
+    );
 }
 
 fn perms(docs: &str) -> Value {
@@ -1046,4 +1055,33 @@ fn a_page_title_is_held_to_two_hundred_and_a_row_pages_to_two_thousand() {
         json!({ "databaseId": database, "edits": [{ "rowId": row_id, "values": {}, "archived": false }] }),
     );
     assert_eq!(row(&w, Table::Docs, page_id.as_str().unwrap())["archived"], false);
+}
+
+// TS: hub/convex/liveSessions.test.ts:188 (done and reopen share checkin's session routing).
+#[test]
+fn done_and_reopen_respect_live_session_routing() {
+    let w = World::new("files-session-done-routing");
+    let s = w.studio("KRNL");
+    let (_, key, agent) = sessions(&w, &s);
+    let session = w.first(Table::LiveSessions, &[("agentId", json!(agent)), ("cliSessionId", json!(A))]).unwrap();
+    let make = |done: bool| {
+        let mut notice = json!({ "workspaceId": s.ws, "recipientId": agent, "kind": "mention", "title": "Routed to A", "sessionId": session["_id"] });
+        if done {
+            notice["doneAt"] = json!(now_ms());
+        }
+        w.put(Table::Notifications, notice)
+    };
+    let open = make(false);
+    let done = make(true);
+    for (notice, mark) in [(&open, true), (&done, false)] {
+        assert!(session_call(&w, &key, B, "done", json!({ "id": notice, "done": mark }))
+            .unwrap_err()
+            .contains("No such inbox item"));
+        let bulk = session_ok(&w, &key, B, "done", json!({ "ids": [notice], "done": mark }));
+        assert_eq!(bulk[if mark { "done" } else { "reopened" }], 0);
+    }
+    session_ok(&w, &key, A, "done", json!({ "id": open }));
+    session_ok(&w, &key, A, "session_end", json!({}));
+    let bulk = session_ok(&w, &key, B, "done", json!({ "ids": [done], "done": false }));
+    assert_eq!(bulk["reopened"], 1);
 }

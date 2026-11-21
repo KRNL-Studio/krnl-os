@@ -3,12 +3,13 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
-import type { SessionRef } from './liveSessions';
+import type { SessionRef } from './lib/sessionRoute';
 import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature, GITHUB_SESSION_COOKIE, GITHUB_SETUP_COOKIE, readGithubSession, verifySetupCookie } from './lib/github';
 import { githubSessionActive, readCookie } from '../server/session';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
 
 const http = httpRouter();
@@ -56,6 +57,7 @@ http.route({
     let body: unknown;
     try {
       body = await req.json();
+      if (!wellFormedJsonStrings(body)) throw new SyntaxError('Invalid JSON string');
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
@@ -67,6 +69,7 @@ http.route({
     const session = sessionOf(b.session);
     if (session === false)
       return json({ error: { code: 'bad_request', message: 'session must be { cli: "claude" or "codex", id, cwd? }' } }, 400);
+    if (!validArgumentFields(b.args)) return json({ error: { code: 'bad_request', message: INVALID_ARGUMENT_FIELD } }, 400);
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {

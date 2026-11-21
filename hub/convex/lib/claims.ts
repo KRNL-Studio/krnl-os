@@ -40,9 +40,9 @@ export async function claimLapsesAt(ctx: QueryCtx, claim: Claim) {
   return heard + CLAIM_LAPSE_MS;
 }
 
-/** Whether the caller is the claim's holder. A call that says no session (a run, or an older kit) is not told apart. */
-export const holdsClaim = (claim: Claim, me: Doc<'members'>, sessionId: Id<'liveSessions'> | undefined) =>
-  claim.memberId === me._id && (!claim.sessionId || !sessionId || sessionId === claim.sessionId);
+/** Whether the caller has the same verified identity as the holder, including a run or session if present. */
+export const holdsClaim = (claim: Claim, me: Doc<'members'>, runId?: Id<'runs'>, sessionId?: Id<'liveSessions'>) =>
+  claim.memberId === me._id && claim.runId === runId && claim.sessionId === sessionId;
 
 /** Who holds the claim, as a person reads it: the agent, and its session's handle when it has one. */
 export async function claimHolder(ctx: QueryCtx, claim: Claim): Promise<{ by: string; session?: string }> {
@@ -57,9 +57,9 @@ export async function assertMayMoveClaimed(
   ctx: QueryCtx,
   me: Doc<'members'>,
   claim: Claim,
-  sessionId: Id<'liveSessions'> | undefined,
+  runId: Id<'runs'> | undefined, sessionId: Id<'liveSessions'> | undefined,
 ) {
-  if (me.kind === 'human' || holdsClaim(claim, me, sessionId)) return;
+  if (me.kind === 'human' || holdsClaim(claim, me, runId, sessionId)) return;
   const lapsesAt = await claimLapsesAt(ctx, claim);
   if (Date.now() >= lapsesAt) return;
   const { by, session } = await claimHolder(ctx, claim);

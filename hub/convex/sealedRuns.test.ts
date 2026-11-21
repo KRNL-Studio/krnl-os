@@ -96,6 +96,50 @@ test('a run token speaks only as its own run agent, cut to its starter', async (
   expect((await http(priyas.token, 'doc_read', { id: doc })).result.title).toBe('Salaries');
 });
 
+test('done and reopen skip notices a run cannot see, even when it owns them', async () => {
+  const { t, ws, sam, ids, issue, claim, http } = await world(false);
+  const run = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the inbox' });
+  const { token } = await claim(run);
+  const [open, done] = await t.run(async (ctx: any) => {
+    const n = { workspaceId: ws, recipientId: ids.scout, kind: 'comment', title: 'A private issue', issueId: issue.id };
+    return [await ctx.db.insert('notifications', n), await ctx.db.insert('notifications', { ...n, doneAt: 123 })];
+  });
+  for (const [id, mark] of [[open, true], [done, false]] as const) {
+    expect(await http(token, 'done', { id, done: mark })).toMatchObject({ status: 404, error: { message: 'No such inbox item' } });
+    expect(await http(token, 'done', { ids: [id], done: mark })).toMatchObject({ status: 200, result: mark ? { done: 0 } : { reopened: 0 } });
+  }
+  const rows = await t.run(async (ctx: any) => Promise.all([ctx.db.get('notifications', open), ctx.db.get('notifications', done)]));
+  expect(rows.map((r) => r.doneAt)).toEqual([undefined, 123]);
+});
+
+test('moving a card into a tight gap preserves the order of hidden cards', async () => {
+  const { t, owner, res, issue: hidden, codex } = await world(false);
+  const [above, moving, below] = await Promise.all(['Above', 'Moving', 'Below'].map((title) => owner.mutation(api.issues.create, { projectId: res, title })));
+  const nextHidden = await owner.mutation(api.issues.create, { projectId: res, title: 'Another hidden card' });
+  await t.run(async (ctx: any) => {
+    const source = await ctx.db.get('issues', hidden.id);
+    await ctx.db.patch('issues', above.id, { rank: 1024 });
+    await ctx.db.patch('issues', hidden.id, { rank: 1024 + 1024 * Number.EPSILON });
+    await ctx.db.patch('issues', nextHidden.id, { rank: 2048, folderId: source.folderId });
+    await ctx.db.patch('issues', below.id, { rank: 3072 });
+    await ctx.db.patch('issues', moving.id, { rank: 4096 });
+  });
+  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({ status: 200 });
+  const ranks = await t.run(async (ctx: any) => Promise.all([above, moving, hidden, nextHidden, below].map(async ({ id }) => (await ctx.db.get('issues', id)).rank)));
+  expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+  expect(new Set(ranks).size).toBe(5);
+  // A hidden neighbour can appear between the same two visible cards without turning the next drop into a write.
+  await t.run(async (ctx: any) => {
+    await ctx.db.patch('issues', hidden.id, { rank: 2048 });
+    await ctx.db.patch('issues', nextHidden.id, { rank: 2050 });
+    await ctx.db.patch('issues', moving.id, { rank: 2500 });
+  });
+  const read = () => t.run((ctx) => ctx.db.get('issues', moving.id));
+  const before = await read();
+  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({ status: 200 });
+  expect(await read()).toEqual(before);
+});
+
 test("with the device key, every agent on the device is cut to the starters of someone else's runs, until they end", async () => {
   const { sam, ids, scout, claim, scoutReads, runner } = await world();
   expect(await scoutReads()).toBe(true);
@@ -556,13 +600,13 @@ test("a queued run waits while the people behind another held run could not see 
   // Rohit's run about RES-1, in Admin, would share an OS user with Sam's run: it waits.
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs).toEqual([]);
-  expect(await runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
+  await expect(runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).rejects.toThrow('No such run');
   await runner.call('run_update', { id: samRun, status: 'done', release });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
   await claim(mine);
   // And the other way: with Rohit's Admin run held, Sam's run waits.
   const later = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look again' });
-  expect(await runner.call('run_claim', { id: later, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
+  await expect(runner.call('run_claim', { id: later, device: 'mac', hold: true, levels: true })).rejects.toThrow('No such run');
 });
 
 test('a queued run is withheld once its starter cannot see its project', async () => {

@@ -217,9 +217,11 @@ test('a queued run is not handed over once its issue is out of sight', async () 
   const second = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Another', issueId: issue.id });
   // Scout comes off the list after the runs were queued.
   await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya] });
+  const claim = () => scout.call('run_claim', { id: second, device: 'mac' });
+  await expect(claim()).rejects.toThrow(/No such run/);
   const polled = await scout.call('runner_poll', { device: 'mac', agents: ['cursor@mac'] });
   expect(JSON.stringify(polled.runs)).not.toContain('Secret task');
-  expect(await scout.call('run_claim', { id: second, device: 'mac' })).toEqual({ won: false, status: 'failed' });
+  await expect(claim()).rejects.toThrow(/No such run/);
   const runs = await owner.query(api.runs.list, { workspaceId: ws });
   for (const id of [first, second]) {
     expect(runs.find((r) => r.run._id === id)!.run).toMatchObject({ status: 'failed', tail: expect.stringMatching(/^Not started/) });

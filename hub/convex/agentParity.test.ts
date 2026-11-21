@@ -1902,3 +1902,34 @@ test('names taken by another’s ID are reached by ID alone, and no value, field
   await expect(call('codex@test', 'file', { doc: '', folder: 'Shared' })).rejects.toThrow(/doc must name one/);
   expect(await t.run(async (ctx: any) => (await ctx.db.get('docs', page)).folderId)).toBeNull();
 });
+
+// kob-475: a page's details name its successor only to an agent that may see it, and carry none of the page's text.
+test("doc_details names a page's successor only when the agent may see it, and never its search text", async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  const old = await owner.mutation(api.docs.create, { workspaceId, projectId, title: 'Old plan' });
+  const next = await owner.mutation(api.docs.create, { workspaceId, projectId, folderId, title: 'New plan' });
+  await owner.mutation(api.knowledge.updateMetadata, { docId: old, supersededBy: next });
+  await t.run(async (ctx: any) => ctx.db.patch('docs', old, { searchTail: 'the end of the old plan' }));
+  await call('codex@test', 'checkin');
+  const seen = await call('codex@test', 'doc_details', { id: old });
+  expect(seen.successor).toMatchObject({ _id: next });
+  expect(seen.doc.supersededBy).toBe(next);
+  expect(seen.doc).not.toHaveProperty('searchTail');
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  const hidden = await call('codex@test', 'doc_details', { id: old });
+  expect(hidden.successor).toBeNull();
+  expect(hidden.doc).not.toHaveProperty('supersededBy');
+  expect(hidden.doc).not.toHaveProperty('searchTail');
+
+  const child = await owner.mutation(api.docs.create, { workspaceId, projectId, parentId: old, title: 'Child' });
+  const childDetails = await call('codex@test', 'doc_details', { id: child });
+  const page = await call('codex@test', 'docs_page', { project: 'Vale' });
+  for (const row of [childDetails.parent, page.page.find((d: { _id: string }) => d._id === old), page.documents.find((d: { id: string }) => d.id === old)]) {
+    expect(row).toMatchObject({ _id: old });
+    expect.soft(row).not.toHaveProperty('searchTail');
+    expect.soft(row).not.toHaveProperty('supersededBy');
+  }
+});

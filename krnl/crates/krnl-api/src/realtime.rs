@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::live::{home_of_topic, may_hear, Notice};
+use crate::live::{home_of_topic, may_hear, public_dependency, Notice};
 use crate::App;
 
 const PASS_SECONDS: u64 = 600;
@@ -148,6 +148,30 @@ fn parse_binary(b: &[u8]) -> Option<(String, String, String, String, Value)> {
     Some((jr, r, topic, event, payload))
 }
 
+/// A lagged socket refreshes its public dependencies, under the same pass as an ordinary notice.
+fn catch_up<'a>(
+    vsn: Vsn,
+    claims: Option<&'a Claims>,
+    joined: &'a HashMap<String, Option<String>>,
+) -> impl Iterator<Item = Message> + 'a {
+    let mut tables: Vec<&str> =
+        krnl_core::Table::ALL.iter().map(|t| t.name()).filter(|name| public_dependency(name)).collect();
+    tables.sort_unstable();
+    joined
+        .iter()
+        .filter(move |(topic, _)| !topic.starts_with("atlas-p") && claims.is_some_and(|c| c.may_hear(topic)))
+        .map(move |(topic, join_ref)| {
+            frame(
+                vsn,
+                join_ref.as_deref(),
+                None,
+                &format!("realtime:{topic}"),
+                "broadcast",
+                json!({ "type": "broadcast", "event": "changed", "payload": { "tables": tables } }),
+            )
+        })
+}
+
 /// One window's socket, or an agent kit's.
 pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
     let me = SOCKETS.fetch_add(1, Ordering::Relaxed);
@@ -187,12 +211,8 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
                             return;
                         }
                     }
-                    // Too far behind to know what changed: tell every joined topic that anything may have.
                     Err(RecvError::Lagged(_)) => {
-                        for (topic, join_ref) in &joined {
-                            // Every table, not null: the UI reads a missing list as no tables at all.
-                            let tables: Vec<&str> = krnl_core::Table::ALL.iter().map(|t| t.name()).collect();
-                            let m = frame(vsn, join_ref.as_deref(), None, &format!("realtime:{topic}"), "broadcast", json!({ "type": "broadcast", "event": "changed", "payload": { "tables": tables } }));
+                        for m in catch_up(vsn, claims.as_ref(), &joined) {
                             if ws.send(m).await.is_err() {
                                 return;
                             }
@@ -380,5 +400,14 @@ mod tests {
             ("9", "10", "realtime:atlas-pABC-pres", "here")
         );
         assert_eq!(payload["tab"], "t1");
+    }
+
+    #[test]
+    fn a_lagged_socket_with_an_expired_pass_hears_no_catch_up() {
+        let joined = HashMap::from([("atlas-g-0123456789abcdefghijkl".to_owned(), None)]);
+        let expired = Claims { user: None, workspaces: BTreeMap::new(), exp: 0 };
+        assert!(catch_up(Vsn::V1, Some(&expired), &joined).next().is_none());
+        let live = Claims { exp: now() + 60, ..expired };
+        assert_eq!(catch_up(Vsn::V1, Some(&live), &joined).count(), 1);
     }
 }

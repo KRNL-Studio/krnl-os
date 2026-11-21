@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { notify } from './notify';
+import { startersOf } from './access';
 
 type Ctx = MutationCtx | QueryCtx;
 export const DAY = 86_400_000;
@@ -107,27 +108,27 @@ export async function agentRunsOn(ctx: Ctx, key: Doc<'apiKeys'>) {
  *  checked again: its starters were checked when it was queued, and its own place in the count would
  *  refuse it. Returns whether the run was refused. */
 export async function refuseMovedRun(ctx: MutationCtx, key: Doc<'apiKeys'>, run: Doc<'runs'>) {
-  if (run.deviceKeyId === key._id) return false;
+  const refused = await movedRunRefusal(ctx, key, run);
+  if (!refused) return false;
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: refused.tail });
+  if (refused.to) await notifyRefusal(ctx, key, refused.to.owner, refused.to.person, refused.tail);
+  return true;
+}
+
+/** Why refuseMovedRun refuses a run, and whom it tells, or null. It only reads, so the runner's watch
+ *  asks it too and names no run the poll would refuse (kob-471). */
+export async function movedRunRefusal(ctx: Ctx, key: Doc<'apiKeys'>, run: Doc<'runs'>) {
+  if (run.deviceKeyId === key._id) return null;
   const owner = await ctx.db.get('members', key.createdBy);
-  if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== key.workspaceId) {
-    await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: `${key.label} has no active owner, so it cannot start this run.` });
-    return true;
-  }
+  if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== key.workspaceId) return { tail: `${key.label} has no active owner, so it cannot start this run.` };
   for (const id of run.accountableStarterIds ?? [run.starterId ?? run.requestedBy]) {
     if (id === owner._id) continue;
     const person = await ctx.db.get('members', id);
-    if (!person || person.removed || person.workspaceId !== key.workspaceId) {
-      await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: `Someone behind this run is no longer in the workspace, so ${key.label} cannot start it.` });
-      return true;
-    }
+    if (!person || person.removed || person.workspaceId !== key.workspaceId) return { tail: `Someone behind this run is no longer in the workspace, so ${key.label} cannot start it.` };
     const access = await deviceAccess(ctx, key, owner, person);
-    if (!access.allowed) {
-      await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: access.reason! });
-      await notifyRefusal(ctx, key, owner, person, access.reason!);
-      return true;
-    }
+    if (!access.allowed) return { tail: access.reason!, to: { owner, person } };
   }
-  return false;
+  return null;
 }
 
 /** Called before returning a refusal, so the receipt and notification commit
@@ -140,4 +141,13 @@ export async function notifyRefusal(ctx: MutationCtx, key: Doc<'apiKeys'>, owner
   if (row) await ctx.db.patch('runRefusals', row._id, { notifiedAt: now });
   else await ctx.db.insert('runRefusals', { workspaceId: key.workspaceId, deviceKeyId: key._id, starterId: starter._id, notifiedAt: now });
   await notify(ctx, owner._id, { workspaceId: key.workspaceId, kind: 'run', actorId: starter._id, title: `${starter.name} could not start a run on ${key.label}`, preview: reason });
+}
+
+/** The asker and everyone they act for must still be in the workspace, including on issue-less runs. */
+export async function startersLive(ctx: Ctx, run: Doc<'runs'>) {
+  for (const id of startersOf(run)) {
+    const member = await ctx.db.get('members', id);
+    if (!member || member.removed || member.workspaceId !== run.workspaceId) return false;
+  }
+  return true;
 }

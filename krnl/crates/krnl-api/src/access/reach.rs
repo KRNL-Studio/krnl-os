@@ -296,6 +296,16 @@ impl Access<'_> {
     /// Whether this member may see a run: agents access to its project and to the projects its issue
     /// and channel are in, its sources open to them, and both theirs to see. TS: lib/access.ts:627
     pub fn run_visible(&self, run: &Doc) -> AppResult<bool> {
+        let Some(chain) = run_lineage(self.r, run)? else { return Ok(false) };
+        for part in &chain {
+            if !self.run_source_visible(part)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn run_source_visible(&self, run: &Doc) -> AppResult<bool> {
         // Its own project first, which settles most refusals without reading where the run came from.
         if let Some(p) = text(run, "projectId") {
             if !self.can(&Place::project(Some(p)), Feature::Agents, Level::View)? {
@@ -413,4 +423,19 @@ pub fn assert_can_at(
         return refuse(r, m, feature, need);
     }
     Ok(())
+}
+
+/// A hand-off carries all its ancestor runs' restrictions. TS: hub/convex/lib/access.ts:693
+pub(crate) fn run_lineage(r: &Read, run: &Doc) -> AppResult<Option<Vec<Doc>>> {
+    let mut chain = vec![run.clone()];
+    let mut current = run.clone();
+    while let Some(parent_id) = text(&current, "parentRunId") {
+        let Some(parent) = r.get(Table::Runs, parent_id)? else { return Ok(None) };
+        if parent.get("workspaceId") != current.get("workspaceId") || chain.len() == 4 {
+            return Ok(None);
+        }
+        chain.push(parent.clone());
+        current = parent;
+    }
+    Ok(Some(chain))
 }

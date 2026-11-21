@@ -7,7 +7,7 @@ import schema, { messageKind } from './schema';
 import { access, assertCanAt, atLeast, fail, foldersOf, isAdmin, lets, memberOf, NONE, permsAt, permsFor, requireMember, seesOwn, widens } from './lib/access';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
-import { onAgentAddressed } from './lib/agentHooks';
+import { onAgentAddressed, RUN_REFUSAL_ACK } from './lib/agentHooks';
 import { deviceFor } from './lib/runPolicy';
 import { DELETED_BODY, isDeleted, noteReply } from './lib/threads';
 import { purge } from './lib/purge';
@@ -54,7 +54,7 @@ async function namesFor(ctx: QueryCtx, ids: string[], cache: Cache) {
 async function enrich(ctx: QueryCtx, message: Doc<'messages'>, cache: Cache) {
   let author = cache.authors.get(message.authorId);
   if (!author) cache.authors.set(message.authorId, (author = authorOf(ctx, message.authorId)));
-  return { message, author: await author, names: await namesFor(ctx, message.mentions, cache) };
+  return { message: messageBody(message) === message.body ? message : { ...message, body: RUN_REFUSAL_ACK, issueId: undefined }, author: await author, names: await namesFor(ctx, message.mentions, cache) };
 }
 
 /** Read access to a channel for the signed-in user, or null. */
@@ -578,3 +578,8 @@ export const resolve = mutation({
     return null;
   },
 });
+
+/** Old system refusals recorded details in chat. The asker's notice keeps them. */
+export function messageBody(message: Doc<'messages'>) {
+  return message.kind === 'system' && message.body.startsWith('Run not started: ') ? RUN_REFUSAL_ACK : message.body;
+}

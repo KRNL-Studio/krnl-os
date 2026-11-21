@@ -95,14 +95,21 @@ pub fn shown(x: &Value) -> String {
     }
 }
 
-/// `JSON.stringify` of a value: numbers as JavaScript writes them.
+/// `JSON.stringify` of a value: numbers and action object keys as JavaScript writes them.
 pub fn js_json(v: &Value) -> String {
     match v {
         Value::Number(n) => n.as_f64().map(js_number_json).unwrap_or_else(|| n.to_string()),
         Value::Array(items) => format!("[{}]", items.iter().map(js_json).collect::<Vec<_>>().join(",")),
         Value::Object(m) => format!(
             "{{{}}}",
-            m.iter().map(|(k, v)| format!("{}:{}", Value::String(k.clone()), js_json(v))).collect::<Vec<_>>().join(",")
+            krnl_mcp::keys_as_run(m.keys())
+                .into_iter()
+                .map(|key| {
+                    let value = js_json(&m[&key]);
+                    format!("{}:{value}", Value::String(key))
+                })
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         other => other.to_string(),
     }
@@ -118,10 +125,7 @@ pub fn js_number_json(n: f64) -> String {
     }
     let abs = n.abs();
     if (1e-6..1e21).contains(&abs) {
-        if n.fract() == 0.0 {
-            return format!("{n:.0}");
-        }
-        return format!("{n}");
+        return n.to_string();
     }
     // Exponent form, with the shortest digits that read back as the same number.
     let s = format!("{n:e}");
@@ -274,5 +278,14 @@ mod tests {
         assert_eq!(js_number_json(3.0), "3");
         assert_eq!(js_number_json(1e-7), "1e-7");
         assert_eq!(shown(&json!({ "a": [1.0, 2.5] })), "{\"a\":[1,2.5]}");
+    }
+
+    // TS: hub/convex/agentApi.test.ts:6 (numeric keys in quoted objects).
+    #[test]
+    fn shown_objects_use_javascript_index_key_order() {
+        let value: Value = serde_json::from_str(r#"{"n":1000000000000000100}"#).unwrap();
+        assert_eq!(shown(&value), r#"{"n":1000000000000000100}"#);
+        assert_eq!(shown(&json!({ "a": 3, "10": 1, "2": 2 })), "{\"2\":2,\"10\":1,\"a\":3}");
+        assert_eq!(js_json(&json!([{ "03": 3, "10": 1, "2": 2 }])), "[{\"2\":2,\"10\":1,\"03\":3}]");
     }
 }

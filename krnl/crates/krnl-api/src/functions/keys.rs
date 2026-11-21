@@ -201,7 +201,7 @@ fn deciding_in(workspace_id: &str) -> Viewer {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StartPairingArgs {
+pub(super) struct StartPairingArgs {
     workspace_id: String,
     label: String,
     #[serde(default, deserialize_with = "optional")]
@@ -210,11 +210,18 @@ struct StartPairingArgs {
     invited: Option<bool>,
 }
 
+impl StartPairingArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+        Ok(a)
+    }
+}
+
 /// Start connecting a device: a one-time code for the setup command. The device trades it for a
 /// key, so no key is ever copied by hand. TS: keys.ts:48
 pub fn start_pairing(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let StartPairingArgs { workspace_id, label, perms, invited } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let StartPairingArgs { workspace_id, label, perms, invited } = StartPairingArgs::checked(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
     if !is_admin(&me) {
         return Err(forbidden("Only an owner or admin can connect devices"));
@@ -386,17 +393,24 @@ fn take_over(w: &Write, p: &Doc, device: &str, key_id: &str) -> AppResult<()> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateArgs {
+pub(super) struct CreateArgs {
     workspace_id: String,
     label: String,
     #[serde(default, deserialize_with = "optional")]
     perms: Option<PermsArg>,
 }
 
+impl CreateArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+        Ok(a)
+    }
+}
+
 /// Make a key for a device by hand. The key is returned once and never stored. TS: keys.ts:148
 pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let CreateArgs { workspace_id, label, perms } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let CreateArgs { workspace_id, label, perms } = CreateArgs::checked(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
     if !is_admin(&me) {
         return Err(forbidden("Only an owner or admin can make agent keys"));
@@ -541,18 +555,49 @@ pub(crate) fn disconnect_key(ctx: &Ctx, w: &Write, key: &Doc) -> AppResult<()> {
         w.patch(Table::ApiKeys, id, fields(json!({ "revoked": true })))?;
     }
     // Oldest first, as TS: tell_left's follow-up for a batch depends on which run ends first.
-    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", id).eq("status", "queued");
-    // Each batch ends every run in it, so the next read no longer finds them.
+    let index = Index::get(Table::Runs, "by_deviceKeyId_and_status")?;
+    let queued = index.eq("deviceKeyId", id).eq("status", "queued");
+    let mut after = None;
     loop {
-        let waiting = w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
+        let waiting =
+            w.walk(&queued, Order::Asc, after.as_ref())?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
         if waiting.is_empty() {
-            return Ok(());
+            break;
         }
+        after = waiting.last().map(|run| index.cursor(run.get()));
         // TS: keys.ts:242
         for run in &waiting {
-            fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            let agent = w.get(Table::Members, str_of(run.get(), "agentId"))?;
+            let key_id = agent
+                .as_ref()
+                .and_then(|a| a.get("agent"))
+                .and_then(|a| a.get("keyId"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            if key_id == id {
+                fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            }
         }
     }
+    // TS: hub/convex/keys.ts:234 (disconnectKey): moved agents and old requeues can name another key or none.
+    let workspace = str_of(key, "workspaceId");
+    let agents = key_agents(w, id, workspace)?.visible_take(&deciding_in(workspace), &in_workspace, usize::MAX);
+    for agent in agents {
+        let queued = Index::get(Table::Runs, "by_agentId_and_status")?
+            .eq("agentId", str_of(agent.get(), "_id"))
+            .eq("status", "queued");
+        loop {
+            let waiting =
+                w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
+            if waiting.is_empty() {
+                break;
+            }
+            for run in waiting {
+                fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /* ------------------------------------------------------------------ bearer tokens */
@@ -621,7 +666,7 @@ impl KeyLevel {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateWorkspaceKeyArgs {
+pub(super) struct CreateWorkspaceKeyArgs {
     workspace_id: String,
     name: String,
     project_ids: Vec<String>,
@@ -629,16 +674,23 @@ struct CreateWorkspaceKeyArgs {
     days: f64,
 }
 
+impl CreateWorkspaceKeyArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+        for id in &a.project_ids {
+            id_arg(id, Table::Projects, "projectIds")?;
+        }
+        Ok(a)
+    }
+}
+
 /// Make a workspace API key for one agent (KOB-144): owners only, limited to chosen projects, read
 /// or write, for a year at most. Its agent is made with it and has no grant of its own: the key's
 /// projects are all it reaches. The key is returned once and never stored. TS: keys.ts:273
 pub fn create_workspace_key(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let a: CreateWorkspaceKeyArgs = args(a)?;
+    let a = CreateWorkspaceKeyArgs::checked(a)?;
     let workspace_id = a.workspace_id.as_str();
-    id_arg(workspace_id, Table::Workspaces, "workspaceId")?;
-    for id in &a.project_ids {
-        id_arg(id, Table::Projects, "projectIds")?;
-    }
     let me = require_member(ctx, w, workspace_id)?;
     if str_of(&me, "role") != "owner" {
         return Err(forbidden("role: only an owner can make a workspace API key"));

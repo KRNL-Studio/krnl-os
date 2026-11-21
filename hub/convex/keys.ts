@@ -233,14 +233,14 @@ export const revokeMany = mutation({
  *  asked hears. Runs going on it stop too, because a run's token works only while its device's key does. */
 export async function disconnectKey(ctx: MutationCtx, key: Doc<'apiKeys'>) {
   if (!key.revoked) await ctx.db.patch('apiKeys', key._id, { revoked: true });
-  for (;;) {
-    const waiting = await ctx.db
-      .query('runs')
-      .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'queued'))
-      .take(200);
-    if (!waiting.length) return;
-    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
+  for await (const run of ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'queued'))) {
+    const agent = await ctx.db.get('members', run.agentId);
+    if ((agent?.agent?.keyId ?? run.deviceKeyId) === key._id) await failQueued(ctx, run, DISCONNECTED);
   }
+  // Moved agents (and older requeues) may still point at another key or none on their queued runs.
+  for await (const agent of keyAgents(ctx, key._id, key.workspaceId))
+    for await (const run of ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')))
+      await failQueued(ctx, run, DISCONNECTED);
 }
 
 /** The key behind a bearer token, if it is live. A key in a workspace waiting to be deleted is refused, saying so

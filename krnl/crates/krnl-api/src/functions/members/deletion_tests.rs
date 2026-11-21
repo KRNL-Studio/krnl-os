@@ -322,7 +322,7 @@ fn deleted_account_ends_membership_before_anonymising_and_keeps_authored_content
     x.assert_ended();
 }
 
-// TS: hub/convex/members.ts:367-450, transaction boundary (extra native failure evidence).
+// TS: hub/convex/members.ts:367-455, transaction boundary (extra native failure evidence).
 #[test]
 fn deleted_account_sql_failure_exposes_staged_effects_then_rolls_back_and_retries() {
     let x = Ending::new("deleted-member-rollback");
@@ -388,7 +388,7 @@ fn deleted_account_sql_failure_exposes_staged_effects_then_rolls_back_and_retrie
     assert_eq!(row(w, Table::McpGrants, &second)["revokedAt"], row(w, Table::McpGrants, &x.mcp)["revokedAt"]);
 }
 
-// TS: hub/convex/members.ts:370,411,447-450. A non-human returns after grants; no user skips MCP.
+// TS: hub/convex/members.ts:371,411,452-455. A non-human skips human cleanup; no user skips MCP.
 #[test]
 fn deleted_account_agent_and_unbound_human_keep_unrelated_connections() {
     let w = World::new("deleted-member-kinds");

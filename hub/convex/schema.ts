@@ -722,7 +722,7 @@ export default defineSchema({
     github: v.optional(v.object({ login: v.optional(v.string()), url: v.string() })),
     source: v.optional(v.object({ name: v.string(), url: v.string() })),
     kind: v.union(v.literal('comment'), v.literal('change')),
-    body: v.string(),
+    body: v.string(), relatedIssueId: v.optional(v.id('issues')),
   }).index('by_issueId', ['issueId']),
 
   /* Dev mode (docs/devmode.md). A site is an app, website or tool a project builds. Its origins are
@@ -1336,6 +1336,7 @@ export default defineSchema({
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
     deviceKeyId: v.optional(v.id('apiKeys')),
+    requeuedAt: v.optional(v.number()), // identifies the queue check for a claim that was never started
     prompt: v.string(), // the request: what was asked, and where; handed to the agent fenced as data (runs.ts promptFor)
     // The fixed words in front of the request: who the agent is, who asked, how to report. Absent on runs queued
     // before requests were fenced, whose prompt starts with them.
@@ -1353,6 +1354,7 @@ export default defineSchema({
     parentRunId: v.optional(v.id('runs')),
     depth: v.optional(v.number()),
     threadId: v.optional(v.id('messages')),
+    threadQuotaId: v.optional(v.id('messages')), // the inherited quota when a hand-off reports elsewhere
     // The run a person (or a long-lived agent session) started the chain with: this run's own id
     // when it started one. Absent on runs from before chains were counted.
     chainRootId: v.optional(v.id('runs')),
@@ -1412,6 +1414,9 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
+    .index('by_threadQuotaId', ['threadQuotaId'])
+    .index('by_threadId_and_agentId_and_status', ['threadId', 'agentId', 'status'])
+    .index('by_channelId_and_agentId_and_status_and_threadId', ['channelId', 'agentId', 'status', 'threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
     // The runs of one channel and of one project, for deleting them (lib/purge.ts).
@@ -1595,6 +1600,7 @@ export default defineSchema({
     returnedAt: v.optional(v.number()),
   })
     .index('by_recipientId_and_doneAt', ['recipientId', 'doneAt'])
+    .index('by_recipientId_and_sessionId_and_doneAt', ['recipientId', 'sessionId', 'doneAt'])
     // One index for each thing an item points at, so deleting it finds the items about it (lib/purge.ts).
     .index('by_messageId', ['messageId'])
     .index('by_issueId', ['issueId'])

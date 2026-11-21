@@ -28,8 +28,30 @@ async function world() {
     markdown: 'Refunds within 30 days',
     create: true,
   });
-  return { t, owner, ws, agent, doc, docId: created.documentId };
+  return { t, owner, ws, key, agent, doc, docId: created.documentId };
 }
+
+test('agent tag edits check the metadata version returned by doc_details', async () => {
+  const { t, key, docId, doc } = await world();
+  const http = async (action: string, args: Record<string, unknown>) => {
+    const response = await t.fetch('/api/agent', {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'writer', action, args }),
+    });
+    return { status: response.status, ...await response.json() };
+  };
+  const details = await http('doc_details', { id: docId });
+  expect(details.status).toBe(200);
+  const expectedMetadataVersion = details.result.doc.metadataVersion ?? 0;
+  expect(await http('doc_metadata', { id: docId, tags: ['first'], expectedMetadataVersion })).toMatchObject({ status: 200 });
+  expect(await http('doc_metadata', { id: docId, tags: ['stale'], expectedMetadataVersion })).toMatchObject({
+    status: 409, error: { code: 'conflict', message: 'These details changed since you opened them; review the current details before saving' },
+  });
+  expect(await http('doc_metadata', { id: docId, tags: ['versionless'] })).toMatchObject({
+    status: 400, error: { code: 'bad_request', message: 'expectedMetadataVersion is required when replacing tags' },
+  });
+  expect(await doc(docId)).toMatchObject({ tags: ['first'], metadataVersion: expectedMetadataVersion + 1 });
+});
 
 test('an approval past its review date shows as overdue, to the library, search and agents', async () => {
   expect(shownStatus({ status: 'approved', reviewDueAt: 10 }, 9)).toBe('approved');

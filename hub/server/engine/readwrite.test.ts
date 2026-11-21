@@ -18,6 +18,7 @@ import {
   configure,
   copyStoredFile,
   databaseRowsFor,
+  depsOf,
   newRoot,
   pathOf,
   purgeJobs,
@@ -100,6 +101,15 @@ afterAll(async () => {
   await other.unsafe(`drop schema if exists ${schema} cascade`);
   await leaked.end();
   await other.end();
+});
+
+test('issue rank maintenance wakes the board without naming a restricted folder', async () => {
+  const projectId = await runMutation(newRoot(rohit), pathOf(api.projects.create), { workspaceId, name: 'Rank topics' });
+  const folderId = await runMutation(newRoot(rohit), pathOf(api.folders.create), { projectId, name: 'Restricted' });
+  const { id } = await runMutation(newRoot(rohit), pathOf(api.issues.create), { projectId, folderId, title: 'Card' });
+  const root = newRoot(rohit);
+  await runInlineMutation(root, (ctx) => ctx.db.patch('issues', id, { rank: 4096 }));
+  expect([...root.writes.keys()].sort()).toEqual([`id:${projectId}`, `ws:${workspaceId}`].sort());
 });
 
 test('the connection really refuses writes unless a transaction says read write', async () => {
@@ -397,4 +407,14 @@ test.each([false, true])('recovery leaves the import and chunks with its success
   expect(await runMutation(old, pathOf(internal.databaseImports.process), { importId })).toEqual({ finished: true });
   expect(await runDueJobs()).toBeGreaterThan(0);
   expect(await runQuery(own, pathOf(api.databaseImports.get), { importId })).toMatchObject({ status: 'done', added: 2 });
+});
+
+test('live dependencies are ordered by scope and table name', async () => {
+  const root = newRoot(null);
+  root.reads.set('ws:z', new Set(['runs', 'apiKeys']));
+  root.reads.set('global', new Set(['workspaces']));
+  root.reads.set('ws:a', new Set(['messages', 'channels']));
+  const deps = await depsOf(root);
+  expect(deps.map(({ topic }) => topic.split('-').slice(0, 2).join('-'))).toEqual(['atlas-g', 'atlas-wa', 'atlas-wz']);
+  expect(deps.map(({ tables }) => tables)).toEqual([['workspaces'], ['channels', 'messages'], ['apiKeys', 'runs']]);
 });

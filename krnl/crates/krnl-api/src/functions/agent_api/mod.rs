@@ -51,7 +51,9 @@ pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
 pub(crate) use caller::{agent_for, agent_key_label, existing_agent, key_for, read_only, HEARTBEAT_MS};
 use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
+pub(crate) use reads::Take;
 pub(crate) use remote::{remote_call, remote_member, remote_read};
+pub(crate) use runner::{fits_device, still_visible};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};
@@ -73,8 +75,8 @@ pub struct Call<'a> {
     pub agent: &'a str,
     pub action: &'a str,
     pub args: &'a Value,
-    /// The liveSessions row the dispatcher noted for the call.
-    pub session_id: Option<&'a str>,
+    /// A session reported by the device. A run uses its verified token instead.
+    pub session: Option<&'a super::agent_dispatch::Session>,
 }
 
 type ReadAction = fn(&Ctx, &Read, &Doc, &Args) -> AppResult<Visible<Value>>;
@@ -358,21 +360,30 @@ pub fn handle_call(
     let runner = RUNNER_ACTIONS.contains(&call.action);
     let (caller, me) = agent_for(ctx, w, call.token_hash, call.agent, runner)?;
     refuse(&caller, call.action)?;
+    let session = call.session.filter(|_| caller.run.is_none());
+    let session_id = session
+        .filter(|_| call.action != "summon")
+        .map(|s| super::live_sessions::session_seen(w, &me, &caller.key, s))
+        .transpose()?;
     // The runner's own calls are about its runs, so they keep no claim alive.
     if call.action != "runner_poll" && call.action != "checkin" {
-        let alone = caller.run.is_none() && call.session_id.is_none() && !runner;
+        let alone = caller.run.is_none() && session.is_none() && !runner;
         set_status(w, &me, &Status::default(), alone)?;
     }
     let verified = Verified {
         run: caller.run.as_ref().and_then(|r| r.get("_id")).and_then(Value::as_str).map(str::to_owned),
-        session: if caller.run.is_some() { None } else { call.session_id.map(str::to_owned) },
+        session: session_id,
     };
     let args = args_of(call.args);
-    match f {
+    let result = match f {
         Action::Read(f) => f(ctx, w, &me, &args),
         Action::Write(f) | Action::ReadThatWrites(_, f) => f(ctx, w, &me, &args, &verified),
         Action::Unported(what) => Err(AppError::Unported(what)),
+    }?;
+    if let Some(s) = session.filter(|_| call.action == "summon" && result.get().get("error").is_none()) {
+        super::live_sessions::session_seen(w, &me, &caller.key, s)?;
     }
+    Ok(result)
 }
 
 /// What the live feed asks `messages` for (TS feedMessages's `a`).

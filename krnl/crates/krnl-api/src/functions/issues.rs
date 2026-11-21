@@ -35,8 +35,8 @@ use super::reviews::{assert_no_blocking_findings, review_rules_of};
 use super::session_route::{session_for, About};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, require_member, seen_member,
-    viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
+    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, require_member,
+    seen_member, viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -83,8 +83,6 @@ const DUPLICATE_CHOICES: usize = 200;
 const ASSIGNABLE_READ: usize = 1000;
 /// Earlier descriptions kept per issue.
 const DESCRIPTIONS_KEPT: usize = 50;
-/// Cards renumbered when a column runs out of room between ranks.
-const COLUMN_MAX: usize = 5000;
 
 fn status_label(s: &str) -> &'static str {
     match s {
@@ -400,7 +398,7 @@ fn matches(issue: &Doc, f: &Filter) -> bool {
 struct Parents<'r, 'c> {
     r: &'r Read<'c>,
     seen: RefCell<HashMap<String, bool>>,
-    failed: RefCell<Option<anyhow::Error>>,
+    failed: RefCell<Option<AppError>>,
 }
 
 impl<'r, 'c> Parents<'r, 'c> {
@@ -408,12 +406,12 @@ impl<'r, 'c> Parents<'r, 'c> {
         Parents { r, seen: RefCell::default(), failed: RefCell::default() }
     }
 
-    fn in_triage(&self, issue: &Doc) -> bool {
+    fn in_triage(&self, ac: &Access, issue: &Doc) -> bool {
         let Some(id) = opt_str(issue, "parentId") else { return false };
         if let Some(known) = self.seen.borrow().get(id) {
             return *known;
         }
-        let waits = match self.r.get(Table::Issues, id) {
+        let waits = match visible_parent(self.r, ac, issue) {
             Ok(parent) => parent.is_some_and(|p| str_of(&p, "status") == "triage"),
             Err(e) => {
                 self.failed.borrow_mut().get_or_insert(e);
@@ -427,7 +425,7 @@ impl<'r, 'c> Parents<'r, 'c> {
     /// A read that failed on the way, as the query's error.
     fn done(self) -> AppResult<()> {
         match self.failed.into_inner() {
-            Some(e) => Err(e.into()),
+            Some(e) => Err(e),
             None => Ok(()),
         }
     }
@@ -468,7 +466,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     for status in STATUSES {
         let range = column(&project_id, status)?;
         if status == "triage" && !filter.statuses.contains(&"triage") {
-            let waiting = |v: &Viewer, issue: &Doc| here(v, issue) && !parents.in_triage(issue);
+            let waiting = |v: &Viewer, issue: &Doc| here(v, issue) && !parents.in_triage(&p.ac, issue);
             triage =
                 collect_visible(r.walk(&range, Order::Asc, None)?, &p.viewer, 0, &waiting, Some(OPEN_MAX), READ_MAX)
                     .total;
@@ -479,7 +477,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
         let closed = is_closed(status);
         let keep = |v: &Viewer, issue: &Doc| {
-            if !here(v, issue) || (status == "triage" && parents.in_triage(issue)) {
+            if !here(v, issue) || (status == "triage" && parents.in_triage(&p.ac, issue)) {
                 return false;
             }
             // Counted before the filter, so the choices of labels stay the same whichever is chosen.
@@ -518,12 +516,13 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         for issue in found.rows {
             let assignee = people.person(opt_str(issue.get(), "assigneeId"))?;
             let key = key_of(p.project.get(), issue.get());
-            rows.push(issue.map(|issue| {
+            let projected = project_issue_family(r, &p.ac, issue.get())?;
+            rows.push(issue.map(|_| {
                 let mut row = Doc::new();
                 if let Some(a) = assignee {
                     row.insert("assignee".into(), a);
                 }
-                row.insert("issue".into(), Value::Object(issue));
+                row.insert("issue".into(), Value::Object(projected));
                 row.insert("key".into(), json!(key));
                 Value::Object(row)
             }));
@@ -596,9 +595,10 @@ pub fn mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 .expect("kept issues have their project");
             let key = key_of(p, issue.get());
             let project = json!({ "_id": p["_id"], "name": p["name"], "color": p["color"] });
-            issue.map(|issue| json!({ "issue": issue, "key": key, "project": project }))
+            let projected = project_issue_family(r, &ac, issue.get())?;
+            Ok(issue.map(|_| json!({ "issue": projected, "key": key, "project": project })))
         })
-        .collect();
+        .collect::<AppResult<Vec<_>>>()?;
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
@@ -622,15 +622,7 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(Visible::empty()) };
     let project = p.project.get();
-    let parent = match opt_str(issue.get(), "parentId") {
-        Some(id) => r.get(Table::Issues, id)?,
-        None => None,
-    };
-    // The parent is named only when the reader can open its folder too. TS: hub/convex/issues.ts:256
-    let parent = match parent {
-        Some(d) if p.ac.open(opt_str(&d, "folderId"))? => check(&p.viewer, d, &in_workspace),
-        _ => None,
-    };
+    let parent = visible_parent(r, &p.ac, issue.get())?.and_then(|d| check(&p.viewer, d, &in_workspace));
     let parent: Visible<Option<Value>> = match parent {
         Some(parent) => {
             let key = key_of(project, parent.get());
@@ -654,7 +646,8 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let creator = people.person(opt_str(issue.get(), "creatorId"))?;
     let key = key_of(project, issue.get());
     let level = p.perms.issues;
-    Ok(issue.zip(p.me).zip(parent).map(|((issue, _), parent)| {
+    let projected = project_issue_family(r, &p.ac, issue.get())?;
+    Ok(issue.zip(p.me).zip(parent).map(|((_, _), parent)| {
         let mut o = Doc::new();
         if let Some(a) = assignee {
             o.insert("assignee".into(), a);
@@ -665,7 +658,7 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         if let Some(c) = creator {
             o.insert("creator".into(), c);
         }
-        o.insert("issue".into(), Value::Object(issue));
+        o.insert("issue".into(), Value::Object(projected));
         o.insert("key".into(), json!(key));
         if let Some(parent) = parent {
             o.insert("parent".into(), parent);
@@ -682,9 +675,8 @@ pub fn children(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((p, _)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
     let range = index(Table::Issues, "by_parentId")?.eq("parentId", issue_id.as_str());
     // Sub-issues in a folder that shuts the reader out are passed over without using up the page.
-    let opens = p.ac.opens()?;
-    let child = |v: &Viewer, c: &Doc| in_workspace(v, c) && opens.open(opt_str(c, "folderId"));
-    let (rows, _) = r.walk(&range, Order::Asc, None)?.visible_page(&p.viewer, &child, CHILDREN_MAX);
+    let child = |c: &Doc| p.ac.can(&Place::of(c), Feature::Issues, Level::View);
+    let (rows, _) = ask_page(r.walk(&range, Order::Asc, None)?, &p.viewer, child, CHILDREN_MAX)?;
     let mut people = People::new(r);
     let mut out = Vec::with_capacity(rows.len());
     for c in rows {
@@ -811,15 +803,26 @@ pub fn activity(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else {
         return Ok(Visible::empty().map(|_: Value| json!({ "continueCursor": "", "isDone": true, "page": [] })));
     };
-    let on_issue = |_: &Viewer, e: &Doc| str_of(e, "issueId") == issue_id;
+    let failed = RefCell::new(None);
+    let on_issue = |_: &Viewer, e: &Doc| match visible_family_activity(r, &p.ac, e) {
+        Ok(visible) => visible,
+        Err(error) => {
+            failed.borrow_mut().get_or_insert(error);
+            false
+        }
+    };
     let (entries, done, cursor) =
         page_desc(r, &p.viewer, Table::IssueActivity, &[("issueId", json!(issue_id))], &pagination_opts, &on_issue)?;
+    if let Some(error) = failed.into_inner() {
+        return Err(error);
+    }
     let mut people = People::new(r);
     let mut page = Vec::with_capacity(entries.len());
     for entry in entries {
         let names = people.names(mention_ids(str_of(entry.get(), "body")).iter().map(String::as_str))?;
         let author = people.person(opt_str(entry.get(), "authorId"))?;
-        page.push(entry.map(|entry| {
+        page.push(entry.map(|mut entry| {
+            entry.remove("relatedIssueId");
             let mut item = Doc::new();
             if let Some(a) = author {
                 item.insert("author".into(), a);
@@ -874,6 +877,7 @@ pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &st
 /// no member GitHub (`github`, docs/github.md) or a linked service (`source`, docs/whats-true.md).
 pub(crate) enum By<'a> {
     Member(&'a str),
+    Relative { author: &'a str, issue: Option<&'a str> },
     GitHub { login: Option<&'a str>, url: &'a str },
     Service { name: &'a str, url: &'a str },
 }
@@ -885,6 +889,12 @@ pub(crate) fn add_activity_by(w: &Write, issue_id: &str, by: By, kind: &str, bod
     let mut line = fields(json!({ "body": body, "issueId": issue_id, "kind": kind }));
     match by {
         By::Member(author_id) => line.insert("authorId".into(), json!(author_id)),
+        By::Relative { author, issue } => {
+            if let Some(issue) = issue {
+                line.insert("relatedIssueId".into(), json!(issue));
+            }
+            line.insert("authorId".into(), json!(author))
+        }
         // A login GitHub did not send is no field at all, as Convex drops an undefined one.
         By::GitHub { login, url } => {
             let mut github = json!({ "url": url });
@@ -1052,28 +1062,149 @@ fn recount_children(w: &Write, parent_id: Option<&str>) -> AppResult<()> {
     Ok(())
 }
 
-/// Takes an issue out of its family: from its parent, and its children from it. For a move to another project and
-/// for deleting it. Each side's activity says so.
-// TS: hub/convex/lib/subIssues.ts:74 (leaveFamily)
-pub(crate) fn leave_family(w: &Write, issue: &Doc, by: &str, why: &str) -> AppResult<()> {
+// TS: hub/convex/lib/subIssues.ts:68
+pub(crate) fn visible_parent(r: &Read, ac: &Access, issue: &Doc) -> AppResult<Option<Doc>> {
+    let Some(parent_id) = opt_str(issue, "parentId") else { return Ok(None) };
+    let Some(parent) = r.get(Table::Issues, parent_id)? else { return Ok(None) };
+    Ok((parent.get("workspaceId") == issue.get("workspaceId")
+        && ac.can(&Place::of(&parent), Feature::Issues, Level::View)?)
+    .then_some(parent))
+}
+
+// TS: hub/convex/lib/subIssues.ts:73
+pub(crate) fn visible_children(r: &Read, ac: &Access, issue: &Doc) -> AppResult<Vec<Doc>> {
+    let mut out = Vec::new();
+    for child in children_of(r, str_of(issue, "_id"))? {
+        if child.get("workspaceId") == issue.get("workspaceId")
+            && ac.can(&Place::of(&child), Feature::Issues, Level::View)?
+        {
+            out.push(child);
+        }
+    }
+    Ok(out)
+}
+
+// TS: hub/convex/lib/subIssues.ts:80
+pub(crate) fn child_totals(kids: &[Doc]) -> Option<(usize, usize)> {
+    let total = kids.iter().filter(|c| str_of(c, "status") != "canceled").count();
+    let done = kids.iter().filter(|c| str_of(c, "status") == "done").count();
+    (!kids.is_empty()).then_some((done, total))
+}
+
+// TS: hub/convex/lib/subIssues.ts:86
+pub(crate) fn project_issue_family(r: &Read, ac: &Access, issue: &Doc) -> AppResult<Doc> {
+    let mut shown = issue.clone();
+    if visible_parent(r, ac, issue)?.is_none() {
+        shown.remove("parentId");
+    }
+    if is_set(issue, "children") {
+        if let Some((done, total)) = child_totals(&visible_children(r, ac, issue)?) {
+            shown.insert("children".into(), json!({ "done": done, "total": total }));
+        } else {
+            shown.remove("children");
+        }
+    }
+    Ok(shown)
+}
+
+// TS: hub/convex/lib/subIssues.ts:95
+pub(crate) fn visible_family_activity(r: &Read, ac: &Access, entry: &Doc) -> AppResult<bool> {
+    if str_of(entry, "kind") != "change" {
+        return Ok(true);
+    }
+    let related = match opt_str(entry, "relatedIssueId") {
+        Some(id) => r.get(Table::Issues, id)?,
+        None => {
+            let body = str_of(entry, "body");
+            let reference = [
+                "added sub-issue ",
+                "removed sub-issue ",
+                "made it a sub-issue of ",
+                "took it out of ",
+                "is no longer a sub-issue of ",
+            ]
+            .iter()
+            .find_map(|prefix| body.strip_prefix(*prefix));
+            let parts = reference
+                .and_then(|reference| reference.split(": ").next())
+                .and_then(|key| key.split_once('-'))
+                .filter(|(key, number)| {
+                    !key.is_empty()
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && !number.is_empty()
+                        && number.bytes().all(|b| b.is_ascii_digit())
+                });
+            let Some((key, number)) = parts else {
+                return Ok(body != "took it out of its parent" || is_admin(ac.me()));
+            };
+            let projects = super::project_keys::workspace_projects(r, str_of(ac.me(), "workspaceId"))?;
+            let matched = super::project_keys::projects_with_key(r, &projects, key)?;
+            match (matched.as_slice(), number.parse::<f64>()) {
+                ([project], Ok(number)) => super::agent_api::names::issue_at(r, str_of(project, "_id"), number)?
+                    .filter(|issue| f64_of(issue, "_creationTime") <= f64_of(entry, "_creationTime")),
+                _ => None,
+            }
+        }
+    };
+    match related {
+        Some(related) => Ok(related.get("workspaceId") == ac.me().get("workspaceId")
+            && ac.can(&Place::of(&related), Feature::Issues, Level::View)?),
+        None => Ok(is_admin(ac.me())),
+    }
+}
+
+// TS: hub/convex/lib/subIssues.ts:110
+pub(crate) fn assert_may_leave_family(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    issue: &Doc,
+) -> AppResult<(Option<Doc>, Vec<Doc>)> {
+    let ac = access(ctx, r, me);
+    let parent = opt_str(issue, "parentId").map(|id| r.get(Table::Issues, id)).transpose()?.flatten();
+    let children = children_of(r, str_of(issue, "_id"))?;
+    for relative in parent.iter().chain(&children) {
+        if relative.get("workspaceId") != issue.get("workspaceId")
+            || !ac.can(&Place::of(relative), Feature::Issues, Level::Edit)?
+        {
+            return Err(AppError::app("not_found", "No such issue"));
+        }
+    }
+    Ok((parent, children))
+}
+
+/// Takes an issue out of its family. TS: hub/convex/lib/subIssues.ts:120
+pub(crate) fn leave_family(ctx: &Ctx, w: &Write, issue: &Doc, me: &Doc, why: &str) -> AppResult<()> {
+    let (parent, children) = assert_may_leave_family(ctx, w, me, issue)?;
     let key = key_of_issue(w, issue)?;
     let issue_id = str_of(issue, "_id");
-    if let Some(parent_id) = opt_str(issue, "parentId") {
-        let parent = w.get(Table::Issues, parent_id)?;
+    let by = str_of(me, "_id");
+    if opt_str(issue, "parentId").is_some() {
         w.patch(Table::Issues, issue_id, fields(json!({ "parentId": null })))?;
         if let Some(parent) = parent {
             let parent_id = str_of(&parent, "_id");
             recount_children(w, Some(parent_id))?;
-            add_activity(w, parent_id, by, "change", &format!("removed sub-issue {key}: {why}"))?;
+            add_activity_by(
+                w,
+                parent_id,
+                By::Relative { author: by, issue: Some(issue_id) },
+                "change",
+                &format!("removed sub-issue {key}: {why}"),
+            )?;
         }
     }
-    let kids = children_of(w, issue_id)?;
-    for c in &kids {
-        let child_id = str_of(c, "_id");
+    for child in &children {
+        let child_id = str_of(child, "_id");
         w.patch(Table::Issues, child_id, fields(json!({ "parentId": null })))?;
-        add_activity(w, child_id, by, "change", &format!("is no longer a sub-issue of {key}: {why}"))?;
+        add_activity_by(
+            w,
+            child_id,
+            By::Relative { author: by, issue: Some(issue_id) },
+            "change",
+            &format!("is no longer a sub-issue of {key}: {why}"),
+        )?;
     }
-    if !kids.is_empty() {
+    if !children.is_empty() {
         w.patch(Table::Issues, issue_id, fields(json!({ "children": null })))?;
     }
     Ok(())
@@ -1117,10 +1248,12 @@ fn parent_for(ctx: &Ctx, r: &Read, me: &Doc, parent_id: &str, child: Option<&Doc
     Ok(parent)
 }
 
-/// Refuses closing a parent whose sub-issues are still open, unless the caller said to close it anyway.
-fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
-    let open: Vec<Doc> =
-        children_of(r, str_of(issue, "_id"))?.into_iter().filter(|c| !is_closed(str_of(c, "status"))).collect();
+/// Requires confirmation to close a parent with visible open children. TS: hub/convex/lib/subIssues.ts:60
+fn assert_may_close(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, key: &str) -> AppResult<()> {
+    let open: Vec<Doc> = visible_children(r, &access(ctx, r, me), issue)?
+        .into_iter()
+        .filter(|c| !is_closed(str_of(c, "status")))
+        .collect();
     if open.is_empty() {
         return Ok(());
     }
@@ -1402,7 +1535,13 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     if let Some(p) = &parent {
         let parent_id = str_of(p, "_id");
         recount_children(w, Some(parent_id))?;
-        add_activity(w, parent_id, str_of(me, "_id"), "change", &format!("added sub-issue {key}"))?;
+        add_activity_by(
+            w,
+            parent_id,
+            By::Relative { author: str_of(me, "_id"), issue: Some(&id) },
+            "change",
+            &format!("added sub-issue {key}"),
+        )?;
     }
     if let Some(m) = &assignee {
         let issue = w.get(Table::Issues, &id)?.expect("the inserted issue exists");
@@ -1615,6 +1754,8 @@ pub(crate) struct UpdateIssueArgs {
     /// arguments never do.
     #[serde(skip)]
     pub(crate) session_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) run_id: Option<String>,
 }
 
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -1692,7 +1833,7 @@ pub(crate) fn update_issue_told(
     // A live claim lets only its holder or a person move the issue. TS: hub/convex/issues.ts:701
     if new_status.is_some() || reassigns {
         if let Some(claim) = issue.get("claim").filter(|c| truthy(Some(*c))) {
-            crate::functions::claims::assert_may_move(w, me, claim, a.session_id.as_deref())?;
+            crate::functions::claims::assert_may_move(w, me, claim, a.run_id.as_deref(), a.session_id.as_deref())?;
         }
     }
     let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title"))
@@ -1735,7 +1876,7 @@ pub(crate) fn update_issue_told(
         && !from_queue
         && !a.close_with_open_children.unwrap_or(false)
     {
-        assert_may_close(w, &issue, &key)?;
+        assert_may_close(ctx, w, me, &issue, &key)?;
     }
 
     let mut patch = Doc::new();
@@ -1833,16 +1974,15 @@ pub(crate) fn update_issue_told(
     let mut new_parent = None;
     let reparents = a.parent_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "parentId"));
     if reparents {
+        // Leaving a parent writes on it too, so it takes edit access there as well (kob-515). TS: issues.ts:781
+        if let Some(old) = &old_parent {
+            need_at(ctx, w, me, old, Level::Edit, "parent issue")?;
+        }
         new_parent = match a.parent_id.as_ref().and_then(|to| to.as_deref()).filter(|id| !id.is_empty()) {
             Some(id) => Some(parent_for(ctx, w, me, id, Some(&issue), project_id)?),
             None => None,
         };
         patch.insert("parentId".into(), new_parent.as_ref().map(|p| json!(str_of(p, "_id"))).unwrap_or(Value::Null));
-        changes.push(match (&new_parent, &old_parent) {
-            (Some(p), _) => format!("made it a sub-issue of {}", key_of_issue(w, p)?),
-            (None, Some(old)) => format!("took it out of {}", key_of_issue(w, old)?),
-            (None, None) => "took it out of its parent".into(),
-        });
     }
     if patch.is_empty() {
         return Ok(());
@@ -1859,11 +1999,19 @@ pub(crate) fn update_issue_told(
         add_activity(w, issue_id, me_id, "change", c)?;
     }
     if reparents {
+        let body = match (&new_parent, &old_parent) {
+            (Some(p), _) => format!("made it a sub-issue of {}", key_of_issue(w, p)?),
+            (None, Some(old)) => format!("took it out of {}", key_of_issue(w, old)?),
+            (None, None) => "took it out of its parent".into(),
+        };
+        let relative = new_parent.as_ref().or(old_parent.as_ref()).map(|p| str_of(p, "_id"));
+        add_activity_by(w, issue_id, By::Relative { author: me_id, issue: relative }, "change", &body)?;
+        let by = || By::Relative { author: me_id, issue: Some(issue_id) };
         if let Some(old) = &old_parent {
-            add_activity(w, str_of(old, "_id"), me_id, "change", &format!("removed sub-issue {key}"))?;
+            add_activity_by(w, str_of(old, "_id"), by(), "change", &format!("removed sub-issue {key}"))?;
         }
         if let Some(p) = &new_parent {
-            add_activity(w, str_of(p, "_id"), me_id, "change", &format!("added sub-issue {key}"))?;
+            add_activity_by(w, str_of(p, "_id"), by(), "change", &format!("added sub-issue {key}"))?;
         }
         recount_children(w, new_parent.as_ref().map(|p| str_of(p, "_id")))?;
     }
@@ -1917,12 +2065,16 @@ struct MoveArgs {
 }
 
 /// A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile.
-fn beside(r: &Read, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
+fn beside(r: &Read, ac: &Access, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
     if id == str_of(issue, "_id") {
         return Err(bad("A card cannot be placed beside itself"));
     }
     match r.get(Table::Issues, id)? {
-        Some(card) if str_of(&card, "projectId") == str_of(issue, "projectId") && str_of(&card, "status") == status => {
+        Some(card)
+            if str_of(&card, "projectId") == str_of(issue, "projectId")
+                && str_of(&card, "status") == status
+                && ac.can(&Place::of(&card), Feature::Issues, Level::View)? =>
+        {
             Ok(card)
         }
         _ => Err(conflict("That card has moved. Refresh the board and try again")),
@@ -1939,20 +2091,38 @@ fn neighbour(r: &Read, issue: &Doc, card: &Doc, down: bool) -> AppResult<Option<
     Ok(walk_for_change(r, &range, order, 1, |c| str_of(c, "_id") != id)?.pop())
 }
 
-/// Renumbers a column in its order, with `issue` put just below `above` (at the top when none), so there is room
-/// again between cards.
+/// Spreads the cards immediately beside a drop until there is room, keeping their relative order.
 fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
     let id = str_of(issue, "_id");
-    let mut order = walk_for_change(w, &column(str_of(issue, "projectId"), status)?, Order::Asc, COLUMN_MAX, |c| {
-        str_of(c, "_id") != id
-    })?;
-    let at = above.and_then(|a| order.iter().position(|c| str_of(c, "_id") == str_of(a, "_id"))).map_or(0, |i| i + 1);
-    order.insert(at, issue.clone());
-    for (i, c) in order.iter().enumerate() {
-        let rank = ((i + 1) * 1024) as f64;
-        if f64_of(c, "rank") != Some(rank) || str_of(c, "_id") == id {
-            w.patch(Table::Issues, str_of(c, "_id"), fields(json!({ "rank": js_number(rank) })))?;
+    let mut pending = id.to_owned();
+    let mut upper = above.map(rank_of);
+    let mut ranks = Vec::new();
+    let mut range = column(str_of(issue, "projectId"), status)?;
+    if let Some(rank) = upper {
+        range = range.gt("rank", js_number(rank));
+    }
+    let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let found = w.walk(&range, Order::Asc, None)?.filter(|card| {
+        if str_of(card, "_id") == id {
+            return false;
         }
+        let lower = rank_of(card);
+        let rank = upper.map_or(lower - 1024.0, |u| (u + lower) / 2.0);
+        if upper.is_none_or(|u| u < rank) && rank < lower {
+            ranks.push((pending.clone(), rank));
+            return true;
+        }
+        ranks.push((std::mem::replace(&mut pending, str_of(card, "_id").to_owned()), lower));
+        upper = Some(lower);
+        false
+    });
+    found.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, 1);
+    if ranks.last().is_none_or(|(id, _)| *id != pending) {
+        let upper = upper.unwrap_or(0.0);
+        ranks.push((pending, upper + 1024.0_f64.max(upper.abs() * f64::EPSILON)));
+    }
+    for (id, rank) in ranks {
+        w.patch(Table::Issues, &id, fields(json!({ "rank": js_number(rank) })))?;
     }
     Ok(())
 }
@@ -1988,9 +2158,34 @@ pub(crate) fn move_issue_for(
     let issue_id = str_of(issue, "_id");
     // TS: hub/convex/issues.ts:1097
     need_at(ctx, w, me, issue, Level::Edit, "issue")?;
-    let above = before.map(|id| beside(w, issue, id, status)).transpose()?;
-    let below = after.map(|id| beside(w, issue, id, status)).transpose()?;
+    let ac = access(ctx, w, me);
+    let above = before.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
+    let below = after.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
     let stays = status == str_of(issue, "status");
+    // TS: hub/convex/issues.ts (moveIssueFor). A hidden card in the gap does not turn a no-op into a write.
+    let at = rank_of(issue);
+    let gap = above.as_ref().map(|card| (rank_of(card), at)).or_else(|| below.as_ref().map(|card| (at, rank_of(card))));
+    if let Some((low, high)) = gap.filter(|(low, high)| stays && low < high) {
+        let range = column(str_of(issue, "projectId"), status)?.gt("rank", js_number(low)).lt("rank", js_number(high));
+        let failed = std::cell::RefCell::new(None);
+        let walk = w.walk(&range, Order::Asc, None)?.take_while(|_| failed.borrow().is_none());
+        let blocker = walk.visible_take(
+            &viewer_for(me),
+            &|_: &Viewer, card: &Doc| {
+                ac.can(&Place::of(card), Feature::Issues, Level::View).unwrap_or_else(|err| {
+                    *failed.borrow_mut() = Some(err);
+                    false
+                })
+            },
+            1,
+        );
+        if let Some(err) = failed.into_inner() {
+            return Err(err);
+        }
+        if blocker.is_empty() {
+            return Ok(());
+        }
+    }
     if !stays {
         update_issue(ctx, w, me, &status_change(issue_id, status, false), false, None)?;
     }
@@ -2005,20 +2200,15 @@ pub(crate) fn move_issue_for(
         (None, Some(below)) => (neighbour(w, issue, &below, false)?, Some(below)),
         (None, None) => return Ok(()),
     };
-    let at = rank_of(issue);
     let fits = |rank: f64| {
         upper.as_ref().is_none_or(|u| rank_of(u) < rank) && lower.as_ref().is_none_or(|l| rank < rank_of(l))
     };
-    // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
-    if stays && fits(at) {
-        return Ok(());
-    }
     let rank = match (&upper, &lower) {
         (Some(u), Some(l)) => (rank_of(u) + rank_of(l)) / 2.0,
         (Some(u), None) => rank_of(u) + 1024.0,
         (None, l) => l.as_ref().map_or(0.0, rank_of) - 1024.0,
     };
-    // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+    // Halving runs out of floating-point room after about 40 drops into one gap. Then nearby ranks are spread out.
     if fits(rank) {
         w.patch(Table::Issues, issue_id, fields(json!({ "rank": js_number(rank) })))?;
     } else {

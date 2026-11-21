@@ -6,7 +6,7 @@
   },
   "sources": {
     "hub/convex/lib/purge.ts": "ea92a430f4cb8e75d4035cbd7c4633a1ecb96cd24f1f129ee82492d6c587756e",
-    "hub/convex/schema.ts": "cc7583157f9d90c48924255f2ab025583fc157651e16e10008030cd3ba06ae9f",
+    "hub/convex/schema.ts": "761bd6a8d3af99987cd684b61b663bf34b10e1cdfbc039a9000e3ac1a198e63d",
     "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
@@ -22,7 +22,7 @@
     "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
-  "digest": "f2be79e6b69e91831fcfab29ed59c3edf592d1a825ba0a1739b37f4614ac000e",
+  "digest": "d3c625d8f918cfa66d3bf84d98c94338b58cb51a5872a2ab0ec238b84770e345",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,
@@ -2979,6 +2979,13 @@
               "type": "string"
             },
             "optional": false
+          },
+          "relatedIssueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
           }
         }
       },
@@ -5191,6 +5198,12 @@
             },
             "optional": true
           },
+          "requeuedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
           "prompt": {
             "fieldType": {
               "type": "string"
@@ -5257,6 +5270,13 @@
             "optional": true
           },
           "threadId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "messages"
+            },
+            "optional": true
+          },
+          "threadQuotaId": {
             "fieldType": {
               "type": "id",
               "tableName": "messages"
