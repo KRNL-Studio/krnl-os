@@ -227,6 +227,10 @@ pub fn upload_url(app: &App, grant: &UploadGrant) -> String {
 }
 
 // TS: hub/server/files.ts:28 publicOrigin. The native storage routes are loopback only.
+pub(crate) fn file_origin(app: &App) -> url::Url {
+    url::Url::parse(&public_origin(app)).expect("the configured loopback origin has a valid port")
+}
+
 pub(crate) fn public_origin(app: &App) -> String {
     format!("http://127.0.0.1:{}", app.port.get().copied().unwrap_or(0))
 }
@@ -262,6 +266,14 @@ pub fn storage_generate_upload_url() -> Result<String> {
 
 pub(crate) fn ambiguous_claims(row: &Doc) -> bool {
     row.get("ambiguousClaims").and_then(Value::as_bool) == Some(true)
+}
+
+// TS: hub/server/engine/runtime.ts:1637 blockAmbiguousFile.
+pub(crate) fn block_ambiguous_file(w: &Write, storage_id: &str) -> Result<()> {
+    if w.get(Table::Storage, storage_id)?.is_some_and(|row| !ambiguous_claims(&row)) {
+        w.patch(Table::Storage, storage_id, Doc::from_iter([("ambiguousClaims".into(), Value::Bool(true))]))?;
+    }
+    Ok(())
 }
 
 // TS: hub/server/engine/runtime.ts:1508

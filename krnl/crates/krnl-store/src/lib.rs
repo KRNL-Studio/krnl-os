@@ -37,7 +37,6 @@ use rusqlite::{Connection, OptionalExtension};
 pub use docs::{Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
-pub use revision_files::unescape_reference_text;
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};

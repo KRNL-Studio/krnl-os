@@ -1703,14 +1703,3 @@ async function retryDeletionJob(id: string, job: { component?: string; name: str
   ));
   return true;
 }
-
-/** Detach has already checked the page. Only another surviving page in its workspace can retain the file. */
-export async function revisionFileUsedElsewhere(workspaceId: string, docId: string, storageId: string): Promise<boolean> {
-  const [row] = await dbOf(current()).unsafe(
-    `select exists(select 1 from ${D()} r join ${D()} p on p.id = r.doc->>'docId'
-      where r.tbl = 'docRevisions' and ${engineSchema()}.revision_file_refs(r.doc) @> array[$1::text]
-      and p.tbl = 'docs' and p.id <> $2 and p.doc->>'workspaceId' = $3) as used`,
-    [`${workspaceId}:${storageId}`, docId, workspaceId],
-  );
-  return row.used === true;
-}

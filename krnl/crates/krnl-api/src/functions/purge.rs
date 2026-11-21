@@ -877,13 +877,11 @@ fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
 
 /// TS: lib/purge.ts:620 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
-    // TS: hub/convex/lib/purge.ts removeRow. Keep ambiguous claims blocked across batches.
+    // TS: hub/convex/lib/purge.ts:623 removeRow. Keep ambiguous claims blocked across batches.
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
-            if claims_of(w, id)?.count > 1
-                && w.get(Table::Storage, id)?.is_some_and(|row| !storage::ambiguous_claims(&row))
-            {
-                w.patch(Table::Storage, id, fields(json!({ "ambiguousClaims": true })))?;
+            if claims_of(w, id)?.count > 1 {
+                storage::block_ambiguous_file(w, id)?;
             }
         }
     }
@@ -1249,7 +1247,7 @@ fn drop_kept_under(
 }
 
 /// Sweep files recorded against the workspace. Move surviving claims' storage accounting out of the
-/// workspace so the next batch advances past them. TS: lib/purge.ts:633 dropUnclaimedFiles
+/// workspace so the next batch advances past them. TS: lib/purge.ts:641 dropUnclaimedFiles
 fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
     let files = storage::stored_files_in(w, workspace_id, room as f64)?;
     for file in &files {
@@ -1315,8 +1313,15 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
 /// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
 /// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
-/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:656 pass
-fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64, row_place: Option<&Doc>) -> AppResult<bool> {
+/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:664 pass
+fn pass(
+    w: &Write,
+    root: &Root,
+    counts: &mut Counts,
+    batch: i64,
+    row_place: Option<&Doc>,
+    origin: Option<&url::Url>,
+) -> AppResult<bool> {
     let mut batch = batch;
     let root_table = root.kind.table();
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: w.get(root_table, &root.id)?, edge: 0 }];
@@ -1420,6 +1425,7 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64, row_place: Opti
                             row,
                             |table, id| stack.iter().any(|f| f.table == table && f.id == id),
                             scope,
+                            origin,
                         )?
                     {
                         batch -= 1;
@@ -1790,7 +1796,7 @@ fn number(d: &Doc, field: &str) -> f64 {
 /// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
-/// kind and id, who asked, and how much went. TS: lib/purge.ts:875 purge
+/// kind and id, who asked, and how much went. TS: lib/purge.ts:894 purge
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
     purge_within(w, root, options, None)
 }
@@ -1798,15 +1804,16 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
 /// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
 /// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
 pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
-    purge_with_row_place(w, root, options, budget, None)
+    purge_from(w, root, options, budget, None, None)
 }
 
-pub(crate) fn purge_with_row_place(
+pub(crate) fn purge_from(
     w: &Write,
     root: &Root,
     options: Options,
     budget: Option<&mut i64>,
     row_place: Option<Doc>,
+    origin: Option<&url::Url>,
 ) -> AppResult<Progress> {
     let mut found = match &options.deletion_id {
         Some(id) => w.get(Table::Deletions, id)?,
@@ -1817,7 +1824,8 @@ pub(crate) fn purge_with_row_place(
         return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
     }
     if found.is_none() && root.kind == RootKind::Row {
-        let range = Index::get(Table::Deletions, "by_kind_and_rootId")?.eq("kind", "row").eq("rootId", root.id.as_str());
+        let range =
+            Index::get(Table::Deletions, "by_kind_and_rootId")?.eq("kind", "row").eq("rootId", root.id.as_str());
         let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
         found = w
             .walk(&range, Order::Desc, None)?
@@ -1871,6 +1879,7 @@ pub(crate) fn purge_with_row_place(
         &mut removed,
         budget.as_deref().copied().unwrap_or(PURGE_BATCH),
         log.get("rowPlace").and_then(Value::as_object),
+        origin,
     )?;
     if let Some(left) = budget {
         *left -= removed.rows + removed.files;

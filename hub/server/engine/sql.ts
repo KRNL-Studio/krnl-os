@@ -156,25 +156,8 @@ export function ddlStatements(schema = 'atlas'): string[] {
       for each row when (old.tbl = '_storage') execute function ${schema}.release_ceiling_bytes();`,
     `create or replace trigger storage_ceiling_upload_expired after delete on ${schema}.file_uploads
       for each row when (old.storage_id is null) execute function ${schema}.release_ceiling_bytes();`,
-    // The workspace is part of each indexed token. Keep the ASCII escapes and prefix matches
-    // accepted by filesAccess.shows. A Convex ID has between 31 and 37 characters.
-    `create or replace function ${schema}.revision_file_refs(doc jsonb) returns text[]
-       language sql immutable strict parallel safe as $revision_files$
-       with decoded as (
-         select string_agg(case when part[1] ~ '^%[0-7][0-9A-Fa-f]$'
-           then chr(greatest(1, get_byte(decode(substr(part[1], 2), 'hex'), 0)))
-           else part[1] end, '' order by n) as body
-         from regexp_matches(coalesce(doc->>'markdown', '') || coalesce((doc->'blocks')::text, ''),
-           '(%[0-7][0-9A-Fa-f]|[^%]+|%)', 'g') with ordinality as piece(part, n)
-       ), refs as (
-         select substring(tail from '^[A-Za-z0-9_-]{1,37}') as id
-         from decoded, regexp_split_to_table(body, 'atlas://file/|storageId=') with ordinality as ref(tail, n)
-         where n > 1
-       )
-       select coalesce(array_agg(distinct (doc->>'workspaceId') || ':' || left(id, len)), array[]::text[])
-       from refs, generate_series(31, length(id)) as len
-       $revision_files$;`,
-    `create index if not exists doc_revisions_file_refs on ${DOCS} using gin (${schema}.revision_file_refs(doc)) where tbl = 'docRevisions';`,
+    `drop index if exists ${schema}.doc_revisions_file_refs;`,
+    `drop function if exists ${schema}.revision_file_refs(jsonb);`,
     // The scheduler (runtime.ts): due jobs, expired leases, and finished jobs to purge, each
     // without scanning every job.
     `create index if not exists scheduled_due on ${DOCS} (((doc->>'scheduledTime')::float8)) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending';`,

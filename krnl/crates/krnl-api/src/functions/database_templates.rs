@@ -22,7 +22,7 @@ use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{in_workspace, require_member, viewer_for, Level};
 use crate::rpc::{Ctx, Reply};
-use crate::storage::{copy_stored_file, public_origin, Limits};
+use crate::storage::{copy_stored_file, file_origin, Limits};
 
 pub const FUNCTIONS: Functions = &[
     ("databaseTemplates:list", Run::Query(list)),
@@ -230,7 +230,7 @@ fn copy_body(
         copied.insert(old.to_owned(), storage_id);
     }
     // Signed download URLs are replaced by durable references to the copy.
-    let origin = url::Url::parse(&public_origin(ctx.app)).map_err(anyhow::Error::from)?;
+    let origin = file_origin(ctx.app);
     rewrite_file_references(&mut content, &origin, &|id| copied.get(id).map(|copy| format!("atlas://file/{copy}")));
     Ok((content.to_string(), copied))
 }

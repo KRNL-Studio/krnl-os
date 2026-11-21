@@ -167,6 +167,7 @@ fn dynamic_tokens_resolve_at_creation_time() {
 #[test]
 fn template_attachments_are_privately_copied_and_survive_template_removal() {
     let d = fixture("template-files");
+    d.w.app.port.set(32123).unwrap();
     let id = d.save("With image", json!({}));
     let source = d.templates()[0]["pageId"].clone();
     let storage_id =
@@ -199,6 +200,7 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
         json!([
             {"type":"image","props":{"url":format!("atlas://file/{storage_id}")}},
             {"type":"image","props":{"url":format!("{origin}/api/storage/template-image?storageId={storage_id}")}},
+            {"type":"image","props":{"url":format!("http://localhost:32123/api/storage/template-image?storageId={storage_id}")}},
             {"type":"image","props":{"url":format!("/api/storage/template-image?storageId={escaped}")}},
             {"type":"image","props":{"url":external}}
         ]),
@@ -236,7 +238,7 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert_eq!(history["page"][0]["kind"], "created");
     let markdown = d.markdown(&row["pageId"]);
     let copied = str_of(&attachment, "storageId");
-    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 3);
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 4);
     assert!(markdown.contains(&external));
     // TS: databaseTemplates.test.ts:212. Duplicating a row uses its page and values, even with a default template.
     d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"text":"Default note"}}));
@@ -250,7 +252,7 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert!(row_copy["values"].get("text").is_none());
     let duplicated_page = d.markdown(&row_copy["pageId"]);
     let copied_id = copy_files[0]["storageId"].as_str().unwrap();
-    assert_eq!(duplicated_page.matches(&format!("atlas://file/{copied_id}")).count(), 3);
+    assert_eq!(duplicated_page.matches(&format!("atlas://file/{copied_id}")).count(), 4);
     assert!(duplicated_page.contains(&external));
     d.call("databaseTemplates:remove", json!({"templateId":id}));
     assert!(!d.w.ok(&d.w.owner, "docs:get", json!({"docId":row["pageId"]})).is_null());

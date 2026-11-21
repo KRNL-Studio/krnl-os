@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{unescape_reference_text, Doc, Index, Order, Read, Write};
+use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
@@ -435,148 +435,131 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// Whether a page's saved content points at a file: an image, file block or link to it.
-/// TS: hub/convex/filesAccess.ts:158 contentUses
-fn content_uses(doc: &Doc, storage_id: &str) -> bool {
-    shows(doc.get("markdown"), doc.get("blocks"), storage_id)
-}
-
-/// `markdown + JSON.stringify(blocks)` holds a link to the file. The text is only searched for a
-/// link, which no key order or JSON escaping changes; a %XX escape is read as its character.
-/// TS: hub/convex/filesAccess.ts:162 shows
-fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> bool {
-    let mut text = match markdown {
-        Some(Value::String(s)) => s.clone(),
-        // `doc.markdown + ...` with no markdown starts "undefined"; a revision's `?? ''` starts empty.
-        _ => String::new(),
-    };
-    if truthy(blocks) {
-        text.push_str(&blocks.map(Value::to_string).unwrap_or_default());
+/// TS: hub/convex/filesAccess.ts:164-176 contentUses and shows
+fn content_uses(doc: &Doc, storage_id: &str, origin: Option<&Url>) -> AppResult<bool> {
+    let mut matches = |id: String| id == storage_id;
+    if doc.get("blocks").is_some_and(|blocks| visit_file_references(blocks, origin, &mut matches)) {
+        return Ok(true);
     }
-    let text = unescape_reference_text(&text);
-    text.contains(&format!("atlas://file/{storage_id}")) || text.contains(&format!("storageId={storage_id}"))
+    // Plain text without URL markers, escapes or URL whitespace cannot carry a file destination.
+    if let Some(markdown) = doc.get("markdown").and_then(Value::as_str).filter(|m| {
+        m.contains("atlas://file/")
+            || m.contains("storageId")
+            || m.bytes().any(|b| matches!(b, b'%' | b'&' | b'\\' | b'\t' | b'\r' | b'\n'))
+    }) {
+        let blocks = krnl_docs::blocknote::markdown_to_blocks(markdown)?;
+        return Ok(blocks.iter().any(|b| visit_file_references(b, origin, &mut matches)));
+    }
+    Ok(false)
 }
 
-/// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
-/// TS: hub/convex/filesAccess.ts:175
-const REVISIONS_CHECKED: u32 = 2000;
-
-/// Whether a kept revision of the page shows the file, so restoring or reading it still needs it.
-/// TS: hub/convex/filesAccess.ts:180 revisionUses
-fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
-    let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
-    let read = Cell::new(0);
-    // The first revision that shows the file, or the one at the cap: either keeps it.
-    let keeps = |_: &Viewer, rev: &Doc| {
-        shows(rev.get("markdown"), rev.get("blocks"), storage_id) || {
-            read.set(read.get() + 1);
-            read.get() >= REVISIONS_CHECKED
-        }
-    };
-    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty())
-}
-
-/// Past this many other pages read, a file is kept rather than risk one not
-/// read. TS: hub/convex/filesAccess.ts:177
-const OTHER_PAGES_CHECKED: u32 = 2000;
-
-/// Whether another page in the workspace, a kept revision of one, or typing on one not yet
-/// recorded, shows the file. Such a page reads it through this page's claim, so the claim and the
-/// bytes must stay (KOB-406).
-/// TS: hub/convex/filesAccess.ts:194 elsewhereUses
-fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
-    let read = Cell::new(0);
-    // At the page cap the file is kept.
-    let at_cap = || {
-        read.set(read.get() + 1);
-        read.get() >= OTHER_PAGES_CHECKED
-    };
-    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    let unsettled = |doc_id: &str| -> AppResult<bool> {
-        // Typing there not yet in its row may show the file: keep it rather than read the steps.
-        let typing = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
-        Ok(!take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty())
-    };
+/// TS: hub/convex/filesAccess.ts:183,197,340 revisionUses, elsewhereUses and retainPageFile.
+fn first_using_file(r: &Read, range: &IndexRange, uses: impl Fn(&Doc) -> AppResult<bool>) -> AppResult<Option<Doc>> {
     let failed = RefCell::new(None);
-    let keeps = |_: &Viewer, other: &Doc| {
-        if other.get("_id") == doc.get("_id") {
-            return false;
-        }
-        if content_uses(other, storage_id) || at_cap() {
-            return true;
-        }
-        unsettled(str_of(other, "_id")).unwrap_or_else(|e| {
-            // Stop at once: the error is the answer.
+    let keeps = |_: &Viewer, doc: &Doc| {
+        uses(doc).unwrap_or_else(|e| {
             *failed.borrow_mut() = Some(e);
             true
         })
     };
-    let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", str_of(doc, "workspaceId"));
-    let found = !r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty();
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let first = r.walk(range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).into_iter().next();
     match failed.into_inner() {
         Some(e) => Err(e),
-        None if found => Ok(true),
-        // TS: hub/server/engine/runtime.ts revisionFileUsedElsewhere.
-        None => Ok(r
-            .conn()
-            .query_row(
-                "select exists(select 1 from docRevisionFiles f join docs p on p.id = f.docId
-             where f.workspaceId = ?1 and f.storageId = ?2 and f.docId <> ?3
-             and p.doc ->> '$.workspaceId' = ?1)",
-                krnl_store::rusqlite::params![str_of(doc, "workspaceId"), storage_id, str_of(doc, "_id")],
-                |row| row.get(0),
-            )
-            .map_err(anyhow::Error::from)?),
+        None => Ok(first.map(Visible::into_inner)),
     }
 }
 
-/// TS: hub/convex/filesAccess.ts:212 fileIdsIn
-fn file_ids_in(blocks: &[Value], origin: &Url) -> BTreeSet<String> {
-    fn visit(node: &Value, origin: &Url, ids: &mut BTreeSet<String>) {
-        match node {
-            Value::Array(items) => items.iter().for_each(|item| visit(item, origin, ids)),
-            Value::Object(row) => {
-                for (key, child) in row {
-                    if let Some(url) = child.as_str().filter(|_| matches!(key.as_str(), "url" | "href")) {
-                        if let Some(id) = file_reference(url, origin) {
-                            ids.insert(id);
-                        }
-                    } else {
-                        visit(child, origin, ids);
-                    }
-                }
-            }
-            _ => {}
+/// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
+const REVISIONS_CHECKED: usize = 2000;
+const OTHER_PAGES_CHECKED: usize = 2000;
+
+/// TS: hub/convex/filesAccess.ts:183 revisionUses
+fn revision_uses(r: &Read, doc: &Doc, storage_id: &str, origin: Option<&Url>, cap: Option<usize>) -> AppResult<bool> {
+    let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", str_of(doc, "_id"));
+    let read = Cell::new(0);
+    Ok(first_using_file(r, &range, |rev| {
+        if (cap.is_some() || rev.get("workspaceId") == doc.get("workspaceId")) && content_uses(rev, storage_id, origin)?
+        {
+            return Ok(true);
         }
+        read.set(read.get() + 1);
+        Ok(cap.is_some_and(|cap| read.get() >= cap))
+    })?
+    .is_some())
+}
+
+/// TS: hub/convex/filesAccess.ts:197 elsewhereUses
+fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str, origin: &Url) -> AppResult<bool> {
+    let read = Cell::new(0);
+    let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", str_of(doc, "workspaceId"));
+    Ok(first_using_file(r, &range, |other| {
+        if other.get("_id") == doc.get("_id") {
+            return Ok(false);
+        }
+        if existing_page_use(r, other, storage_id, Some(origin))? {
+            return Ok(true);
+        }
+        read.set(read.get() + 1);
+        Ok(read.get() >= OTHER_PAGES_CHECKED)
+    })?
+    .is_some())
+}
+
+/// TS: hub/convex/filesAccess.ts:285 visitFileReferences. The visitor can stop at its first match.
+fn visit_file_references(node: &Value, origin: Option<&Url>, visit: &mut impl FnMut(String) -> bool) -> bool {
+    match node {
+        Value::Array(items) => items.iter().any(|item| visit_file_references(item, origin, visit)),
+        Value::Object(row) => row.iter().any(|(key, child)| {
+            if let Some(url) = child.as_str().filter(|_| matches!(key.as_str(), "url" | "href")) {
+                file_reference(url, origin).is_some_and(&mut *visit)
+            } else {
+                visit_file_references(child, origin, visit)
+            }
+        }),
+        _ => false,
     }
+}
+
+/// TS: hub/convex/filesAccess.ts:208 fileIdsIn
+fn file_ids_in(blocks: &[Value], origin: &Url) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     for block in blocks {
-        visit(block, origin, &mut ids);
+        visit_file_references(block, Some(origin), &mut |id| {
+            ids.insert(id);
+            false
+        });
     }
     ids
 }
 
-/// TS: hub/convex/filesAccess.ts:274 fileReference
-fn file_reference(url: &str, origin: &Url) -> Option<String> {
+/// TS: hub/convex/filesAccess.ts:270 fileReference
+fn file_reference(url: &str, origin: Option<&Url>) -> Option<String> {
     let is_id = |id: &str| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
     if let Some(id) = url.strip_prefix("atlas://file/").filter(|id| is_id(id)) {
         return Some(id.to_owned());
     }
+    let origin = origin?;
     let parsed = origin.join(url).ok()?;
-    if parsed.origin() != origin.origin() || !parsed.path().starts_with("/api/storage/") {
+    // Both hostnames are accepted by the native loopback server on its bound port.
+    if !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
+        || parsed.scheme() != origin.scheme()
+        || parsed.port_or_known_default() != origin.port_or_known_default()
+        || !parsed.path().starts_with("/api/storage/")
+    {
         return None;
     }
     parsed.query_pairs().find(|(key, _)| key == "storageId").and_then(|(_, id)| is_id(&id).then(|| id.into_owned()))
 }
 
-/// TS: hub/convex/filesAccess.ts:289 visitFileReferences
+/// TS: hub/convex/filesAccess.ts:285 visitFileReferences
 pub(crate) fn rewrite_file_references(node: &mut Value, origin: &Url, replace: &impl Fn(&str) -> Option<String>) {
     match node {
         Value::Array(items) => items.iter_mut().for_each(|item| rewrite_file_references(item, origin, replace)),
         Value::Object(row) => {
             for (key, child) in row {
                 if let Some(url) = child.as_str().filter(|_| matches!(key.as_str(), "url" | "href")) {
-                    if let Some(copy) = file_reference(url, origin).as_deref().and_then(replace) {
+                    if let Some(copy) = file_reference(url, Some(origin)).as_deref().and_then(replace) {
                         *child = Value::String(copy);
                     }
                 } else {
@@ -599,7 +582,7 @@ pub(crate) fn check_file_links(
     blocks: &[Value],
     previous: &[Value],
 ) -> AppResult<()> {
-    let origin = Url::parse(&storage::public_origin(ctx.app)).map_err(anyhow::Error::from)?;
+    let origin = storage::file_origin(ctx.app);
     let old = file_ids_in(previous, &origin);
     for id in file_ids_in(blocks, &origin) {
         // An id of another table names no file (`normalizeId`).
@@ -633,24 +616,29 @@ pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_
         Some(_) => w.get(Table::Docs, str_of(&doc, "_id"))?.unwrap_or(doc),
         None => doc,
     };
-    let range = Index::get(Table::DocMedia, "by_storageId")?.eq("storageId", storage_id);
-    let claims = take_rows(w.walk(&range, Order::Asc, None)?, 2);
-    let claim = claims.iter().find(|c| c.get("docId") == doc.get("_id"));
+    let claims = claims_of(w, storage_id)?;
+    let claim = claims.doc_media.iter().find(|c| c.get("docId") == doc.get("_id"));
     let Some(claim) = claim.filter(|c| !truthy(c.get("removedAt"))) else {
         return Err(fail("not_found", "That file is not attached to this page"));
     };
-    if content_uses(&doc, storage_id) {
+    let origin = storage::file_origin(ctx.app);
+    if content_uses(&doc, storage_id, Some(&origin))? {
         return Err(fail("conflict", "The page still shows this file. Remove it from the page first."));
     }
     let touched = || fields(json!({ "updatedAt": js_number(now_ms()), "updatedBy": me["_id"] }));
-    if revision_uses(w, str_of(&doc, "_id"), storage_id)? || elsewhere_uses(w, &doc, storage_id)? {
+    if revision_uses(w, &doc, storage_id, Some(&origin), Some(REVISIONS_CHECKED))?
+        || elsewhere_uses(w, &doc, storage_id, &origin)?
+    {
         w.patch(Table::DocMedia, str_of(claim, "_id"), fields(json!({ "removedAt": js_number(now_ms()) })))?;
         w.patch(Table::Docs, str_of(&doc, "_id"), touched())?;
         return Ok(Value::Null);
     }
+    if claims.count > 1 {
+        storage::block_ambiguous_file(w, storage_id)?;
+    }
     w.delete(Table::DocMedia, str_of(claim, "_id"))?;
     // The claim was the only way to read the file, so its bytes go too.
-    if claims.len() == 1 && w.get(Table::Storage, storage_id)?.is_some() {
+    if claims.count == 1 && w.get(Table::Storage, storage_id)?.is_some() {
         storage::delete(w, storage_id)?;
     }
     w.patch(Table::Docs, str_of(&doc, "_id"), touched())?;
@@ -690,7 +678,7 @@ fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(attach_file(ctx, w, &me, &doc_id, &storage_id, &name)?.into_inner())
 }
 
-/// TS: hub/convex/filesAccess.ts rebaseRetainedFiles
+/// TS: hub/convex/filesAccess.ts:309 rebaseRetainedFiles
 pub(crate) fn rebase_retained_files(w: &Write, folder: &Doc, all: &Folders) -> AppResult<()> {
     let folder_id = str_of(folder, "_id");
     let restriction = folder.get("restrictedTo").and_then(Value::as_array);
@@ -757,7 +745,7 @@ pub(crate) fn rebase_retained_files(w: &Write, folder: &Doc, all: &Folders) -> A
     Ok(())
 }
 
-/// TS: hub/convex/filesAccess.ts:309 claimPlace
+/// TS: hub/convex/filesAccess.ts:327 claimPlace
 fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
     if claim.get("workspaceId") != doc.get("workspaceId") {
         return Ok(None);
@@ -773,12 +761,13 @@ fn claim_place(r: &Read, claim: &Doc, doc: &Doc) -> AppResult<Option<Place>> {
 }
 
 /// Move the sole claim to a page that already refers to it, keeping its original access scope.
-/// TS: hub/convex/filesAccess.ts:321 retainPageFile
+/// TS: hub/convex/filesAccess.ts:340 retainPageFile
 pub(crate) fn retain_page_file(
     w: &Write,
     claim: &Doc,
     purging: impl Fn(Table, &str) -> bool,
     row_place: Option<&Doc>,
+    origin: Option<&Url>,
 ) -> AppResult<bool> {
     let workspace_id = str_of(claim, "workspaceId");
     let doc_id = str_of(claim, "docId");
@@ -818,28 +807,21 @@ pub(crate) fn retain_page_file(
         }
     }
     let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id);
-    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    let failed = RefCell::new(None);
-    let uses = |_: &Viewer, other: &Doc| {
+    let Some(other) = first_using_file(w, &range, |other| {
         let other_id = str_of(other, "_id");
         if other_id == doc_id || purging(Table::Docs, other_id) {
-            return false;
+            return Ok(false);
         }
-        existing_page_use(w, other, storage_id).unwrap_or_else(|e| {
-            *failed.borrow_mut() = Some(e);
-            true
-        })
+        existing_page_use(w, other, storage_id, origin)
+    })?
+    else {
+        return Ok(false);
     };
-    let found = w.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1);
-    if let Some(e) = failed.into_inner() {
-        return Err(e);
-    }
-    let Some(other) = found.first() else { return Ok(false) };
     w.patch(
         Table::DocMedia,
         str_of(claim, "_id"),
         fields(json!({
-            "docId": str_of(other.get(), "_id"),
+            "docId": str_of(&other, "_id"),
             "removedAt": claim.get("removedAt").filter(|at| !at.is_null()).cloned().unwrap_or_else(|| js_number(now_ms())),
             "retainedPlace": retained_place,
         })),
@@ -847,27 +829,24 @@ pub(crate) fn retain_page_file(
     Ok(true)
 }
 
-/// TS: hub/convex/filesAccess.ts:337 existingPageUse
-fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
-    if content_uses(doc, storage_id) {
+/// TS: hub/convex/filesAccess.ts:356 existingPageUse
+fn existing_page_use(r: &Read, doc: &Doc, storage_id: &str, origin: Option<&Url>) -> AppResult<bool> {
+    if content_uses(doc, storage_id, origin)? {
         return Ok(true);
     }
     let doc_id = str_of(doc, "_id");
     let typing = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
     if !take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty() {
         let live = super::prosemirror::live_document(r, doc_id)?;
-        let blocks = Value::Array(krnl_docs::document::document_blocks(&live.doc)?);
-        if shows(None, Some(&blocks), storage_id) {
+        let blocks = krnl_docs::document::document_blocks(&live.doc)?;
+        if blocks.iter().any(|block| visit_file_references(block, origin, &mut |id| id == storage_id)) {
             return Ok(true);
         }
     }
-    let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
-    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    let uses = |_: &Viewer, rev: &Doc| shows(rev.get("markdown"), rev.get("blocks"), storage_id);
-    Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &uses, 1).is_empty())
+    revision_uses(r, doc, storage_id, origin, None)
 }
 
-/// TS: hub/convex/filesAccess.ts:351 claimedFileWorkspace
+/// TS: hub/convex/filesAccess.ts:370 claimedFileWorkspace
 pub(crate) fn claimed_file_workspace(r: &Read, storage_id: &str) -> AppResult<Option<String>> {
     let claims = claims_of(r, storage_id)?;
     if claims.count != 1 {

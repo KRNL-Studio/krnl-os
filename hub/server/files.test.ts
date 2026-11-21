@@ -318,7 +318,13 @@ test('detach first records typing not yet in the page row (KOB-406)', async () =
 test('a file stays while typing on another page is not yet recorded (KOB-406)', async () => {
   const { file } = await uploaded();
   // The other page took the file in by typing while no page held it; its row has not settled yet.
-  await edit(owner, ctx => ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 }));
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, otherDocId, ownerId, showing(file.storageId), 'legacy content', 'restore');
+    await ctx.db.patch('docs', otherDocId, { markdown: '', blocks: [] });
+    for await (const revision of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', otherDocId)))
+      await ctx.db.delete('docRevisions', revision._id);
+    await ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 });
+  });
   expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
   expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
   expect((await download(file.url)).status).toBe(200);
@@ -669,4 +675,47 @@ test('workspace purge preserves an archived board’s independent claim but only
   });
   const kept = await read();
   expect((await download(kept.url)).status).toBe(200);
+});
+
+test.each(['detach', 'purge'])('%s ignores external and literal file-like references', async action => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const external = `https://example.com/api/storage/image?storageId=${id}`;
+  await edit(owner, async ctx => {
+    await ctx.db.patch('docs', otherDocId, { markdown: `![external](${external})\n\n\`atlas://file/${id}\`` });
+    await ctx.db.insert('docRevisions', {
+      docId: otherDocId, workspaceId: ws, revision: 1, createdBy: ownerId, createdAt: Date.now(), kind: 'edit',
+      blocks: [{ type: 'image', props: { url: external } }],
+    });
+  });
+  if (action === 'purge') await edit(owner, ctx => purge(ctx, { kind: 'doc', id: docId }));
+  else await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id });
+  expect(await query(owner, 'filesAccess:read', { storageId: id })).toBeNull();
+  expect((await download(file.url)).status).toBe(403);
+});
+
+test('purge keeps a real URL in pending blocks after URL whitespace normalisation', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const url = `https://atlas.test/api/storage/image?storageId=${id.slice(0, 2)}\t${id.slice(2)}`;
+  const content = JSON.stringify(blocksNode([{ type: 'image', props: { url } }]).toJSON());
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, otherDocId, ownerId, content, 'legacy content', 'restore');
+    await ctx.db.patch('docs', otherDocId, { markdown: '', blocks: [] });
+    for await (const revision of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', otherDocId)))
+      await ctx.db.delete('docRevisions', revision._id);
+    await ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 });
+    await purge(ctx, { kind: 'doc', id: docId });
+  });
+  expect(await query(owner, 'filesAccess:read', { storageId: id })).toMatchObject({ storageId: id });
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('a legacy Markdown reference link keeps a file after detachment', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const escapedId = `&#${id.charCodeAt(0)};${id.slice(1)}`;
+  await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `[Open the file][download]\n\n[download]: atlas://file/${escapedId}` }));
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id });
+  expect((await download(file.url)).status).toBe(200);
 });

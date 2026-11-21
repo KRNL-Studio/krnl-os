@@ -212,7 +212,7 @@ impl Cursor {
         Some(Cursor { keys })
     }
 
-    /// TS: hub/server/engine/sql.ts:226 compare. Index fields are sent as JSONB, creation time
+    /// TS: hub/server/engine/sql.ts:207 compare. Index fields are sent as JSONB, creation time
     /// as float8 and id as text. Only JSONB comparisons read nested keys and values.
     pub fn refuse_nul(&self, index: &Index) -> Result<()> {
         let fields = index.fields.len();

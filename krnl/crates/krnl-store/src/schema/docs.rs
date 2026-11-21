@@ -89,6 +89,10 @@ pub(super) static SCHEMA: Schema = Schema {
                     from json_each(krnl_revision_file_ids(new.doc))
                     where new.doc ->> '$.workspaceId' is not null and new.doc ->> '$.docId' is not null;
             end;",
+    },
+    Migration {
+        name: "docs/004-retire-revision-file-text-index",
+        sql: "drop trigger docRevisionFiles_insert; drop trigger docRevisionFiles_update; drop table docRevisionFiles;",
     }],
     indexes: &[
         Index::new(Table::Docs, "by_workspaceId", &["workspaceId"]),

@@ -22,9 +22,7 @@ use super::databases::{update_for, RowEdit};
 use super::issues::leave_family;
 use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::many::{each_once, MANY_MAX};
-use super::purge::{
-    census, purge_with_row_place, purge_within, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH,
-};
+use super::purge::{census, purge_from, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
 use super::what_changed::links_of;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
@@ -520,6 +518,7 @@ fn delete_allowed(
     budget: Option<&mut i64>,
 ) -> AppResult<bool> {
     let by = || Options { by: Some(id_of(me).to_owned()), deletion_id: None };
+    let origin = crate::storage::file_origin(ctx.app);
     if let Target::Project(project_id) = t {
         // A project can take more than one call to go. Until it has, it is closed to everyone (access) and
         // nothing restores it or moves into it. Asked again after a batch failed, it carries on from its log.
@@ -542,7 +541,7 @@ fn delete_allowed(
             None => None,
         };
         let deletion_id = log.filter(|l| !truthy(l.get("finishedAt"))).map(|l| id_of(&l).to_owned());
-        let progress = purge_within(w, &t.root(), Options { deletion_id, ..by() }, budget)?;
+        let progress = purge_from(w, &t.root(), Options { deletion_id, ..by() }, budget, None, Some(&origin))?;
         if !progress.done {
             let deleting_at = project.get("deletingAt").filter(|v| !v.is_null()).cloned();
             w.patch(
@@ -563,7 +562,7 @@ fn delete_allowed(
     if let Target::Row(_) = t {
         return delete_row(ctx, w, me, &item.row, budget);
     }
-    Ok(purge_within(w, &t.root(), by(), budget)?.done)
+    Ok(purge_from(w, &t.root(), by(), budget, None, Some(&origin))?.done)
 }
 
 /// A row goes with its sub-items. Each is archived first, as Archive does it, so other rows' relations to it
@@ -606,11 +605,12 @@ fn delete_row(ctx: &Ctx, w: &Write, me: &Doc, row: &Doc, mut budget: Option<&mut
             update_for(ctx, w, me, &database, id, &json!({}), &batch_id, archive)?;
         }
     }
+    let origin = crate::storage::file_origin(ctx.app);
     let mut done = true;
     for id in ids {
         let root = Root { kind: RootKind::Row, id: id.to_owned() };
         let by = Options { by: Some(id_of(me).to_owned()), deletion_id: None };
-        done = purge_with_row_place(w, &root, by, budget.as_deref_mut(), places.remove(id))?.done && done;
+        done = purge_from(w, &root, by, budget.as_deref_mut(), places.remove(id), Some(&origin))?.done && done;
     }
     Ok(done)
 }

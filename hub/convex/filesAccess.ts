@@ -11,7 +11,8 @@ import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
 import { publicOrigin } from '../server/files';
-import { revisionFileUsedElsewhere } from '../server/engine/runtime';
+import { markdownToBlocks } from './lib/blocknote';
+import { blockAmbiguousFile } from '../server/engine/runtime';
 
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
@@ -166,16 +167,13 @@ function contentUses(doc: Doc<'docs'>, storageId: Id<'_storage'>) {
 }
 
 function shows(markdown: string, blocks: unknown[] | undefined, storageId: Id<'_storage'>) {
-  const text = unescaped(markdown + (blocks ? JSON.stringify(blocks) : ''));
-  return text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`);
-}
-
-/**
- * Text with each %XX escape of an ASCII character read as that character, as a browser reads a link's
- * query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
- */
-function unescaped(text: string) {
-  return text.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  let found = false;
+  const check = (id: string) => { found ||= id === storageId; };
+  visitFileReferences(blocks, check);
+  // Plain text without URL markers, escapes or URL whitespace cannot carry a file destination.
+  if (!found && (markdown.includes('atlas://file/') || markdown.includes('storageId') || /[%&\\\t\r\n]/.test(markdown)))
+    visitFileReferences(markdownToBlocks(markdown), check);
+  return found;
 }
 
 const REVISIONS_CHECKED = 2000;
@@ -197,16 +195,14 @@ async function revisionUses(ctx: Ctx, docId: Id<'docs'>, storageId: Id<'_storage
  * Whether another page in the workspace, a kept revision of one, or typing on one not yet recorded, shows
  * the file. Such a page reads it through this page's claim, so the claim and the bytes must stay (KOB-406).
  */
-async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage'>) {
+async function elsewhereUses(ctx: MutationCtx, doc: Doc<'docs'>, storageId: Id<'_storage'>) {
   let read = 0;
   for await (const other of ctx.db.query('docs').withIndex('by_workspaceId', q => q.eq('workspaceId', doc.workspaceId))) {
     if (other._id === doc._id) continue;
-    if (contentUses(other, storageId)) return true;
-    // Typing there not yet in its row may show the file: keep it rather than read the steps.
-    if (await ctx.db.query('docEdits').withIndex('by_docId', q => q.eq('docId', other._id)).first()) return true;
+    if (await existingPageUse(ctx, other, storageId)) return true;
     if (++read >= OTHER_PAGES_CHECKED) return true;
   }
-  return revisionFileUsedElsewhere(doc.workspaceId, doc._id, storageId);
+  return false;
 }
 
 /** The files content points at: an image, file block or link to one. */
@@ -245,7 +241,7 @@ export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   // Typing not yet in the page row may show the file: record it first, as every guard does.
   const { settleEdits } = await import('./prosemirror');
   const doc = (await settleEdits(ctx, found._id)) ? (await ctx.db.get('docs', found._id))! : found;
-  const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
+  const { docMedia: claims, count } = await claimsOf(ctx, a.storageId);
   const claim = claims.find(c => c.docId === doc._id);
   if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');
   if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
@@ -254,9 +250,10 @@ export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
     await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
     return null;
   }
+  if (count > 1) await blockAmbiguousFile(a.storageId);
   await ctx.db.delete('docMedia', claim._id);
   // The claim was the only way to read the file, so its bytes go too.
-  if (claims.length === 1 && (await ctx.db.system.get('_storage', a.storageId))) await ctx.storage.delete(a.storageId);
+  if (count === 1 && (await ctx.db.system.get('_storage', a.storageId))) await ctx.storage.delete(a.storageId);
   await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
   return null;
 }
@@ -378,7 +375,7 @@ async function existingPageUse(ctx: MutationCtx, doc: Doc<'docs'>, storageId: Id
     if (shows('', documentBlocks((await liveDocument(ctx, doc._id)).doc), storageId)) return true;
   }
   for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', doc._id))) {
-    if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
+    if (r.workspaceId === doc.workspaceId && shows(r.markdown ?? '', r.blocks, storageId)) return true;
   }
   return false;
 }

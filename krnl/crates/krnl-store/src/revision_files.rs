@@ -1,12 +1,12 @@
-//! A revision's file references for the workspace reverse index in schema/docs.rs.
+//! SQL function used by the historical docs/003-revision-files migration.
 
 use std::collections::BTreeSet;
 
 use rusqlite::{functions::FunctionFlags, Connection};
 use serde_json::Value;
 
-/// Read each %XX escape of an ASCII character as that character, as filesAccess does.
-pub fn unescape_reference_text(text: &str) -> String {
+/// Read each %XX escape of an ASCII character as that character.
+fn unescape_reference_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |b: u8| (b as char).to_digit(16);
     let mut out = Vec::with_capacity(bytes.len());
@@ -25,7 +25,7 @@ pub fn unescape_reference_text(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-// TS: hub/server/engine/sql.ts revision_file_refs. A file id accepted by shows may be a
+// The retired substring scan accepted a file id as a
 // prefix of a longer string. Index the prefixes with a document id's possible lengths.
 fn references(doc: &Value) -> Vec<String> {
     let mut text = doc["markdown"].as_str().unwrap_or_default().to_owned();

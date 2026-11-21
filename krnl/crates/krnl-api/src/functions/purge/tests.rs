@@ -41,7 +41,7 @@ fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
         .store
         .write(|tx| {
             let mut counts = Counts::default();
-            assert!(!pass(tx, &root(RootKind::Project, &project), &mut counts, 1, None)?);
+            assert!(!pass(tx, &root(RootKind::Project, &project), &mut counts, 1, None, None)?);
             assert!(tx.get(Table::Issues, &earlier)?.is_some());
             assert!(tx.get(Table::Issues, &later)?.is_none());
             Ok(())

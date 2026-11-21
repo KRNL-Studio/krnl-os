@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native file references use both loopback hostnames
+
+KOB-443 applies the native server's host check to file links in pages and revisions.
+Both `localhost` and `127.0.0.1` are valid over HTTP on the app's bound port. The
+hosted backend recognises only its configured origin. Both accept durable
+`atlas://file/…` references.
+
 ## 21 Nov 2026: native pairing caps the body and requires Unicode JSON
 
 KOB-477 keeps the core's two MiB request limit and refusal of unpaired UTF-16 surrogate
