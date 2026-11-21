@@ -96,7 +96,7 @@ async fn the_route_checks_its_request_as_today() {
     assert!(message(&body).starts_with("That code is used or expired."));
 }
 
-// KOB-477. The native pairing route's body and JSON limits are recorded in DECISIONS.md.
+// TS: hub/server/handler.test.ts KOB-477. The body limit and JSON refusals have the same envelope.
 #[tokio::test]
 async fn pairing_caps_the_body_and_refuses_unpaired_surrogates() {
     let w = World::new("pair-native-body");
@@ -106,7 +106,10 @@ async fn pairing_caps_the_body_and_refuses_unpaired_surrogates() {
         .header("content-type", "application/json")
         .body(Body::from(body))
         .unwrap();
-    assert_eq!(crate::router(w.app.clone()).oneshot(req).await.unwrap().status(), 413);
+    let res = crate::router(w.app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 413);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(message(&serde_json::from_slice(&bytes).unwrap()), "Request body is too large");
     let (status, body) = post(&w.app, r#"{"code":"ABCD","device":"rog","extra":"\uD800"}"#).await;
     assert_eq!((status, message(&body)), (400, "Body must be JSON"));
 }

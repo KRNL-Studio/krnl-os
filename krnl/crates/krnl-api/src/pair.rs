@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{rejection::BytesRejection, ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -22,7 +22,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
     // TS: hub/server/handler.ts:247,459 and hub/convex/http.ts:168-171. Trailing slashes are
     // stripped before routing, and any other method falls through.
     let not_found = || async { reply(404, &json!({ "error": "not_found" })) };
-    Router::new().route("/api/pair", post(pair).fallback(not_found))
+    Router::new().route("/api/pair", post(pair).fallback(not_found).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
 }
 
 fn reply(status: u16, body: &Value) -> Response {
@@ -87,8 +87,15 @@ async fn pair(
     State(app): State<Arc<App>>,
     // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error(413, "bad_request", "Request body is too large");
+        }
+        Err(_) => return error(400, "bad_request", "Body must be JSON"),
+    };
     // `(await req.json()) ?? {}`: the body's UTF-8, less a byte order mark, as JSON, and null as nothing.
     let text = String::from_utf8_lossy(&body);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
