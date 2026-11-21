@@ -130,6 +130,7 @@ export async function live(cfg, log = () => {}) {
   function retryJoin(topic, state) {
     clearTimeout(state.timer);
     state.pending = null;
+    state.joined = null;
     const socket = ws;
     const delay = Math.min(60_000, 1000 * 2 ** Math.min(state.failures++, 6));
     state.timer = setTimeout(async () => {
@@ -174,11 +175,19 @@ export async function live(cfg, log = () => {}) {
         return;
       }
       const topic = String(m.topic).replace(/^realtime:/, '');
+      const state = topics.get(topic);
+      if (m.event === 'phx_error' || m.event === 'phx_close') {
+        const ref = m.join_ref ?? m.ref;
+        // The first Phoenix serializer can send a channel error without a reference.
+        if (state && (ref == null ? state.joined !== null : String(ref) === (state.joined ?? state.pending)))
+          retryJoin(topic, state);
+        return;
+      }
       if (m.event === 'phx_reply') {
-        const state = topics.get(topic);
         if (!state?.pending || state.pending !== String(m.ref)) return;
         if (m.payload?.status !== 'ok') return retryJoin(topic, state);
         clearTimeout(state.timer);
+        state.joined = state.pending;
         state.pending = null;
         state.failures = 0;
         // A change may have landed after the query but before this subscription started.
@@ -196,6 +205,7 @@ export async function live(cfg, log = () => {}) {
       clearInterval(heartbeat);
       for (const state of topics.values()) {
         clearTimeout(state.timer);
+        state.joined = null;
         state.pending = null;
       }
       if (closed) return;
@@ -216,7 +226,7 @@ export async function live(cfg, log = () => {}) {
       } else if (state) {
         state.count += delta;
       } else if (delta > 0) {
-        const first = { count: 1, pending: null, failures: 0, timer: null };
+        const first = { count: 1, pending: null, joined: null, failures: 0, timer: null };
         topics.set(d.topic, first);
         join(d.topic, first);
       }

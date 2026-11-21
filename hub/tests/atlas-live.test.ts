@@ -218,3 +218,37 @@ test('no call follows a redirect', async () => {
   expect(modes).toEqual({ '/api/config': 'error', '/api/realtime-token': 'error', '/api/rpc': 'error' });
   link!.close();
 });
+
+test.each(['phx_error', 'phx_close'])('a channel %s rejoins while the socket stays open', async (event) => {
+  vi.useFakeTimers();
+  const { sent, socket } = fakeSocket();
+  const topic = 'atlas-wW1-abc';
+  let passes = 0;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/api/config')) return Response.json({ realtime: { url: 'https://rt.test', key: 'k' } });
+    if (url.endsWith('/api/realtime-token')) return Response.json({ pass: { token: `pass-${++passes}`, expiresAt: Date.now() + 600_000 } });
+    return Response.json({ results: [{ status: 'success', value: 1, deps: [{ topic, tables: ['runs'] }] }] });
+  });
+  const { live } = await import('../public/agent/atlas-live.mjs');
+  const link = (await live({ url: 'https://hub.test', key: 'k' }))!;
+  try {
+    socket().readyState = 1;
+    await socket().onopen!();
+    await new Promise((resolve) => link.watch('agentLive:runnerWatch', {}, resolve));
+    const joins = () => sent.filter((m) => m.event === 'phx_join');
+    const join = joins()[0];
+    const frame = (message: object) => socket().onmessage!({ data: JSON.stringify({ topic: join.topic, ...message }) });
+    frame({ event: 'phx_reply', ref: join.ref, payload: { status: 'ok' } });
+    frame({ event, join_ref: 'old' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(joins()).toHaveLength(1);
+
+    frame(event === 'phx_error' ? { event, join_ref: join.ref } : { event, ref: null });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(joins()).toHaveLength(2);
+    expect(joins()[1].payload.access_token).toBe('pass-2');
+    expect(joins()[1].ref).not.toBe(join.ref);
+  } finally {
+    link.close();
+  }
+});
