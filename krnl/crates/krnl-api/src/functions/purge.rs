@@ -415,7 +415,12 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Issues, "by_issueId_and_revision", "issueId")],
         ..ENTRY
     },
-    Entry { table: Table::IssueActivity, parents: &[under!(Issues, "by_issueId", "issueId")], ..ENTRY },
+    Entry {
+        table: Table::IssueActivity,
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        references: &[("relatedIssueId", "the activity stays with its own issue; only administrators see it once the related issue is gone")],
+        ..ENTRY
+    },
     // TS: lib/purge.ts:250. An issue's screenshots, from dev mode pins.
     Entry {
         table: Table::IssueMedia,
@@ -634,6 +639,7 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Channels, "by_channelId", "channelId"),
             under!(Messages, "by_threadId", "threadId"),
         ],
+        references: &[("threadQuotaId", "the inherited quota stays with the run, which belongs to the conversation where it reports")],
         ..ENTRY
     },
     Entry {

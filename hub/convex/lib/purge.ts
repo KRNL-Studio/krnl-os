@@ -247,7 +247,13 @@ export const cascade: Record<TableNames, Entry> = {
     },
   },
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
-  issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
+  issueActivity: {
+    export: sharedRows(),
+    parents: [under('issues', 'by_issueId', 'issueId')],
+    references: {
+      relatedIssueId: 'the activity stays with its own issue; only administrators see it once the related issue is gone',
+    },
+  },
   issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
   reviews: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_round', 'issueId')] },
   // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the key
@@ -449,6 +455,9 @@ export const cascade: Record<TableNames, Entry> = {
       under('channels', 'by_channelId', 'channelId'),
       under('messages', 'by_threadId', 'threadId'),
     ],
+    references: {
+      threadQuotaId: 'the inherited quota stays with the run, which belongs to the conversation where it reports',
+    },
   },
 
   runIssues: {

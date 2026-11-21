@@ -903,7 +903,12 @@ fn a_message_takes_its_inbox_items_and_the_runs_of_its_thread_once_its_last_repl
     // One reply is still there.
     refused(&x, root(RootKind::Message, &s.root), "This message has replies");
     purge_and_check(&x, root(RootKind::Message, &s.replies[1]), "reply2:p1", &[], &x.w.me, &[s.root.as_str()]);
-    let (_, after, _) = purge_and_check(&x, root(RootKind::Message, &s.root), "message:p1", &[], &x.w.me, &[]);
+    // A hand-off reporting elsewhere retains its original quota.
+    let forwarded =
+        x.w.app.store.read(|r| r.first(Table::Runs, &[("threadId", json!(x.sets["p2"].root))])).unwrap().unwrap();
+    x.w.patch(Table::Runs, str_of(&forwarded, "_id"), json!({"threadQuotaId": s.root}));
+    let (_, after, _) =
+        purge_and_check(&x, root(RootKind::Message, &s.root), "message:p1", &["runs.threadQuotaId"], &x.w.me, &[]);
     // The rest of the channel is as it was.
     assert!(after.contains_key(&s.channel) && after.contains_key(&s.other));
 }
@@ -912,7 +917,19 @@ fn a_message_takes_its_inbox_items_and_the_runs_of_its_thread_once_its_last_repl
 #[test]
 fn an_issue_takes_its_descriptions_activity_pull_request_link_runs_and_inbox_items() {
     let x = atlas("purge-issue");
-    let pointers = ["messages.issueId", "changelogEntries.issueIds"];
+    // The family activity is owned by the issue it was written on.
+    let activity =
+        x.w.app
+            .store
+            .read(|r| r.first(Table::IssueActivity, &[("issueId", json!(x.sets["p2"].issue))]))
+            .unwrap()
+            .unwrap();
+    x.w.patch(
+        Table::IssueActivity,
+        str_of(&activity, "_id"),
+        json!({"kind": "change", "body": "removed sub-issue KRNL-1", "relatedIssueId": x.sets["p1"].issue}),
+    );
+    let pointers = ["messages.issueId", "changelogEntries.issueIds", "issueActivity.relatedIssueId"];
     purge_and_check(&x, root(RootKind::Issue, &x.sets["p1"].issue), "issue:p1", &pointers, &x.w.me, &[]);
 }
 
