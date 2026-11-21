@@ -18,6 +18,7 @@ test('agent refusals use action argument order, including numeric keys in quoted
   };
   expect(await call('checkin', '{"zebra":1,"alpha":2}')).toContain('"alpha", "zebra"');
   expect(await call('done', '{"ids":[{"10":1,"2":2,"a":3}]}')).toBe('No such inbox item: {"2":2,"10":1,"a":3}');
+  expect(await call('done', '{"ids":[{"n":1000000000000000100}]}')).toBe('No such inbox item: {"n":1000000000000000100}');
 });
 
 test.each(['é', '$reserved', 'a'.repeat(1025), 'a\u001f'])('invalid argument field names answer a client error', async (field) => {

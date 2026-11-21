@@ -125,10 +125,7 @@ pub fn js_number_json(n: f64) -> String {
     }
     let abs = n.abs();
     if (1e-6..1e21).contains(&abs) {
-        if n.fract() == 0.0 {
-            return format!("{n:.0}");
-        }
-        return format!("{n}");
+        return n.to_string();
     }
     // Exponent form, with the shortest digits that read back as the same number.
     let s = format!("{n:e}");
@@ -286,6 +283,8 @@ mod tests {
     // TS: hub/convex/agentApi.test.ts:6 (numeric keys in quoted objects).
     #[test]
     fn shown_objects_use_javascript_index_key_order() {
+        let value: Value = serde_json::from_str(r#"{"n":1000000000000000100}"#).unwrap();
+        assert_eq!(shown(&value), r#"{"n":1000000000000000100}"#);
         assert_eq!(shown(&json!({ "a": 3, "10": 1, "2": 2 })), "{\"2\":2,\"10\":1,\"a\":3}");
         assert_eq!(js_json(&json!([{ "03": 3, "10": 1, "2": 2 }])), "[{\"2\":2,\"10\":1,\"03\":3}]");
     }
