@@ -15,6 +15,8 @@ pub mod native_auth;
 pub mod outbound;
 mod pair;
 pub mod presence;
+#[cfg(unix)]
+pub mod public_ingress;
 pub mod realtime;
 pub mod rpc;
 mod rpc_limit;
@@ -112,6 +114,8 @@ pub struct App {
     pub identity: Identity,
     /// The built UI (hub/dist-desktop), if this core serves it.
     pub ui: Option<PathBuf>,
+    #[cfg(unix)]
+    pub(crate) public_forms: std::sync::Mutex<Option<std::sync::Weak<public_ingress::Profile>>>,
     /// The port, once bound: requests for any other host are refused.
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
@@ -150,6 +154,8 @@ impl App {
             token: hex::encode(token),
             identity,
             ui,
+            #[cfg(unix)]
+            public_forms: Default::default(),
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             errors: Default::default(),

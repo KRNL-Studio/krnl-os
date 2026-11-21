@@ -106,6 +106,8 @@ function FormBuilder({
   const remove = useMutation(api.databaseForms.remove);
   const [confirm, setConfirm] = useState<'regenerate' | 'delete' | null>(null);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
+  const publicationUrl =
+    form && 'publicationUrl' in form && typeof form.publicationUrl === 'string' ? form.publicationUrl : undefined;
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
@@ -293,7 +295,7 @@ function FormBuilder({
             <Input
               aria-label="Public form URL"
               readOnly
-              value={`${location.origin}/api/forms/${form.token}`}
+              value={publicationUrl ?? `${location.origin}/api/forms/${form.token}`}
               onFocus={(e) => e.target.select()}
             />
           )}
