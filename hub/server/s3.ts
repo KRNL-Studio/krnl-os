@@ -109,24 +109,29 @@ export class S3Client {
   }
 
   /** Store one object. `sha256Hex` is the digest of the body, which R2 verifies against what it receives. */
-  async put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, o: { size: number; sha256Hex: string; contentType: string }): Promise<void> {
+  async put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, o: { size: number; sha256Hex: string; contentType: string; ifAbsent?: boolean; timeoutMs?: number }): Promise<void> {
     const res = await this.send('PUT', key, {
-      headers: { 'content-length': String(o.size), 'content-type': o.contentType, 'x-amz-meta-sha256': o.sha256Hex },
+      headers: {
+        'content-length': String(o.size),
+        'content-type': o.contentType,
+        'x-amz-meta-sha256': o.sha256Hex,
+        ...(o.ifAbsent ? { 'if-none-match': '*' } : {}),
+      },
       body,
       payloadHash: o.sha256Hex,
-      timeoutMs: 120_000,
+      timeoutMs: o.timeoutMs ?? 120_000,
     });
     if (!res.ok) throw await this.failure('PUT', res);
     await res.body?.cancel();
   }
 
   /** The raw response, so the caller can stream the body. Status 200 or 206 for a found object. */
-  get(key: string, range?: { start: number; end: number }): Promise<Response> {
+  get(key: string, range?: { start: number; end: number }, timeoutMs = 60_000): Promise<Response> {
     return this.send('GET', key, {
       // fetch adds `accept-encoding: identity` to a Range request itself; a second copy would break the signature.
       headers: range ? { range: `bytes=${range.start}-${range.end}` } : IDENTITY,
       payloadHash: EMPTY_SHA256,
-      timeoutMs: 60_000,
+      timeoutMs,
     });
   }
 
@@ -147,8 +152,8 @@ export class S3Client {
   }
 
   /** Deleting a missing object succeeds, as in S3. */
-  async remove(key: string): Promise<void> {
-    const res = await this.send('DELETE', key, { payloadHash: EMPTY_SHA256, timeoutMs: 30_000 });
+  async remove(key: string, timeoutMs = 30_000): Promise<void> {
+    const res = await this.send('DELETE', key, { payloadHash: EMPTY_SHA256, timeoutMs });
     await res.body?.cancel();
     if (!res.ok && res.status !== 404) throw new S3Error(res.status, `R2 DELETE failed (${res.status})`);
   }
