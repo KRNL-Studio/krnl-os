@@ -166,7 +166,7 @@ impl Session {
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
     ) -> anyhow::Result<Arc<Session>> {
-        Self::spawn_with_end(id, dir, cmd, changes, None)
+        Self::spawn_with_end(id, dir, cmd, changes, None, None)
     }
 
     pub(crate) fn spawn_with_end(
@@ -175,8 +175,9 @@ impl Session {
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
         on_end: Option<EndHook>,
+        confirm: Option<&dyn Fn() -> anyhow::Result<()>>,
     ) -> anyhow::Result<Arc<Session>> {
-        let started = Self::start(id, &dir, cmd, changes, on_end);
+        let started = Self::start(id, &dir, cmd, changes, on_end, confirm);
         if started.is_err() {
             let _ = fs::remove_dir_all(&dir);
         }
@@ -189,6 +190,7 @@ impl Session {
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
         on_end: Option<EndHook>,
+        confirm: Option<&dyn Fn() -> anyhow::Result<()>>,
     ) -> anyhow::Result<Arc<Session>> {
         // The PTY library would start the command in the home folder instead.
         if !cmd.cwd.is_dir() {
@@ -301,12 +303,24 @@ impl Session {
         };
         session.spawn_wait_thread(wait).map_err(|e| session.abandon(e.into()))?;
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(builder)
             .map_err(|e| session.abandon(anyhow::anyhow!("could not start {}: {e}", cmd.program)))?;
         drop(pair.slave);
         let pid = child.process_id();
+        if let Some(confirm) = confirm {
+            if let Err(e) = confirm() {
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    // SAFETY: the waiter has not received this child, so its group ID is pinned.
+                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(session.abandon(e));
+            }
+        }
         *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
         lock(&session.inner).view.pid = pid;
         if started.send((child, pid)).is_err() {
@@ -809,7 +823,7 @@ mod tests {
         let dir = temp.0.join("s_incomplete");
         FAIL_WAIT_THREAD.set(true);
         // Bypass the cleanup in spawn to simulate a directory the file system could not remove.
-        assert!(Session::start("s_incomplete".into(), &dir, cmd.clone(), changes.clone(), None).is_err());
+        assert!(Session::start("s_incomplete".into(), &dir, cmd.clone(), changes.clone(), None, None).is_err());
         assert!(dir.join("session.json").is_file());
         assert!(Session::load(dir, changes.clone()).is_none());
 

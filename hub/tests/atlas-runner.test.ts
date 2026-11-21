@@ -797,6 +797,24 @@ test('the runner says it holds its runs when it polls', async () => {
   expect(hub.calls.find((c) => c.action === 'runner_poll')!.args).toMatchObject({ sealed: true, authorize: true, device: 'testbox' });
 });
 
+test.skipIf(process.platform === 'win32')('a target with a missing interpreter never reports started (KOB-396)', async () => {
+  const modes: Record<string, string>[] = [{ ATLAS_RUNNER_SCOPE: '0' }];
+  if (scopes) modes.push({});
+  for (const env of modes) {
+    const hub = await fakeHub();
+    const copy = kitCopy(hub.url, () => '');
+    const file = path.join(copy.dir, 'unstartable');
+    fs.writeFileSync(file, '#!/nonexistent/krnl-test-interpreter\nexit 0\n', { mode: 0o700 });
+    const cfg = JSON.parse(fs.readFileSync(copy.config, 'utf8'));
+    cfg.agents.fake.cmd = [file];
+    fs.writeFileSync(copy.config, JSON.stringify(cfg));
+    const runner = startKit(copy, env, true);
+    expect(await runner.closed, runner.log).toBe(0);
+    expect(runner.log).not.toContain(`started run ${hub.id}`);
+    expect(reports(hub.calls)[0]?.args).toMatchObject({ status: 'failed', tail: expect.stringContaining('could not start') });
+  }
+});
+
 /* The device owner's own runs: the hub gives them no release secret, since they narrow nothing. What
    they start (a dev server the owner asked for) keeps going after they end, and after the runner
    stops; only a cancel, a timeout or the runner stopping while the run is still going stops it all. */

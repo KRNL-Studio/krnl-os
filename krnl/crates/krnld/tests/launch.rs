@@ -69,6 +69,7 @@ struct Options {
     scopes: bool,
     lose_launch: bool,
     cancel_pending_launch: bool,
+    missing_interpreter: bool,
     timeout_minutes: f64,
     preset: Option<Preset>,
     env: Vec<(&'static str, &'static str)>,
@@ -80,6 +81,7 @@ impl Default for Options {
             scopes: false,
             lose_launch: false,
             cancel_pending_launch: false,
+            missing_interpreter: false,
             timeout_minutes: 60.0,
             preset: None,
             env: Vec::new(),
@@ -131,6 +133,12 @@ impl Rig {
         if prompt_arg {
             cmd.push("{prompt}".into());
         }
+        if options.missing_interpreter {
+            let unstartable = code.join("unstartable");
+            std::fs::write(&unstartable, "#!/nonexistent/krnl-test-interpreter\nexit 0\n").unwrap();
+            std::fs::set_permissions(&unstartable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cmd = vec![unstartable.to_string_lossy().into_owned()];
+        }
         let cfg = Config {
             path: root.join("kit/agent.json"),
             url: fake.url.clone(),
@@ -145,7 +153,12 @@ impl Rig {
             auto_update: false,
         };
         let daemon = Daemon::open(&root.join("daemon")).unwrap();
-        let launcher = Arc::new(PtyLauncher::new(daemon.clone(), home.clone(), options.scopes));
+        let launcher = Arc::new(PtyLauncher::new(
+            daemon.clone(),
+            home.clone(),
+            options.scopes,
+            PathBuf::from(env!("CARGO_BIN_EXE_krnld")),
+        ));
         let hub = Arc::new(Hub::new(cfg).unwrap());
         Self { daemon, launcher, hub, fake, code, home, root, _settings: settings }
     }
@@ -576,7 +589,7 @@ async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_th
 }
 
 #[tokio::test]
-async fn the_stdin_shell_is_never_found_through_a_relative_path_entry() {
+async fn the_exec_helper_ignores_a_relative_path_entry() {
     struct SavedPath(Option<OsString>);
     impl Drop for SavedPath {
         fn drop(&mut self) {
@@ -879,4 +892,24 @@ async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos()
     assert_eq!(report["status"], "cancelled");
     assert_eq!(report["retain"], true);
     assert!(report["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
+}
+
+// TS: hub/tests/atlas-runner.test.ts, KOB-396.
+#[tokio::test]
+async fn an_executable_with_a_missing_interpreter_is_never_registered_as_started() {
+    let scopes_available = {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        scopes_work()
+    };
+    for scopes in [false, true] {
+        if scopes && !scopes_available {
+            continue;
+        }
+        let rig =
+            Rig::new("", false, Options { scopes, missing_interpreter: true, ..Options::default() }, answer).await;
+        let run = rig.run("prompt");
+        let err = rig.launcher.launch(rig.hub.clone(), run, claim()).await.err().expect("exec should fail");
+        assert!(err.to_string().contains("could not start"), "{err}");
+        assert!(rig.daemon.list().is_empty(), "a failed exec must not become a published terminal");
+    }
 }

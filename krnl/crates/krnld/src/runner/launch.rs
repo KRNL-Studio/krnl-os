@@ -105,6 +105,10 @@ pub struct Report {
 struct LaunchHeld;
 
 #[derive(Debug, thiserror::Error)]
+#[error("target startup could not be confirmed. The run is held.")]
+struct LaunchUnconfirmed;
+
+#[derive(Debug, thiserror::Error)]
 #[error("cancelled")]
 struct LaunchCancelled;
 
@@ -172,8 +176,14 @@ impl Hub {
         }
         tracing::info!("run {} refused: {e:#}", run.id);
         let status = if e.is::<LaunchCancelled>() { "cancelled" } else { "failed" };
-        let args = Report { status: status.into(), tail: format!("[atlas-runner] {e:#}"), ..Report::default() };
-        self.final_report(run, claim, args, true).await;
+        let uncertain = e.is::<LaunchUnconfirmed>();
+        let args = Report {
+            status: status.into(),
+            tail: format!("[atlas-runner] {e:#}"),
+            retain: uncertain.then_some(true),
+            ..Report::default()
+        };
+        self.final_report(run, claim, args, !uncertain).await;
     }
 }
 
@@ -211,19 +221,21 @@ struct LaunchState {
     home: PathBuf,
     env: SessionEnv,
     scopes: bool,
+    executable: PathBuf,
     timing: LaunchTiming,
     active: Mutex<HashMap<String, Arc<Entry>>>,
     stopping: AtomicBool,
 }
 
 impl PtyLauncher {
-    pub fn new(daemon: Arc<Daemon>, home: PathBuf, scopes: bool) -> Self {
+    pub fn new(daemon: Arc<Daemon>, home: PathBuf, scopes: bool, executable: PathBuf) -> Self {
         Self {
             inner: Arc::new(LaunchState {
                 daemon,
                 home,
                 env: SessionEnv::from_env(),
                 scopes,
+                executable,
                 timing: LaunchTiming::from_env(),
                 active: Mutex::new(HashMap::new()),
                 stopping: AtomicBool::new(false),
@@ -351,18 +363,6 @@ fn kill(entry: &Entry, signal: Signal, done: bool) {
     }
 }
 
-/// The shell that gives a run its standard input, which a terminal session cannot (TS writes the
-/// prompt to the child's stdin pipe).
-const SHELL: &str = "/bin/sh";
-
-/// What the shell does before it becomes the run's process. TS starts a run with pipes, so no
-/// terminal ever hangs up the run or what it leaves going (a dev server the person asked for,
-/// atlas-runner.mjs:972). In a terminal the system hangs up the run's process group when the
-/// run's process exits, so the run starts with hangups ignored, which what it starts inherits
-/// (KOB-410). A run is still stopped with TERM and KILL (terminate), and `Session::end` follows
-/// its hangup with those.
-const NO_HANGUP: &str = "trap '' HUP; ";
-
 struct StdinFile(Option<PathBuf>);
 
 impl Drop for StdinFile {
@@ -373,9 +373,8 @@ impl Drop for StdinFile {
     }
 }
 
-async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, StdinFile)> {
-    let mut args = vec!["-c".into()];
-    let stdin = if let Some(text) = &p.stdin {
+async fn prompt_file(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<StdinFile> {
+    if let Some(text) = &p.stdin {
         let root = scratch(cfg);
         tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
         let name = format!("{}.stdin", scratch_name(&run.id));
@@ -393,17 +392,10 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
         }
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
-        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\""));
-        guard
+        Ok(guard)
     } else {
-        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < /dev/null"));
-        StdinFile(None)
-    };
-    args.push(p.file.clone());
-    args.extend(p.args.clone());
-    // The shell by its full path: a PATH lookup could find a relative entry's `sh` in the run's
-    // own folder (a repository's bin/sh) and hand it the run's token.
-    Ok((Plan { file: SHELL.into(), args, stdin: None }, stdin))
+        Ok(StdinFile(None))
+    }
 }
 
 // TS: atlas-runner.mjs launch
@@ -427,11 +419,17 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
             env.push(("ATLAS_KEY".into(), hub.cfg.key.clone()));
             Vec::new()
         };
-        let (wrapped, stdin) =
-            stdin_plan(&hub.cfg, &run, &p).await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", p.file))?;
-        if let Some(path) = &stdin.0 {
-            env.push(("KRNLD_RUN_STDIN".into(), path.to_string_lossy().into_owned()));
-        }
+        let stdin =
+            prompt_file(&hub.cfg, &run, &p).await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", p.file))?;
+        let ready = super::exec::Confirmation::new()?;
+        let mut args = vec![
+            "--runner-exec".into(),
+            ready.path().to_string_lossy().into_owned(),
+            stdin.0.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| path.to_string_lossy().into_owned()),
+            p.file.clone(),
+        ];
+        args.extend(p.args.iter().cloned());
+        let wrapped = Plan { file: owner.executable.to_string_lossy().into_owned(), args, stdin: None };
         let mut processes = boxes::box_for(&run, &wrapped, owner.scopes);
         let kind = match prepared.session.preset {
             Some(Preset::Claude) => Kind::Claude,
@@ -491,10 +489,16 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         }
         let manual_end = Arc::new(ManualEnd::default());
         let on_end = manual_end.clone();
-        let child = owner
-            .daemon
-            .spawn_with_end(command, Some(Arc::new(move || on_end.request())))
-            .map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
+        let child = match owner.daemon.spawn_with_end(
+            command,
+            Some(Arc::new(move || on_end.request())),
+            Some(&|| ready.confirm()),
+        ) {
+            Ok(child) => child,
+            Err(_) if ready.uncertain() => return Err(LaunchUnconfirmed.into()),
+            Err(e) => anyhow::bail!("could not start {}: {}", p.file, e.message),
+        };
+        drop(ready);
         processes.set_leader(child.clone());
         let started = now_ms();
         let entry = Arc::new(Entry {

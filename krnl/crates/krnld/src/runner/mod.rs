@@ -31,6 +31,7 @@ mod claims;
 mod config;
 mod cwd;
 mod cycle;
+mod exec;
 mod js;
 mod launch;
 mod launches;
@@ -43,6 +44,7 @@ mod tools;
 pub use api::{ApiError, Hub};
 pub use boxes::scopes_work;
 pub use config::{config_path, load_config, Config, Preset};
+pub use exec::exec_target;
 pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
 pub use live::Live;
 

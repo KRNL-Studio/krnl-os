@@ -110,6 +110,7 @@
  */
 import fs from 'node:fs';
 import os from 'node:os';
+import { createServer } from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -825,6 +826,66 @@ function scopesWork() {
   return scopes;
 }
 
+// systemd-run's spawn event only confirms the wrapper. The helper reports the target's
+// own spawn event and leaves its three streams attached to the runner.
+const SCOPED_EXEC = String.raw`
+  const { createConnection } = require('node:net');
+  const { spawn } = require('node:child_process');
+  const [socket, file, ...args] = process.argv.slice(1);
+  const hello = createConnection(socket);
+  hello.on('error', () => { process.exitCode ||= 127; });
+  hello.once('connect', () => {
+    const refused = (error) => {
+      hello.end('0' + error.message);
+      process.exitCode = 127;
+    };
+    let target;
+    try { target = spawn(file, args, { stdio: 'inherit' }); }
+    catch (error) { return refused(error); }
+    target.once('error', refused);
+    target.once('spawn', () => hello.end('1'));
+    target.once('exit', (code, signal) => {
+      if (signal) process.kill(process.pid, signal);
+      else process.exitCode = code;
+    });
+  });
+`;
+
+async function execProof() {
+  const dir = fs.mkdtempSync('/tmp/atlas-exec-');
+  const file = path.join(dir, 'ready');
+  let client;
+  const server = createServer();
+  const reply = new Promise((resolve) => {
+    server.on('connection', (connection) => {
+      client = connection;
+      let data = '';
+      client.setEncoding('utf8');
+      client.on('data', (chunk) => {
+        data += chunk;
+        if (data.length > 4096) client.destroy();
+      });
+      client.on('error', () => {});
+      client.on('end', () => {
+        if (data === '1') resolve({ started: true });
+        else if (data.startsWith('0')) resolve({ error: new Error(data.slice(1)) });
+      });
+    });
+  });
+  const close = () => {
+    client?.destroy();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
+    return { file, reply, close };
+  } catch (e) {
+    close();
+    throw e;
+  }
+}
+
 const scopeStatus = async (unit) => (await quietly('systemctl', ['--user', 'is-active', unit])).out;
 
 async function cleanupGone(scope, container) {
@@ -1238,10 +1299,22 @@ async function launch(run, started, claim, pending) {
       ? { status: 'cancelled', tail: '[atlas-runner] cancelled' }
       : { status: 'failed', tail: '[atlas-runner] runner stopped' });
   }
-  let child;
+  let child, proof;
   try {
-    child = spawn(box.file, box.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
+    if (box.unit) proof = await execProof();
+    if (pending.cancelled || stopping) {
+      proof?.close();
+      started();
+      return finalReport(pending.cancelled
+        ? { status: 'cancelled', tail: '[atlas-runner] cancelled' }
+        : { status: 'failed', tail: '[atlas-runner] runner stopped' });
+    }
+    const args = proof
+      ? [...box.args.slice(0, -(p.args.length + 1)), process.execPath, '-e', SCOPED_EXEC, '--', proof.file, p.file, ...p.args]
+      : box.args;
+    child = spawn(box.file, args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
   } catch (e) {
+    proof?.close();
     started();
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
@@ -1249,8 +1322,16 @@ async function launch(run, started, claim, pending) {
   const entry = { run, child, box, held, cwd, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
-  say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
-
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve([code, signal])));
+  const spawned = new Promise((resolve) => child.once('spawn', () => resolve({ started: true })));
+  const failed = new Promise((resolve) => child.on('error', (error) => {
+    if (child.pid === undefined) resolve({ error });
+    else log(`run ${run.id}: ${error.message}`);
+  }));
+  const unknown = { error: new Error('target startup could not be confirmed'), uncertain: true };
+  const deadline = AbortSignal.timeout(10_000);
+  const expired = new Promise((resolve) => deadline.addEventListener('abort', () => resolve(unknown), { once: true }));
   const soak = (b) => {
     entry.ring = (entry.ring + b.toString('utf8')).slice(-RING_BYTES);
     if (VERBOSE) process.stderr.write(b);
@@ -1261,25 +1342,14 @@ async function launch(run, started, claim, pending) {
   if (p.stdin !== null) child.stdin.end(p.stdin, 'utf8');
   else child.stdin.end();
 
-  // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
-  entry.tailTimer = setInterval(() => {
-    const tail = tailOf(entry.ring, entry.secrets);
-    const fresh = tail && tail !== entry.lastTail;
-    if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
-    if (fresh) entry.lastTail = tail;
-    entry.lastSent = Date.now();
-    api('run_update', { id: run.id, nonce: claim.nonce, ...(fresh ? { tail } : {}) })
-      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
-      // the cycle's list of cancellations missed it.
-      .then((reply) => {
-        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
-      })
-      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
-  }, Math.min(TAIL_MS, RUN_BEAT_MS));
-  entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
+  const outcome = await Promise.race(proof
+    ? [proof.reply, failed, exited.then(async () => Promise.race([proof.reply, sleep(250).then(() => unknown)])), expired]
+    : [spawned, failed, expired]);
+  proof?.close();
+  if (outcome.started) say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
 
-  const closed = new Promise((r) => child.on('close', r));
-  const end = async (code, signal, err) => {
+  // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
+  const end = async (code, signal, err, uncertain) => {
     if (entry.done) return;
     entry.done = true;
     clearInterval(entry.tailTimer);
@@ -1307,6 +1377,7 @@ async function launch(run, started, claim, pending) {
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
     try {
       const ended = { status, exit, tail: out, ...kept };
+      if (uncertain) return await finalReport({ ...ended, retain: true, tail: note("target startup could not be confirmed. The run is held.") }, false);
       if (err) return await finalReport(ended);
       const unverified = async () => {
         const message = 'could not verify that every process stopped. The run is held.';
@@ -1351,9 +1422,28 @@ async function launch(run, started, claim, pending) {
       void kitWhenIdle();
     }
   };
-  // An error after it started (a signal that could not be sent) is not the end of the run.
-  child.on('error', (e) => (child.pid === undefined ? void end(null, null, e) : log(`run ${run.id}: ${e.message}`)));
-  child.on('exit', (code, signal) => void end(code, signal));
+  if (outcome.error) {
+    if (outcome.uncertain) terminate(entry, 'stopped');
+    await end(null, null, outcome.error, outcome.uncertain);
+    return;
+  }
+  entry.tailTimer = setInterval(() => {
+    const tail = tailOf(entry.ring, entry.secrets);
+    const fresh = tail && tail !== entry.lastTail;
+    if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
+    if (fresh) entry.lastTail = tail;
+    entry.lastSent = Date.now();
+    api('run_update', { id: run.id, nonce: claim.nonce, ...(fresh ? { tail } : {}) })
+      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
+      // the cycle's list of cancellations missed it.
+      .then((reply) => {
+        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
+      })
+      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
+  }, Math.min(TAIL_MS, RUN_BEAT_MS));
+  entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
+  const [code, signal] = await exited;
+  await end(code, signal);
 }
 
 /** Stop a run: everything it started, not just the child. Once an unheld run's child has exited the

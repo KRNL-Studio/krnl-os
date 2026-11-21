@@ -39,6 +39,14 @@ use krnld::paths::Dirs;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args.first().is_some_and(|arg| arg == "--runner-exec") {
+        let code = krnld::runner::exec_target(&args[1..]).unwrap_or_else(|e| {
+            eprintln!("krnld: {e:#}");
+            127
+        });
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("KRNLD_LOG").unwrap_or_else(|_| "krnld=info".into()),
@@ -302,7 +310,8 @@ mod unix {
         let path = krnld::runner::config_path(Some(config));
         let cfg = load_config(&path)?;
         let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-        let launcher = std::sync::Arc::new(PtyLauncher::new(daemon.clone(), home, scopes_work()));
+        let launcher =
+            std::sync::Arc::new(PtyLauncher::new(daemon.clone(), home, scopes_work(), std::env::current_exe()?));
         let runner = Runner::new(cfg, launcher)?;
         tracing::info!("the runner claims runs for {} as {}", path.display(), runner.hub.speaker);
         Ok(Some(std::sync::Arc::new(runner)))

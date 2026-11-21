@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a native terminal is published after target exec succeeds
+
+Decided in KOB-396. The kit receives the target's exec result directly for pipe runs
+and through a helper in a systemd scope. Native runs use the helper inside their
+terminal, including without a scope. The daemon publishes the terminal only after the
+target's positive reply. If startup cannot be verified, the launch record preserves
+the hold.
+
 ## 21 Nov 2026: restart requires a verified process container to release a run
 
 Decided in KOB-419. Both runners tag their process container in the saved launch record.
