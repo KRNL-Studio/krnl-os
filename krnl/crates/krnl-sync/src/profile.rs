@@ -28,7 +28,7 @@ use krnl_identity::{
     RecoveryWords, Role, SignedCard, SignedEntry, State, UserId, UserKeys, WorkspaceId,
 };
 use krnl_store::rusqlite::{self, params, OptionalExtension};
-use krnl_store::sign_in::{self, Binding, Via};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Op, Store};
 use serde::{Deserialize, Serialize};
 
@@ -662,15 +662,12 @@ impl Profile {
         let _busy = self.busy.lock().unwrap();
         let state = self.state()?;
         self.may_act(&state)?;
+        // The new device will sign in as this person. Check the binding before enrolling it.
+        let user = self.store.read(|r| sign_in::pairing_user(r, &self.token))?;
         let approval = pending.approve(&self.device, &[&state], now_ms())?;
         // The merges the enrolment follows go first, as the log keeps any entry's parents first.
         self.add_entries(&approval.merges)?;
         self.add_entries(&approval.enrols)?;
-        // The new device is this person's, so it signs in as whoever this device signs in as.
-        let user = match self.store.read(|r| sign_in::bound_user(r, &self.token))? {
-            Binding::Bound { user_id, .. } => Some(user_id),
-            Binding::Unbound => None,
-        };
         Ok((approval, self.welcome(user)?))
     }
 

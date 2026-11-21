@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: pairing requires a verified local sign-in selection
+
+Decided for KOB-391 after review. The existing device reads its local binding before approving
+pairing. A binding marked `legacy_unverified` requires local reselection before the device
+writes any enrolment entries or names an app user in the welcome. Standalone sign-in can
+continue using the local binding. An unbound device may pair without naming an app user.
+
 ## 21 Nov 2026: v2 sync reduces fields within one row creation
 
 Decided for KOB-398, KOB-435, KOB-449 and KOB-509. The v2 store records admitted data by
