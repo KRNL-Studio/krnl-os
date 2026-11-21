@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use krnl_core::access::{check, Membership, Role, Viewer, Visible};
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::RngCore;
@@ -38,7 +39,76 @@ pub const FUNCTIONS: Functions = &[
     ("keys:revokeMany", Run::Mutation(revoke_many)),
     ("keys:createWorkspaceKey", Run::Mutation(create_workspace_key)),
     ("keys:workspaceKeys", Run::Query(workspace_keys)),
+    ("keys:resolveIssue", Run::Query(resolve_issue_key)),
 ];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IssueKeyArgs {
+    workspace_id: String,
+    key: String,
+}
+
+pub(super) fn issue_number_alias_field(key: &str) -> String {
+    format!("issueNumberAliasV2:{key}")
+}
+
+/// Native issue-key links resolve in the caller's workspace and keep the usual issue visibility check.
+fn resolve_issue_key(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let IssueKeyArgs { workspace_id, key } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let me = require_member(ctx, r, &workspace_id)?;
+    let key = js_trim(&key);
+    let issue = if r.sync_capture_device_v2()?.is_some() && !is_id_of(key, Table::Issues) {
+        resolve_shared_issue(r, &workspace_id, key)?
+    } else {
+        super::agent_api::names::find_issue(r, &me, key)?
+    };
+    let Some(row) = issue.filter(|row| str_of(row, "workspaceId") == workspace_id) else {
+        return Ok(Visible::empty());
+    };
+    let Some((_, issue)) = super::issues::readable_issue(ctx, r, str_of(&row, "_id"))? else {
+        return Ok(Visible::empty());
+    };
+    Ok(issue.map(|issue| json!(str_of(&issue, "_id"))))
+}
+
+fn resolve_shared_issue(r: &Read, workspace: &str, reference: &str) -> AppResult<Option<Doc>> {
+    let (bare, issue_id) = reference.split_once('~').map_or((reference, None), |(key, id)| (key, Some(id)));
+    let Some((project_key, number)) = bare.rsplit_once('-') else { return Ok(None) };
+    if project_key.is_empty()
+        || !project_key.bytes().all(|b| b.is_ascii_alphanumeric())
+        || number.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok(None);
+    }
+    let Some(number) = number.parse::<i64>().ok().filter(|n| (1..=(1 << 53) - 1).contains(n)) else {
+        return Ok(None);
+    };
+    if let Some(id) = issue_id {
+        if !is_id_of(id, Table::Issues) {
+            return Ok(None);
+        }
+        let key = format!("{}-{number}", project_key.to_ascii_uppercase());
+        let field = issue_number_alias_field(&key);
+        return Ok(r.get(Table::Issues, id)?.filter(|row| row.get(&field) == Some(&Value::Bool(true))));
+    }
+
+    use super::project_keys::{projects_with_key, workspace_projects};
+    let projects = workspace_projects(r, workspace)?;
+    let found = projects_with_key(r, &projects, project_key)?;
+    let [project] = found.as_slice() else { return Ok(None) };
+    if let Some(issue) = r.shared_numbered_issue(project, number)? {
+        return Ok(Some(issue));
+    }
+    let moved =
+        r.first(Table::IssueMoves, &[("projectId", json!(str_of(project, "_id"))), ("number", json!(number))])?;
+    match moved {
+        Some(moved) => Ok(r.get(Table::Issues, str_of(&moved, "issueId"))?),
+        None => Ok(None),
+    }
+}
 
 const MINUTE: f64 = 60_000.0;
 const PAIR_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -724,3 +794,77 @@ pub fn workspace_keys(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod issue_key_tests {
+    use super::*;
+    use crate::functions::agent_api::tests::World;
+    use krnl_core::Hlc;
+    use krnl_store::sync_authority_store::{Action, AuthorityPin, Command};
+
+    #[test]
+    fn authority_replaces_a_losing_number_once_and_both_links_keep_their_issue() {
+        let world = World::new("shared-issue-keys");
+        let store = &world.app.store;
+        let pin = AuthorityPin { workspace: [1; 32], device: [2; 32], epoch: 1 };
+        store
+            .write(|w| {
+                w.enable_sync_capture_v2(pin.device)?;
+                w.activate_authority(pin, pin.device)
+            })
+            .unwrap();
+        let studio = world.studio("Issue keys");
+        let project = world.project(&studio, "Atlas");
+        world.ui("projects:update", json!({"projectId": project, "key": "ATL"}));
+        let first = world.issue(&studio, json!({"projectId": project, "title": "First issue"}));
+        let first_id = first["id"].as_str().unwrap();
+        let loser = store
+            .write(|w| {
+                let clock = Hlc { millis: now_ms() as u64 + 60_000, counter: 0, device: 2 };
+                let field = format!("issueNumberBlockV2:{}:{clock}", hex::encode([3; 32]));
+                w.patch(Table::Projects, &project, [(field.clone(), json!(1))].into_iter().collect())?;
+                w.insert(
+                    Table::Issues,
+                    fields(json!({
+                        "workspaceId": studio.ws, "projectId": project, "number": 1, "title": "Offline issue",
+                        "status": "todo", "priority": 0, "labels": [], "rank": 2048, "creatorId": studio.owner,
+                        "issueNumberClaimV2": {"project": project, "number": 1, "block": field, "key": "ATL"}
+                    })),
+                )
+            })
+            .unwrap();
+        let find = |key: &str| world.ui("keys:resolveIssue", json!({"workspaceId": studio.ws, "key": key}));
+        assert_eq!(find("ATL-1"), first_id);
+        assert_eq!(find(&loser), loser);
+        world.ui("projects:update", json!({"projectId": project, "key": "NEW"}));
+
+        let settle = |request| {
+            store
+                .write(|w| {
+                    let command = Command {
+                        request: [request; 16],
+                        claimant: [4; 32],
+                        resource: project.as_bytes(),
+                        intent: [5; 32],
+                        action: Action::Control,
+                    };
+                    w.execute_authority(pin, &command, |w, _| {
+                        Ok(json!(super::super::issues::settle_issue_numbers(w, &studio.ws, &project)?))
+                    })
+                })
+                .unwrap()
+        };
+        assert_eq!(settle(6).reply.result, 1);
+        let replay = settle(6);
+        assert!(replay.replayed);
+        assert_eq!(replay.reply.result, 1);
+        assert_eq!(settle(7).reply.result, 0);
+        assert_eq!(find("ATL-1"), first_id);
+        assert_eq!(find("NEW-65"), loser);
+        assert_eq!(find(&format!("ATL-1~{loser}")), loser);
+        assert_eq!(find(&format!("NEW-1~{loser}")), loser);
+        assert_eq!(find(&format!("ATL-2~{loser}")), Value::Null);
+        assert_eq!(world.ui("issues:get", json!({"issueId": loser}))["issue"]["number"], 65);
+        assert_eq!(store.read(|r| r.count(Table::IssueActivity, &[("issueId", json!(loser))])).unwrap(), 1);
+    }
+}

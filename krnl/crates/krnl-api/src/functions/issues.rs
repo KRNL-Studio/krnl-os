@@ -875,6 +875,7 @@ pub(crate) enum By<'a> {
     Member(&'a str),
     GitHub { login: Option<&'a str>, url: &'a str },
     Service { name: &'a str, url: &'a str },
+    IssueNumberSync,
 }
 
 /// The one way to write on an issue's activity (lib/issueActivity.ts addActivity). It also stamps the issue as
@@ -893,6 +894,7 @@ pub(crate) fn add_activity_by(w: &Write, issue_id: &str, by: By, kind: &str, bod
             line.insert("github".into(), github)
         }
         By::Service { name, url } => line.insert("source".into(), json!({ "name": name, "url": url })),
+        By::IssueNumberSync => None,
     };
     w.insert(Table::IssueActivity, line)?;
     let revision = w.get(Table::Issues, issue_id)?.and_then(|i| f64_of(&i, "revision")).unwrap_or(0.0);
@@ -1331,8 +1333,7 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 /// Files an issue as a member (issues.ts createIssue), from the app or by an agent over the API. Its number is the
-/// next this device may give in the project (per-device blocks, so two devices offline never give the same key), and
-/// the project's `nextIssueNumber` stays past it.
+/// next this device may give in the project. The project's `nextIssueNumber` stays past it.
 // TS: hub/convex/issues.ts:579 (createIssue)
 pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) -> AppResult<Created> {
     let asked = a.status.as_deref().map(status_arg).transpose()?;
@@ -1363,7 +1364,7 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     let due = valid_date(a.due_date.as_deref())?;
     let labels = clean_labels(a.labels.as_deref().unwrap_or_default())?;
 
-    let number = w.next_issue_number(&project_id)?;
+    let (number, assignment) = w.allocate_issue_number(&project_id)?;
     if f64_of(&project, "nextIssueNumber").is_none_or(|next| next < (number + 1) as f64) {
         w.patch(Table::Projects, &project_id, fields(json!({ "nextIssueNumber": number + 1 })))?;
     }
@@ -1396,7 +1397,7 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     doc.insert("status", json!(status));
     doc.insert("title", json!(title));
     doc.insert("workspaceId", json!(workspace_id));
-    let id = w.insert(Table::Issues, doc.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())?;
+    let id = w.insert(Table::Issues, doc.into_iter().map(|(k, v)| (k.to_owned(), v)).chain(assignment).collect())?;
     let key = format!("{}-{number}", str_of(&project, "key"));
     if let Some(p) = &parent {
         let parent_id = str_of(p, "_id");
@@ -1408,6 +1409,42 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
         tell_assignee(ctx, w, me, &issue, &key, m, true)?;
     }
     Ok(Created { id, key })
+}
+
+/// R1's settlement effect, called by the signed workspace authority after catch-up.
+/// A full page asks the host to submit another command with a new request ID.
+#[allow(dead_code, reason = "registered by the H2 authority host")]
+pub(crate) fn settle_issue_numbers(w: &Write, workspace: &str, project_id: &str) -> AppResult<usize> {
+    let Some(project) = crate::access::live_project(w, project_id)?.filter(|p| str_of(p, "workspaceId") == workspace)
+    else {
+        return Err(AppError::app("not_found", "No such project"));
+    };
+    const PAGE: usize = 64;
+    let mut losers = w.issue_numbers_to_settle(&project)?;
+    losers.truncate(PAGE);
+    let project_key = str_of(&project, "key").to_ascii_uppercase();
+    let mut next = None;
+    for (id, old, issued_key) in &losers {
+        let (number, mut patch) = w.replacement_issue_number(project_id, next.is_none())?;
+        let key = format!("{project_key}-{old}");
+        patch.insert(super::keys::issue_number_alias_field(&key), Value::Bool(true));
+        let original = issued_key.as_ref().map_or_else(|| key.clone(), |prefix| format!("{prefix}-{old}"));
+        patch.insert(super::keys::issue_number_alias_field(&original), Value::Bool(true));
+        patch.insert("number".into(), json!(number));
+        w.patch(Table::Issues, id, patch)?;
+        add_activity_by(
+            w,
+            id,
+            By::IssueNumberSync,
+            "change",
+            &format!("renumbered from {key} while offline ({original}~{id})"),
+        )?;
+        next = Some(number + 1);
+    }
+    if let Some(next) = next {
+        w.patch(Table::Projects, project_id, fields(json!({"nextIssueNumber": next})))?;
+    }
+    Ok(losers.len())
 }
 
 /// Tells a member an issue is theirs now (issues.ts tellAssignee). notify tells no one of their own change. With

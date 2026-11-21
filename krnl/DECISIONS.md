@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native issue number claims and aliases survive offline overlap
+
+Decided for KOB-187 and the issue numbering design in Architecture §4. Shared projects
+carry one `issueNumberBlockV2:<device hex>:<HLC>` field per claim. The value is the first of
+64 numbers. Claims contain no issue or folder IDs and use the existing project metadata
+scope. Distinct fields preserve both offline claims. The `number_blocks` cursor uses a
+device-local `v2:<project ID>` key. Issues store `issueNumberClaimV2` with the project,
+number, block field and issued project key. Bare lookups wait if their claim is missing.
+
+The oldest eligible non-overlapping claim wins by HLC, with the field name breaking a tie.
+The authority settles up to 64 replacements per receipt in fresh blocks and keeps the same
+issue IDs. Each old issued spelling remains on the losing issue as an
+`issueNumberAliasV2:<KEY-N>` field. The native `keys:resolveIssue` query accepts
+`KEY-N~<issue ID>` with the current issue visibility checks. A bare old key keeps the
+winning issue. The native query supplies this lookup during an unsettled overlap. The
+existing agent and GitHub key readers use the settled issue numbers. H2 owns scheduling
+with an authority that can read the affected Issues scopes and admission of the existing
+project counter and new claim writes.
+
 ## 21 Nov 2026: shared GitHub writes run at the workspace authority
 
 Decided for KOB-187. A native shared workspace keys GitHub installations by workspace and
