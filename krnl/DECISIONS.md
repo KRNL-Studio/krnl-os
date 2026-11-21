@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: batch run links can arrive before their runs
+
+KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
+tombstone. The Issues scope can deliver the link before the Workspace scope delivers the run.
+The hosted backend removes a link when its run is missing (`hub/convex/lib/agentHooks.ts:200`).
+
 ## 21 Nov 2026: removing a folder also moves rows an import kept aside
 
 The hosted app moves the folder's live contents to its parent (`hub/convex/folders.ts:262`).

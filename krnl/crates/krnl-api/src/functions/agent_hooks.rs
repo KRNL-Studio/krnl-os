@@ -442,14 +442,20 @@ fn conversation_runs(
     Ok(found)
 }
 
-// Remove a row once its run ends or disappears, so later walks only have live runs to read.
+// A run may arrive after its link from the Issues scope. Only confirmed endings remove the link.
 // TS: hub/convex/lib/agentHooks.ts:200
 fn live_run_of(w: &Write, x: &Doc) -> AppResult<Option<Doc>> {
-    let run = w.get(Table::Runs, str_of(x, "runId"))?;
-    if run.as_ref().is_some_and(|run| matches!(str_of(run, "status"), "queued" | "running")) {
-        return Ok(run);
+    let run_id = str_of(x, "runId");
+    match w.get(Table::Runs, run_id)? {
+        Some(run) if matches!(str_of(&run, "status"), "queued" | "running") => return Ok(Some(run)),
+        Some(run) if matches!(str_of(&run, "status"), "done" | "failed" | "cancelled") => {
+            w.delete(Table::RunIssues, id(x))?;
+        }
+        None if w.tombstoned(run_id)? => {
+            w.delete(Table::RunIssues, id(x))?;
+        }
+        _ => {}
     }
-    w.delete(Table::RunIssues, id(x))?;
     Ok(None)
 }
 
@@ -853,9 +859,9 @@ mod tests {
         assert_eq!(f.links(&batch), 1);
     }
 
-    // TS: hub/convex/issueBulk.test.ts:607, adapted to all ended statuses and a missing run.
+    // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
     #[test]
-    fn run_issue_rows_of_ended_or_missing_runs_are_removed() {
+    fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
         let f = Fixture::new("hooks-stale-rows");
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
@@ -864,17 +870,37 @@ mod tests {
             f.link(&id, &f.b, 0.0, 1);
             ended.push(id);
         }
-        let missing = krnl_core::new_id(Table::Runs);
-        f.w.put(
+        let late = krnl_core::new_id(Table::Runs);
+        let link = f.w.put(
             Table::RunIssues,
             json!({
-                "workspaceId": f.ws, "runId": missing, "agentId": f.agent, "issueId": f.b, "runOrder": 0,
+                "workspaceId": f.ws, "runId": late, "agentId": f.agent, "issueId": f.b, "runOrder": 0,
             }),
         );
         assert!(!f.waits(&run));
         for id in ended {
             assert_eq!(f.links(&id), 0);
         }
-        assert_eq!(f.links(&missing), 0);
+        assert_eq!(f.links(&late), 1);
+
+        f.w.app
+            .store
+            .write(|w| w.insert_moved(Table::Runs, &late, now_ms(), fields(json!({"workspaceId":f.ws}))))
+            .unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 1);
+        f.w.patch(
+            Table::Runs,
+            &late,
+            json!({
+                "agentId":f.agent, "issueId":f.a, "order":0, "status":"running", "expiresAt":now_ms() + 60_000.0,
+            }),
+        );
+        assert!(f.waits(&run));
+
+        f.w.app.store.write(|w| w.delete(Table::Runs, &late)).unwrap();
+        assert!(!f.waits(&run));
+        assert_eq!(f.links(&late), 0);
+        assert!(f.w.app.store.read(|r| r.tombstoned(&link)).unwrap());
     }
 }
