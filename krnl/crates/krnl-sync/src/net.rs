@@ -34,10 +34,17 @@ use tokio::sync::Semaphore;
 use crate::invite::InviteLink;
 use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
 use crate::seal::Batch;
+use crate::store::SyncDb;
+
+pub mod framing;
+use framing::{AdmissionKind, Continuation, Handler, PageRequest, RoundSlots, Transport, V2Admission, V2Host};
 
 pub const SYNC_ALPN: &[u8] = b"krnl/sync/1";
 pub const JOIN_ALPN: &[u8] = b"krnl/join/1";
 pub const PAIR_ALPN: &[u8] = b"krnl/pair/1";
+pub const SYNC_V2_ALPN: &[u8] = b"krnl/sync/2";
+pub const JOIN_V2_ALPN: &[u8] = b"krnl/join/2";
+pub const PAIR_V2_ALPN: &[u8] = b"krnl/pair/2";
 /// The largest message a member device reads; a larger one ends the exchange.
 const MAX_MESSAGE: usize = 64 << 20;
 /// The largest message read from a device that is not a member yet (a join or pairing request).
@@ -88,6 +95,25 @@ impl Net {
     }
 }
 
+fn endpoint_builder(net: &Net) -> Result<iroh::endpoint::Builder> {
+    let builder = match &net.relays {
+        Relays::Loopback => {
+            // Both families on loopback: iroh binds `[::]` too unless told otherwise.
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind_addr("127.0.0.1:0")?
+                .bind_addr("[::1]:0")?
+        }
+        Relays::Public => Endpoint::builder(presets::N0),
+        Relays::Own(url) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom([url.clone()])),
+    };
+    let builder = match (&net.relays, net.relay_only) {
+        (Relays::Loopback, _) | (_, false) => builder,
+        (_, true) => builder.clear_ip_transports(),
+    };
+    Ok(builder)
+}
+
 /// Makes the app's `users` row for a joiner and returns its id.
 pub type UserRow = Box<dyn Fn(&Join) -> Result<String> + Send + Sync>;
 /// Shows the person a pairing code and the new device's name, and answers whether they confirmed.
@@ -116,22 +142,7 @@ impl Node {
         if secret.public().as_bytes() != &profile.endpoint_id() {
             return Err(anyhow!("this device's iroh key is not the one its card names"));
         }
-        let builder = match &net.relays {
-            Relays::Loopback => {
-                // Both families on loopback: iroh binds `[::]` too unless told otherwise.
-                Endpoint::builder(presets::Minimal)
-                    .relay_mode(RelayMode::Disabled)
-                    .bind_addr("127.0.0.1:0")?
-                    .bind_addr("[::1]:0")?
-            }
-            Relays::Public => Endpoint::builder(presets::N0),
-            Relays::Own(url) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom([url.clone()])),
-        };
-        let builder = match (&net.relays, net.relay_only) {
-            (Relays::Loopback, _) | (_, false) => builder,
-            (_, true) => builder.clear_ip_transports(),
-        };
-        let endpoint = builder
+        let endpoint = endpoint_builder(&net)?
             .secret_key(secret)
             .alpns(vec![SYNC_ALPN.to_vec(), JOIN_ALPN.to_vec(), PAIR_ALPN.to_vec()])
             .bind()
@@ -350,6 +361,83 @@ impl Node {
 /// The live member device whose card names `endpoint`, if any.
 fn live_member<'s>(state: &'s krnl_identity::State, endpoint: &[u8; 32]) -> Option<&'s krnl_identity::log::Device> {
     state.device_by_endpoint(endpoint).filter(|d| state.live_device(&d.card.device).is_some())
+}
+
+/// Explicitly enabled v2 transport. It advertises only the v2 ALPNs.
+pub struct V2Node {
+    router: Router,
+    transport: Arc<Transport>,
+}
+
+impl V2Node {
+    pub async fn start(
+        device: &krnl_identity::DeviceKeys,
+        db: Arc<SyncDb>,
+        net: Net,
+        host: Arc<dyn V2Host>,
+        admission: Arc<dyn V2Admission>,
+    ) -> Result<Self> {
+        let transport = Arc::new(Transport { db, host, local: device.id(), slots: Arc::<RoundSlots>::default() });
+        transport.blocking(None, |transport| transport.host.ready()).await?;
+        let endpoint = endpoint_builder(&net)?
+            .secret_key(SecretKey::from_bytes(&device.endpoint_seed()))
+            .alpns(vec![SYNC_V2_ALPN.to_vec(), JOIN_V2_ALPN.to_vec(), PAIR_V2_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let router = Router::builder(endpoint)
+            .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
+            .accept(
+                JOIN_V2_ALPN,
+                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Join, admission.clone())) },
+            )
+            .accept(
+                PAIR_V2_ALPN,
+                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Pair, admission)) },
+            )
+            .spawn();
+        Ok(Self { router, transport })
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        self.router.endpoint()
+    }
+
+    pub fn addr(&self) -> EndpointAddr {
+        self.endpoint().addr()
+    }
+
+    pub async fn pull(&self, peer: EndpointAddr, request: PageRequest) -> Result<Continuation> {
+        let lease = self.transport.slots.start(peer.id)?;
+        tokio::time::timeout(ROUND, async {
+            let remote = peer.id;
+            self.transport
+                .blocking(Some(&lease), move |t| {
+                    t.host.ready()?;
+                    t.host.member(remote)?;
+                    Ok(())
+                })
+                .await?;
+            let conn = self.endpoint().connect(peer, SYNC_V2_ALPN).await?;
+            self.transport.pull(&conn, &lease, request).await
+        })
+        .await?
+    }
+
+    pub async fn admit<T>(
+        &self,
+        peer: EndpointAddr,
+        kind: AdmissionKind,
+        exchange: impl for<'a> FnOnce(
+            &'a mut framing::AdmissionChannel,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    ) -> Result<T> {
+        framing::admission_round(self.endpoint(), &self.transport.slots, peer, kind, exchange).await
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.router.shutdown().await?;
+        Ok(())
+    }
 }
 
 /// Run a profile step on tokio's blocking pool.

@@ -4,6 +4,24 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native v2 transport acknowledges durable framed progress
+
+Decided for KOB-462. Native v2 uses separate `krnl/sync/2`, `krnl/join/2`, and
+`krnl/pair/2` ALPNs. Each frame uses a four-byte big-endian length, a checked format byte,
+and a postcard record. A pull is one direction. It interleaves authorized history, inventory
+and exact-hash proof requests and ends with an explicit continuation. The sender advances
+its history cursor after the receiver acknowledges encrypted staging or a durable commit.
+Exact commit receipts cover a final ACK lost after application. Exact-hash proof fragments
+also keep their next byte offset in an encrypted `proof-stage/2` setting after staging.
+
+Frame and bidirectional round ceilings are 256 KiB and 8 MiB. A round carries up to 512
+data records. One endpoint lease per peer and four per core also cover admission connections.
+An in-flight blocking commit keeps its lease through cancellation. Staging uses the sync
+database's 64 MiB per-peer and 256 MiB per-core limits. A logical item is capped at 64 MiB
+less 64 KiB to leave space for fragment overhead. A larger item receives an explicit refusal
+that can be acknowledged. A partial item finishes before the turn advances, which bounds
+staged work across routes. The attachment route has a handler seam for A13.
+
 ## 21 Nov 2026: native onboarding binds sign-in after the baseline and user row arrive
 
 Decided for KOB-446 and KOB-510. Native join, pairing and recovery share a version-2
