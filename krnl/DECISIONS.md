@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: retired authorities transfer receipts before successor activation
+
+Decided for KOB-385. The first authority may activate from its signed pin. Every later
+authority imports the complete version-2 ledger snapshot of its durably retired predecessor
+before accepting commands. The host authenticates the exact snapshot bytes from that predecessor
+and binds them to the accepted authority transition. The encrypted transfer is for the named
+successor only. The snapshot includes all committed receipts, retired epochs and finished resource
+generations. The predecessor can reconstruct the snapshot after a restart.
+
+A replay matches the workspace, request ID, authenticated claimant and intent digest. The digest
+commits the original resource scope and action. The host authorizes that scope under current
+rights even when the effect deleted the target. The active epoch is required for new execution.
+A recovered start reply never grants another launch permit.
+
 ## 21 Nov 2026: native v2 transport acknowledges durable framed progress
 
 Decided for KOB-462. Native v2 uses separate `krnl/sync/2`, `krnl/join/2`, and
