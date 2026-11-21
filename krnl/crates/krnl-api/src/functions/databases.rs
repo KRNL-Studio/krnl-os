@@ -935,7 +935,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let key_of = |values: &Map<String, Value>| {
         key_property.map(|k| stable_serialize(values.get(k).unwrap_or(&Value::Null))).unwrap_or_default()
     };
-    // Rows by key: an id, until each new row is written and has its own.
+    // Rows by key, including rows already staged in this batch.
     let mut by_key: HashMap<String, String> = HashMap::new();
     let mut rows_by_id: HashMap<String, Value> = HashMap::new();
     for row in found {
@@ -954,11 +954,12 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let mut changes: Vec<Value> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     let mut originals: HashMap<String, Map<String, Value>> = HashMap::new();
-    let now = js_number(now_ms());
+    let batch_time = now_ms();
+    let now = js_number(batch_time);
     let row_count = row_count(&database);
     let next_sequence = field(&database, "nextSequence").as_f64().unwrap_or(0.0);
     let preset_page = preset.as_ref().and_then(|p| p.get("pageId")).and_then(Value::as_str).map(str::to_owned);
-    for raw in inputs {
+    for (i, raw) in inputs.into_iter().enumerate() {
         let mut input = raw;
         let k = key_of(&input);
         let existing = key_property.and_then(|_| by_key.get(&k).cloned());
@@ -976,10 +977,11 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
                 }
                 validate_cell(&title, &input[&title_id])?;
                 let sequence = next_sequence + fresh.len() as f64;
-                // A stand-in id until the row is written, which gives it its own.
                 let id = krnl_core::new_id(Table::DatabaseRows);
                 let row = json!({
                     "_id": id,
+                    // TS: hub/convex/databases.ts:502
+                    "_creationTime": js_number(batch_time + i as f64 / 1000.0),
                     "workspaceId": me["workspaceId"],
                     "databaseId": database_id,
                     "values": {},
@@ -1036,23 +1038,12 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         rows_by_id.insert(id.clone(), row);
         ids.push(id);
     }
-    // New rows are written with ids of their own, which take the stand-ins' place everywhere.
-    let mut real: HashMap<String, String> = HashMap::new();
-    for stand_in in &fresh {
-        let mut row = rows_by_id[stand_in].as_object().cloned().unwrap_or_default();
-        row.remove("_id");
-        let id = w.insert(Table::DatabaseRows, row)?;
-        // Its created time is the row's own, which it has only now.
-        if let Some(stored) = w.get(Table::DatabaseRows, &id)? {
-            let stored = Value::Object(stored);
-            let values = automatic_values(&database, &stored, &values_of(&stored));
-            if Value::Object(values.clone()) != stored["values"] {
-                patch(w, Table::DatabaseRows, &id, json!({ "values": values }))?;
-            }
-        }
-        real.insert(stand_in.clone(), id);
+    // TS: hub/convex/databases.ts:554-557. Carry the staged id and creation time into the store and sync.
+    for id in &fresh {
+        let row = rows_by_id[id].as_object().expect("a staged row");
+        let created = row["_creationTime"].as_f64().expect("a staged creation time");
+        w.insert_moved(Table::DatabaseRows, id, created, row.clone())?;
     }
-    let real_id = |id: &String| real.get(id).cloned().unwrap_or_else(|| id.clone());
     let existing: Vec<Doc> = staged
         .iter()
         .filter(|id| !fresh.contains(id))
@@ -1063,7 +1054,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         let row = &rows_by_id[id];
         let empty = Map::new();
         let before = originals.get(id).unwrap_or(&empty);
-        sync_relations(w, me, &database, &real_id(id), before, &values_of(row), &batch_id)?;
+        sync_relations(w, me, &database, id, before, &values_of(row), &batch_id)?;
     }
     patch(
         w,
@@ -1075,22 +1066,19 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     // TS: databases.ts:570-577
     if let Some(source) = &preset_page {
         for id in &fresh {
-            let id = real_id(id);
-            let copied = copy_template_page(ctx, w, me, database_id, &id, source)?;
-            let row = w.get(Table::DatabaseRows, &id)?.expect("new row");
+            let copied = copy_template_page(ctx, w, me, database_id, id, source)?;
+            let row = w.get(Table::DatabaseRows, id)?.expect("new row");
             let values = copy_file_values(props, &row["values"], &copied);
-            patch(w, Table::DatabaseRows, &id, json!({ "values": values }))?;
+            patch(w, Table::DatabaseRows, id, json!({ "values": values }))?;
         }
     }
-    for mut c in changes {
-        c["rowId"] = json!(real_id(&js_string(Some(&c["rowId"]))));
+    for c in changes {
         w.insert(Table::DatabaseChanges, fields(c))?;
     }
-    let staged_ids: Vec<String> = staged.iter().map(&real_id).collect();
     if preset_page.is_none() && !props.iter().any(|p| field(p, "type") == "relation") {
         let mut inserted = Vec::new();
         for id in &fresh {
-            if let Some(row) = w.get(Table::DatabaseRows, &real_id(id))? {
+            if let Some(row) = w.get(Table::DatabaseRows, id)? {
                 inserted.push(Value::Object(row));
             }
         }
@@ -1100,11 +1088,11 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
             refresh_computed(w, &existing)?;
         }
     } else {
-        refresh_computed(w, &staged_ids)?;
+        refresh_computed(w, &staged)?;
     }
     let added = fresh.len();
     Ok(json!({
-        "ids": ids.iter().map(&real_id).collect::<Vec<_>>(),
+        "ids": ids,
         "batchId": batch_id,
         "added": added,
         "updated": rows.len() - added,

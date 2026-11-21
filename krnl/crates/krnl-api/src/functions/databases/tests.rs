@@ -829,6 +829,43 @@ fn automatic_properties_added_after_rows_exist_fill_those_rows_and_a_prefix_chan
     assert_eq!(uids, [json!("JOB-1"), json!("JOB-2")]);
 }
 
+// TS: hub/convex/databases.ts:490-515
+#[test]
+fn bulk_add_keeps_the_staged_creation_times_at_the_original_input_positions() {
+    let w = World::new("bulk-created-time");
+    let db = create(
+        &w,
+        "Leads",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"made","name":"Created","type":"created_time"},
+        ]),
+    );
+    let d = Db { w, db };
+    let (_, before) = d.w.app.store.ops_since(0, 1000).unwrap();
+    let added = d.call(
+        "databases:rowsAdd",
+        json!({
+            "keyProperty":"title","rows":[{"title":"First"},{"title":"First"},{"title":"Third"}],
+        }),
+    );
+    let ids = ids(&added);
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[0], ids[2]);
+    let page = d.view(json!({}));
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let staged = rows[0]["editedAt"].as_f64().unwrap();
+    let log = d.w.app.store.ops_since(before, 1000).unwrap().0;
+    for (row, position) in rows.iter().zip([0.0, 2.0]) {
+        let expected = staged + position / 1000.0;
+        assert_eq!(row["_creationTime"].as_f64(), Some(expected));
+        assert_eq!(row["values"]["made"].as_f64(), Some(expected));
+        let creation = log.iter().find(|op| op.field == "_creationTime" && row["_id"] == op.id).unwrap();
+        assert_eq!(creation.value.as_ref().and_then(Value::as_f64), Some(expected));
+    }
+}
+
 #[test]
 fn file_uploads_to_one_row_both_survive_and_a_file_from_another_row_page_is_refused() {
     let w = World::new("append-files");
