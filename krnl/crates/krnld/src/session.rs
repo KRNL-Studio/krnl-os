@@ -95,6 +95,8 @@ impl std::fmt::Debug for Tap {
 
 pub(crate) type EndHook = Arc<dyn Fn() + Send + Sync>;
 
+const STARTING_MARKER: &str = "starting";
+
 pub struct Session {
     pub id: String,
     dir: PathBuf,
@@ -195,6 +197,10 @@ impl Session {
         let (cols, rows) = clamp_size(cmd.cols, cmd.rows);
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         fs::create_dir_all(dir)?;
+        let starting = dir.join(STARTING_MARKER);
+        // Save the marker before writing anything the loader would accept.
+        fs::OpenOptions::new().write(true).create_new(true).open(&starting)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
         let log = OutputLog::create(&dir.join("out"), Limits::default())?;
         let pair = native_pty_system().openpty(size)?;
         let reader = terminal_reader(&*pair.master)?;
@@ -312,6 +318,10 @@ impl Session {
         if let Err(e) = session.persist() {
             tracing::warn!(session = %id, "could not save the session: {e}");
         }
+        // The child and its waiter are ready. Only now can a restart load this directory.
+        if let Err(e) = fs::remove_file(starting).and_then(|()| fs::File::open(dir)?.sync_all()) {
+            tracing::warn!(session = %id, "could not publish the session: {e}");
+        }
         let _ = session.changes.send(session.view());
         Ok(session)
     }
@@ -345,6 +355,10 @@ impl Session {
     /// A session left on disk by an earlier krnld. One still marked running was cut off when
     /// that krnld stopped (its PTY closed with it), so it is ended with no known exit.
     pub fn load(dir: PathBuf, changes: broadcast::Sender<SessionView>) -> Option<Arc<Session>> {
+        // An interrupted or failed spawn may leave both metadata and output on disk.
+        if !matches!(fs::symlink_metadata(dir.join(STARTING_MARKER)), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
         let mut view: SessionView = serde_json::from_slice(&fs::read(dir.join("session.json")).ok()?).ok()?;
         let log = OutputLog::open(&dir.join("out"), Limits::default()).ok()?;
         view.end = log.end();
@@ -764,6 +778,50 @@ fn wait_without_reaping(pid: Option<u32>) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+
+    #[test]
+    fn a_failed_spawn_left_on_disk_is_invisible_to_reload() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = Temp(std::env::temp_dir().join(format!("krnld-test-unpublished-{}", uuid::Uuid::now_v7().simple())));
+        fs::create_dir(&temp.0).unwrap();
+        let cmd = Command {
+            kind: Kind::Shell,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf started".into()],
+            cwd: temp.0.clone(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            title: "test".into(),
+            run: None,
+            key: None,
+            cols: 80,
+            rows: 24,
+            tap: None,
+            keep_open: false,
+        };
+        let changes = broadcast::channel(8).0;
+        let dir = temp.0.join("s_incomplete");
+        FAIL_WAIT_THREAD.set(true);
+        // Bypass the cleanup in spawn to simulate a directory the file system could not remove.
+        assert!(Session::start("s_incomplete".into(), &dir, cmd.clone(), changes.clone(), None).is_err());
+        assert!(dir.join("session.json").is_file());
+        assert!(Session::load(dir, changes.clone()).is_none());
+
+        let dir = temp.0.join("s_published");
+        let session = Session::spawn("s_published".into(), dir.clone(), cmd, changes.clone()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !session.settled() {
+            assert!(std::time::Instant::now() < deadline, "the successful session ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Session::load(dir, changes).is_some());
+    }
 
     #[test]
     fn a_wait_thread_failure_leaves_the_command_unstarted_for_retry() {
