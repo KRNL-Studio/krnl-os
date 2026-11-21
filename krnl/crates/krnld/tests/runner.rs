@@ -507,9 +507,9 @@ async fn an_update_press_goes_to_krnlds_updates_once_and_new_runs_wait_while_it_
     updates.hold_runs(true);
     runner.cycle().await.unwrap();
     assert!(hub.args("run_claim").is_empty(), "new runs wait for the update");
-    // The press was handed over and kept: the same press again is not new.
+    // The press is kept pending for the updater. The same press again is not new.
     assert!(!updates.requested(1762500000000.0));
-    assert_eq!(std::fs::read_to_string(device.dir.join("update-request")).unwrap(), "1762500000000");
+    assert_eq!(std::fs::read_to_string(device.dir.join("update-request")).unwrap(), "-1762500000000");
     updates.hold_runs(false);
     runner.cycle().await.unwrap();
     assert_eq!(hub.args("run_claim").len(), 1);

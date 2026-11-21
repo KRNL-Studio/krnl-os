@@ -293,7 +293,7 @@ fn state_dir(cfg: &Config, make: bool) -> Option<PathBuf> {
 
 /// Writes a file only this account can read, whole or not at all: through a new file of a name
 /// no one else can have made first (so not through a link someone put there), then renamed.
-fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

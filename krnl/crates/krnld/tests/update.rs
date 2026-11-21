@@ -458,17 +458,30 @@ async fn with_automatic_updates_off_a_scheduled_check_only_says_a_release_is_out
 }
 
 #[tokio::test]
-async fn each_update_press_is_acted_on_once_across_a_restart() {
+async fn a_pending_update_press_is_recovered_across_a_restart() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
     let m = common::machine();
     let updates = update::Updates::new(&m.dir, true);
     assert!(!updates.requested(0.0), "no press");
     assert!(updates.requested(5.0));
     assert!(!updates.requested(5.0) && !updates.requested(4.0));
-    // krnld starts again, on the same state folder.
-    let again = update::Updates::new(&m.dir, true);
-    assert!(!again.requested(5.0));
-    assert!(again.requested(6.0));
-    assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "6");
+    let marker = m.dir.join("update-request");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-5");
+    // krnld starts again, without another runner poll. The stored press starts the check.
+    let updates = update::Updates::new(&m.dir, true);
+    assert!(!updates.requested(5.0));
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let (version, held) = tokio::time::timeout(
+        Duration::from_secs(15),
+        update::keep_current_on(&m.daemon, &source, &here.exe, &updates, &schedule),
+    )
+    .await
+    .unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "5");
+    assert!(!update::Updates::new(&m.dir, true).requested(5.0));
+    drop(held);
 }
 
 #[tokio::test]

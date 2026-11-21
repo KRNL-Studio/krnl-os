@@ -1374,14 +1374,15 @@ const KIT_ON = !!kit && !ONCE && kit.selfUpdating();
 const KIT_EVERY_MS = 6 * 3_600_000;
 const KIT_RETRY_MS = 5 * 60_000; // after a failed update (often a newer deploy landing mid-download)
 const KIT_RETRIES = 3;
-// The newest Update press this device has handled, kept on disk so a press made while the runner
-// was down is still acted on after it starts, and no press is acted on twice across a restart.
+// A negative timestamp marks a pending press. Positive timestamps are handled, including markers
+// already written by older kits. A restart resumes a pending press even if the hub is unreachable.
 const REQUEST_FILE = kit ? path.join(kit.KIT_DIR, 'kit-request') : null;
-let handledRequest = 0;
+let savedRequest = 0;
 try {
-  handledRequest = Number(fs.readFileSync(REQUEST_FILE, 'utf8')) || 0;
+  const at = Number(fs.readFileSync(REQUEST_FILE, 'utf8'));
+  if (Number.isFinite(at)) savedRequest = at;
 } catch {
-  /* none handled yet: any press waiting is checked once (a no-op if the kit is current) */
+  /* no request on disk yet */
 }
 let pendingKit = null; // { manifest, pressed }: a verified kit waiting for the runs to end
 let applying = false;
@@ -1396,22 +1397,24 @@ async function checkKit(why, mode) {
   if (!KIT_ON || stopping) return;
   if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
+  const request = mode === 'pressed' && savedRequest < 0 ? -savedRequest : 0;
   const apply = mode !== 'scheduled' || cfg.autoUpdate;
   try {
     const r = await kit.checkForUpdate(cfg);
     if (!r.available) {
       retries = 0;
       pendingKit = null;
+      acknowledgeRequest(request);
       return log(`kit ${r.current} is current (${why})`);
     }
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
     const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
-    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed };
+    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
     await kitWhenIdle();
   } catch (e) {
     say(`kit update check failed (${e.message}); the current kit stays`);
-    if (apply) retryKit(mode);
+    if (apply) retryKit(mode, undefined, request);
   } finally {
     checking = false;
     if (checkAgain !== null) {
@@ -1423,11 +1426,12 @@ async function checkKit(why, mode) {
 }
 
 /** Try a failed update again in a few minutes, a few times, before leaving it to the 6-hourly check. */
-function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode === 'pressed' ? 'pressed' : 'retry')) {
+function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode === 'pressed' ? 'pressed' : 'retry'), request) {
   clearTimeout(retryTimer);
   if (retries >= KIT_RETRIES) {
     retries = 0;
     pendingKit = null; // and new runs are claimed again
+    acknowledgeRequest(request);
     return say('kit update: giving up until the next scheduled check');
   }
   retries++;
@@ -1449,10 +1453,11 @@ async function kitWhenIdle() {
     // A swap that stopped part way is finished from its journal, with no download, so keep the kit.
     if (e.partial) {
       pendingKit = waiting;
-      return retryKit('retry', () => void kitWhenIdle());
+      return retryKit('retry', () => void kitWhenIdle(), waiting.request);
     }
-    return retryKit(waiting.pressed ? 'pressed' : 'retry');
+    return retryKit(waiting.pressed ? 'pressed' : 'retry', undefined, waiting.request);
   }
+  acknowledgeRequest(waiting.request);
   stopping = true;
   say(`kit updated to ${waiting.manifest.version}; restarting on the new code`);
   restartOnNewCode();
@@ -1478,15 +1483,25 @@ function restartOnNewCode() {
 /** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever
  *  autoUpdate says. `at` is when, from the device key; each press is acted on once. */
 function updateRequested(at) {
-  if (!KIT_ON || !at || at <= handledRequest) return;
-  handledRequest = at;
+  if (!KIT_ON || !Number.isFinite(at) || at <= Math.abs(savedRequest)) return;
   try {
-    fs.writeFileSync(REQUEST_FILE, String(at));
+    writePrivateState(REQUEST_FILE, -at);
   } catch {
-    /* acted on all the same */
+    return log('could not save the Update press');
   }
+  savedRequest = -at;
   retries = 0;
   void checkKit('Update pressed in KRNL OS', 'pressed');
+}
+
+function acknowledgeRequest(at) {
+  if (!(at > 0) || savedRequest !== -at) return;
+  try {
+    writePrivateState(REQUEST_FILE, at);
+    savedRequest = at;
+  } catch {
+    log('could not acknowledge the Update press');
+  }
 }
 
 /** An older kit put its tools into this person's Claude Code and Codex as `atlas`; they are `krnl-os`
@@ -1615,4 +1630,5 @@ if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
 await resendReports();
 await recoverLaunches();
+if (KIT_ON && savedRequest < 0) void checkKit('resuming Update pressed in KRNL OS', 'pressed');
 await loop();

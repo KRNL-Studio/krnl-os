@@ -457,8 +457,8 @@ pub struct Updates {
     auto: bool,
     /// TS: REQUEST_FILE, `kit-request`.
     file: std::path::PathBuf,
-    /// TS: handledRequest.
-    handled: std::sync::Mutex<f64>,
+    /// TS: savedRequest. A negative timestamp on disk is pending; a positive one was handled.
+    saved: std::sync::Mutex<f64>,
     pressed: tokio::sync::Notify,
     /// How many new presses there have been, so one taken while a release waits still restarts
     /// the retries. TS: retryKit's `attempts = 0` on each press
@@ -472,21 +472,23 @@ impl Updates {
     /// The updates of the krnld whose state folder is `state`.
     pub fn new(state: &Path, auto: bool) -> Updates {
         let file = state.join("update-request");
-        // TS: `Number(readFileSync(REQUEST_FILE, 'utf8')) || 0`: none handled yet, so any press
-        // waiting is checked once (nothing happens if krnld is current).
-        let handled = std::fs::read_to_string(&file)
+        let saved = std::fs::read_to_string(&file)
             .ok()
             .and_then(|t| t.trim().parse::<f64>().ok())
             .filter(|n| n.is_finite())
             .unwrap_or(0.0);
-        Updates {
+        let updates = Updates {
             auto,
             file,
-            handled: std::sync::Mutex::new(handled),
+            saved: std::sync::Mutex::new(saved),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
+        };
+        if saved < 0.0 {
+            updates.pressed.notify_one();
         }
+        updates
     }
 
     /// Updates that keep no press, for a check made once.
@@ -494,7 +496,7 @@ impl Updates {
         Updates {
             auto,
             file: std::path::PathBuf::new(),
-            handled: std::sync::Mutex::new(0.0),
+            saved: std::sync::Mutex::new(0.0),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
@@ -505,19 +507,39 @@ impl Updates {
     /// runnerWatch): check now and take a release, whatever `auto` says. Returns whether this
     /// press is new; one already handled changes nothing. TS: atlas-runner.mjs updateRequested
     pub fn requested(&self, at: f64) -> bool {
-        let mut handled = self.handled.lock().unwrap_or_else(|e| e.into_inner());
-        // TS: `!at || at <= handledRequest` (NaN is never newer)
-        if at.is_nan() || at <= *handled {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if !at.is_finite() || at <= saved.abs() {
             return false;
         }
-        *handled = at;
-        // Acted on all the same if it cannot be kept.
-        if let Err(e) = std::fs::write(&self.file, at.to_string()) {
-            tracing::debug!("could not keep the Update press in {}: {e}", self.file.display());
+        if let Err(e) = self.save(-at) {
+            tracing::debug!("could not save the Update press in {}: {e}", self.file.display());
+            return false;
         }
+        *saved = -at;
         self.presses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.pressed.notify_one();
         true
+    }
+
+    fn save(&self, at: f64) -> std::io::Result<()> {
+        crate::runner::write_private(&self.file, at.to_string().as_bytes())?;
+        if let Some(parent) = self.file.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// A check or install only acknowledges the press it processed. A newer one stays pending.
+    fn acknowledge(&self, generation: u64) {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved >= 0.0 || generation != self.presses.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Err(e) = self.save(-*saved) {
+            tracing::debug!("could not acknowledge the Update press in {}: {e}", self.file.display());
+        } else {
+            *saved = -*saved;
+        }
     }
 
     /// Whether new runs wait: a release found after a press, waiting for the running work to end.
@@ -610,6 +632,9 @@ pub async fn keep_current_on(
                     continue;
                 }
                 if retries >= schedule.retries {
+                    if mode == Mode::Pressed {
+                        updates.acknowledge(presses);
+                    }
                     retries = 0;
                     retry = None;
                     tracing::info!("krnld update: giving up until the next scheduled check");
@@ -640,8 +665,14 @@ async fn take_as(
     mode: &mut Mode,
     apply: bool,
 ) -> anyhow::Result<Option<(Version, Held)>> {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut seen = updates.presses.load(SeqCst);
     let running = running();
     let Some(mut release) = check(source, &running).await? else {
+        if *mode == Mode::Pressed {
+            updates.acknowledge(seen);
+        }
         tracing::debug!("krnld {running} is the newest release");
         return Ok(None);
     };
@@ -661,6 +692,7 @@ async fn take_as(
             held = daemon.hold_when_idle() => break held,
             // TS: a press while a kit waits checks again, and a newer release takes its place.
             () = updates.pressed.notified() => {
+                seen = updates.presses.load(SeqCst);
                 *mode = Mode::Pressed;
                 updates.hold_runs(true);
                 match check(source, &release.version).await {
@@ -685,6 +717,9 @@ async fn take_as(
         updates.hold_runs(false);
         drop(held);
         return Err(e);
+    }
+    if *mode == Mode::Pressed {
+        updates.acknowledge(seen);
     }
     Ok(Some((release.version, held)))
 }

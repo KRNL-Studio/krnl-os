@@ -55,6 +55,7 @@ type FakeHubOptions = {
   rejectKey?: () => boolean;
   cancelled?: () => boolean;
   launchDelay?: number;
+  update?: () => number | null;
   onClaim?: (call: Call) => void;
 };
 
@@ -63,7 +64,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -83,7 +84,7 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
       let result: unknown = {};
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
-        result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: cancelled() ? [id] : [], update: null };
+        result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: cancelled() ? [id] : [], update: update() };
       } else if (b.action === 'run_claim') {
         onClaim(call);
         const nonce = b.args?.nonce;
@@ -147,6 +148,15 @@ function kitCopy(url: string, source: (dir: string) => string) {
   const config = path.join(dir, 'agent.json');
   fs.writeFileSync(config, JSON.stringify({ url, key: DEVICE_KEY, device: 'testbox', agents: { fake: { cmd: [process.execPath, child] } }, dirs: { default: dir } }), { mode: 0o600 });
   return { dir, config, runner: path.join(dir, 'atlas-runner.mjs') };
+}
+
+function stubUpdateKit(dir: string, implementation: string) {
+  fs.writeFileSync(path.join(dir, 'atlas-kit.mjs'), `import fs from 'node:fs';
+export const KIT_DIR = ${JSON.stringify(dir)};
+export const RESTART_CODE = 75;
+export const localKitVersion = () => '1';
+export const selfUpdating = () => true;
+${implementation}`);
 }
 
 // A device key in the runner's own environment must not reach a sealed run's child either.
@@ -383,6 +393,39 @@ test('a cancellation already seen during launch prevents the command from starti
   } finally {
     runner.p.kill('SIGTERM');
     await runner.closed;
+  }
+});
+
+test.skipIf(process.platform === 'win32')('a restart picks up a durable Update press whose check had not finished (KOB-480)', async () => {
+  let update: number | null = 1;
+  const hub = await fakeHub({ ids: [], update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, String.raw`export async function checkForUpdate() {
+  fs.appendFileSync(KIT_DIR + '/checks', 'check\n');
+  while (!fs.existsSync(KIT_DIR + '/ready')) await new Promise((r) => setTimeout(r, 20));
+  return { available: false, current: '1' };
+}`);
+  const first = startKit(copy, {}, false);
+  let second: typeof first | undefined;
+  const request = path.join(copy.dir, 'kit-request');
+  const checks = path.join(copy.dir, 'checks');
+  try {
+    await until(() => fs.existsSync(checks));
+    first.p.kill('SIGKILL');
+    await first.closed;
+    expect(fs.readFileSync(request, 'utf8')).toBe('-1');
+
+    update = null;
+    fs.writeFileSync(path.join(copy.dir, 'ready'), '');
+    second = startKit(copy, {}, false);
+    await until(() => fs.readFileSync(request, 'utf8') === '1');
+    expect(fs.readFileSync(checks, 'utf8')).toBe('check\ncheck\n');
+  } finally {
+    for (const runner of [first, second]) {
+      if (!runner) continue;
+      runner.p.kill('SIGTERM');
+      await runner.closed;
+    }
   }
 });
 
