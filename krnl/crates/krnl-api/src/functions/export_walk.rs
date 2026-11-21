@@ -148,8 +148,14 @@ fn kept_batch(
     let mut columns: Vec<String> = hop.extra.map(sort_expr).into_iter().flatten().collect();
     columns.extend(["created".to_owned(), "id".to_owned()]);
     let (keys, sort) = (columns.len(), columns.join(", "));
-    let mut sql = format!("select id, created, doc, {sort} from importedRows where tbl = ? and workspaceId = ?");
-    let mut values = vec![Sql::Text(hop.table.to_owned()), Sql::Text(workspace.to_owned())];
+    // The literal table lets SQLite use the partial index for the activity's creation order.
+    let (table, mut values) = if hop.table == "issueActivity" {
+        ("'issueActivity'", Vec::new())
+    } else {
+        ("?", vec![Sql::Text(hop.table.to_owned())])
+    };
+    let mut sql = format!("select id, created, doc, {sort} from importedRows where tbl = {table} and workspaceId = ?");
+    values.push(Sql::Text(workspace.to_owned()));
     for &(field, source) in &hop.eq {
         sql.push_str(&format!(" and {} = ?", kept_field(field)));
         values.push(sql_value(parent.get(source).unwrap_or(&Value::Null)));
