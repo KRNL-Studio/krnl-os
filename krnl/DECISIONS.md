@@ -4,6 +4,32 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: the desktop links and imports with a GitHub user token
+
+Decided in KOB-187, plan G2. The owner or admin uses their local GitHub user credential to list
+installations and repositories. Linking and each issue import batch prove repository access before
+fetching and again before committing. The desktop claims an installation when a repository first
+links and rejects an installation claimed by another workspace. Single-device writes use the
+existing repository and issue helpers. Sync authority integration (R7) is pending. New native
+links start with automatic issue movement off while GitHub activity polling is pending (G3).
+
+## 21 Nov 2026: the desktop confirms GitHub sign-in through Device Flow
+
+Decided in KOB-187, plan G1. A desktop build with the KRNL GitHub App's public Client ID lets a
+workspace owner or admin request a code. The app opens GitHub in the default browser and asks
+the person to confirm the account it verified with GitHub before saving the rotating token pair
+in the system keychain for the local profile. Renewal is serialised with account replacement and
+disconnect. An uncertain renewal requires a fresh sign-in. The hosted installation callback
+and installation-token flow continue to use their existing configuration.
+
+## 21 Nov 2026: the desktop GitHub webhook is disabled
+
+KOB-187 decision D1 keeps the hosted callback and webhook in the headless core for parity.
+The desktop setup route redirects home and its webhook returns 503. The loopback desktop uses
+Device Flow for user approval and will use polling for GitHub activity (plan G3 and decision D2).
+The agent GitHub tools that fetch from GitHub still require the hosted App configuration, so a
+device key or a run cannot borrow a person's GitHub sign-in.
+
 ## 21 Nov 2026: batch run links can arrive before their runs
 
 KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
@@ -200,21 +226,6 @@ success. A cron-authorized `?deep=1` also checks hosted configuration
 any query string (`krnl/crates/krnl-api/src/lib.rs:511`). It is a liveness check for the loopback
 server and reports whether the running build serves test identities. The desktop opens its local
 store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
-
-## 21 Nov 2026: desktop GitHub needs Device Flow and polling
-
-Under KOB-187 decision D1, TypeScript and the core read six `GITHUB_*` settings from the
-environment (`hub/convex/lib/github.ts:18-29`, `krnl/crates/krnl-api/src/functions/github_lib.rs:53-69`,
-`krnl/crates/krnl-api/src/outbound.rs:107-110`). The desktop starts the core without setting them
-(`krnl/crates/krnl-desktop/src/main.rs:274-288`). With those settings unset, connecting, listing
-available repositories, linking and importing use “GitHub is not set up here yet.” The project
-status reports `configured: false`, setup redirects to `/`, and the webhook returns 503 “GitHub is
-not set up” (`krnl/crates/krnl-api/src/functions/github_actions.rs:34-47`,
-`krnl/crates/krnl-api/src/functions/github.rs:143`,
-`krnl/crates/krnl-api/src/functions/github_http.rs:52-57,139-147,218-221`).
-The desktop listener is bound to loopback, so GitHub cannot deliver webhooks to it
-(`krnl/crates/krnl-desktop/src/main.rs:229-242`, `krnl/crates/krnl-api/src/lib.rs:536-540`).
-Device Flow would supply a user sign-in and polling would bring changes to the desktop.
 
 ## 21 Nov 2026: Google Sheets redirects return from their headers
 

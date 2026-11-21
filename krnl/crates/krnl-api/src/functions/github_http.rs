@@ -20,7 +20,7 @@ use super::github::{project_args, save_installation, Installed};
 use super::github_actions::NOT_SET_UP;
 use super::github_ingest::ingest;
 use super::github_lib::{
-    digest, gh, github_config, read_state, sign_state, user_token, verify_signature, GitHubConfig, Init, State as Sent,
+    digest, gh, hosted_config, read_state, sign_state, user_token, verify_signature, GitHubConfig, Init, State as Sent,
 };
 use super::github_management::managed;
 use super::js::{js_number_text, js_slice};
@@ -52,7 +52,7 @@ const WEBHOOK_MAX_BYTES: usize = 4_500_000;
 fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let project_id = project_args(a)?;
     let (project, me) = managed(ctx, w, &project_id, None)?;
-    let Some(c) = github_config(&ctx.app.outbound) else {
+    let Some(c) = hosted_config(ctx.app) else {
         return Err(AppError::app("bad_request", NOT_SET_UP));
     };
     let state = sign_state(
@@ -141,7 +141,7 @@ fn setup_answer(app: &App, query: &str) -> Response {
     let param = |name: &str| {
         url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
     };
-    let c = github_config(&app.outbound);
+    let c = hosted_config(app);
     let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, param("state").as_deref(), now_ms()));
     // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
     let (Some(c), Some(state)) = (c, state) else { return redirect("/") };
@@ -216,7 +216,8 @@ fn connect(app: &App, c: &GitHubConfig, state: &Sent, installation_id: f64, code
 /// GitHub webhooks for the App. The bounded request text is read to verify the signature before parsing JSON.
 // TS: http.ts:258-281
 async fn webhook(app: Arc<App>, req: Request) -> Response {
-    let Some(secret) = app.outbound.env("GITHUB_WEBHOOK_SECRET").filter(|s| !s.is_empty()) else {
+    let secret = if app.github_desktop { None } else { app.outbound.env("GITHUB_WEBHOOK_SECRET") };
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return reply(503, &json!({ "error": { "code": "not_configured", "message": "GitHub is not set up" } }));
     };
     let headers = req.headers().clone();

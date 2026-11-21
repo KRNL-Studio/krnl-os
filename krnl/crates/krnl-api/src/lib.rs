@@ -126,6 +126,8 @@ pub struct App {
     pub(crate) stored_total: storage::StoredTotal,
     /// Fresh OS authentication belongs only to this running native profile.
     native_auth: native_auth::NativeAuth,
+    github_desktop: bool,
+    github_device: Option<functions::github_device::Device>,
     /// The network and the configuration other services need (`outbound`): a route table in tests.
     pub outbound: outbound::Outbound,
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given
@@ -157,6 +159,8 @@ impl App {
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
+            github_desktop: false,
+            github_device: None,
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
@@ -176,6 +180,18 @@ impl App {
     /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
     pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
+    }
+
+    /// Enable native GitHub sign-in for this locked local profile. Only the desktop shell calls this.
+    pub fn install_github_device(
+        &mut self,
+        public_client_id: Option<&str>,
+        entry: krnl_keys::GitHubEntry,
+        open_browser: fn(&'static str) -> bool,
+    ) {
+        self.github_desktop = true;
+        self.github_device =
+            public_client_id.and_then(|id| functions::github_device::Device::new(id, entry, open_browser));
     }
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
@@ -574,7 +590,7 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let routes = Router::new()
+    let mut routes = Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route(native_auth::PATH, post(native_auth::reauthenticate))
@@ -596,10 +612,12 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
-        .fallback(static_ui)
-        .with_state(app.clone());
+        .fallback(static_ui);
+    if app.github_desktop {
+        routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
+    }
     Router::new()
-        .fallback_service(routes)
+        .fallback_service(routes.with_state(app.clone()))
         .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
         .layer(middleware::from_fn_with_state(app, local_only))
         .layer(middleware::from_fn(request_id))
