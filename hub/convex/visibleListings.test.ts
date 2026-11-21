@@ -33,7 +33,8 @@ test('boards in a folder I cannot open do not hide the board list or board searc
 });
 
 test('board search can seek to the active boards of one workspace in creation order', () => {
-  expect(ddlStatements().some((ddl) => /create index.*boards_by_workspaceid_and_archived.*workspaceId.*archived.*creation_time, id/i.test(ddl))).toBe(true);
+  const index = ddlStatements().find((ddl) => ddl.startsWith('create index if not exists ib_boards_by_workspaceid_and_archived '));
+  expect(index).toMatch(/jsonb_typeof\(doc->'workspaceId'\).*jsonb_typeof\(doc->'archived'\).*creation_time, \(id collate "C"\)\) where tbl = 'boards';$/);
 });
 
 test('the newest 1000 pages in a folder I cannot open do not hide an older page I can', async () => {

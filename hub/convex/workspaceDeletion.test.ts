@@ -213,6 +213,7 @@ test.each([true, false])('a rolled-back deletion due job retries with backoff (l
   await w.signedIn();
   const { at } = await w.rohit.mutation(api.workspaceDeletion.schedule, { workspaceId: w.ws, confirm: 'Audit Co' });
   const job = (await w.rohit.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.deletion!.job;
+  const runJobs = () => w.t.withEngine(() => runDueJobs());
   const readJob = async () => (await sql.unsafe(`select doc from ${w.t.schema}.documents where id = $1`, [job]))[0].doc;
   await sql.unsafe(`create function ${w.t.schema}.block_delete() returns trigger language plpgsql as $$
     begin raise exception 'Workspace is busy' using errcode = '55P03'; end $$;
@@ -222,15 +223,15 @@ test.each([true, false])('a rolled-back deletion due job retries with backoff (l
   vi.setSystemTime(at);
   for (const [retry, delay] of [60_000, 120_000, 240_000].entries()) {
     const next = Date.now() + delay;
-    await runDueJobs();
+    await runJobs();
     expect(await readJob()).toMatchObject({ scheduledTime: next, deletionRetries: retry + 1, state: { kind: 'pending' } });
     expect(await w.rohit.query(api.workspaces.get, { workspaceId: w.ws })).not.toBeNull();
     vi.setSystemTime(next - 1);
-    expect(await runDueJobs()).toBe(0);
+    expect(await runJobs()).toBe(0);
     vi.setSystemTime(next);
   }
   if (clears) await sql.unsafe(`drop trigger block_delete on ${w.t.schema}.documents`);
-  await runDueJobs();
+  await runJobs();
   expect(await readJob()).toMatchObject({ state: { kind: clears ? 'success' : 'failed' }, completedTime: Date.now() });
   expect((await w.rohit.query(api.workspaces.get, { workspaceId: w.ws })) === null).toBe(clears);
 });

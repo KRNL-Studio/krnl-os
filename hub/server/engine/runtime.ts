@@ -317,9 +317,9 @@ export async function* boardSearchRows(workspaceId: Id<'workspaces'>) {
   let last: Row | undefined;
   for (;;) {
     const p = new Params();
-    const workspace = compare(p, 'workspaceId', '=', workspaceId);
-    const after = last ? `and (creation_time, id) > (${p.add(last._creationTime)}::float8, ${p.add(last._id)}::text)` : '';
-    const rows = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc->>'name' as name, doc->>'projectId' as "projectId", doc->>'folderId' as "folderId" from ${D()} where tbl = 'boards' and ${workspace} and doc->'archived' = 'false'::jsonb ${after} order by creation_time, id limit 64`, p.values as never[]) as unknown as Row[];
+    const activeInWorkspace = [compare(p, 'workspaceId', '=', workspaceId), compare(p, 'archived', '=', false)].join(' and ');
+    const after = last ? `and (creation_time, id collate "C") > (${p.add(last._creationTime)}::float8, ${p.add(last._id)}::text)` : '';
+    const rows = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc->>'name' as name, doc->>'projectId' as "projectId", doc->>'folderId' as "folderId" from ${D()} where tbl = 'boards' and ${activeInWorkspace} ${after} order by ${orderBy(['_creationTime', '_id'], 'asc')} limit 64`, p.values as never[]) as unknown as Row[];
     for (const row of rows) yield { ...row, projectId: row.projectId ?? undefined, folderId: row.folderId ?? undefined };
     if (rows.length < 64) return;
     last = rows[rows.length - 1];
