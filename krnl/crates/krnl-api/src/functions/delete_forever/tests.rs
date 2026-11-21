@@ -1353,6 +1353,67 @@ fn a_database_goes_for_good_with_its_kept_form_and_rows() {
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
 }
 
+#[test]
+fn deleting_a_row_takes_its_kept_sub_items_and_incoming_edges() {
+    let x = Fx::new("purge-kept-sub-items");
+    let db = x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "name": "Home" }));
+    let other = x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "name": "Elsewhere" }));
+    let row = x.ok(&x.rohit, "databases:rowsAdd", json!({ "databaseId": db, "rows": [{}] }))["ids"][0].clone();
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("child", "databaseRows", json!({ "workspaceId": ws, "databaseId": db, "parentId": row })),
+            ("grandchild", "databaseRows", json!({ "workspaceId": ws, "databaseId": db, "parentId": "child" })),
+            ("incoming", "databaseRelationEdges", json!({ "databaseId": other, "targetId": "grandchild" })),
+            ("wrong-db", "databaseRows", json!({ "workspaceId": ws, "databaseId": other, "parentId": row })),
+        ],
+    );
+    x.remove(&x.rohit, "row", row.as_str().unwrap(), "Untitled").unwrap();
+    x.settle();
+    assert!(x.gone(Table::DatabaseRows, row.as_str().unwrap()));
+    assert_eq!(x.kept_ids(), (names(&["wrong-db"]), Vec::new()));
+}
+
+#[test]
+fn a_kept_file_follows_its_surviving_claim_when_the_import_workspace_goes() {
+    let x = Fx::new("purge-shared-kept-file");
+    let ws = x.s.ws.as_str();
+    let other = x.made(&x.rohit, "workspaces:create", json!({ "name": "Still here" }));
+    let doc = x.made(&x.rohit, "docs:create", json!({ "workspaceId": other, "title": "Pictures" }));
+    x.keep_files(ws, &names(&["shared"]));
+    x.keep(&other, &[("claim", "docMedia", json!({ "workspaceId": other, "docId": doc, "storageId": "shared" }))]);
+    x.w.app
+        .store
+        .write(|w| {
+            crate::functions::purge::purge(
+                w,
+                &crate::functions::purge::Root {
+                    kind: crate::functions::purge::RootKind::Workspace,
+                    id: ws.to_owned(),
+                },
+                crate::functions::purge::Options::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    x.settle();
+    assert_eq!(x.kept_ids(), (names(&["claim", "shared"]), names(&["shared"])));
+    x.w.app
+        .store
+        .read(|r| {
+            for table in ["importedRows", "importedFiles"] {
+                let owner: String =
+                    r.conn().query_row(&format!("select workspaceId from {table} where id = 'shared'"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(owner, other);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 // A kept row whose id is not of its table is no parent of anything, and stays (database_move_in.rs `move_one` leaves
 // it too): a kept row of the database named by a page's id does not take the changes of another database that name
 // that page's id as their row.

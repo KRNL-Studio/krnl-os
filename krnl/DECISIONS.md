@@ -4,6 +4,13 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: deletion follows kept row ownership and file claims
+
+The hosted backend walks live rows. The core also checks kept sub-items and their incoming edges
+during a purge, within the original workspace and database. Move-in checks the same ownership
+before it promotes a row or claim. A file still claimed in a surviving workspace keeps its bytes
+and moves its storage accounting to that workspace, following the live-file deletion rule.
+
 ## 21 Nov 2026: open work queue jobs keep their exported state
 
 The KOB-187 move-in decision preserves queued, working and in-review jobs. A native import holds

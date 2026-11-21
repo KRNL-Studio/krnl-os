@@ -1524,7 +1524,6 @@ fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
     let want = [
         "issues.parentId",
         "messages.parentId",
-        "databaseRows.parentId",
         "databaseRows.pageId",
         "databaseTemplates.pageId",
         "databaseForms.actorId",

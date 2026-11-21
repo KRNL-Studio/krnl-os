@@ -902,6 +902,10 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
 /// with the row, never the row with its page), nor a form's actor or publisher (members, whose purge must not
 /// take the forms). A table the core lacks has no such links in `parents`.
 fn followed(child: &str, field: &str, parent: &str) -> bool {
+    // deleteRow walks live sub-items itself. The kept walk owns sub-items that are still aside.
+    if child == "databaseRows" && field == "parentId" && parent == "databaseRows" {
+        return true;
+    }
     let Some(table) = Table::ALL.into_iter().find(|t| t.name() == child) else { return true };
     entry(table).is_some_and(|e| {
         e.parents.iter().any(|l| match l {
@@ -935,8 +939,20 @@ fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
 /// (the index's own order past its fields), at most `?4`, each with the file it claims and the page it holds.
 /// The cursor starts at i64::MIN so zero and negative rowids are read too.
 fn kept_rows_sql(field: &str) -> String {
+    let same_database = if field == "parentId" {
+        format!(
+            " and (tbl <> 'databaseRows' or ({} = ?2 and {} = coalesce(
+                (select doc ->> '$.databaseId' from databaseRows where id = ?3 and doc ->> '$.workspaceId' = ?2),
+                (select {} from importedRows where id = ?3 and tbl = 'databaseRows' and workspaceId = ?2))))",
+            kept_field("workspaceId"),
+            kept_field("databaseId"),
+            kept_field("databaseId")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
+        "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5{same_database}
          order by rowid limit ?4",
         kept_text("storageId"),
         kept_text(HELD),
@@ -970,6 +986,27 @@ fn kept_claim_sql() -> String {
 fn kept_claim(r: &Read, file: &str) -> AppResult<bool> {
     let [a, b, c] = super::files_access::MEDIA_TABLES;
     Ok(r.conn().query_row(&kept_claim_sql(), params![a, b, c, file], |row| row.get(0)).map_err(anyhow::Error::from)?)
+}
+
+/// The workspace of an independently kept claim that survives this workspace's purge.
+fn surviving_file_workspace(r: &Read, file: &str, leaving: &str) -> AppResult<Option<String>> {
+    if let Some(workspace) = claimed_file_workspace(r, file)? {
+        if workspace != leaving && r.get(Table::Workspaces, &workspace)?.is_some() {
+            return Ok(Some(workspace));
+        }
+    }
+    let [a, b, c] = super::files_access::MEDIA_TABLES;
+    let sql = format!(
+        "select workspaceId from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and {} = ?4
+         and workspaceId <> ?5 and exists(select 1 from workspaces where id = importedRows.workspaceId)
+         order by workspaceId limit 1",
+        kept_field("storageId"),
+        kept_text("storageId")
+    );
+    Ok(r.conn()
+        .query_row(&sql, params![a, b, c, file, leaving], |row| row.get(0))
+        .optional()
+        .map_err(anyhow::Error::from)?)
 }
 
 /// A kept row: its table, its id, the file it claims, the page it holds, the next kept table under it to look
@@ -1194,11 +1231,9 @@ fn drop_kept_under(
 fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
     let files = storage::stored_files_in(w, workspace_id, room as f64)?;
     for file in &files {
-        if let Some(claimed_in) = claimed_file_workspace(w, &file.id)? {
-            if claimed_in != workspace_id && w.get(Table::Workspaces, &claimed_in)?.is_some() {
-                storage::move_stored_file_workspace(w, &file.id, &claimed_in)?;
-                continue;
-            }
+        if let Some(claimed_in) = surviving_file_workspace(w, &file.id, workspace_id)? {
+            storage::move_stored_file_workspace(w, &file.id, &claimed_in)?;
+            continue;
         }
         storage::delete(w, &file.id)?;
         counts.files += 1;
@@ -1212,18 +1247,6 @@ fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room
 /// they name (`importedFiles`). Today they would be rows and files of the workspace, and they go with it.
 /// They are in none of the tables the walk goes through. True when there are none left.
 fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
-    let rows = w
-        .conn()
-        .execute(
-            "delete from importedRows where rowid in (select rowid from importedRows where workspaceId = ?1 limit ?2)",
-            params![workspace_id, room],
-        )
-        .map_err(anyhow::Error::from)? as i64;
-    counts.rows += rows;
-    if rows >= room {
-        return Ok(false);
-    }
-    let room = room - rows;
     let files: Vec<(String, f64)> = {
         let mut stmt = w
             .conn()
@@ -1235,11 +1258,35 @@ fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> A
         found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
     };
     for (id, size) in &files {
+        if let Some(claimed_in) = surviving_file_workspace(w, id, workspace_id)? {
+            w.conn()
+                .execute("update importedFiles set workspaceId = ?2 where id = ?1", params![id, claimed_in])
+                .map_err(anyhow::Error::from)?;
+            w.conn().execute(
+                "update importedRows set workspaceId = ?2,
+                 doc = case when json_valid(doc) then json_set(json_remove(doc, '$.owner', '$.grant'), '$.workspaceId', ?2) else doc end
+                 where id = ?1 and tbl = '_storage' and workspaceId = ?3",
+                params![id, claimed_in, workspace_id],
+            ).map_err(anyhow::Error::from)?;
+            continue;
+        }
         w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
         counts.files += 1;
         counts.bytes += size;
     }
-    Ok((files.len() as i64) < room)
+    let left = room - files.len() as i64;
+    if left <= 0 {
+        return Ok(false);
+    }
+    let rows = w
+        .conn()
+        .execute(
+            "delete from importedRows where rowid in (select rowid from importedRows where workspaceId = ?1 limit ?2)",
+            params![workspace_id, left],
+        )
+        .map_err(anyhow::Error::from)? as i64;
+    counts.rows += rows;
+    Ok(rows < left)
 }
 
 /// One pass over everything beneath the root: depth first, children before parents, stopping when the
