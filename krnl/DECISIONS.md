@@ -4,6 +4,17 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native issue assignments and former numbers survive settlement
+
+Decided for KOB-187. Settlement retains the original issued assignment and records former
+numbers in the indexed move history. A later winning claim can restore its original number.
+An unambiguous former bare key redirects, and a competing bare key resolves to its winner.
+Qualified aliases keep reaching their issue through the usual visibility check.
+
+Native agent reads, GitHub ingestion and the key query share the same bare-key resolver.
+A shared issue move allocates from a destination block and records the destination claim.
+Standalone moves keep using the project counter.
+
 ## 21 Nov 2026: native GitHub preflight preserves release work and live installations
 
 Decided for KOB-187. Preflight keeps the oldest repository row ID. A duplicate repository
@@ -48,8 +59,8 @@ The authority settles up to 64 replacements per receipt in fresh blocks and keep
 issue IDs. Each old issued spelling remains on the losing issue as an
 `issueNumberAliasV2:<KEY-N>` field. The native `keys:resolveIssue` query accepts
 `KEY-N~<issue ID>` with the current issue visibility checks. A bare old key keeps the
-winning issue. The native query supplies this lookup during an unsettled overlap. The
-existing agent and GitHub key readers use the settled issue numbers. H2 owns scheduling
+winning issue. The native, agent and GitHub readers use the shared resolver during an unsettled overlap.
+H2 owns scheduling
 with an authority that can read the affected Issues scopes and admission of the existing
 project counter and new claim writes.
 

@@ -1424,14 +1424,43 @@ pub(crate) fn settle_issue_numbers(w: &Write, workspace: &str, project_id: &str)
     losers.truncate(PAGE);
     let project_key = str_of(&project, "key").to_ascii_uppercase();
     let mut next = None;
-    for (id, old, issued_key) in &losers {
-        let (number, mut patch) = w.replacement_issue_number(project_id, next.is_none())?;
+    for change in &losers {
+        let (number, mut patch) = if let Some(number) = change.restore {
+            (number, fields(json!({(krnl_store::ISSUE_NUMBER_ASSIGNMENT): change.original})))
+        } else {
+            let result = w.replacement_issue_number(project_id, next.is_none())?;
+            next = Some(result.0 + 1);
+            result
+        };
+        let old = change.number;
+        let id = &change.id;
         let key = format!("{project_key}-{old}");
         patch.insert(super::keys::issue_number_alias_field(&key), Value::Bool(true));
-        let original = issued_key.as_ref().map_or_else(|| key.clone(), |prefix| format!("{prefix}-{old}"));
+        let original = change
+            .assignment
+            .as_ref()
+            .and_then(|assignment| assignment.get("key"))
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .map_or_else(|| key.clone(), |prefix| format!("{}-{old}", prefix.to_ascii_uppercase()));
         patch.insert(super::keys::issue_number_alias_field(&original), Value::Bool(true));
+        if let Some(issued) = &change.original {
+            patch.insert(krnl_store::ISSUE_NUMBER_ISSUED.into(), issued.clone());
+        }
         patch.insert("number".into(), json!(number));
         w.patch(Table::Issues, id, patch)?;
+        // Keep the old number indexed. The resolver applies the original claim before using
+        // an unambiguous redirect, and then the caller applies normal issue access checks.
+        if change.bare || change.assignment.is_some() {
+            w.insert(
+                Table::IssueMoves,
+                fields(json!({
+                    "workspaceId": workspace, "projectId": project_id, "number": old, "issueId":id, "key":original,
+                    (krnl_store::ISSUE_NUMBER_ASSIGNMENT): change.assignment,
+                    (krnl_store::ISSUE_NUMBER_REDIRECT): change.bare,
+                })),
+            )?;
+        }
         add_activity_by(
             w,
             id,
@@ -1439,7 +1468,6 @@ pub(crate) fn settle_issue_numbers(w: &Write, workspace: &str, project_id: &str)
             "change",
             &format!("renumbered from {key} while offline ({original}~{id})"),
         )?;
-        next = Some(number + 1);
     }
     if let Some(next) = next {
         w.patch(Table::Projects, project_id, fields(json!({"nextIssueNumber": next})))?;

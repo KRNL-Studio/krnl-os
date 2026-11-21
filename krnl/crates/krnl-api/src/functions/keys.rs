@@ -99,15 +99,7 @@ fn resolve_shared_issue(r: &Read, workspace: &str, reference: &str) -> AppResult
     let projects = workspace_projects(r, workspace)?;
     let found = projects_with_key(r, &projects, project_key)?;
     let [project] = found.as_slice() else { return Ok(None) };
-    if let Some(issue) = r.shared_numbered_issue(project, number)? {
-        return Ok(Some(issue));
-    }
-    let moved =
-        r.first(Table::IssueMoves, &[("projectId", json!(str_of(project, "_id"))), ("number", json!(number))])?;
-    match moved {
-        Some(moved) => Ok(r.get(Table::Issues, str_of(&moved, "issueId"))?),
-        None => Ok(None),
-    }
+    super::agent_api::names::issue_at(r, str_of(project, "_id"), number as f64)
 }
 
 const MINUTE: f64 = 60_000.0;
@@ -801,6 +793,173 @@ mod issue_key_tests {
     use crate::functions::agent_api::tests::World;
     use krnl_core::Hlc;
     use krnl_store::sync_authority_store::{Action, AuthorityPin, Command};
+
+    fn claim(n: u8) -> String {
+        let clock = Hlc { millis: 100 + u64::from(n), counter: 0, device: u64::from(n) };
+        format!("issueNumberBlockV2:{}:{clock}", hex::encode([n; 32]))
+    }
+
+    fn claimed_issue(
+        world: &World,
+        studio: &crate::functions::agent_api::tests::Studio,
+        project: &str,
+        key: &str,
+        number: i64,
+        block: &str,
+        title: &str,
+    ) -> String {
+        world.put(
+            Table::Issues,
+            json!({
+                "workspaceId":studio.ws,"projectId":project,"number":number,"title":title,"status":"todo",
+                "priority":0,"labels":[],"rank":2048,"creatorId":studio.owner,
+                "issueNumberClaimV2":{"project":project,"number":number,"block":block,"key":key}
+            }),
+        )
+    }
+
+    fn settle(world: &World, workspace: &str, project: &str) -> usize {
+        world.app.store.write(|w| Ok(super::super::issues::settle_issue_numbers(w, workspace, project)?)).unwrap()
+    }
+
+    #[test]
+    fn an_unambiguous_old_bare_key_survives_settlement_and_replication() {
+        use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope, TypedRowId};
+        let world = World::new("old-bare-number");
+        let replica = World::new("old-bare-replica");
+        world.app.store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
+        replica.app.store.write(|w| w.enable_sync_capture_v2([2; 32])).unwrap();
+        let studio = world.studio("Issue keys");
+        let project = world.project(&studio, "Atlas");
+        world.ui("projects:update", json!({"projectId":project,"key":"ATL"}));
+        let (older, younger) = (claim(1), claim(2));
+        world.patch(Table::Projects, &project, json!({(&older):1,(&younger):1}));
+        let winner = claimed_issue(&world, &studio, &project, "ATL", 1, &older, "Winner");
+        let loser = claimed_issue(&world, &studio, &project, "ATL", 1, &younger, "Losing one");
+        let alone = claimed_issue(&world, &studio, &project, "ATL", 2, &younger, "Losing two");
+        assert_eq!(settle(&world, &studio.ws, &project), 2);
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, studio.ws.clone()).unwrap(),
+            place: Place::Project(TypedRowId::new(Table::Projects, project.clone()).unwrap()),
+            feature: Feature::Issues,
+            epoch: 1,
+        };
+        let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 100)).unwrap();
+        for (seq, rows) in outbox {
+            let mut hash = [3; 32];
+            hash[..8].copy_from_slice(&seq.to_le_bytes());
+            let batch =
+                BatchProvenance { scope: scope.clone(), author: [1; 32], sequence: seq as u64, batch_hash: hash };
+            let mutations = rows
+                .into_iter()
+                .filter(|row| !row.mutation.row.table().is_local())
+                .map(|row| row.mutation)
+                .collect::<Vec<_>>();
+            replica.app.store.write(|w| w.apply_batch_v2(&batch, &mutations)).unwrap();
+        }
+        for store in [&world.app.store, &replica.app.store] {
+            store
+                .read(|r| {
+                    let project = r.get(Table::Projects, &project)?.unwrap();
+                    assert_eq!(r.shared_numbered_issue(&project, 1)?.unwrap()["_id"], winner);
+                    assert_eq!(r.shared_numbered_issue(&project, 2)?.unwrap()["_id"], alone);
+                    assert_ne!(r.get(Table::Issues, &loser)?.unwrap()["number"], 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(world.ui("keys:resolveIssue", json!({"workspaceId":studio.ws,"key":"ATL-2"})), alone);
+    }
+
+    #[test]
+    fn a_late_older_claim_restores_the_original_assignment_of_the_new_winner() {
+        let world = World::new("late-number-claim");
+        world.app.store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
+        let studio = world.studio("Late issue claims");
+        let project = world.project(&studio, "Atlas");
+        world.ui("projects:update", json!({"projectId":project,"key":"ATL"}));
+        let (late, middle, young) = (claim(1), claim(2), claim(3));
+        world.patch(Table::Projects, &project, json!({(&middle):33,(&young):65}));
+        let middle = claimed_issue(&world, &studio, &project, "ATL", 65, &middle, "Middle");
+        let younger = claimed_issue(&world, &studio, &project, "ATL", 65, &young, "Younger");
+        assert_eq!(settle(&world, &studio.ws, &project), 1);
+        let old = world.ui("issues:get", json!({"issueId":younger}))["key"].as_str().unwrap().to_owned();
+        assert_eq!(old, "ATL-129");
+        assert_eq!(
+            world.app.store.read(|r| r.get(Table::Issues, &younger)).unwrap().unwrap()[krnl_store::ISSUE_NUMBER_ISSUED]
+                ["number"],
+            65
+        );
+        // Older settlements only left the immutable assignment in the audit journal.
+        world.patch(Table::Issues, &younger, json!({(krnl_store::ISSUE_NUMBER_ISSUED):null}));
+        world.patch(Table::Projects, &project, json!({(&late):1}));
+        assert_eq!(settle(&world, &studio.ws, &project), 2);
+        assert_eq!(settle(&world, &studio.ws, &project), 0);
+        assert_eq!(world.ui("keys:resolveIssue", json!({"workspaceId":studio.ws,"key":"ATL-65"})), younger);
+        assert_eq!(world.ui("keys:resolveIssue", json!({"workspaceId":studio.ws,"key":old})), younger);
+        assert_ne!(world.ui("issues:get", json!({"issueId":middle}))["issue"]["number"], 65);
+    }
+
+    #[test]
+    fn a_shared_move_uses_a_destination_block_even_with_an_old_project_counter() {
+        let world = World::new("shared-issue-move-number");
+        world.app.store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
+        let studio = world.studio("Move issue claims");
+        let source = world.project(&studio, "Source");
+        let destination = world.project(&studio, "Atlas");
+        world.ui("projects:update", json!({"projectId":destination,"key":"ATL"}));
+        let issued = world.issue(&studio, json!({"projectId":source,"title":"Move me"}));
+        let id = issued["id"].as_str().unwrap();
+        let older = claim(2);
+        world.patch(Table::Projects, &destination, json!({(&older):1}));
+        let response = world.ui("issueBulk:move", json!({"projectId": destination,"issueIds":[id]}));
+        assert_eq!(response["moved"][0]["key"], "ATL-65");
+        let row = world.first(Table::Issues, &[("projectId", json!(destination))]).unwrap();
+        assert_eq!(row[krnl_store::ISSUE_NUMBER_ASSIGNMENT]["project"], destination);
+        assert_eq!(row[krnl_store::ISSUE_NUMBER_ASSIGNMENT]["number"], 65);
+        assert_eq!(world.ui("keys:resolveIssue", json!({"workspaceId":studio.ws,"key":issued["key"]})), id);
+    }
+
+    #[test]
+    fn agent_and_github_choose_the_older_claim_before_settlement() {
+        use crate::functions::github::tests::{pr, Pr, PR};
+        use crate::functions::github_lib::digest;
+        let world = World::new("number-claim-readers");
+        world.app.store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
+        let studio = world.studio("Issue readers");
+        let project = world.project(&studio, "Atlas");
+        world.ui("projects:update", json!({"projectId":project,"key":"ATL"}));
+        let (older, younger) = (claim(1), claim(2));
+        world.patch(Table::Projects, &project, json!({(&older):1,(&younger):1}));
+        // The losing issue was filed first, so creation-order lookup would take it.
+        let loser = claimed_issue(&world, &studio, &project, "ATL", 2, &younger, "Younger claim");
+        let winner = claimed_issue(&world, &studio, &project, "ATL", 2, &older, "Older claim");
+        let (_, hash) = world.key(&studio, "MacBook");
+        let issue = world.ok(&hash, "codex@mac", "issue", json!({"id":"ATL-2"}));
+        assert_eq!(issue["title"], "Older claim");
+        world.put(Table::GithubInstallations, json!({"workspaceId":studio.ws,"installationId":77}));
+        world.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId":studio.ws,"projectId":project,"installationId":77,"repoId":501,
+                "fullName":"krnl/atlas","defaultBranch":"main","automation":true
+            }),
+        );
+        let mut payload = pr(Pr { branch: "atl-2-older", title: "ATL-2 work", ..PR });
+        payload["installation"] = json!({"id":77});
+        payload["repository"] = json!({"id":501,"full_name":"krnl/atlas","default_branch":"main"});
+        let event = digest("pull_request", &payload, now_ms()).unwrap();
+        world
+            .app
+            .store
+            .write(|w| {
+                super::super::github_ingest::ingest_authoritative(w, &studio.ws, "claim-reader", &event)?;
+                assert_eq!(w.get(Table::Issues, &winner)?.unwrap()["status"], "in_progress");
+                assert_eq!(w.get(Table::Issues, &loser)?.unwrap()["status"], "todo");
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn authority_replaces_a_losing_number_once_and_both_links_keep_their_issue() {

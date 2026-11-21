@@ -39,6 +39,9 @@ use rusqlite::{Connection, OptionalExtension};
 
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
+pub use numbers::{
+    ASSIGNMENT as ISSUE_NUMBER_ASSIGNMENT, ISSUED as ISSUE_NUMBER_ISSUED, REDIRECT as ISSUE_NUMBER_REDIRECT,
+};
 use ops::V2Record;
 pub use ops::{AcceptedV2Operation, Op, V2Apply, TOMBSTONE};
 pub use rusqlite;

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use krnl_core::access::{Viewer, Visible};
+use krnl_core::sync_types::{Change, Field, TypedRowId};
 use krnl_core::{Hlc, Table};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
@@ -79,7 +80,9 @@ impl<'c> Write<'c> {
 }
 
 const CLAIM: &str = "issueNumberBlockV2:";
-const ASSIGNMENT: &str = "issueNumberClaimV2";
+pub const ASSIGNMENT: &str = "issueNumberClaimV2";
+pub const ISSUED: &str = "issueNumberIssuedV2";
+pub const REDIRECT: &str = "issueNumberRedirectV2";
 const MAX_NUMBER: i64 = (1 << 53) - 1;
 
 #[derive(Debug)]
@@ -132,8 +135,7 @@ impl<'a> Claims<'a> {
         self.winners.get(&claim.first) == Some(&claim.field)
     }
 
-    fn classify(&self, row: &Doc, project: &str, number: i64) -> Assignment {
-        let claim = row.get(ASSIGNMENT);
+    fn classify(&self, claim: Option<&Value>, project: &str, number: i64) -> Assignment {
         if let Some(claim) = claim.filter(|c| {
             c.get("project").and_then(Value::as_str) == Some(project)
                 && c.get("number").and_then(issue_number) == Some(number)
@@ -159,30 +161,113 @@ enum Assignment {
     Waiting,
 }
 
+struct FiledNumber {
+    id: String,
+    number: i64,
+    class: Assignment,
+    assignment: Option<Value>,
+    original: Option<Value>,
+    issued: i64,
+    issued_class: Assignment,
+}
+
 fn issue_number(value: &Value) -> Option<i64> {
     let number = value.as_f64()?;
     ((1.0..=MAX_NUMBER as f64).contains(&number) && number.fract() == 0.0).then_some(number as i64)
 }
 
 impl Read<'_> {
-    /// An ambiguous number resolves to the oldest claim before any caller filters by visibility.
-    /// A lookup must never fall back to an accessible losing issue when the winner is restricted.
+    /// Resolve the winner before any caller checks issue visibility. An unambiguous
+    /// settled number can redirect. A competing or not-yet-admitted claim cannot redirect.
     pub fn shared_numbered_issue(&self, project: &Doc, number: i64) -> Result<Option<Doc>> {
         let Some(id) = project.get("_id").and_then(Value::as_str) else { return Ok(None) };
         let workspace = project.get("workspaceId");
         let claims = Claims::read(project);
+        let mut waiting = false;
         let mut winner = None;
         for issue in self.numbered_issues(id, Some(number))? {
             if issue.get("workspaceId") != workspace {
                 continue;
             }
-            match claims.classify(&issue, id, number) {
+            match claims.classify(issue.get(ASSIGNMENT), id, number) {
                 Assignment::Legacy => return Ok(Some(issue)),
                 Assignment::Winner if winner.is_none() => winner = Some(issue),
+                Assignment::Waiting => waiting = true,
                 _ => (),
             }
         }
-        Ok(winner)
+        if winner.is_some() || waiting {
+            return Ok(winner);
+        }
+
+        let mut redirect = None;
+        let range =
+            Index::get(Table::IssueMoves, "by_projectId_and_number")?.eq("projectId", id).eq("number", json!(number));
+        let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
+        let moves = self.walk(&range, Order::Asc, None)?.visible_take(&viewer, &|_: &Viewer, _: &Doc| true, usize::MAX);
+        for row in moves.into_iter().map(Visible::into_inner) {
+            if row.get("workspaceId") != workspace {
+                continue;
+            }
+            let Some(issue_id) = row.get("issueId").and_then(Value::as_str) else { continue };
+            match claims.classify(row.get(ASSIGNMENT), id, number) {
+                Assignment::Legacy | Assignment::Winner => {
+                    return Ok(self
+                        .get(Table::Issues, issue_id)?
+                        .filter(|issue| issue.get("workspaceId") == workspace));
+                }
+                Assignment::Loser if row.get(REDIRECT) == Some(&Value::Bool(true)) && redirect.is_none() => {
+                    redirect = Some(issue_id.to_owned());
+                }
+                Assignment::Waiting => waiting = true,
+                _ => (),
+            }
+        }
+        match redirect.filter(|_| !waiting) {
+            Some(id) => Ok(self.get(Table::Issues, &id)?.filter(|issue| issue.get("workspaceId") == workspace)),
+            None => Ok(None),
+        }
+    }
+
+    /// Upgrade an assignment the previous settler replaced before it stored the issuance.
+    /// Only operations since the last move into this project belong to this numbering episode.
+    fn original_number_claim(
+        &self,
+        issue: &Doc,
+        id: &str,
+        project: &str,
+        current: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        if let Some(original) =
+            issue.get(ISSUED).filter(|claim| claim.get("project").and_then(Value::as_str) == Some(project))
+        {
+            return Ok(Some(original.clone()));
+        }
+        if current.is_none() || !issue.keys().any(|key| key.starts_with("issueNumberAliasV2:")) {
+            return Ok(current.cloned());
+        }
+        let history = self.eligible_operations_v2(&TypedRowId::new(Table::Issues, id.to_owned())?)?;
+        let start = history.iter().filter(|entry| matches!(&entry.operation.change,
+            Change::Set { field: Field::Column(field), value } if field == "projectId" && value.as_str() == Some(project)
+        )).max_by_key(|entry| entry.operation.hlc);
+        let Some(start) = start else { return Ok(current.cloned()) };
+        let original = history
+            .iter()
+            .filter(|entry| {
+                entry.origin == start.origin
+                    && (entry.transaction == start.transaction || entry.operation.hlc >= start.operation.hlc)
+            })
+            .filter_map(|entry| match &entry.operation.change {
+                Change::Set { field: Field::Column(field), value }
+                    if field == ASSIGNMENT && value.get("project").and_then(Value::as_str) == Some(project) =>
+                {
+                    Some((entry.operation.hlc, value))
+                }
+                _ => None,
+            })
+            .min_by_key(|(clock, _)| *clock)
+            .map(|(_, claim)| claim);
+        Ok(original.or(current).cloned())
     }
 
     fn numbered_issues(&self, project: &str, number: Option<i64>) -> Result<Vec<Doc>> {
@@ -274,43 +359,101 @@ impl Write<'_> {
         Ok(self.number_floor(project)?.max(moved.map_or(0, |h| h.floor() as i64).saturating_add(1)))
     }
 
-    /// Read the current project and issue assignments in the authority's writer snapshot.
-    /// A claim that has not arrived yet cannot cause another issue to be renumbered.
-    pub fn issue_numbers_to_settle(&self, project: &Doc) -> Result<Vec<(String, i64, Option<String>)>> {
+    /// Use the original assignment even after a losing number received a replacement.
+    pub fn issue_numbers_to_settle(&self, project: &Doc) -> Result<Vec<NumberSettlement>> {
         let id = project.get("_id").and_then(Value::as_str).context("project row ID is missing")?;
-        let mut used = BTreeSet::new();
-        let mut deferred = BTreeSet::new();
-        let mut filed = Vec::new();
         let claims = Claims::read(project);
+        let mut filed = Vec::new();
+        let mut counts = BTreeMap::<i64, usize>::new();
+        let mut waiting = BTreeSet::new();
         for row in self.numbered_issues(id, None)? {
             if row.get("workspaceId") != project.get("workspaceId") {
                 continue;
             }
             let Some(number) = row.get("number").and_then(issue_number) else { continue };
-            let kind = claims.classify(&row, id, number);
-            if kind == Assignment::Waiting {
-                deferred.insert(number);
-            } else {
-                let issue = row.get("_id").and_then(Value::as_str).context("issue row ID is missing")?;
-                let issued_key = (kind != Assignment::Legacy)
-                    .then(|| row.get(ASSIGNMENT)?.get("key")?.as_str().map(str::to_ascii_uppercase))
-                    .flatten()
-                    .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()));
-                filed.push((kind, number, issue.to_owned(), issued_key));
+            let issue = row.get("_id").and_then(Value::as_str).context("issue row ID is missing")?.to_owned();
+            let assignment = row
+                .get(ASSIGNMENT)
+                .filter(|claim| {
+                    claim.get("project").and_then(Value::as_str) == Some(id)
+                        && claim.get("number").and_then(issue_number) == Some(number)
+                })
+                .cloned();
+            let kind = claims.classify(assignment.as_ref(), id, number);
+            let original = self.original_number_claim(&row, &issue, id, assignment.as_ref())?;
+            let issued_number =
+                original.as_ref().and_then(|claim| claim.get("number")).and_then(issue_number).unwrap_or(number);
+            let issued_kind = claims.classify(original.as_ref(), id, issued_number);
+            *counts.entry(number).or_default() += 1;
+            if kind == Assignment::Waiting || issued_kind == Assignment::Waiting {
+                waiting.insert(number);
+                waiting.insert(issued_number);
+            }
+            filed.push(FiledNumber {
+                id: issue,
+                number,
+                class: kind,
+                assignment,
+                original,
+                issued: issued_number,
+                issued_class: issued_kind,
+            });
+        }
+
+        // First choice is the oldest classified issue at its original number. In case of
+        // malformed duplicate assignments to the same block, creation order breaks the tie.
+        let mut preferred = BTreeMap::<i64, (Assignment, usize)>::new();
+        let mut current = BTreeMap::<i64, (Assignment, usize)>::new();
+        for (index, row) in filed.iter().enumerate() {
+            for (owners, number, class) in
+                [(&mut preferred, row.issued, row.issued_class), (&mut current, row.number, row.class)]
+            {
+                if class > Assignment::Winner {
+                    continue;
+                }
+                let winner = owners.entry(number).or_insert((class, index));
+                if class < winner.0 {
+                    *winner = (class, index);
+                }
             }
         }
-        // Stable sort leaves equal classifications in creation and row-ID order.
-        filed.sort_by_key(|(kind, number, _, _)| (*kind, *number));
-        Ok(filed
-            .into_iter()
-            .filter_map(|(kind, number, id, issued_key)| {
-                if deferred.contains(&number) {
-                    return None;
-                }
-                (kind == Assignment::Loser || !used.insert(number)).then_some((id, number, issued_key))
-            })
-            .collect())
+
+        let mut changes = Vec::new();
+        for (index, row) in filed.into_iter().enumerate() {
+            if waiting.contains(&row.number) || waiting.contains(&row.issued) {
+                continue;
+            }
+            let restore =
+                row.issued != row.number && preferred.get(&row.issued).is_some_and(|winner| winner.1 == index);
+            if !restore
+                && row.class <= Assignment::Winner
+                && current.get(&row.number).is_some_and(|winner| winner.1 == index)
+                && preferred.get(&row.number).is_none_or(|winner| winner.1 == index)
+            {
+                continue;
+            }
+            let bare = counts[&row.number] == 1 && preferred.get(&row.number).is_none_or(|winner| winner.1 == index);
+            changes.push(NumberSettlement {
+                id: row.id,
+                number: row.number,
+                assignment: row.assignment,
+                original: row.original,
+                restore: restore.then_some(row.issued),
+                bare,
+            });
+        }
+        Ok(changes)
     }
+}
+
+#[derive(Debug)]
+pub struct NumberSettlement {
+    pub id: String,
+    pub number: i64,
+    pub assignment: Option<Value>,
+    pub original: Option<Value>,
+    pub restore: Option<i64>,
+    pub bare: bool,
 }
 
 fn assignment(project: &str, number: i64, block: &str, key: Option<&str>) -> Doc {
@@ -433,8 +576,11 @@ mod tests {
                     let winner = w.shared_numbered_issue(&p, 1)?.unwrap();
                     assert_eq!(winner["_id"], first);
                     assert_eq!(
-                        w.issue_numbers_to_settle(&p)?,
-                        [(second.clone(), 1, Some("LAU".to_owned())), (third.clone(), 2, Some("LAU".to_owned()))]
+                        w.issue_numbers_to_settle(&p)?
+                            .into_iter()
+                            .map(|row| (row.id, row.number, row.bare))
+                            .collect::<Vec<_>>(),
+                        [(second.clone(), 1, false), (third.clone(), 2, true)]
                     );
                     Ok(())
                 })
