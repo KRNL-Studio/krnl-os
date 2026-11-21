@@ -1613,6 +1613,14 @@ fn carried_follows_the_cascade_maps_export_rules() {
         }
     }
     assert!(rules.len() > 60, "read {} tables from purge.ts", rules.len());
+    let mut unported: Vec<_> = rules
+        .iter()
+        .filter(|(_, rule)| matches!(rule.as_str(), "workspaceRows" | "sharedRows"))
+        .map(|(name, _)| name)
+        .filter(|name| !Table::ALL.iter().any(|table| table.name() == name.as_str()))
+        .collect();
+    unported.sort_unstable();
+    assert!(unported.is_empty(), "carried tables without native tables: {unported:?}");
     let header = [Table::Users, Table::Storage, Table::ScheduledFunctions];
     let wrong: Vec<String> = Table::ALL
         .into_iter()
