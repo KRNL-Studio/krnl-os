@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import { Download, ExternalLink, Lock, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -9,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Switch } from '@/components/ui/switch';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { githubDevice, nativeGitHubToken, type GitHubDeviceCommand, type GitHubDeviceState } from './nativeGitHub';
 
 type Repo = { _id: Id<'githubRepos'>; fullName: string; defaultBranch: string; private: boolean; automation: boolean };
 
@@ -33,34 +35,42 @@ export function GitHubDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const nativeToken = nativeGitHubToken();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>GitHub</DialogTitle>
           <DialogDescription>
-            Pull requests and commits that name an issue key link to it in {projectName}. Releases fill the changelog.
-            KRNL OS only reads from GitHub.
+            {nativeToken ? (
+              `Connect repositories to ${projectName} and import their open issues. KRNL OS only reads from GitHub.`
+            ) : (
+              <>
+                Pull requests and commits that name an issue key link to it in {projectName}. Releases fill the
+                changelog. KRNL OS only reads from GitHub.
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
-        {open && <Manage projectId={projectId} />}
+        {open && <Manage key={projectId} projectId={projectId} nativeToken={nativeToken} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-function Manage({ projectId }: { projectId: Id<'projects'> }) {
+function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeToken?: string }) {
   const data = useQuery(api.github.forProject, { projectId });
   const connectUrl = useMutation(api.github.connectUrl);
   const unlink = useMutation(api.github.unlinkRepo);
   const [connecting, setConnecting] = useState(false);
+  const [accountChanged, setAccountChanged] = useState(0);
   // Asked here, inside the GitHub dialog, so it is a nested dialog: Escape closes only the question.
   // It outlives the row, so after a disconnect focus goes to the list rather than to a button that is gone.
   const [disconnect, setDisconnect] = useState<{ repo: Repo; from: HTMLElement; open: boolean } | null>(null);
   const list = useRef<HTMLElement>(null);
   if (data === undefined) return <p className="py-6 text-sm text-muted-foreground">Loading…</p>;
   if (data === null) return <p className="py-6 text-sm text-muted-foreground">This project is not available.</p>;
-  if (!data.configured)
+  if (!nativeToken && !data.configured)
     return (
       <p className="py-4 text-sm text-muted-foreground">
         GitHub is not set up here yet. Whoever runs this workspace needs to create the KRNL OS GitHub App first
@@ -91,13 +101,16 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
                 key={r._id}
                 repo={r}
                 canManage={data.canManage}
+                native={!!nativeToken}
+                onReconnect={() => setAccountChanged((n) => n + 1)}
                 onDisconnect={(from) => setDisconnect({ repo: r, from, open: true })}
               />
             ))}
           </ul>
         )}
       </section>
-      {data.canManage && (
+      {data.canManage && nativeToken && <DeviceSignIn key={accountChanged} token={nativeToken} projectId={projectId} />}
+      {data.canManage && !nativeToken && (
         <>
           {data.installations.length > 0 && <AddRepo projectId={projectId} />}
           <section aria-label="GitHub accounts" className="space-y-2">
@@ -156,13 +169,174 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
   );
 }
 
+function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'projects'> }) {
+  const [state, setState] = useState<GitHubDeviceState>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [disconnect, setDisconnect] = useState(false);
+  const flowId = state && 'flowId' in state ? state.flowId : undefined;
+  const waiting = state?.state === 'waiting' || state?.state === 'starting';
+
+  useEffect(() => {
+    if (busy || (state !== undefined && !waiting)) return;
+    const controller = new AbortController();
+    const command = flowId ? { operation: 'poll' as const, id: flowId } : { operation: 'status' as const };
+    const timer = window.setTimeout(
+      () => {
+        void githubDevice(token, projectId, command, controller.signal)
+          .then((next) => {
+            if (controller.signal.aborted) return;
+            setError('');
+            setState(next);
+          })
+          .catch((e: unknown) => {
+            if (controller.signal.aborted) return;
+            setError(errorText(e));
+          });
+      },
+      waiting ? 1000 : 0,
+    );
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [token, projectId, state, waiting, flowId, busy]);
+
+  async function run(command: GitHubDeviceCommand) {
+    setBusy(true);
+    setError('');
+    try {
+      setState(await githubDevice(token, projectId, command));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-label="GitHub sign-in" className="space-y-2">
+      <h3 className="text-sm font-medium">GitHub sign-in</h3>
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {!state &&
+        (error ? (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'status' })}>
+            Try again
+          </Button>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">
+            Checking this device…
+          </p>
+        ))}
+      {state?.state === 'disabled' && (
+        <p className="text-sm text-muted-foreground">This build does not have GitHub sign-in configured.</p>
+      )}
+      {waiting && error && flowId && (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'poll', id: flowId })}>
+          Check sign-in
+        </Button>
+      )}
+      {state?.state === 'starting' && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Asking GitHub for a code…
+        </p>
+      )}
+      {state?.state === 'waiting' && (
+        <>
+          <p className="break-words text-sm">
+            Enter this code at {state.verificationUri} to approve the KRNL OS GitHub App.
+          </p>
+          <p className="select-all font-mono text-lg" aria-label={`GitHub sign-in code ${state.userCode}`}>
+            {state.userCode}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void run({ operation: 'open', id: state.flowId })}
+          >
+            <ExternalLink /> Open GitHub
+          </Button>
+        </>
+      )}
+      {state?.state === 'confirm' && (
+        <>
+          <p role="status" className="text-sm">
+            GitHub approved <strong>@{state.login}</strong>. Use this account on this device?
+          </p>
+          <Button size="sm" disabled={busy} onClick={() => void run({ operation: 'confirm', id: state.flowId })}>
+            Use this account
+          </Button>
+        </>
+      )}
+      {flowId && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run({ operation: 'cancel', id: flowId })}>
+          {state?.state === 'failed' ? 'Dismiss' : 'Cancel sign-in'}
+        </Button>
+      )}
+      {state?.state === 'failed' && (
+        <p role="alert" className="text-sm text-destructive">
+          {state.message}
+        </p>
+      )}
+      {state?.state === 'connected' && (
+        <>
+          <p role="status" className="text-sm">
+            Signed in as <strong>@{state.login}</strong> on this device.
+          </p>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'install' })}>
+            <ExternalLink /> Install or manage the app on GitHub
+          </Button>
+          <AddRepo projectId={projectId} native onReconnect={() => void run({ operation: 'status' })} />
+        </>
+      )}
+      {state?.state === 'reconnect' && (
+        <p role="status" className="text-sm">
+          Reconnect your GitHub account on this device.
+        </p>
+      )}
+      {state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state) && (
+        <Button size="sm" disabled={busy} onClick={() => void run({ operation: 'start' })}>
+          {state.state === 'reconnect' ? 'Reconnect GitHub' : 'Sign in to GitHub'}
+        </Button>
+      )}
+      {(state?.state === 'connected' || state?.state === 'reconnect') && (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setDisconnect(true)}>
+          Disconnect account
+        </Button>
+      )}
+      {disconnect && (
+        <ConfirmDialog
+          open={disconnect}
+          onOpenChange={setDisconnect}
+          title="Disconnect your GitHub account?"
+          description="This removes the sign-in from this device for every project. Connected repositories and imported issues stay."
+          confirmLabel="Disconnect"
+          destructive
+          onConfirm={async () => {
+            setState(await githubDevice(token, projectId, { operation: 'disconnect' }));
+          }}
+        />
+      )}
+    </section>
+  );
+}
+
 function ConnectedRepo({
   repo,
   canManage,
+  native,
+  onReconnect,
   onDisconnect,
 }: {
   repo: Repo;
   canManage: boolean;
+  native: boolean;
+  onReconnect: () => void;
   onDisconnect: (from: HTMLElement) => void;
 }) {
   const setAutomation = useMutation(api.github.setAutomation);
@@ -198,15 +372,17 @@ function ConnectedRepo({
       </div>
       {canManage && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <label htmlFor={switchId} className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Switch
-              id={switchId}
-              size="sm"
-              checked={repo.automation}
-              onCheckedChange={(automation: boolean) => void run(setAutomation({ id: repo._id, automation }))}
-            />
-            Move issues when pull requests open and merge
-          </label>
+          {!native && (
+            <label htmlFor={switchId} className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Switch
+                id={switchId}
+                size="sm"
+                checked={repo.automation}
+                onCheckedChange={(automation: boolean) => void run(setAutomation({ id: repo._id, automation }))}
+              />
+              Move issues when pull requests open and merge
+            </label>
+          )}
           <Button
             variant="ghost"
             size="xs"
@@ -220,6 +396,7 @@ function ConnectedRepo({
                 );
               } catch (e) {
                 toast.error(errorText(e));
+                if (native && reconnectNeeded(e)) onReconnect();
               } finally {
                 setImporting(false);
               }
@@ -233,26 +410,63 @@ function ConnectedRepo({
   );
 }
 
-function AddRepo({ projectId }: { projectId: Id<'projects'> }) {
+function reconnectNeeded(error: unknown) {
+  return error instanceof ConvexError && (error.data as { code?: unknown } | null)?.code === 'github_reconnect';
+}
+
+function AddRepo({
+  projectId,
+  native = false,
+  onReconnect,
+}: {
+  projectId: Id<'projects'>;
+  native?: boolean;
+  onReconnect?: () => void;
+}) {
   const available = useAction(api.github.availableRepos);
   const link = useAction(api.github.linkRepo);
   const [repos, setRepos] = useState<Available[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<number | null>(null);
   const [reload, setReload] = useState(0);
+  const onReconnectRef = useRef(onReconnect);
+  useEffect(() => {
+    onReconnectRef.current = onReconnect;
+  }, [onReconnect]);
   useEffect(() => {
     let live = true;
     available({ projectId })
       .then((r) => live && setRepos(r))
-      .catch((e) => live && setError(errorText(e)));
+      .catch((e: unknown) => {
+        if (!live) return;
+        setError(errorText(e));
+        if (reconnectNeeded(e)) onReconnectRef.current?.();
+      });
     return () => {
       live = false;
     };
   }, [available, projectId, reload]);
+  const refresh = () => {
+    setError(null);
+    setRepos(null);
+    setReload((n) => n + 1);
+  };
   const choices = repos?.filter((r) => !r.linked) ?? [];
   return (
     <section aria-label="Add a repository" className="space-y-2">
-      <h3 className="text-sm font-medium">Add a repository</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">Add a repository</h3>
+        {native && (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={adding !== null || (!error && repos === null)}
+            onClick={refresh}
+          >
+            Refresh repositories
+          </Button>
+        )}
+      </div>
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -281,6 +495,7 @@ function AddRepo({ projectId }: { projectId: Id<'projects'> }) {
                     setReload((n) => n + 1);
                   } catch (e) {
                     toast.error(errorText(e));
+                    if (reconnectNeeded(e)) onReconnect?.();
                   } finally {
                     setAdding(null);
                   }
