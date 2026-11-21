@@ -96,6 +96,38 @@ test('a run token speaks only as its own run agent, cut to its starter', async (
   expect((await http(priyas.token, 'doc_read', { id: doc })).result.title).toBe('Salaries');
 });
 
+test('done and reopen skip notices a run cannot see, even when it owns them', async () => {
+  const { t, ws, sam, ids, issue, claim, http } = await world(false);
+  const run = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the inbox' });
+  const { token } = await claim(run);
+  const [open, done] = await t.run(async (ctx: any) => {
+    const n = { workspaceId: ws, recipientId: ids.scout, kind: 'comment', title: 'A private issue', issueId: issue.id };
+    return [await ctx.db.insert('notifications', n), await ctx.db.insert('notifications', { ...n, doneAt: 123 })];
+  });
+  for (const [id, mark] of [[open, true], [done, false]] as const) {
+    expect(await http(token, 'done', { id, done: mark })).toMatchObject({ status: 404, error: { message: 'No such inbox item' } });
+    expect(await http(token, 'done', { ids: [id], done: mark })).toMatchObject({ status: 200, result: mark ? { done: 0 } : { reopened: 0 } });
+  }
+  const rows = await t.run(async (ctx: any) => Promise.all([ctx.db.get('notifications', open), ctx.db.get('notifications', done)]));
+  expect(rows.map((r) => r.doneAt)).toEqual([undefined, 123]);
+});
+
+test('moving a card refuses a column renumber that would rewrite a hidden issue', async () => {
+  const { t, owner, res, issue: hidden, codex } = await world(false);
+  const [above, moving] = await Promise.all(['Above', 'Moving'].map((title) => owner.mutation(api.issues.create, { projectId: res, title })));
+  const hiddenRank = 1024 + 1024 * Number.EPSILON;
+  await t.run(async (ctx: any) => {
+    await ctx.db.patch('issues', above.id, { rank: 1024 });
+    await ctx.db.patch('issues', hidden.id, { rank: hiddenRank });
+    await ctx.db.patch('issues', moving.id, { rank: 4096 });
+  });
+  expect(await codex.http('issue_update', { id: moving.key, after: above.key })).toMatchObject({
+    status: 409, error: { message: 'That card has moved. Refresh the board and try again' },
+  });
+  const ranks = await t.run(async (ctx: any) => Promise.all([hidden, moving].map(async ({ id }) => (await ctx.db.get('issues', id)).rank)));
+  expect(ranks).toEqual([hiddenRank, 4096]);
+});
+
 test("with the device key, every agent on the device is cut to the starters of someone else's runs, until they end", async () => {
   const { sam, ids, scout, claim, scoutReads, runner } = await world();
   expect(await scoutReads()).toBe(true);

@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use krnl_core::AppError;
+use krnl_core::{AppError, AppResult};
 use krnl_mcp::{header_text, js_space, CallError, OAuthOperation, Principal};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -178,6 +178,9 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             }
         }
     }
+    if d.session.as_ref().is_some_and(|s| !super::live_sessions::valid_session_id(&s.id)) {
+        return Ok(refused("bad_request", "session.id must be the CLI’s own session id", 400));
+    }
     // Asked only once the call is within its limits, so a limited call runs nothing at all.
     let read_only_refusal = || -> Result<(), Reply> {
         if read_only_may(action, d.args) {
@@ -194,29 +197,24 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             Err(e) => Err(reply_of(AppError::Internal(e))),
         }
     };
-    let session_id = if let Some(session) = &d.session {
-        let nobody = nobody();
-        let ctx = Ctx::new(app, &nobody);
-        let ran = app.store.write_tracked(|w| {
-            super::live_sessions::seen(&ctx, w, token_hash, d.agent, session).map_err(anyhow::Error::from)
-        });
-        let (session_id, writes) = match ran {
-            Ok(done) => done,
-            Err(e) => {
-                return Ok(reply_of(match e.downcast::<AppError>() {
-                    Ok(app) => app,
-                    Err(other) => AppError::Internal(other),
-                }));
+    // TS: hub/convex/agentDispatch.ts:77 (answer)
+    let answer = |result: AppResult<Value>| {
+        let result = result.map_err(reply_of)?;
+        if let Some(session) = &d.session {
+            let nobody = nobody();
+            let ctx = Ctx::new(app, &nobody);
+            let (_, writes) = app
+                .store
+                .write_tracked(|w| {
+                    super::live_sessions::seen(&ctx, w, token_hash, d.agent, session).map_err(anyhow::Error::from)
+                })
+                .map_err(|e| reply_of(crate::rpc::app_error(e)))?;
+            match app.store.read(|r| app.topics.deps(r, &writes, None)) {
+                Ok(topics) => app.hub.changed(&topics),
+                Err(e) => tracing::error!("agent API: announcing {action}: {e:#}"),
             }
-        };
-        // Open windows hear of what the agent changed, as they hear of a person's changes.
-        match app.store.read(|r| app.topics.deps(r, &writes, None)) {
-            Ok(topics) => app.hub.changed(&topics),
-            Err(e) => tracing::error!("agent API: announcing {action}: {e:#}"),
         }
-        session_id
-    } else {
-        None
+        Ok(Reply::Result(result))
     };
     if action == "db_import_sheet" {
         take(Limit::AgentWrite, token_hash, false)?;
@@ -229,10 +227,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             grant_token_hash: d.grant_token_hash,
             mcp_token_hash: None,
         };
-        return Ok(match super::database_sheets::call(&ActionCtx::new(app, Some(&nobody)), &req) {
-            Ok(v) => Reply::Result(v),
-            Err(e) => reply_of(e),
-        });
+        return answer(super::database_sheets::call(&ActionCtx::new(app, Some(&nobody)), &req));
     }
     if DOCS_TOOLS.contains(&action) {
         take(Limit::AgentRead, token_hash, true)?;
@@ -240,10 +235,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         let ctx = ActionCtx::new(app, Some(&nobody));
         let caller =
             super::whats_true::agent::Caller { token_hash, agent: d.agent, grant_token_hash: d.grant_token_hash };
-        return Ok(match super::whats_true::agent::agent_call(&ctx, &caller, action, d.args) {
-            Ok(v) => Reply::Result(v),
-            Err(e) => reply_of(e),
-        });
+        return answer(super::whats_true::agent::agent_call(&ctx, &caller, action, d.args));
     }
     if GITHUB.contains(&action) {
         let reads = action == "github_repos";
@@ -255,10 +247,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),
         };
-        return Ok(match super::github_actions::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args) {
-            Ok(v) => Reply::Result(v),
-            Err(e) => reply_of(e),
-        });
+        return answer(super::github_actions::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args));
     }
     if RELEASES.contains(&action) {
         let reads = action == "release_products" || action == "release_drafts";
@@ -270,10 +259,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),
         };
-        return Ok(match super::what_changed::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args) {
-            Ok(v) => Reply::Result(v),
-            Err(e) => reply_of(e),
-        });
+        return answer(super::what_changed::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args));
     }
     if RICH.contains(&action) {
         let reads = action == "doc_read" || action == "knowledge_export";
@@ -289,10 +275,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             grant_token_hash: d.grant_token_hash,
             mcp_token_hash: None,
         };
-        return Ok(match knowledge_transport::call(&ctx, &req) {
-            Ok(v) => Reply::Result(v),
-            Err(e) => reply_of(e),
-        });
+        return answer(knowledge_transport::call(&ctx, &req));
     }
     let nobody = nobody();
     let ctx = Ctx::new(app, &nobody).with_credential(StorageCredential {
@@ -305,9 +288,9 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         // Reads run in a snapshot and write nothing. Throttled per key, so a runaway poll loop cannot
         // use up the device.
         take(Limit::AgentRead, token_hash, true)?;
-        let call = Call { token_hash, agent: d.agent, action, args: d.args, session_id: None };
+        let call = Call { token_hash, agent: d.agent, action, args: d.args, session: None };
         match app.store.read(|r| Ok(agent_api::handle_read(&ctx, r, &call))) {
-            Ok(Ok(Answered::Done(v))) => return Ok(Reply::Result(v.into_inner())),
+            Ok(Ok(Answered::Done(v))) => return answer(Ok(v.into_inner())),
             Ok(Ok(Answered::NeedsMember)) => {}
             Ok(Err(e)) => return Ok(reply_of(e)),
             Err(e) => return Ok(reply_of(AppError::Internal(e))),
@@ -318,7 +301,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     // is given back when the change does not happen.
     let limit = if action == "runner_poll" { Limit::RunnerPoll } else { Limit::AgentWrite };
     let took = Cell::new(false);
-    let call = Call { token_hash, agent: d.agent, action, args: d.args, session_id: session_id.as_deref() };
+    let call = Call { token_hash, agent: d.agent, action, args: d.args, session: d.session.as_ref() };
     let ran = app.store.write_tracked(|w| {
         let budget = || match agent_limits::limit(limit, token_hash) {
             Ok(()) => {

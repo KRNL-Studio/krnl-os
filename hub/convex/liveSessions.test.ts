@@ -3,6 +3,7 @@ import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
+import { limiter } from './agentLimits';
 import { setup, signIn } from '../tests/setup';
 
 const A = '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40';
@@ -30,7 +31,7 @@ async function world() {
 test('two sessions on one key are two sessions under one agent, each with its own short handle', async () => {
   const w = await world();
   expect((await w.http({ action: 'checkin', session: { cli: 'claude', id: A, cwd: '/home/rohit/Coding/atlas' } })).status).toBe(200);
-  // A read is a query and cannot write, so the session is noted before it.
+  // The query succeeds and notes the session separately.
   expect((await w.http({ action: 'issues', session: { cli: 'claude', id: B, cwd: 'what-changed' } })).status).toBe(200);
 
   const rows = await w.rows();
@@ -88,6 +89,26 @@ test('a call with no session works as before and adds none; a malformed one is r
     error: { message: 'session.id must be the CLI’s own session id' },
   });
   expect(await w.rows()).toEqual([]);
+});
+
+test('refused or throttled calls leave the session heartbeat alone', async () => {
+  const w = await world();
+  const session = { cli: 'claude', id: A, cwd: 'atlas' };
+  await w.http({ action: 'checkin', session });
+  const [first] = await w.rows();
+  const old = first.lastSeenAt - 3 * 60_000;
+  const keyHash = await sha256(w.key);
+  await w.t.run(async (ctx: any) => ctx.db.patch('liveSessions', first._id, { lastSeenAt: old }));
+  expect((await w.http({ action: 'issue_update', args: { id: 'MISSING-1', status: 'done' }, session })).status).toBe(404);
+  expect((await w.rows())[0].lastSeenAt).toBe(old);
+
+  const { key } = await w.owner.mutation(api.keys.createWorkspaceKey, { workspaceId: w.ws, name: 'Reader', projectIds: [w.projectId], level: 'read', days: 1 });
+  expect((await w.http({ agent: 'Reader', action: 'issue_update', args: { id: 'MISSING-1', status: 'done' }, session: { ...session, id: B } }, key)).status).toBe(403);
+  expect(await w.rows()).toHaveLength(1);
+
+  await w.t.run(async (ctx) => limiter.limit(ctx, 'agentRead', { key: keyHash, count: 60 }));
+  expect((await w.http({ action: 'issues', session })).status).toBe(429);
+  expect((await w.rows())[0].lastSeenAt).toBe(old);
 });
 
 test('only the device owner is shown its sessions', async () => {

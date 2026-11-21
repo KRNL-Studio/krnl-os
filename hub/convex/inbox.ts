@@ -235,10 +235,11 @@ export const markManyDone = mutation({
 export async function markManyDoneFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
   if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
   const at = Date.now();
+  const ac = access(ctx, me);
   let moved = 0;
   for (const id of ids) {
     const n = await ctx.db.get('notifications', id);
-    if (n && n.recipientId === me._id && !n.doneAt) {
+    if (n && n.recipientId === me._id && !n.doneAt && (await ac.seesNotice(n))) {
       await moveToDone(ctx, n, at);
       moved++;
     }
@@ -257,10 +258,11 @@ export const reopenMany = mutation({
 /** reopenMany for the app and the agent API's done with done: false. Returns how many moved back. */
 export async function reopenManyFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
   if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
+  const ac = access(ctx, me);
   let moved = 0;
   for (const id of new Set(ids)) {
     const n = await ctx.db.get('notifications', id);
-    if (n && n.recipientId === me._id && n.doneAt) {
+    if (n && n.recipientId === me._id && n.doneAt && (await ac.seesNotice(n))) {
       await ctx.db.patch('notifications', id, { doneAt: undefined });
       moved++;
     }

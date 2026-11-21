@@ -24,7 +24,7 @@ pub const SESSION_DAYS: f64 = 7.0;
 const SHORTEST: usize = 4;
 
 /// `/^[A-Za-z0-9-]{8,100}$/`. TS: liveSessions.ts:25 SESSION_ID
-fn session_id(id: &str) -> bool {
+pub(super) fn valid_session_id(id: &str) -> bool {
     (8..=100).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
@@ -54,7 +54,7 @@ fn handle_for(r: &Read, agent_id: &str, id: &str) -> AppResult<String> {
 /// Note that a session of this agent called. A write at most every HEARTBEAT_MS, unless its folder changed.
 /// TS: liveSessions.ts:46 sessionSeen
 pub(crate) fn session_seen(w: &Write, me: &Doc, key: &Doc, session: &Session) -> AppResult<String> {
-    if !session_id(&session.id) {
+    if !valid_session_id(&session.id) {
         return Err(AppError::app("bad_request", "session.id must be the CLI’s own session id"));
     }
     let now = now_ms();
@@ -92,8 +92,8 @@ pub(crate) fn session_seen(w: &Write, me: &Doc, key: &Doc, session: &Session) ->
     Ok(w.insert(Table::LiveSessions, fresh)?)
 }
 
-/// Called by the agent API before the action itself, so reads (which cannot write) note the session too. Returns the
-/// session, for the action to act as (a claim belongs to a session, KOB-14). TS: liveSessions.ts:75 seen
+/// Records the session after a query or action succeeds. Mutations note it in their own transaction.
+/// TS: hub/convex/liveSessions.ts:67 (seen)
 pub(crate) fn seen(
     ctx: &Ctx,
     w: &Write,

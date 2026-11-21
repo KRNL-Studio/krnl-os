@@ -45,7 +45,8 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt, holdsClaim } from './lib/claims';
-import { live, mayPush } from './lib/sessionRoute';
+import { live, mayPush, SESSION, type SessionRef } from './lib/sessionRoute';
+import { sessionSeen } from './liveSessions';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { acceptProposalsFor, connectedRepo, dismissProposalsFor, dismissStrayFor, forProjectFor, linksOf, proposalsFor, setAutomationFor, setNoRepositoryFor, unlinkRepoFor } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -1466,7 +1467,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
-    if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
+    if (!n || n.recipientId !== me._id || !(await access(ctx, me).seesNotice(n))) fail('not_found', 'No such inbox item');
     // done: false puts a handled item back in the inbox, as the app's Reopen does.
     await ctx.db.patch(
       'notifications',
@@ -3114,21 +3115,25 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   return legacyMatch ?? missing();
 }
 
-type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; sessionId?: Id<'liveSessions'> };
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; session?: SessionRef };
 
 /** The body of `call`, exported so tests can measure what one call reads and writes. */
-export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, sessionId }: CallArgs) {
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, session }: CallArgs) {
   const fn = ACTIONS[action];
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { caller, me } = await agentFor(ctx, tokenHash, agent, RUNNER_ACTIONS.has(action));
   refuse(caller, action);
+  const sessionId = !caller.run && session && action !== 'summon' ? await sessionSeen(ctx, me, caller.key, session) : undefined;
   // The runner's own calls are about its runs, so they keep no claim alive.
-  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {}, !caller.run && !sessionId && !RUNNER_ACTIONS.has(action));
+  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {}, !caller.run && !session && !RUNNER_ACTIONS.has(action));
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
   // posts is recorded against that run.
-  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: caller.run ? undefined : sessionId });
+  const result = await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: sessionId });
+  if (!caller.run && session && action === 'summon' && !(result && typeof result === 'object' && 'error' in result))
+    await sessionSeen(ctx, me, caller.key, session);
+  return result;
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
@@ -3200,7 +3205,7 @@ export const read = internalQuery({
 
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), sessionId: v.optional(v.id('liveSessions')) },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), session: v.optional(SESSION) },
   returns: v.any(),
   handler: (ctx, a) => handleCall(ctx, a),
 });

@@ -168,13 +168,8 @@ fn member_connects_and_files_screenshots_agents_can_read() {
     let hash = sha256(text(&key, "key"));
     let agent_call = |action: &str, a: Value| {
         let ctx = Ctx::new(&f.w.app, &f.w.owner);
-        let call = super::super::agent_api::Call {
-            token_hash: &hash,
-            agent: "claude@mac",
-            action,
-            args: &a,
-            session_id: None,
-        };
+        let call =
+            super::super::agent_api::Call { token_hash: &hash, agent: "claude@mac", action, args: &a, session: None };
         f.w.app
             .store
             .write(|w| {
@@ -494,7 +489,7 @@ fn screenshots_are_fresh_owned_valid_and_single_use() {
     let ctx = Ctx::new(&f.w.app, &nobody);
     let agent = |action: &str, a: Value| {
         let call =
-            super::super::agent_api::Call { token_hash: &key, agent: "claude@mac", action, args: &a, session_id: None };
+            super::super::agent_api::Call { token_hash: &key, agent: "claude@mac", action, args: &a, session: None };
         f.w.app
             .store
             .write(|w| Ok(super::super::agent_api::handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)))

@@ -520,6 +520,101 @@ fn only_the_run_that_holds_a_claim_can_move_it_or_release_it_with_a_result() {
     assert!(claim().get("claim").is_none());
 }
 
+// TS: hub/convex/sealedRuns.test.ts:98 (KOB-516).
+#[test]
+fn a_run_cannot_mark_its_hidden_notices_done_or_reopen_them() {
+    let f = Sealed::new("hidden-done");
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "Review the inbox" }));
+    let held = f.claim(&run);
+    for done in [true, false] {
+        let original = (!done).then_some(123);
+        let notice = f.w.put(
+            Table::Notifications,
+            json!({
+                "workspaceId": f.s.ws, "recipientId": f.ids.scout, "kind": "comment",
+                "title": "A private issue", "issueId": f.issue["id"], "doneAt": original,
+            }),
+        );
+        refusal(
+            f.raw(&held.token, "done", json!({ "id": notice, "done": done }), None),
+            "not_found",
+            Some("No such inbox item"),
+        );
+        let bulk = f.raw(&held.token, "done", json!({ "ids": [notice], "done": done }), None).unwrap();
+        assert_eq!(bulk[if done { "done" } else { "reopened" }], 0);
+        let row = f.w.app.store.read(|r| r.get(Table::Notifications, &notice)).unwrap().unwrap();
+        assert_eq!(row.get("doneAt").and_then(Value::as_i64), original);
+    }
+}
+
+// TS: hub/convex/sealedRuns.test.ts:114 (KOB-516).
+#[test]
+fn a_card_move_cannot_renumber_a_hidden_issue() {
+    let f = Sealed::new("hidden-rank");
+    let above = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Above" }));
+    let moving = f.w.ui("issues:create", json!({ "projectId": f.res, "title": "Moving" }));
+    let hidden_rank = 1024.0 + 1024.0 * f64::EPSILON;
+    for (issue, rank) in [(&above, 1024.0), (&f.issue, hidden_rank), (&moving, 4096.0)] {
+        f.w.patch(Table::Issues, issue["id"].as_str().unwrap(), json!({ "rank": rank }));
+    }
+    let args = json!({ "id": moving["key"], "after": above["key"] });
+    assert!(matches!(
+        f.w.dispatch(&f.hash, CODEX, "issue_update", args),
+        Reply::Refused { code, message, .. }
+          if code == "conflict" && message == "That card has moved. Refresh the board and try again"
+    ));
+    let rank_of = |i: &Value| {
+        f.w.app.store.read(|r| r.get(Table::Issues, i["id"].as_str().unwrap())).unwrap().unwrap()["rank"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(rank_of(&f.issue), hidden_rank);
+    assert_eq!(rank_of(&moving), 4096.0);
+}
+
+// TS: hub/convex/liveSessions.test.ts:94 (KOB-516).
+#[test]
+fn a_refused_call_leaves_the_session_heartbeat_unchanged() {
+    use crate::functions::agent_limits::{limit, Limit};
+    let f = Sealed::new("refused-heartbeat");
+    let cli_session = "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+    let call = |hash, agent, action, args: Value| {
+        dispatch(
+            &f.w.app,
+            &Dispatch {
+                token_hash: hash,
+                agent,
+                action,
+                args: &args,
+                arg_keys: vec![],
+                grant_token_hash: None,
+                session: Some(Session { cli: "claude".into(), id: cli_session.into(), cwd: None }),
+            },
+        )
+    };
+    assert!(matches!(call(&f.hash, CODEX, "checkin", json!({})), Reply::Result(_)));
+    let session = || f.w.first(Table::LiveSessions, &[("cliSessionId", json!(cli_session))]).unwrap();
+    let old = now_ms() - 3.0 * 60_000.0;
+    f.w.patch(Table::LiveSessions, session()["_id"].as_str().unwrap(), json!({ "lastSeenAt": old }));
+    let change = json!({ "id": "MISSING-1", "status": "done" });
+    assert!(matches!(call(&f.hash, CODEX, "issue_update", change.clone()), Reply::Refused { status: 404, .. }));
+    assert_eq!(session()["lastSeenAt"], old);
+    let read_only = f.w.ui(
+        "keys:createWorkspaceKey",
+        json!({
+            "workspaceId": f.s.ws, "name": "Reader", "projectIds": [f.res], "level": "read", "days": 1,
+        }),
+    );
+    let read_hash = sha256(read_only["key"].as_str().unwrap());
+    assert!(matches!(call(&read_hash, "Reader", "issue_update", change), Reply::Refused { status: 403, .. }));
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::LiveSessions, &[])).unwrap(), 1);
+    for _ in 0..60 {
+        limit(Limit::AgentRead, &f.hash).unwrap();
+    }
+    assert!(matches!(call(&f.hash, CODEX, "issues", json!({})), Reply::Refused { status: 429, .. }));
+    assert_eq!(session()["lastSeenAt"], old);
+}
+
 // KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
 // what it says is recorded against it.
 #[test]
@@ -674,19 +769,18 @@ fn runner_poll_reads_the_folders_once_however_many_runs_are_queued() {
     }
     let hash = sha256(&f.key);
     let args = json!({ "device": "mac", "agents": [RUNNER, SCOUT] });
-    let (out, reads) = f
-        .w
-        .app
-        .store
-        .write(|w| {
-            let queries = FolderQueries::start(w.conn());
-            let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
-            let ctx = Ctx::new(&f.w.app, &nobody);
-            let call = Call { token_hash: &hash, agent: RUNNER, action: "runner_poll", args: &args, session_id: None };
-            let out = handle_call(&ctx, w, &call, || Ok(()))?.into_inner();
-            Ok((out, queries.count.load(Ordering::Relaxed)))
-        })
-        .unwrap();
+    let (out, reads) =
+        f.w.app
+            .store
+            .write(|w| {
+                let queries = FolderQueries::start(w.conn());
+                let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+                let ctx = Ctx::new(&f.w.app, &nobody);
+                let call = Call { token_hash: &hash, agent: RUNNER, action: "runner_poll", args: &args, session: None };
+                let out = handle_call(&ctx, w, &call, || Ok(()))?.into_inner();
+                Ok((out, queries.count.load(Ordering::Relaxed)))
+            })
+            .unwrap();
     assert_eq!(out["runs"].as_array().unwrap().len(), 8);
     assert_eq!(reads, 1);
 }

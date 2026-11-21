@@ -296,7 +296,7 @@ fn runs_refuse_bad_filters_and_run_ids_and_read_without_a_write() {
             .store
             .read(|r| {
                 let ctx = crate::rpc::Ctx::new(&w.app, &w.app.identity);
-                let call = super::Call { token_hash: &key, agent: BOT, action, args: &args, session_id: None };
+                let call = super::Call { token_hash: &key, agent: BOT, action, args: &args, session: None };
                 match super::handle_read(&ctx, r, &call).unwrap() {
                     super::Answered::Done(_) => (),
                     _ => panic!("already registered"),

@@ -202,7 +202,7 @@ pub(super) fn link_mentions(r: &Read, me: &Doc, text: &str) -> AppResult<String>
 
 /// Mark an inbox item handled, or with `done: false` put it back; with `ids`, several of the agent's
 /// own still-open items at once, as the app's "mark all done" does. TS: agentApi.ts:1454
-pub fn done(_: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+pub fn done(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let done = bool(a, "done")?.unwrap_or(true);
     if a.contains_key("ids") {
         if a.contains_key("id") {
@@ -220,14 +220,17 @@ pub fn done(_: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<V
             .collect::<AppResult<Vec<_>>>()?;
         // done: false puts several handled items back, as ticking them on the app's Done tab does (KOB-52).
         if !done {
-            return Ok(plain(json!({ "ok": true, "reopened": reopen_many_for(w, me, &ids)? })));
+            return Ok(plain(json!({ "ok": true, "reopened": reopen_many_for(ctx, w, me, &ids)? })));
         }
-        let (_, moved) = mark_many_done_for(w, me, &ids)?;
+        let (_, moved) = mark_many_done_for(ctx, w, me, &ids)?;
         return Ok(plain(json!({ "ok": true, "done": moved })));
     }
     let asked = need(a, "id")?;
     let n = if is_id_of(asked, Table::Notifications) { w.get(Table::Notifications, asked)? } else { None };
     let n = n.filter(|n| str_of(n, "recipientId") == id(me)).ok_or_else(|| fail("not_found", "No such inbox item"))?;
+    if !access(ctx, w, me).sees_notice(&n)? {
+        return Err(fail("not_found", "No such inbox item"));
+    }
     // done: false puts a handled item back in the inbox, as the app's Reopen does.
     let now = js_number(now_ms());
     let change =

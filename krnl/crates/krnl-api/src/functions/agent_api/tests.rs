@@ -143,7 +143,7 @@ impl World {
     pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
-        let call = Call { token_hash, agent, action, args: &args, session_id: None };
+        let call = Call { token_hash, agent, action, args: &args, session: None };
         let ran = self.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)));
         ran.unwrap()
     }

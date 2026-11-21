@@ -1931,12 +1931,16 @@ struct MoveArgs {
 }
 
 /// A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile.
-fn beside(r: &Read, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
+fn beside(r: &Read, ac: &Access, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
     if id == str_of(issue, "_id") {
         return Err(bad("A card cannot be placed beside itself"));
     }
     match r.get(Table::Issues, id)? {
-        Some(card) if str_of(&card, "projectId") == str_of(issue, "projectId") && str_of(&card, "status") == status => {
+        Some(card)
+            if str_of(&card, "projectId") == str_of(issue, "projectId")
+                && str_of(&card, "status") == status
+                && ac.can(&Place::of(&card), Feature::Issues, Level::View)? =>
+        {
             Ok(card)
         }
         _ => Err(conflict("That card has moved. Refresh the board and try again")),
@@ -1955,7 +1959,7 @@ fn neighbour(r: &Read, issue: &Doc, card: &Doc, down: bool) -> AppResult<Option<
 
 /// Renumbers a column in its order, with `issue` put just below `above` (at the top when none), so there is room
 /// again between cards.
-fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
+fn reorder(w: &Write, ac: &Access, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
     let id = str_of(issue, "_id");
     let mut order = walk_for_change(w, &column(str_of(issue, "projectId"), status)?, Order::Asc, COLUMN_MAX, |c| {
         str_of(c, "_id") != id
@@ -1964,9 +1968,13 @@ fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResu
     order.insert(at, issue.clone());
     for (i, c) in order.iter().enumerate() {
         let rank = ((i + 1) * 1024) as f64;
-        if f64_of(c, "rank") != Some(rank) || str_of(c, "_id") == id {
-            w.patch(Table::Issues, str_of(c, "_id"), fields(json!({ "rank": js_number(rank) })))?;
+        if f64_of(c, "rank") == Some(rank) && str_of(c, "_id") != id {
+            continue;
         }
+        if !ac.can(&Place::of(c), Feature::Issues, Level::Edit)? {
+            return Err(conflict("That card has moved. Refresh the board and try again"));
+        }
+        w.patch(Table::Issues, str_of(c, "_id"), fields(json!({ "rank": js_number(rank) })))?;
     }
     Ok(())
 }
@@ -2002,8 +2010,9 @@ pub(crate) fn move_issue_for(
     let issue_id = str_of(issue, "_id");
     // TS: hub/convex/issues.ts:1097
     need_at(ctx, w, me, issue, Level::Edit, "issue")?;
-    let above = before.map(|id| beside(w, issue, id, status)).transpose()?;
-    let below = after.map(|id| beside(w, issue, id, status)).transpose()?;
+    let ac = access(ctx, w, me);
+    let above = before.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
+    let below = after.map(|id| beside(w, &ac, issue, id, status)).transpose()?;
     let stays = status == str_of(issue, "status");
     if !stays {
         update_issue(ctx, w, me, &status_change(issue_id, status, false), false, None)?;
@@ -2036,7 +2045,7 @@ pub(crate) fn move_issue_for(
     if fits(rank) {
         w.patch(Table::Issues, issue_id, fields(json!({ "rank": js_number(rank) })))?;
     } else {
-        reorder(w, issue, status, upper.as_ref())?;
+        reorder(w, &ac, issue, status, upper.as_ref())?;
     }
     touch_issue(w, issue_id)?;
     Ok(())

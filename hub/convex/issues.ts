@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember, type Access } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
@@ -1032,16 +1032,16 @@ export const triage = mutation({
 const COLUMN_MAX = 5000;
 
 /** A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile. */
-async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
+async function beside(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
   if (id === issue._id) fail('bad_request', 'A card cannot be placed beside itself');
   const card = await ctx.db.get('issues', id);
-  if (!card || card.projectId !== issue.projectId || card.status !== status)
+  if (!card || card.projectId !== issue.projectId || card.status !== status || !(await ac.can(card, 'issues', 'view')))
     fail('conflict', 'That card has moved. Refresh the board and try again');
   return card;
 }
 
 /** Renumbers a column, in its order with `issue` put just below `above` (at the top when null), so there is room again between cards. */
-async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
+async function reorder(ctx: MutationCtx, ac: Access, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
   const order = await ctx.db
     .query('issues')
     .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
@@ -1050,7 +1050,9 @@ async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, a
   order.splice(above ? order.findIndex((c) => c._id === above._id) + 1 : 0, 0, issue);
   for (const [i, c] of order.entries()) {
     const rank = (i + 1) * 1024;
-    if (c.rank !== rank || c._id === issue._id) await ctx.db.patch('issues', c._id, { rank });
+    if (c.rank === rank && c._id !== issue._id) continue;
+    if (!(await ac.can(c, 'issues', 'edit'))) fail('conflict', 'That card has moved. Refresh the board and try again');
+    await ctx.db.patch('issues', c._id, { rank });
   }
 }
 
@@ -1096,8 +1098,9 @@ export async function moveIssueFor(
 ) {
   const issueId = issue._id;
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-  const above = before ? await beside(ctx, issue, before, status) : null;
-  const below = after ? await beside(ctx, issue, after, status) : null;
+  const ac = access(ctx, me);
+  const above = before ? await beside(ctx, ac, issue, before, status) : null;
+  const below = after ? await beside(ctx, ac, issue, after, status) : null;
   if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
   // A filtered board shows only some cards, so the cards dropped between may have hidden ones
   // between them. The card goes right after the one above (or right before the one below), between
@@ -1113,7 +1116,7 @@ export async function moveIssueFor(
   const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
   // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
   if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
-  else await reorder(ctx, issue, status, upper);
+  else await reorder(ctx, ac, issue, status, upper);
   await touchIssue(ctx, issueId);
 }
 

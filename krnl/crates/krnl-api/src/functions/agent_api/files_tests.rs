@@ -302,7 +302,7 @@ fn an_agent_reads_only_files_attached_to_docs_it_can_see() {
     let args = json!({ "storageId": shown });
     let nobody = crate::Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
     let ctx = crate::rpc::Ctx::new(&w.app, &nobody);
-    let read = super::Call { token_hash: &key, agent: BOT, action: "file_read", args: &args, session_id: None };
+    let read = super::Call { token_hash: &key, agent: BOT, action: "file_read", args: &args, session: None };
     let result = w.app.store.read(|r| Ok(super::handle_read(&ctx, r, &read).unwrap())).unwrap();
     assert!(matches!(result, super::Answered::Done(v) if v.get()["url"].is_string()));
     refusal(&w, &key, "file_read", json!({ "storageId": kept }), "forbidden", "No access to that file");

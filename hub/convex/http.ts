@@ -3,7 +3,7 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
-import type { SessionRef } from './liveSessions';
+import type { SessionRef } from './lib/sessionRoute';
 import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';

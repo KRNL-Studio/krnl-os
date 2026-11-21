@@ -424,18 +424,19 @@ fn once(ids: &[String]) -> Vec<&str> {
 pub fn mark_many_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let (workspace_id, ids) = many_args(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
-    Ok(mark_many_done_for(w, &me, &ids)?.0)
+    Ok(mark_many_done_for(ctx, w, &me, &ids)?.0)
 }
 
 /// markManyDone for the app and the agent API's done: the stamp to undo it by, and how many moved.
 /// TS: inbox.ts:235
-pub(crate) fn mark_many_done_for(w: &Write, me: &Doc, ids: &[String]) -> AppResult<(Value, usize)> {
+pub(crate) fn mark_many_done_for(ctx: &Ctx, w: &Write, me: &Doc, ids: &[String]) -> AppResult<(Value, usize)> {
     bulk_limit(ids)?;
     let at = js_number(now_ms());
+    let ac = access(ctx, w, me);
     let mut moved = 0;
     for id in ids {
         let Some(n) = w.get(Table::Notifications, id)? else { continue };
-        if str_of(&n, "recipientId") == str_of(me, "_id") && !truthy(n.get("doneAt")) {
+        if str_of(&n, "recipientId") == str_of(me, "_id") && !truthy(n.get("doneAt")) && ac.sees_notice(&n)? {
             // An unread item is read at the same moment, so restoreDone can tell which to make
             // unread again. A snooze it was under ends.
             let read = n.get("readAt").cloned().unwrap_or_else(|| at.clone());
@@ -450,16 +451,17 @@ pub(crate) fn mark_many_done_for(w: &Write, me: &Doc, ids: &[String]) -> AppResu
 pub fn reopen_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let (workspace_id, ids) = many_args(a)?;
     let me = require_member(ctx, w, &workspace_id)?;
-    Ok(json!(reopen_many_for(w, &me, &ids)?))
+    Ok(json!(reopen_many_for(ctx, w, &me, &ids)?))
 }
 
 /// reopenMany for the app and the agent API's done with done: false. TS: inbox.ts:258
-pub(crate) fn reopen_many_for(w: &Write, me: &Doc, ids: &[String]) -> AppResult<usize> {
+pub(crate) fn reopen_many_for(ctx: &Ctx, w: &Write, me: &Doc, ids: &[String]) -> AppResult<usize> {
     bulk_limit(ids)?;
+    let ac = access(ctx, w, me);
     let mut moved = 0;
     for id in once(ids) {
         let Some(n) = w.get(Table::Notifications, id)? else { continue };
-        if str_of(&n, "recipientId") == str_of(me, "_id") && truthy(n.get("doneAt")) {
+        if str_of(&n, "recipientId") == str_of(me, "_id") && truthy(n.get("doneAt")) && ac.sees_notice(&n)? {
             w.patch(Table::Notifications, id, fields(json!({ "doneAt": null })))?;
             moved += 1;
         }
