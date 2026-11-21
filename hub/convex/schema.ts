@@ -368,7 +368,7 @@ export default defineSchema({
     total: v.number(),
     received: v.number(),
     // Rows checked while `checking`, rows added while `writing`.
-    done: v.number(),
+    done: v.number(), sourceNeeded: v.optional(v.number()),
     columns: v.array(v.union(v.string(), v.null())),
     headers: v.optional(v.array(v.string())),
     keyProperty: v.optional(v.string()),

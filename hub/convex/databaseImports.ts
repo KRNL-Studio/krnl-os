@@ -73,7 +73,6 @@ async function rowFor(
   members: { id: string; name: string }[],
   record: string[],
   key: Property | undefined,
-  legacy: boolean,
 ): Promise<{ values: Values } | { error: string }> {
   let values: Values;
   try {
@@ -84,9 +83,6 @@ async function rowFor(
   for (const [i, property] of mapping.entries()) {
     if (!property || !matchesReference(property, key)) continue;
     const cell = record[i] ?? '';
-    // Older chunks lost null characters on write, so their matching input cannot be verified.
-    if (legacy && (property.id === key?.id || cell.trim()))
-      return { error: `${property.name}: Start the import again to verify the original value.` };
     if (!cell.includes('\0')) continue;
     try {
       // A reference with a null character cannot be an ID or be looked up as a title in the hosted store.
@@ -148,7 +144,7 @@ async function stopJob(ctx: MutationCtx, job: Job, message: string) {
   if (!active(job)) return;
   const kept = job.status === 'writing' && job.added + job.updated > 0;
   await ctx.db.patch('databaseImports', job._id, {
-    status: 'failed',
+    status: 'failed', sourceNeeded: undefined,
     message: kept ? `${message} ${(job.added + job.updated).toLocaleString('en-IN')} rows were already added; Undo removes them.` : message,
     finishedAt: Date.now(),
   });
@@ -224,11 +220,12 @@ export const addChunk = mutation({
   returns: v.object({ received: v.number() }),
   handler: async (ctx, a) => {
     const { job, me } = await mineFor(ctx, a.importId);
-    if (job.status !== 'uploading') fail('conflict', 'This import is no longer taking rows');
+    const restoring = job.sourceNeeded !== undefined && (job.status === 'checking' || job.status === 'writing');
+    if (job.status !== 'uploading' && !restoring) fail('conflict', 'This import is no longer taking rows');
     // A chunk sent again after a lost answer is already here.
-    if (a.offset < job.received) return { received: job.received };
-    if (a.offset !== job.received) fail('bad_request', 'Rows arrived out of order');
-    if (!a.records.length || a.records.length > IMPORT_CHUNK_ROWS || job.received + a.records.length > job.total)
+    if (!restoring && a.offset < job.received) return { received: job.received };
+    if (a.offset !== (restoring ? job.done : job.received)) fail('bad_request', 'Rows arrived out of order');
+    if (!a.records.length || a.records.length > IMPORT_CHUNK_ROWS || a.offset + a.records.length > job.total)
       fail('bad_request', 'Invalid chunk of rows');
     let chars = 0;
     for (const record of a.records) {
@@ -237,7 +234,7 @@ export const addChunk = mutation({
     }
     if (chars > CHUNK_CHARS) fail('bad_request', 'These rows are too large to send together');
     const hasNuls = a.records.some((row) => row.some((cell) => cell.includes('\0')));
-    if (hasNuls) {
+    if (hasNuls || restoring) {
       const database = await databaseFor(ctx, me, job.databaseId, 'edit');
       const mapping = mappingOf(database.properties, job.columns);
       const key = database.properties.find((p) => p.id === job.keyProperty);
@@ -248,9 +245,19 @@ export const addChunk = mutation({
     }
     // Older workers read the array. Escape original text separately if storage would change it.
     const records = hasNuls ? a.records.map((row) => row.map(withoutNuls)) : a.records;
-    await ctx.db.insert('databaseImportChunks', {
-      importId: job._id, offset: a.offset, records, originalRecords: hasNuls ? JSON.stringify(a.records) : '',
-    });
+    const originalRecords = hasNuls ? JSON.stringify(a.records) : '';
+    if (restoring) {
+      const staged = await ctx.db.query('databaseImportChunks')
+        .withIndex('by_importId_and_offset', (q) => q.eq('importId', job._id).eq('offset', a.offset)).first();
+      if (!staged || staged.originalRecords !== undefined || !Array.isArray(staged.records) ||
+        a.records.length !== job.sourceNeeded || JSON.stringify(records) !== JSON.stringify(staged.records))
+        fail('conflict', 'These rows do not match the staged import. Choose the original source.');
+      await ctx.db.patch('databaseImportChunks', staged._id, { originalRecords });
+      await ctx.db.patch('databaseImports', job._id, { sourceNeeded: undefined });
+      await ctx.scheduler.runAfter(0, internal.databaseImports.work, { importId: job._id });
+      return { received: job.received };
+    }
+    await ctx.db.insert('databaseImportChunks', { importId: job._id, offset: a.offset, records, originalRecords });
     const received = job.received + a.records.length;
     await ctx.db.patch('databaseImports', job._id, { received });
     return { received };
@@ -325,7 +332,7 @@ export const process = internalMutation({
   returns: v.object({ finished: v.boolean() }),
   handler: async (ctx, a) => {
     const job = await ctx.db.get('databaseImports', a.importId);
-    if (!job || (job.status !== 'checking' && job.status !== 'writing')) return { finished: true };
+    if (!job || job.sourceNeeded !== undefined || (job.status !== 'checking' && job.status !== 'writing')) return { finished: true };
     const me = await ctx.db.get('members', job.createdBy);
     if (!me || me.removed) fail('forbidden', 'The member who started this import has left the workspace');
     const database = await databaseFor(ctx, me, job.databaseId, 'edit');
@@ -346,14 +353,19 @@ export const process = internalMutation({
       .first();
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
-    const members = await membersOf(ctx, me.workspaceId);
     const original = typeof chunk.records === 'string' ? chunk.records : chunk.originalRecords;
     const records = original ? (JSON.parse(original) as string[][]) : chunk.records as string[][];
-    const legacy = original === undefined;
+    if (original === undefined && records.some((row) => mapping.some((p, i) =>
+      p && matchesReference(p, key) && (p.id === key?.id || row[i]?.trim())))) {
+      // Old arrays cannot prove which matches changed when storage dropped null characters.
+      await ctx.db.patch('databaseImports', job._id, { sourceNeeded: records.length });
+      return { finished: true };
+    }
+    const members = await membersOf(ctx, me.workspaceId);
     const done = job.done + records.length;
     const rows = [];
     for (const [i, record] of records.entries())
-      rows.push({ number: job.done + i + 2, ...(await rowFor(ctx, me, properties, mapping, members, record, key, legacy)) });
+      rows.push({ number: job.done + i + 2, ...(await rowFor(ctx, me, properties, mapping, members, record, key)) });
 
     if (job.status === 'checking') {
       const bad = rows.flatMap((r) => ('error' in r ? [{ row: r.number, message: r.error }] : []));

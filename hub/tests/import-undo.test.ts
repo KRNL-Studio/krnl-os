@@ -119,3 +119,18 @@ test('a failed import that committed no rows has no Undo', async () => {
   expect(host.textContent).toContain(failed.message);
   expect(button('Undo import')).toBeUndefined();
 });
+
+test('a reloaded paused import sends only the original rows it still needs', async () => {
+  backend.latest = { ...failed, status: 'writing', sourceNeeded: 1 };
+  backend.get.mockResolvedValue({ ...failed, status: 'done', done: 2, added: 2 });
+  await show(vi.fn());
+  expect(host.textContent).toContain('Choose the original source');
+  const file = host.querySelector<HTMLInputElement>('input[type=file]')!;
+  Object.defineProperty(file, 'files', { value: [new dom.File(['Name\nFirst\nSecond'], 'leads.csv')] });
+  await act(async () => { file.dispatchEvent(new dom.Event('change', { bubbles: true }) as unknown as Event); });
+  await act(async () => button('Resume import')!.click());
+  expect(backend.mutate).toHaveBeenCalledExactlyOnceWith('databaseImports:addChunk', {
+    importId: failed._id, offset: 1, records: [['Second']],
+  });
+  expect(host.textContent).toContain('2 rows imported');
+});

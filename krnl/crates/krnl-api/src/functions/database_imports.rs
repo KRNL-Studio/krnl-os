@@ -113,7 +113,6 @@ fn row_for(
     members: &[Value],
     record: &[String],
     key: Option<&Value>,
-    legacy: bool,
 ) -> Result<Value, String> {
     let cleaned = if record.iter().any(|cell| cell.contains('\0')) {
         Cow::Owned(record.iter().map(|cell| cell.replace('\0', "")).collect::<Vec<_>>())
@@ -122,17 +121,12 @@ fn row_for(
     };
     let values = csv_values(&cleaned, mapping, members).map_err(|s| message_text(&s))?;
     for (i, property) in mapping.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
-        let is_key = key.is_some_and(|key| field(key, "id") == field(property, "id"));
         let kind = string(field(property, "type"));
         if !matches_reference(property, key) {
             continue;
         }
         let cell = record.get(i).map_or("", String::as_str);
         let name = string(field(property, "name"));
-        // Older chunks lost null characters on write, so their matching input cannot be verified.
-        if legacy && (is_key || !js_trim(cell).is_empty()) {
-            return Err(format!("{name}: Start the import again to verify the original value."));
-        }
         if !cell.contains('\0') {
             continue;
         }
@@ -236,7 +230,7 @@ fn stop_job(w: &Write, job: &Doc, message: &str) -> AppResult<()> {
     w.patch(
         Table::DatabaseImports,
         str_of(job, "_id"),
-        fields(json!({"status":"failed", "message":message, "finishedAt":js_number(now_ms())})),
+        fields(json!({"status":"failed", "sourceNeeded":null, "message":message, "finishedAt":js_number(now_ms())})),
     )?;
     drop_chunks(w, str_of(job, "_id"))
 }
@@ -359,19 +353,21 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: ChunkArgs = args(a)?;
     id_arg(&a.import_id, Table::DatabaseImports, "importId")?;
     let (job, me) = mine_for(ctx, w, &a.import_id)?;
-    if str_of(&job, "status") != "uploading" {
+    let status = str_of(&job, "status");
+    let restoring = job.contains_key("sourceNeeded") && matches!(status, "checking" | "writing");
+    if status != "uploading" && !restoring {
         return Err(fail("conflict", "This import is no longer taking rows"));
     }
     let received = number(&job, "received");
-    if a.offset < received {
+    if !restoring && a.offset < received {
         return Ok(json!({"received":js_number(received)}));
     }
-    if a.offset != received {
+    if a.offset != if restoring { number(&job, "done") } else { received } {
         return Err(fail("bad_request", "Rows arrived out of order"));
     }
     if a.records.is_empty()
         || a.records.len() > IMPORT_CHUNK_ROWS
-        || received + a.records.len() as f64 > number(&job, "total")
+        || a.offset + a.records.len() as f64 > number(&job, "total")
     {
         return Err(fail("bad_request", "Invalid chunk of rows"));
     }
@@ -388,9 +384,9 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if chars > CHUNK_CHARS {
         return Err(fail("bad_request", "These rows are too large to send together"));
     }
-    let received = received + a.records.len() as f64;
+    let next_received = received + a.records.len() as f64;
     let has_nuls = a.records.iter().flatten().any(|cell| cell.contains('\0'));
-    if has_nuls {
+    if has_nuls || restoring {
         let database = database_for(ctx, w, &me, str_of(&job, "databaseId"), Level::Edit)?;
         let properties = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
@@ -416,14 +412,31 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     } else {
         a.records
     };
+    if restoring {
+        let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?
+            .eq("importId", a.import_id.as_str())
+            .eq("offset", js_number(a.offset));
+        let staged = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop();
+        let Some(staged) = staged.filter(|chunk| {
+            !chunk.contains_key("originalRecords")
+                && number(&job, "sourceNeeded") == records.len() as f64
+                && chunk.get("records") == Some(&json!(records))
+        }) else {
+            return Err(fail("conflict", "These rows do not match the staged import. Choose the original source."));
+        };
+        w.patch(Table::DatabaseImportChunks, str_of(&staged, "_id"), fields(json!({"originalRecords":original})))?;
+        w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"sourceNeeded":null})))?;
+        scheduler::run_after(w, 0.0, "databaseImports:work", json!({"importId":a.import_id}))?;
+        return Ok(json!({"received":js_number(number(&job, "received"))}));
+    }
     w.insert(
         Table::DatabaseImportChunks,
         fields(
             json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records,"originalRecords":original}),
         ),
     )?;
-    w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(received)})))?;
-    Ok(json!({"received":js_number(received)}))
+    w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(next_received)})))?;
+    Ok(json!({"received":js_number(next_received)}))
 }
 // TS: hub/convex/databaseImports.ts:243 (run)
 fn run(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -498,7 +511,7 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let Some(job) = w.get(Table::DatabaseImports, &id)? else {
         return Ok(json!({"finished":true}));
     };
-    if !matches!(str_of(&job, "status"), "checking" | "writing") {
+    if job.contains_key("sourceNeeded") || !matches!(str_of(&job, "status"), "checking" | "writing") {
         return Ok(json!({"finished":true}));
     }
     let me = w
@@ -542,24 +555,35 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .and_then(|key| props.iter().find(|p| field(p, "id") == key));
-    let members = members_of(w, &me)?;
     let staged = chunk.get("records").unwrap_or(&Value::Null);
     let original = staged.as_str().or_else(|| chunk.get("originalRecords").and_then(Value::as_str));
-    let legacy = original.is_none();
     let records: Vec<Vec<String>> = if let Some(original) = original.filter(|s| !s.is_empty()) {
         serde_json::from_str(original)?
     } else {
         serde_json::from_value(staged.clone())?
     };
+    if original.is_none()
+        && records.iter().any(|row| {
+            mapping.iter().enumerate().any(|(i, p)| {
+                p.is_some_and(|p| {
+                    matches_reference(p, key)
+                        && (key.is_some_and(|key| field(key, "id") == field(p, "id"))
+                            || row.get(i).is_some_and(|cell| !js_trim(cell).is_empty()))
+                })
+            })
+        })
+    {
+        // Old arrays cannot prove which matches changed when storage dropped null characters.
+        w.patch(Table::DatabaseImports, &id, fields(json!({"sourceNeeded": records.len()})))?;
+        return Ok(json!({"finished":true}));
+    }
+    let members = members_of(w, &me)?;
     let done = number(&job, "done") + records.len() as f64;
     let rows: Vec<_> = records
         .iter()
         .enumerate()
         .map(|(i, record)| {
-            (
-                number(&job, "done") + i as f64 + 2.0,
-                row_for(&ctx, w, &me, &properties, &mapping, &members, record, key, legacy),
-            )
+            (number(&job, "done") + i as f64 + 2.0, row_for(&ctx, w, &me, &properties, &mapping, &members, record, key))
         })
         .collect();
     if str_of(&job, "status") == "checking" {

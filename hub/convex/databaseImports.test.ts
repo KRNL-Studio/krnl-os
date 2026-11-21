@@ -240,19 +240,18 @@ test.each(['key', 'person'] as const)('refuses a fresh or legacy chunk that can 
       continue;
     }
     await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Replacement', key ? 'old@example.com' : 'Owner']] });
-    if (legacy) {
-      await t.run(async (ctx) => {
-        const chunk = await ctx.db.query('databaseImportChunks')
-          .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
-        await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
-      });
-    }
+    await t.run(async (ctx) => {
+      const chunk = await ctx.db.query('databaseImportChunks')
+        .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
+      await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
+    });
     await owner.mutation(api.databaseImports.run, { importId });
     await t.finishAllScheduledFunctions(() => {});
     expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
-      status: 'failed', added: 0, updated: 0,
-      errors: [{ row: 2, message: expect.stringContaining('Start the import again') }],
+      status: 'checking', added: 0, updated: 0, sourceNeeded: 1,
     });
+    await expect(owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records })).rejects.toThrow('null character');
+    await owner.mutation(api.databaseImports.cancel, { importId });
     expect(await titles(owner, databaseId)).toEqual(['Original']);
   }
 });
@@ -284,19 +283,17 @@ test.each(['relation title', 'relation ID', 'option name', 'option ID', 'multi-s
         continue;
       }
       await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Unsafe', reference]] });
-      if (legacy) {
-        await t.run(async (ctx) => {
-          const chunk = await ctx.db.query('databaseImportChunks')
-            .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
-          await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
-        });
-      }
+      await t.run(async (ctx) => {
+        const chunk = await ctx.db.query('databaseImportChunks')
+          .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId)).first();
+        await ctx.db.patch('databaseImportChunks', chunk!._id, { originalRecords: undefined });
+      });
       await owner.mutation(api.databaseImports.run, { importId });
       await t.finishAllScheduledFunctions(() => {});
       expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
-        status: 'failed', added: 0, updated: 0,
-        errors: [{ row: 2, message: expect.stringContaining('Start the import again') }],
+        status: 'checking', added: 0, updated: 0, sourceNeeded: 1,
       });
+      await owner.mutation(api.databaseImports.cancel, { importId });
       expect(await titles(owner, databaseId)).toEqual([]);
     }
   },
@@ -347,4 +344,41 @@ test.each(['email', null])('rejects an overlong start label with a column mapped
     databaseId, batchId: 'oversized-label', total: 1, columns: ['title', column],
     headers: ['Name', '😀'.repeat(101)], newProperties: [],
   })).rejects.toThrow('Invalid import');
+});
+
+test('a partial legacy import resumes in the same batch after the owner resupplies the source', async () => {
+  const { t, owner, databaseId, workspaceId } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId, role: 'admin' });
+  const other = await signIn(t, 'Editor');
+  await other.mutation(api.rooms.enter, { code: display });
+  const batchId = 'legacy-partial';
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId, batchId, total: 2, columns: ['title', 'stage'], newProperties: [],
+  });
+  const records = [['Second', 'Won']];
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['First', 'New']] });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  for (let i = 0; i < 3; i++) await t.mutation(internal.databaseImports.process, { importId });
+  await t.run(async (ctx) => {
+    const chunk = await ctx.db.query('databaseImportChunks')
+      .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId).eq('offset', 1)).first();
+    await ctx.db.patch('databaseImportChunks', chunk!._id, { records, originalRecords: undefined });
+  });
+  expect(await t.mutation(internal.databaseImports.process, { importId })).toEqual({ finished: true });
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({
+    status: 'writing', batchId, done: 1, added: 1, sourceNeeded: 1,
+  });
+  await expect(other.mutation(api.databaseImports.addChunk, { importId, offset: 1, records })).rejects.toThrow('No such import');
+  await expect(owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Wrong', 'Won']] }))
+    .rejects.toThrow('These rows do not match');
+  await expect(owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Second', 'W\0on']] }))
+    .rejects.toThrow('null character');
+  expect(await titles(owner, databaseId)).toEqual(['First']);
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done', added: 2, batchId });
+  expect(await titles(owner, databaseId)).toEqual(['First', 'Second']);
+  expect(await owner.mutation(api.databases.undo, { databaseId, batchId, undoId: 'undo-resumed' }))
+    .toMatchObject({ restored: 2, conflicts: 0 });
 });

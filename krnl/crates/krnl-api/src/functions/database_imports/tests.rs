@@ -820,11 +820,11 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_key_or_person() {
             t.call("run", json!({"importId":id}));
             t.work(&id);
             let job = t.job(&id);
-            assert_eq!(job["status"], "failed");
+            assert_eq!(job["status"], "checking");
+            assert_eq!(job["sourceNeeded"], 1);
             assert_eq!(job["added"], 0);
             assert_eq!(job["updated"], 0);
-            let message = job["errors"][0]["message"].as_str().unwrap();
-            assert!(message.contains("Start the import again"), "{message}");
+            t.call("cancel", json!({"importId":id}));
             assert_eq!(t.rows().len(), 1);
             assert_eq!(t.rows()[0]["values"]["title"], "Original");
         }
@@ -1123,12 +1123,56 @@ fn a_fresh_or_legacy_chunk_cannot_alias_a_relation_or_option() {
             t.call("run", json!({"importId":id}));
             t.work(&id);
             let job = t.job(&id);
-            assert_eq!(job["status"], "failed");
+            assert_eq!(job["status"], "checking");
+            assert_eq!(job["sourceNeeded"], 1);
             assert_eq!(job["added"], 0);
             assert_eq!(job["updated"], 0);
-            let message = job["errors"][0]["message"].as_str().unwrap();
-            assert!(message.contains("Start the import again"), "{message}");
+            t.call("cancel", json!({"importId":id}));
             assert!(t.rows().is_empty());
         }
     }
+}
+
+// TS: hub/convex/databaseImports.test.ts (a partial legacy import resumes)
+#[test]
+fn a_partial_legacy_import_resumes_from_the_original_rows_in_its_own_batch() {
+    let t = ImportWorld::new();
+    let mut args = t.start_args(2);
+    args["columns"] = json!(["title", "stage"]);
+    let id = t.call("start", args).as_str().unwrap().to_owned();
+    let records = json!([["Second", "Won"]]);
+    t.upload(&id, 0, json!([["First", "New"]]));
+    t.upload(&id, 1, records.clone());
+    t.patch(Table::DatabaseImports, &id, json!({"status":"checking"}));
+    for _ in 0..3 {
+        assert_eq!(t.step(&id).unwrap()["finished"], false);
+    }
+    // The first chunk was removed when it committed, so the remaining chunk is first.
+    legacy_chunk(&t, &id, records.clone());
+    assert_eq!(t.step(&id).unwrap()["finished"], true);
+    let paused = t.job(&id);
+    assert_eq!(paused["status"], "writing");
+    assert_eq!(paused["sourceNeeded"], 1);
+    assert_eq!(paused["done"], 1);
+    assert_eq!(paused["added"], 1);
+    t.refuses(
+        "addChunk",
+        json!({"importId":id,"offset":1,"records":[["Wrong","Won"]]}),
+        "These rows do not match the staged import. Choose the original source.",
+    );
+    t.refuses(
+        "addChunk",
+        json!({"importId":id,"offset":1,"records":[["Second","W\u{0}on"]]}),
+        "Row 3: Stage: A null character changes the imported value.",
+    );
+    assert_eq!(t.rows().len(), 1);
+    t.upload(&id, 1, records);
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert_eq!(t.job(&id)["added"], 2);
+    assert_eq!(t.rows().len(), 2);
+    let undo =
+        t.w.ok(&t.w.owner, "databases:undo", json!({"databaseId":t.db,"batchId":"batch","undoId":"undo-resumed"}));
+    assert_eq!(undo["restored"], 2);
+    assert_eq!(undo["conflicts"], 0);
 }

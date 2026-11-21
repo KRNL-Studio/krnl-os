@@ -67,7 +67,7 @@ async function watchImport(
       continue;
     }
     show(job);
-    if (job.status === 'done' || job.status === 'failed') return job;
+    if (job.status === 'done' || job.status === 'failed' || job.sourceNeeded !== undefined) return job;
     const now = `${job.status}:${job.received}:${job.done}`;
     if (now !== mark) {
       mark = now;
@@ -91,6 +91,8 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
   );
   if (sending) return progress('Sending rows:', sending.sent, sending.total);
   if (!job) return null;
+  if (job.sourceNeeded !== undefined)
+    return <p role="status">Choose the original source to resume this import from row {(job.done + 2).toLocaleString('en-IN')}.</p>;
   if (job.status === 'uploading') return progress('Sending rows:', job.received, job.total);
   if (job.status === 'checking') return progress('Checking rows:', job.done, job.total);
   if (job.status === 'writing') return progress('Adding rows:', job.done, job.total);
@@ -284,6 +286,44 @@ export function ImportExport({
   // How the last import ended, for a person who closed the window or reloaded while it ran.
   const recent = (last: ImportJob | null | undefined) =>
     last && (last.finishedAt === undefined || openedAt - last.finishedAt < 24 * 60 * 60_000) ? last : undefined;
+  const shown = job ?? recent(lastImport);
+  const paused = shown?.sourceNeeded !== undefined ? shown : undefined;
+  const resume = async () => {
+    if (!parsed || !paused) return;
+    setBusy(true);
+    setNotice('');
+    setJob(paused);
+    try {
+      if (parsed.records.length !== paused.total) throw new ImportProblem('Choose the original source with the same number of rows.');
+      let step = paused;
+      while (step.sourceNeeded !== undefined) {
+        const { _id: importId, done: offset, sourceNeeded } = step;
+        await send({ importId, offset, records: parsed.records.slice(offset, offset + sourceNeeded) });
+        step = await watchImport(backend, importId, setJob);
+      }
+      if (step.status === 'done') {
+        imported(step.batchId);
+        toast.success(`${plural(step.added + step.updated, 'row')} imported`);
+      }
+    } catch (error) {
+      setNotice(error instanceof ImportProblem ? error.message : errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const cancelPaused = async () => {
+    if (!paused) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await cancel({ importId: paused._id });
+      setJob(await backend.query(api.databaseImports.get, { importId: paused._id }));
+    } catch (error) {
+      setNotice(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   const start = async () => {
     if (!parsed) return;
     setBusy(true);
@@ -739,17 +779,18 @@ export function ImportExport({
                     </TableBody>
                   </Table>
                 </div>
-                <Button disabled={busy || job?.status === 'done'} onClick={() => void start()}>
-                  {busy ? 'Importing…' : 'Import rows'}
+                <Button disabled={busy || job?.status === 'done'} onClick={() => void (paused ? resume() : start())}>
+                  {busy ? 'Importing…' : paused ? 'Resume import' : 'Import rows'}
                 </Button>
               </>
             )}
             <ImportStatus
-              job={job ?? (parsed || busy ? undefined : recent(lastImport))}
+              job={paused ?? job ?? (parsed || busy ? undefined : shown)}
               earlier={!job && !parsed && !busy}
               sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
               undoImport={editable ? undoImport : undefined}
             />
+            {paused && <Button variant="outline" disabled={busy} onClick={() => void cancelPaused()}>Cancel import</Button>}
             {notice && (
               <p className="text-base text-destructive" role="alert">
                 {notice}
