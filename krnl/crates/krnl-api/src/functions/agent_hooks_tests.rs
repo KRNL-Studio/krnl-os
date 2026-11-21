@@ -341,8 +341,7 @@ fn a_mention_a_person_may_not_start_leaves_a_readable_refusal_in_the_thread() {
     let replies: Vec<Doc> = x.w.app.store.read(|r| every(r, Table::Messages, "parentId", message.clone())).unwrap();
     assert_eq!(replies.len(), 1);
     assert_eq!((&replies[0]["kind"], &replies[0]["authorId"]), (&json!("system"), &json!(x.lead)));
-    assert!(replies[0]["body"].as_str().unwrap().starts_with("Run not started: "));
-    assert!(replies[0]["body"].as_str().unwrap().contains("Ask Rohit"));
+    assert_eq!(replies[0]["body"], "Run not started. The requester was notified.");
     let root = x.row(Table::Messages, message.as_str().unwrap());
     assert_eq!((&root["body"], &root["replyCount"]), (&json!(format!("<@{}> please work", x.lead)), &json!(1)));
     assert!(x.runs_of(&x.lead).is_empty());
@@ -372,13 +371,18 @@ fn issue_assignments_are_gated_and_leave_a_readable_refusal() {
     assert!(told, "{items}");
 }
 
-// kob-492: everyone in the channel reads the refusal there, so it names no issue. The asker's own notice still does.
-// TS: hub/convex/runLimits.test.ts:228
+// TS: hub/convex/runLimits.test.ts:227
 #[test]
-fn an_assignments_refusal_in_the_channel_names_no_issue_and_only_the_askers_notice_does() {
+fn an_assignment_refusal_reaches_the_asker_with_issues_access_and_no_chat_access() {
     let x = Runs::new("hooks-refused-issue-quiet");
-    let (manmeet, _) = x.join("manmeet");
+    let (manmeet, member) = x.join("manmeet");
     let project = x.w.ui("projects:create", json!({ "workspaceId": x.s.ws, "name": "Website" }));
+    x.w.ui(
+        "members:setAccess",
+        json!({ "memberId": member, "perms": {
+            "chat": "none", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "edit"
+        }}),
+    );
     let issue =
         x.w.ui_as(
             &manmeet,
@@ -387,18 +391,52 @@ fn an_assignments_refusal_in_the_channel_names_no_issue_and_only_the_askers_noti
         )
         .unwrap();
     let said: Vec<Doc> = x.w.app.store.read(|r| every(r, Table::Messages, "workspaceId", json!(x.s.ws))).unwrap();
-    let note = said
+    assert!(!said
         .iter()
-        .find(|m| m["kind"] == "system" && m["body"].as_str().is_some_and(|b| b.starts_with("Run not started: ")));
-    let note = note.expect("a refusal in the channel");
-    assert!(note.get("issueId").is_none(), "{note:?}");
+        .any(|m| m["kind"] == "system" && m["body"].as_str().is_some_and(|body| body.starts_with("Run not started"))));
     let items = x.w.ui_as(&manmeet, "inbox:list", json!({ "workspaceId": x.s.ws })).unwrap();
-    let told = items
+    let refusal = items
         .as_array()
         .unwrap()
         .iter()
-        .any(|i| i["n"]["issueId"] == issue["id"] && i["n"]["messageId"] == note["_id"]);
-    assert!(told, "{items}");
+        .map(|row| &row["n"])
+        .find(|n| n["issueId"] == issue["id"] && n["preview"].as_str().is_some_and(|p| p.contains("Ask Rohit")))
+        .unwrap();
+    assert!(refusal.get("channelId").is_none());
+    assert!(refusal.get("messageId").is_none());
+}
+
+// TS: hub/convex/runLimits.test.ts:276
+#[test]
+fn legacy_refusals_lose_their_issue_ids_in_channel_and_thread_reads() {
+    let x = Runs::new("legacy-refusals");
+    let (person, _) = x.join("person");
+    let channel = x.w.channel(&x.s, None);
+    let issue = x.w.ui("issues:create", json!({ "projectId": x.res, "title": "Private issue" }));
+    let root = x.w.ui_as(&person, "messages:send", json!({ "channelId": channel, "body": "Public thread" })).unwrap();
+    let make = |parent: Option<&str>| {
+        let mut doc = json!({ "workspaceId": x.s.ws, "channelId": channel, "issueId": issue["id"],
+            "authorId": x.lead, "kind": "system", "body": "Run not started: old reason", "mentions": [] });
+        if let Some(parent) = parent {
+            doc["parentId"] = json!(parent);
+        }
+        x.w.put(Table::Messages, doc)
+    };
+    let top = make(None);
+    let reply = make(root.as_str());
+    let page =
+        x.w.ui_as(
+            &person,
+            "messages:list",
+            json!({ "channelId": channel, "paginationOpts": { "numItems": 20, "cursor": null } }),
+        )
+        .unwrap();
+    let thread = x.w.ui_as(&person, "messages:thread", json!({ "rootId": root })).unwrap();
+    for (items, id) in [(&page["page"], top), (&thread["replies"], reply)] {
+        let entry = items.as_array().unwrap().iter().find(|item| item["message"]["_id"] == id).unwrap();
+        assert!(entry["message"].get("issueId").is_none());
+        assert_eq!(entry["message"]["body"], "Run not started. The requester was notified.");
+    }
 }
 
 // TS: hub/convex/messages.ts:227 (addressAgents) and lib/agentHooks.ts:38

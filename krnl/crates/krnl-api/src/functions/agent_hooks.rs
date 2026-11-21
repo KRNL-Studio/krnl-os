@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 
 use super::agent_api::shapes::plain;
 use super::chat::note_reply;
-use super::folders::channel_within;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
 use super::notify::{notify, Notice};
@@ -271,28 +270,17 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         }
         Err(refused) => refused,
     };
-    // Never wider than the issue it is about (see folders.ts, channelWithin).
+    // Only a visible chat mention gets an acknowledgement. TS: hub/convex/lib/agentHooks.ts:130
     let workspace_id = str_of(by, "workspaceId");
-    let channel_id = match channel_id {
-        Some(c) => Some(c.to_owned()),
-        None => {
-            let folder = issue.as_ref().and_then(|i| text(i, "folderId"));
-            channel_within(ctx, w, workspace_id, project_id.as_deref(), &[folder], None)?
-        }
-    };
-    // A trusted system reply can go to the channel where the original message passed the access check.
-    // Only the asker's private notice links to the issue. TS: hub/convex/lib/agentHooks.ts:135-140
+    let channel_id = channel_id.filter(|_| a.message_id.is_some() && a.root_id.is_some()).map(str::to_owned);
     let message_id = match &channel_id {
-        Some(channel_id) => {
-            let mut doc = fields(json!({
+        Some(channel_id) => Some(w.insert(
+            Table::Messages,
+            fields(json!({
                 "workspaceId": workspace_id, "authorId": id(agent), "mentions": [], "channelId": channel_id,
-                "kind": "system", "body": format!("Run not started: {}", refused.message),
-            }));
-            if let Some(root_id) = a.root_id {
-                doc.insert("parentId".into(), json!(root_id));
-            }
-            Some(w.insert(Table::Messages, doc)?)
-        }
+                "parentId": a.root_id, "kind": "system", "body": RUN_REFUSAL_ACK,
+            })),
+        )?),
         None => None,
     };
     if let (Some(root_id), Some(_)) = (a.root_id, &message_id) {
@@ -655,6 +643,9 @@ pub(crate) fn tell_left(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
     };
     notify(w, &anyone(), str_of(run, "requestedBy"), notice)
 }
+
+// TS: hub/convex/lib/agentHooks.ts:311
+pub(crate) const RUN_REFUSAL_ACK: &str = "Run not started. The requester was notified.";
 
 #[cfg(test)]
 mod tests {

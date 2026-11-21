@@ -136,7 +136,7 @@ pub fn template(v: Option<&Value>) -> String {
 
 /// A message as an agent reads it. `max` cuts its text. TS: agentApi.ts:683
 pub fn message_out(m: &Doc, look: &Lookups, max: Option<f64>) -> AppResult<Value> {
-    let body = str_of(m, "body");
+    let body = super::super::chat::message_body(m);
     let mut names: Vec<(String, String)> = Vec::new();
     for mid in mention_ids(body) {
         let x = if is_id_of(&mid, Table::Members) { look.row(Table::Members, &mid)? } else { None };

@@ -127,7 +127,7 @@ test('depth grows through run tokens, and the fourth hand-off is refused with a 
   const before = (await w.runsOf(ids.lead)).length;
   await http(parent.token, 'post', { reply_to: first.root, text: '@gemini@mac back to you' });
   expect(await w.runsOf(ids.lead)).toHaveLength(before);
-  expect(await notes(first.root)).toEqual([`Run not started: ${HANDED_OFF}`]);
+  expect(await notes(first.root)).toEqual(['Run not started. The requester was notified.']);
   // The same limit holds for summon and for assigning an issue.
   expect(await http(parent.token, 'summon', { to: 'gemini@mac', prompt: 'go' })).toMatchObject({ status: 403, error: { code: 'forbidden', message: HANDED_OFF } });
   await http(parent.token, 'issue_update', { id: issue.id, assignee: 'gemini@mac' });
@@ -157,7 +157,7 @@ test('agents start at most ten runs in one thread a day', async () => {
   const before = (await runsOf(ids.codex)).length;
   await scout.call('post', { reply_to: root, text: '@codex@mac one more' });
   expect(await runsOf(ids.codex)).toHaveLength(before);
-  expect(await notes(root)).toEqual([`Run not started: ${THREAD_FULL}`]);
+  expect(await notes(root)).toEqual(['Run not started. The requester was notified.']);
   expect(await http(token, 'summon', { to: 'codex@mac', prompt: 'one more' })).toMatchObject({ status: 429, error: { code: 'rate_limited', message: THREAD_FULL } });
   // A person is not limited by it, and another thread is not affected.
   await owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${ids.codex}> one more, from me` });
@@ -212,13 +212,13 @@ test("an agent's hand-off is refused by folders and run limits as a person's wou
   const sams = await samsDevice(w);
   const first = await http(sams.token, 'post', { project: 'ResumeGuru', text: '@codex@mac review this' });
   expect(await runsOf(ids.codex)).toHaveLength(0);
-  expect(await notes(first.result.id)).toEqual([expect.stringMatching(/^Run not started: Runs on MacBook are limited to people Rohit allows/)]);
+  expect(await notes(first.result.id)).toEqual(['Run not started. The requester was notified.']);
   await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 1, overrides: [] } });
   await http(sams.token, 'post', { project: 'ResumeGuru', text: '@codex@mac review this' });
   expect(await lastRun(ids.codex)).toMatchObject({ starterId: ids.sam, depth: 1 });
   const third = await http(sams.token, 'post', { project: 'ResumeGuru', text: '@cursor@mac and this' });
   expect(await runsOf(ids.scout)).toHaveLength(0);
-  expect(await notes(third.result.id)).toEqual([expect.stringMatching(/^Run not started: You have used your 1 run on MacBook/)]);
+  expect(await notes(third.result.id)).toEqual(['Run not started. The requester was notified.']);
 
   // A run Sam started on the MacBook cannot hand off there: Rohit's and Sam's limits cannot be applied together.
   await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 5, overrides: [] } });
@@ -226,7 +226,7 @@ test("an agent's hand-off is refused by folders and run limits as a person's wou
   const held = await w.claim(samRun);
   const fourth = await http(held.token, 'post', { project: 'ResumeGuru', text: '@claude-code@mac help' });
   expect(await runsOf(ids.claude)).toHaveLength(0);
-  expect(await notes(fourth.result.id)).toEqual([expect.stringMatching(/^Run not started: gemini@mac is accountable to Rohit, Sam/)]);
+  expect(await notes(fourth.result.id)).toEqual(['Run not started. The requester was notified.']);
 });
 
 test("a long-lived session's hand-offs are depth 1, by mention or by assigning an issue", async () => {
@@ -271,7 +271,7 @@ test('a chain fanning out over new threads and new issues stops at ten runs', as
   // The eleventh is refused however it is asked for, with a note where it was asked.
   const before = [(await runsOf(ids.scout)).length, (await runsOf(ids.codex)).length, (await runsOf(ids.claude)).length];
   const refused = await http(token, 'post', { project: 'ResumeGuru', text: '@codex@mac one more' });
-  expect(await notes(refused.result.id)).toEqual([`Run not started: ${CHAIN_FULL}`]);
+  expect(await notes(refused.result.id)).toEqual(['Run not started. The requester was notified.']);
   expect(await http(scouts.token, 'summon', { to: 'codex@mac', prompt: 'one more' })).toMatchObject({ status: 429, error: { code: 'rate_limited', message: CHAIN_FULL } });
   const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'One more' });
   await http(token, 'issue_update', { id: issue.id, assignee: 'claude-code@mac' });
@@ -297,7 +297,7 @@ test("a device's agents start at most its daily cap of runs, the owner's own age
   expect(await devices()).toMatchObject({ settings: { agentDailyLimit: 3 }, agentRuns: { used: 3, limit: 3 } });
   const refused = await as('gemini@mac').call('post', { project: 'ResumeGuru', text: '@codex@mac part 3' });
   expect(await runsOf(ids.codex)).toHaveLength(3);
-  expect(await notes(refused.id)).toEqual([`Run not started: ${deviceFull('MacBook', 3)}`]);
+  expect(await notes(refused.id)).toEqual(['Run not started. The requester was notified.']);
   // A run's own hand-offs count against it too.
   const run = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'go' });
   const { token } = await w.claim(run);

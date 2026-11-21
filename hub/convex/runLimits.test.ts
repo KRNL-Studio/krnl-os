@@ -45,7 +45,7 @@ test('default settings refuse a person start and a mention without losing the or
   const messageId = await person.mutation(api.messages.send, { channelId, body: `<@${agentId}> please work` });
   const messages = await t.run((ctx) => ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', messageId)).take(10));
   expect(messages).toHaveLength(1);
-  expect(messages[0]).toMatchObject({ kind: 'system', body: expect.stringContaining('Ask Rohit') });
+  expect(messages[0]).toMatchObject({ kind: 'system', body: 'Run not started. The requester was notified.' });
   const root = await t.run((ctx) => ctx.db.get('messages', messageId));
   expect(root).toMatchObject({ body: `<@${agentId}> please work`, replyCount: 1 });
   expect(await owner.query(api.runs.list, { workspaceId: ws })).toEqual([]);
@@ -224,17 +224,29 @@ test('issue assignments are gated and leave a readable refusal', async () => {
   expect(notices.some((n) => n.n.issueId === issue.id && n.n.preview?.includes('Ask Rohit'))).toBe(true);
 });
 
-// kob-492: everyone in the channel reads the refusal there, so it names no issue. The asker's own notice still does.
-test("an assignment's refusal in the channel names no issue, and only the asker's notice does", async () => {
-  const { t, owner, person, ws, agentId } = await world();
+test('an assignment refusal reaches the asker with Issues access and no Chat access', async () => {
+  const { t, owner, person, personId, ws, agentId } = await world();
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Website' });
+  await owner.mutation(api.members.setAccess, { memberId: personId, perms: { ...ALL_EDIT, chat: 'none' } });
   const issue = await person.mutation(api.issues.create, { projectId, title: 'Write the brief', assigneeId: agentId });
-  const said = await t.run(async (ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', ws)).take(100));
-  const note = said.find((m) => m.kind === 'system' && m.body.startsWith('Run not started: '))!;
-  expect(note).toBeDefined();
-  expect(note.issueId).toBeUndefined();
+  const said = await t.run((ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', ws)).take(100));
+  expect(said.some((m) => m.kind === 'system' && m.body.startsWith('Run not started'))).toBe(false);
   const notices = await person.query(api.inbox.list, { workspaceId: ws });
-  expect(notices.some((n) => n.n.issueId === issue.id && n.n.messageId === note._id)).toBe(true);
+  const refusal = notices.find(({ n }) => n.issueId === issue.id && n.preview?.includes('Ask Rohit'))?.n;
+  expect(refusal).toBeDefined();
+  expect(refusal).not.toHaveProperty('channelId');
+  expect(refusal).not.toHaveProperty('messageId');
+});
+
+test('chat acknowledges a refusal but only the asker sees the quota and reset time', async () => {
+  const { owner, person, ws, agentId, channelId, start, allow } = await world();
+  await allow(1);
+  await start();
+  const rootId = await person.mutation(api.messages.send, { channelId, body: `<@${agentId}> another task` });
+  const thread = await owner.query(api.messages.thread, { rootId });
+  expect(thread!.replies.map(({ message }) => message.body)).toEqual(['Run not started. The requester was notified.']);
+  const inbox = await person.query(api.inbox.list, { workspaceId: ws });
+  expect(inbox.some(({ n }) => n.preview?.includes('1 run on rog') && n.preview.includes('UTC'))).toBe(true);
 });
 
 test('non-owners see only their own device quota, and revoked devices are unavailable', async () => {
@@ -259,4 +271,19 @@ test('devices lists a device connected after 200 revoked keys', async () => {
   });
   await owner.mutation(api.keys.create, { workspaceId: ws, label: 'New laptop' });
   expect((await owner.query(api.runLimits.devices, { workspaceId: ws })).map((d) => d.label)).toEqual(['rog', 'New laptop']);
+});
+
+test('legacy channel and thread refusals no longer carry an issue ID', async () => {
+  const { t, owner, person, ws, agentId, channelId } = await world();
+  const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Private work' });
+  const issue = await owner.mutation(api.issues.create, { projectId, title: 'Private issue' });
+  const rootId = await person.mutation(api.messages.send, { channelId, body: 'A public thread' });
+  const [top, reply] = await t.run(async (ctx) => {
+    const refusal = { workspaceId: ws, channelId, issueId: issue.id, authorId: agentId, mentions: [], kind: 'system' as const, body: 'Run not started: old reason' };
+    return [await ctx.db.insert('messages', refusal), await ctx.db.insert('messages', { ...refusal, parentId: rootId })];
+  });
+  const page = await person.query(api.messages.list, { channelId, paginationOpts: { numItems: 20, cursor: null } });
+  const thread = await person.query(api.messages.thread, { rootId });
+  expect(page.page.find(({ message }) => message._id === top)!.message).not.toHaveProperty('issueId');
+  expect(thread!.replies.find(({ message }) => message._id === reply)!.message).not.toHaveProperty('issueId');
 });

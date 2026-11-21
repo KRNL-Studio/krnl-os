@@ -17,7 +17,7 @@ import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runP
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor } from './messages';
+import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor, messageBody } from './messages';
 import { deciderFor, deleteForeverFor, removeManyFor as deleteManyForever } from './deleteForever';
 import { archiveManyFor, type Archivable } from './archive';
 import { MANY_MAX } from './lib/many';
@@ -692,7 +692,7 @@ async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = loo
   const channel = await look.channel(m.channelId);
   const project = channel?.projectId ? await look.project(channel.projectId) : null;
   const folder = channel?.folderId ? await look.folder(channel.folderId) : '';
-  const text = plain(m.body, names);
+  const text = plain(messageBody(m), names);
   return {
     id: m._id,
     by: (await look.member(m.authorId))?.name,

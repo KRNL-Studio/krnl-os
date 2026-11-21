@@ -4,7 +4,6 @@ import { access, atLeast, foldersOf, lets, permsFor, sealedRun } from './access'
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
-import { channelWithin } from '../folders';
 import { notify } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
@@ -128,14 +127,12 @@ export async function onAgentAddressed(
   if (typeof result === 'string' && a.batch) await cover(ctx, result, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
-    // Never wider than the issue it is about (see folders.ts, channelWithin).
-    const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));
-    // A trusted system reply can go to the channel where the original message passed the access check.
-    // Only the asker's private notice links to the issue.
+    // Only a visible chat mention gets an acknowledgement. Details belong in the asker's inbox.
+    const channelId = a.messageId && a.rootId ? a.channel?._id : undefined;
     const messageId = channelId ? await ctx.db.insert('messages', {
       workspaceId: a.by.workspaceId, authorId: a.agent._id, mentions: [],
       channelId, parentId: a.rootId, kind: 'system',
-      body: `Run not started: ${result.error.message}`,
+      body: RUN_REFUSAL_ACK,
     }) : undefined;
     if (a.rootId && messageId) {
       const root = await ctx.db.get('messages', a.rootId);
@@ -310,3 +307,5 @@ export async function onAgentGivenIssues(ctx: MutationCtx, a: { agent: Doc<'memb
   for (const issues of places.values())
     await onAgentAddressed(ctx, { agent: a.agent, by: a.by, issueId: issues[0]._id, batch: issues.length > 1 ? issues : undefined });
 }
+
+export const RUN_REFUSAL_ACK = 'Run not started. The requester was notified.';
