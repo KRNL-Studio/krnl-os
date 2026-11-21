@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Cell } from './Cell';
 import { Link, useNavigate } from 'react-router';
 import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
@@ -29,6 +29,7 @@ type Props = {
   toggleItem: (id: string) => void;
   cellPrefix: string;
   scroll: RefObject<HTMLDivElement | null>;
+  hasTotals: boolean;
   rows: DatabaseRow[];
   /** Row tops and heights, and each title's lines, from the same pass that sized the virtual list. */
   layout: RowLayout;
@@ -143,7 +144,7 @@ function drawCheck(
 }
 
 export function CanvasRows(props: Props) {
-  const { scroll, rows, properties, widths, frozen, range, end, offset, members, layout } = props;
+  const { scroll, rows, properties, widths, frozen, range, end, offset, members, layout, hasTotals } = props;
   const { tops, heights, lines } = layout;
   const canvas = useRef<HTMLCanvasElement>(null);
   const activeElement = useRef<HTMLDivElement>(null);
@@ -154,18 +155,20 @@ export function CanvasRows(props: Props) {
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
   const navigate = useNavigate();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroll.current;
     if (!el) return;
+    const totals = hasTotals ? el.querySelector<HTMLElement>('.db-grid-totals') : null;
     const resize = () => {
       const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 34;
-      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 0;
+      const footer = totals?.clientHeight ?? 0;
       setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
     };
     const observer = new ResizeObserver(resize);
     observer.observe(el);
+    if (totals) observer.observe(totals);
     return () => observer.disconnect();
-  }, [scroll]);
+  }, [scroll, hasTotals]);
   useLayoutEffect(() => {
     const el = scroll.current;
     const surface = canvas.current;

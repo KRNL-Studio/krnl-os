@@ -34,9 +34,10 @@ test.each([[null, '166px'], [44, '122px']])('the canvas reserves space for a tot
   }
   const root = createRoot(scroll.appendChild(document.createElement('div')));
   try {
-    await act(async () => {
+    const scrollRef = { current: scroll };
+    const render = (hasTotals: boolean) => act(async () => {
       root.render(createElement(CanvasRows, {
-        scroll: { current: scroll }, cellPrefix: 'test', rows: [],
+        scroll: scrollRef, hasTotals, cellPrefix: 'test', rows: [],
         layout: { tops: [], heights: [], lines: [], total: 0 },
         properties: [], widths: [], frozen: 0, indexes: [], visibleColumns: [], offset: 0,
         end: { row: 0, column: 0 }, range: { top: 0, bottom: 0, left: 0, right: 0 }, members: [],
@@ -44,7 +45,18 @@ test.each([[null, '166px'], [44, '122px']])('the canvas reserves space for a tot
         edit: vi.fn(), open: vi.fn(), select: vi.fn(), toggleItem: vi.fn(), toggleCheck: vi.fn(),
       }));
     });
-    expect(scroll.querySelector('canvas')?.style.height).toBe(height);
+    await render(footer !== null);
+    const canvas = scroll.querySelector('canvas');
+    expect(canvas?.style.height).toBe(height);
+    if (footer !== null) {
+      const totals = scroll.querySelector('.db-grid-totals')!;
+      totals.remove();
+      await render(false);
+      expect(canvas?.style.height).toBe('166px');
+      scroll.appendChild(totals);
+      await render(true);
+      expect(canvas?.style.height).toBe(height);
+    }
   } finally {
     await act(async () => { root.unmount(); });
     scroll.remove();
