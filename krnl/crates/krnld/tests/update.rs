@@ -582,6 +582,31 @@ async fn a_scheduled_check_does_not_call_off_a_pressed_update_waiting_to_be_trie
 // TS: updateRequested while a kit waits for the running work: it checks again, and a newer
 // release goes in in its place.
 #[tokio::test]
+async fn a_pressed_retry_checks_again_while_a_scheduled_release_waits_for_idle() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let updates = Arc::new(update::Updates::new(&m.dir, true));
+    let schedule = update::Schedule { first: 1..1, retry_after: Duration::from_millis(2500), ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(updates.requested(1.0));
+    eventually("the press looks", || server.asked("/krnld.json") == 1).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    eventually("the scheduled check fetches a release", || server.asked("/krnld-new.tar.gz") >= 1).await;
+    server.release("99.2.0", &says("99.2.0"), &key);
+    eventually("the pressed retry takes priority before the session ends", || updates.holds_runs()).await;
+    assert!(here.is_old());
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.2.0"));
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
     let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
     let source = server.release("99.1.0", &says("99.1.0"), &key);

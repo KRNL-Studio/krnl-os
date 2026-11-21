@@ -657,9 +657,10 @@ async fn check_for_updates(
             }
         };
         let apply = mode != Mode::Scheduled || updates.auto;
+        let pressed_retry = retry.filter(|(_, mode)| *mode == Mode::Pressed).map(|(at, _)| at);
         // A press while the release waits to go in makes `mode` Pressed, and restarts the retries.
         let presses = updates.presses.load(std::sync::atomic::Ordering::SeqCst);
-        let taken = take_as(daemon, source, exe, updates, &mut mode, apply).await;
+        let taken = take_as(daemon, source, exe, updates, &mut mode, apply, pressed_retry).await;
         if mode == Mode::Pressed && updates.presses.load(std::sync::atomic::Ordering::SeqCst) != presses {
             retries = 0;
         }
@@ -697,7 +698,7 @@ async fn check_for_updates(
 
 /// Takes a release newer than this krnld, if there is one, as `keep_current` describes.
 pub async fn take(daemon: &Arc<Daemon>, source: &Source, exe: &Path) -> anyhow::Result<Option<(Version, Held)>> {
-    take_as(daemon, source, exe, &Updates::unkept(true), &mut Mode::Retry, true).await
+    take_as(daemon, source, exe, &Updates::unkept(true), &mut Mode::Retry, true, None).await
 }
 
 /// One check, as `keep_current` makes it for `mode`. Unless `apply`, a release found is only said
@@ -710,6 +711,7 @@ async fn take_as(
     updates: &Updates,
     mode: &mut Mode,
     apply: bool,
+    pressed_retry: Option<tokio::time::Instant>,
 ) -> anyhow::Result<Option<(Version, Held)>> {
     use std::sync::atomic::Ordering::SeqCst;
 
@@ -734,7 +736,16 @@ async fn take_as(
     let new_runs_wait = if *mode == Mode::Pressed { "; new runs wait until then" } else { "" };
     tracing::info!("krnld {} is out; it goes in once no session is running{new_runs_wait}", release.version);
     let held = loop {
+        let retry_due = async {
+            if let Some(at) = pressed_retry {
+                tokio::time::sleep_until(at).await;
+            }
+        };
         tokio::select! {
+            biased;
+            // TS: the kit retry timer runs even while a scheduled kit waits for running work.
+            // Leave the retry in the outer loop so it can fetch the latest release.
+            () = retry_due, if *mode == Mode::Scheduled && pressed_retry.is_some() => return Ok(None),
             held = daemon.hold_when_idle() => break held,
             // TS: a press while a kit waits checks again, and a newer release takes its place.
             () = updates.pressed.notified() => {
