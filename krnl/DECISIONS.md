@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: v2 bootstrap and controls extend the signed membership graph
+
+Decided for KOB-445, KOB-446, KOB-450 and KOB-510. Existing membership entries keep their
+v1 postcard bytes, signatures and genesis hash. Native controls use format 2 with a separate
+postcard body inside the existing envelope. The founding device pins the app workspace, full import
+origin, baseline hash and protocol floor. Each subsequent control names the exact preceding
+control and is signed by its pinned authority. Valid competing successors block shared actions
+at their common predecessor.
+
+Principal bindings are unique in both directions. Grants attach to the membership admission
+that authorized them. A loss of scope rights advances the scope epoch. Each signed cut pins
+the exact retained sequence and hash, with zero/zero denoting an empty prefix. Authority
+starts at epoch one, and each handoff must be signed by the retiring device and name an
+enrolled successor at the next epoch. The authority ledger enforces its local drain and
+retirement before signing. The reader blocks activation on an unsupported required format.
+
 ## 21 Nov 2026: v2 sync reduces fields within one row creation
 
 Decided for KOB-398, KOB-435, KOB-449 and KOB-509. The v2 store records admitted data by
