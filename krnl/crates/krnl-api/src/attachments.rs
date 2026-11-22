@@ -133,7 +133,7 @@ fn start(app: &App, trusted: &StorageContext, owner_hash: &str, a: Start) -> Res
     rand::rngs::OsRng.fill_bytes(&mut key);
     let key = general_purpose::URL_SAFE_NO_PAD.encode(key);
     let name = attachment_name(&a.name);
-    app.store.write(|w| {
+    app.store.write_for_request(|w| {
         // The access check, the count and the reservation in one write: nothing changes between them.
         let (workspace, member) = can_upload(&ctx, w, &a.doc, trusted.credential.as_ref())?;
         let content_type = storage::valid_content_type(&a.content_type)?;
@@ -402,7 +402,7 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> Respons
         let path = req.uri().path().trim_end_matches('/');
         if path == "/api/attachments/start" && req.method() == Method::POST {
             let clean = app.clone();
-            tokio::task::spawn_blocking(move || clean.store.write(cleanup_expired_uploads)).await??;
+            tokio::task::spawn_blocking(move || clean.store.write_for_request(cleanup_expired_uploads)).await??;
             let a = parse_start(&bounded_body(req, 16 * 1024).await?)?;
             return tokio::task::spawn_blocking(move || start(&app, &trusted, &owner_hash, a)).await?;
         }
