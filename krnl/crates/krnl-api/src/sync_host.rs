@@ -234,6 +234,7 @@ impl SyncHost {
                 match path {
                     ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
                     ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
+                    folder_access::PATH => self.draft_folder_access(state, &ctx, workspace, actor_row, args),
                     _ => unreachable!("registered member change"),
                 }
             })
@@ -561,6 +562,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 Some(
                     ROLE_PATH
                         | ACCESS_PATH
+                        | folder_access::PATH
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
@@ -1021,10 +1023,19 @@ fn project_policy(w: &Write, state: &State, local: krnl_identity::DeviceId) -> R
         }
         crate::functions::release_feeds::remember_release_authority_label(w, workspace, &device.card.name)?;
     }
-    project_memberships(w, state, workspace)
+    project_memberships(w, state, workspace)?;
+    folder_access::project_folders(w, state, workspace)
 }
 
 fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
+    if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
+        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
+            let state = signed_state(profile, &manifest.workspace)?;
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
+                folder_access::project_folder(w, &state, manifest.workspace.id(), row.id())?;
+            }
+        }
+    }
     if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
         if let Some(manifest) = doc_content::active_sync_manifest(w)? {
             let state = signed_state(profile, &manifest.workspace)?;
@@ -1151,6 +1162,7 @@ mod tests;
 
 mod authority_transport;
 mod blobs;
+mod folder_access;
 mod github_import;
 mod github_link;
 mod github_webhook;
