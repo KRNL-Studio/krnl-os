@@ -4,6 +4,19 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026 · Shared source imports use the workspace authority
+
+The sync plan for KOB-464 serializes each workspace and source at its active authority.
+A shared device that cannot reach the authority receives an unavailable response. A source
+retry returns the canonical page at its unedited baseline. A conflicting candidate with
+a different source hash is saved as an editable draft under the authorised destination,
+with its ID returned in the conflict. The draft carries its origin as recovery metadata.
+
+On the next authorised import of a legacy duplicate source, the authority keeps the
+oldest page as canonical, breaking creation-time ties by row ID. It frees the lookup key
+on the other pages and keeps their content, IDs, history and original audience. The
+standalone and hosted source import contract continues to apply outside shared workspaces.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names
