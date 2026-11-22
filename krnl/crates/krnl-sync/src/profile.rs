@@ -1780,10 +1780,136 @@ mod v2 {
             self.reconcile()
         }
 
+        /// Capture the app snapshot and flush only its durable local transactions. The profile
+        /// gate keeps inbound sync, control and key changes out of the capture boundary.
+        pub fn capture_backup(
+            &self,
+            target: crate::backup::format::Target,
+            base: Option<krnl_identity::backup::CheckpointRef>,
+            keys: &crate::backup::format::BackupKeys,
+            attachments: impl FnOnce(&Read<'_>, &State) -> Result<Vec<crate::backup::export::Attachment>>,
+        ) -> Result<crate::backup::format::Ciphertext> {
+            use crate::backup::export::{AcceptedBatch, CapturedApp, ReplayKey, Snapshot};
+            use crate::backup::format::{PART_BYTES, PART_COUNT};
+
+            let _gate = self.profile.busy.lock().unwrap();
+            self.reconcile()?;
+            let (state, log) = self.graph()?;
+            let local = self.profile.device.id();
+            let controls = state.shared_controls().context("backup signed policy is unavailable")?;
+            ensure!(
+                state.waiting.is_empty()
+                    && self.is_active(&state)?
+                    && state.workspace == target.workspace
+                    && controls.authority.is_some_and(|authority| authority.device == local)
+                    && controls
+                        .backup
+                        .as_ref()
+                        .is_some_and(|w| w.enabled() && w.receipt.backup_id.0 == target.backup_id.0),
+                "backup requires the active, witnessed local authority"
+            );
+            let heads_before = self.db().backup_stream_heads()?;
+            let app = self.profile.store.read(|read| {
+                let outbox_head = read.backup_outbox_head_v2()?;
+                let blobs = attachments(read, &state)?;
+                for attachment in &blobs {
+                    let manifest = &attachment.manifest.body;
+                    ensure!(
+                        self.policy.attachment_scope(read, &manifest.storage).as_ref() == Some(&manifest.scope),
+                        "backup attachment does not match the admitted claim scope"
+                    );
+                }
+                Ok(CapturedApp {
+                    outbox_head,
+                    baseline: read.backup_baseline_v2(sha256)?,
+                    fences: read.backup_authority_fences(state.workspace.0 .0)?,
+                    attachments: blobs,
+                })
+            })?;
+            ensure!(self.db().v2_outbound_cursor()? <= app.outbox_head, "backup outbox moved past the app snapshot");
+            while self.db().v2_outbound_cursor()? < app.outbox_head {
+                ensure!(
+                    self.seal_outbox_through(Some(app.outbox_head))?.is_some(),
+                    "backup could not seal up to the captured outbox frontier"
+                );
+            }
+
+            let streams = self.db().backup_stream_heads()?;
+            ensure!(
+                heads_before
+                    .iter()
+                    .filter(|(stream, _)| stream.author != local)
+                    .eq(streams.iter().filter(|(stream, _)| stream.author != local)),
+                "remote stream advanced across the backup capture boundary"
+            );
+            let mut history = Vec::new();
+            let mut replay_keys = BTreeMap::new();
+            let mut history_bytes = 0usize;
+            for (stream, tip) in &streams {
+                ensure!(v2_key_reader(&state, &stream.scope, local), "backup authority cannot read accepted stream");
+                let caps = cut_heads(&state, stream)?;
+                if let Some(cap) = caps.iter().min_by_key(|cap| cap.sequence) {
+                    ensure!(*cap == *tip, "accepted stream has an incomplete signed backup cut");
+                }
+                let mut branch = Vec::new();
+                let mut hash = tip.hash;
+                while let Some(at) = hash {
+                    let batch = self.batch_bytes(stream, at)?;
+                    history_bytes = history_bytes.saturating_add(batch.header.len() + batch.ciphertext.len());
+                    ensure!(history_bytes < PART_BYTES * (PART_COUNT - 1), "backup history exceeds checkpoint limit");
+                    let checked = batch.authenticate(&state, &log).map_err(batch_error)?;
+                    let link = checked.link();
+                    ensure!(
+                        link.hash == at && checked.stream() == *stream,
+                        "retained backup batch does not match its stream"
+                    );
+                    ensure!(
+                        self.profile.store.read(|read| read.apply_receipt_v2(&at.0))?.is_some(),
+                        "accepted backup batch lacks its durable app receipt"
+                    );
+                    let key_id = checked.header().key;
+                    if let std::collections::btree_map::Entry::Vacant(key) = replay_keys.entry(key_id) {
+                        let material = self
+                            .batch_key(&stream.scope, key_id)?
+                            .context("accepted backup batch is missing its scope key")?;
+                        key.insert(ReplayKey::from_batch_key(&material));
+                    }
+                    hash = link.previous;
+                    branch.push(AcceptedBatch { stream: stream.clone(), link, batch });
+                }
+                history.extend(branch.into_iter().rev());
+            }
+            for cut in controls.cuts.values().filter(|cut| cut.sequence > 0) {
+                ensure!(
+                    history.iter().any(|item| {
+                        item.link.hash == cut.head
+                            && item.link.sequence == cut.sequence
+                            && v2_address(&item.stream.scope) == cut.stream.address
+                            && item.stream.scope.epoch == cut.stream.epoch
+                            && item.stream.author == cut.stream.device
+                    }),
+                    "backup signed cut is missing accepted history"
+                );
+            }
+            Snapshot::from_capture(
+                &state,
+                self.db().entries()?,
+                streams,
+                history,
+                replay_keys.into_values().collect(),
+                app,
+            )?
+            .encrypt(target, base, keys)
+        }
+
         /// Seal one complete captured local transaction. Repeating after interruption either
         /// uses the old cursor or observes all retained envelopes for the already advanced cursor.
         pub fn seal_outbox(&self) -> Result<Option<usize>> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.seal_outbox_through(None)
+        }
+
+        fn seal_outbox_through(&self, high_water: Option<u64>) -> Result<Option<usize>> {
             let (state, log) = self.graph()?;
             ensure!(self.is_active(&state)? && state.waiting.is_empty(), "v2 policy is not ready for shared writes");
             self.reconcile()?;
@@ -1793,6 +1919,9 @@ mod v2 {
                 let Some((next, rows)) = r.sync_outbox_v2(cursor.try_into()?, 1)?.into_iter().next() else {
                     return Ok(None);
                 };
+                if high_water.is_some_and(|max| next as u64 > max) {
+                    return Ok(None);
+                }
                 let plan = match r.sync_outbox_plan_v2(next)? {
                     Some(plan) => serde_json::from_slice(&plan)?,
                     None => plan_outbox(r, &state, &log, local, self.policy.as_ref(), rows, Some(next))?,
@@ -2900,6 +3029,186 @@ mod v2_tests {
             cursor = done;
         }
         Ok(())
+    }
+
+    #[test]
+    fn backup_capture_restores_the_captured_frontier_while_new_writes_commit() {
+        use crate::backup::export::Snapshot;
+        use crate::backup::format::{BackupKeys, Hex, Target};
+        use krnl_identity::backup::{Change as BackupChange, ControlReceipt, OptIn, ReceiptKind};
+        use krnl_identity::{Domain, Sig, UserKeys};
+
+        let disk = Disk::new();
+        let profile = disk.open();
+        let v2 = V2Profile::new(profile.clone(), Arc::<App>::default());
+        let (workspace, user, project) = profile
+            .store
+            .write(|w| {
+                let workspace =
+                    TypedRowId::new(Table::Workspaces, w.insert(Table::Workspaces, doc(json!({"name":"Backup"})))?)?;
+                let user = TypedRowId::new(Table::Users, w.insert(Table::Users, doc(json!({"name":"Owner"})))?)?;
+                let project = TypedRowId::new(
+                    Table::Projects,
+                    w.insert(Table::Projects, doc(json!({"workspaceId":workspace.id(),"name":"Seed"})))?,
+                )?;
+                Ok((workspace, user, project))
+            })
+            .unwrap();
+        let words = profile.create_workspace("Backup", "Owner", "Source", None, Some(workspace.id())).unwrap();
+        let owner = UserKeys::from_words(&words);
+        let workspace_id = profile.workspace().unwrap().unwrap();
+        let (legacy_head, baseline) = profile
+            .store
+            .read(|r| {
+                let mut rows = vec![workspace.clone(), user.clone(), project.clone()];
+                rows.sort();
+                let rows = rows
+                    .into_iter()
+                    .map(|row| Ok(r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.unwrap()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((r.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
+            })
+            .unwrap();
+        let pinned = BaselineManifestV2::new(workspace.clone(), None, vec![baseline.digest(sha).unwrap()]);
+        let scope = Scope {
+            workspace: workspace.clone(),
+            place: Place::Project(project.clone()),
+            feature: Feature::Issues,
+            epoch: 1,
+        };
+        let mut log = profile.entries().unwrap();
+        for control in [
+            Control::Bootstrap(Bootstrap {
+                workspace_row: workspace.id().into(),
+                origin: None,
+                baseline: Hash32(pinned.digest(sha).unwrap()),
+                authority: profile.device.id(),
+                protocol_floor: FORMAT,
+            }),
+            Control::BindPrincipal { user: owner.id(), user_row: user.id().into() },
+            Control::SetPolicy {
+                policy: ScopePolicy {
+                    address: v2_address(&scope),
+                    epoch: 1,
+                    grants: BTreeMap::from([(owner.id(), ScopeRight::Edit)]),
+                },
+                cuts: vec![],
+            },
+        ] {
+            append(&profile, workspace_id, &mut log, control);
+        }
+        v2.enable_source(workspace_id, &log, &pinned, std::slice::from_ref(&baseline), legacy_head).unwrap();
+        v2.publish_keys(&scope).unwrap();
+
+        let signer = SignSecret::from_seed(&random32());
+        let target = Target { workspace: workspace_id, backup_id: Hex(*random32()) };
+        let predecessor = v2.graph().unwrap().0.controls.head.unwrap();
+        let mut opt_in =
+            OptIn { backup_id: Hash32(target.backup_id.0), receipt_key: signer.public(), acknowledgements: vec![] };
+        opt_in.acknowledgements.push((
+            profile.device.id(),
+            profile
+                .device
+                .sign(Domain::BackupAcknowledgement, &opt_in.acknowledgement_bytes(workspace_id, predecessor)),
+        ));
+        let proposal = v2
+            .stage_backup_control(Control::Backup(Box::new(BackupChange::Activate(opt_in))), &owner, now_ms())
+            .unwrap();
+        let mut receipt = ControlReceipt {
+            kind: ReceiptKind::Activate,
+            workspace: workspace_id,
+            backup_id: Hash32(target.backup_id.0),
+            predecessor,
+            successor: proposal.successor(),
+            generation: 1,
+            authority: Some(profile.device.id().0),
+            checkpoint: None,
+            at_ms: now_ms(),
+            request_id: proposal.request_id,
+            signature: Sig([0; 64]),
+        };
+        receipt.signature = signer.sign(Domain::BackupControlReceipt, &receipt.signing_bytes());
+        v2.publish_backup_control(&proposal, signer.public(), &receipt).unwrap();
+
+        let insert_issue = |title: &str| {
+            profile
+                .store
+                .write(|w| {
+                    w.insert(
+                        Table::Issues,
+                        doc(json!({"title":title, "projectId":project.id(), "workspaceId":workspace.id()})),
+                    )
+                })
+                .unwrap()
+        };
+        let captured = insert_issue("before frontier");
+        let keys = BackupKeys::generate(&words, workspace_id);
+        let (ciphertext, later) = std::thread::scope(|scope| {
+            let (start, begin) = std::sync::mpsc::channel();
+            let (done, complete) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                begin.recv().unwrap();
+                done.send(insert_issue("after frontier")).unwrap();
+            });
+            let mut later = None;
+            let ciphertext = v2
+                .capture_backup(target, None, &keys, |_, _| {
+                    start.send(()).unwrap();
+                    later = Some(complete.recv().unwrap());
+                    Ok(Vec::new())
+                })
+                .unwrap();
+            (ciphertext, later.unwrap())
+        });
+        let reference = ciphertext.manifest.reference().unwrap();
+        let opened = Snapshot::open(target, &words, reference, &ciphertext).unwrap();
+        assert_eq!(opened.baseline().unwrap(), (pinned.clone(), vec![baseline]));
+        assert_eq!(opened.history().len(), 1);
+        assert_eq!(opened.frontier.streams[0].1.sequence, 1);
+
+        let restored_disk = Disk::new();
+        let restored = restored_disk.open();
+        restored
+            .store
+            .write(|w| {
+                let (manifest, pages) = opened.baseline()?;
+                w.begin_baseline_v2(
+                    opened.frontier.baseline.0,
+                    &manifest,
+                    krnl_store::sync_seed::BaselineTargetV2::Replica,
+                    sha,
+                )?;
+                for page in &pages {
+                    w.install_baseline_page_v2(opened.frontier.baseline.0, page, sha)?;
+                }
+                let state = replay(&workspace_id, opened.entries())?;
+                let log = opened
+                    .entries()
+                    .iter()
+                    .map(|entry| Ok((entry.hash(), entry.open()?)))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                let keys = opened
+                    .keys()
+                    .iter()
+                    .map(|key| key.batch_key().map(|key| (key.id(), key)))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                for accepted in opened.history() {
+                    let batch = accepted.batch.authenticate(&state, &log).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+                    let batch = batch
+                        .open_payload(|wanted, id| {
+                            keys.get(&id)
+                                .filter(|key| key.scope() == wanted)
+                                .map(|key| crate::seal::V2BatchKey::new(wanted.clone(), key.secret_bytes()).unwrap())
+                        })
+                        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+                    w.apply_batch_v2(&batch.provenance, &batch.mutations)?;
+                }
+                assert_eq!(w.get(Table::Issues, &captured)?.unwrap()["title"], "before frontier");
+                assert!(w.get(Table::Issues, &later)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(v2.seal_outbox().unwrap(), Some(1));
     }
 
     #[test]

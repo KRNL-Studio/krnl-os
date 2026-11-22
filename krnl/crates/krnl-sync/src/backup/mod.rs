@@ -1,5 +1,8 @@
 //! Device-side hosted backup for a single-owner signed workspace.
 
+pub mod export;
+pub mod format;
+
 use anyhow::{ensure, Context, Result};
 use krnl_identity::backup::{Change, ControlReceipt, OptIn};
 use krnl_identity::log::Signs;
