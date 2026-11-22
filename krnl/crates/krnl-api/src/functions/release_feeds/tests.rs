@@ -276,6 +276,12 @@ impl Feeds {
         }
     }
 
+    fn legacy_overlap(&self, queue_id: &str) -> String {
+        assert!(matches!(self.write(|w| begin(w, queue_id)), Begun::Nothing));
+        self.w.patch(Table::ReleaseFeedQueue, queue_id, json!({"sendId":null}));
+        self.begun(queue_id)
+    }
+
     /// releaseFeeds.test.ts:450-463 answer
     fn answer(&self, queue_id: &str, send_id: &str, ok: bool, again: bool) {
         self.answered(queue_id, send_id, "", ok, again, "Said.");
@@ -712,7 +718,7 @@ fn each_try_of_a_change_holds_until_what_changed_answers_that_one_whatever_remov
         let queue_id = f.waiting();
         // The first job, late, and the sweep's try in its place are both on their way.
         let first = f.begun(&queue_id);
-        let second = f.begun(&queue_id);
+        let second = f.legacy_overlap(&queue_id);
         if removal == "off" {
             f.choose("off").unwrap();
         }
@@ -859,7 +865,7 @@ fn tries_that_overlap_answer_once_between_them_and_one_that_got_the_change_there
     f.holding("enabling", Some(PRODUCT));
     let queue_id = f.waiting();
     let late = f.begun(&queue_id);
-    let latest = f.begun(&queue_id);
+    let latest = f.legacy_overlap(&queue_id);
     let state = || {
         let row = f.row(&queue_id).unwrap();
         (row["state"].clone(), row["relinks"].clone())
@@ -880,7 +886,7 @@ fn tries_that_overlap_answer_once_between_them_and_one_that_got_the_change_there
     );
     assert_eq!(f.sends().len(), 1);
     // Whichever try got it there, the change is sent.
-    f.begun(&queue_id);
+    f.legacy_overlap(&queue_id);
     f.answer(&queue_id, &next, true, false);
     assert!(f.row(&queue_id).is_none());
 }
@@ -975,7 +981,7 @@ fn a_change_that_got_there_is_settled_even_after_a_newer_try_stopped_it() {
     f.choose("pulls").unwrap();
     let queue_id = f.waiting();
     let late = f.begun(&queue_id);
-    let latest = f.begun(&queue_id);
+    let latest = f.legacy_overlap(&queue_id);
     // Refused with the link as it is, so it stops.
     let used = sha256(&format!("{ORIGIN}\nscoped-secret"));
     f.answered(&queue_id, &latest, &used, false, false, "krnl/tool is not one of this product\u{2019}s repositories.");
@@ -1618,4 +1624,53 @@ fn remote_retry_names_its_authority_without_touching_the_local_queue() {
     assert_eq!(error.to_result()["errorData"]["code"], "retry_on_device");
     assert_eq!(error.to_string(), "Retry on Studio Mac");
     assert_eq!(f.queue(), before);
+}
+
+#[test]
+fn an_accepted_release_with_a_lost_provider_reply_is_not_sent_again() {
+    let f = Feeds::new("standalone-release-lost-reply");
+    f.choose("pulls").unwrap();
+    let queue = f.waiting();
+    let routes =
+        f.w.app.outbound.route(Routes::new().on(&format!("POST {ORIGIN}"), |_| {
+            Err(Failure::Network("fixture accepted and closed the connection".into()))
+        }));
+    f.try_again(&queue);
+    let row = f.row(&queue).unwrap();
+    assert_eq!((&row["state"], &row["tries"]), (&json!("stopped"), &json!(0)));
+    assert!(row["sendId"].is_string());
+    assert!(f.feeds(&f.w.owner, PRODUCT)["repos"][0]["last"]["message"].as_str().unwrap().contains("unknown"));
+    let args = json!({"projectId":f.project,"productId":PRODUCT,"githubRepoId":f.repo});
+    assert_eq!(f.w.ok(&f.w.owner, "releaseFeeds:retry", args), json!(0));
+    f.try_again(&queue);
+    assert_eq!(f.row(&queue).unwrap(), row);
+    assert_eq!(routes.seen().len(), 1);
+}
+
+#[test]
+fn a_standalone_release_send_recorded_before_restart_is_never_scheduled_again() {
+    use krnl_store::Store;
+
+    let f = Feeds::new("standalone-release-restart");
+    f.choose("pulls").unwrap();
+    let queue = f.waiting();
+    let send_id = f.begun(&queue);
+    f.w.patch(Table::ReleaseFeedQueue, &queue, json!({"due":1}));
+    let path = f.w.app.store.path().to_owned();
+    let identity = f.w.owner.clone();
+    drop(f);
+
+    let restarted = crate::App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None);
+    let routes = restarted.outbound.route(Routes::new().on(&format!("POST {ORIGIN}"), |_| Err(Failure::Timeout)));
+    restarted
+        .store
+        .write(|w| {
+            assert_eq!(sweep(&restarted, w, json!({}))?, json!(0));
+            let row = w.get(Table::ReleaseFeedQueue, &queue)?.unwrap();
+            assert_eq!((&row["state"], &row["sendId"]), (&json!("stopped"), &json!(send_id)));
+            Ok(())
+        })
+        .unwrap();
+    forward(&ActionCtx::new(&restarted, None), json!({"queueId":queue})).unwrap();
+    assert!(routes.seen().is_empty());
 }
