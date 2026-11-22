@@ -18,7 +18,7 @@ use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2
 use krnl_sync::invite::InviteLink;
 use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
 use krnl_sync::profile::now_ms;
-use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeV2};
+use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
 use krnl_sync::scope::v2_address;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -178,6 +178,9 @@ pub(super) struct Enrollment {
     entries: Vec<krnl_identity::SignedEntry>,
     manifest: BaselineManifestV2,
     page: BaselinePageV2,
+    // H1's synthetic fixtures preserve app member IDs out of band. Only the signed,
+    // common descriptor page goes through the protocol's baseline installer.
+    members: Vec<(String, String)>,
 }
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -191,12 +194,10 @@ pub(super) fn enroll(host: &SyncHost, workspace: &str, project: &str, join: &Joi
     let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
     let project = TypedRowId::new(Table::Projects, project.to_owned())?;
     let ctx = crate::rpc::Ctx::new(&app, &app.identity);
-    let (a_user, b_user) = profile.store.write(|w| {
+    let (a_user, b_user, members) = profile.store.write(|w| {
         let a_user = ctx.user(w)?.context("test owner has not signed in")?;
-        ensure!(
-            crate::access::is_admin(&crate::access::require_member(&ctx, w, workspace.id())?),
-            "test owner must be an administrator"
-        );
+        let a_member = crate::access::require_member(&ctx, w, workspace.id())?;
+        ensure!(crate::access::is_admin(&a_member), "test owner must be an administrator");
         let project = w.get(Table::Projects, project.id())?.context("test project is missing")?;
         ensure!(
             crate::functions::str_of(&project, "workspaceId") == workspace.id(),
@@ -209,29 +210,30 @@ pub(super) fn enroll(host: &SyncHost, workspace: &str, project: &str, join: &Joi
                 "workspaceId": workspace.id(), "userId": b_user, "name":"Core B", "kind":"human", "role":"member"
             })),
         )?;
-        w.insert(
-            Table::Grants,
-            fields(json!({
-                "workspaceId": workspace.id(), "memberId": member,
-                "perms": {"issues":"edit","docs":"edit","chat":"none","boards":"none","agents":"none"}
-            })),
-        )?;
-        Ok((crate::functions::str_of(&a_user, "_id").to_owned(), b_user))
+        let a_user = crate::functions::str_of(&a_user, "_id").to_owned();
+        let members =
+            vec![(crate::functions::str_of(&a_member, "_id").to_owned(), a_user.clone()), (member, b_user.clone())];
+        Ok((a_user, b_user, members))
     })?;
     let state = profile.state()?;
     let a = state.live_device(&profile.device.id()).context("test owner's device is missing")?.0.card.user;
     let b = join.user.user;
     let mut entries = profile.admit(join, &join.device.card.endpoint, &b_user)?.entries;
     let (head, page) = profile.store.read(|r| {
-        let rows = r
-            .baseline_workspace_rows_v2(&workspace)?
+        let mut typed = vec![
+            workspace.clone(),
+            TypedRowId::new(Table::Users, a_user.clone())?,
+            TypedRowId::new(Table::Users, b_user.clone())?,
+        ];
+        typed.sort();
+        let rows = typed
             .into_iter()
-            .map(|row| r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.context("missing test baseline row"))
+            .map(|row| common_baseline_row(r, row, BaselineOriginV2::Legacy)?.context("missing test common row"))
             .collect::<Result<Vec<_>>>()?;
         Ok((r.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
     })?;
     let manifest = BaselineManifestV2::new(workspace.clone(), None, vec![page.digest(sha)?]);
-    for change in [
+    let mut controls = vec![
         Control::Bootstrap(Bootstrap {
             workspace_row: workspace.id().into(),
             origin: None,
@@ -240,7 +242,31 @@ pub(super) fn enroll(host: &SyncHost, workspace: &str, project: &str, join: &Joi
             protocol_floor: FORMAT,
         }),
         Control::BindPrincipal { user: a, user_row: a_user },
-    ] {
+        Control::BindPrincipal { user: b, user_row: b_user },
+    ];
+    use krnl_core::sync_types::{Feature, Place};
+    let scopes = [
+        (Place::Workspace, Feature::Workspace),
+        (Place::Workspace, Feature::Chat),
+        (Place::Project(project.clone()), Feature::Workspace),
+        (Place::Project(project.clone()), Feature::Issues),
+        (Place::Project(project.clone()), Feature::Chat),
+        (Place::Project(project), Feature::Docs),
+    ]
+    .map(|(place, feature)| Scope { workspace: workspace.clone(), place, feature, epoch: 1 });
+    controls.extend(scopes.iter().map(|scope| Control::SetPolicy {
+        policy: ScopePolicy {
+            address: v2_address(scope),
+            epoch: scope.epoch,
+            grants: if scope.feature == Feature::Chat {
+                [(a, ScopeRight::Edit)].into()
+            } else {
+                [(a, ScopeRight::Edit), (b, ScopeRight::Edit)].into()
+            },
+        },
+        cuts: vec![],
+    }));
+    for change in controls {
         let state = replay(&state.workspace, &entries)?;
         let at = now_ms();
         let following = state.follow_all(&profile.device, at);
@@ -255,37 +281,14 @@ pub(super) fn enroll(host: &SyncHost, workspace: &str, project: &str, join: &Joi
     }
     let sync = host.enrollment();
     sync.enable_source(state.workspace, &entries, &manifest, std::slice::from_ref(&page), head)?;
-    sync.author_control(Control::BindPrincipal { user: b, user_row: b_user }, now_ms())?;
-    use krnl_core::sync_types::{Feature, Place};
-    for (place, feature) in [
-        (Place::Workspace, Feature::Workspace),
-        (Place::Project(project.clone()), Feature::Workspace),
-        (Place::Project(project.clone()), Feature::Issues),
-        (Place::Project(project.clone()), Feature::Chat),
-        (Place::Project(project), Feature::Docs),
-    ] {
-        let scope = Scope { workspace: workspace.clone(), place, feature, epoch: 1 };
-        sync.author_control(
-            Control::SetPolicy {
-                policy: ScopePolicy {
-                    address: v2_address(&scope),
-                    epoch: 1,
-                    grants: if feature == Feature::Chat {
-                        [(a, ScopeRight::Edit)].into()
-                    } else {
-                        [(a, ScopeRight::Edit), (b, ScopeRight::Edit)].into()
-                    },
-                },
-                cuts: vec![],
-            },
-            now_ms(),
-        )?;
-        sync.publish_keys(&scope)?;
+    for scope in &scopes {
+        sync.publish_keys(scope)?;
     }
+    while sync.seal_outbox()?.is_some() {}
     let entries = profile.entries()?;
     let state = replay(&state.workspace, &entries)?;
     let pin = WelcomeV2::from_state(&state, join.device.card.device)?;
-    Ok(Enrollment { pin, entries, manifest, page })
+    Ok(Enrollment { pin, entries, manifest, page, members })
 }
 
 pub(super) fn install(host: &SyncHost, invite: &InviteLink, join: &Join, enrollment: &Enrollment) -> Result<()> {
@@ -300,6 +303,26 @@ pub(super) fn install(host: &SyncHost, invite: &InviteLink, join: &Join, enrollm
         o.begin_baseline(&enrollment.manifest, sha)?;
         o.install_baseline_page(&enrollment.page, sha)?;
         o.resume_onboarding_v2()
+    })?;
+    let state = replay(&enrollment.pin.workspace, &enrollment.entries)?;
+    host.profile.store.write(|w| {
+        w.project_locally(|w| {
+            for (member, user) in &enrollment.members {
+                let principal = super::signed_user(&state, user)?;
+                let role = super::role_name(state.member(&principal).context("missing fixture member")?.role);
+                let row = w.get(Table::Users, user)?.context("fixture user is absent")?;
+                w.insert_moved(
+                    Table::Members,
+                    member,
+                    now_ms() as f64,
+                    fields(json!({
+                        "workspaceId": enrollment.pin.workspace_row.id(),
+                        "userId": user, "name": row["name"], "kind": "human", "role": role,
+                    })),
+                )?;
+            }
+            Ok(())
+        })
     })?;
     ensure!(sync.recover()? == Onboarding::Active, "test replica could not activate");
     Ok(())

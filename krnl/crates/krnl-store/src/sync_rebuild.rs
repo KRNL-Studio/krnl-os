@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use krnl_core::parents::sync_material_parents;
 use krnl_core::sync_types::{Change, RowOrigin, TypedRowId};
 
 use crate::ops::{v2_creation, V2Creation};
@@ -128,9 +129,58 @@ impl Write<'_> {
                     dirty_rows.extend(self.sync_linked_rows_v2(row)?);
                 }
             }
+            self.reconcile_cut_dependents_v2(&rows, &mut changed_rows, &mut dirty_rows)?;
             self.mark_sync_dirty(&dirty_rows)?;
             Ok(SyncRepairV2 { changed_rows, dirty_rows: dirty_rows.into_iter().collect() })
         })
+    }
+
+    fn reconcile_cut_dependents_v2(
+        &self,
+        roots: &BTreeSet<TypedRowId>,
+        changed: &mut Vec<TypedRowId>,
+        dirty: &mut BTreeSet<TypedRowId>,
+    ) -> Result<()> {
+        let mut children = self.conn().prepare_cached(
+            "select child_tbl, child_id from sync_parent_links_v2 where parent_tbl = ?1 and parent_id = ?2",
+        )?;
+        let mut pending = roots.clone();
+        while let Some(parent) = pending.pop_first() {
+            let dependents = children
+                .query_map((parent.table().number(), parent.id()), |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<crate::rusqlite::Result<Vec<(u32, String)>>>()?;
+            for (table, id) in dependents {
+                let child = sync_row_from_sql(table, id)?;
+                let present = self.get(child.table(), child.id())?.is_some();
+                if !present {
+                    // Its eligible operations still describe the child. Its dependency
+                    // edges remain while it is hidden so this pass can retry on restoration.
+                    let history = self.eligible_operations_v2(&child)?;
+                    self.materialize_v2(&child, &history)?;
+                }
+                let Some(doc) = self.get(child.table(), child.id())? else { continue };
+                let mut available = true;
+                for (field, table) in sync_material_parents(child.table()) {
+                    let Some(id) = doc.get(field).and_then(serde_json::Value::as_str) else { continue };
+                    let parent = self.get(table, id)?;
+                    if parent.is_none_or(|parent| {
+                        doc.get("workspaceId").zip(parent.get("workspaceId")).is_some_and(|(a, b)| a != b)
+                    }) {
+                        available = false;
+                        break;
+                    }
+                }
+                if !available {
+                    self.materialize_v2(&child, &[])?;
+                }
+                if present != available {
+                    changed.push(child.clone());
+                    dirty.insert(child.clone());
+                    pending.insert(child);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -338,6 +388,40 @@ mod tests {
         assert_eq!(late.read(|r| r.sync_row_state_v2(&parent)).unwrap(), pre_cut_state);
         assert_eq!(children(&late, &alternate), [json!(child.id())]);
         assert_eq!(search(&late, &workspace, "invalid"), [json!(invalid.id())]);
+    }
+
+    #[test]
+    fn an_independent_child_is_hidden_when_its_parent_batch_is_cut() {
+        let late = Store::open(&temp_db("sync-repair-dependent-late"), &[1; 32]).unwrap();
+        let early = Store::open(&temp_db("sync-repair-dependent-early"), &[2; 32]).unwrap();
+        let workspace = row(Table::Workspaces);
+        let parent = row(Table::Docs);
+        let child = row(Table::Docs);
+        let parent_create = create(&parent, &workspace, "Parent", None);
+        let child_create = create(&child, &workspace, "Independent child", Some(&parent));
+        let parent_batch = batch(&workspace, 1, 91);
+        let child_batch = BatchProvenance { author: [42; 32], ..batch(&workspace, 1, 92) };
+        late.write(|w| {
+            w.apply_batch_v2(&parent_batch, &[parent_create])?;
+            w.apply_batch_v2(&child_batch, &[child_create])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(children(&late, &parent), [json!(child.id())]);
+        assert!(doc(&late, &child).is_some());
+        let cut = BTreeMap::from([(parent_batch.batch_hash, BatchEligibilityV2::Excluded)]);
+        for store in [&late, &early] {
+            store.write(|w| w.repair_sync_batches_v2(&cut)).unwrap();
+            assert!(doc(store, &parent).is_none());
+            assert!(doc(store, &child).is_none());
+            assert!(children(store, &parent).is_empty());
+        }
+        late.write(|w| {
+            w.repair_sync_batches_v2(&BTreeMap::from([(parent_batch.batch_hash, BatchEligibilityV2::Eligible)]))
+        })
+        .unwrap();
+        assert!(doc(&late, &parent).is_some());
+        assert_eq!(children(&late, &parent), [json!(child.id())]);
     }
 
     #[test]

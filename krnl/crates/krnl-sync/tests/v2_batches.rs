@@ -5,12 +5,14 @@ use krnl_core::sync_types::{
     WriteKind, FORMAT,
 };
 use krnl_core::{new_id, Hlc, Table};
-use krnl_identity::log::testkit::{person, Log, Person};
+use krnl_identity::log::testkit::{new_device, person, Log, Person};
+use krnl_identity::log::Cut;
 use krnl_identity::{
-    AuthorityEpoch, Bootstrap, Control, ControlRecord, CutStream, Entry, Hash32, ScopeCut, ScopePolicy, ScopeRight,
-    SignedEntry, State,
+    AuthorityEpoch, Body, Bootstrap, Control, ControlRecord, CutStream, Entry, Hash32, ScopeCut, ScopePolicy,
+    ScopeRight, SignedCard, SignedEntry, State,
 };
-use krnl_sync::scope::v2_address;
+use krnl_sync::cut_proof::{eligibility, Eligibility};
+use krnl_sync::scope::{v2_address, v2_stream};
 use krnl_sync::seal::{V2Batch, V2BatchHeader, V2BatchKey, V2Refusal};
 use krnl_sync::store::{SyncDb, V2Head, V2HistoryRoute};
 use serde_json::json;
@@ -191,6 +193,69 @@ fn downgrade_admits_the_exact_historical_cut_after_its_proof_and_refuses_stale_s
 }
 
 #[test]
+fn losing_edit_requires_cuts_for_old_epochs_and_regrant_keeps_them_fenced() {
+    let mut f = Fixture::new(ScopeRight::Edit);
+    let payload = [f.edit(&f.guest, Table::Databases)];
+    let stale = f.batch(&f.guest, 1, None, &payload);
+    let verified = stale.authenticate(&f.log.state(), &f.opened()).unwrap();
+    let (old, link) = (verified.stream(), verified.link());
+    f.scope.epoch = 2;
+    f.policy(ScopeRight::Edit, vec![]);
+    let before_loss = f.control;
+    f.scope.epoch = 3;
+    let cut = |epoch| ScopeCut {
+        stream: CutStream { address: v2_address(&old.scope), epoch, device: old.author },
+        sequence: 0,
+        head: Hash32([0; 32]),
+    };
+    f.policy(ScopeRight::View, vec![cut(2)]);
+    assert_eq!(f.log.state().controls.head, Some(before_loss));
+    f.control = before_loss;
+    f.policy(ScopeRight::View, vec![cut(1), cut(2)]);
+    f.policy(ScopeRight::Edit, vec![]);
+    let db = db();
+    for _ in 0..2 {
+        let now = f.log.state();
+        assert_eq!(now.controls.head, Some(f.control));
+        assert_eq!(eligibility(&db, &now, &old, link).unwrap(), Eligibility::OutsideCut);
+        let next = f.batch(&f.guest, 1, None, &[f.edit(&f.guest, Table::Databases)]);
+        assert_eq!(open(&next, &f, &now, &db).unwrap(), 1);
+        f.log.entries.reverse();
+    }
+}
+
+#[test]
+fn a_later_self_leave_cannot_expand_an_earlier_device_cut() {
+    let mut f = Fixture::new(ScopeRight::Edit);
+    let spare = new_device();
+    let card = SignedCard::new(&spare, f.guest.keys.id(), "Spare");
+    f.log.add(&f.guest, Body::EnrolDevice { device: card });
+    let stale = f.batch(&f.guest, 1, None, &[f.edit(&f.guest, Table::Databases)]);
+    let verified = stale.authenticate(&f.log.state(), &f.opened()).unwrap();
+    let (stream, link) = (verified.stream(), verified.link());
+    let cut = |seq, head| Cut { device: stream.author, stream: v2_stream(&stream.scope), seq, head };
+    f.log.add(&f.owner, Body::RemoveDevice { device: stream.author, cuts: vec![cut(0, Hash32([0; 32]))] });
+    f.log.write_with(
+        &spare,
+        f.log.state().heads,
+        8_000,
+        Body::Remove { user: f.guest.keys.id(), cuts: vec![cut(1, link.hash)] },
+    );
+    let db = db();
+    db.keep_v2_history(&V2HistoryRoute::Batch(stream.clone()), link.hash, &stale.ciphertext, Some(link)).unwrap();
+    let branch = V2Head::from_cut(1, link.hash).unwrap();
+    let id = branch.proof_id();
+    db.begin_v2_proof(&stream, id, branch).unwrap();
+    db.commit_v2_proof_page(&stream, id, branch, &[link]).unwrap();
+    for _ in 0..2 {
+        let now = f.log.state();
+        assert!(now.member(&f.guest.keys.id()).is_none());
+        assert_eq!(eligibility(&db, &now, &stream, link).unwrap(), Eligibility::OutsideCut);
+        f.log.entries.reverse();
+    }
+}
+
+#[test]
 fn missing_frontier_resumes_and_unknown_required_format_blocks() {
     let mut fixture = Fixture::new(ScopeRight::Edit);
     let payload = [fixture.edit(&fixture.owner, Table::Databases)];
@@ -277,12 +342,49 @@ fn previous_authority_cannot_stamp_a_new_baseline_after_handoff() {
     edit.operations[0].kind = WriteKind::Baseline;
     edit.operations[0].hlc = Operation::BASELINE_CLOCK;
     let previous = fixture.batch(&fixture.owner, 1, None, std::slice::from_ref(&edit));
+    let stale = fixture.batch(&fixture.owner, 2, Some(previous.hash()), std::slice::from_ref(&edit));
+    fixture.control(Control::PinBaselineBatch(previous.hash()));
     fixture.control(Control::AdvanceAuthority(AuthorityEpoch { device: fixture.guest.device.id(), epoch: 2 }));
-    let forged = fixture.batch(&fixture.owner, 2, Some(Hash32([5; 32])), &[edit]);
+    let forged = fixture.batch(&fixture.owner, 2, Some(previous.hash()), &[edit]);
     let now = fixture.log.state();
     let db = db();
     assert_eq!(open(&previous, &fixture, &now, &db).unwrap(), 1);
     assert!(matches!(open(&forged, &fixture, &now, &db), Err(V2Refusal::Rejected(_))));
+    assert!(matches!(open(&stale, &fixture, &now, &db), Err(V2Refusal::Rejected(_))));
+}
+
+#[test]
+fn a_v2_batch_admits_at_most_one_mutation_per_typed_row() {
+    let f = Fixture::new(ScopeRight::Edit);
+    let allowed = f.edit(&f.guest, Table::DatabaseRows);
+    let mut repeated = allowed.clone();
+    repeated.operations[0].change =
+        Change::Set { field: Field::Cell("computed".into()), value: json!("inadmissible cached value") };
+    let db = db();
+    let now = f.log.state();
+    let valid = f.batch(&f.guest, 1, None, std::slice::from_ref(&allowed));
+    assert_eq!(open(&valid, &f, &now, &db).unwrap(), 1);
+    let batch = f.batch(&f.guest, 1, None, &[allowed, repeated]);
+    assert!(matches!(open(&batch, &f, &now, &db), Err(V2Refusal::Rejected(reason)) if reason.contains("repeats")));
+}
+
+#[test]
+fn a_scope_edit_grant_does_not_authorize_triage_before_a_role_promotion() {
+    let mut f = Fixture::new(ScopeRight::Edit);
+    f.scope.place = Place::Workspace;
+    f.scope.feature = Feature::Workspace;
+    f.policy(ScopeRight::Edit, vec![]);
+    f.log.add(&f.owner, Body::SetRole { user: f.guest.keys.id(), role: krnl_identity::Role::Member });
+    let mut mutation = f.edit(&f.guest, Table::Workspaces);
+    mutation.row = f.scope.workspace.clone();
+    mutation.operations[0].change = Change::Set { field: Field::Column("agentTriage".into()), value: json!(true) };
+    let ordinary = f.batch(&f.guest, 1, None, std::slice::from_ref(&mutation));
+    f.log.add(&f.owner, Body::SetRole { user: f.guest.keys.id(), role: krnl_identity::Role::Admin });
+    let elevated = f.batch(&f.guest, 1, None, &[mutation]);
+    let now = f.log.state();
+    let db = db();
+    assert!(matches!(open(&ordinary, &f, &now, &db), Err(V2Refusal::Rejected(reason)) if reason.contains("Triage")));
+    assert_eq!(open(&elevated, &f, &now, &db).unwrap(), 1);
 }
 
 #[test]

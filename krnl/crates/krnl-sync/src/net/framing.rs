@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use super::{CONFIRM, NOT_TAKEN, ROUND, TAKEN};
+use crate::blob_transfer::{part_hash, BLOB_PART_BYTES, MAX_SIZE as MAX_BLOB_SIZE};
 use crate::store::{
     SyncDb, V2Chunk, V2Cursor, V2Head, V2HistoryRoute, V2Stream, V2_CORE_STAGING_BYTES, V2_FRAME_BYTES,
     V2_PEER_STAGING_BYTES, V2_ROUND_BYTES, V2_ROUND_ITEMS,
@@ -34,6 +35,7 @@ pub enum Target {
     History(V2HistoryRoute),
     Inventory { scope: Scope, after: i64 },
     Proof { stream: V2Stream, hash: Hash32, offset: usize },
+    BlobPart { scope: Scope, manifest: Hash32, offset: u64 },
 }
 
 impl Target {
@@ -42,8 +44,7 @@ impl Target {
             Self::History(V2HistoryRoute::Control) => Ok(()),
             Self::History(V2HistoryRoute::Key(scope, _)) => scope.validate(),
             Self::History(V2HistoryRoute::Batch(stream)) => stream.scope.validate(),
-            // A13 supplies the authorized attachment transfer handler here.
-            Self::History(V2HistoryRoute::Blob(_)) => bail!("v2 attachment transfer handler is unavailable"),
+            Self::History(V2HistoryRoute::Blob(scope)) => scope.validate(),
             Self::Inventory { scope, after } => {
                 ensure!(*after >= 0, "invalid inventory continuation");
                 scope.validate()
@@ -51,6 +52,15 @@ impl Target {
             Self::Proof { stream, hash, offset } => {
                 ensure!(*hash != Hash32([0; 32]) && *offset < MAX_LOGICAL_ITEM, "invalid proof continuation");
                 stream.scope.validate()
+            }
+            Self::BlobPart { scope, manifest, offset } => {
+                ensure!(
+                    *manifest != Hash32([0; 32])
+                        && *offset < MAX_BLOB_SIZE
+                        && offset.is_multiple_of(BLOB_PART_BYTES as u64),
+                    "invalid attachment part request"
+                );
+                scope.validate()
             }
         }
     }
@@ -102,7 +112,10 @@ impl PageItem {
                 );
                 ensure!(
                     matches!(target, Target::History(_))
-                        || matches!(target, Target::Proof { hash, offset, .. } if *hash == chunk.hash && *offset == chunk.offset),
+                        || matches!(target, Target::Proof { hash, offset, .. } if *hash == chunk.hash && *offset == chunk.offset)
+                        || matches!(target, Target::BlobPart { offset, .. } if chunk.offset == 0
+                            && chunk.total == chunk.bytes.len() && chunk.total <= BLOB_PART_BYTES
+                            && u64::try_from(chunk.position).ok() == Some(*offset / BLOB_PART_BYTES as u64 + 1)),
                     "v2 fragment differs from its request"
                 );
             }
@@ -141,6 +154,9 @@ pub trait V2Host: Send + Sync + 'static {
     /// Resolve authenticated QUIC endpoints against current live signed membership.
     fn member(&self, endpoint: EndpointId) -> Result<DeviceId>;
     fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()>;
+    fn blob_part(&self, _peer: DeviceId, _scope: &Scope, _manifest: Hash32, _offset: u64) -> Result<Vec<u8>> {
+        bail!("v2 attachment byte reader is unavailable")
+    }
     /// A durable, exact receipt for a complete item. Used when resuming after a lost ACK.
     fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool>;
     /// On success, a complete item (or an explicit refusal or inventory cursor) is durably
@@ -335,6 +351,20 @@ impl Transport {
             }
             Target::Proof { stream, hash, offset } => {
                 self.db.v2_chunk_by_hash(&V2HistoryRoute::Batch(stream.clone()), *hash, *offset, PART_BYTES)?
+            }
+            Target::BlobPart { scope, manifest, offset } => {
+                let bytes = self.host.blob_part(peer, scope, *manifest, *offset)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                ensure!(bytes.len() <= BLOB_PART_BYTES, "attachment source exceeded its part budget");
+                Some(V2Chunk {
+                    position: i64::try_from(*offset / BLOB_PART_BYTES as u64 + 1)?,
+                    hash: part_hash(*manifest, *offset, &bytes),
+                    offset: 0,
+                    total: bytes.len(),
+                    bytes,
+                })
             }
             Target::Inventory { scope, after } => {
                 return Ok(self.db.v2_inventory(scope, *after, 1)?.pop().map(|row| PageItem::Inventory {
@@ -559,6 +589,7 @@ const STAGES: &str = "transport-stage-index/2";
 enum ResumeRoute {
     History(V2HistoryRoute),
     Proof(V2Stream),
+    BlobPart(Scope, Hash32, u64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -574,6 +605,7 @@ impl Resume {
         let route = match target {
             Target::History(route) => ResumeRoute::History(route.clone()),
             Target::Proof { stream, .. } => ResumeRoute::Proof(stream.clone()),
+            Target::BlobPart { scope, manifest, offset } => ResumeRoute::BlobPart(scope.clone(), *manifest, *offset),
             Target::Inventory { .. } => unreachable!("inventory has no fragments"),
         };
         Self { route, position: chunk.position, hash: chunk.hash, next: 0 }
@@ -624,7 +656,11 @@ fn progress(target: &mut Target, item: &PageItem) -> Progress {
     if let (Target::Proof { offset, .. }, Some(cursor)) = (&mut *target, cursor) {
         *offset = cursor.offset;
     }
-    Progress { cursor, partial, exhausted: matches!(target, Target::Proof { .. }) && !partial }
+    Progress {
+        cursor,
+        partial,
+        exhausted: matches!(target, Target::Proof { .. } | Target::BlobPart { .. }) && !partial,
+    }
 }
 
 /// One gate per core, shared by sync and admission on the same endpoint. A blocking

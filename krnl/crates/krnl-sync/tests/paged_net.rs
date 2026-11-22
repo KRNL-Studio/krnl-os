@@ -320,16 +320,22 @@ async fn authorized_routes_share_the_round_and_a_denied_route_never_reaches_comm
     assert!(b.pull(a.addr(), control_request()).await.is_err());
     pair.a_host.deny.store(false, Ordering::SeqCst);
     assert!(b.pull(a.addr(), page(bad_key)).await.is_err());
-    assert!(b.pull(a.addr(), page(V2HistoryRoute::Blob(scope))).await.is_err());
+    let blob = V2HistoryRoute::Blob(scope);
+    let blob_hash = Hash32::of(b"manifest");
+    pair.a_store.keep_v2_history(&blob, blob_hash, b"manifest", None).unwrap();
     assert!(pair.b_store.kv_get(&hex::encode(key_hash.0)).unwrap().is_none());
     let end = b
         .pull(
             a.addr(),
-            PageRequest { targets: vec![Target::History(V2HistoryRoute::Control), Target::History(key)], start_at: 0 },
+            PageRequest {
+                targets: vec![Target::History(V2HistoryRoute::Control), Target::History(key), Target::History(blob)],
+                start_at: 0,
+            },
         )
         .await
         .unwrap();
-    assert!(!end.more && end.committed == 2);
+    assert!(!end.more && end.committed == 3);
+    assert!(pair.b_store.kv_get(&hex::encode(blob_hash.0)).unwrap().is_some());
     assert!(pair.b_store.kv_get(&hex::encode(control.0)).unwrap().is_some());
     assert!(pair.b_store.kv_get(&hex::encode(key_hash.0)).unwrap().is_some());
     a.shutdown().await.unwrap();
