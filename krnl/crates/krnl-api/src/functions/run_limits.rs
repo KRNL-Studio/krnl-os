@@ -18,8 +18,9 @@ use super::run_policy::{
 };
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    ask_page, assert_can, current_members, device_for, device_release_runs, directory_of, foreign_run, heard_at,
-    key_agents, release_key_of, require_member, seen_member, unique, Feature, Level, RUNS_READ, STALE_RUN_MS,
+    ask_page, assert_can, can_release_device, current_members, device_for, device_release_runs, directory_of,
+    foreign_run, heard_at, key_agents, release_key_of, require_member, seen_member, unique, Feature, Level, RUNS_READ,
+    STALE_RUN_MS,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -197,9 +198,10 @@ fn release_holds(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         last = Some(run);
         let Some(key_id) = release_key_of(run) else { continue };
         if !keys.contains_key(key_id) {
-            let key = r
-                .get(Table::ApiKeys, key_id)?
-                .filter(|key| str_of(key, "workspaceId") == workspace_id && str_of(key, "createdBy") == member_id);
+            let key = match r.get(Table::ApiKeys, key_id)? {
+                Some(key) if can_release_device(r, me.get(), &key)? => Some(key),
+                _ => None,
+            };
             keys.insert(key_id.to_owned(), key);
         }
         let Some(key) = &keys[key_id] else { continue };
@@ -259,56 +261,29 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let Some(d) = &sees else { return Ok(true) };
         any_row(key_agents(r, str_of(key, "_id"), &workspace_id)?, |agent| d.sees(ctx, r, agent))
     };
-    // Only the owner sees a disconnected key, and only while a run still holds it.
     let owners: RefCell<HashMap<String, Doc>> = RefCell::default();
-    let disconnected: RefCell<HashMap<String, Value>> = RefCell::default();
-    let range = index(Table::ApiKeys, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
-    let live = r
-        .walk(&range, Order::Asc, None)?
-        .filter(|k| k.get("revoked") == Some(&Value::Bool(false)) || k.get("createdBy") == me.get("_id"));
+    let range = index(Table::ApiKeys, "by_workspaceId_and_revoked")?
+        .eq("workspaceId", workspace_id.as_str())
+        .eq("revoked", false);
     let keep = |key: &Doc| -> AppResult<bool> {
         let Some(owner) = r.get(Table::Members, str_of(key, "createdBy"))? else { return Ok(false) };
         if truthy(owner.get("removed"))
             || str_of(&owner, "kind") != "human"
             || str_of(&owner, "workspaceId") != workspace_id
+            || !hosts_seen(key)?
         {
-            return Ok(false);
-        }
-        if truthy(key.get("revoked")) {
-            if owner.get("_id") != me.get("_id") {
-                return Ok(false);
-            }
-            let held = held_on(r, key)?;
-            if held["runs"].as_array().is_none_or(Vec::is_empty) {
-                return Ok(false);
-            }
-            disconnected.borrow_mut().insert(str_of(key, "_id").to_owned(), held);
-        } else if !hosts_seen(key)? {
             return Ok(false);
         }
         owners.borrow_mut().insert(str_of(key, "_id").to_owned(), owner);
         Ok(true)
     };
-    let (keys, _) = ask_page(live, &viewer, keep, 200)?;
+    let (keys, _) = ask_page(r.walk(&range, Order::Asc, None)?, &viewer, keep, 200)?;
     let owners = owners.into_inner();
-    let mut disconnected = disconnected.into_inner();
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let k = key.get();
         let owner = owners.get(str_of(k, "_id")).expect("every key kept has its owner");
         let own = str_of(owner, "_id") == str_of(me, "_id");
-        if let Some(held) = disconnected.remove(str_of(k, "_id")) {
-            let mut access = device_access(r, k, owner, me)?.to_value();
-            access["allowed"] = json!(false);
-            access["reason"] = json!("This device was disconnected.");
-            out.push(key.map(|k| {
-                json!({
-                    "keyId": k["_id"], "label": k["label"], "ownerId": owner["_id"], "ownerName": owner["name"],
-                    "access": access, "usage": [], "revoked": true, "held": held,
-                })
-            }));
-            continue;
-        }
         let mut usage = Vec::new();
         if own {
             let mut ids = vec![str_of(owner, "_id")];
@@ -1070,6 +1045,81 @@ mod tests {
             .unwrap();
         assert_eq!(released, json!(2));
         assert_eq!(page(None)["runs"].as_array().unwrap().len(), 50);
+    }
+
+    // TS: hub/convex/runLimits.test.ts, disconnected holds past the device cap (KOB-434).
+    #[test]
+    fn a_disconnected_hold_is_listed_after_the_device_settings_cap() {
+        let x = World::new("disconnected-hold-cap");
+        let (key, hold) = x
+            .app
+            .store
+            .write(|w| {
+                let key = |token: &str, revoked: bool| {
+                    fields(json!({
+                        "workspaceId": x.ws, "label": token, "hint": "0000", "perms": Perms::ALL_EDIT,
+                        "createdBy": x.owner, "tokenHash": token, "revoked": revoked,
+                    }))
+                };
+                for i in 0..201 {
+                    w.insert(Table::ApiKeys, key(&format!("active-{i}"), false))?;
+                    w.insert(Table::ApiKeys, key(&format!("history-{i}"), true))?;
+                }
+                let stopped = w.insert(Table::ApiKeys, key("stopped", true))?;
+                let mut row = x.run_row(&x.owner, &x.agent, "cancelled");
+                row["deviceKeyId"] = json!(stopped);
+                let hold = w.insert(Table::Runs, fields(row))?;
+                Ok((stopped, hold))
+            })
+            .unwrap();
+        let devices = x.devices(&x.rohit);
+        assert_eq!(devices.as_array().unwrap().len(), 200);
+        assert!(!devices.as_array().unwrap().iter().any(|device| device["keyId"] == key));
+        let all = x.query(&x.rohit, release_holds, json!({ "workspaceId": x.ws }));
+        assert_eq!(all["runs"].as_array().unwrap().len(), 1);
+        let run = &all["runs"][0];
+        assert_eq!((&run["runId"], &run["keyId"], &run["disconnected"]), (&json!(hold), &json!(key), &json!(true)));
+    }
+
+    // TS: hub/convex/runLimits.test.ts, signed-in orphaned release (KOB-434).
+    #[test]
+    fn only_an_owner_or_admin_can_release_an_orphaned_hold() {
+        let x = World::new("orphaned-hold");
+        let join = |name: &str, role: &str| {
+            let who = Identity { token_identifier: format!("test|{name}"), name: name.into(), email: String::new() };
+            let user_id = x.put(Table::Users, json!({ "tokenIdentifier": who.token_identifier, "name": name }));
+            x.put(
+                Table::Members,
+                json!({
+                    "workspaceId": x.ws, "kind": "human", "userId": user_id, "name": name, "role": role,
+                }),
+            );
+            who
+        };
+        let admin = join("Admin", "admin");
+        let regular = join("Regular", "member");
+        x.patch(Table::ApiKeys, &x.key, json!({ "createdBy": x.person }));
+        let first = x.put(Table::Runs, x.run_row(&x.owner, &x.agent, "running"));
+        let second = x.put(Table::Runs, x.run_row(&x.owner, &x.agent, "running"));
+        let holds = |who| x.query(who, release_holds, json!({ "workspaceId": x.ws }))["runs"].clone();
+        let release = |who| x.mutate(who, crate::functions::runs::release, json!({ "runId": first }));
+        assert_eq!(holds(&x.manmeet).as_array().unwrap().len(), 2);
+        assert_eq!(holds(&admin), json!([]));
+        assert_eq!(app_error(release(&admin).unwrap_err()).0, "forbidden");
+        x.mutate(&x.rohit, crate::functions::members::remove, json!({ "memberId": x.person })).unwrap();
+        assert!(holds(&admin).as_array().unwrap().iter().all(|run| run["disconnected"] == true));
+        assert_eq!(holds(&admin).as_array().unwrap().len(), 2);
+        assert_eq!(holds(&x.rohit).as_array().unwrap().len(), 2);
+        assert_eq!(holds(&regular), json!([]));
+        assert_eq!(holds(&x.manmeet), json!([]));
+        assert_eq!(app_error(release(&regular).unwrap_err()).0, "forbidden");
+        assert_eq!(release(&admin).unwrap(), Value::Null);
+        assert_eq!(
+            x.mutate(&x.rohit, crate::functions::runs::release_device, json!({ "keyId": x.key, "runIds": [second] }))
+                .unwrap(),
+            json!(1)
+        );
+        assert_eq!(holds(&admin), json!([]));
     }
 
     /// Beyond today's cases: what only the owner is shown, a run someone else started held on the

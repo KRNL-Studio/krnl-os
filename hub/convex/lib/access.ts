@@ -151,6 +151,14 @@ export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
 /** The key that still holds a run, including records from before deviceKeyId was set. */
 export const releaseKeyOf = (run: Doc<'runs'>) => run.deviceKeyId ?? run.heldOn;
 
+export async function canReleaseDevice(ctx: Ctx, me: Doc<'members'>, key: Doc<'apiKeys'>) {
+  if (me.kind !== 'human' || me.workspaceId !== key.workspaceId) return false;
+  if (key.createdBy === me._id) return true;
+  if (!isAdmin(me)) return false;
+  const owner = await ctx.db.get('members', key.createdBy);
+  return !owner || owner.kind !== 'human' || owner.workspaceId !== key.workspaceId || !!owner.removed;
+}
+
 /** Every hold the signed-in owner can release, without using the foreign access cap. */
 export async function deviceReleaseRuns(ctx: Ctx, keyId: Id<'apiKeys'>, limit: number) {
   const claimed = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_outstandingHold', (q) => q.eq('deviceKeyId', keyId).eq('outstandingHold', true)).take(limit);

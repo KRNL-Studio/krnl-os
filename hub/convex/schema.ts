@@ -1511,7 +1511,8 @@ export default defineSchema({
     ),
   })
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_workspaceId_and_revoked', ['workspaceId', 'revoked']),
 
   // One receipt per person and device, regardless of how often a run is refused.
   runRefusals: defineTable({

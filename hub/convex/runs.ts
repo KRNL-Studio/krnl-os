@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, activeDeletion, assertCan, atLeast, deviceReleaseRuns, releaseKeyOf, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
+import { access as reach, activeDeletion, assertCan, atLeast, canReleaseDevice, deviceReleaseRuns, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, releaseKeyOf, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -468,7 +468,7 @@ async function ownDevice(ctx: MutationCtx, keyId: Id<'apiKeys'>) {
   const key = await ctx.db.get('apiKeys', keyId);
   if (!key) fail('not_found', 'No such device');
   const me = await requireMember(ctx, key.workspaceId);
-  if (me.kind !== 'human' || key.createdBy !== me._id) fail('forbidden', 'Only the person who owns this device can release its runs');
+  if (!(await canReleaseDevice(ctx, me, key))) fail('forbidden', 'Only the person who owns this device can release its runs');
   return key;
 }
 

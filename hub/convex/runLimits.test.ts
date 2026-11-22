@@ -319,6 +319,59 @@ test('hold pages reach a legacy cancellation after 50 running holds and release 
   expect((await owner.query(api.runLimits.releaseHolds, { workspaceId: ws })).runs).toHaveLength(50);
 });
 
+test('the hold list reaches a disconnected device past the settings cap (KOB-434)', async () => {
+  const { t, owner, ws, ownerId, agentId } = await world();
+  const { keyId, hold } = await t.run(async (ctx) => {
+    const key = { workspaceId: ws, label: 'Old device', hint: '0000', perms: ALL_EDIT, createdBy: ownerId };
+    for (let i = 0; i < 201; i++) {
+      await ctx.db.insert('apiKeys', { ...key, tokenHash: `active-${i}`, revoked: false });
+      await ctx.db.insert('apiKeys', { ...key, tokenHash: `history-${i}`, revoked: true });
+    }
+    const keyId = await ctx.db.insert('apiKeys', { ...key, tokenHash: 'stopped', revoked: true });
+    const hold = await ctx.db.insert('runs', { workspaceId: ws, deviceKeyId: keyId, agentId, requestedBy: ownerId,
+      prompt: 'x', status: 'cancelled', expiresAt: 3 });
+    return { keyId, hold };
+  });
+  const devices = await owner.query(api.runLimits.devices, { workspaceId: ws });
+  expect(devices).toHaveLength(200);
+  expect(devices.some((d) => d.keyId === keyId)).toBe(false);
+  expect((await owner.query(api.runLimits.releaseHolds, { workspaceId: ws })).runs)
+    .toMatchObject([{ runId: hold, keyId, disconnected: true }]);
+});
+
+test('only a signed-in owner or admin can recover holds after the device owner leaves (KOB-434)', async () => {
+  const { t, owner, person, ws, ownerId, personId, keyId, agentId } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, perms: ALL_EDIT });
+  const admin = await signIn(t, 'Admin');
+  await admin.mutation(api.rooms.enter, { code: display });
+  const regular = await signIn(t, 'Regular');
+  await regular.mutation(api.rooms.enter, { code: display });
+  const adminId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Admin')!.member._id;
+  const [first, second] = await t.run(async (ctx) => {
+    await ctx.db.patch('apiKeys', keyId, { createdBy: personId });
+    await ctx.db.patch('members', adminId, { role: 'admin' });
+    const run = { workspaceId: ws, deviceKeyId: keyId, agentId, requestedBy: ownerId,
+      prompt: 'x', status: 'running' as const, expiresAt: 3 };
+    return [await ctx.db.insert('runs', run), await ctx.db.insert('runs', run)];
+  });
+  const args = { workspaceId: ws };
+  expect((await person.query(api.runLimits.releaseHolds, args)).runs).toHaveLength(2);
+  expect((await admin.query(api.runLimits.releaseHolds, args)).runs).toEqual([]);
+  await expect(admin.mutation(api.runs.release, { runId: first })).rejects.toThrow(/Only the person who owns/);
+
+  await owner.mutation(api.members.remove, { memberId: personId });
+  expect((await admin.query(api.runLimits.releaseHolds, args)).runs).toMatchObject([
+    { runId: first, disconnected: true }, { runId: second, disconnected: true },
+  ]);
+  expect((await owner.query(api.runLimits.releaseHolds, args)).runs).toHaveLength(2);
+  expect((await regular.query(api.runLimits.releaseHolds, args)).runs).toEqual([]);
+  expect((await person.query(api.runLimits.releaseHolds, args)).runs).toEqual([]);
+  await expect(regular.mutation(api.runs.release, { runId: first })).rejects.toThrow(/Only the person who owns/);
+  await expect(admin.mutation(api.runs.release, { runId: first })).resolves.toBeNull();
+  expect(await owner.mutation(api.runs.releaseDevice, { keyId, runIds: [second] })).toBe(1);
+  expect((await admin.query(api.runLimits.releaseHolds, args)).runs).toEqual([]);
+});
+
 test('legacy channel and thread refusals no longer carry an issue ID', async () => {
   const { t, owner, person, ws, agentId, channelId } = await world();
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Private work' });

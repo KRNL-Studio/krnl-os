@@ -1211,15 +1211,14 @@ fn a_repaired_device_owner_can_release_the_revoked_keys_hold() {
         Some("No such run"),
     );
     let args = json!({ "workspaceId": f.s.ws });
-    let devices = f.w.ui("runLimits:devices", args.clone());
-    let old = devices.as_array().unwrap().iter().find(|d| d["keyId"] == f.key_id).unwrap();
-    assert_eq!(old["revoked"], true);
-    assert_eq!(old["held"]["runs"][0]["runId"], id);
-    let for_sam = f.w.ui_as(&f.sam, "runLimits:devices", args.clone()).unwrap();
-    assert!(!for_sam.as_array().unwrap().iter().any(|d| d["keyId"] == f.key_id));
+    let holds = f.w.ui("runLimits:releaseHolds", args.clone());
+    let old = &holds["runs"][0];
+    assert_eq!((&old["keyId"], &old["disconnected"], &old["runId"]), (&json!(f.key_id), &json!(true), &json!(id)));
+    let for_sam = f.w.ui_as(&f.sam, "runLimits:releaseHolds", args.clone()).unwrap();
+    assert_eq!(for_sam["runs"], json!([]));
     f.w.ui("runs:release", json!({ "runId": id }));
     assert!(f.run_of(&id)["releasedAt"].is_number());
-    assert!(!f.w.ui("runLimits:devices", args).as_array().unwrap().iter().any(|d| d["keyId"] == f.key_id));
+    assert_eq!(f.w.ui("runLimits:releaseHolds", args)["runs"], json!([]));
 }
 
 // TS: hub/convex/agents.test.ts:502

@@ -29,9 +29,9 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, active_deletion, assert_can, device_for, device_release_runs, foreign_run, held_run, in_workspace, lets,
-    live_project, perms_at, release_key_of, require_member, run_lineage, sealed_run, seen_member, starter_for, unique,
-    workspace_key_of, Feature, Level, Place,
+    access, active_deletion, assert_can, can_release_device, device_for, device_release_runs, foreign_run, held_run,
+    in_workspace, lets, live_project, perms_at, release_key_of, require_member, run_lineage, sealed_run, seen_member,
+    starter_for, unique, workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -977,7 +977,7 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
     let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
     let me = require_member(ctx, w, str_of(&key, "workspaceId"))?;
-    if str_of(&me, "kind") != "human" || key.get("createdBy") != me.get("_id") {
+    if !can_release_device(w, &me, &key)? {
         return Err(fail("forbidden", "Only the person who owns this device can release its runs"));
     }
     Ok(me)

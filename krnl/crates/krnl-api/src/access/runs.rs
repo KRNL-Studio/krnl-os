@@ -66,6 +66,24 @@ pub fn release_key_of(run: &Doc) -> Option<&str> {
     text(run, "deviceKeyId").or_else(|| text(run, "heldOn"))
 }
 
+/// TS: hub/convex/lib/access.ts canReleaseDevice.
+pub fn can_release_device(r: &Read, me: &Doc, key: &Doc) -> AppResult<bool> {
+    if kind(me) != "human" || workspace(me) != workspace(key) {
+        return Ok(false);
+    }
+    if text(key, "createdBy") == Some(id(me)) {
+        return Ok(true);
+    }
+    if !super::is_admin(me) {
+        return Ok(false);
+    }
+    let owner = match text(key, "createdBy") {
+        Some(owner) => r.get(Table::Members, owner)?,
+        None => None,
+    };
+    Ok(owner.is_none_or(|owner| kind(&owner) != "human" || workspace(&owner) != workspace(key) || removed(&owner)))
+}
+
 /// Every hold the signed-in owner can release. TS: hub/convex/lib/access.ts deviceReleaseRuns.
 pub fn device_release_runs(r: &Read, key_id: &str, limit: usize) -> AppResult<Vec<Doc>> {
     let claimed = Index::get(Table::Runs, "by_deviceKeyId_and_outstandingHold")?
