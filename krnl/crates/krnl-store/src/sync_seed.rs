@@ -17,6 +17,7 @@ use crate::schema::Migration;
 use crate::{Read, Write, SYNC_CAPTURE_MIGRATION};
 
 mod archive_people;
+mod deleted_source;
 pub use archive_people::ArchivePersonPin;
 
 pub(crate) const MIGRATION: Migration = Migration {
@@ -863,7 +864,7 @@ mod tests {
     use crate::{temp_db, Doc, Op, Store};
 
     // The sync host supplies SHA-256. Unit tests need a deterministic content-sensitive seam.
-    fn test_hash(bytes: &[u8]) -> [u8; 32] {
+    pub(super) fn test_hash(bytes: &[u8]) -> [u8; 32] {
         let mut digest = [0; 32];
         for (index, chunk) in digest.chunks_exact_mut(8).enumerate() {
             let mut hash = DefaultHasher::new();
