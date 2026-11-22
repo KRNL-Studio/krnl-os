@@ -310,15 +310,19 @@ class Scenario:
         self.check("up to date", up_to_date)
         if not self.check("signed app seed", seed):
             return
+        workloads = self.args.workload or ("app", "attachments", "restart", "burst")
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
-            self.check(f"bidirectional work/{direction}", lambda: self.app_work(sender, receiver))
-        for sender, receiver in ((a, b), (b, a)):
-            direction = f"{sender.side}-to-{receiver.side}"
-            self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
-        self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
-        self.check("pause and restart", self.pause_and_restart)
-        self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
+            if "app" in workloads:
+                self.check(f"bidirectional work/{direction}", lambda: self.app_work(sender, receiver))
+            if "attachments" in workloads:
+                self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
+        if "attachments" in workloads:
+            self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
+        if "restart" in workloads:
+            self.check("pause and restart", self.pause_and_restart)
+        if "burst" in workloads:
+            self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
@@ -382,11 +386,15 @@ class Scenario:
             value = receiver.rpc("query", "docs:get", docId=doc)
             return value and value["doc"]["title"] == title_
 
+        upload = time.monotonic()
         result = sender.request("upload", doc=doc, size=size, marker=marker)
         storage = result["file"]
         begin = time.monotonic()
         expected = {"ready": True, "size": size, "sha256": result["sha256"]}
         require(sender.request("download", storage=storage) == expected, "source did not read its exact uploaded bytes")
+        receipts = self.result.setdefault("source_uploads", [])
+        receipts.append({"source": sender.side, "destination": receiver.side, "bytes": size,
+                         "sha256": result["sha256"], "upload_seconds": round(begin - upload, 3)})
         deadline = time.monotonic() + self.args.blob_timeout
         last = None
         while time.monotonic() < deadline:
@@ -483,6 +491,8 @@ def main():
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
+    parser.add_argument("--workload", action="append", choices=("app", "attachments", "restart", "burst"),
+                        help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
