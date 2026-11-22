@@ -38,7 +38,7 @@ impl DesktopPublication {
             loop {
                 {
                     let (ingress, attached) = &mut *ingress.lock().unwrap();
-                    let status = changes.borrow_and_update();
+                    let status = changes.borrow_and_update().clone();
                     let ready =
                         status.active && status.address.is_some() && status.workspace_id.as_deref() == Some(&workspace);
                     if *attached != ready {
