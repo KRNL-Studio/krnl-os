@@ -5,7 +5,7 @@ import runpy
 import subprocess
 
 from support import (
-    Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    ControlError, Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     provision, require, status, wait_issue,
 )
 
@@ -187,7 +187,17 @@ def long_cut(run, *, checkpoints=False):
         rights = next(row["perms"] for row in member["grants"] if row["projectId"] == project)
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
-        connect(b, c, harness.timeout)
+
+        def reader_admitted(left):
+            try:
+                connect(b, c, left)
+            except ControlError as error:
+                if (error.status, error.code) == (409, "profile_conflict"):
+                    return False
+                raise
+            return True
+
+        eventually("author to admit the reader's signed endpoint", reader_admitted, harness.timeout)
         connect(c, b, harness.timeout)
         anchor = issue(a, project, "Long cut receives an initial project write")
         for core in (b, c):

@@ -1187,6 +1187,27 @@ fn blob_progress(r: &Read, spec: &SyncBlobSpec) -> Result<Option<SyncBlobProgres
     Ok(None)
 }
 
+pub(crate) fn sync_blob_offset(r: &Read, id: &str, manifest: &[u8; 32]) -> Result<Option<u64>> {
+    let exists: bool =
+        r.conn().query_row("select exists(select 1 from sqlite_schema where name = 'sync_blobs_v2')", [], |row| {
+            row.get(0)
+        })?;
+    if !exists {
+        return Ok(None);
+    }
+    let staged: Option<(String, u64)> = r
+        .conn()
+        .prepare_cached("select spec, next_offset from sync_blobs_v2 where storage = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match staged {
+        Some((saved, offset)) if serde_json::from_str::<SyncBlobSpec>(&saved)?.manifest == *manifest => {
+            Ok(Some(offset))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Reserve bounded encrypted staging. The host rechecks the signed claim before calling
 /// begin, put or publish, including after restart or a policy rotation.
 pub fn begin_sync_blob(w: &Write, spec: &SyncBlobSpec) -> Result<SyncBlobProgress> {
@@ -1287,7 +1308,7 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
             .conn()
             .prepare_cached("select offset, bytes from sync_blob_parts_v2 where storage = ?1 order by offset")?;
         let mut rows = select.query([&spec.storage_id])?;
-        let mut hasher = Sha256::new();
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let (mut offset, mut index) = (0, 0);
         let mut buffer = Vec::with_capacity(ATTACHMENT_CHUNK_BYTES);
         while let Some(row) = rows.next()? {
@@ -1306,9 +1327,9 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
             }
             buffer.extend_from_slice(rest);
         }
-        let sha256: [u8; 32] = hasher.finalize().into();
+        let sha256 = hasher.finish();
         anyhow::ensure!(
-            offset == spec.size && sha256 == spec.sha256,
+            offset == spec.size && sha256.as_ref() == spec.sha256,
             "attachment digest does not match the signed manifest"
         );
         if !buffer.is_empty() || index == 0 {
@@ -1350,19 +1371,40 @@ pub fn read_sync_blob_part(r: &Read, id: &str, offset: u64, limit: usize) -> Res
     Ok(bytes)
 }
 
-/// Backfill a manifest from the stored bytes, including a legacy upload that has no saved hash.
+/// Backfill a manifest by reading each canonical chunk once. A saved upload
+/// digest identifies the expected bytes, including uploads with a base64 digest.
 pub fn describe_sync_blob(r: &Read, id: &str) -> Result<(u64, [u8; 32])> {
     let meta = get_metadata(r, id)?.context("attachment is not published")?;
     anyhow::ensure!(meta.size <= ATTACHMENT_MAX_BYTES, "attachment exceeds the transfer limit");
-    let mut hash = Sha256::new();
-    for offset in (0..meta.size).step_by(SYNC_BLOB_PART) {
-        hash.update(read_sync_blob_part(r, id, offset, SYNC_BLOB_PART)?);
+    let row = r.get(Table::Storage, id)?.context("attachment is not published")?;
+    let key =
+        row.get("key").or_else(|| row.get("path")).and_then(Value::as_str).context("attachment path is missing")?;
+    let mut chunks = r.conn().prepare_cached("select bytes from fileChunks where id = ?1 and n = ?2")?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for (n, offset) in (0..meta.size).step_by(ATTACHMENT_CHUNK_BYTES).enumerate() {
+        let expected = (meta.size - offset).min(ATTACHMENT_CHUNK_BYTES as u64);
+        chunks
+            .query_row(params![key, n], |row| {
+                if let krnl_store::rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? {
+                    if bytes.len() as u64 == expected {
+                        hash.update(bytes);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .optional()?
+            .filter(|&valid| valid)
+            .context("attachment bytes are unavailable")?;
     }
-    let digest: [u8; 32] = hash.finalize().into();
-    anyhow::ensure!(
-        meta.sha256.is_empty() || meta.sha256 == hex::encode(digest),
-        "stored attachment digest does not match"
-    );
+    let digest = hash.finish();
+    let digest: [u8; 32] = digest.as_ref().try_into().expect("SHA-256 has 32 bytes");
+    let saved = match meta.sha256.len() {
+        0 => None,
+        64 => Some(hex::decode(&meta.sha256)?),
+        _ => Some(STANDARD.decode(&meta.sha256)?),
+    };
+    anyhow::ensure!(saved.as_deref().is_none_or(|saved| saved == digest), "stored attachment digest does not match");
     Ok((meta.size, digest))
 }
 
