@@ -398,9 +398,7 @@ impl<'a> WelcomeOnboarding<'a> {
 
     fn complete_enrollment(&self, mut journal: Journal) -> Result<Onboarding> {
         if let Some(verified) = journal.enrollment.take() {
-            for signed in &verified {
-                self.db.add_entry(signed)?;
-            }
+            self.db.keep_v2_controls(&verified)?;
         } else {
             // Earlier v2 journals persisted the verified pin before the entries and may
             // already have the complete graph. An incomplete graph still needs admission.
