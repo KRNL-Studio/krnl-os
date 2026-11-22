@@ -5,7 +5,7 @@ from io import StringIO
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
-from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence
+from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence, native_runner_host_move
 from faults import heal, partition
 from hosted import MODE, delivery_faults
 from integrations import github_import_race, release_send_delete
@@ -232,6 +232,8 @@ def offline_convergence(run):
 def exactly_one_start(run):
     run.check("two runner clients race for one authority reservation and launch", lambda: native_launch_fence(run),
               source="krnl-api/src/functions/agent_api/runner.rs:run_claim")
+    run.check("signed runner host move after releasing its reservation", lambda: native_runner_host_move(run),
+              source="krnl-api/src/sync_host/runner_move.rs")
     run.record("replica runner claim with its own device-local credential", "blocked",
                "m-h2 has not yet handed a replica-owned runner credential to the pinned authority")
     run.record("stale sweep and host handoff", "blocked",
