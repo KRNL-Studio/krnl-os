@@ -9,11 +9,12 @@ import { Textarea } from '@/components/ui/textarea';
 import { SettingsSection } from '@/pages/SettingsSection';
 import type { GetSyncToken } from '@/sync/controls';
 import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus, type RecoveryPreview } from './controls';
+import { BackupApprovalReply, CollectBackupApprovals, type ApprovalDraft } from './BackupApprovals';
 import { RecoveredWorkReview, type RecoveredWork } from './RecoveredWorkReview';
 import { RecoveryConfirmation } from './RecoveryConfirmation';
 
 type Workspace = { id: string; owner: boolean };
-type Form = 'enable' | 'show_kit' | 'disable' | 'restore';
+type Form = 'approve_backup' | 'enable' | 'show_kit' | 'disable' | 'restore';
 
 const titles = {
   off: 'Backup is off',
@@ -38,6 +39,9 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const [preview, setPreview] = useState<RecoveryPreview>();
   const [confirmed, setConfirmed] = useState(false);
   const [work, setWork] = useState<RecoveredWork | null>();
+  const [approvalDraft, setApprovalDraft] = useState<ApprovalDraft>();
+  const [approvals, setApprovals] = useState('');
+  const [signedApproval, setSignedApproval] = useState('');
   const [kit, setKit] = useState('');
   const [error, setError] = useState('');
   const [operation, setOperation] = useState<BackupRequest['action']>();
@@ -76,7 +80,8 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const on = ['ready', 'uploading', 'retrying', 'restored'].includes(status.state);
   const waitingForRestore = !workspace && status.canRestore;
   let headline = titles[status.state];
-  if (operation === 'checkpoint') headline = 'Backing up now';
+  if (operation === 'preview_restore') headline = 'Checking recovery kit…';
+  else if (operation === 'checkpoint') headline = 'Backing up now';
   else if (operation === 'declare_total_loss') headline = 'Restore in progress';
   else if (form === 'restore' && status.state === 'off') headline = 'Restore workspace';
 
@@ -88,7 +93,7 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
     try {
       const reply = await backupControl(getToken, request);
       setStatus(reply.status);
-      if (request.action !== 'preview_restore') setSecret('');
+      if (request.action !== 'preview_restore' && !reply.approvalDraft) setSecret('');
       apply?.(reply);
     } catch (cause) {
       setError(backupError(cause));
@@ -103,6 +108,9 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
     setSecret('');
     setDeviceName('');
     setPreview(undefined);
+    setApprovalDraft(undefined);
+    setApprovals('');
+    setSignedApproval('');
     setConfirmed(false);
     setForm(next);
   };
@@ -117,10 +125,22 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
       }
       if (!preview.canDeclareLoss || !confirmed) return;
       request = { action: 'declare_total_loss', kit: secret, deviceName, checkpoint: preview.checkpoint };
+    } else if (form === 'approve_backup') {
+      request = { action: form, request: secret };
+    } else if (form === 'enable' && approvalDraft) {
+      if (!approvals.trim()) return;
+      request = { action: form, recoveryWords: secret, approvals };
     } else {
       request = { action: form, recoveryWords: secret };
     }
     void run(request, (reply) => {
+      if (reply.approvalDraft) {
+        setApprovalDraft(reply.approvalDraft);
+        return;
+      }
+      setApprovalDraft(undefined);
+      setApprovals('');
+      setSignedApproval(reply.signedApproval ?? '');
       setPreview(undefined);
       setConfirmed(false);
       setForm(undefined);
@@ -151,6 +171,9 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
               </div>
             </div>
           )}
+          {signedApproval && !form && (
+            <BackupApprovalReply approval={signedApproval} onError={setError} />
+          )}
           {form && (
             <form className="max-w-lg space-y-3" onSubmit={(event) => { event.preventDefault(); submit(); }}>
               {form === 'disable' && (
@@ -163,18 +186,24 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
                   <Input id={nameInput} value={deviceName} maxLength={80} onChange={(event) => setDeviceName(event.target.value)} />
                 </>
               )}
-              {form === 'restore' && preview ? (
+              {form === 'approve_backup' && (
+                <p>The request identifies the workspace and the device turning on encrypted backup. Approve only a request from your other device.</p>
+              )}
+              {form === 'enable' && approvalDraft ? (
+                <CollectBackupApprovals draft={approvalDraft} approvals={approvals} onChange={setApprovals} onError={setError} />
+              ) : form === 'restore' && preview ? (
                 <RecoveryConfirmation
                   preview={preview} confirmationId={confirmationId} confirmed={confirmed} onConfirm={setConfirmed}
                 />
               ) : (
                 <>
-                  <Label htmlFor={secretInput}>{form === 'restore' ? 'Recovery kit' : 'Recovery words'}</Label>
+                  <Label htmlFor={secretInput}>{form === 'restore' ? 'Recovery kit' : form === 'approve_backup' ? 'Backup approval request' : 'Recovery words'}</Label>
                   <Textarea
                     id={secretInput}
                     value={secret}
                     onChange={(event) => setSecret(event.target.value)}
                     rows={form === 'restore' ? 6 : 3}
+                    maxLength={form === 'approve_backup' ? 4096 : undefined}
                     autoComplete="off"
                     spellCheck={false}
                   />
@@ -184,10 +213,10 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
                 <Button
                   type="submit"
                   variant={form === 'disable' || (form === 'restore' && preview) ? 'destructive' : 'default'}
-                  disabled={busy || !secret.trim() || (form === 'restore' && (!deviceName.trim()
+                  disabled={busy || !secret.trim() || (form === 'enable' && !!approvalDraft && !approvals.trim()) || (form === 'restore' && (!deviceName.trim()
                     || (preview !== undefined && (!confirmed || !preview.canDeclareLoss))))}
                 >
-                  {{ enable: 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: preview ? 'Restore this checkpoint' : 'Review checkpoint' }[form]}
+                  {{ approve_backup: 'Approve backup', enable: approvalDraft ? 'Turn on backup with approvals' : 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: preview ? 'Restore this checkpoint' : 'Review checkpoint' }[form]}
                 </Button>
                 <Button variant="outline" type="button" disabled={busy} onClick={() => choose()}>Cancel</Button>
               </div>
@@ -203,6 +232,9 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
           )}
           {!kit && !form && (
             <div className="flex flex-wrap items-center gap-2">
+              {canManage && status.canApproveBackup && !signedApproval && (
+                <Button variant="outline" onClick={() => choose('approve_backup')}>Approve backup on this device</Button>
+              )}
               {canManage && status.canEnable && <Button onClick={() => choose('enable')}>Turn on backup</Button>}
               {canManage && on && status.kitPending && <Button onClick={() => choose('show_kit')}>Save recovery kit</Button>}
               {canManage && on && !status.kitPending && (

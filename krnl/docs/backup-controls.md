@@ -79,3 +79,19 @@ Work recorded only on the lost devices after the checkpoint is outside the
 review. A complete signed retirement ledger is still required to resume native
 singleton execution. A total-loss declaration alone cannot establish which
 earlier effects reached their destinations.
+
+### Turning on backup with other devices
+
+Backup v1 supports one signed workspace member. When that owner has more than
+one enrolled device, the device turning on backup lists each other device and
+prepares a signed approval request. On each named device, open **Settings →
+Backup**, choose **Approve backup on this device**, paste the request, and
+approve it. Copy each reply back to the original device, one per line. No
+recovery words, backup locator, credentials, or private keys are in the exchange.
+Preparing or signing an approval makes no hosted request.
+
+Each approval covers the current native control head, workspace, backup ID,
+and trusted receipt key. Membership and control changes can invalidate a
+request. If a device will never answer, revoke its enrollment before
+starting again. The current Settings screen has no device revocation control. Every device still enrolled must approve before the service
+receives the activation.

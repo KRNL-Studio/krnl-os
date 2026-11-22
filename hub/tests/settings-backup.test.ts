@@ -180,3 +180,44 @@ test('restored owner can record what to do with a checkpoint work item', async (
   expect(host.textContent).toContain('Marked to skip any retry.');
   expect(requests.at(-1)).toEqual({ action: 'record_recovery_work', epoch: 2, index: 0, decision: 'do_not_retry' });
 });
+
+test('owner collects signed backup approvals from each other device before turning it on', async () => {
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'enable' && !request.approvals) {
+      return Response.json({ status: off, approvalDraft: { request: 'signed request', waitingDevices: ['Second Mac'] } });
+    }
+    if (request.action === 'enable') {
+      return Response.json({ status: { ...off, state: 'ready', canEnable: false, kitPending: true }, kit: 'synthetic kit' });
+    }
+    return Response.json({ status: off });
+  });
+  await show();
+  await press('Turn on backup');
+  await type('Recovery words', 'synthetic words');
+  await submit();
+  expect(host.textContent).toContain('Second Mac');
+  expect(host.textContent).toContain('revoke its enrollment');
+  expect(host.textContent).not.toContain('synthetic words');
+  await type('Signed approvals, one per line', 'signed reply');
+  await submit();
+  expect(requests.at(-1)).toEqual({ action: 'enable', recoveryWords: 'synthetic words', approvals: 'signed reply' });
+  expect(host.textContent).toContain('I saved the kit');
+});
+
+test('another owner device signs only after an explicit approval', async () => {
+  const status = { ...off, canEnable: false, canApproveBackup: true };
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    return Response.json({ status, signedApproval: request.action === 'approve_backup' ? 'signed reply' : undefined });
+  });
+  await show();
+  await press('Approve backup on this device');
+  await type('Backup approval request', 'signed request');
+  expect(requests).toEqual([{ action: 'status' }]);
+  await submit();
+  expect(requests.at(-1)).toEqual({ action: 'approve_backup', request: 'signed request' });
+  expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Signed backup approval"]')?.value).toBe('signed reply');
+});
