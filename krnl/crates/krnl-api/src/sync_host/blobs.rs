@@ -1,30 +1,69 @@
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use iroh::EndpointAddr;
 use krnl_core::sync_types::{Feature, Scope, TypedRowId};
 use krnl_core::Table;
-use krnl_identity::State;
+use krnl_identity::{DeviceId, Hash32, SignedEntry, State, WorkspaceId};
 use krnl_store::{Doc, Read, Store};
 use krnl_sync::blob_transfer::{VerifiedBlob, BLOB_PART_BYTES};
 use krnl_sync::net::framing::{PageRequest, Target};
+use krnl_sync::scope::v2_address;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use super::{feature_scope, signed_state, Policy, SyncHost};
+use super::{feature_scope, signed_state, Policy, Profile, SyncHost};
 use crate::access::{self, Access, Place};
 use crate::functions::{doc_content, files_access};
 use crate::scheduler;
-use crate::storage::{self, SyncBlobProgress, SyncBlobSpec};
+use crate::storage::{self, describe_sync_blob as describe_attachment, SyncBlobProgress, SyncBlobSpec};
 
 mod imported;
 
 const MANIFEST_CURSOR: &str = "sync:attachment-outbox/2";
 const PAGE: u32 = 64;
 
-struct AttachmentPull {
-    complete: bool,
-    committed: u16,
+struct AttachmentState {
+    entries: Vec<SignedEntry>,
+    state: Arc<State>,
+}
+
+// The transport holds the profile gate while staging. Check the exact durable log on each
+// part and reuse the state only when every signed entry is identical. The writer still
+// checks the live claim and app-local folder route in its own snapshot.
+fn staging_state(profile: &Profile, workspace: WorkspaceId, row: &TypedRowId) -> Result<Arc<State>> {
+    static CACHED: Mutex<Option<AttachmentState>> = Mutex::new(None);
+    let entries = profile.entries()?;
+    let mut cached = CACHED.lock().unwrap();
+    let state = match cached.as_ref() {
+        Some(cached) if cached.state.workspace == workspace && cached.entries == entries => cached.state.clone(),
+        _ => {
+            let state = Arc::new(krnl_identity::replay(&workspace, &entries)?);
+            *cached = Some(AttachmentState { entries, state: state.clone() });
+            state
+        }
+    };
+    ensure!(
+        state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == row.id()),
+        "attachment workspace is not the signed bootstrap row"
+    );
+    Ok(state)
+}
+
+struct AttachmentParts {
+    storage: TypedRowId,
+    manifest: Hash32,
+    scope: Scope,
+    offset: u64,
+    size: u64,
+}
+
+impl AttachmentParts {
+    fn targets(&self) -> impl Iterator<Item = Target> + '_ {
+        (self.offset..self.size).step_by(BLOB_PART_BYTES).map(|offset| Target::BlobPart {
+            scope: self.scope.clone(),
+            manifest: self.manifest,
+            offset,
+        })
+    }
 }
 
 impl SyncHost {
@@ -92,18 +131,9 @@ impl SyncHost {
         Ok(more)
     }
 
-    /// Fetch at most one part of an admitted attachment. Repeat with the same peer to resume;
+    /// Fetch at most one part of an admitted attachment. Any authorized peer can resume it;
     /// true means ordinary app range reads can see the fully verified file.
     pub async fn pull_attachment(self: &Arc<Self>, peer: EndpointAddr, storage: TypedRowId) -> Result<bool> {
-        Ok(self.pull_attachment_parts(peer, storage, 1).await?.complete)
-    }
-
-    async fn pull_attachment_parts(
-        self: &Arc<Self>,
-        peer: EndpointAddr,
-        storage: TypedRowId,
-        limit: usize,
-    ) -> Result<AttachmentPull> {
         ensure!(storage.table() == Table::Storage, "attachment requires a storage row");
         let node = self.node.lock().await;
         let node = node.as_ref().context("sync transport is stopped")?;
@@ -121,35 +151,48 @@ impl SyncHost {
                 let scope = claim_scope(r, &state, &workspace, &claim, &row)?;
                 Ok((claim, scope))
             })?;
-            let manifest = host
-                .sync
-                .verified_attachment(&id, &claim, &scope)?
-                .context("signed attachment manifest is missing")?
-                .id()?;
-            let (progress, size) = host.sync.with_verified_blob(device, &scope, manifest, |blob| {
-                Ok((host.policy.stage_attachment(store, blob, None)?, blob.manifest().size))
-            })?;
-            Ok::<_, anyhow::Error>(match progress {
-                SyncBlobProgress::Published => None,
-                SyncBlobProgress::Pending(offset) => Some((scope, manifest, offset, size)),
-            })
+            host.attachment_parts(device, &state, id, &claim, scope)
         })
         .await??;
-        let Some((scope, manifest, offset, size)) = pending else {
-            return Ok(AttachmentPull { complete: true, committed: 0 });
-        };
-        let targets = (offset..size)
-            .step_by(BLOB_PART_BYTES)
-            .take(limit)
-            .map(|offset| Target::BlobPart { scope: scope.clone(), manifest, offset })
-            .collect();
-        let page = node.pull(peer, PageRequest { targets, start_at: 0 }).await?;
+        let Some(parts) = pending else { return Ok(false) };
+        if let Some(target) = parts.targets().next() {
+            node.pull(peer, PageRequest { targets: vec![target], start_at: 0 }).await?;
+        }
         let host = self.clone();
-        let complete = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             host.profile.store.read(|r| Ok(r.get(Table::Storage, storage.id())?.is_some()))
         })
-        .await??;
-        Ok(AttachmentPull { complete, committed: page.committed })
+        .await?
+    }
+
+    fn attachment_parts(
+        &self,
+        peer: DeviceId,
+        state: &State,
+        storage: TypedRowId,
+        claim: &TypedRowId,
+        scope: Scope,
+    ) -> Result<Option<AttachmentParts>> {
+        if state.scope_right(&peer, &v2_address(&scope), scope.epoch).is_none()
+            || state.scope_right(&self.profile.device.id(), &v2_address(&scope), scope.epoch).is_none()
+        {
+            return Ok(None);
+        }
+        let Some(signed) = self.sync.verified_attachment(&storage, claim, &scope)? else { return Ok(None) };
+        let manifest = signed.id()?;
+        let size = signed.body.size;
+        let store = &self.profile.store;
+        let offset = store.read(|r| {
+            if r.get(Table::Storage, storage.id())?.is_some() {
+                return Ok(size);
+            }
+            Ok(storage::sync_blob_offset(r, storage.id(), &manifest.0)?.unwrap_or(0))
+        })?;
+        if offset == size {
+            self.sync
+                .with_verified_blob(peer, &scope, manifest, |blob| self.policy.stage_attachment(store, blob, None))?;
+        }
+        Ok(Some(AttachmentParts { storage, manifest, scope, offset, size }))
     }
 }
 
@@ -181,7 +224,7 @@ impl Policy {
                 .context("attachment claim is no longer live")?;
             ensure!(storage_id(&row)? == body.storage, "attachment claim changed");
             let workspace = &body.scope.workspace;
-            let state = signed_state(&profile, workspace)?;
+            let state = staging_state(&profile, body.workspace, workspace)?;
             ensure!(claim_scope(w, &state, workspace, &body.claim, &row)? == body.scope, "attachment scope changed");
             let owner = match row.get("createdBy").and_then(Value::as_str) {
                 Some(owner) => owner.to_owned(),
@@ -221,24 +264,6 @@ impl Policy {
         scheduler::announce(&app, &writes);
         Ok(progress)
     }
-}
-
-fn describe_attachment(read: &Read, storage_id: &str) -> Result<(u64, [u8; 32])> {
-    let meta = storage::get_metadata(read, storage_id)?.context("attachment is not published")?;
-    if meta.sha256.is_empty() || meta.sha256.len() == 64 {
-        return storage::describe_sync_blob(read, storage_id);
-    }
-
-    // The ordinary upload route stores its checked hash in base64. Shared storage uses hex.
-    let expected = STANDARD.decode(&meta.sha256)?;
-    ensure!(expected.len() == 32 && meta.size <= storage::ATTACHMENT_MAX_BYTES, "invalid attachment metadata");
-    let mut sha = Sha256::new();
-    for offset in (0..meta.size).step_by(BLOB_PART_BYTES) {
-        sha.update(storage::read_sync_blob_part(read, storage_id, offset, BLOB_PART_BYTES)?);
-    }
-    let digest: [u8; 32] = sha.finalize().into();
-    ensure!(digest.as_slice() == expected, "stored attachment digest does not match");
-    Ok((meta.size, digest))
 }
 
 fn active(row: &Doc) -> bool {
