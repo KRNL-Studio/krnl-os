@@ -14,9 +14,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
+use super::attempts::{self, Operation, Start};
 use super::lib::{
-    bound_args, carries_krnl_source, permitted, remote, seal, service_origin, unseal, NOT_WHAT_CHANGED,
-    TOKEN_MORE_PRODUCTS, TOKEN_OTHER_PRODUCT, TOKEN_REJECTED,
+    bound_args, carries_krnl_source, permitted, remote, remote_with_attempt, seal, service_origin, unseal,
+    NOT_WHAT_CHANGED, TOKEN_MORE_PRODUCTS, TOKEN_OTHER_PRODUCT, TOKEN_REJECTED,
 };
 use super::{links_of, rights, Rights};
 use crate::access::{access, decider_for, live_project, Decision, Feature, Level, Place};
@@ -867,6 +868,7 @@ pub(super) fn dispatch(
     command: &str,
     a: &Value,
     by: Option<&Caller>,
+    operation: Option<Operation>,
 ) -> AppResult<Value> {
     let r = authority(ctx, project_id, by)?;
     let link = link_for(links_of(&r.project), product_id)?.clone();
@@ -883,7 +885,19 @@ pub(super) fn dispatch(
     let linked = link.get("productId").and_then(Value::as_str).unwrap_or_default();
     let body = json!({ "command": command, "args": bound_args(given, linked)?, "productId": linked,
         "maxRole": r.role, "actor": actor(r.member.get()) });
-    let result = remote(ctx.app, origin, &token, &body)?;
+    let result = if let Some(operation) = operation {
+        let attempt = match operation.begin(ctx, project_id, command, by, &r)? {
+            Start::Replay(reply) => return Ok(reply),
+            Start::Send(attempt) => attempt,
+        };
+        let reply = remote_with_attempt(ctx.app, origin, &token, &body, true).map_err(|_| attempts::unknown())?;
+        attempt.finish(ctx, reply).map_err(|e| {
+            tracing::warn!("[whatChanged] could not settle provider command: {e}");
+            attempts::unknown()
+        })?
+    } else {
+        remote(ctx.app, origin, &token, &body)?
+    };
     let called = (command == "workspace.get" && result.get("ok") == Some(&Value::Bool(true)))
         .then(|| name_of(result.get("data"), linked))
         .flatten();
@@ -902,6 +916,8 @@ pub(super) fn dispatch(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommandArgs {
+    #[serde(default, deserialize_with = "optional")]
+    operation_id: Option<String>,
     project_id: String,
     #[serde(default, deserialize_with = "optional")]
     product_id: Option<String>,
@@ -918,7 +934,12 @@ pub(super) fn command(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
             return Err(bad("Use Capture completed issues for KRNL OS issues, so the server checks them first"));
         }
     }
-    dispatch(ctx, &a.project_id, a.product_id.as_deref(), &a.command, &a.args, None)
+    let operation = if attempts::read_only(&a.command) {
+        None
+    } else {
+        Some(Operation::new(a.operation_id, (&a.project_id, &a.product_id, &a.command, &a.args))?)
+    };
+    dispatch(ctx, &a.project_id, a.product_id.as_deref(), &a.command, &a.args, None, operation)
 }
 
 // TS: whatChanged.ts:729-750 issueCapture: the issue read again at capture time, folder visibility
@@ -966,6 +987,8 @@ pub(super) fn issue_capture(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CaptureArgs {
+    #[serde(default, deserialize_with = "optional")]
+    operation_id: Option<String>,
     project_id: String,
     issue_id: String,
     #[serde(default, deserialize_with = "optional")]
@@ -979,7 +1002,8 @@ pub(super) fn capture_issue(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     id_arg(&a.project_id, Table::Projects, "projectId")?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let entry = issue_capture(ctx, &a.project_id, &a.issue_id, None)?;
-    dispatch(ctx, &a.project_id, a.product_id.as_deref(), "entry.create", &entry, None)
+    let operation = Operation::new(a.operation_id, (&a.project_id, &a.product_id, "captureIssue", &a.issue_id))?;
+    dispatch(ctx, &a.project_id, a.product_id.as_deref(), "entry.create", &entry, None, Some(operation))
 }
 
 #[cfg(test)]

@@ -925,6 +925,17 @@ export default defineSchema({
     .index('by_projectId_and_until', ['projectId', 'until'])
     .index('by_until', ['until']),
 
+  // Durable attempts at commands sent by a person or agent to a linked provider.
+  releaseCommandAttempts: defineTable({
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    operationId: v.string(),
+    intent: v.string(),
+    reply: v.optional(v.any()),
+  })
+    .index('by_memberId_and_operationId', ['memberId', 'operationId'])
+    .index('by_workspaceId', ['workspaceId']),
+
   // A pull request in a repository the workspace's GitHub App can see but no project is connected to, naming one of
   // this project's issues (KOB-128). Merging it moves nothing, so the project says so, with Connect. One row per project
   // and repository: the latest such pull request.
