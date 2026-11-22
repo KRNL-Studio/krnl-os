@@ -4029,6 +4029,9 @@ mod v2_tests {
 
         let signer = SignSecret::from_seed(&random32());
         let target = Target { workspace: workspace_id, backup_id: Hex(*random32()) };
+        // V2 admission may have no legacy workspace marker.
+        v2.db().kv_delete("workspace").unwrap();
+        assert!(!v2.backup_authority_required().unwrap());
         let predecessor = v2.graph().unwrap().0.controls.head.unwrap();
         let mut opt_in =
             OptIn { backup_id: Hash32(target.backup_id.0), receipt_key: signer.public(), acknowledgements: vec![] };
@@ -4056,6 +4059,7 @@ mod v2_tests {
         };
         receipt.signature = signer.sign(Domain::BackupControlReceipt, &receipt.signing_bytes());
         v2.publish_backup_control(&proposal, signer.public(), &receipt).unwrap();
+        assert!(v2.backup_authority_required().unwrap());
 
         let insert_issue = |title: &str| {
             profile

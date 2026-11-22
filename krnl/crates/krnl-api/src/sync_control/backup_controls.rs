@@ -142,7 +142,11 @@ impl Control {
                 }
                 Action::AcknowledgeKit => {
                     let host = self.host()?;
-                    let witness = host.profile().state()?.controls.backup.context("backup is off")?;
+                    let witness = host
+                        .enrollment()
+                        .backup_state()?
+                        .and_then(|state| state.controls.backup)
+                        .context("backup is off")?;
                     host.enrollment().acknowledge_backup_kit(witness.activation)?;
                     json!({})
                 }

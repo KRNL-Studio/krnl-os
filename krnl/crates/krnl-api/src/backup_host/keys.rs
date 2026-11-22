@@ -13,7 +13,7 @@ pub fn load(entry: &BackupEntry) -> Result<Option<LocalBackupKeys>> {
 }
 
 fn verify_owner(host: &SyncHost, words: &RecoveryWords) -> Result<krnl_identity::State> {
-    let state = host.profile().state()?;
+    let state = host.enrollment().backup_state()?.context("backup workspace is unavailable")?;
     let owner = UserKeys::from_words(words).id();
     ensure!(
         state.shared_controls().and_then(|controls| controls.authority).is_some_and(|pin| {

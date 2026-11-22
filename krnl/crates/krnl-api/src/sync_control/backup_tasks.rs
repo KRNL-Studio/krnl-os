@@ -77,10 +77,7 @@ impl Control {
             return Ok(None);
         }
         let Some(host) = self.host.as_ref() else { return Ok(None) };
-        if host.profile().workspace()?.is_none() {
-            return Ok(None);
-        }
-        let state = host.profile().state()?;
+        let Some(state) = host.enrollment().backup_state()? else { return Ok(None) };
         let Some(controls) = state.shared_controls() else { return Ok(None) };
         let Some(w) = controls.backup.as_ref().filter(|w| w.enabled()) else { return Ok(None) };
         if controls.authority.is_none_or(|authority| authority.device != host.profile().device.id())
@@ -100,7 +97,7 @@ impl Control {
             return Ok(());
         }
         let host = self.host()?;
-        let state = host.profile().state()?;
+        let state = host.enrollment().backup_state()?.context("backup workspace is unavailable")?;
         let entry = self.backup.entry.get().context("backup is unavailable for this profile")?;
         self.backup.progress.send_replace(Progress::Uploading);
         let mut profile = self.subscribe();

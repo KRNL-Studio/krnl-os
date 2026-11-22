@@ -63,14 +63,18 @@ impl V2Profile {
         self.db().kv_delete(LOCATOR)
     }
 
+    /// Read the committed V2 pin without resuming work that might need the application writer.
+    pub fn backup_state(&self) -> Result<Option<State>> {
+        let Some(pin) = self.db().kv_get(MODE)? else { return Ok(None) };
+        let workspace = postcard::from_bytes(&pin)?;
+        Ok(Some(replay_opened(&workspace, &self.profile.opened()?)?))
+    }
+
     pub fn backup_authority_required(&self) -> Result<bool> {
         if self.pending_backup_control()?.is_some() {
             return Ok(true);
         }
-        if self.profile.workspace()?.is_none() {
-            return Ok(false);
-        }
-        Ok(self.profile.state()?.controls.backup.as_ref().is_some_and(|w| w.enabled() || w.recovered))
+        Ok(self.backup_state()?.and_then(|state| state.controls.backup).is_some_and(|w| w.enabled() || w.recovered))
     }
 
     /// Check a newly authenticated status inside the same policy guard as the effect.
@@ -87,7 +91,12 @@ impl V2Profile {
         } else {
             self.profile.busy.lock().unwrap()
         };
-        let (state, _) = self.graph()?;
+        let state = if app_writer.is_some() {
+            ensure!(self.db().pending_v2_removal()?.is_none(), krnl_store::sync_authority_store::Refusal::Unavailable);
+            self.backup_state()?.context("backup authority policy is unavailable")?
+        } else {
+            self.graph()?.0
+        };
         let controls = state.shared_controls().context("backup authority policy is unavailable")?;
         ensure!(state.waiting.is_empty(), "v2 policy is not ready for authority work");
         if app_writer.is_none() {
