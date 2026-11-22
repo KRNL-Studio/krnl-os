@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::{routing::post, Json, Router};
 use krnl_core::Table;
-use rusqlite::OptionalExtension;
+use krnl_store::rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 

@@ -32,7 +32,7 @@ cp "$target/debug/krnl-import" "$scratch/bin/krnl-import"
 python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
   "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
-python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
+python3 krnl/tools/sync-two-cores.py --build-head "$(git rev-parse HEAD)" --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
   --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \
@@ -40,6 +40,22 @@ python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
 ```
 
 For editors and imports, stage `workspace.jsonl.gz` and `fixture.json` from the hosted export, and `first.jsonl.gz`, `second.jsonl.gz`, `legacy.jsonl.gz`, `first.json` and `second.json` from the hosted fixtures used by `tools/impsync2-acceptance.py`. Copy the platform's independently built historical importer at `ce718ac1` to `$scratch/bin/krnl-import-ce718ac1`. Preserve the archive bytes. Supply `--older-core` with a v2-only production binary to exercise refusal before installation of a v3 welcome.
+
+Generate the editor-only archive on this checkout's isolated hosted verify instance. The generator
+uses the ordinary editor mutation, then the read-only production exporter while the hosted typing
+batch is still pending. It verifies that the body word and link occur only in the retained editor
+records and writes the original archive's SHA-256. Supply the two resulting files alongside the other
+import fixtures.
+
+```sh
+node .claude/skills/verify/atlas-verify.mjs up
+(cd hub && node --import tsx ../krnl/tools/sync-acceptance/editor-archive.mts "$import_fixture")
+node .claude/skills/verify/atlas-verify.mjs down
+```
+
+The two release races run with `--case exactly-one-start`. The release fixture accepts only the
+synthetic provider destination and exposes credential presence counts. The check for a relayed
+authority refusal retains the native framing trace in the case logs.
 
 Add `--case offline-convergence` to run that case alone. Supply a full side-by-side comparison from the same head with `--parity-json "$logs/side-by-side.json"`. Run the unchanged side-by-side gate with the checked-in `krnl/tools/side-by-side/gate/known.json`.
 
@@ -61,7 +77,7 @@ cp krnl/target/debug/krnl-import "$scratch/bin/krnl-import"
 python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
   "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
-python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
+python3 krnl/tools/sync-two-cores.py --build-head "$(git rev-parse HEAD)" --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
   --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \

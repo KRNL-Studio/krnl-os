@@ -11,6 +11,7 @@ from faults import heal, partition
 from hosted import MODE, delivery_faults
 from integrations import github_import_race, release_send_delete
 from release import release_evidence
+from release_races import concurrent_product_unlink, lost_external_send
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
     HOST, TOOLS, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
@@ -254,6 +255,10 @@ def exactly_one_start(run):
               mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),
               mode=MODE, source="krnl-api/src/sync_host/release_feeds.rs")
+    run.check("accepted external release send with a lost reply", lambda: lost_external_send(run),
+              mode=MODE, source="krnl-api/src/functions/release_feeds.rs")
+    run.check("simultaneous unlink preserves the other linked product", lambda: concurrent_product_unlink(run),
+              mode=MODE, source="krnl-api/src/functions/what_changed/links.rs")
     run.check("duplicate GitHub imports and lost HTTP reply", lambda: github_import_race(run),
               mode=MODE, source="krnl-api/src/sync_host/github_import.rs")
 
