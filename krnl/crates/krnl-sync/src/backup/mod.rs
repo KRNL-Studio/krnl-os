@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod client;
 pub mod export;
 pub mod format;
+pub mod restore;
 
 use anyhow::{ensure, Context, Result};
 use krnl_identity::backup::{Change, ControlReceipt, OptIn};

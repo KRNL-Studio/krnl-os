@@ -1044,6 +1044,7 @@ impl Profile {
 }
 
 mod v2 {
+    mod backup_replay;
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
     use anyhow::{bail, ensure, Context};
@@ -1864,7 +1865,10 @@ mod v2 {
         pub fn publish_keys(&self, scope: &Scope) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             let (state, log) = self.graph()?;
-            ensure!(self.is_active(&state)?, "v2 profile is not active");
+            ensure!(
+                self.is_active(&state)? || self.backup_rotation_allowed(&state, scope)?,
+                "v2 profile is not active"
+            );
             let key = match make_v2_epoch_key(&state, &log, scope, &self.profile.device) {
                 Ok(key) => key,
                 Err(error) => {
@@ -2232,7 +2236,8 @@ mod v2 {
             }
             let exclude_intent = if let Some((stream, link)) = &intent {
                 if eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible
-                    || !v2_key_reader(&state, &stream.scope, self.profile.device.id())
+                    || (!v2_key_reader(&state, &stream.scope, self.profile.device.id())
+                        && !self.backup_can_replay(&state)?)
                 {
                     repair.insert(link.hash.0, BatchEligibilityV2::Excluded);
                     true
@@ -2323,6 +2328,7 @@ mod v2 {
             let Some(link) = self.next_link(state, stream, head)? else { return Ok(None) };
             if stream.author != self.profile.device.id()
                 && !v2_key_reader(state, &stream.scope, self.profile.device.id())
+                && !self.backup_can_replay(state)?
             {
                 return Ok(None);
             }
@@ -2364,6 +2370,7 @@ mod v2 {
                         return Ok(true);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
+                    view.backup_attachments = self.backup_attachment_scopes(state)?;
                     let mut pending =
                         opened.mutations.iter().map(|mutation| (&mutation.row, mutation)).collect::<BTreeMap<_, _>>();
                     while !pending.is_empty() {
@@ -2528,6 +2535,7 @@ mod v2 {
         policy: &'a dyn ProfilePolicy,
         workspace: TypedRowId,
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
+        backup_attachments: BTreeMap<TypedRowId, Scope>,
         legacy_at: Option<i64>,
     }
 
@@ -2541,6 +2549,7 @@ mod v2 {
                 policy,
                 workspace: TypedRowId::new(Table::Workspaces, bootstrap.workspace_row.clone())?,
                 overlay: BTreeMap::new(),
+                backup_attachments: BTreeMap::new(),
                 legacy_at: None,
             })
         }
@@ -2708,7 +2717,7 @@ mod v2 {
         }
 
         fn attachment_scope(&self, id: &TypedRowId) -> Option<Scope> {
-            self.policy.attachment_scope(self.read, id)
+            self.backup_attachments.get(id).cloned().or_else(|| self.policy.attachment_scope(self.read, id))
         }
 
         fn optional_target_scope(&self, id: &TypedRowId) -> Option<Scope> {

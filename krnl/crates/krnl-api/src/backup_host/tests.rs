@@ -11,6 +11,8 @@ use krnl_sync::backup::format::Hex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
+
+mod hosted;
 use crate::{App, Identity};
 
 #[derive(Default)]

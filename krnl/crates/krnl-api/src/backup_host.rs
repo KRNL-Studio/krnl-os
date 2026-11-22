@@ -1,6 +1,7 @@
 //! Host adapter for the separately opted-in signed workspace backup service.
 
 mod attachments;
+mod restore;
 mod transport;
 
 use anyhow::{ensure, Context, Result};
