@@ -114,28 +114,27 @@ fn check_runner_key(read: &Read, workspace: &str, user: &str, hash: &str) -> App
 impl SyncHost {
     pub(super) fn run_on_authority(&self, peer: EndpointId, epoch: u64, runner: Runner) -> AppResult<Value> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
-        self.sync
-            .with_active_policy(|state| {
-                let (pin, workspace) = authority(state)?;
-                ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
-                let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
-                let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
-                app.store.read(|r| Ok(check_runner_key(r, workspace, user, &runner.device_key_hash)?))?;
-                let arg_keys = runner.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
-                let call = Dispatch {
-                    token_hash: &runner.device_key_hash,
-                    agent: &runner.agent,
-                    action: runner.action.path(),
-                    args: &runner.args,
-                    arg_keys,
-                    grant_token_hash: None,
-                    session: runner.session,
-                };
-                // The existing R3 ledger owns retry and launch-permit semantics. The transport
-                // never replays a cached permit after the authority stops returning it.
-                Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
-            })
-            .map_err(crate::rpc::app_error)
+        self.with_native_authority(|state| {
+            let (pin, workspace) = authority(state)?;
+            ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
+            let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+            let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
+            app.store.read(|r| Ok(check_runner_key(r, workspace, user, &runner.device_key_hash)?))?;
+            let arg_keys = runner.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
+            let call = Dispatch {
+                token_hash: &runner.device_key_hash,
+                agent: &runner.agent,
+                action: runner.action.path(),
+                args: &runner.args,
+                arg_keys,
+                grant_token_hash: None,
+                session: runner.session,
+            };
+            // The existing R3 ledger owns retry and launch-permit semantics. The transport
+            // never replays a cached permit after the authority stops returning it.
+            Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
+        })
+        .map_err(crate::rpc::app_error)
     }
 }
 
@@ -151,8 +150,7 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let local = self.profile.device.id().0 .0;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;

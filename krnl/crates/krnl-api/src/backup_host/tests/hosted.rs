@@ -3,9 +3,11 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId, FORMAT};
 use krnl_identity::{replay, Bootstrap, ControlRecord, ScopePolicy, ScopeRight, SignedEntry};
+use krnl_store::sync_authority_store::{Action, AuthorityPin, Command as AuthorityCommand, Phase};
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use krnl_sync::scope::v2_address;
 use serde::Deserialize;
@@ -60,16 +62,27 @@ impl Drop for Hosted {
     }
 }
 
+type CommitHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
 struct LocalTransport {
     port: u16,
     lose_reply: Mutex<Option<&'static str>>,
+    before_commit: Mutex<Option<CommitHook>>,
 }
 
 impl Transport for &LocalTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
         let lose = { self.lose_reply.lock().unwrap().is_some_and(|path| request.path.ends_with(path)) };
-        let socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
-        let received = transport::exchange(socket, "127.0.0.1", request).await?;
+        if request.path.ends_with("/checkpoint/commit") {
+            if let Some(write) = self.before_commit.lock().unwrap().take() {
+                write()?;
+            }
+        }
+        let received = tokio::time::timeout(Duration::from_secs(20), async {
+            let socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+            transport::exchange(socket, "127.0.0.1", request).await
+        })
+        .await??;
         if lose && received.status == 200 && self.lose_reply.lock().unwrap().take().is_some() {
             anyhow::bail!("simulated lost response");
         }
@@ -202,16 +215,21 @@ fn source(host: &SyncHost) -> Result<Source> {
     Ok(Source { workspace, words, board, storage, path })
 }
 
-async fn board_read(app: &Arc<App>, board: &str) -> Result<serde_json::Value> {
+async fn query(app: &Arc<App>, path: &str, args: serde_json::Value) -> Result<serde_json::Value> {
     let result = crate::sync_host::dispatch_rpc(
         app.clone(),
         app.identity.clone(),
-        json!({"calls": [{"kind": "query", "path": "boards:load", "args": {"boardId": board}}]}),
+        json!({"calls": [{"kind": "query", "path": path, "args": args}]}),
     )
     .await;
     let result = &result["results"][0];
-    ensure!(result["status"] == "success", "the normal board query failed: {result}");
-    let mut board = result["value"].as_object().context("the normal board query had no data")?.clone();
+    ensure!(result["status"] == "success", "normal app query {path} failed: {result}");
+    Ok(result["value"].clone())
+}
+
+async fn board_read(app: &Arc<App>, board: &str) -> Result<serde_json::Value> {
+    let value = query(app, "boards:load", json!({"boardId": board})).await?;
+    let mut board = value.as_object().context("the normal board query did not return a board")?.clone();
     // The app creates a local membership handle for the same restored principal.
     ensure!(board.remove("me").is_some(), "the normal board query did not identify the owner");
     Ok(serde_json::Value::Object(board))
@@ -220,18 +238,52 @@ async fn board_read(app: &Arc<App>, board: &str) -> Result<serde_json::Value> {
 #[tokio::test]
 async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let service = Hosted::start()?;
-    let transport = LocalTransport { port: service.port, lose_reply: Mutex::new(None) };
+    let transport =
+        LocalTransport { port: service.port, lose_reply: Mutex::new(None), before_commit: Mutex::new(None) };
     let disk = Disk::new()?;
     let (app, host) = disk.open()?;
     let source = source(&host)?;
+    let pin = AuthorityPin { workspace: source.workspace.0 .0, device: host.profile().device.id().0 .0, epoch: 1 };
+    let command = |id, action| AuthorityCommand {
+        request: [id; 16],
+        intent: [id; 32],
+        claimant: pin.device,
+        resource: b"run:backup:fixture",
+        action,
+    };
+    app.store.write(|write| {
+        let run = |id, action| write.execute_authority(pin, &command(id, action), |_, _| Ok(json!(null)));
+        let reservation = run(1, Action::Reserve { expected_generation: 0 })?.reply.reservation.unwrap();
+        run(2, Action::Start(reservation.fence))?;
+        run(3, Action::FinishConfirmed(reservation.fence))?;
+        Ok(())
+    })?;
     let locator = Locator::generate().kit_value();
     let client = BackupHost::new(&host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     let activation = client.activate(&source.words, vec![]).await?;
+    client.with_authority(|_| Ok(())).await?;
+    assert!(app
+        .store
+        .write(|write| write.execute_authority(pin, &command(4, Action::Control), |_, _| {
+            panic!("native command ran without the provisioned receipt key")
+        }))
+        .is_err());
     let keys = BackupKeys::generate(&source.words, source.workspace);
     app.store.write(|write| write.patch(Table::Boards, &source.board, fields(json!({"name":"Checkpoint name"}))))?;
     let expected = board_read(&app, &source.board).await?;
+    let me = query(&app, "users:me", json!({})).await?;
+    assert!(me["_id"].is_string());
     *transport.lose_reply.lock().unwrap() = Some("/checkpoint/commit");
+    let writer = app.clone();
+    let board = source.board.clone();
+    *transport.before_commit.lock().unwrap() = Some(Box::new(move || {
+        writer.store.write(|write| {
+            write.patch(Table::Boards, &board, fields(json!({"name":"After capture"})))?;
+            Ok(())
+        })
+    }));
     assert!(client.checkpoint(&keys).await.is_err());
+    assert!(transport.before_commit.lock().unwrap().is_none());
     assert!(host.enrollment().pending_backup_upload()?.is_some());
     drop(client);
     drop(host);
@@ -271,11 +323,31 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
         stage_app.store.read(|read| read.get(Table::Boards, &source.board))?.context("restored board missing")?;
     assert_eq!(board["name"], json!("Checkpoint name"));
     assert_eq!(board_read(&stage_app, &source.board).await?, expected);
+    let restored_me = query(&stage_app, "users:me", json!({})).await?;
+    assert_eq!(restored_me["_id"], me["_id"]);
+    assert_eq!(restored_me["name"], me["name"]);
     assert_eq!(
         stage_app.store.read(|read| storage::read_sync_blob_part(read, &source.storage, 0, 32))?,
         b"verified board file"
     );
     assert!(restore.with_authority(|_| -> Result<()> { panic!("new authority ran unreconciled work") }).await.is_err());
     assert!(client.refresh().await.is_err());
+    let current = AuthorityPin { epoch: 2, device: stage_host.profile().device.id().0 .0, ..pin };
+    assert!(!stage_app.store.read(|read| read.backup_authority_reconciled(current))?);
+    let observed = stage_host.enrollment().recovery_fences()?;
+    assert!(observed
+        .iter()
+        .any(|entry| entry.resource == b"run:backup:fixture" && entry.reservation.phase == Phase::Finished));
+
+    host.enrollment().retain_controls(&stage_host.profile().entries()?)?;
+    let (proof, signature) = host.enrollment().backup_authority_retirement()?;
+    let mut altered = proof.clone();
+    altered.push(b' ');
+    assert!(stage_host.enrollment().reconcile_backup_authority(&altered, &signature).is_err());
+    stage_host.enrollment().reconcile_backup_authority(&proof, &signature)?;
+    assert!(stage_app.store.read(|read| read.backup_authority_reconciled(current))?);
+    restore.with_authority(|_| Ok(())).await?;
+    let adopted = stage_app.store.read(|read| read.authority_reservation(current.workspace, b"run:backup:fixture"))?;
+    assert!(adopted.is_some_and(|res| res.fence.generation == 1 && res.phase == Phase::Finished));
     Ok(())
 }

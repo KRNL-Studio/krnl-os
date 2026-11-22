@@ -116,6 +116,7 @@ impl SyncHost {
             command_peers: Default::default(),
         });
         *slot = Arc::downgrade(&host);
+        backup_authority::install(&host);
         Ok(host)
     }
 
@@ -372,8 +373,7 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let local = self.profile.device.id().0 .0;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
@@ -1120,6 +1120,7 @@ pub(crate) mod testing;
 mod tests;
 
 mod authority_transport;
+mod backup_authority;
 mod blobs;
 mod knowledge_moves;
 mod runner_forward;

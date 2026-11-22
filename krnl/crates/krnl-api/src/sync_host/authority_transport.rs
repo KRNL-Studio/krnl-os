@@ -126,38 +126,37 @@ impl SyncHost {
     fn import_at_authority(&self, peer: EndpointId, epoch: u64, value: Value) -> AppResult<Value> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let args: knowledge::ImportArgs = args::args(value)?;
-        self.sync
-            .with_active_policy(|state| {
-                let (pin, workspace) = authority(state)?;
-                ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
-                ensure!(args.workspace_id == workspace, AppError::forbidden());
-                let d = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
-                let (person, user) = state.shared_principal(&d.card.device).ok_or(AppError::Unauthenticated)?;
-                let role = state.member(&person).ok_or(AppError::Unauthenticated)?.role;
-                let member = app.store.read(|r| {
-                    let member = peer_member(r, workspace, user)?;
-                    ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
-                    let place = if let Some(parent) = &args.parent_id {
-                        let doc = r.get(Table::Docs, parent)?.ok_or_else(AppError::forbidden)?;
-                        ensure!(str_of(&doc, "workspaceId") == workspace, AppError::forbidden());
-                        Access::resolve_doc_place(r, &doc, None)?
-                    } else {
-                        Place { project_id: args.project_id.clone(), folder_id: args.folder_id.clone(), row_id: None }
-                    };
-                    let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
-                    let scope = feature_scope(r, state, &workspace, &place, Feature::Docs)?;
-                    ensure!(
-                        state.scope_right(&d.card.device, &krnl_sync::scope::v2_address(&scope), scope.epoch)
-                            == Some(krnl_identity::ScopeRight::Edit),
-                        AppError::forbidden()
-                    );
-                    Ok(member)
-                })?;
-                let identity = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
-                let ctx = ActionCtx::new(&app, Some(&identity));
-                Ok(knowledge::transfer::import_document_from_signed_member(&ctx, args, str_of(&member, "_id"))?)
-            })
-            .map_err(crate::rpc::app_error)
+        self.with_native_authority(|state| {
+            let (pin, workspace) = authority(state)?;
+            ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
+            ensure!(args.workspace_id == workspace, AppError::forbidden());
+            let d = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+            let (person, user) = state.shared_principal(&d.card.device).ok_or(AppError::Unauthenticated)?;
+            let role = state.member(&person).ok_or(AppError::Unauthenticated)?.role;
+            let member = app.store.read(|r| {
+                let member = peer_member(r, workspace, user)?;
+                ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
+                let place = if let Some(parent) = &args.parent_id {
+                    let doc = r.get(Table::Docs, parent)?.ok_or_else(AppError::forbidden)?;
+                    ensure!(str_of(&doc, "workspaceId") == workspace, AppError::forbidden());
+                    Access::resolve_doc_place(r, &doc, None)?
+                } else {
+                    Place { project_id: args.project_id.clone(), folder_id: args.folder_id.clone(), row_id: None }
+                };
+                let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
+                let scope = feature_scope(r, state, &workspace, &place, Feature::Docs)?;
+                ensure!(
+                    state.scope_right(&d.card.device, &krnl_sync::scope::v2_address(&scope), scope.epoch)
+                        == Some(krnl_identity::ScopeRight::Edit),
+                    AppError::forbidden()
+                );
+                Ok(member)
+            })?;
+            let identity = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+            let ctx = ActionCtx::new(&app, Some(&identity));
+            Ok(knowledge::transfer::import_document_from_signed_member(&ctx, args, str_of(&member, "_id"))?)
+        })
+        .map_err(crate::rpc::app_error)
     }
 
     pub(super) async fn forward_command(
