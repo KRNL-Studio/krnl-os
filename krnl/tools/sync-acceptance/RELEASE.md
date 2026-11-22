@@ -127,7 +127,7 @@ The lane uses a temporary commit to ship the source. The parent and tree checks 
 ```sh
 python3 krnl/tools/sync-acceptance/g5.py \
   --mac-core "$scratch/bin/$head/krnl-serve" --rog-core "$rog_root/bin/$head/krnl-serve" \
-  --head "$head" --scratch "$scratch" --logs "$logs" \
+  --head "$head" --scratch "$scratch" --logs "$logs" --startup-timeout 240 \
   --lan 192.168.1.140 192.168.1.86 fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf \
   --tailscale 100.80.52.85 100.104.83.65
 ```
@@ -144,6 +144,10 @@ timers are recorded on pairing runs. The attachment-only rerun uses `--workload 
 window. A start refusal records the server error, request ID and sync state independently of
 a receiver that missed a completed upload.
 
+A follow-up burst can use `--late-seed-timeout 180` to give a slow signed seed another window.
+The original seed deadline remains a separate assertion. The burst still measures 90 seconds
+from the source's last commit. Add `--burst-both-ways` to measure both sources within one pair.
+
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 
 ```sh
@@ -153,7 +157,7 @@ python3 krnl/tools/sync-acceptance/g5-link.py \
 python3 krnl/tools/sync-acceptance/g5-link.py 100.80.52.85 100.104.83.65
 ```
 
-Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 150-second startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
+Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 240-second cold startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
 
 ```sh
 pgrep -fl '[m]-g5'
