@@ -14,6 +14,8 @@ export const SYNC_ERRORS = {
   invalid_request: 'KRNL OS could not read this request. Check what you pasted and try again.',
   rollout_disabled: 'Device sync is not available for this launch of KRNL OS.',
   profile_conflict: 'This profile cannot complete that step. Check that you are on the right device. If you pasted text, check that it is from the current exchange.',
+  workspace_already_enrolled: 'This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.',
+  profile_left: 'This profile has permanently left device sync. Use a separate profile to turn on sync.',
   unavailable: 'Device sync could not finish that step. Try again in a moment.',
   invalid_join_request: 'This join request could not be verified. Ask the person to copy their full join request and paste it here again.',
   admission_authority_required: 'Open Device sync in Settings on the device that manages invitations for this workspace. Make a new invitation there and use that same device to accept the join request.',

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, ENROLLMENT_ERRORS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -530,10 +530,23 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
         await take(a, state.replaceAll('_', '-'));
       }
 
+      for (const [state, paused, label] of [['up_to_date', false, 'Up to date'], ['off', true, 'Paused']]) {
+        Object.assign(left.status, { state, paused, workspaceId: 'different-workspace' });
+        await a.reload();
+        await status(a, label);
+        await expect(a.getByText(SYNC_ERRORS.workspace_already_enrolled, { exact: true })).toBeVisible();
+        await expect(button(a, 'Turn on device sync')).toHaveCount(0);
+        await expect(button(a, 'Leave device sync')).toHaveCount(0);
+        await take(a, paused ? 'different-workspace-paused' : 'different-workspace-active');
+      }
+      Object.assign(left.status, { state: 'up_to_date', paused: false, workspaceId });
+      await a.reload();
+      await status(a, 'Up to date');
+
       await checkBackupSection(a, aCore, workspaceId, width);
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
-      const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in IMPORT_REPAIR_ERRORS) &&
+      const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in IMPORT_REPAIR_ERRORS) && !(code in ENROLLMENT_ERRORS) &&
         (!(code in ADMISSION_ERRORS) || code === 'admission_authority_required' || code === 'invitation_role_forbidden'));
       for (const code of inviteErrors) {
         left.failNext(code, 'invite');
@@ -620,6 +633,11 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await press(confirm, 'Leave device sync');
       await status(a, 'Removed from the workspace');
       await take(a, 'removed');
+      await a.reload();
+      await status(a, 'Removed from the workspace');
+      await expect(a.getByText(SYNC_ERRORS.profile_left, { exact: true })).toBeVisible();
+      await expect(button(a, 'Turn on device sync')).toHaveCount(0);
+      await take(a, 'removed-after-relaunch');
       if (pageErrors.length) throw new Error(`${width}px unexpected page errors: ${pageErrors.join(', ')}`);
       console.log(`PASS: ${width}px Settings journey and layout bounds`);
     } finally {

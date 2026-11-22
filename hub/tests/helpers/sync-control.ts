@@ -47,6 +47,11 @@ export const IMPORT_ATTACHMENT_REFUSAL = {
   row: { table: '_storage', id: 'legacy-attachment' },
 };
 
+export const ENROLLMENT_ERRORS = {
+  workspace_already_enrolled: 409,
+  profile_left: 409,
+} as const;
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
@@ -55,6 +60,7 @@ export const HTTP_ERRORS = {
   unavailable: 503,
   ...ADMISSION_ERRORS,
   ...IMPORT_REPAIR_ERRORS,
+  ...ENROLLMENT_ERRORS,
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
@@ -110,6 +116,8 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
       if (!status.optedIn || status.restartRequired) return refuse('profile_conflict');
       switch (body.action) {
         case 'create':
+          if (status.state === 'removed') return refuse('profile_left');
+          if (status.workspaceId && body.workspaceId !== status.workspaceId) return refuse('workspace_already_enrolled');
           if (body.workspaceId !== workspaceId || !body.deviceName) return refuse('profile_conflict');
           if (status.workspaceId) return ok({ recoveryWords: status.recoveryWordsPending ? ARTIFACTS.recoveryWords : null });
           complete();

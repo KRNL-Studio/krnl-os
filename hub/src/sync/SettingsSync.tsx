@@ -9,7 +9,7 @@ import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { SettingsSection } from '@/pages/SettingsSection';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
-import { isDirectSyncAddress, syncArtifact, syncControl, SyncControlError, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
+import { isDirectSyncAddress, syncArtifact, syncControl, SyncControlError, syncError, syncStatusText, SYNC_ERRORS, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
 import { type Step, type StepName } from './flows';
 import { DirectDeviceConnection } from './DirectDeviceConnection';
 import { SyncFlow } from './SyncFlow';
@@ -142,6 +142,8 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   const step = pairing ?? saved.step;
   const stopped = status.state === 'removed' || status.state === 'upgrade_required';
   const wrongWorkspace = !!(workspaceId && status.workspaceId && workspaceId !== status.workspaceId);
+  const enrollmentNote = status.state === 'removed' ? SYNC_ERRORS.profile_left
+    : wrongWorkspace ? SYNC_ERRORS.workspace_already_enrolled : undefined;
   const enrolled = !!status.workspaceId || status.paused || status.state !== 'off';
   const canExchange = !status.paused && ['up_to_date', 'offline_retrying'].includes(status.state);
   const signedIn = !workspace && account && account.id === status.userId ? account : undefined;
@@ -206,7 +208,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
             {signedIn && status.state === 'up_to_date' && <p className="wrap-break-word">Signed in as {signedIn.name}.</p>}
           </div>
           {read?.error && <p role="alert" className="text-destructive">{read.error}</p>}
-          {wrongWorkspace && <p>This profile syncs a different workspace. Open that workspace’s Settings to manage sync.</p>}
+          {enrollmentNote && <p>{enrollmentNote}</p>}
           {status.restartRequired && !wrongWorkspace && (
             <p>Quit and reopen KRNL OS with this same profile. Then return to Settings to continue.</p>
           )}
@@ -259,7 +261,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
             </div>
           )}
           {showDirectConnection && <DirectDeviceConnection address={JSON.stringify(status.address)} busy={saved.busy} run={run} />}
-          {error && <p role="alert" className="text-destructive">{error}</p>}
+          {error && error !== enrollmentNote && <p role="alert" className="text-destructive">{error}</p>}
         </Card>
       </SettingsSection>
       <ConfirmDialog

@@ -126,9 +126,31 @@ test('only the local owner can create, and another workspace cannot manage the e
   await close();
   Object.assign(fake.status, { ...live, workspaceId: 'another-workspace' });
   await show();
-  expect(text()).toContain('This profile syncs a different workspace.');
+  expect(text()).toContain(SYNC_ERRORS.workspace_already_enrolled);
   expect(button('Invite a person')).toBeUndefined();
   expect(button('Pause sync')).toBeUndefined();
+});
+
+test('a different workspace keeps the current enrollment visible while paused', async () => {
+  const fake = useFake(fakeSync({ ...live, workspaceId: 'another-workspace', state: 'off', paused: true }));
+  await show();
+  expect(host.querySelector('[role="status"] p')?.textContent).toBe('Paused');
+  expect(text()).toContain(SYNC_ERRORS.workspace_already_enrolled);
+  expect(button('Turn on device sync')).toBeUndefined();
+  expect(button('Resume sync')).toBeUndefined();
+  expect(button('Leave device sync')).toBeUndefined();
+  expect(fake.calls).toEqual([{ action: 'status' }]);
+});
+
+test('a device that permanently left sync stays removed after reopening Settings', async () => {
+  const fake = useFake(fakeSync({ ...live, state: 'removed' }));
+  await show();
+  await close();
+  await show();
+  expect(host.querySelector('[role="status"] p')?.textContent).toBe('Removed from the workspace');
+  expect(text()).toContain(SYNC_ERRORS.profile_left);
+  expect(button('Turn on device sync')).toBeUndefined();
+  expect(fake.calls).toEqual([{ action: 'status' }, { action: 'status' }]);
 });
 
 test('opt-in waits for relaunch, creates the workspace and acknowledges words only after confirmation', async () => {

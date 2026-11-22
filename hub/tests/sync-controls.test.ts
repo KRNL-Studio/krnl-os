@@ -61,6 +61,19 @@ test('verifies the selected original archive locally before opt-in', async () =>
   expect(fetch.mock.calls[0][1]).toMatchObject({ mode: 'same-origin', signal: undefined });
 });
 
+test.each([
+  ['up_to_date', false, 'workspace_already_enrolled', 'This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.'],
+  ['off', true, 'workspace_already_enrolled', 'This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.'],
+  ['removed', false, 'profile_left', 'This profile has permanently left device sync. Use a separate profile to turn on sync.'],
+] as const)('reports the exact create refusal for %s (paused %s)', async (state, paused, code, message) => {
+  const fake = fakeSync({ state, paused, optedIn: true, workspaceId: 'other-workspace' });
+  vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  await expect(syncControl(token, {
+    action: 'create', workspaceId: WORKSPACE, deviceName: 'Second Mac',
+  })).rejects.toMatchObject({ code, message });
+  expect(fake.status).toMatchObject({ state, paused, workspaceId: 'other-workspace' });
+});
+
 test('shows an ordinary unverified row without using arbitrary response text', async () => {
   vi.stubGlobal('fetch', async () => Response.json({
     error: 'import_row_unverified', message: 'untrusted response text', row: { table: 'issues', id: 'legacy-issue' },
