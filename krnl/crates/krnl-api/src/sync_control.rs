@@ -535,7 +535,7 @@ impl Control {
                 continue;
             }
             let result = tokio::select! {
-                result = host.pull_next(addr.clone()) => result,
+                result = host.pull_with_imported_files(addr.clone()) => result,
                 _ = stopped.changed() => return Ok(None),
             };
             match result {

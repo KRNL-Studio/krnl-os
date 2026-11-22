@@ -36,6 +36,8 @@ use super::prosemirror::take_rows;
 use super::{Job, Jobs};
 use crate::{storage, App};
 
+mod imported;
+
 pub const JOBS: Jobs = &[("files:moveIn", Job::Mutation(move_in))];
 
 /// How many kept files one run looks at, and about how many bytes it copies, before it hands on to the
@@ -192,7 +194,7 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
     }
     storage::promote_imported(w, id, size, &path, created, meta)?;
     for claim in moving {
-        w.insert_moved(claim.table, &claim.id, claim.created, claim.doc)?;
+        imported::promote(w, claim.table, &claim.id, claim.created, claim.doc)?;
         drop_kept(w, &claim.id, claim.table.name())?;
     }
     drop_kept(w, id, Table::Storage.name())?;

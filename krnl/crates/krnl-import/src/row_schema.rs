@@ -39,9 +39,10 @@ fn tables() -> &'static HashMap<String, (u64, Option<Value>)> {
 
 /// Whether the export header names this build's validators or a compatible earlier snapshot.
 pub(super) fn same_schema(digest: &Value) -> bool {
-    // The only descriptor change from this snapshot is optional githubLinks.importSource.
+    // These previously shipped descriptors lack only optional carried fields.
     const BEFORE_IMPORT_SOURCE: &str = "85e6fb68ad01d43faa937de3214b7fc6d2058f861d83378233f553beb51d022a";
-    digest == &snapshot()["digest"] || digest.as_str() == Some(BEFORE_IMPORT_SOURCE)
+    const BEFORE_OUTSTANDING_HOLD: &str = "12a009ff0345bb90cf236e802fedc15c07e6a35ad31ac07c9e8d5b774e36a601";
+    digest == &snapshot()["digest"] || matches!(digest.as_str(), Some(BEFORE_IMPORT_SOURCE | BEFORE_OUTSTANDING_HOLD))
 }
 
 const UNDECLARED: &str = "expected no undeclared field";

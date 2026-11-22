@@ -14,14 +14,16 @@ use krnl_identity::{
     PairRequest, Pairing, PairingOffer, Pending, RecoveryWords, ScopePolicy, ScopeRight, SignedEntry, State, UserKeys,
     WorkspaceId,
 };
-use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
-use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselinePageV2};
+use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
 use krnl_sync::scope::v2_address;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+mod import_source;
 
 const SOURCE: &str = "sync-shell/source/2";
 const BASELINE: &str = "sync-shell/baseline/2";
@@ -46,6 +48,10 @@ pub(super) enum Action {
         device_name: Option<String>,
         request: Option<String>,
         welcome: Option<String>,
+    },
+    AcceptHistorical {
+        request: String,
+        member_id: String,
     },
     PairOffer,
     PairRequest {
@@ -159,6 +165,7 @@ impl ProfileControl {
             action,
             Action::Create { .. }
                 | Action::Accept { request: Some(_), .. }
+                | Action::AcceptHistorical { .. }
                 | Action::Accept { welcome: Some(_), .. }
                 | Action::PairAccept { .. }
                 | Action::Recover { welcome: Some(_), .. }
@@ -383,30 +390,9 @@ impl ProfileControl {
                 device_name: None,
                 request: Some(request),
                 welcome: None,
-            } => {
-                let request: krnl_identity::Join = decode(&request).map_err(|_| AdmissionError::Invalid)?;
-                let state = self.active_graph(settings)?;
-                let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
-                let scopes: Vec<_> = baseline
-                    .scopes
-                    .into_iter()
-                    .filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_)))
-                    .collect();
-                let welcome = self
-                    .host()?
-                    .admit_person(state.workspace, &request, &scopes, |next, entries, recipient| {
-                        let welcome = self.welcome_from_entries(next, recipient, entries)?;
-                        seal(recipient, next, &welcome)
-                    })
-                    .map_err(|error| {
-                        if error.is::<AdmissionError>() {
-                            error
-                        } else {
-                            tracing::warn!("shared admission remains unavailable: {error:#}");
-                            AdmissionError::Unavailable.into()
-                        }
-                    })?;
-                Ok(json!({"welcome": welcome}))
+            } => self.complete_admission(settings, &request, None),
+            Action::AcceptHistorical { request, member_id } => {
+                self.complete_admission(settings, &request, Some(&member_id))
             }
             Action::PairOffer => {
                 let state = self.active_graph(settings)?;
@@ -571,6 +557,29 @@ impl ProfileControl {
         Ok(state)
     }
 
+    fn complete_admission(&self, settings: &Settings, request: &str, historical_member: Option<&str>) -> Result<Value> {
+        let request: krnl_identity::Join = decode(request).map_err(|_| AdmissionError::Invalid)?;
+        let state = self.active_graph(settings)?;
+        let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
+        let scopes: Vec<_> =
+            baseline.scopes.into_iter().filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_))).collect();
+        let welcome = self
+            .host()?
+            .admit_person(state.workspace, &request, &scopes, historical_member, |next, entries, recipient| {
+                let welcome = self.welcome_from_entries(next, recipient, entries)?;
+                seal(recipient, next, &welcome)
+            })
+            .map_err(|error| {
+                if error.is::<AdmissionError>() {
+                    error
+                } else {
+                    tracing::warn!("shared admission remains unavailable: {error:#}");
+                    AdmissionError::Unavailable.into()
+                }
+            })?;
+        Ok(json!({"welcome": welcome}))
+    }
+
     fn create(&self, source: &Source, settings: &mut Settings) -> Result<()> {
         let host = self.host()?;
         let profile = host.profile();
@@ -586,11 +595,8 @@ impl ProfileControl {
         }
         let ctx = crate::rpc::Ctx::new(&self.app, &self.app.identity);
         let (owner, person, title, head, baseline) = profile.store.read(|r| {
-            use krnl_store::sign_in::{bound_user, needs_shared_reselection, Binding, Via};
-            ensure!(
-                !matches!(bound_user(r, &self.app.identity.token_identifier)?, Binding::Bound { via: Via::Import, .. }),
-                "imported profiles require a verified import baseline"
-            );
+            use krnl_store::sign_in::needs_shared_reselection;
+            let origin = import_source::verified_origin(r, &workspace, &self.app.identity.token_identifier)?;
             ensure!(
                 !needs_shared_reselection(r, &self.app.identity.token_identifier)?,
                 "select the source sign-in before sharing"
@@ -608,7 +614,7 @@ impl ProfileControl {
                 let table = row.table();
                 let doc = r.get(table, row.id())?.context("baseline contains deleted data")?;
                 ensure!(
-                    allowed_baseline_row(table, &doc, &user),
+                    origin.is_some() || allowed_baseline_row(table, &doc, &user),
                     "workspace contains data that needs scoped baseline transfer"
                 );
                 if table == Table::Projects {
@@ -616,7 +622,7 @@ impl ProfileControl {
                 } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
                     places.push(Place::RestrictedFolder(row.clone()));
                 }
-                if let Some(common) = common_baseline_row(r, row, BaselineOriginV2::Legacy)? {
+                if let Some(common) = import_source::common(r, row, origin.as_ref())? {
                     rows.push(common);
                 }
             }
@@ -626,7 +632,7 @@ impl ProfileControl {
                 .map(|(index, rows)| BaselinePageV2::new(index as u32, rows.to_vec()))
                 .collect::<Vec<_>>();
             let hashes = pages.iter().map(|page| page.digest(sha)).collect::<Result<Vec<_>>>()?;
-            let manifest = BaselineManifestV2::new(workspace.clone(), None, hashes);
+            let manifest = BaselineManifestV2::new(workspace.clone(), origin, hashes);
             let scopes = places
                 .into_iter()
                 .flat_map(|place| {
@@ -665,7 +671,7 @@ impl ProfileControl {
             let owner_id = device.card.user;
             let pin = Control::Bootstrap(Bootstrap {
                 workspace_row: source.workspace.clone(),
-                origin: None,
+                origin: import_source::pin(baseline.manifest.import.as_ref()),
                 baseline: Hash32(baseline.manifest.digest(sha)?),
                 authority: profile.device.id(),
                 protocol_floor: FORMAT,

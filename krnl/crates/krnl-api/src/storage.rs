@@ -32,6 +32,9 @@ use crate::functions::files_access::{attachment_name, authorize};
 use crate::functions::js::js_trim;
 use crate::{App, Identity};
 
+mod imported_sync;
+pub(crate) use imported_sync::BlobImportReceipt;
+
 // TS: hub/server/files.ts:12-21; hub/server/blobs.ts:16-20,239
 pub const SMALL_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const ATTACHMENT_CHUNK_BYTES: usize = 1024 * 1024;
@@ -1145,6 +1148,8 @@ pub struct SyncBlobSpec {
     pub size: u64,
     pub sha256: [u8; 32],
     pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) import: Option<BlobImportReceipt>,
 }
 
 const SYNC_BLOB_PART: usize = 240 * 1024;
@@ -1163,6 +1168,7 @@ fn blob_progress(r: &Read, spec: &SyncBlobSpec) -> Result<Option<SyncBlobProgres
             && row.get("sha256").and_then(Value::as_str) == Some(hex::encode(spec.sha256).as_str())
             && row.get("size").and_then(Value::as_u64) == Some(spec.size);
         anyhow::ensure!(verified, "attachment identity is already in use");
+        imported_sync::check(r, spec)?;
 
         return Ok(Some(SyncBlobProgress::Published));
     }
@@ -1322,6 +1328,7 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
         let mut fields = serde_json::to_value(record)?.as_object().expect("upload record is an object").clone();
         fields.insert("syncBlobManifest".into(), serde_json::json!(hex::encode(spec.manifest)));
         w.project_locally(|w| w.insert_moved(Table::Storage, &spec.storage_id, now_ms() as f64, fields))?;
+        imported_sync::keep(w, spec)?;
         clear_sync_blob(w, &spec.storage_id)?;
         Ok(SyncBlobProgress::Published)
     })
@@ -1394,7 +1401,34 @@ mod tests {
             size: bytes.len() as u64,
             sha256: Sha256::digest(bytes).into(),
             content_type: Some("application/octet-stream".into()),
+            import: None,
         }
+    }
+
+    #[test]
+    fn imported_sync_blob_keeps_its_claim_and_archive_in_the_published_receipt() {
+        let test = app("imported-sync-blob");
+        let mut spec = blob_spec(b"fixture");
+        spec.import = Some(BlobImportReceipt {
+            claim: krnl_core::new_id(Table::BoardMedia),
+            origin: krnl_core::sync_types::ImportOrigin { archive_sha256: [42; 32], importer_plan: 2 },
+        });
+        test.app
+            .store
+            .write(|w| {
+                begin_sync_blob(w, &spec)?;
+                stage_sync_blob_part(w, &spec, 0, b"fixture")?;
+                assert_eq!(publish_sync_blob(w, &test.app, &spec, Limits::default())?, SyncBlobProgress::Published);
+                assert_eq!(begin_sync_blob(w, &spec)?, SyncBlobProgress::Published);
+                let mut forged = spec.clone();
+                forged.import.as_mut().unwrap().origin.importer_plan += 1;
+                assert!(begin_sync_blob(w, &forged).is_err());
+                forged.import = None;
+                assert!(begin_sync_blob(w, &forged).is_err());
+                assert_eq!(read_sync_blob_part(w, &spec.storage_id, 0, 7)?, b"fixture");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
