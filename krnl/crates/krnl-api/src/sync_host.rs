@@ -27,7 +27,7 @@ use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
-mod membership_projection;
+pub(crate) mod membership_projection;
 
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
