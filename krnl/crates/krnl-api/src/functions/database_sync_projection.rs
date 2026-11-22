@@ -13,6 +13,9 @@ use super::{computed_relations, list, properties, refresh_computed, schedule_tim
 use crate::functions::database_relations::rebuild_relation_edges;
 use crate::functions::fields;
 
+#[path = "database_sync_projection/search.rs"]
+mod search;
+
 pub(crate) fn table_exists(r: &Read, name: &str) -> anyhow::Result<bool> {
     Ok(r.conn().query_row(
         "select exists(select 1 from sqlite_schema where type = 'table' and name = ?1)",
@@ -161,6 +164,7 @@ pub(crate) fn refresh_dirty(w: &Write, dirty: &[(i64, TypedRowId)]) -> AppResult
     let ids = rows.into_iter().collect::<Vec<_>>();
     let mut affected = BTreeSet::new();
     for page in ids.chunks(500) {
+        search::refresh(w, page)?;
         affected.extend(rebuild_relation_edges(w, page)?);
     }
     for ids in affected.into_iter().collect::<Vec<_>>().chunks(500) {
@@ -252,6 +256,7 @@ fn refresh_schema(w: &Write, root: &str, budget: &mut usize) -> AppResult<bool> 
             Ok(())
         })?;
         if !ids.is_empty() {
+            search::refresh(w, &ids)?;
             let nearby = rebuild_relation_edges(w, &ids)?;
             refresh_computed(w, &nearby)?;
         }
