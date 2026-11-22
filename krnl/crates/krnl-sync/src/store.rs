@@ -541,6 +541,15 @@ impl SyncDb {
 }
 
 impl SyncDb {
+    /// Keep signed controls and their transport history together.
+    pub(crate) fn keep_v2_controls(&self, entries: &[SignedEntry]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::put_v2_controls(&tx, entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Retain signed payloads unchanged. A competing verified batch is kept as evidence.
     pub fn keep_v2_history(
         &self,

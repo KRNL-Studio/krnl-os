@@ -298,12 +298,13 @@ impl Control {
         }
     }
 
-    fn refresh(&self, settings: &Settings) -> Result<Onboarding> {
+    fn refresh(&self, settings: &Settings, startup: bool) -> Result<Onboarding> {
         if let Some(terminal) = self.terminal(settings)? {
             self.stopped(terminal, false);
             return Ok(Onboarding::NotStarted);
         }
-        let result = self.host()?.enrollment().recover()?;
+        let profile = self.host()?.enrollment();
+        let result = if startup { profile.recover()? } else { profile.poll_onboarding()? };
         if let Some(state) = self.signed(settings)? {
             let device = self.host()?.profile().device.id();
             let principal = state.shared_principal(&device);
@@ -350,7 +351,7 @@ impl Control {
         }
         let job = self.clone();
         let settings = session.settings.clone();
-        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings)).await??;
+        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings, true)).await??;
         if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
             return Ok(());
         }
@@ -541,7 +542,7 @@ impl Control {
         let job = self.clone();
         let snapshot = settings.clone();
         let (phase, peers) = tokio::task::spawn_blocking(move || {
-            let phase = job.refresh(&snapshot)?;
+            let phase = job.refresh(&snapshot, false)?;
             if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
                 return Ok::<_, anyhow::Error>((phase, Vec::new()));
             }

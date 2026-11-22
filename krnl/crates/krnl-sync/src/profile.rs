@@ -1150,7 +1150,6 @@ mod v2 {
         pub(super) inventory: bool,
         pub(super) after_author: i64,
         pub(super) request: Option<PageRequest>,
-        progressed: bool,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1664,9 +1663,8 @@ mod v2 {
             let hash = signed.hash();
             let item = signed.open()?;
             ensure!(item.workspace == Some(workspace) || hash == workspace.0, "control belongs to another workspace");
-            self.db().add_entry(signed)?;
+            self.db().keep_v2_controls(std::slice::from_ref(signed))?;
             *self.profile.opened.lock().unwrap() = None;
-            self.db().keep_v2_history(&CONTROL, hash, &postcard::to_stdvec(signed)?, None)?;
             Ok(())
         }
 
@@ -1743,11 +1741,15 @@ mod v2 {
                 Err(_) if progress == Onboarding::NotStarted => return Ok(progress),
                 Err(error) => return Err(error),
             };
-            for signed in self.db().entries()? {
-                if signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0) {
-                    self.keep_control(workspace, &signed)?;
-                }
-            }
+            let entries: Vec<_> = self
+                .db()
+                .entries()?
+                .into_iter()
+                .filter(|signed| {
+                    signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0)
+                })
+                .collect();
+            self.db().keep_v2_controls(&entries)?;
             self.reconcile()?;
             if progress == Onboarding::CatchingUp {
                 return self.onboarding().resume_onboarding_v2();
@@ -1756,6 +1758,21 @@ mod v2 {
                 return Ok(Onboarding::Active);
             }
             Ok(progress)
+        }
+
+        /// Refresh a running profile. Startup recovery indexes legacy controls once;
+        /// newly retained controls enter the log and its history in one transaction.
+        pub fn poll_onboarding(&self) -> Result<Onboarding> {
+            {
+                let _gate = self.profile.busy.lock().unwrap();
+                if self.db().kv_get(SOURCE_INTENT)?.is_none()
+                    && (self.db().kv_get(MODE)?.is_some() || self.onboarding().pending_welcome()?.is_some())
+                    && self.is_active(&self.graph()?.0)?
+                {
+                    return Ok(Onboarding::Active);
+                }
+            }
+            self.recover()
         }
 
         fn baseline_ready(&self, state: &State) -> Result<bool> {
@@ -1800,8 +1817,8 @@ mod v2 {
 
         /// Pull controls before payloads. Empty payload pages share a deadline and a
         /// page limit, so a quiescent peer can finish an empty sweep in one call.
-        /// The first page with data ends this call and a productive sweep is followed
-        /// by a fresh inventory pass.
+        /// The first page with data ends this call. After finishing the sweep the
+        /// next poll checks the inventory again, including scopes already visited.
         /// The host serializes calls per peer and schedules the next call when `more` is true.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
             let control = node.pull(address.clone(), Self::control_request()).await?;
@@ -1839,7 +1856,6 @@ mod v2 {
                     Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
                     Err(error) => return Err(error),
                 };
-                checkpoint.progressed |= end.committed != 0;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
                 } else {
@@ -1861,7 +1877,7 @@ mod v2 {
             }
             if checkpoint.scope.is_none() {
                 self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
+                return Ok(PullProgress { committed: 0, more: resume_local });
             }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
             Ok(PullProgress { committed: 0, more: true })
@@ -4255,9 +4271,11 @@ mod v2_tests {
             let stream = V2Stream { scope: f.issues.clone(), author };
             f.a.db().v2_record_peer_stream(peer, &stream, position).unwrap();
         }
-        let mut cursor = v2::PullCheckpoint::default();
-        cursor.scope = Some((v2_address(&f.issues), f.issues.epoch));
-        cursor.inventory = true;
+        let mut cursor = v2::PullCheckpoint {
+            scope: Some((v2_address(&f.issues), f.issues.epoch)),
+            inventory: true,
+            ..Default::default()
+        };
         let mut visited = BTreeSet::new();
         for _ in 0..6 {
             f.a.plan_pull(peer, &mut cursor).unwrap();
@@ -4281,8 +4299,8 @@ mod v2_tests {
 
         let f = Fixture::new(true);
         let peer = f.b_profile.device.id();
-        let mut checkpoint = v2::PullCheckpoint::default();
-        checkpoint.scope = Some((v2_address(&f.issues), f.issues.epoch));
+        let mut checkpoint =
+            v2::PullCheckpoint { scope: Some((v2_address(&f.issues), f.issues.epoch)), ..Default::default() };
         f.a.plan_pull(peer, &mut checkpoint).unwrap();
         assert!(checkpoint
             .request
@@ -4760,6 +4778,42 @@ mod v2_tests {
             }
         }
         anyhow::bail!("v2 prototype did not quiesce")
+    }
+
+    #[test]
+    fn v2_profile_active_poll_leaves_recovery_and_reconciliation_to_their_workers() {
+        let f = Fixture::new(true);
+        let cursor = "reconcile-cursor/3";
+        let checkpoint = postcard::to_stdvec(&(i64::MAX, true)).unwrap();
+        for profile in [&f.a, &f.b] {
+            assert_eq!(profile.recover().unwrap(), welcome_v2::Onboarding::Active);
+            profile.db().kv_set(cursor, &checkpoint).unwrap();
+            assert_eq!(profile.poll_onboarding().unwrap(), welcome_v2::Onboarding::Active);
+            assert_eq!(&*profile.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_profile_completed_peer_sweep_reaches_idle_after_previous_progress() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        catch_up(&a, &b, &f.a).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+
+        // A saved checkpoint can still carry the previous page's productive flag
+        // when an entirely quiet sweep reaches its end.
+        let peer = f.a_profile.device.id();
+        let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
+        let mut checkpoint = serde_json::to_value(v2::PullCheckpoint::default()).unwrap();
+        checkpoint["progressed"] = json!(true);
+        f.b.db().kv_set(&key, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let progress = f.b.pull_next(&b, a.addr()).await.unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert_eq!(progress, PullProgress { committed: 0, more: false });
     }
 
     #[tokio::test]
