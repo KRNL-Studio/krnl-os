@@ -8,6 +8,8 @@
 //! the desktop app and krnld do not use this crate yet, and the blockers left are on KOB-183.
 
 mod aead;
+pub mod backup;
+pub mod blob_transfer;
 pub mod cut_proof;
 pub mod invite;
 pub mod keys;

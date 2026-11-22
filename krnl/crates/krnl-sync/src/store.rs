@@ -26,7 +26,7 @@ pub const V2_ROUND_ITEMS: usize = 512;
 pub const V2_PEER_STAGING_BYTES: usize = 64 * 1024 * 1024;
 pub const V2_CORE_STAGING_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct V2Stream {
     pub scope: V2Scope,
@@ -109,7 +109,7 @@ impl V2Chunk {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct V2Head {
     pub sequence: u64,
     pub hash: Option<Hash32>,
@@ -519,6 +519,25 @@ impl SyncDb {
 }
 
 impl SyncDb {
+    /// Durable heads, including retired prefixes. Hold the profile gate between this read and
+    /// walking the corresponding append-only branch links.
+    pub(crate) fn backup_stream_heads(&self) -> Result<Vec<(V2Stream, V2Head)>> {
+        let db = self.db.lock().unwrap();
+        let mut statement =
+            db.prepare_cached("select route, seq, hash from v2_streams where seq != 0 order by route")?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let route: Vec<u8> = row.get(0)?;
+            let V2HistoryRoute::Batch(stream) = serde_json::from_slice(&route)? else {
+                anyhow::bail!("backup stream has a non-batch route");
+            };
+            result.push((stream, v2_head(row, 1)?));
+        }
+        result.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(result)
+    }
+
     /// Retain signed payloads unchanged. A competing verified batch is kept as evidence.
     pub fn keep_v2_history(
         &self,
