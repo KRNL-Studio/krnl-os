@@ -283,18 +283,25 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
                 "redirect": redirect, "dailyLimit": daily_limit
             })),
         )?;
-        w.patch(Table::Members, str_of(form, "actorId"), fields(json!({ "name": format!("Form: {name}") })))?;
+        if let Some(actor) = local_form_actor(w, form)? {
+            w.patch(Table::Members, &actor, fields(json!({ "name": format!("Form: {name}") })))?;
+        }
         return Ok(form_id.clone());
     }
     if forms.len() >= 50 {
         return Err(fail("bad_request", "Use at most 50 forms"));
     }
-    let actor_id = w.insert(
-        Table::Members,
-        fields(json!({
-            "workspaceId": me["workspaceId"], "name": format!("Form: {name}"), "kind": "agent", "role": "member"
-        })),
-    )?;
+    let workspace = str_of(me, "workspaceId");
+    let shared = crate::sync_host::is_hosted(ctx.app, w)?;
+    let actor = new_form_actor(w, workspace, &name)?;
+    let actor_id = if shared {
+        // A portable definition links to an admitted principal. The agent that records public
+        // submissions is device-local and never carries a signed workspace identity.
+        let device = Ctx::new(ctx.app, &ctx.app.identity);
+        str_of(&require_member(&device, w, workspace)?, "_id").to_owned()
+    } else {
+        actor.clone()
+    };
     let mut form = fields(json!({
         "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "fields": fields_value,
         "defaults": defaults, "thankYou": thank_you, "enabled": false, "actorId": actor_id
@@ -305,7 +312,60 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     if let Some(n) = a.daily_limit {
         form.insert("dailyLimit".into(), js_number(n));
     }
-    Ok(w.insert(Table::DatabaseForms, form)?)
+    let id = w.insert(Table::DatabaseForms, form)?;
+    if shared {
+        remember_form_actor(w, &id, &actor)?;
+    }
+    Ok(id)
+}
+
+fn new_form_actor(w: &Write, workspace: &str, name: &str) -> AppResult<String> {
+    Ok(w.insert(
+        Table::Members,
+        fields(json!({
+            "workspaceId":workspace, "name":format!("Form: {name}"), "kind":"agent", "role":"member"
+        })),
+    )?)
+}
+
+fn actor_key(form: &str) -> String {
+    format!("database-form:actor:{form}")
+}
+
+fn remember_form_actor(w: &Write, form: &str, actor: &str) -> AppResult<()> {
+    w.conn()
+        .execute(
+            "insert into meta (key, value) values (?1, ?2)
+             on conflict(key) do update set value = excluded.value",
+            (actor_key(form), actor),
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+fn local_form_actor(r: &Read, form: &Doc) -> AppResult<Option<String>> {
+    let id = r
+        .conn()
+        .query_row("select value from meta where key = ?1", [actor_key(str_of(form, "_id"))], |row| row.get(0))
+        .optional()
+        .map_err(anyhow::Error::from)?
+        .unwrap_or_else(|| str_of(form, "actorId").to_owned());
+    Ok(r.get(Table::Members, &id)?
+        .filter(|actor| {
+            actor.get("workspaceId") == form.get("workspaceId")
+                && actor.get("kind").and_then(Value::as_str) == Some("agent")
+                && !truthy(actor.get("removed"))
+        })
+        .map(|_| id))
+}
+
+fn ensure_form_actor(w: &Write, form: &Doc) -> AppResult<String> {
+    if let Some(actor) = local_form_actor(w, form)? {
+        return Ok(actor);
+    }
+    let actor = new_form_actor(w, str_of(form, "workspaceId"), str_of(form, "name"))?;
+    remember_form_actor(w, str_of(form, "_id"), &actor)?;
+    Ok(actor)
 }
 
 #[derive(Deserialize)]
@@ -379,7 +439,10 @@ pub(crate) fn remove_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, 
     let form = forms.iter().find(|f| str_of(f, "_id") == form_id).ok_or_else(no_form)?;
     w.delete(Table::DatabaseForms, form_id)?;
     // The form's own actor, which is never a person (TS: hub/tests/membership-gate.test.ts).
-    w.patch(Table::Members, str_of(form, "actorId"), fields(json!({ "removed": true })))?;
+    if let Some(actor) = local_form_actor(w, form)? {
+        w.patch(Table::Members, &actor, fields(json!({ "removed": true })))?;
+    }
+    w.conn().execute("delete from meta where key = ?1", [actor_key(form_id)]).map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -622,7 +685,7 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, link: FormLink<'_>, answers: &Value, 
         return Ok(json!({ "full": true }));
     }
     let _ = limit(w, &FORM_DAILY, form_id, 1.0, now)?;
-    let actor_id = form["actorId"].as_str().unwrap_or_default().to_owned();
+    let actor_id = ensure_form_actor(w, form.as_object().ok_or_else(no_form)?)?;
     let database_id = str_of(&database, "_id");
     let result = add_for(
         ctx,
