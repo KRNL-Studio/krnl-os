@@ -759,6 +759,7 @@ jobs:
           sparse-checkout: |
             krnl/tools
             krnl/crates/krnl-desktop
+            docs/release-notes
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -807,8 +808,11 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           v=${TAG#app-v}
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          KRNL OS $v.
+          # The release owner moves any approved optional entries above the draft-only heading.
+          sed '1d; /^## Only if switched on at release$/,$d' "docs/release-notes/$v.md" > "$RUNNER_TEMP/notes.md"
+          cat >> "$RUNNER_TEMP/notes.md" <<EOF
+
+          ## Downloads
 
           - **Mac** (Apple silicon or Intel): \`krnl-os_${v}_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
           - **Linux** (x86-64): \`krnl-os_${v}_amd64.deb\` for Debian and Ubuntu, or \`krnl-os_${v}_amd64.AppImage\`.
