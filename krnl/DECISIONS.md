@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: pending batch storage and sync work have separate limits
+
+Signed batches awaiting chain, keys or row admission remain charged to author
+and profile quotas. Exact proof and fork evidence have a separate limit.
+Ordinary history exposes a received batch when its app receipt and accepted
+head are durable. The history cursor assigns it a new position at publication.
+Pull planning resumes from indexed scope and inventory positions. Reconciliation
+checkpoints stream scans and advances bounded proof and apply steps. Repairs
+withdraw dependent materializations while their admitted parent is unavailable.
+
 ## 22 Nov 2026: batch admission pins exact baseline envelopes
 
 A v2 batch can contribute baseline operations only when an accepted
