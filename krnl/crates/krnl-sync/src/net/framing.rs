@@ -439,7 +439,10 @@ impl Transport {
         if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
             // A complete frame has no prefix to recover. Its durable receipt belongs
             // to the host commit, and a lost ACK can replay the complete frame.
-            self.discard_stage(&mut stages, peer)?;
+            // Attachment pages use app staging and can run between history pages.
+            if !matches!(target, Target::BlobPart { .. }) {
+                self.discard_stage(&mut stages, peer)?;
+            }
             return self.host.commit(peer, target, item, &self.db);
         }
         if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
@@ -1185,6 +1188,10 @@ mod tests {
 
     #[test]
     fn a_fifth_peer_reclaims_an_abandoned_full_item_reservation_after_reopen() {
+        use krnl_core::{
+            sync_types::{Feature, Place, TypedRowId},
+            Table,
+        };
         let path = std::env::temp_dir()
             .join(format!("krnl-staging-reclaim-{}", hex::encode(*krnl_identity::crypto::random32())));
         std::fs::create_dir(&path).unwrap();
@@ -1208,8 +1215,28 @@ mod tests {
         drop(transport);
         let transport = open();
         let _active = transport.slots.start(peers[0], RoundKind::Pull).unwrap();
-        transport.receive(peers[4], &route, &first()).unwrap();
         let first_peer = transport.host.member(peers[0]).unwrap();
+        let attachment = Target::BlobPart {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Workspace,
+                epoch: 1,
+            },
+            manifest: Hash32([6; 32]),
+            offset: 0,
+        };
+        let bytes = vec![8; 16];
+        let part = PageItem::Chunk(V2Chunk {
+            position: 1,
+            hash: part_hash(Hash32([6; 32]), 0, &bytes),
+            offset: 0,
+            total: bytes.len(),
+            bytes,
+        });
+        transport.receive(peers[0], &attachment, &part).unwrap();
+        assert!(transport.db.v2_staged_chunk(first_peer, hash, 0).unwrap().is_some());
+        transport.receive(peers[4], &route, &first()).unwrap();
         let abandoned = transport.host.member(peers[1]).unwrap();
         assert!(transport.db.v2_staged_chunk(first_peer, hash, 0).unwrap().is_some());
         assert!(transport.db.v2_staged_chunk(abandoned, hash, 0).unwrap().is_none());
