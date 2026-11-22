@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useQuery } from 'convex/react';
 import { Link } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import {
@@ -27,6 +27,7 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { plural } from '@/lib/selection';
 import type { LibraryDocument } from './DocsPage';
+import { useMetadataUpdate } from './nativeMetadata';
 
 type DatabaseDoc = Doc<'databases'>;
 
@@ -320,7 +321,7 @@ function ReviewRow({
   canEdit: boolean;
   projectName?: string;
 }) {
-  const updateMetadata = useMutation(api.knowledge.updateMetadata);
+  const updateMetadata = useMetadataUpdate();
   const [busy, setBusy] = useState(false);
   const [now] = useState(Date.now);
   const approve = async () => {

@@ -67,6 +67,7 @@ import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { useMetadataUpdate } from './nativeMetadata';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
@@ -112,7 +113,7 @@ function DocumentPage() {
   // An archived agent is not in members:list, but a page it wrote still names it.
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: w.workspace._id });
   const update = useMutation(api.docs.update);
-  const metadata = useMutation(api.knowledge.updateMetadata);
+  const metadata = useMetadataUpdate();
   const exportPage = useAction(api.knowledge.exportPage);
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);

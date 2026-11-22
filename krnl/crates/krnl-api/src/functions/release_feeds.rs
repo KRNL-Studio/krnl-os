@@ -20,9 +20,7 @@ use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, no_args};
 use super::database_relations::random_uuid;
-use super::delete_forever::{
-    drop_release_feed_at_authority, release_authority, release_authority_step, release_project_idle, release_resource,
-};
+use super::delete_forever::{release_authority, release_authority_step, release_project_idle, release_resource};
 use super::github_ingest::stored;
 use super::github_lib::split_prefix;
 use super::github_store::{drop_feed, project_repos, queued, FEEDS_PER_REPO, QUEUE_MAX, SENDING_MS};
@@ -185,11 +183,12 @@ pub(crate) fn feeds_for(
         let mode = feed.as_ref().and_then(|f| f.get("mode")).filter(|m| !m.is_null()).cloned();
         let mut row = json!({ "githubRepoId": repo.get("_id"), "fullName": repo.get("fullName"),
             "defaultBranch": repo.get("defaultBranch"), "mode": mode.unwrap_or_else(|| json!("off")) });
-        if let Some(last) = feed.as_ref().and_then(|f| f.get("last")).filter(|l| truthy(Some(l))) {
+        let active = feed.as_ref().filter(|feed| !paused_feed(feed));
+        if let Some(last) = active.and_then(|f| f.get("last")).filter(|l| truthy(Some(l))) {
             row["last"] = last.clone();
         }
         let count = |state: &str| -> AppResult<usize> {
-            Ok(match &feed {
+            Ok(match active {
                 Some(f) => queued(r, str_of(f, "_id"), state)?.len(),
                 None => 0,
             })
@@ -293,55 +292,65 @@ fn write_feed(
     shared: bool,
 ) -> AppResult<()> {
     let had = feed_of(w, str_of(repo, "_id"), a.product_id)?;
-    match (mode, had) {
-        (Mode::Off, had) => {
-            if let Some(had) = had {
-                if shared {
-                    drop_release_feed_at_authority(w, &had)?;
-                } else {
-                    drop_feed(w, &had)?;
-                }
+    if mode == Mode::Off {
+        if let Some(feed) = had {
+            if !shared {
+                drop_feed(w, &feed)?;
+            } else if !paused_feed(&feed) {
+                // Retain the identity that the authority-local delivery rows refer to.
+                w.patch(Table::ReleaseFeeds, str_of(&feed, "_id"), fields(json!({"mode": mode.name()})))?;
             }
         }
-        (mode, Some(had)) => {
-            if had.get("mode").and_then(Value::as_str) != Some(mode.name()) {
-                w.patch(
-                    Table::ReleaseFeeds,
-                    str_of(&had, "_id"),
-                    fields(json!({ "mode": mode.name(), "last": null })),
-                )?;
-            }
-        }
-        (mode, None) => {
-            // Every change is queued for all of a repository's products at once, so they are counted here.
-            let workspace = r.project.get("workspaceId");
-            let feeds = Index::get(Table::ReleaseFeeds, "by_repoId")?
-                .eq("repoId", repo.get("repoId").cloned().unwrap_or(Value::Null));
-            let (rows, _) = take_kept(w, &feeds, FEEDS_PER_REPO, |f| Ok(f.get("workspaceId") == workspace))?;
-            if rows.len() >= FEEDS_PER_REPO {
-                return Err(fail(
-                    "bad_request",
-                    format!(
-                        "{} already sends to {FEEDS_PER_REPO} products. Turn one off first.",
-                        str_of(repo, "fullName")
-                    ),
-                ));
-            }
-            w.insert(
-                Table::ReleaseFeeds,
-                fields(json!({
-                    "workspaceId": workspace,
-                    "projectId": a.project_id,
-                    "productId": a.product_id,
-                    "githubRepoId": repo.get("_id"),
-                    "repoId": repo.get("repoId"),
-                    "mode": mode.name(),
-                    "addedBy": r.member.get().get("_id"),
-                })),
-            )?;
+        return Ok(());
+    }
+
+    let workspace = r.project.get("workspaceId");
+    if had.as_ref().is_none_or(paused_feed) {
+        // Every change is queued for all of a repository's active products at once.
+        let feeds = Index::get(Table::ReleaseFeeds, "by_repoId")?
+            .eq("repoId", repo.get("repoId").cloned().unwrap_or(Value::Null));
+        let (rows, _) =
+            take_kept(w, &feeds, FEEDS_PER_REPO, |f| Ok(f.get("workspaceId") == workspace && !paused_feed(f)))?;
+        if rows.len() >= FEEDS_PER_REPO {
+            return Err(fail(
+                "bad_request",
+                format!("{} already sends to {FEEDS_PER_REPO} products. Turn one off first.", str_of(repo, "fullName")),
+            ));
         }
     }
+    if let Some(feed) = had {
+        let id = str_of(&feed, "_id");
+        if paused_feed(&feed) {
+            w.patch(Table::ReleaseFeeds, id, fields(json!({"mode":mode.name()})))?;
+            for row in queued(w, id, "waiting")? {
+                if row.get("sendId").and_then(Value::as_str).is_none() {
+                    let delay =
+                        row.get("due").and_then(Value::as_f64).map_or(0.0, |due| (due - now_ms() - LEASE).max(0.0));
+                    crate::scheduler::run_after(w, delay, "releaseFeeds:forward", json!({"queueId":row["_id"]}))?;
+                }
+            }
+        } else if str_of(&feed, "mode") != mode.name() {
+            w.patch(Table::ReleaseFeeds, id, fields(json!({"mode":mode.name(), "last":null})))?;
+        }
+    } else {
+        w.insert(
+            Table::ReleaseFeeds,
+            fields(json!({
+                "workspaceId": workspace,
+                "projectId": a.project_id,
+                "productId": a.product_id,
+                "githubRepoId": repo.get("_id"),
+                "repoId": repo.get("repoId"),
+                "mode": mode.name(),
+                "addedBy": r.member.get().get("_id"),
+            })),
+        )?;
+    }
     Ok(())
+}
+
+fn paused_feed(feed: &Doc) -> bool {
+    str_of(feed, "mode") == Mode::Off.name()
 }
 
 /// A key of the digest, or of one of its objects, when it is there.
@@ -609,6 +618,9 @@ fn begin(w: &Write, queue_id: &str) -> AppResult<Begun> {
         return Ok(Begun::Nothing);
     }
     let feed = w.get(Table::ReleaseFeeds, str_of(&row, "feedId"))?;
+    if feed.as_ref().is_some_and(paused_feed) {
+        return Ok(Begun::Nothing);
+    }
     // A project being deleted sends nothing more: its changes are forgotten with it (KOB-35).
     let project = match &feed {
         Some(f) => live_project(w, str_of(f, "projectId"))?,
@@ -1010,7 +1022,7 @@ pub(crate) fn retry_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, as_member: Opti
         });
     }
     let feed = match feed_of(w, a.github_repo_id, a.product_id)? {
-        Some(feed) if str_of(&feed, "projectId") == a.project_id => feed,
+        Some(feed) if str_of(&feed, "projectId") == a.project_id && !paused_feed(&feed) => feed,
         _ => return Err(fail("not_found", "That repository sends nothing to this product")),
     };
     let rows = queued(w, str_of(&feed, "_id"), "stopped")?;
@@ -1044,7 +1056,8 @@ fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let lost = if shared {
         take_kept(w, &lost, SWEPT, |row| {
             Ok(row.get("sendId").and_then(Value::as_str).is_none()
-                && release_authority(w, str_of(row, "workspaceId")).is_ok())
+                && release_authority(w, str_of(row, "workspaceId")).is_ok()
+                && w.get(Table::ReleaseFeeds, str_of(row, "feedId"))?.as_ref().is_none_or(|f| !paused_feed(f)))
         })?
         .0
     } else {
