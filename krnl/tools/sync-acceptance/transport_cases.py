@@ -67,8 +67,9 @@ def permissions_and_removal(run):
             try:
                 a.rpc("mutation", "members:remove", {"memberId": member_id})
             except H1["RpcError"] as error:
-                require(error.data.get("code") == "unavailable" and "signed stream cuts" in error.data.get("message", ""),
-                        "remote removal did not return the missing signed cuts")
+                require(error.data.get("code") == "unavailable"
+                        and error.data.get("message") == "Changing shared access requires a signed control",
+                        f"remote removal did not return the signed-control refusal: {error.data}")
             else:
                 require(False, "production removed the app member without issuing signed stream cuts")
             require(membership(a)["member"] == membership(b)["member"] and membership(b)["member"]["role"] == "admin",
