@@ -11,6 +11,8 @@ use krnl_store::{rusqlite::OptionalExtension, Write};
 use krnl_sync::{profile::now_ms, scope::v2_address};
 use serde::{Deserialize, Serialize};
 
+mod historical;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionError {
     Invalid,
@@ -23,6 +25,7 @@ pub(crate) enum AdmissionError {
     Role,
     Authority,
     Scope,
+    HistoricalMember,
     Unavailable,
 }
 
@@ -39,6 +42,7 @@ impl AdmissionError {
             Self::Role => "invitation_role_forbidden",
             Self::Authority => "admission_authority_required",
             Self::Scope => "admission_scope_unavailable",
+            Self::HistoricalMember => "historical_member_unavailable",
             Self::Unavailable => "unavailable",
         }
     }
@@ -66,6 +70,12 @@ struct Pending {
     user_created: bool,
 }
 
+struct AdmissionTarget {
+    request: Hash32,
+    user_row: TypedRowId,
+    historical: bool,
+}
+
 impl Receipt {
     fn save(&self, w: &Write, key: &str) -> Result<()> {
         w.conn().execute(
@@ -89,9 +99,10 @@ impl SyncHost {
         workspace: WorkspaceId,
         join: &Join,
         baseline_scopes: &[Scope],
+        historical_member: Option<&str>,
         welcome: impl FnOnce(&State, Vec<SignedEntry>, DeviceId) -> Result<String>,
     ) -> Result<String> {
-        self.admit_with_checkpoint(workspace, join, baseline_scopes, welcome, |_| Ok(()))
+        self.admit_with_checkpoint(workspace, join, baseline_scopes, historical_member, welcome, |_| Ok(()))
     }
 
     pub(crate) fn admit_with_checkpoint(
@@ -99,6 +110,7 @@ impl SyncHost {
         workspace: WorkspaceId,
         join: &Join,
         baseline_scopes: &[Scope],
+        historical_member: Option<&str>,
         welcome: impl FnOnce(&State, Vec<SignedEntry>, DeviceId) -> Result<String>,
         checkpoint: impl Fn(Stage) -> Result<()>,
     ) -> Result<String> {
@@ -115,7 +127,11 @@ impl SyncHost {
         self.finish_member_change(&app)?;
         let local = self.profile.device.id();
         let recipient = join.device.card.device;
-        let request = Hash32::of(&serde_json::to_vec(join)?);
+        let request = if let Some(member) = historical_member {
+            Hash32::of(&serde_json::to_vec(&(join, member))?)
+        } else {
+            Hash32::of(&serde_json::to_vec(join)?)
+        };
         let key = format!("sync:admission/2/{}", hex::encode(join.invite.0));
         let previous = app.store.read(|r| {
             let raw: Option<String> =
@@ -137,7 +153,12 @@ impl SyncHost {
                 !state.devices.contains_key(&recipient) && !state.members.contains_key(&join.user.user),
                 AdmissionError::DeviceReplay
             );
-            let (receipt, change) = self.draft_admission(state, entries, join, baseline_scopes, request, welcome)?;
+            let user_row = match historical_member {
+                Some(member) => app.store.read(|r| historical::user_row(r, state, member))?,
+                None => TypedRowId::new(Table::Users, new_id(Table::Users))?,
+            };
+            let target = AdmissionTarget { request, user_row, historical: historical_member.is_some() };
+            let (receipt, change) = self.draft_admission(state, entries, join, baseline_scopes, target, welcome)?;
             app.store.write(|w| {
                 receipt.save(w, &key)?;
                 w.conn().execute(
@@ -193,13 +214,13 @@ impl SyncHost {
         mut entries: Vec<SignedEntry>,
         join: &Join,
         scopes: &[Scope],
-        request: Hash32,
+        target: AdmissionTarget,
         welcome: impl FnOnce(&State, Vec<SignedEntry>, DeviceId) -> Result<String>,
     ) -> Result<(Receipt, MemberChange)> {
         let device = &self.profile.device;
         let recipient = join.device.card.device;
         let role = state.invites[&join.invite].role;
-        let user_row = TypedRowId::new(Table::Users, new_id(Table::Users))?;
+        let AdmissionTarget { user_row, request, historical } = target;
         let original = entries.len();
         let at = now_ms();
         ensure!(at <= state.invites[&join.invite].expires_ms, AdmissionError::Expired);
@@ -276,7 +297,7 @@ impl SyncHost {
             user: join.user.user,
             user_row,
             welcome: artifact,
-            pending: Some(Pending { scopes: scopes.to_vec(), user_created: false }),
+            pending: Some(Pending { scopes: scopes.to_vec(), user_created: historical }),
         };
         Ok((receipt, MemberChange { entries: retained, keys: vec![] }))
     }

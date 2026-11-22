@@ -47,6 +47,10 @@ pub(super) enum Action {
         request: Option<String>,
         welcome: Option<String>,
     },
+    AcceptHistorical {
+        request: String,
+        member_id: String,
+    },
     PairOffer,
     PairRequest {
         offer: String,
@@ -156,6 +160,7 @@ impl ProfileControl {
             action,
             Action::Create { .. }
                 | Action::Accept { request: Some(_), .. }
+                | Action::AcceptHistorical { .. }
                 | Action::Accept { welcome: Some(_), .. }
                 | Action::PairAccept { .. }
                 | Action::Recover { welcome: Some(_), .. }
@@ -380,30 +385,9 @@ impl ProfileControl {
                 device_name: None,
                 request: Some(request),
                 welcome: None,
-            } => {
-                let request: krnl_identity::Join = decode(&request).map_err(|_| AdmissionError::Invalid)?;
-                let state = self.active_graph(settings)?;
-                let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
-                let scopes: Vec<_> = baseline
-                    .scopes
-                    .into_iter()
-                    .filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_)))
-                    .collect();
-                let welcome = self
-                    .host()?
-                    .admit_person(state.workspace, &request, &scopes, |next, entries, recipient| {
-                        let welcome = self.welcome_from_entries(next, recipient, entries)?;
-                        seal(recipient, next, &welcome)
-                    })
-                    .map_err(|error| {
-                        if error.is::<AdmissionError>() {
-                            error
-                        } else {
-                            tracing::warn!("shared admission remains unavailable: {error:#}");
-                            AdmissionError::Unavailable.into()
-                        }
-                    })?;
-                Ok(json!({"welcome": welcome}))
+            } => self.complete_admission(settings, &request, None),
+            Action::AcceptHistorical { request, member_id } => {
+                self.complete_admission(settings, &request, Some(&member_id))
             }
             Action::PairOffer => {
                 let state = self.active_graph(settings)?;
@@ -566,6 +550,29 @@ impl ProfileControl {
             "local sign-in differs from signed person"
         );
         Ok(state)
+    }
+
+    fn complete_admission(&self, settings: &Settings, request: &str, historical_member: Option<&str>) -> Result<Value> {
+        let request: krnl_identity::Join = decode(request).map_err(|_| AdmissionError::Invalid)?;
+        let state = self.active_graph(settings)?;
+        let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
+        let scopes: Vec<_> =
+            baseline.scopes.into_iter().filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_))).collect();
+        let welcome = self
+            .host()?
+            .admit_person(state.workspace, &request, &scopes, historical_member, |next, entries, recipient| {
+                let welcome = self.welcome_from_entries(next, recipient, entries)?;
+                seal(recipient, next, &welcome)
+            })
+            .map_err(|error| {
+                if error.is::<AdmissionError>() {
+                    error
+                } else {
+                    tracing::warn!("shared admission remains unavailable: {error:#}");
+                    AdmissionError::Unavailable.into()
+                }
+            })?;
+        Ok(json!({"welcome": welcome}))
     }
 
     fn create(&self, source: &Source, settings: &mut Settings) -> Result<()> {
