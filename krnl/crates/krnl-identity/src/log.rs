@@ -74,6 +74,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::backup::{self, ControlReceipt, ReceiptKind, Witness};
 use crate::crypto::{Domain, Hash32, KemPub, Sig, SignPub, SignSecret};
 use crate::device::{DeviceId, DeviceKeys};
 use crate::license::License;
@@ -83,6 +84,9 @@ use crate::user::{UserId, UserKeys};
 pub const FORMAT: u16 = 1;
 /// Signed native controls use a required format so a v1 reader blocks instead of ignoring them.
 pub const CONTROL_FORMAT: u16 = 2;
+/// Format 3 tells older members to stop acting when a backup transition arrives.
+pub const BACKUP_FORMAT: u16 = 3;
+const RECEIPT_PREFIX: &[u8] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xffKRNL receipt v1\0";
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
 /// few even in a large team. Someone who signs more entries at once than this leaves more heads,
@@ -280,6 +284,7 @@ pub enum Control {
     SetPolicy { policy: ScopePolicy, cuts: Vec<ScopeCut> },
     AdvanceAuthority(AuthorityEpoch),
     ResolveStream(ScopeCut),
+    Backup(Box<backup::Change>),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -300,6 +305,7 @@ pub struct Controls {
     pub cuts: BTreeMap<CutStream, ScopeCut>,
     /// Valid siblings freeze activation at their common predecessor.
     pub fork: Vec<Hash32>,
+    pub backup: Option<Witness>,
 }
 
 impl Controls {
@@ -359,6 +365,7 @@ impl Controls {
                 );
             }
             Control::ResolveStream(cut) => self.check_cut(cut)?,
+            Control::Backup(_) => anyhow::bail!("backup change requires a witnessed control"),
         }
         Ok(())
     }
@@ -393,6 +400,7 @@ impl Controls {
             Control::ResolveStream(cut) => {
                 self.cuts.insert(cut.stream.clone(), cut.clone());
             }
+            Control::Backup(_) => unreachable!("backup changes are applied with their receipt"),
         }
     }
 }
@@ -577,6 +585,8 @@ pub struct Entry {
     pub body: Body,
     /// A v2 control has no legacy membership effect.
     pub control: Option<ControlRecord>,
+    witnessed: bool,
+    receipt: Option<(SignPub, ControlReceipt)>,
 }
 
 /// An entry as written. Its fields up to `body` stay the same in every format, so any version can
@@ -643,6 +653,36 @@ impl SignedEntry {
         )
     }
 
+    pub fn sign_witnessed_control(
+        workspace: WorkspaceId,
+        parents: Vec<Hash32>,
+        at_ms: u64,
+        control: &ControlRecord,
+        key: &impl Signs,
+    ) -> SignedEntry {
+        Self::sign_wire(
+            Wire {
+                format: BACKUP_FORMAT,
+                workspace: Some(workspace),
+                parents,
+                signer: key.signer(),
+                at_ms,
+                body: postcard::to_stdvec(control).expect("serialises"),
+            },
+            key,
+        )
+    }
+
+    /// Receipts travel separately so they can arrive before or after the signed successor.
+    /// The key carried here authenticates bytes only. Replay checks the owner-approved pin.
+    pub fn from_backup_receipt(key: SignPub, receipt: ControlReceipt) -> Result<Self> {
+        receipt.verify(key)?;
+        let sig = receipt.signature;
+        let mut bytes = RECEIPT_PREFIX.to_vec();
+        bytes.extend(postcard::to_stdvec(&(key, receipt))?);
+        Ok(Self { bytes, sig })
+    }
+
     fn sign_wire(mut wire: Wire, key: &impl Signs) -> SignedEntry {
         let mut named = BTreeSet::new();
         wire.parents.retain(|p| named.insert(*p));
@@ -659,6 +699,24 @@ impl SignedEntry {
     /// One naming a parent twice, or more than `MAX_PARENTS`, is refused before anything else
     /// looks at it, so no single entry can make replay slow.
     pub fn open(&self) -> Result<Entry> {
+        if let Some(bytes) = self.bytes.strip_prefix(RECEIPT_PREFIX) {
+            let ((key, receipt), rest) = postcard::take_from_bytes::<(SignPub, ControlReceipt)>(bytes)?;
+            ensure!(
+                rest.is_empty() && self.sig == receipt.signature && postcard::to_stdvec(&(key, &receipt))? == bytes,
+                "invalid backup receipt envelope"
+            );
+            receipt.verify(key)?;
+            return Ok(Entry {
+                workspace: Some(receipt.workspace),
+                parents: vec![],
+                signer: Signer::Person(UserId(key)),
+                at_ms: receipt.at_ms,
+                body: Body::Merge,
+                control: None,
+                witnessed: false,
+                receipt: Some((key, receipt)),
+            });
+        }
         SignedEntry::read(self.verified()?)
     }
 
@@ -678,8 +736,13 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT => match postcard::take_from_bytes::<ControlRecord>(&wire.body) {
-                Ok((control, [])) if postcard::to_stdvec(&control)? == wire.body => (Body::Merge, Some(control)),
+            CONTROL_FORMAT | BACKUP_FORMAT => match postcard::take_from_bytes::<ControlRecord>(&wire.body) {
+                Ok((control, []))
+                    if postcard::to_stdvec(&control)? == wire.body
+                        && (wire.format == BACKUP_FORMAT || !matches!(control.change, Control::Backup(_))) =>
+                {
+                    (Body::Merge, Some(control))
+                }
                 _ => (Body::Unknown { must_update: true }, None),
             },
             0..=FORMAT => (postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false }), None),
@@ -692,6 +755,8 @@ impl SignedEntry {
             at_ms: wire.at_ms,
             body,
             control,
+            witnessed: wire.format == BACKUP_FORMAT,
+            receipt: None,
         })
     }
 }
@@ -948,11 +1013,22 @@ pub fn replay(workspace: &WorkspaceId, entries: &[SignedEntry]) -> Result<State>
     for (hash, mut copies) in copies {
         copies.sort_by_key(|c| c.sig.0);
         let mut why = None;
-        let read = copies.iter().find_map(|c| match c.verified() {
-            Ok(wire) => Some(SignedEntry::read(wire)),
-            Err(err) => {
-                why.get_or_insert(err);
-                None
+        let read = copies.iter().find_map(|c| {
+            if c.bytes.starts_with(RECEIPT_PREFIX) {
+                return match c.open() {
+                    Ok(entry) => Some(Ok(entry)),
+                    Err(err) => {
+                        why.get_or_insert(err);
+                        None
+                    }
+                };
+            }
+            match c.verified() {
+                Ok(wire) => Some(SignedEntry::read(wire)),
+                Err(err) => {
+                    why.get_or_insert(err);
+                    None
+                }
             }
         });
         match read.unwrap_or_else(|| Err(why.expect("every hash has a copy"))) {
@@ -983,6 +1059,12 @@ pub fn replay_at(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>, head
     if !keep.contains_key(&workspace.0) {
         return Ok(None);
     }
+    let witnesses: Vec<_> = opened
+        .iter()
+        .filter(|(_, e)| e.receipt.as_ref().is_some_and(|(_, receipt)| keep.contains_key(&receipt.successor)))
+        .map(|(h, e)| (*h, e.clone()))
+        .collect();
+    keep.extend(witnesses);
     Ok(Some(replay_opened(workspace, &keep)?))
 }
 
@@ -1004,6 +1086,34 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
         return Err(anyhow!("the first entry is malformed"));
     }
     let mut graph = Graph::new(workspace, opened);
+    // Establish the opt-in using only its signed ancestry. Legacy membership mutations arriving
+    // concurrently cannot change the founder set or bypass the witnessed membership chain.
+    let activation = graph.order.iter().copied().find(|hash| {
+        let entry = &opened[hash];
+        let Some(ControlRecord { change: Control::Backup(change), .. }) = &entry.control else { return false };
+        let backup::Change::Activate(opt_in) = change.as_ref() else { return false };
+        if !graph.receipts.get(hash).is_some_and(|receipts| {
+            receipts.iter().any(|(key, r)| *key == opt_in.receipt_key && r.kind == ReceiptKind::Activate)
+        }) {
+            return false;
+        }
+        let mut ancestry = graph.ancestors[hash].clone();
+        ancestry.insert(*hash);
+        let subset = opened
+            .iter()
+            .filter(|(h, e)| ancestry.contains(h) || e.receipt.as_ref().is_some_and(|(_, r)| r.successor == *hash))
+            .map(|(h, e)| (*h, e.clone()))
+            .collect();
+        let mut historical = Graph::new(workspace, &subset);
+        replay_graph(&mut historical).controls.backup.is_some_and(|w| w.activation == *hash)
+    });
+    if let Some(activation) = activation {
+        graph.activation = Some(activation);
+    }
+    Ok(replay_graph(&mut graph))
+}
+
+fn replay_graph(graph: &mut Graph<'_>) -> State {
     graph.rank();
     let candidates = &graph.candidates;
 
@@ -1061,7 +1171,7 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
             moved = true;
         }
         if !moved {
-            return Ok(last.into_state(&graph, voided));
+            return last.into_state(graph, voided);
         }
     }
 }
@@ -1104,6 +1214,8 @@ struct Graph<'a> {
     order: Vec<Hash32>,
     ancestors: BTreeMap<Hash32, BTreeSet<Hash32>>,
     waiting: Vec<Hash32>,
+    activation: Option<Hash32>,
+    receipts: BTreeMap<Hash32, Vec<(SignPub, ControlReceipt)>>,
     /// Signatures inside entries (device cards, joins), checked once per replay however many runs
     /// settling takes. They depend on nothing else in the log.
     sound: BTreeMap<Hash32, Result<(), String>>,
@@ -1129,8 +1241,16 @@ struct Graph<'a> {
 impl<'a> Graph<'a> {
     /// Parents before children; among entries ready together, earlier author time, then lower hash.
     fn new(workspace: &WorkspaceId, opened: &'a BTreeMap<Hash32, Entry>) -> Graph<'a> {
-        let ours: BTreeMap<&Hash32, &Entry> =
-            opened.iter().filter(|(h, e)| *h == &workspace.0 || e.workspace.as_ref() == Some(workspace)).collect();
+        let ours: BTreeMap<&Hash32, &Entry> = opened
+            .iter()
+            .filter(|(h, e)| e.receipt.is_none() && (*h == &workspace.0 || e.workspace.as_ref() == Some(workspace)))
+            .collect();
+        let mut receipts: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (key, receipt) in opened.values().filter_map(|e| e.receipt.as_ref()) {
+            if &receipt.workspace == workspace {
+                receipts.entry(receipt.successor).or_default().push((*key, receipt.clone()));
+            }
+        }
         // Each entry waits for its distinct parents, counted down as each is placed.
         let mut children: BTreeMap<Hash32, Vec<Hash32>> = BTreeMap::new();
         let mut waiting_for: BTreeMap<Hash32, usize> = BTreeMap::new();
@@ -1189,6 +1309,8 @@ impl<'a> Graph<'a> {
             order,
             ancestors,
             waiting,
+            activation: None,
+            receipts,
             sound,
             owner_of,
             place,
@@ -1202,8 +1324,33 @@ impl<'a> Graph<'a> {
 
     /// Ranks the entries that may take rights away, from how each author stood in the log as they
     /// had seen it, and finds the pairs among them.
+    fn unwitnessed_membership(&self, hash: &Hash32) -> bool {
+        self.outside_backup_ancestry(hash)
+            && matches!(
+                self.opened[hash].body,
+                Body::EnrolDevice { .. }
+                    | Body::Invite { .. }
+                    | Body::Admit { .. }
+                    | Body::SetRole { .. }
+                    | Body::Remove { .. }
+                    | Body::RemoveDevice { .. }
+            )
+    }
+
+    fn outside_backup_ancestry(&self, hash: &Hash32) -> bool {
+        self.activation.is_some_and(|activation| !self.follows(&activation, hash))
+    }
+
     fn rank(&mut self) {
-        let candidates: Vec<Hash32> = self.order.iter().filter(|h| self.target(h).is_some()).copied().collect();
+        self.standing.clear();
+        self.takes.clear();
+        self.partners.clear();
+        let candidates: Vec<Hash32> = self
+            .order
+            .iter()
+            .filter(|h| !self.unwitnessed_membership(h) && self.target(h).is_some())
+            .copied()
+            .collect();
         for h in &candidates {
             let (standing, takes) = self.standing_of(h);
             self.standing.insert(*h, standing);
@@ -1469,6 +1616,15 @@ impl Run {
 
     fn apply(&mut self, graph: &Graph, hash: &Hash32) -> Result<()> {
         let entry = &graph.opened[hash];
+        ensure!(!graph.unwitnessed_membership(hash), "membership change requires a backup receipt");
+        if let Some(control) = entry.control.as_ref().filter(|_| entry.witnessed) {
+            ensure!(graph.follows(hash, &control.predecessor), "control does not follow its predecessor");
+            self.controls
+                .entry(control.predecessor)
+                .or_default()
+                .push(ControlCandidate { hash: *hash, admissions: BTreeMap::new() });
+            return Ok(());
+        }
         if let Body::Genesis { owner, device, .. } = &entry.body {
             let state = &mut self.state;
             if hash != &state.workspace.0 {
@@ -1732,6 +1888,7 @@ impl Run {
                     );
                 }
                 Control::ResolveStream(cut) => check_control_cut_device(state, graph, hash, cut)?,
+                Control::Backup(_) => unreachable!("required format"),
             }
             self.controls.entry(control.predecessor).or_default().push(ControlCandidate { hash: *hash, admissions });
         }
@@ -1743,11 +1900,26 @@ impl Run {
         while let Some(successors) = self.controls.remove(&predecessor) {
             let mut valid = Vec::new();
             for ControlCandidate { hash, admissions } in successors {
-                let record = graph.opened[&hash].control.as_ref().expect("control candidate");
-                let Signer::Device(author) = graph.opened[&hash].signer else { unreachable!("device signed") };
-                match self.state.controls.validate(self.state.workspace, author, record) {
-                    Ok(()) => valid.push((hash, &record.change, admissions)),
-                    Err(why) => self.state.refused.push((hash, why.to_string())),
+                let entry = &graph.opened[&hash];
+                let record = entry.control.as_ref().expect("control candidate");
+                if entry.witnessed {
+                    match apply_witnessed(&self.state, graph, hash, record, entry.signer) {
+                        Ok(state) => valid.push((hash, Some(state), admissions)),
+                        Err(why) => self.state.refused.push((hash, why.to_string())),
+                    }
+                } else {
+                    let Signer::Device(author) = entry.signer else { unreachable!("device signed") };
+                    let result = if self.state.controls.backup.as_ref().is_some_and(Witness::enabled)
+                        || graph.outside_backup_ancestry(&hash)
+                    {
+                        Err(anyhow!("control requires a backup receipt"))
+                    } else {
+                        self.state.controls.validate(self.state.workspace, author, record)
+                    };
+                    match result {
+                        Ok(()) => valid.push((hash, None, admissions)),
+                        Err(why) => self.state.refused.push((hash, why.to_string())),
+                    }
                 }
             }
             if valid.len() > 1 {
@@ -1757,8 +1929,14 @@ impl Run {
                 }
                 break;
             }
-            let Some((hash, change, admissions)) = valid.pop() else { break };
-            self.state.controls.apply(hash, change, admissions);
+            let Some((hash, witnessed, admissions)) = valid.pop() else { break };
+            if let Some(mut witnessed) = witnessed {
+                witnessed.refused = std::mem::take(&mut self.state.refused);
+                self.state = witnessed;
+            } else {
+                let record = graph.opened[&hash].control.as_ref().expect("control candidate");
+                self.state.controls.apply(hash, &record.change, admissions);
+            }
             predecessor = hash;
         }
         self.state.refused.extend(
@@ -1777,6 +1955,228 @@ impl Run {
         state.heads = graph.order.iter().filter(|h| !named.contains(h)).copied().collect();
         self.state
     }
+}
+
+/// The native bindings a hosted mutation must commit before a proposal can be published.
+pub struct BackupIntent {
+    pub kind: ReceiptKind,
+    pub backup_id: Hash32,
+    pub receipt_key: SignPub,
+    pub generation: u64,
+    pub owner: UserId,
+    pub authority: Option<SignPub>,
+    pub checkpoint: Option<backup::CheckpointRef>,
+}
+
+/// Check a staged successor against the current signed native frontier before sending it.
+pub fn preview_backup(state: &State, history: &[SignedEntry], proposal: &[SignedEntry]) -> Result<BackupIntent> {
+    let successor = proposal.last().ok_or_else(|| anyhow!("missing backup successor"))?;
+    let hash = successor.hash();
+    let entries = history
+        .iter()
+        .chain(proposal)
+        .map(|entry| Ok((entry.hash(), entry.open()?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let graph = Graph::new(&state.workspace, &entries);
+    let entry = &entries[&hash];
+    let record =
+        entry.control.as_ref().filter(|_| entry.witnessed).ok_or_else(|| anyhow!("missing witnessed control"))?;
+    ensure!(
+        state.controls.head == Some(record.predecessor)
+            && graph.ancestors.contains_key(&hash)
+            && graph.follows(&hash, &record.predecessor),
+        "stale or incomplete backup proposal"
+    );
+    checked_witnessed(state, &graph, hash, record, entry.signer).map(|(_, intent)| intent)
+}
+
+fn apply_witnessed(
+    state: &State,
+    graph: &Graph,
+    hash: Hash32,
+    record: &ControlRecord,
+    signer: Signer,
+) -> Result<State> {
+    let (mut next, intent) = checked_witnessed(state, graph, hash, record, signer)?;
+    let previous = state.controls.backup.as_ref();
+    let matches = |(signer, receipt): &&(SignPub, ControlReceipt)| {
+        *signer == intent.receipt_key
+            && receipt.kind == intent.kind
+            && receipt.backup_id == intent.backup_id
+            && receipt.predecessor == record.predecessor
+            && receipt.generation == intent.generation
+            && receipt.authority == intent.authority
+            && receipt.checkpoint == intent.checkpoint
+    };
+    let mut receipts = graph.receipts.get(&hash).into_iter().flatten().filter(matches);
+    let (_, receipt) = receipts.next().ok_or_else(|| anyhow!("missing or mismatched backup receipt"))?;
+    ensure!(receipts.next().is_none(), "conflicting backup receipts");
+    next.controls.head = Some(hash);
+    next.controls.backup = Some(Witness {
+        owner: intent.owner,
+        receipt_key: intent.receipt_key,
+        activation: previous.map_or(hash, |w| w.activation),
+        recovered: intent.kind == ReceiptKind::Recover || previous.is_some_and(|w| w.recovered),
+        receipt: receipt.clone(),
+    });
+    Ok(next)
+}
+
+fn checked_witnessed(
+    state: &State,
+    graph: &Graph,
+    hash: Hash32,
+    record: &ControlRecord,
+    signer: Signer,
+) -> Result<(State, BackupIntent)> {
+    let current = state.controls.authority.ok_or_else(|| anyhow!("backup requires a pinned authority"))?;
+    let witness = state.controls.backup.as_ref().filter(|witness| witness.enabled());
+    let eligible = |device: DeviceId| {
+        state.live_device(&device).is_some_and(|(d, member)| {
+            graph.follows(&hash, &d.enrolled_by) && graph.follows(&hash, &member.admitted_by)
+        })
+    };
+    let mut next = state.clone();
+    let (kind, backup_id, key, generation, owner, checkpoint) = match &record.change {
+        Control::Backup(change) => match change.as_ref() {
+            backup::Change::Activate(opt_in) => {
+                ensure!(witness.is_none() && state.controls.backup.is_none(), "backup was already activated");
+                let Signer::Person(owner) = signer else {
+                    anyhow::bail!("backup activation must be signed by the owner")
+                };
+                ensure!(
+                    state.members.values().filter(|member| !member.removed).count() == 1
+                        && state
+                            .member(&owner)
+                            .is_some_and(|m| m.role == Role::Owner && graph.follows(&hash, &m.admitted_by))
+                        && state.controls.bindings.contains_key(&owner)
+                        && eligible(current.device),
+                    "backup requires one bound owner and a live authority"
+                );
+                let bytes = opt_in.acknowledgement_bytes(state.workspace, record.predecessor);
+                let mut acknowledged = BTreeSet::new();
+                for (device, signature) in &opt_in.acknowledgements {
+                    ensure!(
+                        eligible(*device) && acknowledged.insert(*device),
+                        "invalid backup upgrade acknowledgement"
+                    );
+                    device.0.verify(Domain::BackupAcknowledgement, &bytes, signature)?;
+                }
+                ensure!(
+                    acknowledged.len() == state.sealing_to().count(),
+                    "backup upgrade needs acknowledgement from every live device"
+                );
+                (ReceiptKind::Activate, opt_in.backup_id, opt_in.receipt_key, 1, owner, None)
+            }
+            change => {
+                let w = witness.ok_or_else(|| anyhow!("backup is not enabled"))?;
+                let (kind, checkpoint) = match change {
+                    backup::Change::Recover { device, checkpoint, cuts } => {
+                        ensure!(signer == Signer::Person(w.owner), "backup recovery must be signed by the owner");
+                        ensure!(device.card.user == w.owner, "backup recovery card must belong to the owner");
+                        let retired: BTreeSet<_> = state.sealing_to().map(|(device, _)| *device).collect();
+                        ensure!(retired.contains(&current.device), "the previous authority is not enrolled");
+                        apply_backup_cuts(&mut next, graph, &hash, cuts, &retired)?;
+                        device.check()?;
+                        enrol(graph, &mut next, &device.card, hash, true)?;
+                        for old in retired {
+                            let removed = next.devices.get_mut(&old).expect("known live device");
+                            removed.removed = true;
+                            removed.removed_by = Some(hash);
+                        }
+                        next.controls.authority = Some(AuthorityEpoch {
+                            device: device.card.device,
+                            epoch: current.epoch.checked_add(1).ok_or_else(|| anyhow!("authority epoch exhausted"))?,
+                        });
+                        (ReceiptKind::Recover, Some(*checkpoint))
+                    }
+                    backup::Change::Disable => {
+                        ensure!(signer == Signer::Person(w.owner), "backup disable must be signed by the owner");
+                        (ReceiptKind::Disable, None)
+                    }
+                    backup::Change::Enrol(card) => {
+                        ensure!(
+                            signer == Signer::Device(current.device) && eligible(current.device),
+                            "backup membership requires the live authority"
+                        );
+                        ensure!(card.card.user == w.owner, "backup membership is limited to the owner");
+                        card.check()?;
+                        enrol(graph, &mut next, &card.card, hash, false)?;
+                        (ReceiptKind::Control, None)
+                    }
+                    backup::Change::Remove { device, cuts } => {
+                        ensure!(
+                            signer == Signer::Device(current.device) && eligible(current.device),
+                            "backup membership requires the live authority"
+                        );
+                        ensure!(
+                            *device != current.device && eligible(*device),
+                            "cannot remove the authority or an unknown device"
+                        );
+                        apply_backup_cuts(&mut next, graph, &hash, cuts, &BTreeSet::from([*device]))?;
+                        let removed = next.devices.get_mut(device).expect("known live device");
+                        removed.removed = true;
+                        removed.removed_by = Some(hash);
+                        (ReceiptKind::Control, None)
+                    }
+                    backup::Change::Activate(_) => unreachable!("handled above"),
+                };
+                (kind, w.receipt.backup_id, w.receipt_key, w.receipt.generation + 1, w.owner, checkpoint)
+            }
+        },
+        change => {
+            let w = witness.ok_or_else(|| anyhow!("backup is not enabled"))?;
+            ensure!(
+                signer == Signer::Device(current.device) && eligible(current.device),
+                "control requires the live authority"
+            );
+            next.controls.validate(state.workspace, current.device, record)?;
+            let mut admissions = BTreeMap::new();
+            match change {
+                Control::Bootstrap(_) => anyhow::bail!("cannot bootstrap after backup activation"),
+                Control::BindPrincipal { user, .. } => {
+                    ensure!(*user == w.owner, "backup membership is limited to the owner")
+                }
+                Control::SetPolicy { policy, cuts } => {
+                    for user in policy.grants.keys() {
+                        let member = state
+                            .member(user)
+                            .filter(|m| graph.follows(&hash, &m.admitted_by))
+                            .ok_or_else(|| anyhow!("policy grant does not follow a live admission"))?;
+                        admissions.insert(*user, member.admitted_by);
+                    }
+                    for cut in cuts {
+                        check_control_cut_device(state, graph, &hash, cut)?;
+                    }
+                }
+                Control::AdvanceAuthority(authority) => {
+                    ensure!(eligible(authority.device), "successor is not enrolled at the handoff")
+                }
+                Control::ResolveStream(cut) => check_control_cut_device(state, graph, &hash, cut)?,
+                Control::Backup(_) => unreachable!("handled above"),
+            }
+            next.controls.apply(hash, change, admissions);
+            (ReceiptKind::Control, w.receipt.backup_id, w.receipt_key, w.receipt.generation + 1, w.owner, None)
+        }
+    };
+    let authority = (kind != ReceiptKind::Disable).then(|| next.controls.authority.expect("pinned").device.0);
+    Ok((next, BackupIntent { kind, backup_id, receipt_key: key, generation, owner, authority, checkpoint }))
+}
+
+fn apply_backup_cuts(
+    state: &mut State,
+    graph: &Graph,
+    hash: &Hash32,
+    cuts: &[ScopeCut],
+    retired: &BTreeSet<DeviceId>,
+) -> Result<()> {
+    for cut in cuts {
+        ensure!(retired.contains(&cut.stream.device), "backup cut must name a retired device");
+        check_control_cut_device(state, graph, hash, cut)?;
+        state.controls.check_cut(cut)?;
+        state.controls.cuts.insert(cut.stream.clone(), cut.clone());
+    }
+    Ok(())
 }
 
 fn check_control_cut_device(state: &State, graph: &Graph, hash: &Hash32, cut: &ScopeCut) -> Result<()> {
@@ -3246,6 +3646,8 @@ mod control_tests {
             at_ms: wire.at_ms,
             body: Body::Unknown { must_update: wire.format > FORMAT },
             control: None,
+            witnessed: false,
+            receipt: None,
         };
         let old =
             replay_opened(&log.ws, &BTreeMap::from([(genesis, original.open().unwrap()), (boot, v1_view)])).unwrap();

@@ -1365,6 +1365,54 @@ mod v2 {
             self.reconcile()
         }
 
+        /// Store an authored successor and its request ID before asking the service to witness it.
+        pub fn stage_backup_control(
+            &self,
+            change: Control,
+            signer: &impl krnl_identity::log::Signs,
+            at: u64,
+        ) -> Result<crate::backup::Proposal> {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (current, _) = self.graph()?;
+            if let Some(bytes) = self.db().kv_get("backup/control-pending/1")? {
+                let pending: crate::backup::Proposal = postcard::from_bytes(&bytes)?;
+                let transition = pending.transition()?;
+                ensure!(
+                    transition.change == change && current.controls.head == Some(transition.predecessor),
+                    "another backup control is pending"
+                );
+                return Ok(pending);
+            }
+            let proposal = crate::backup::Proposal::prepare(&current, change, signer, at)?;
+            proposal.preview(&current, &self.db().entries()?)?;
+            self.db().kv_set("backup/control-pending/1", &postcard::to_stdvec(&proposal)?)?;
+            Ok(proposal)
+        }
+
+        pub fn pending_backup_control(&self) -> Result<Option<crate::backup::Proposal>> {
+            self.db().kv_get("backup/control-pending/1")?.map(|bytes| Ok(postcard::from_bytes(&bytes)?)).transpose()
+        }
+
+        /// Publish only once both the native successor and the matching host receipt verify.
+        pub fn publish_backup_control(
+            &self,
+            proposal: &crate::backup::Proposal,
+            pin: krnl_identity::SignPub,
+            receipt: &krnl_identity::backup::ControlReceipt,
+        ) -> Result<()> {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (current, _) = self.graph()?;
+            let additions = proposal.verified_entries(&current, &self.db().entries()?, pin, receipt)?;
+            for signed in additions {
+                self.keep_control(current.workspace, &signed)?;
+            }
+            self.reconcile()?;
+            if self.pending_backup_control()?.as_ref() == Some(proposal) {
+                self.db().kv_delete("backup/control-pending/1")?;
+            }
+            Ok(())
+        }
+
         /// Create policy records from the current exact frontier. The caller translates normal
         /// API authorization and membership/grant intents before entering this method.
         pub fn author_control(&self, change: Control, at: u64) -> Result<Hash32> {
