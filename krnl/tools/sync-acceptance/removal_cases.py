@@ -2,8 +2,7 @@
 
 import json
 import runpy
-from contextlib import redirect_stdout
-from io import StringIO
+import subprocess
 
 from support import (
     H1, TOOLS, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
@@ -16,9 +15,78 @@ def owner_gate():
 
 
 def data_before_cut(run, *, device_only=False):
-    with run.native() as harness, redirect_stdout(StringIO()):
-        owner_gate()["scenario"](harness, device_only, False)
-    return "an already visible suffix was withdrawn; the offline endpoint learned its removal and stayed removed"
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        owner, workspace, project, person, _ = provision(harness)
+        attach_invite(harness, a, b)
+        retired = harness.add_core("retired")
+        if device_only:
+            attach_pair(harness, a, retired, owner, person)
+            user = owner
+        else:
+            user = attach_invite(harness, a, retired)["_id"]
+        connect(b, retired, harness.timeout)
+        connect(retired, b, harness.timeout)
+        warmup = issue(a, project, "All three profiles can read the pre-cut project")
+        for core in (b, retired):
+            wait_issue(core, warmup, "All three profiles can read the pre-cut project", harness.timeout)
+        member = membership(a, workspace, user)["member"]["_id"]
+        device = device_id(a, retired.name)
+        baseline = "Accepted before the cut"
+        row = issue(retired, project, baseline)
+        for core in (a, b):
+            wait_issue(core, row, baseline, harness.timeout)
+        head = entitled_issue_head(harness, a, project, device, harness.timeout)
+        if harness.profile_state:
+            require(head is not None, "owner did not accept a head before the removal")
+
+        control(a, "pause", paused=True)
+        suffix = "Applied on B beyond the cut"
+        retired.rpc("mutation", "issues:update", {"issueId": row, "title": suffix})
+        wait_issue(b, row, suffix, harness.timeout)
+        require(issue_row(a, row)["title"] == baseline, "the authority accepted the speculative suffix")
+        if harness.profile_state:
+            extra = entitled_issue_head(harness, b, project, device, harness.timeout)
+            require(extra is not None and extra[0] > head[0], "B showed an edit without the speculative signed head")
+        harness.stop(retired)
+        if device_only:
+            first = control(a, "revoke_device", deviceId=device)["removal"]
+            require(control(a, "revoke_device", deviceId=device)["removal"] == first,
+                    "an identical device revocation changed the signed removal hash")
+        else:
+            for _ in range(2):
+                require(a.rpc("mutation", "members:remove", {"memberId": member}, op_id="h4-remove-member-once") is None,
+                        "the repeated ordinary removal reported a different receipt")
+
+        control(a, "pause", paused=False)
+        connect(a, b, harness.timeout)
+        connect(b, a, harness.timeout)
+        title = "Written in the rotated epoch"
+        replacement = issue(a, project, title)
+        wait_issue(b, row, baseline, harness.timeout)
+        wait_issue(b, replacement, title, harness.timeout)
+        require((membership(b, workspace, user) is not None) == device_only,
+                "B did not project the correct remaining member identity")
+        expected = issue_row(a, row)
+        require(issue_row(b, row) == expected, "the surviving app rows differ after B withdrew its suffix")
+        if harness.profile_state:
+            eventually("survivors to agree on the exact retained cut head", lambda left: (
+                entitled_issue_head(harness, b, project, device, left) == head
+            ), harness.timeout)
+        harness.stop(a)
+        harness.restart(retired)
+        connect(retired, b, harness.timeout)
+        terminal = eventually("the removed endpoint to learn its signed cut via B", lambda left: (
+            current if (current := status(retired, left))["state"] == "removed" else None
+        ), harness.timeout)
+        require(terminal["address"] is None, "the removed endpoint still accepts peers")
+        owner_gate()["assert_terminal_write"](retired, project)
+        harness.restart(retired)
+        require(status(retired)["state"] == "removed" and status(retired)["address"] is None,
+                "restart reopened the removed endpoint")
+        owner_gate()["assert_terminal_write"](retired, project)
+        require(issue_row(b, row) == expected, "the retired endpoint replayed its withdrawn suffix after restart")
+        return "B withdrew an observed signed suffix and retained the exact cut head; the retired endpoint stayed removed"
 
 
 def entitled_issue_head(harness, core, project, device, timeout):
@@ -53,6 +121,10 @@ def cut_before_data(run):
         attach_invite(harness, a, b)
         retired = harness.add_core("retired")
         user = attach_invite(harness, a, retired)["_id"]
+        connect(b, retired, harness.timeout)
+        connect(retired, b, harness.timeout)
+        warmup = issue(a, project, "Retired author can read the project before its first write")
+        wait_issue(retired, warmup, "Retired author can read the project before its first write", harness.timeout)
         device = device_id(a, retired.name)
         member = membership(a, workspace, user)["member"]["_id"]
         baseline = "Retained before the signed cut"
@@ -111,6 +183,11 @@ def long_cut(run):
         rights = next(row["perms"] for row in member["grants"] if row["projectId"] == project)
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
+        connect(b, c, harness.timeout)
+        connect(c, b, harness.timeout)
+        anchor = issue(a, project, "Long cut receives an initial project write")
+        for core in (b, c):
+            wait_issue(core, anchor, "Long cut receives an initial project write", harness.timeout)
         initial = "Long cut fixture 000"
         row = issue(b, project, initial)
         for core in (a, c):
@@ -135,7 +212,19 @@ def long_cut(run):
         control(c, "pause", paused=False)
         connect(c, a, harness.timeout)
         connect(a, c, harness.timeout)
-        wait_issue(c, row, final, harness.timeout)
+        probe = harness.profile_state
+        peak_staged = 0
+        peak_rss = 0
+
+        def catch_up(left):
+            nonlocal peak_staged, peak_rss
+            stage = probe.sample(c, left)["staged_bytes"]
+            rss = int(subprocess.check_output(["ps", "-p", str(c._process.pid), "-o", "rss="], text=True))
+            peak_staged, peak_rss = max(stage, peak_staged), max(rss, peak_rss)
+            require(0 <= stage <= 256 * 1024 * 1024, f"encrypted staging exceeded its per-core cap: {stage} bytes")
+            return (issue_row(c, row, left) or {}).get("title") == final
+
+        eventually("reader to apply the long cut proof", catch_up, harness.timeout)
         eventually("reader to prove the exact old signed cut head",
                    lambda left: entitled_issue_head(harness, c, project, device, left) == head, harness.timeout)
         marker = issue(a, project, "Issue written in the advanced epoch")
@@ -148,4 +237,5 @@ def long_cut(run):
         else:
             require(False, "old author wrote under its reduced view-only grant")
         require(issue_row(c, row)["title"] == final, "valid pre-cut history was discarded after epoch rotation")
-        return f"fresh reader verified the exact {head[0]}-item old head and received the rotated-epoch marker"
+        return (f"fresh reader matched the exact {head[0]}-item old head and received the rotated-epoch marker; "
+                f"sampled peak RSS {peak_rss} KiB and encrypted staging {peak_staged} bytes")

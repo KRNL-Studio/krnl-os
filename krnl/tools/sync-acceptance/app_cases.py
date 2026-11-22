@@ -180,14 +180,15 @@ def editors_and_imports(run):
             doc = first["docId"]
             require(a.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
                     "the pinned authority did not commit B's import")
-            require(b.rpc("action", "knowledge:importDocument", args, op_id=op_id) == first,
-                    "the repeated native authority import changed its receipt")
-            require(a.rpc("action", "knowledge:importDocument", args)["docId"] == doc,
-                    "the same native source name created a second page")
+            retry = b.rpc("action", "knowledge:importDocument", args, op_id=op_id)
+            require(first.get("changed") is True and retry == {**first, "changed": False},
+                    f"the repeated native import changed its page or revision: {first!r} -> {retry!r}")
+            require(a.rpc("action", "knowledge:importDocument", args) == retry,
+                    "the same native source name created a second page or changed the revision")
             api_barrier(harness, project, "replica import")
             require(b.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
                     "native B did not project its imported page")
-        return "the native signed command returned one page through replica retries and a direct source retry"
+        return "native signed retries returned the same page, revision and editor base with changed=false"
 
     run.check("independent editor updates and local draft rebase", independent_edits)
     run.check("independent cells through ordinary row RPCs", cells)
