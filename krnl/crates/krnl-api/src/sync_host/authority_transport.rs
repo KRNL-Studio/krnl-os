@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use iroh::{EndpointAddr, EndpointId};
@@ -48,16 +49,33 @@ pub(super) enum Command {
     GithubImport { args: Value },
     GithubLink { args: Value },
     ReleaseProject { operation: super::release_feeds::Operation, args: Value },
+    ReleaseLink { args: Value, unlink: bool },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
+    write_bytes(channel, &serde_json::to_vec(value)?).await
+}
+
+async fn write_bytes(channel: &mut AdmissionChannel, bytes: &[u8]) -> Result<()> {
     ensure!((1..=LIMIT).contains(&bytes.len()), "authority message exceeds its size limit");
     channel.write(serde_json::to_vec(&Header { protocol: PROTOCOL.into(), bytes: bytes.len() })?).await?;
     for part in bytes.chunks(PART) {
         channel.write(part.to_vec()).await?;
     }
     Ok(())
+}
+
+async fn retry_busy<T, F: Future<Output = Result<T>>>(mut admit: impl FnMut() -> F) -> Result<T> {
+    for delay in [25, 50, 100, 200, 400, 800] {
+        let result = admit().await;
+        // The admission dialler emits this exact error before opening a connection. Once a
+        // command could have reached the authority, only its caller may choose to replay it.
+        if !matches!(&result, Err(error) if error.to_string() == "v2 round capacity exceeded") {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    admit().await
 }
 
 async fn read<T: serde::de::DeserializeOwned>(channel: &mut AdmissionChannel) -> Result<T> {
@@ -126,6 +144,7 @@ impl SyncHost {
             Command::ReleaseProject { operation, args } => {
                 self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
             }
+            Command::ReleaseLink { args, unlink } => self.release_link_on_authority(peer, request.epoch, args, unlink),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
@@ -208,25 +227,60 @@ impl SyncHost {
                 .await
                 .map_err(|e| AppError::Internal(e.into()));
         }
-        let node = self.node.lock().await;
-        let node = node.as_ref().ok_or_else(authority_unavailable)?;
-        let address = self
-            .command_peers
-            .lock()
-            .unwrap()
-            .get(&authority_endpoint)
-            .cloned()
-            .unwrap_or_else(|| EndpointAddr::new(authority_endpoint));
-        node.admit(address, AdmissionKind::Pair, move |channel| {
-            Box::pin(async move {
-                write(channel, &envelope).await?;
-                read(channel).await
-            })
+        let message = Arc::new(serde_json::to_vec(&envelope)?);
+        retry_busy(|| {
+            let message = message.clone();
+            async move {
+                let node = self.node.lock().await;
+                let node = node.as_ref().ok_or_else(authority_unavailable)?;
+                let address = self
+                    .command_peers
+                    .lock()
+                    .unwrap()
+                    .get(&authority_endpoint)
+                    .cloned()
+                    .unwrap_or_else(|| EndpointAddr::new(authority_endpoint));
+                node.admit(address, AdmissionKind::Pair, move |channel| {
+                    Box::pin(async move {
+                        write_bytes(channel, &message).await?;
+                        read(channel).await
+                    })
+                })
+                .await
+            }
         })
         .await
         .map_err(|e| {
             tracing::warn!("authority command failed: {e:#}");
             authority_unavailable()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn authority_retries_a_busy_dial_and_leaves_a_lost_reply_to_its_caller() {
+        let mut attempts = 0;
+        let answer = retry_busy(|| {
+            attempts += 1;
+            ready(if attempts < 3 { Err(anyhow::anyhow!("v2 round capacity exceeded")) } else { Ok("receipt") })
+        })
+        .await
+        .unwrap();
+        assert_eq!((attempts, answer), (3, "receipt"));
+
+        let mut attempts = 0;
+        let lost = retry_busy(|| {
+            attempts += 1;
+            ready(Err::<(), _>(anyhow::anyhow!("v2 admission did not finish: connection lost")))
+        })
+        .await;
+        assert!(lost.is_err());
+        assert_eq!(attempts, 1);
     }
 }
