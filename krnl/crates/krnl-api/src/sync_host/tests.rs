@@ -1,6 +1,7 @@
 mod cross_audience;
 mod github_import;
 mod github_webhook;
+mod mentions;
 mod queue;
 mod release_feeds;
 mod runner_move;
