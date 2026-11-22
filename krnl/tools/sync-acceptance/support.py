@@ -264,10 +264,16 @@ class Run:
             tempfile.tempdir = original
 
     @contextmanager
-    def native(self, *, rollout=True):
-        launcher = self.root / ("opted-in-core" if rollout else "rollout-off-core")
+    def native(self, *, rollout=True, trace_path=False, force_relay=False, prepare=None):
+        name = "opted-in-core" if rollout else "rollout-off-core"
+        if force_relay:
+            name += "-forced-relay"
+        launcher = self.root / name
+        trace = "error,krnl_api::sync_control=debug"
+        if trace_path:
+            trace += ",krnl_sync::net::framing=debug"
         launcher.write_text(
-            f'#!/bin/sh\nRUST_LOG=error,krnl_api::sync_control=debug KRNL_SYNC_ROLLOUT={int(rollout)} '
+            f'#!/bin/sh\nRUST_LOG={trace} KRNL_SYNC_ROLLOUT={int(rollout)} KRNL_SYNC_RELAY_ONLY={int(force_relay)} '
             f'exec {shlex.quote(str(self.args.core))} "$@"\n',
             encoding="utf-8",
         )
@@ -276,6 +282,8 @@ class Run:
 
         def flags(core):
             if core.name not in roots:
+                if prepare:
+                    prepare(core)
                 roots[core.name] = secrets.token_hex(32)
             return "--sync-loopback", "--device-root-hex", roots[core.name]
 

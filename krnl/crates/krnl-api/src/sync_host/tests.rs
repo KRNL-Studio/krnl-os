@@ -7,6 +7,7 @@ mod mentions;
 mod number_settlement;
 mod queue;
 mod release_feeds;
+mod removal;
 mod runner_move;
 
 use super::*;
@@ -632,14 +633,13 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
         (&f.b, "members:leave", json!({"workspaceId":f.workspace})),
         (&f.a, "folders:setAccess", json!({"folderId":folder,"members":[member]})),
     ] {
-        let results = dispatch_rpc(
-            app.clone(),
-            app.identity.clone(),
-            json!({"calls":[{
-                "kind":"mutation", "path":path, "args":args,
-            }]}),
-        )
-        .await;
+        let body = json!({"calls":[{"kind":"mutation", "path":path, "args":args}]});
+        let results = if matches!(path, "members:remove" | ACCESS_PATH) {
+            // The normal mutation still refuses cutless changes even on the owner.
+            crate::rpc::handle_as(app.clone(), app.identity.clone(), body).await
+        } else {
+            dispatch_rpc(app.clone(), app.identity.clone(), body).await
+        };
         assert_eq!(results["results"][0]["errorData"]["code"], "unavailable", "{path}: {results}");
         if path == "members:remove" {
             assert_eq!(

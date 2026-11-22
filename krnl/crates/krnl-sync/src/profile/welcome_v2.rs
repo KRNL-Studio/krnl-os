@@ -23,15 +23,16 @@ use crate::invite::InviteLink;
 use crate::scope::v2_export_operation;
 use crate::store::SyncDb;
 
+mod import_people;
+pub(super) use import_people::has_pinned_member;
+
 /// The shared welcome carries the workspace descriptor, bound public user profiles and native owner projection.
 pub fn common_baseline_row(
     read: &Read<'_>,
     row: TypedRowId,
     origin: BaselineOriginV2,
 ) -> Result<Option<BaselineRowV2>> {
-    if !(matches!(row.table(), Table::Workspaces | Table::Users)
-        || row.table() == Table::Members && origin == BaselineOriginV2::Legacy)
-    {
+    if !matches!(row.table(), Table::Workspaces | Table::Users | Table::Members) {
         return Ok(None);
     }
     let Some(mut row) = read.baseline_row_v2(row, origin, |_| true)? else { return Ok(None) };
@@ -45,6 +46,8 @@ fn common_field(table: Table, op: &Operation) -> bool {
             Change::Set { field: Field::Column(field), value } => match field.as_str() {
                 "_creationTime" => value.as_f64().is_some_and(|time| time >= 0.0),
                 "workspaceId" | "userId" | "kind" | "role" | "name" => value.is_string(),
+                "archivedAt" => value.as_f64().is_some_and(|time| time >= 0.0),
+                "removed" => value.is_boolean(),
                 _ => false,
             },
             _ => false,
@@ -80,7 +83,14 @@ pub(super) fn validate_common_baseline(
     for row in &page.rows {
         let common = match row.row.table() {
             Table::Workspaces => row.row == pin.workspace_row,
-            Table::Users => state.controls.bindings.values().any(|bound| bound == row.row.id()),
+            Table::Users => {
+                import_people::is_historical(pin, row)
+                    || state.controls.bindings.values().any(|bound| bound == row.row.id())
+            }
+            Table::Members if import_people::is_historical(pin, row) => {
+                import_people::validate_member(read, pin, page, row)?;
+                true
+            }
             Table::Members => {
                 ensure!(!saw_member, "common baseline repeats the native owner projection");
                 saw_member = true;

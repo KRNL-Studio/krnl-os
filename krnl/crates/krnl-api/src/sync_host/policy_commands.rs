@@ -56,6 +56,32 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let _membership = self.membership.lock().unwrap();
         self.finish_member_change(&app)?;
+        if matches!(intent, PolicyIntent::ProjectAccess) {
+            let is_local = self
+                .sync
+                .with_active_policy(|state| {
+                    let (pin, _) = authority(state)?;
+                    let local = self.profile.device.id();
+                    Ok(pin.device == local.0 .0
+                        && pin.epoch == epoch
+                        && state.device_by_endpoint(peer.as_bytes()).is_some_and(|peer| peer.card.device == local))
+                })
+                .map_err(crate::rpc::app_error)?;
+            if is_local {
+                let owner = &app.identity.token_identifier;
+                let found = app
+                    .store
+                    .read(|r| op.as_deref().map_or(Ok(false), |op| member_receipt(r, owner, op, ACCESS_PATH)))?;
+                let ctx = Ctx::new(&app, &app.identity);
+                if found {
+                    return Ok(Value::Null);
+                }
+                if self.reduce_project_grant(&ctx, args.clone())? {
+                    super::save_member_change(&app, super::MemberChange::default(), owner, ACCESS_PATH, op.as_deref())?;
+                    return Ok(Value::Null);
+                }
+            }
+        }
         self.sync
             .with_active_policy(|state| {
                 let (pin, workspace) = authority(state)?;

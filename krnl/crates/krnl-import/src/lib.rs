@@ -124,6 +124,10 @@ pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
     let device = u64::from_be_bytes(legacy_digest[..8].try_into().expect("8 bytes"));
     let origin = ImportOrigin { archive_sha256: digest, importer_plan: import_origin::IMPORTER_PLAN };
     store.write(|w| {
+        ensure!(
+            w.sync_capture_device_v2()?.is_none() && w.baseline_progress_v2()?.is_none(),
+            "this profile already uses device sync; import into a separate profile"
+        );
         let mut reader = BufReader::new(flate2::read::MultiGzDecoder::new(Hashing::new(opened)));
         let mut run = Run::new(w, token, email, device, now);
         for (n, line) in (&mut reader).lines().enumerate() {

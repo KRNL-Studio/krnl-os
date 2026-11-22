@@ -22,6 +22,9 @@ use crate::store::{
     V2_PEER_STAGING_BYTES, V2_ROUND_BYTES, V2_ROUND_ITEMS,
 };
 
+#[path = "removed.rs"]
+mod removed;
+
 const FORMAT: u8 = 2;
 const PART_BYTES: usize = V2_FRAME_BYTES - 128;
 const DONE_BYTES: usize = 6;
@@ -153,6 +156,11 @@ pub trait V2Host: Send + Sync + 'static {
     fn ready(&self) -> Result<()>;
     /// Resolve authenticated QUIC endpoints against current live signed membership.
     fn member(&self, endpoint: EndpointId) -> Result<DeviceId>;
+    /// Resolve a live endpoint or locate the exact effective removal of a former endpoint.
+    /// Unknown endpoints fail before the transport reads a request.
+    fn removed_peer(&self, endpoint: EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+        self.member(endpoint).map(|_| None)
+    }
     fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()>;
     fn blob_part(&self, _peer: DeviceId, _scope: &Scope, _manifest: Hash32, _offset: u64) -> Result<Vec<u8>> {
         bail!("v2 attachment byte reader is unavailable")
@@ -160,7 +168,8 @@ pub trait V2Host: Send + Sync + 'static {
     /// A durable, exact receipt for a complete item. Used when resuming after a lost ACK.
     fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool>;
     /// On success, a complete item (or an explicit refusal or inventory cursor) is durably
-    /// processed. For chunks the payload is in encrypted staging. This method must be idempotent.
+    /// processed. A single-frame payload arrives in the item. Multi-frame payloads are
+    /// in encrypted staging. This method must be idempotent.
     fn commit(&self, peer: DeviceId, target: &Target, item: &PageItem, staging: &SyncDb) -> Result<()>;
 }
 
@@ -367,14 +376,17 @@ impl Transport {
                 })
             }
             Target::Inventory { scope, after } => {
-                return Ok(self.db.v2_inventory(scope, *after, 1)?.pop().map(|row| PageItem::Inventory {
+                let item = self.db.v2_inventory(scope, *after, 1)?.pop().map(|row| PageItem::Inventory {
                     position: row.position,
                     stream: row.stream,
                     sequence: row.head.sequence,
                     head: row.head.hash,
-                }));
+                });
+                self.authorize(remote, Direction::Send, target)?;
+                return Ok(item);
             }
         };
+        self.authorize(remote, Direction::Send, target)?;
         Ok(chunk.map(|chunk| {
             if chunk.total > MAX_LOGICAL_ITEM {
                 PageItem::Oversized { position: chunk.position, hash: chunk.hash, total: chunk.total }
@@ -404,6 +416,12 @@ impl Transport {
                 self.discard_stage(&mut stages, peer)?;
             }
             return Ok(());
+        }
+        if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
+            // A complete frame has no prefix to recover. Its durable receipt belongs
+            // to the host commit, and a lost ACK can replay the complete frame.
+            self.discard_stage(&mut stages, peer)?;
+            return self.host.commit(peer, target, item, &self.db);
         }
         if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
             ensure!(chunk.offset == 0, "v2 transfer has no staged prefix");
@@ -490,12 +508,15 @@ impl Transport {
         // Leave time for End/Done and the close after the last acknowledged item.
         let yield_at = Instant::now() + ROUND * 3 / 4;
         let remote = conn.remote_id();
-        self.blocking(Some(lease), move |t| {
-            t.host.ready()?;
-            t.host.member(remote)?;
-            Ok(())
-        })
-        .await?;
+        let removal = self
+            .blocking(Some(lease), move |t| {
+                t.host.ready()?;
+                t.host.removed_peer(remote)
+            })
+            .await?;
+        if let Some(removal) = removal {
+            return self.serve_removal(conn, lease, removal).await;
+        }
         let (send, recv) = conn.accept_bi().await?;
         let mut channel = Channel::new(send, recv);
         let Packet::Open { request, staged } = channel.read().await? else { bail!("expected v2 page request") };
@@ -552,6 +573,14 @@ impl Transport {
         match timeout_at(deadline, self.pull_page(conn, lease, request, &mut checkpoint)).await {
             Ok(result) => result,
             Err(elapsed) => {
+                if let Some(progress) = checkpoint {
+                    tracing::debug!(
+                        path = selected_path(conn),
+                        committed = progress.committed,
+                        more = progress.more,
+                        "bounded v2 sync pull"
+                    );
+                }
                 conn.close(NOT_TAKEN.into(), b"page deadline");
                 // Our receipts and fragments are durable. If the last ACK was lost,
                 // the sender can replay from its earlier cursor against those receipts.
@@ -597,12 +626,14 @@ impl Transport {
                             && (!end.more || committed > 0),
                         "invalid or empty v2 continuation"
                     );
+                    let path = selected_path(conn);
                     channel.write(Packet::Done).await?;
                     channel.send.finish()?;
                     match conn.closed().await {
                         iroh::endpoint::ConnectionError::ApplicationClosed(close)
                             if close.error_code == TAKEN.into() =>
                         {
+                            tracing::debug!(path, committed, more = end.more, "completed v2 sync pull");
                             return Ok(end);
                         }
                         other => bail!("v2 round did not finish: {other}"),
@@ -612,6 +643,18 @@ impl Transport {
             }
         }
     }
+}
+
+fn selected_path(conn: &Connection) -> &'static str {
+    conn.paths().iter().find(|path| path.is_selected()).map_or("unknown", |path| {
+        if path.is_relay() {
+            "relay"
+        } else if path.is_ip() {
+            "direct"
+        } else {
+            "other"
+        }
+    })
 }
 
 const STAGES: &str = "transport-stage-index/2";

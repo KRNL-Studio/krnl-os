@@ -39,7 +39,7 @@ use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
 pub mod welcome_v2;
-pub use v2::{ProfilePolicy, PullProgress, V2Profile};
+pub use v2::{ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
     pub store: Store,
@@ -1044,8 +1044,12 @@ impl Profile {
 }
 
 mod v2 {
+    pub(super) mod removal;
+    pub use removal::RemovalTarget;
+
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
+    mod import_attachments;
 
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -1056,8 +1060,9 @@ mod v2 {
     use krnl_core::Table;
     use krnl_identity::log::replay_at;
     use krnl_identity::{Control, ControlFeature, ControlPlace, ControlRecord, ScopeRight};
+    use krnl_store::import_provenance::{require_matching_origin, source_seed_origin, workspace_origin};
     use krnl_store::sync_rebuild::{BatchEligibilityV2, SyncRowStateV2};
-    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselinePageV2, BaselineTargetV2};
     use krnl_store::{CapturedV2Mutation, Doc, Read, Scopes};
     use sha2::{Digest, Sha256};
 
@@ -1086,6 +1091,7 @@ mod v2 {
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
+    const EMPTY_PAGES_PER_PULL: usize = 32;
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
     /// Attachments and optional data need separately verified scope evidence.
@@ -1188,6 +1194,7 @@ mod v2 {
                 }
                 let profile = weak.upgrade().context("v2 profile was closed")?;
                 let db = &profile.db;
+                ensure!(!db.has_pending_v2_removal()?, "signed removal is awaiting publication");
                 let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
                     (postcard::from_bytes(&bytes)?, Vec::new())
                 } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
@@ -1241,6 +1248,7 @@ mod v2 {
         }
 
         pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
+            self.resume_removal()?;
             let log = self.profile.opened()?;
             Ok((replay_opened(&self.workspace()?, &log)?, log))
         }
@@ -1301,6 +1309,7 @@ mod v2 {
             self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
             self.boundary(Boundary::BeforeSource)?;
             let installed = self.profile.store.write(|tx| {
+                require_matching_origin(workspace_origin(tx, pin.workspace_row.id())?.as_ref(), pin.origin.as_ref())?;
                 WelcomeOnboarding::begin_pinned_baseline(
                     tx,
                     &pin,
@@ -1346,6 +1355,7 @@ mod v2 {
         fn stage_scoped_baseline(&self, tx: &krnl_store::Write<'_>, state: &State, pin: &WelcomeV2) -> Result<()> {
             let mut view = View::new(tx, state, self.policy.as_ref())?;
             view.protect_references = true;
+            view.source_seed = true;
             let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
             let mut references = BTreeMap::<Scope, Vec<ReferencePlan>>::new();
             let mut rows = Vec::new();
@@ -1363,7 +1373,7 @@ mod v2 {
                 rows.push(row);
             }
             for row in rows {
-                let origin = if pin.origin.is_some() { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
+                let origin = source_seed_origin(tx, &row, pin.origin.as_ref())?;
                 let mut seed =
                     tx.baseline_row_v2(row.clone(), origin, |_| true)?.context("missing scoped baseline row")?;
                 seed.operations =
@@ -1546,7 +1556,8 @@ mod v2 {
             let _gate = self.profile.busy.lock().unwrap();
             let (state, log) = self.graph()?;
             let local = self.profile.device.id();
-            let signed = SignedBlobManifest::sign(
+            let signed = self.sign_source_blob(
+                &state,
                 BlobManifest {
                     format: FORMAT,
                     workspace: state.workspace,
@@ -1558,14 +1569,15 @@ mod v2 {
                     signer: local,
                     frontier: state.heads.clone(),
                 },
-                &self.profile.device,
             )?;
             self.authorize_blob(&state, &log, local, local, &signed)?;
             if let Some(existing) =
                 self.db().v2_blob_for_claim(&signed.body.scope, &signed.body.storage, &signed.body.claim)?
             {
                 ensure!(
-                    existing.body.size == signed.body.size && existing.body.sha256 == signed.body.sha256,
+                    existing.body.size == signed.body.size
+                        && existing.body.sha256 == signed.body.sha256
+                        && existing.import_origin() == signed.import_origin(),
                     "attachment bytes changed within one signed scope epoch"
                 );
                 return existing.id();
@@ -1643,6 +1655,7 @@ mod v2 {
         /// receive. Pause shared app publication if the new graph requires upgrade or cut proofs.
         pub fn retain_controls(&self, entries: &[SignedEntry]) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.resume_removal()?;
             let workspace = self.workspace()?;
             for signed in entries {
                 self.keep_control(workspace, signed)?;
@@ -1766,8 +1779,10 @@ mod v2 {
             PageRequest { targets: vec![Target::History(CONTROL)], start_at: 0 }
         }
 
-        /// Pull at most one control and one payload round. Controls always take the first
-        /// round, and a completed sweep that made progress schedules a fresh inventory pass.
+        /// Pull controls before payloads. Empty payload pages share a deadline and a
+        /// page limit, so a quiescent peer can finish an empty sweep in one call.
+        /// The first page with data ends this call and a productive sweep is followed
+        /// by a fresh inventory pass.
         /// The host serializes calls per peer and schedules the next call when `more` is true.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
             let control = node.pull(address.clone(), Self::control_request()).await?;
@@ -1776,7 +1791,7 @@ mod v2 {
             }
             let local = self.clone();
             let endpoint = address.id;
-            let (key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
+            let (peer, key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
                 let peer = local.member(endpoint)?;
                 let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
                 let mut checkpoint = local
@@ -1788,28 +1803,49 @@ mod v2 {
                 let _gate = local.profile.busy.lock().unwrap();
                 let resume_local = local.reconcile_work()?;
                 local.plan_pull(peer, &mut checkpoint)?;
-                Ok::<_, anyhow::Error>((key, checkpoint, resume_local))
+                Ok::<_, anyhow::Error>((peer, key, checkpoint, resume_local))
             })
             .await??;
-            if checkpoint.scope.is_none() {
-                self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
-            }
-            self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            let committed = if let Some(request) = checkpoint.request.clone() {
-                let end = node.pull(address, request).await?;
+            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
+            for empty_pages in 0..EMPTY_PAGES_PER_PULL {
+                if checkpoint.scope.is_none() {
+                    break;
+                }
+                let Some(request) = checkpoint.request.clone() else {
+                    // Planning itself reached its bound before finding an eligible route.
+                    break;
+                };
+                let end = match node.pull_until(address.clone(), request, deadline).await {
+                    Ok(end) => end,
+                    Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
+                    Err(error) => return Err(error),
+                };
                 checkpoint.progressed |= end.committed != 0;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
                 } else {
                     checkpoint.request = None;
                 }
-                end.committed
-            } else {
-                0
-            };
+                if end.committed != 0 || end.more {
+                    self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
+                    return Ok(PullProgress { committed: end.committed, more: true });
+                }
+                // Empty pages can be scanned again after interruption. Receipts,
+                // history cursors and partial fragments persist independently.
+                let local = self.clone();
+                checkpoint = tokio::task::spawn_blocking(move || {
+                    let _gate = local.profile.busy.lock().unwrap();
+                    local.plan_pull(peer, &mut checkpoint)?;
+                    Ok::<_, anyhow::Error>(checkpoint)
+                })
+                .await??;
+            }
+            if checkpoint.scope.is_none() {
+                self.db().kv_delete(&key)?;
+                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
+            }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            Ok(PullProgress { committed, more: true })
+            Ok(PullProgress { committed: 0, more: true })
         }
 
         pub(super) fn plan_pull(&self, peer: DeviceId, checkpoint: &mut PullCheckpoint) -> Result<()> {
@@ -2019,6 +2055,9 @@ mod v2 {
     }
 
     fn staged_bytes(db: &SyncDb, peer: DeviceId, chunk: &crate::store::V2Chunk) -> Result<Vec<u8>> {
+        if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
+            return Ok(chunk.bytes.clone());
+        }
         let mut bytes = Vec::with_capacity(chunk.total);
         while bytes.len() < chunk.total {
             let part = db.v2_staged_chunk(peer, chunk.hash, bytes.len())?.context("missing durable fragment")?;
@@ -2751,6 +2790,7 @@ mod v2 {
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
         legacy_at: Option<i64>,
         protect_references: bool,
+        source_seed: bool,
         resolved_references: ResolvedReferences,
         blob_db: Option<&'a SyncDb>,
     }
@@ -2767,6 +2807,7 @@ mod v2 {
                 overlay: BTreeMap::new(),
                 legacy_at: None,
                 protect_references: false,
+                source_seed: false,
                 resolved_references: BTreeMap::new(),
                 blob_db: None,
             })
@@ -2903,14 +2944,16 @@ mod v2 {
             }
             if id.table() == Table::Members {
                 let doc = self.read.get(Table::Members, id.id())?;
+                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
                 return Ok(doc
                     .filter(|doc| {
                         doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
-                            && doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
-                                self.state.devices.keys().any(|device| {
-                                    self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
-                                })
-                            })
+                            && (historical
+                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
+                                    self.state.devices.keys().any(|device| {
+                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
+                                    })
+                                }))
                     })
                     .map_or(RowState::Missing, RowState::Live));
             }
@@ -2979,6 +3022,9 @@ mod v2 {
         }
 
         fn attachment_scope_for(&self, id: &TypedRowId, claim: &TypedRowId, scope: &Scope) -> Result<Option<Scope>> {
+            if let Some(source) = self.source_attachment_scope(id, claim, scope)? {
+                return Ok(Some(source));
+            }
             if let Some(db) = self.blob_db {
                 if let Some(signed) = db.v2_blob_for_claim(scope, id, claim)? {
                     return Ok(Some(signed.body.scope));
@@ -3053,6 +3099,10 @@ mod v2 {
             let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
             ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
             Ok(device.card.device)
+        }
+
+        fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+            self.removal_for_endpoint(endpoint)
         }
 
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
@@ -3162,6 +3212,10 @@ mod v2 {
 
 #[cfg(test)]
 mod v2_tests {
+    mod removal_tests {
+        include!("profile/v2/removal/tests.rs");
+    }
+
     use std::future::Future;
     use std::path::PathBuf;
     use std::pin::Pin;
@@ -3303,6 +3357,19 @@ mod v2_tests {
                         Table::Projects,
                         w.insert(Table::Projects, doc(json!({"workspaceId":workspace.id(),"name":"Sync"})))?,
                     )?;
+                    if let Some(origin) = &import {
+                        krnl_store::import_provenance::record_archive(w, workspace.id(), origin)?;
+                        for row in [&workspace, &project] {
+                            krnl_store::import_provenance::record_row(
+                                w,
+                                workspace.id(),
+                                row.table().name(),
+                                row.id(),
+                                false,
+                                None,
+                            )?;
+                        }
+                    }
                     Ok((workspace, a_user, b_user, project))
                 })
                 .unwrap();
@@ -4668,6 +4735,28 @@ mod v2_tests {
     }
 
     #[tokio::test]
+    async fn v2_profile_an_empty_sweep_stays_quiescent_when_both_devices_poll() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        catch_up(&a, &b, &f.a).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        let idle = PullProgress { committed: 0, more: false };
+        for _ in 0..2 {
+            assert_eq!(f.b.pull_next(&b, a.addr()).await.unwrap(), idle);
+            assert_eq!(f.a.pull_next(&a, b.addr()).await.unwrap(), idle);
+        }
+        let issue = f.issue(&f.a_profile, "written after the empty sweeps");
+        f.a.seal_outbox().unwrap();
+        assert!(catch_up(&b, &a, &f.b).await.unwrap() > 0);
+        assert!(f.b_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap().is_some());
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn v2_profile_third_device_pulls_signed_history_from_relay_after_author_shutdown() {
         let f = Fixture::new(true);
         let c_disk = Disk::new();
@@ -4756,6 +4845,7 @@ mod v2_tests {
         struct StallAfterAck {
             profile: Arc<V2Profile>,
             send_checks: AtomicUsize,
+            stalled: tokio::sync::Notify,
             release: Mutex<mpsc::Receiver<()>>,
         }
 
@@ -4768,7 +4858,8 @@ mod v2_tests {
             }
             fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
                 if direction == Direction::Send && self.send_checks.fetch_add(1, Ordering::SeqCst) == 2 {
-                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(20))?;
+                    self.stalled.notify_one();
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(30))?;
                 }
                 self.profile.authorize(peer, direction, target)
             }
@@ -4792,19 +4883,29 @@ mod v2_tests {
         let server = Arc::new(StallAfterAck {
             profile: f.a.clone(),
             send_checks: AtomicUsize::new(0),
+            stalled: tokio::sync::Notify::new(),
             release: Mutex::new(wait),
         });
         let a = crate::net::V2Node::start(
             &f.a_profile.device,
             f.a_profile.db.clone(),
             Net::loopback(),
-            server,
+            server.clone(),
             admission.clone(),
         )
         .await
         .unwrap();
         let b = f.b.start(Net::loopback(), admission.clone()).await.unwrap();
-        let result = b.pull_until(a.addr(), request(), tokio::time::Instant::now() + Duration::from_secs(4)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let result = {
+            let pull = b.pull_until(a.addr(), request(), deadline);
+            tokio::pin!(pull);
+            tokio::select! {
+                early = &mut pull => panic!("pull finished before the second item stalled: {early:?}"),
+                _ = server.stalled.notified() => {}
+            }
+            pull.await
+        };
         release.send(()).unwrap();
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();

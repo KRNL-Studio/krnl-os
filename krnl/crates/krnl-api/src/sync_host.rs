@@ -28,6 +28,8 @@ use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
 mod membership_projection;
+mod removal;
+mod scope_reduction;
 
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
@@ -516,7 +518,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             (call["kind"].as_str(), call["path"].as_str()),
             (
                 Some("mutation"),
-                Some(RELEASE_PATH | RELEASE_DEVICE_PATH | knowledge_moves::MOVE_PATH | release_feeds::SET_PATH)
+                Some(
+                    removal::PATH
+                        | RELEASE_PATH
+                        | RELEASE_DEVICE_PATH
+                        | knowledge_moves::MOVE_PATH
+                        | release_feeds::SET_PATH
+                )
             ) | (
                 Some("action"),
                 Some(
@@ -578,6 +586,18 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             continue;
         }
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        if path == removal::PATH {
+            results[index] = match tokio::task::spawn_blocking(move || {
+                host.remove_shared_member(&caller, args, op.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
+                Ok(Err(error)) => error.to_result(),
+                Err(error) => AppError::Internal(error.into()).to_result(),
+            };
+            continue;
+        }
         let command = match path.as_str() {
             IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
             github_import::IMPORT_PATH => Some(authority_transport::Command::GithubImport { args: args.clone() }),
@@ -735,6 +755,8 @@ fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> 
             }
             if role.is_some() {
                 project_grants(w, state, workspace, id, *user)?;
+            } else {
+                crate::access::clear_grants(w, id)?;
             }
         }
         Ok(())
