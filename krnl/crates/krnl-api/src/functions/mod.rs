@@ -162,7 +162,7 @@ pub(crate) mod keys;
 mod link_preview;
 mod live_sessions;
 mod members;
-pub(crate) use members::{set_access as validate_member_access, set_role as validate_member_role};
+pub(crate) use members::{validate_member_access, validate_member_role};
 #[cfg(test)]
 mod messages_tests;
 mod move_knowledge;
