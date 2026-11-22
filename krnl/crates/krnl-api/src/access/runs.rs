@@ -8,10 +8,10 @@
 //! cannot be resolved (no device, no owner, a starter who is gone, more runs than can be read) is a
 //! party that reaches nothing (None).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use krnl_core::{AppResult, Table};
+pub use krnl_store::held_run;
 use krnl_store::{Doc, Index, IndexRange, Order, Read};
 use serde_json::Value;
 
@@ -61,30 +61,42 @@ pub fn foreign_run(run: &Doc, key: &Doc) -> bool {
     }
 }
 
-/// A run its device is held to: claimed and not let go of. TS: lib/access.ts:153
-pub fn held_run(run: &Doc) -> bool {
-    text(run, "status") != Some("queued")
-        && !truthy(run, "releasedAt")
-        && (truthy(run, "releaseHash") || truthy(run, "retained") || !truthy(run, "endedAt"))
+/// The key that still holds a run, including older records. TS: hub/convex/lib/access.ts releaseKeyOf.
+pub fn release_key_of(run: &Doc) -> Option<&str> {
+    text(run, "deviceKeyId").or_else(|| text(run, "heldOn"))
 }
 
-/// Every hold the signed-in owner can release. TS: hub/convex/lib/access.ts:158
+/// TS: hub/convex/lib/access.ts canReleaseDevice.
+pub fn can_release_device(r: &Read, me: &Doc, key: &Doc) -> AppResult<bool> {
+    if kind(me) != "human" || workspace(me) != workspace(key) {
+        return Ok(false);
+    }
+    if text(key, "createdBy") == Some(id(me)) {
+        return Ok(true);
+    }
+    if !super::is_admin(me) {
+        return Ok(false);
+    }
+    let owner = match text(key, "createdBy") {
+        Some(owner) => r.get(Table::Members, owner)?,
+        None => None,
+    };
+    Ok(owner.is_none_or(|owner| kind(&owner) != "human" || workspace(&owner) != workspace(key) || removed(&owner)))
+}
+
+/// Every hold the signed-in owner can release. TS: hub/convex/lib/access.ts deviceReleaseRuns.
 pub fn device_release_runs(r: &Read, key_id: &str, limit: usize) -> AppResult<Vec<Doc>> {
-    let marked = Index::get(Table::Runs, "by_heldOn")?.eq("heldOn", key_id);
-    let mut rows = take(r.walk(&marked, Order::Asc, None)?, limit, held_run);
-    for status in ["running", "cancelled"] {
-        let range =
-            Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
-        rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, held_run));
+    let claimed = Index::get(Table::Runs, "by_deviceKeyId_and_outstandingHold")?
+        .eq("deviceKeyId", key_id)
+        .eq("outstandingHold", true);
+    let mut rows = take(r.walk(&claimed, Order::Asc, None)?, limit, |_| true);
+    if rows.len() < limit {
+        let legacy = Index::get(Table::Runs, "by_heldOn_and_outstandingHold_and_deviceKeyId")?
+            .eq("heldOn", key_id)
+            .eq("outstandingHold", true)
+            .eq("deviceKeyId", Value::Null);
+        rows.extend(take(r.walk(&legacy, Order::Asc, None)?, limit - rows.len(), |_| true));
     }
-    for status in ["done", "failed"] {
-        let range =
-            Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
-        rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, |run| truthy(run, "retained") && held_run(run)));
-    }
-    let mut seen = HashSet::new();
-    rows.retain(|row| seen.insert(id(row).to_owned()));
-    rows.truncate(limit);
     Ok(rows)
 }
 

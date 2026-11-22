@@ -17,6 +17,11 @@ const quoteLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
 export function fieldExpr(path: string): string {
   if (path === '_id') return 'id';
   if (path === '_creationTime') return 'creation_time';
+  // Keep the generated run-index key in step with shared/runHolds.ts, including old rows.
+  if (path === 'outstandingHold') {
+    const absentOrZero = (name: string) => `coalesce(doc->'${name}', '0'::jsonb) in ('null'::jsonb, '0'::jsonb)`;
+    return `(case when coalesce(doc->>'status', '') <> 'queued' and ${absentOrZero('releasedAt')} and (coalesce(doc->>'releaseHash', '') <> '' or coalesce(doc->'retained' = 'true'::jsonb, false) or ${absentOrZero('endedAt')}) then 'true'::jsonb else 'false'::jsonb end)`;
+  }
   return 'doc' + path.split('.').map((p) => `->${quoteLit(p)}`).join('');
 }
 

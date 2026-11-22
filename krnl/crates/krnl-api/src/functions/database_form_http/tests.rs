@@ -570,6 +570,38 @@ async fn a_question_named_after_the_proof_field_is_saved_separately() {
     assert_eq!(values, [json!("Without proof"), json!("With proof")]);
 }
 
+// TS: hub/convex/databaseForms.test.ts:912. A page opened before names were encoded.
+#[tokio::test]
+async fn a_legacy_form_preserves_an_answer_or_asks_the_person_to_reenter_it() {
+    let mut f = fixture("form-http-legacy-collision");
+    let database = f.ui("databases:get", json!({}));
+    let mut properties = database["database"]["properties"].as_array().unwrap().clone();
+    properties.push(json!({"id":TURNSTILE_FIELD,"name":"Notes","type":"text"}));
+    f.ui("databases:properties", json!({"properties":properties}));
+    let forms = f.ui("databaseForms:list", json!({}));
+    let mut fields = forms[0]["fields"].as_array().unwrap().clone();
+    fields.push(json!({"propertyId":TURNSTILE_FIELD,"label":"Notes","required":false,"help":""}));
+    f.ui(
+        "databaseForms:save",
+        json!({"formId":f.form,"name":"Contact us","fields":fields,"defaults":{},"thankYou":"Thanks"}),
+    );
+    let path = format!("/api/forms/{}", f.token);
+    let kind = "application/x-www-form-urlencoded";
+    let body = "title=Legacy&email=ok%40example.com&cf-turnstile-response=Kept+answer";
+    assert_eq!(f.request("POST", &path, kind, Body::from(body), "192.0.2.1", &[]).await.0, 200);
+    assert_eq!(f.rows()[0]["values"][TURNSTILE_FIELD], "Kept answer");
+
+    f.configure("site", "secret", Arc::new(|_, _| panic!("the old submission must be rejected before checking proof")));
+    let body = Body::from(format!("{body}&cf-turnstile-response=proof-1"));
+    let (status, _, html) = f.request("POST", &path, kind, body, "192.0.2.2", &[]).await;
+    assert_eq!(status, 400);
+    assert!(html.contains("Re-enter the marked answer"));
+    assert!(html.contains("value=\"Legacy\""));
+    assert!(html.contains("name=\"answer.cf-turnstile-response\""));
+    assert!(!html.contains("proof-1"));
+    assert_eq!(f.rows().len(), 1);
+}
+
 // TS: hub/convex/databaseForms.test.ts:55
 #[tokio::test]
 async fn legacy_names_and_versioned_encoding_accept_submissions_at_the_old_byte_limit() {

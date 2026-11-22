@@ -260,9 +260,11 @@ def files_and_secrets(run):
 
     run.check("standalone encrypted upload control", lambda: upload_and_range(shared=False))
     run.check("enrolled upload after restart, digest and range", lambda: upload_and_range(shared=True))
-    run.check("form publication locality and decoded records", publication)
+    run.check("form publication locality, admitted rows and exports", publication)
     run.record("peer blob resume and offline attach versus detach/sweep", "blocked",
                "H2 hosted attachment policy and byte-store callbacks are unwired")
+    run.record("raw signed payload secret inspection", "blocked",
+               "H3 exposes no authorized decrypted-envelope inspection control")
     run.record("configured product credential export", "blocked",
                "H2 has no hosted integration forwarding and configured outbound stand-in for these cores")
 

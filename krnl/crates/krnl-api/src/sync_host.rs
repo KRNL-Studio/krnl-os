@@ -87,6 +87,7 @@ pub struct SyncHost {
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
     membership: Mutex<()>,
+    sealing: Mutex<()>,
 }
 
 impl SyncHost {
@@ -110,6 +111,7 @@ impl SyncHost {
             policy,
             node: Default::default(),
             membership: Default::default(),
+            sealing: Default::default(),
         });
         *slot = Arc::downgrade(&host);
         Ok(host)
@@ -174,6 +176,10 @@ impl SyncHost {
     /// Seal one complete application transaction. Repeat until it returns None, using the
     /// shell's usual scheduler budget. A transient failure leaves a durable scan checkpoint.
     pub fn seal_next(&self) -> Result<Option<usize>> {
+        let _sealing = self.sealing.lock().unwrap();
+        if self.publish_local_attachments()? {
+            return Ok(Some(0));
+        }
         self.sync.seal_outbox()
     }
 
@@ -494,6 +500,16 @@ fn signed_state(profile: &Profile, workspace: &TypedRowId) -> Result<State> {
 }
 
 fn doc_scope(read: &Read, state: &State, workspace: &TypedRowId, location: &crate::access::Place) -> AppResult<Scope> {
+    feature_scope(read, state, workspace, location, Feature::Docs)
+}
+
+fn feature_scope(
+    read: &Read,
+    state: &State,
+    workspace: &TypedRowId,
+    location: &crate::access::Place,
+    feature: Feature,
+) -> AppResult<Scope> {
     let controls = state.shared_controls().ok_or_else(authority_unavailable)?;
     let project = location.project_id.as_ref().map(|id| TypedRowId::new(Table::Projects, id.clone())).transpose()?;
     let mut place = project.map_or(Place::Workspace, Place::Project);
@@ -525,7 +541,7 @@ fn doc_scope(read: &Read, state: &State, workspace: &TypedRowId, location: &crat
     if let Some(restricted) = restricted {
         place = restricted;
     }
-    let mut scope = Scope { workspace: workspace.clone(), place, feature: Feature::Docs, epoch: 1 };
+    let mut scope = Scope { workspace: workspace.clone(), place, feature, epoch: 1 };
     scope.epoch = controls.policies.get(&v2_address(&scope)).ok_or_else(authority_unavailable)?.epoch;
     Ok(scope)
 }
@@ -854,6 +870,31 @@ impl ProfilePolicy for Policy {
         computed_cell(read, candidate, key)
     }
 
+    fn attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Option<Scope> {
+        self.local_attachment_scope(read, storage).ok().flatten()
+    }
+
+    fn read_blob_part(
+        &self,
+        read: &Read,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        crate::storage::read_sync_blob_part(read, blob.manifest().storage.id(), offset, size)
+    }
+
+    fn stage_blob_part(
+        &self,
+        store: &Store,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.stage_attachment(store, blob, Some((offset, bytes)))?;
+        Ok(())
+    }
+
     fn committed(&self, writes: Scopes) {
         if let Err(error) = self.publish(writes) {
             tracing::error!("sync projections remain pending: {error:#}");
@@ -1041,3 +1082,5 @@ fn drop_doc_links(w: &Write, id: &str) -> Result<()> {
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+
+mod blobs;

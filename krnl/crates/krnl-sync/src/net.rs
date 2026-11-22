@@ -37,7 +37,9 @@ use crate::seal::Batch;
 use crate::store::SyncDb;
 
 pub mod framing;
-use framing::{AdmissionKind, Continuation, Handler, PageRequest, RoundSlots, Transport, V2Admission, V2Host};
+use framing::{
+    AdmissionKind, Continuation, Handler, PageRequest, RoundKind, RoundSlots, Transport, V2Admission, V2Host,
+};
 
 pub const SYNC_ALPN: &[u8] = b"krnl/sync/1";
 pub const JOIN_ALPN: &[u8] = b"krnl/join/1";
@@ -390,24 +392,15 @@ impl V2Node {
             .alpns(vec![SYNC_V2_ALPN.to_vec(), JOIN_V2_ALPN.to_vec(), PAIR_V2_ALPN.to_vec()])
             .bind()
             .await?;
-        let local_endpoint = endpoint.id();
         let router = Router::builder(endpoint)
-            .accept(SYNC_V2_ALPN, Handler { local_endpoint, transport: transport.clone(), admission: None })
+            .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
             .accept(
                 JOIN_V2_ALPN,
-                Handler {
-                    local_endpoint,
-                    transport: transport.clone(),
-                    admission: Some((AdmissionKind::Join, admission.clone())),
-                },
+                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Join, admission.clone())) },
             )
             .accept(
                 PAIR_V2_ALPN,
-                Handler {
-                    local_endpoint,
-                    transport: transport.clone(),
-                    admission: Some((AdmissionKind::Pair, admission)),
-                },
+                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Pair, admission)) },
             )
             .spawn();
         Ok(Self { router, transport })
@@ -422,8 +415,17 @@ impl V2Node {
     }
 
     pub async fn pull(&self, peer: EndpointAddr, request: PageRequest) -> Result<Continuation> {
-        let lease = self.transport.slots.start(peer.id)?;
-        tokio::time::timeout(ROUND, async {
+        self.pull_until(peer, request, tokio::time::Instant::now() + ROUND).await
+    }
+
+    pub(crate) async fn pull_until(
+        &self,
+        peer: EndpointAddr,
+        request: PageRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Continuation> {
+        let lease = self.transport.slots.start(peer.id, RoundKind::Pull)?;
+        let conn = tokio::time::timeout_at(deadline, async {
             let remote = peer.id;
             self.transport
                 .blocking(Some(&lease), move |t| {
@@ -432,10 +434,10 @@ impl V2Node {
                     Ok(())
                 })
                 .await?;
-            let conn = self.endpoint().connect(peer, SYNC_V2_ALPN).await?;
-            self.transport.pull(&conn, &lease, request).await
+            Ok::<_, anyhow::Error>(self.endpoint().connect(peer, SYNC_V2_ALPN).await?)
         })
-        .await?
+        .await??;
+        self.transport.pull(&conn, &lease, request, deadline).await
     }
 
     pub async fn admit<T>(

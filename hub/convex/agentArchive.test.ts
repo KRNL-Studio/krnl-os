@@ -297,6 +297,18 @@ test('a run its runner has not let go of keeps the agent from archive and from m
   await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
 });
 
+test('queued runs with legacy release marks do not block archive', async () => {
+  const w = await world();
+  const requestedBy = await w.idOf('Rohit');
+  await w.t.run(async (ctx) => {
+    const run = { workspaceId: w.ws, agentId: w.host, requestedBy, prompt: 'Task',
+      status: 'queued' as const, releaseHash: 'old-mark', expiresAt: 3 };
+    for (let i = 0; i < 1001; i++) await ctx.db.insert('runs', run);
+  });
+  await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
+  await expect(w.owner.mutation(api.agents.archiveAgent, { memberId: w.host })).resolves.toBeNull();
+});
+
 test.each(['done', 'failed', 'cancelled'] as const)(
   'a %s run with a release secret from before runs were marked held still keeps the agent from archive and from moving',
   async (status) => {

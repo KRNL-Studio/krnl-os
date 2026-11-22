@@ -2,10 +2,14 @@
 """Exercise API writes through two enrolled loopback cores using the H1 process harness."""
 
 import argparse
+import hashlib
+import http.client
+import json
 from pathlib import Path
 import runpy
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 h1 = runpy.run_path(str(Path(__file__).with_name("sync-harness.py")))
 Harness = h1["Harness"]
@@ -118,8 +122,62 @@ def scenario(binary, scratch, timeout, knowledge):
             assert title(core, offline_b) == "B offline"
         print("PASS: both HTTP APIs stayed writable during partition and converged after heal")
 
+        attachment_crosses_after_restart(harness, transport, workspace, project, timeout)
+
         if knowledge:
             metadata_and_placement(harness, workspace, project)
+
+
+def raw_request(core, method, path, *, timeout, data=None, headers=None, status=200):
+    connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=timeout)
+    try:
+        connection.request(method, path, data, headers or {})
+        with connection.getresponse() as response:
+            assert response.status == status, (core.name, method, response.status, status)
+            return response.read()
+    finally:
+        connection.close()
+
+
+def attachment_crosses_after_restart(harness, transport, workspace, project, timeout):
+    a, b = harness.a, harness.b
+    page = a.rpc("mutation", "docs:create", {
+        "workspaceId": workspace, "projectId": project, "title": "Attachment transfer"
+    })
+    payload = bytes(range(256)) * 1051
+    started = a.request("POST", "/api/attachments/start", {
+        "docId": page, "name": "sync.bin", "contentType": "application/octet-stream",
+        "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()
+    }, timeout=timeout)
+    base = f'/api/attachments/{started["uploadId"]}'
+    upload_headers = {"x-atlas-upload-key": started["uploadKey"], "Authorization": f"Bearer {a._token}"}
+    chunk = started["chunkBytes"]
+    for index, offset in enumerate(range(0, len(payload), chunk)):
+        raw_request(a, "PUT", f"{base}/chunk/{index}", timeout=timeout,
+                    data=payload[offset:offset + chunk], headers=upload_headers)
+    attachment = json.loads(raw_request(a, "POST", f"{base}/finish", timeout=timeout,
+                                        headers=upload_headers))
+    storage = attachment["storageId"]
+    harness.flush()
+    assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == "Attachment transfer"
+
+    def fetch():
+        return transport.request(b, "fetchAttachment", timeout=timeout,
+                                 storage=storage, peer=transport.addresses[a.name])["complete"]
+
+    assert not fetch(), "a first part must stay staged"
+    transport.request(b, "stop", timeout=timeout)
+    harness.restart(b)
+    transport.addresses[b.name] = transport.request(b, "start", timeout=timeout)
+    assert fetch(), "the final part must resume from the durable offset"
+
+    files = b.rpc("query", "filesAccess:list", {"docId": page})
+    assert len(files) == 1 and files[0]["storageId"] == storage and files[0]["size"] == len(payload)
+    url = urlsplit(files[0]["url"])
+    path = url.path + ("?" + url.query if url.query else "")
+    assert raw_request(b, "GET", path, timeout=timeout) == payload
+    assert raw_request(b, "GET", path, timeout=timeout, headers={"Range": "bytes=31-103"}, status=206) == payload[31:104]
+    print("PASS: an ordinary uploaded attachment crossed two cores and resumed after restart")
 
 
 def metadata_and_placement(harness, workspace, project):

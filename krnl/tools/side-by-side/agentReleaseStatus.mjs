@@ -18,7 +18,7 @@ const perms = (issues, docs) => ({ chat: 'view', issues, docs, boards: 'none', a
 
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Release status' }), 'rsProject'),
-  m('projects:update', (s) => ({ projectId: s.rsProject, key: 'RSTAT' })),
+  m('projects:update', (s) => ({ projectId: s.rsProject, key: 'RSTAT' }), 'rsProjectKey'),
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Rel status' }), 'rsKey'),
   call((s) => ({ project: s.rsProject }), 'rsKey', BOT, 'rsStatus'),
   call(() => ({ project: 'Release status' })),
@@ -38,14 +38,15 @@ export default [
   feeds('release_feed_set', () => ({ project: 'Release status', repo: 'studio/arena', mode: 'all' })),
   feeds('release_feed_retry', () => ({ project: 'Release status', repo: 'x'.repeat(201) })),
   q('members:mentionable', (s) => ({ workspaceId: s.ws }), 'rsBot', (value) => value.find((x) => x.name === BOT).id),
+  // Keep each setup result so a matching refusal cannot leave both sides testing the old access.
   ...[['edit', 'view'], ['view', 'edit'], ['none', 'edit'], ['edit', 'none']].flatMap(([issues, docs]) => [
-    m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: perms(issues, docs) })),
+    m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: perms(issues, docs) }), `rsBotAccess:${issues}:${docs}`),
     call((s) => ({ project: s.rsProject })),
   ]),
-  m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: perms('edit', 'edit') })),
+  m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: perms('edit', 'edit') }), 'rsBotAccessRestored'),
   signIn('relpeer'),
   m('rooms:createCode', (s) => ({ workspaceId: s.ws, role: 'admin' }), 'rsInvite'),
-  by('relpeer', m('rooms:enter', (s) => ({ code: s.rsInvite.display }))),
+  by('relpeer', m('rooms:enter', (s) => ({ code: s.rsInvite.display }), 'rsPeerJoined')),
   by('relpeer', q('workspaces:get', (s) => ({ workspaceId: s.ws }), 'rsPeer', (value) => value.me)),
   by('relpeer', m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Rel peer' }), 'rsPeerKey')),
   // Kept, so each change must succeed on both sides before the status after it is compared.
@@ -56,8 +57,8 @@ export default [
   m('members:setAccess', (s) => ({ memberId: s.rsPeer._id, perms: { ...perms('none', 'none'), chat: 'none' } }), 'rsPeerNothing'),
   call((s) => ({ project: s.rsProject }), 'rsPeerKey', PEER),
   // A project the agent cannot see (agentApi.ts:453), then a revoked key.
-  m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: { ...perms('none', 'none'), chat: 'none' } })),
+  m('members:setAccess', (s) => ({ memberId: s.rsBot, perms: { ...perms('none', 'none'), chat: 'none' } }), 'rsBotNoAccess'),
   call((s) => ({ project: s.rsProject })),
-  m('keys:revoke', (s) => ({ keyId: s.rsKey.id })),
+  m('keys:revoke', (s) => ({ keyId: s.rsKey.id }), 'rsKeyRevoked'),
   call((s) => ({ project: s.rsProject })),
 ];

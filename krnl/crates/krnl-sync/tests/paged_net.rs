@@ -175,6 +175,23 @@ fn keep_control(db: &SyncDb, body: &[u8]) -> Hash32 {
 }
 
 #[tokio::test]
+async fn simultaneous_pulls_commit_in_both_directions() {
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let from_a = keep_control(&pair.a_store, b"authored by A");
+    let from_b = keep_control(&pair.b_store, b"authored by B");
+
+    let (received_a, received_b) =
+        tokio::join!(a.pull(b.addr(), control_request()), b.pull(a.addr(), control_request()));
+    assert_eq!(received_a.unwrap().committed, 1);
+    assert_eq!(received_b.unwrap().committed, 1);
+    assert!(pair.a_store.kv_get(&hex::encode(from_b.0)).unwrap().is_some());
+    assert!(pair.b_store.kv_get(&hex::encode(from_a.0)).unwrap().is_some());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn entries_only_progress_resumes_over_the_round_byte_and_item_caps() {
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
