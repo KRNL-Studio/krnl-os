@@ -90,6 +90,22 @@ describe('opening dev mode', () => {
     expect(storage.get('krnl.devmode')).toBe(SITE);
   });
 
+  it('keeps the member endpoint separate from the pinned overlay', () => {
+    g.location = { hash: '#krnl' };
+    startDevmode({ site: SITE, memberOrigin: 'https://home.example.test' });
+    expect(scripts[0]).toMatchObject({ src: OVERLAY_ORIGIN + OVERLAY_PATH, integrity: OVERLAY_INTEGRITY, crossOrigin: 'anonymous' });
+    expect(page()).toMatchObject({ site: SITE, base: 'https://home.example.test', member: true });
+  });
+
+  it('refuses invalid member origins without falling back to the hosted app', () => {
+    g.location = { hash: '#krnl' };
+    for (const memberOrigin of ['http://home.example.test', 'https://home.example.test/', 'https://user@home.example.test', 'null']) {
+      startDevmode({ site: SITE, memberOrigin });
+      expect(scripts).toHaveLength(0);
+      expect(page()).toBeUndefined();
+    }
+  });
+
   it('reads #krnl among other parts of the hash, and not inside a word', () => {
     for (const [hash, opens] of [['#a&krnl', true], ['#krnl&b', true], ['#krnl', true], ['#krnlx', false], ['#xkrnl', false], ['#krnl=1', false]] as const) {
       g.location = { hash };

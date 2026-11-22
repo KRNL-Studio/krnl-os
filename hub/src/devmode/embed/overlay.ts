@@ -86,18 +86,37 @@ function start(cfg: Config) {
   // ---------------------------------------------------------------- the frame, and calls through it
   let nextId = 1;
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: DevmodeError) => void }>();
-  const frameReady = new Promise<void>((resolve) => ui.frame.addEventListener('load', () => resolve(), { once: true }));
-  ui.frame.src = `${cfg.base}/api/devmode/frame?site=${encodeURIComponent(cfg.site)}`;
+  const frameUrl = `${cfg.base}/api/devmode/frame?site=${encodeURIComponent(cfg.site)}`;
+  const unavailable = 'The home device is unavailable';
+  const enterFrame = () => {
+    const ready = new Promise<boolean>((resolve) => {
+      const timer = cfg.member ? setTimeout(() => {
+        ui.frame.removeEventListener('load', loaded);
+        resolve(false);
+      }, 8_000) : undefined;
+      function loaded() {
+        clearTimeout(timer);
+        resolve(true);
+      }
+      ui.frame.addEventListener('load', loaded, { once: true });
+    });
+    ui.frame.src = frameUrl;
+    return ready;
+  };
+  let frameReady = enterFrame();
+  let frameUnavailable = false;
 
   async function call<A extends keyof Calls>(action: A, args: Calls[A]['args']): Promise<Calls[A]['result']> {
-    await frameReady;
+    if (!(await frameReady)) throw new DevmodeError('unavailable', unavailable);
     const id = nextId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
       ui.frame.contentWindow?.postMessage({ [TAG]: PROTOCOL, id, action, args }, cfg.base);
       setTimeout(() => {
-        if (pending.delete(id)) reject(new DevmodeError('timeout', 'KRNL OS did not answer'));
-      }, 60_000);
+        if (pending.delete(id)) {
+          reject(cfg.member ? new DevmodeError('unavailable', unavailable) : new DevmodeError('timeout', 'KRNL OS did not answer'));
+        }
+      }, cfg.member ? (action === 'hello' ? 8_000 : 50_000) : 60_000);
     });
   }
 
@@ -141,6 +160,7 @@ function start(cfg: Config) {
 
   async function hello() {
     showStatus('Connecting…');
+    frameUnavailable = false;
     try {
       me = await call('hello', {});
       ui.card.classList.add('off');
@@ -155,7 +175,12 @@ function start(cfg: Config) {
       await loadPins();
     } catch (e) {
       const { code, message } = e as DevmodeError;
-      if (code === 'unauthorized') signedOut();
+      if (cfg.member && code === 'unavailable') {
+        frameUnavailable = true;
+        signedOut();
+        ui.card.classList.add('off');
+        showStatus(unavailable);
+      } else if (code === 'unauthorized') signedOut();
       else if (code === 'outdated' || code === 'newer') {
         // The frame no longer serves this overlay (or not yet): nothing else would work, so say so.
         showStatus(code === 'outdated' ? 'Update @krnl/devmode' : 'KRNL OS is too old');
@@ -166,6 +191,10 @@ function start(cfg: Config) {
 
   /** A link to KRNL OS, or none at all when the frame sent a path that does not lead there. */
   function setLink(a: HTMLAnchorElement, href: string | null) {
+    if (cfg.member) {
+      a.hidden = true;
+      return;
+    }
     if (href) a.href = href;
     else a.removeAttribute('href');
   }
@@ -360,7 +389,7 @@ function start(cfg: Config) {
       });
       // Pin mode ends with the pin, so the next click goes to the app.
       stopPinning();
-      say(`${filed.key} added`, osUrl(cfg.base, filed.path) ?? undefined);
+      say(`${filed.key} added`, cfg.member ? undefined : osUrl(cfg.base, filed.path) ?? undefined);
       await loadPins();
     } catch (e) {
       say((e as DevmodeError).message ?? 'Could not add the issue');
@@ -596,6 +625,10 @@ function start(cfg: Config) {
   };
   let visible = true;
   function toggle(on = !visible) {
+    if (on && frameUnavailable) {
+      frameReady = enterFrame();
+      void hello();
+    }
     visible = on;
     remember(on);
     // A page that rebuilds its document can take the host out with it: showing puts it back.
@@ -617,7 +650,8 @@ function start(cfg: Config) {
     clearInterval(refresh);
   });
 
-  void frameReady.then(hello);
+  if (cfg.member) void hello();
+  else void frameReady.then(hello);
 }
 
 // ---------------------------------------------------------------- look
