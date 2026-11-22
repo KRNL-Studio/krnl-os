@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { isDirectSyncAddress, syncArtifact, syncControl, SYNC_ERRORS, type SyncReply } from '../src/sync/controls';
-import { fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN } from './helpers/sync-control';
+import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -47,6 +47,27 @@ test('requires a non-empty text artifact', () => {
   expect(syncArtifact(reply, 'invitation')).toBe('opaque');
   expect(() => syncArtifact(reply, 'recoveryWords')).toThrow(SYNC_ERRORS.unavailable);
   expect(() => syncArtifact(reply, 'request')).toThrow(SYNC_ERRORS.unavailable);
+});
+
+test('verifies the selected original archive locally before opt-in', async () => {
+  const fake = fakeSync();
+  const fetch = vi.fn(fakeSyncFetch(fake));
+  vi.stubGlobal('fetch', fetch);
+  const request = { action: 'repair_import', workspaceId: WORKSPACE, archivePath: ARTIFACTS.originalExportPath } as const;
+  const { repair, status } = await syncControl(token, request);
+  expect(fake.calls).toEqual([request]);
+  expect(repair).toMatchObject({ state: 'verified', workspaceId: WORKSPACE });
+  expect(status).toMatchObject({ state: 'off', optedIn: false });
+  expect(fetch.mock.calls[0][1]).toMatchObject({ mode: 'same-origin', signal: undefined });
+});
+
+test('shows the unverified row without using arbitrary response text', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({
+    error: 'import_row_unverified', message: 'untrusted response text', row: { table: 'issues', id: 'legacy-issue' },
+  }, { status: 409 }));
+  await expect(syncControl(token, {
+    action: 'repair_import', workspaceId: WORKSPACE, archivePath: ARTIFACTS.originalExportPath,
+  })).rejects.toThrow(`${SYNC_ERRORS.import_row_unverified} Row issues (legacy-issue).`);
 });
 
 const endpointId = 'a'.repeat(64);

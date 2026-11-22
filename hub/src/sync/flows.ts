@@ -24,9 +24,11 @@ export type Step = {
   words?: string;
   code?: string;
   signedRequest?: string;
+  deviceName?: string;
+  importVerified?: boolean;
 };
 export type StepName =
-  | 'create' | 'saveWords'
+  | 'create' | 'repairImport' | 'saveWords'
   | 'invite' | 'inviteRequest' | 'inviteWelcome' | 'sendWelcome' | 'join' | 'joinWelcome'
   | 'pairOffer' | 'pairChallenge' | 'pairCompare' | 'pairApprove' | 'pairSendApproval'
   | 'pairStart' | 'pairAnswer' | 'pairAccept'
@@ -60,6 +62,10 @@ export const STEPS: Record<StepName, Guide> = {
       request: ({ deviceName }, workspaceId) => ({ action: 'create', workspaceId, deviceName }),
       advance: (r) => r.recoveryWords === null ? null : { name: 'saveWords', words: syncArtifact(r, 'recoveryWords') },
     },
+  },
+  repairImport: {
+    title: 'Verify the original workspace export',
+    instruction: 'Choose the export file you used to import this workspace. KRNL OS verifies it on this device before turning on sync.',
   },
   saveWords: {
     title: 'Save your recovery words',

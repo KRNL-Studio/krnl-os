@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { composing } from '@/lib/keys';
 import { FIELD_LABELS, STEPS, type Field, type Step, type StepName } from './flows';
 import { syncArtifact, type SyncReply, type SyncRequest } from './controls';
+import { ImportRepairPicker } from './ImportRepairPicker';
 
 type Props = {
   step: Step;
@@ -90,7 +91,10 @@ function alternate(step: StepName, field: Field) {
 }
 
 export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
-  const [values, setValues] = useState<Partial<Record<Field, string>>>(() => ({ request: step.signedRequest }));
+  const [values, setValues] = useState<Partial<Record<Field, string>>>(() => ({
+    request: step.signedRequest,
+    deviceName: step.deviceName,
+  }));
   const [matched, setMatched] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const checkId = useId();
@@ -105,6 +109,25 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
   useEffect(() => {
     heading.current?.focus({ preventScroll: true });
   }, []);
+
+  if (step.name === 'repairImport') {
+    return (
+      <div className="space-y-4 border-t border-border pt-4">
+        <div className="space-y-1">
+          <h3 ref={heading} tabIndex={-1} className="text-md font-semibold">{guide.title}</h3>
+          <p className="text-muted-foreground">{guide.instruction}</p>
+          <p className="text-muted-foreground">You can keep using this profile locally. A later export cannot verify this profile’s original import.</p>
+        </div>
+        <ImportRepairPicker
+          workspaceId={workspaceId}
+          busy={busy}
+          run={run}
+          onVerified={() => change({ name: 'create', deviceName: step.deviceName, importVerified: true })}
+          onCancel={() => change(null)}
+        />
+      </div>
+    );
+  }
 
   if (step.words) {
     return (
@@ -129,6 +152,7 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
       <div className="space-y-1">
         <h3 ref={heading} tabIndex={-1} className="text-md font-semibold">{guide.title}</h3>
         <p className="text-muted-foreground">{guide.instruction}</p>
+        {step.importVerified && <p role="status">Original export verified. Your local edits are unchanged.</p>}
       </div>
       {step.output && <CopyText label={step.output.label} text={step.output.text} />}
       {step.code && (

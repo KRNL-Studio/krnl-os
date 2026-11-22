@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -371,6 +371,79 @@ async function checkBackupSection(page, core, workspaceId, width) {
   }
 }
 
+async function checkImportRepair(page, fake, take) {
+  const choose = 'Choose original export';
+  const heading = page.getByRole('heading', { name: 'Verify the original workspace export', exact: true });
+  const alert = page.getByRole('region', { name: 'Device sync', exact: true }).getByRole('alert');
+  const installPicker = (selection) => page.evaluate((result) => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      configurable: true,
+      value: { invoke: async (command, { options } = {}) => {
+        if (command !== 'plugin:dialog|open') return;
+        if (options?.multiple !== false || options?.directory !== false) throw new Error('Expected a single file picker');
+        return result;
+      } },
+    });
+  }, selection);
+  const requests = () => fake.calls.filter(({ action }) => action === 'repair_import');
+
+  fake.failNext('import_provenance_required', 'create');
+  await press(page, 'Turn on sync');
+  await expect(heading).toBeVisible();
+  await status(page, 'Off');
+  await take(page, 'legacy-import-repair-required');
+  await press(page, choose);
+  await expect(alert).toContainText('The file picker could not open');
+  await take(page, 'legacy-import-picker-unavailable');
+  await installPicker(null);
+  await press(page, choose);
+  await expect(button(page, choose)).toBeEnabled();
+  if (requests().length) throw new Error('Cancelling the picker started an import repair');
+
+  await installPicker(ARTIFACTS.originalExportPath);
+  const errors = Object.keys(IMPORT_REPAIR_ERRORS).filter((code) => code !== 'import_provenance_required');
+  for (const code of [...errors, 'profile_conflict', 'rollout_disabled']) {
+    fake.failNext(code, 'repair_import');
+    await press(page, choose);
+    const expected = code === 'profile_conflict' ? 'Verify the original export before this profile enrols in device sync.' : SYNC_ERRORS[code];
+    await expect(alert).toContainText(expected);
+    if (code === 'import_row_unverified') await expect(alert).toContainText('Row issues (legacy-issue).');
+    await expect(heading).toBeVisible();
+    await take(page, `legacy-import-error-${code.replaceAll('_', '-')}`);
+  }
+
+  let finishReply;
+  const waitForTest = new Promise((resolve) => { finishReply = resolve; });
+  const delayedRepair = async (route) => {
+    if (route.request().postDataJSON().action === 'repair_import') await waitForTest;
+    await route.fallback();
+  };
+  await page.route('**/api/sync', delayedRepair);
+  try {
+    await press(page, choose);
+    await expect(page.getByText('Verifying original export…', { exact: true })).toBeVisible();
+    await expect(button(page, choose)).toBeDisabled();
+    await take(page, 'legacy-import-verifying');
+    finishReply();
+    await expect(page.getByText('Original export verified. Your local edits are unchanged.', { exact: true })).toBeVisible();
+    await expect(box(page, 'Device name')).toHaveValue('First device');
+    await status(page, 'Off');
+    await expect(page.getByText(ARTIFACTS.originalExportPath, { exact: true })).toHaveCount(0);
+    const stored = await page.evaluate((path) =>
+      [localStorage, sessionStorage].some((storage) => Object.values(storage).some((value) => value.includes(path))),
+    ARTIFACTS.originalExportPath);
+    if (stored) throw new Error('The original archive path reached browser storage');
+    if (requests().some(({ archivePath, workspaceId }) => archivePath !== ARTIFACTS.originalExportPath ||
+        workspaceId !== fake.calls.find(({ action }) => action === 'create')?.workspaceId)) {
+      throw new Error('The repair used a different archive path or workspace');
+    }
+    await take(page, 'legacy-import-verified');
+  } finally {
+    finishReply();
+    await page.unroute('**/api/sync', delayedRepair);
+  }
+}
+
 async function screenshots(browser, aCore, bCore, workspaceId) {
   const ownerUrl = aCore.url + `/w/${workspaceId}/settings`;
   for (const width of [1280, 390]) {
@@ -408,6 +481,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await press(a, 'Turn on device sync');
       await take(a, 'create');
       await fill(a, 'Device name', 'First device');
+      await checkImportRepair(a, left, take);
       await press(a, 'Turn on sync');
       await take(a, 'save-recovery-words');
       await a.reload();
@@ -440,8 +514,8 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await checkBackupSection(a, aCore, workspaceId, width);
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
-      const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in ADMISSION_ERRORS) ||
-        code === 'admission_authority_required' || code === 'invitation_role_forbidden');
+      const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in IMPORT_REPAIR_ERRORS) &&
+        (!(code in ADMISSION_ERRORS) || code === 'admission_authority_required' || code === 'invitation_role_forbidden'));
       for (const code of inviteErrors) {
         left.failNext(code, 'invite');
         await press(a, 'Make invitation');

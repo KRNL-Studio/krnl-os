@@ -9,7 +9,7 @@ import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { SettingsSection } from '@/pages/SettingsSection';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
-import { isDirectSyncAddress, syncArtifact, syncControl, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
+import { isDirectSyncAddress, syncArtifact, syncControl, SyncControlError, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
 import { type Step, type StepName } from './flows';
 import { DirectDeviceConnection } from './DirectDeviceConnection';
 import { SyncFlow } from './SyncFlow';
@@ -170,7 +170,13 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
       setRead({ status: reply.status });
       apply?.(reply);
     } catch (err) {
-      setError(syncError(err));
+      if (err instanceof SyncControlError && request.action === 'create' && err.code === 'import_provenance_required') {
+        change({ name: 'repairImport', deviceName: request.deviceName });
+      } else if (err instanceof SyncControlError && request.action === 'repair_import' && err.code === 'profile_conflict') {
+        setError('Verify the original export before this profile enrols in device sync.');
+      } else {
+        setError(syncError(err));
+      }
     } finally {
       draft.set({ busy: false });
     }

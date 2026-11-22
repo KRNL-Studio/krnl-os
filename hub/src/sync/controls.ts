@@ -25,6 +25,13 @@ export const SYNC_ERRORS = {
   invitation_spent: 'Someone else already used this invitation. Make a new invitation for this person.',
   join_device_replay: 'The workspace already has a request or an admission for this person or device. Retry with the original join request. For another device of the same person, use Add another device.',
   admission_scope_unavailable: 'The workspace’s sharing settings prevent this person from receiving the data needed to join. Ask a workspace administrator to review their access.',
+  import_provenance_required: 'Verify the original workspace export before turning on device sync.',
+  import_archive_unavailable: 'KRNL OS could not read that file. Choose the original workspace export again.',
+  import_archive_wrong_workspace: 'That export belongs to another workspace. Choose the export used to import this workspace.',
+  import_archive_mismatch: 'That file does not match this profile’s original import. Choose the unmodified original export.',
+  import_archive_invalid: 'This file could not be verified as a KRNL OS workspace export. Choose the original export.',
+  import_row_unverified: 'This row could not be matched to the original export. Try the unmodified export or a backup with the original row history.',
+  import_repair_owner_required: 'Only the workspace owner can verify the original export.',
 } as const;
 
 export type SyncStatus = {
@@ -43,6 +50,7 @@ export type SyncStatus = {
 export type SyncRequest =
   | { action: 'status' | 'opt_in' | 'invite' | 'pair_offer' | 'recovery_info' | 'read_pending_words' | 'acknowledge_words' | 'leave' }
   | { action: 'create'; workspaceId: string; deviceName: string }
+  | { action: 'repair_import'; workspaceId: string; archivePath: string }
   | { action: 'accept'; invitation: string; personName: string; deviceName: string }
   | { action: 'accept' | 'recover' | 'pair_challenge'; request: string }
   | { action: 'accept' | 'recover'; welcome: string }
@@ -56,12 +64,23 @@ export type SyncRequest =
   | { action: 'peer'; address: unknown };
 
 export type Artifact = 'invitation' | 'request' | 'welcome' | 'offer' | 'challenge' | 'answer' | 'code' | 'approval' | 'recovery' | 'recoveryWords';
-export type SyncReply = { status: SyncStatus } & Partial<Record<Artifact, unknown>>;
+type ImportRepair = { state: 'verified'; workspaceId: string; verifiedRows: number; nativeRows: number; alreadyVerified: boolean };
+export type SyncReply = { status: SyncStatus; repair?: ImportRepair } & Partial<Record<Artifact, unknown>>;
 export type GetSyncToken = () => Promise<string | null>;
 
 export class SyncControlError extends Error {
-  constructor(code: keyof typeof SYNC_ERRORS) {
-    super(SYNC_ERRORS[code]);
+  readonly code: keyof typeof SYNC_ERRORS;
+
+  constructor(code: keyof typeof SYNC_ERRORS, row?: { table: string; id: string }) {
+    super(row ? `${SYNC_ERRORS[code]} Row ${row.table} (${row.id}).` : SYNC_ERRORS[code]);
+    this.code = code;
+  }
+}
+
+function importRow(row: unknown) {
+  if (row && typeof row === 'object' && 'table' in row && 'id' in row &&
+      typeof row.table === 'string' && typeof row.id === 'string') {
+    return { table: row.table, id: row.id };
   }
 }
 
@@ -76,9 +95,10 @@ function validStatus(status: unknown): status is SyncStatus {
 export async function syncControl(getToken: GetSyncToken, request: SyncRequest, signal?: AbortSignal): Promise<SyncReply> {
   const token = await getToken();
   if (!token) throw new SyncControlError('unauthorized');
-  const deadline = AbortSignal.timeout(15_000);
+  // The core can take longer to verify an original export than to handle a sync command.
+  const deadline = request.action === 'repair_import' ? undefined : AbortSignal.timeout(15_000);
   let response: Response;
-  let body: Partial<SyncReply> & { error?: unknown } | null;
+  let body: Partial<SyncReply> & { error?: unknown; row?: unknown } | null;
   try {
     response = await fetch('/api/sync', {
       method: 'POST',
@@ -88,7 +108,7 @@ export async function syncControl(getToken: GetSyncToken, request: SyncRequest, 
       credentials: 'omit',
       mode: 'same-origin',
       redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      signal: signal && deadline ? AbortSignal.any([signal, deadline]) : signal ?? deadline,
     });
     body = await response.json() as typeof body;
   } catch {
@@ -97,7 +117,8 @@ export async function syncControl(getToken: GetSyncToken, request: SyncRequest, 
   if (!response.ok) {
     const code = body?.error;
     if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(SYNC_ERRORS, code)) {
-      throw new SyncControlError(code as keyof typeof SYNC_ERRORS);
+      const row = request.action === 'repair_import' && code === 'import_row_unverified' ? importRow(body?.row) : undefined;
+      throw new SyncControlError(code as keyof typeof SYNC_ERRORS, row);
     }
     throw new SyncControlError('unavailable');
   }

@@ -7,9 +7,8 @@
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
-//! The UI talks to the core the way it talks to today's backend. Its only native command sets the
-//! app appearance, scoped to the core's loopback origin. Rust calls the updater and dialog plugins
-//! directly (src/update.rs).
+//! The UI talks to the core the way it talks to today's backend. Native appearance and archive
+//! selection are scoped to this launch's loopback origin and main windows.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -38,6 +37,7 @@ mod native_auth;
 mod startup;
 mod update;
 mod walk_profile;
+mod window_archive_picker;
 mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
@@ -501,6 +501,9 @@ fn start(
         |app, origin| {
             if let Err(error) = window_theme::allow(&handle, origin) {
                 tracing::warn!(%error, "could not enable the native window theme");
+            }
+            if let Err(error) = window_archive_picker::allow(&handle, origin) {
+                tracing::warn!(%error, "could not enable the native archive picker");
             }
             native_auth::install(app);
             app.install_github_device(

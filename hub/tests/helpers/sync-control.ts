@@ -16,6 +16,7 @@ export const ARTIFACTS = {
   recovery: 'fixture-recovery-' + 'i'.repeat(160),
   recoveryRequest: 'fixture-recovery-request-' + 'r'.repeat(200),
   recoveryWords: 'these are sample words for layout checks only keep your actual recovery words somewhere private and out of shared messages or public places',
+  originalExportPath: '/fixture/original-workspace.jsonl.gz',
 };
 
 export const ADMISSION_ERRORS = {
@@ -31,6 +32,16 @@ export const ADMISSION_ERRORS = {
   admission_scope_unavailable: 409,
 } as const;
 
+export const IMPORT_REPAIR_ERRORS = {
+  import_provenance_required: 409,
+  import_archive_unavailable: 409,
+  import_archive_wrong_workspace: 409,
+  import_archive_mismatch: 409,
+  import_archive_invalid: 409,
+  import_row_unverified: 409,
+  import_repair_owner_required: 403,
+} as const;
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
@@ -38,10 +49,11 @@ export const HTTP_ERRORS = {
   profile_conflict: 409,
   unavailable: 503,
   ...ADMISSION_ERRORS,
+  ...IMPORT_REPAIR_ERRORS,
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
-type Answer = { status: number; body: SyncReply | { error: ErrorCode } };
+type Answer = { status: number; body: SyncReply | { error: ErrorCode; row?: { table: string; id: string } } };
 
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
@@ -52,7 +64,10 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
   let failure: { code: ErrorCode; action?: SyncRequest['action'] } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
-  const refuse = (error: ErrorCode): Answer => ({ status: HTTP_ERRORS[error], body: { error } });
+  const refuse = (error: ErrorCode): Answer => ({
+    status: HTTP_ERRORS[error],
+    body: error === 'import_row_unverified' ? { error, row: { table: 'issues', id: 'legacy-issue' } } : { error },
+  });
   const complete = () => {
     Object.assign(status, { state: 'catching_up', workspaceId, personId: 'signed-person', userId: 'signed-user' });
     return ok();
@@ -73,6 +88,12 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
       }
       if (body.action === 'status') return ok();
       if (!status.rolloutEnabled) return refuse('rollout_disabled');
+      if (body.action === 'repair_import') {
+        if (status.workspaceId) return refuse('profile_conflict');
+        if (body.workspaceId !== workspaceId) return refuse('import_archive_wrong_workspace');
+        if (body.archivePath !== ARTIFACTS.originalExportPath) return refuse('import_archive_unavailable');
+        return ok({ repair: { state: 'verified', workspaceId, verifiedRows: 5, nativeRows: 1, alreadyVerified: false } });
+      }
       if (body.action === 'opt_in') {
         status.optedIn = true;
         status.restartRequired = restartOnOptIn;
