@@ -549,7 +549,9 @@ pub(super) fn native_metadata_state(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let me = doc_human(ctx, r, &target.doc_id)?;
     let doc = editable(ctx, r, &me, &target.doc_id)?;
     if !shared_workspace(r, str_of(&doc, "workspaceId"))? {
-        return Err(AppError::app("unavailable", "Document sync is off"));
+        // Match the editor's native read negotiation. Standalone writes still use updateMetadata.
+        let shown = check(&ctx.viewer(r)?, doc, &|_: &Viewer, _: &Doc| true).ok_or_else(AppError::forbidden)?;
+        return Ok(shown.map(|_| json!({"kind":"standalone"})));
     }
     let replay = MetadataHistory::read(r, &doc)?.replay()?;
     let mut conflicts = Doc::new();

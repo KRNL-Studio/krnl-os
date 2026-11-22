@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useQuery } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { ChevronDown, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -20,9 +20,11 @@ import { templates, statuses } from '@/knowledge/templates';
 import { shownStatus } from '../../shared/knowledgeStatus';
 import { composing } from '@/lib/keys';
 import { Avatar } from '@/shell/Avatar';
+import { useMetadataEditor } from './nativeMetadata';
 
 type Status = NonNullable<Doc<'docs'>['status']>;
 type DocType = keyof typeof templates;
+type MetadataBase = { version: number; token?: string };
 
 /** Which status can follow which. A page that is approved can be superseded; a superseded page only goes back to draft. */
 const transitions: Record<Status, readonly Status[]> = {
@@ -101,17 +103,17 @@ export function DocProperties({
   /** Opens the settings sheet at a field the page cannot set inline (a successor, a review date). */
   onSettings: (field: 'successor' | 'review') => void;
 }) {
-  const metadata = useMutation(api.knowledge.updateMetadata);
+  const metadata = useMetadataEditor(doc._id, canEdit);
   const [busy, setBusy] = useState(false);
   const [now] = useState(Date.now);
   const status: Status = doc.status ?? 'draft';
   const docType: DocType = doc.docType ?? 'note';
-  const save = async (patch: Partial<Parameters<typeof metadata>[0]>, message?: string) => {
+  const base: MetadataBase = { version: doc.metadataVersion ?? 0, token: metadata.baseToken };
+  const save = async (patch: Partial<Parameters<typeof metadata.save>[0]>, message: string, from: MetadataBase = base) => {
     setBusy(true);
     try {
-      // The details version this row was rendered from: a save that raced another editor's is refused.
-      await metadata({ docId: doc._id, expectedMetadataVersion: doc.metadataVersion ?? 0, ...patch });
-      if (message) toast.success(message);
+      await metadata.save({ docId: doc._id, expectedMetadataVersion: from.version, ...patch }, from.token);
+      toast.success(message);
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -140,7 +142,9 @@ export function DocProperties({
       <Field label="Type">
         {canEdit ? (
           <DropdownMenu>
-            <DropdownMenuTrigger render={<button type="button" className={triggerClass} disabled={busy} />}>
+            <DropdownMenuTrigger
+              render={<button type="button" className={triggerClass} disabled={busy || !metadata.ready} />}
+            >
               {templates[docType].label}
               <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
             </DropdownMenuTrigger>
@@ -169,7 +173,9 @@ export function DocProperties({
       <Field label="Status">
         {canEdit ? (
           <DropdownMenu>
-            <DropdownMenuTrigger render={<button type="button" className={triggerClass} disabled={busy} />}>
+            <DropdownMenuTrigger
+              render={<button type="button" className={triggerClass} disabled={busy || !metadata.ready} />}
+            >
               <StatusBadge status={status} overdue={lapsed} />
               <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
             </DropdownMenuTrigger>
@@ -201,7 +207,13 @@ export function DocProperties({
         </Field>
       )}
       <Field label="Tags">
-        <TagsEditor doc={doc} canEdit={canEdit} onSave={(tags) => save({ tags }, 'Tags saved')} busy={busy} />
+        <TagsEditor
+          doc={doc}
+          canEdit={canEdit}
+          base={base}
+          onSave={(tags, from) => save({ tags }, 'Tags saved', from)}
+          busy={busy || !metadata.ready}
+        />
       </Field>
       {reviewDue !== undefined && (
         <Field label="Review">
@@ -255,15 +267,18 @@ function TagsEditor({
   canEdit,
   busy,
   onSave,
+  base,
 }: {
   doc: Doc<'docs'>;
   canEdit: boolean;
   busy: boolean;
-  onSave: (tags: string[]) => Promise<void>;
+  base: MetadataBase;
+  onSave: (tags: string[], base: MetadataBase) => Promise<void>;
 }) {
   const tags = doc.tags ?? [];
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState('');
+  const [started, setStarted] = useState<{ tags: string; base: MetadataBase }>();
   // The workspace's tags come from its pages; read only while the editor is open.
   const pages = useQuery(
     api.knowledge.page,
@@ -277,7 +292,7 @@ function TagsEditor({
   const commit = async () => {
     const next = tagsIn(draft);
     setOpen(false);
-    if (next.join('\u0000') !== tags.join('\u0000')) await onSave(next);
+    if (started && next.join('\u0000') !== started.tags) await onSave(next, started.base);
   };
   const list = (
     <span className="flex min-w-0 flex-wrap items-center gap-1">
@@ -306,8 +321,10 @@ function TagsEditor({
     <Popover
       open={open}
       onOpenChange={(next) => {
-        if (next) setDraft(tags.join(', '));
-        else void commit();
+        if (next) {
+          setDraft(tags.join(', '));
+          setStarted({ tags: tags.join('\u0000'), base });
+        } else void commit();
         setOpen(next);
       }}
     >

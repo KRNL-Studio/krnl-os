@@ -22,6 +22,7 @@ import { documentUrl, isConflict, localDate } from './document';
 import { PagePicker } from './PagePicker';
 import { DocumentAttachments } from './DocumentAttachments';
 import { Markdown } from '@/chat/Markdown';
+import { useMetadataEditor } from '@/docs/nativeMetadata';
 
 const RevisionPreview = lazy(() => import('./RevisionPreview').then((m) => ({ default: m.RevisionPreview })));
 
@@ -191,11 +192,12 @@ export function DocumentSettings({
   canEdit: boolean;
   successor?: Doc<'docs'> | null;
 }) {
-  const metadata = useMutation(api.knowledge.updateMetadata);
+  const metadata = useMetadataEditor(doc._id, canEdit);
   const [fields, setFields] = useState(() => settingsOf(doc));
   const [baseline, setBaseline] = useState(() => JSON.stringify(settingsOf(doc)));
   // The details version this form was loaded at; a save from an older one is refused by the server.
   const [metadataVersion, setMetadataVersion] = useState(doc.metadataVersion ?? 0);
+  const [baseToken, setBaseToken] = useState(metadata.baseToken);
   const [choosingSuccessor, setChoosingSuccessor] = useState(false);
   const [successorTitle, setSuccessorTitle] = useState('');
   const [busy, setBusy] = useState(false);
@@ -204,10 +206,13 @@ export function DocumentSettings({
   const formKey = JSON.stringify(fields);
   const dirty = formKey !== baseline;
   const currentVersion = doc.metadataVersion ?? 0;
-  if ((baseline !== serverKey || metadataVersion !== currentVersion) && (!dirty || formKey === serverKey)) {
+  const changedElsewhere = baseline !== serverKey || baseToken !== metadata.baseToken;
+  const disabled = busy || (canEdit && !metadata.ready);
+  if ((changedElsewhere || metadataVersion !== currentVersion) && (!dirty || formKey === serverKey)) {
     setFields(settingsOf(doc));
     setBaseline(serverKey);
     setMetadataVersion(currentVersion);
+    setBaseToken(metadata.baseToken);
   }
   const set = <K extends keyof typeof fields>(key: K, value: (typeof fields)[K]) =>
     setFields((current) => ({ ...current, [key]: value }));
@@ -217,24 +222,28 @@ export function DocumentSettings({
       className="grid min-w-0 gap-4"
       onSubmit={async (event) => {
         event.preventDefault();
+        if (!metadata.ready) return;
         setBusy(true);
         setNotice('');
         const source = fields.source.trim();
         try {
-          const saved = await metadata({
-            docId: doc._id,
-            expectedMetadataVersion: metadataVersion,
-            sourceUrl: source || null,
-            reviewDueAt:
-              fields.review === localDate(doc.reviewDueAt)
-                ? (doc.reviewDueAt ?? null)
-                : fields.review
-                  ? new Date(`${fields.review}T00:00:00`).getTime()
-                  : null,
-            ...(fields.successor !== (doc.supersededBy ?? '')
-              ? { supersededBy: fields.successor ? (fields.successor as Id<'docs'>) : null }
-              : {}),
-          });
+          const saved = await metadata.save(
+            {
+              docId: doc._id,
+              expectedMetadataVersion: metadataVersion,
+              sourceUrl: source || null,
+              reviewDueAt:
+                fields.review === localDate(doc.reviewDueAt)
+                  ? (doc.reviewDueAt ?? null)
+                  : fields.review
+                    ? new Date(`${fields.review}T00:00:00`).getTime()
+                    : null,
+              ...(fields.successor !== (doc.supersededBy ?? '')
+                ? { supersededBy: fields.successor ? (fields.successor as Id<'docs'>) : null }
+                : {}),
+            },
+            baseToken,
+          );
           setMetadataVersion(saved.metadataVersion);
           setFields({ ...fields, source });
           toast.success('Settings saved');
@@ -245,6 +254,7 @@ export function DocumentSettings({
             setFields(settingsOf(doc));
             setBaseline(JSON.stringify(settingsOf(doc)));
             setMetadataVersion(doc.metadataVersion ?? 0);
+            setBaseToken(metadata.baseToken);
             setNotice(
               'These settings changed while you were editing them. Your unsaved changes were not saved; review the current settings and make your change again.',
             );
@@ -262,7 +272,7 @@ export function DocumentSettings({
             id="doc-review-due"
             label="Review due"
             value={fields.review}
-            disabled={busy}
+            disabled={disabled}
             readOnly={!canEdit}
             onChange={(value) => set('review', value)}
           />
@@ -275,7 +285,7 @@ export function DocumentSettings({
         <label className="grid min-w-0 gap-1.5 text-sm font-medium sm:col-span-2">
           Source URL
           <Input
-            disabled={busy}
+            disabled={disabled}
             type="url"
             readOnly={!canEdit}
             value={fields.source}
@@ -307,13 +317,13 @@ export function DocumentSettings({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={disabled}
                 onClick={() => setChoosingSuccessor((value) => !value)}
               >
                 {fields.successor ? 'Change successor' : 'Choose successor'}
               </Button>
               {fields.successor && doc.status !== 'superseded' && (
-                <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => set('successor', '')}>
+                <Button type="button" size="sm" variant="ghost" disabled={disabled} onClick={() => set('successor', '')}>
                   Clear successor
                 </Button>
               )}
@@ -326,7 +336,7 @@ export function DocumentSettings({
           <PagePicker
             workspaceId={doc.workspaceId}
             excludeId={doc._id}
-            disabled={busy}
+            disabled={disabled}
             label="Find the successor page"
             onSelect={(hit) => {
               set('successor', hit.id as Id<'docs'>);
@@ -338,10 +348,10 @@ export function DocumentSettings({
       )}
       {canEdit && (
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="submit" size="sm" disabled={busy || !dirty}>
+          <Button type="submit" size="sm" disabled={disabled || !dirty}>
             {busy ? 'Saving…' : 'Save settings'}
           </Button>
-          {dirty && baseline !== serverKey && (
+          {dirty && changedElsewhere && (
             <Button
               type="button"
               size="sm"
@@ -350,6 +360,7 @@ export function DocumentSettings({
                 setFields(settingsOf(doc));
                 setBaseline(serverKey);
                 setMetadataVersion(currentVersion);
+                setBaseToken(metadata.baseToken);
               }}
             >
               Load latest settings
@@ -357,7 +368,7 @@ export function DocumentSettings({
           )}
         </div>
       )}
-      {dirty && baseline !== serverKey && (
+      {dirty && changedElsewhere && (
         <p className="text-xs text-muted-foreground">These settings changed elsewhere. Your unsaved edits are kept.</p>
       )}
       {notice && (
