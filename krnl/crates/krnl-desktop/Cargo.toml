@@ -35,7 +35,7 @@ tokio.workspace = true
 # these bindings on macOS and reuse the existing locked versions.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSUserDefaults", "NSPathUtilities"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSBundle", "NSUserDefaults", "NSPathUtilities"] }
 block2 = "=0.6.2"
 objc2-local-authentication = { version = "=0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
 
