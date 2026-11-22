@@ -481,7 +481,7 @@ impl Control {
                 None => EndpointAddr::new(peer),
             };
             let result = tokio::select! {
-                result = host.pull_next(addr) => result,
+                result = host.pull_with_imported_files(addr) => result,
                 _ = stopped.changed() => return Ok(None),
             };
             match result {
