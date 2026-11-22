@@ -477,15 +477,18 @@ async fn remote_relation_cells_refresh_edges_and_rollups_without_outbound_writes
     let (database, child, parent) = f.a.store.write(|w| {
         let database = w.insert(Table::Databases, fields(json!({"workspaceId":f.workspace,"projectId":f.project,"name":"Rows"})))?;
         let properties = json!([
+            {"id":"title","name":"Name","type":"title"},
             {"id":"rel","name":"Children","type":"relation","settings":{"relation":{"databaseId":database}}},
             {"id":"total","name":"Total","type":"rollup","settings":{"rollup":{"relationId":"rel","operation":"count"}}}
         ]);
         w.patch(Table::Databases, &database, fields(json!({"properties":properties})))?;
         w.insert(Table::DatabaseViews, fields(json!({"databaseId":database,"workspaceId":f.workspace,
             "config":{"sorts":[{"propertyId":"total","direction":"asc"}]}})))?;
-        let child = w.insert(Table::DatabaseRows, fields(json!({"workspaceId":f.workspace,"databaseId":database,"values":{}})))?;
+        let child = w.insert(Table::DatabaseRows, fields(json!({
+            "workspaceId":f.workspace,"databaseId":database,"values":{"title":"Child"}
+        })))?;
         let parent = w.insert(Table::DatabaseRows, fields(json!({
-            "workspaceId":f.workspace,"databaseId":database,"values":{"rel":[child]}
+            "workspaceId":f.workspace,"databaseId":database,"values":{"title":"Parent","rel":[child]}
         })))?;
         Ok((database, child, parent))
     }).unwrap();
@@ -502,13 +505,55 @@ async fn remote_relation_cells_refresh_edges_and_rollups_without_outbound_writes
     };
     f.round().await;
     assert_eq!(counts(), (Some(1.0), 1, 0));
-    f.a.store.write(|w| w.patch(Table::DatabaseRows, &parent, fields(json!({"values":{"rel":[]}})))).unwrap();
+    f.a.store
+        .write(|w| w.patch(Table::DatabaseRows, &parent, fields(json!({"values":{"title":"Parent","rel":[]}}))))
+        .unwrap();
     f.round().await;
     assert_eq!(counts(), (Some(0.0), 0, 0));
     assert!(f.b.store.read(|r| r.get(Table::Databases, &database)).unwrap().is_some());
+
+    // Neither core has received the other's edit when both add the same link.
+    for app in [&f.a, &f.b] {
+        call(
+            app,
+            "mutation",
+            "databases:rowsUpdate",
+            json!({
+                "databaseId":database,"edits":[{"rowId":parent,"values":{"rel":[child]}}]
+            }),
+        )
+        .await;
+    }
+    f.round().await;
+    let edges = |app: &Arc<App>| {
+        use krnl_store::{Index, Order};
+        app.store
+            .read(|r| {
+                let from = Index::get(Table::DatabaseRelationEdges, "by_sourceId_and_propertyId")?
+                    .eq("sourceId", json!(parent))
+                    .eq("propertyId", "rel");
+                let to = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", json!(child));
+                let ids = |index| -> anyhow::Result<Vec<Value>> {
+                    Ok(crate::access::take(r.walk(index, Order::Asc, None)?, 2, |_| true)
+                        .into_iter()
+                        .map(|edge| edge["_id"].clone())
+                        .collect())
+                };
+                Ok((ids(&from)?, ids(&to)?))
+            })
+            .unwrap()
+    };
+    for app in [&f.a, &f.b] {
+        let (from, to) = edges(app);
+        assert_eq!(from.len(), 1);
+        assert_eq!(from, to);
+    }
+    assert_eq!(counts(), (Some(1.0), 1, 0));
     f.a.store.write(|w| w.delete(Table::DatabaseRows, &child)).unwrap();
     f.round().await;
     assert!(f.b.store.read(|r| r.get(Table::DatabaseRows, &child)).unwrap().is_none());
+    assert_eq!(counts(), (Some(0.0), 0, 0));
+    assert_eq!(edges(&f.b), (vec![], vec![]));
     assert!(f.bh.seal_next().unwrap().is_none());
     f.stop().await;
 }
