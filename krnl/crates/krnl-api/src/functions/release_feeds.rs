@@ -518,7 +518,26 @@ fn forward_in(w: &Write, workspace: Option<&str>, d: &Value) -> AppResult<()> {
         branch = rows.first().and_then(|r| r.get("defaultBranch")).cloned();
     }
     if let Some(capture) = capture_of(d, branch.as_ref()) {
-        queue_feeds(w, workspace, installation, &repo_id, if push { "pushes" } else { "pulls" }, capture)?;
+        let source = if push {
+            let head = d.get("after").cloned().unwrap_or_else(|| {
+                let commits: Vec<&Value> = d
+                    .get("commits")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("sha"))
+                    .collect();
+                json!([
+                    commits,
+                    d.get("dropped").and_then(Value::as_u64).unwrap_or_default(),
+                    d.get("capped").and_then(Value::as_bool).unwrap_or_default()
+                ])
+            });
+            json!(["push", d.get("branch"), head])
+        } else {
+            json!(["pull", d.get("number")])
+        };
+        queue_feeds(w, workspace, installation, &repo_id, if push { "pushes" } else { "pulls" }, &source, capture)?;
     }
     Ok(())
 }
@@ -531,6 +550,7 @@ fn queue_feeds(
     installation: Option<&Value>,
     repo_id: &Value,
     want: &str,
+    source: &Value,
     capture: Value,
 ) -> AppResult<()> {
     let feeds = Index::get(Table::ReleaseFeeds, "by_repoId")?.eq("repoId", repo_id.clone());
@@ -563,6 +583,15 @@ fn queue_feeds(
                 "{QUEUE_MAX} changes are already waiting for what changed?, so this one was not sent. Import it from GitHub in what changed?."
             );
             note(w, feed_id, now, false, &message)?;
+            continue;
+        }
+        let product = str_of(&feed, "productId");
+        let project = w.get(Table::Projects, str_of(&feed, "projectId"))?;
+        let link = project
+            .as_ref()
+            .and_then(|p| links_of(p).iter().find(|l| l.get("productId").and_then(Value::as_str) == Some(product)));
+        let identity = json!(["capture", repo_id, link.and_then(|l| l.get("origin")), product, source]);
+        if !super::github_ingest::remember_release(w, workspace.is_some(), str_of(&feed, "workspaceId"), &identity)? {
             continue;
         }
         let data = stored(fields(json!({

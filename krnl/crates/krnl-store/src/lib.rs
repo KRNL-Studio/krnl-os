@@ -486,7 +486,9 @@ impl DbLock {
     }
 }
 
-type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync;
+/// Brackets the app commit with the capture provider's freshness fence.
+pub type SyncCommit = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>>;
+type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync;
 
 pub struct Store {
     _lock: DbLock,
@@ -588,10 +590,11 @@ impl Store {
         out.map(|v| (v, reads))
     }
 
-    /// Install the shared profile's precommit check. It runs in the app transaction.
+    /// Install the shared profile's precommit check. It can supply a freshness fence
+    /// for the commit after preparing capture from the app transaction's row images.
     pub fn set_sync_write_check(
         &self,
-        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync + 'static,
+        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync + 'static,
     ) {
         *self.sync_write_check.lock().unwrap() = Some(std::sync::Arc::new(check));
     }
@@ -640,24 +643,31 @@ impl Store {
                 .sync_transaction
                 .get()
                 .and_then(|id| self.sync_write_check.lock().unwrap().clone().map(|check| (*id, check)));
+            let mut fence = None;
             if let Some((id, check)) = check {
                 if let Some((seq, rows)) = w.sync_outbox_transaction_v2(id)? {
-                    check(&w, seq, rows)?;
+                    fence = check(&w, seq, rows)?;
                 }
             }
-            Ok(value)
+            Ok((value, fence))
         });
         let ran = match w.read.broken.take() {
             Some(e) => Err(e),
             None => ran,
         };
         match ran {
-            Ok(v) => {
+            Ok((v, fence)) => {
                 let writes = w.writes.take();
-                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
-                // or leaves the transaction for the next write to roll back. Only a WAL hook could
-                // fail after committing, and the store installs none.
-                conn.execute_batch("commit")?;
+                // The store installs no WAL hook, so a failed commit is taken as not made.
+                let mut commit = || Ok(conn.execute_batch("commit")?);
+                let result = match fence {
+                    Some(fence) => fence(&mut commit),
+                    None => commit(),
+                };
+                if let Err(error) = result {
+                    conn.execute_batch("rollback").ok();
+                    return Err(error);
+                }
                 w.committed.set(true);
                 Ok((v, writes))
             }

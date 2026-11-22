@@ -265,6 +265,7 @@ export type Digest =
       installationId: number;
       repo: RepoRef;
       branch?: string;
+      after?: string;
       commits: { sha: string; message: string; url: string; author?: string; at: number }[];
       /** Commits the push had beyond the ones kept here. */
       dropped?: number;
@@ -277,6 +278,7 @@ export type Digest =
       repo: RepoRef;
       action: 'published' | 'edited' | 'deleted';
       id: number;
+      previous: [string | null, string | null];
       tag: string;
       name: string;
       notes: string;
@@ -362,11 +364,13 @@ export function digest(event: string, p: Any): Digest | null {
       at: time(c?.timestamp),
     }));
     const all = Array.isArray(p.commits) ? p.commits.length : 0;
+    const after = str(p.after, 64);
     return {
       kind: 'push',
       installationId,
       repo,
       branch: ref.slice('refs/heads/'.length),
+      ...(after ? { after } : {}),
       commits: commits.filter((c: { sha: string }) => c.sha),
       ...(all > commits.length ? { dropped: all - commits.length } : {}),
       ...(all >= GITHUB_PUSH_MAX ? { capped: true } : {}),
@@ -376,12 +380,16 @@ export function digest(event: string, p: Any): Digest | null {
     const r = p.release as Any | undefined;
     if (!r || !num(r.id) || !['published', 'edited', 'deleted'].includes(p.action)) return null;
     if (r.draft) return null;
+    const bodyFrom: unknown = p.changes?.body?.from;
+    const nameFrom: unknown = p.changes?.name?.from;
     return {
       kind: 'release',
       installationId,
       repo,
       action: p.action,
       id: num(r.id),
+      previous: [typeof bodyFrom === 'string' ? str(bodyFrom, 50_000) : null,
+        typeof nameFrom === 'string' ? str(nameFrom, 300) : null],
       tag: str(r.tag_name, 200),
       name: str(r.name, 300) || str(r.tag_name, 200),
       notes: str(r.body, 50_000),

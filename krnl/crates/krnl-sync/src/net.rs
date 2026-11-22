@@ -69,6 +69,8 @@ const NOT_TAKEN: u32 = 1;
 pub(crate) const ROUND: Duration = Duration::from_secs(30);
 /// Maximum time to establish QUIC to one peer within a v2 round.
 const V2_DIAL: Duration = Duration::from_secs(5);
+/// Time to let QUIC drain before dropping the stopped v2 endpoint.
+const V2_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
 const CONFIRM: Duration = Duration::from_secs(10 * 60);
 
@@ -399,6 +401,16 @@ pub struct V2Node {
     transport: Arc<Transport>,
 }
 
+struct CancelPull<'a>(Option<&'a Connection>);
+
+impl Drop for CancelPull<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0 {
+            conn.close(NOT_TAKEN.into(), b"pull stopped");
+        }
+    }
+}
+
 impl V2Node {
     pub async fn start(
         device: &krnl_identity::DeviceKeys,
@@ -467,7 +479,12 @@ impl V2Node {
             Ok::<_, anyhow::Error>(dial.await??)
         })
         .await??;
-        self.transport.pull(&conn, &lease, request, deadline).await
+        let mut cancel = CancelPull(Some(&conn));
+        let result = self.transport.pull(&conn, &lease, request, deadline).await;
+        if result.is_ok() {
+            cancel.0 = None;
+        }
+        result
     }
 
     pub fn command_dialler(&self) -> framing::CommandDialler {
@@ -486,7 +503,10 @@ impl V2Node {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.router.shutdown().await?;
+        match tokio::time::timeout(V2_CLOSE_GRACE, self.router.shutdown()).await {
+            Ok(result) => result?,
+            Err(_) => tracing::debug!("dropping v2 endpoint after its close grace"),
+        }
         Ok(())
     }
 }

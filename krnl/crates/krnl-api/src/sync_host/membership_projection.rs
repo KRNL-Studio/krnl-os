@@ -112,8 +112,11 @@ pub(super) fn recover_terminal(host: &super::SyncHost) -> Result<()> {
     let manifest = app.store.read(|r| Ok(super::doc_content::active_sync_manifest(r)?))?;
     let Some(manifest) = manifest else { return Ok(()) };
     // An unfinished source or welcome is still recovered by the normal startup path.
-    if let Ok(state) = super::signed_state(&host.profile, &manifest.workspace) {
-        if state.waiting.is_empty() && state.devices.get(&host.profile.device.id()).is_some_and(|device| device.removed)
+    if let Ok(Some(snapshot)) = host.profile.capture_snapshot() {
+        let state = snapshot.state();
+        if state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == manifest.workspace.id())
+            && state.waiting.is_empty()
+            && state.devices.get(&host.profile.device.id()).is_some_and(|device| device.removed)
         {
             host.policy.publish(krnl_store::Scopes::default())?;
         }

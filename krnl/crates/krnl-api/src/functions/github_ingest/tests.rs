@@ -422,12 +422,23 @@ fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one
     renamed["name"] = json!("Changelog");
     renamed["body"] = json!("New notes");
     edited["release"] = renamed;
-    g.send("release", edited);
+    g.send("release", edited.clone());
     let first = &changelog(&g)[0];
     assert_eq!((&first["name"], &first["notes"]), (&json!("Changelog"), &json!("New notes")));
     g.send("release", release(1, "v1.0", "2026-10-02T00:00:00Z", "deleted"));
     let tags: Vec<Value> = changelog(&g).iter().map(|e| e["tag"].clone()).collect();
     assert_eq!(tags, [json!("v1.1")]);
+
+    let mut revised = edited.clone();
+    revised["release"]["body"] = json!("Corrected notes");
+    g.send("release", revised);
+    g.send_as("release", edited.clone(), Some("late-edit-another-id"), None);
+    assert_eq!(changelog(&g)[0]["notes"], "Corrected notes");
+    edited["changes"] = json!({"body":{"from":"Corrected notes"}});
+    g.send_as("release", edited, Some("intentional-edit-back"), None);
+    assert_eq!(changelog(&g)[0]["notes"], "New notes");
+    g.send_as("release", release(1, "v1.0", "2026-10-02T00:00:00Z", "published"), Some("late-publish"), None);
+    assert_eq!(changelog(&g).iter().map(|e| e["tag"].clone()).collect::<Vec<_>>(), [json!("v1.1")]);
 }
 
 // TS: hub/convex/github.ts:1163-1169,1199-1213 and hub/server/engine/runtime.ts:97-106.

@@ -187,3 +187,201 @@ async fn attachment_resume_after_both_listeners_restart_uses_the_saved_prefix() 
     assert_eq!(downloaded(&f.b, &f.bh, &source, &storage).await.as_ref(), data);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn bad_attachment_candidate_is_discarded_and_refetched_after_the_source_is_fixed() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Bad full digest").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let data = vec![0x42; part + 17];
+    let storage = upload(&f.a, &doc, &data).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    let replace = |bytes: &[u8]| {
+        f.a.store
+            .write(|w| {
+                let row = w.get(Table::Storage, &storage)?.unwrap();
+                let key = row["key"].as_str().unwrap();
+                assert_eq!(w.conn().execute("update fileChunks set bytes=?2 where id=?1 and n=0", (key, bytes))?, 1);
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    // Keep the signed manifest intact. The bad source sends a self-consistent frame checksum,
+    // so only checking the signed digest can detect these wrong bytes.
+    replace(&vec![0x21; data.len()]);
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap());
+    assert!(f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap_err().to_string().contains("digest"));
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    assert_eq!(received_offset(&f.b, &storage), None, "the bad prefix was retained");
+
+    replace(&data);
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap());
+    assert!(f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(downloaded(&f.b, &f.bh, &f.a_address, &storage).await.as_ref(), data);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn attachment_deleted_during_transfer_clears_staging_and_stays_unreadable() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Attachment removed during transfer").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let storage = upload(&f.a, &doc, &vec![0x12; part + 17]).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), Some(part as u64));
+    call(&f.a, "mutation", "filesAccess:detach", json!({"docId":doc,"storageId":storage})).await;
+    f.round().await;
+    f.bh.pull_with_imported_files(f.a_address.clone()).await.unwrap();
+    assert_eq!(received_offset(&f.b, &storage), None);
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn attachment_revoked_by_signed_scope_cut_clears_the_staged_prefix() {
+    let (a, workspace, project) = source(true).await;
+    let folder =
+        call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Files"})).await["value"].clone();
+    call(&a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[]})).await;
+    let doc = call(
+        &a,
+        "mutation",
+        "docs:create",
+        json!({"workspaceId":workspace,"projectId":project,"folderId":folder,"title":"Scoped file"}),
+    )
+    .await["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let f = Enrolled::from_source(a, workspace, project).await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    call(&f.a, "mutation", "folders:setAccess", json!({"folderId":folder, "members":[member["_id"]]})).await;
+    seal(&f.ah);
+    pull(&f.bh, &f.a_address).await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let storage = upload(&f.a, &doc, &vec![0x17; part + 29]).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    seal(&f.ah);
+    pull(&f.bh, &f.a_address).await;
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), Some(part as u64));
+    call(&f.a, "mutation", "folders:setAccess", json!({"folderId":folder, "members":[]})).await;
+    seal(&f.ah);
+    pull(&f.bh, &f.a_address).await;
+    f.bh.pull_with_imported_files(f.a_address.clone()).await.unwrap();
+    assert_eq!(received_offset(&f.b, &storage), None);
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn attachment_full_disk_leaves_no_partial_read_and_resumes() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Disk fills during transfer").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let data = vec![0x24; 4 * part + 17];
+    let storage = upload(&f.a, &doc, &data).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    for _ in 0..4 {
+        assert!(!f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap());
+    }
+    assert_eq!(received_offset(&f.b, &storage), Some((4 * part) as u64));
+
+    let old =
+        f.b.store
+            .write(|w| {
+                let count: u64 = w.conn().query_row("pragma page_count", [], |r| r.get(0))?;
+                let old: u64 = w.conn().query_row("pragma max_page_count", [], |r| r.get(0))?;
+                // Allow the final 17 bytes, but no duplicate canonical copy of the 960 KiB prefix.
+                let limit = count + 8;
+                w.conn().query_row(&format!("pragma max_page_count = {limit}"), [], |r| r.get::<_, u64>(0))?;
+                Ok(old)
+            })
+            .unwrap();
+    let error = f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("disk space") || error.to_string().contains("database or disk is full"),
+        "{error:#}"
+    );
+    assert_eq!(received_offset(&f.b, &storage), Some(data.len() as u64));
+    let pending = serde_json::to_value(f.bh.attachment_status().unwrap()).unwrap();
+    assert_eq!(pending, json!({"pendingFiles":1,"pendingBytes":0,"blockedReason":"disk_full"}));
+
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    f.b.store
+        .write(|w| {
+            w.conn().query_row(&format!("pragma max_page_count = {old}"), [], |r| r.get::<_, u64>(0))?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.ah.stop().await.unwrap();
+    assert!(f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap(), "publication reached for an offline source");
+    let file = call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await;
+    let url = file["value"]["url"].as_str().unwrap();
+    assert_eq!(http(&f.b, "GET", &url[url.find("/api/").unwrap()..], None, Vec::new()).await.as_ref(), data);
+    let pending = serde_json::to_value(f.bh.attachment_status().unwrap()).unwrap();
+    assert_eq!(pending, json!({"pendingFiles":0,"pendingBytes":0,"blockedReason":null}));
+    f.bh.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_bad_attachment_candidates_stop_requests_to_that_peer() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Repeatedly corrupt attachment").await;
+    let storage = upload(&f.a, &doc, b"good").await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    f.a.store
+        .write(|w| {
+            let row = w.get(Table::Storage, &storage)?.unwrap();
+            let key = row["key"].as_str().unwrap();
+            w.conn().execute("update fileChunks set bytes=?2 where id=?1 and n=0", (key, b"bad!".as_slice()))?;
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..3 {
+        assert!(f
+            .bh
+            .pull_attachment(f.a_address.clone(), id.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest"));
+    }
+
+    // Restart the receiver's transport and retry the same signed file and peer.
+    // It is still missing, but this peer will no longer be asked for these bytes.
+    f.bh.stop().await.unwrap();
+    f.bh.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), None);
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn attachment_status_tracks_missing_bytes_until_the_whole_file_is_readable() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Pending attachment status").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let data = vec![0x44; 2 * part + 17];
+    let storage = upload(&f.a, &doc, &data).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    let status = |host: &SyncHost| serde_json::to_value(host.attachment_status().unwrap()).unwrap();
+    assert_eq!(status(&f.bh), json!({"pendingFiles":1,"pendingBytes":data.len(),"blockedReason":null}));
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(status(&f.bh), json!({"pendingFiles":1,"pendingBytes":data.len()-part,"blockedReason":null}));
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+    assert_eq!(downloaded(&f.b, &f.bh, &f.a_address, &storage).await.as_ref(), data);
+    assert_eq!(status(&f.bh), json!({"pendingFiles":0,"pendingBytes":0,"blockedReason":null}));
+    f.stop().await;
+}

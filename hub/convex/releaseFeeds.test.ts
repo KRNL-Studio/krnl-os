@@ -111,14 +111,14 @@ async function world() {
   });
 
   let n = 0;
-  const send = async (event: string, payload: object, installation = INSTALLATION) => {
+  const send = async (event: string, payload: object, installation = INSTALLATION, delivery = `d-${++n}`) => {
     const body = JSON.stringify({ installation: { id: installation }, repository: REPO, ...payload });
     const response = await t.fetch('/api/github/webhook', {
       method: 'POST',
       body,
       headers: {
         'x-github-event': event,
-        'x-github-delivery': `d-${++n}`,
+        'x-github-delivery': delivery,
         'x-hub-signature-256': `sha256=${createHmac('sha256', SECRET).update(body).digest('hex')}`,
       },
     });
@@ -330,9 +330,10 @@ test('a feed goes with its repository, its product link and its installation, wi
       (await ctx.db.query('releaseFeedQueue').take(10)).length,
     ]);
   /** One change what changed? keeps refusing, so it stays with the feed. */
+  let pull = 8;
   const stall = async () => {
     w.state.reply = { ok: false, error: { code: 'forbidden', message: 'Not today.' } };
-    await w.send('pull_request', merged());
+    await w.send('pull_request', merged({ number: ++pull }));
     expect(await count()).toEqual([1, 1]);
   };
 
@@ -1165,4 +1166,19 @@ test('a push too big for what changed? has its messages shortened, and one as bi
   expect((w.sent[1].args.capture as { commits: unknown[] }).commits).toHaveLength(100);
   await w.send('push', push('refs/heads/main', 2047));
   expect(w.sent[2].args.capture).not.toHaveProperty('capped');
+});
+
+test('a merged change is sent once across delivery IDs and after delivery receipts expire', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  await w.send('pull_request', merged(), INSTALLATION, 'first');
+  expect(w.sent).toHaveLength(1);
+  await w.send('pull_request', merged(), INSTALLATION, 'second');
+  await w.t.run(async (ctx) => {
+    for (const row of await ctx.db.query('githubDeliveries').take(10))
+      await ctx.db.patch('githubDeliveries', row._id, { at: 1 });
+  });
+  await w.send('pull_request', merged({ number: 10 }), INSTALLATION, 'another-pull');
+  await w.send('pull_request', merged(), INSTALLATION, 'first');
+  expect(w.sent.map((body) => body.args.capture.pull)).toMatchObject([{ number: 9 }, { number: 10 }]);
 });

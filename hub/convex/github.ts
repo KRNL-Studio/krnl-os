@@ -11,7 +11,7 @@ import { projectFor } from './agentApi';
 import { agentMember, caller, type Caller } from './lib/agentCaller';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
-import { forwardToReleases } from './releaseFeeds';
+import { forwardToReleases, rememberGithubRelease } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
 import { hadKey, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -1152,14 +1152,22 @@ async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' 
   const { rows: entries } = await takeVisible(
     ctx.db.query('changelogEntries').withIndex('by_releaseId', (q) => q.eq('releaseId', d.id)),
     50,
-    async (e) => !!(await liveProject(ctx, e.projectId)),
+    async (e) => e.repoId === d.repo.id && !!(await liveProject(ctx, e.projectId)),
   );
+  const identity = ['release', d.repo.id, d.id, d.action,
+    d.action === 'edited' ? [d.tag, d.name, d.notes, d.url, d.prerelease, d.previous ?? [null, null]] : null];
+  const workspaces = new Set([...places.map(({ project }) => project.workspaceId), ...entries.map((entry) => entry.workspaceId)]);
+  const fresh = new Set<Id<'workspaces'>>();
+  for (const workspaceId of workspaces) {
+    if (await rememberGithubRelease(ctx, workspaceId, identity)) fresh.add(workspaceId);
+  }
   if (d.action === 'deleted') {
-    for (const e of entries) await ctx.db.delete('changelogEntries', e._id);
+    for (const e of entries)
+      if (fresh.has(e.workspaceId)) await ctx.db.delete('changelogEntries', e._id);
     return;
   }
   if (d.action === 'edited') {
-    for (const e of entries)
+    for (const e of entries.filter((entry) => fresh.has(entry.workspaceId)))
       await ctx.db.patch('changelogEntries', e._id, {
         tag: d.tag,
         name: d.name,
@@ -1171,7 +1179,7 @@ async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' 
   }
   const already = new Set(entries.map((e) => e.projectId));
   for (const { project } of places) {
-    if (already.has(project._id)) continue;
+    if (!fresh.has(project.workspaceId) || already.has(project._id)) continue;
     const previous = await ctx.db
       .query('changelogEntries')
       .withIndex('by_projectId_and_repoId_and_publishedAt', (q) =>

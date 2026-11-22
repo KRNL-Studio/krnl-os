@@ -190,24 +190,6 @@ impl ProfileControl {
             return Ok(json!({}));
         }
         let mut session = self.session.lock().await;
-        // Keep application writes out of source and replica installation. The store also
-        // checks the snapshot head when a scheduler write changes the source underneath it.
-        let _requests = if matches!(
-            action,
-            Action::Create { .. }
-                | Action::Accept { request: Some(_), .. }
-                | Action::AcceptHistorical { .. }
-                | Action::Accept { welcome: Some(_), .. }
-                | Action::PairAccept { .. }
-                | Action::Recover { welcome: Some(_), .. }
-                | Action::Leave
-                | Action::HandoffAuthority { .. }
-                | Action::AcceptAuthority { .. }
-        ) {
-            Some(self.requests.write().await)
-        } else {
-            None
-        };
         if matches!(action, Action::OptIn) {
             if !self.status().rollout_enabled {
                 return Err((StatusCode::FORBIDDEN, "rollout_disabled"));
@@ -263,12 +245,22 @@ impl ProfileControl {
                 Ok(json!({}))
             }
             Action::Leave => {
+                // A round using its old settings must finish refreshing local readiness
+                // before leave publishes the terminal state.
+                let work = self.work.lock().await;
+                let requests = self.requests.write().await;
                 session.settings.left = true;
                 write_meta(&self.app.store, SETTINGS, &session.settings).map_err(|_| UNAVAILABLE)?;
-                // Withdraw app and ingress access before stopping the endpoint.
                 self.set_words_pending(false);
-                self.stopped(SyncState::Removed, false);
+                self.status.send_modify(|status| {
+                    status.state = SyncState::Removed;
+                    status.address = None;
+                    status.active = false;
+                });
+                drop(requests);
+                self.withdraw();
                 self.stop(&mut session).await.map_err(|_| UNAVAILABLE)?;
+                drop(work);
                 self.stopped(SyncState::Removed, false);
                 session.exchange = Exchange::default();
                 Ok(json!({}))
@@ -297,6 +289,8 @@ impl ProfileControl {
                 if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
                     return Err(CONFLICT);
                 }
+                // The blocking action may take the app gate to install a profile or
+                // hand off authority, after this round has released its work lock.
                 let work = self.work.lock().await;
                 let job = self.clone();
                 let mut exchange = std::mem::take(&mut session.exchange);
@@ -308,8 +302,8 @@ impl ProfileControl {
                 })
                 .await
                 .map_err(|_| UNAVAILABLE)?;
-                drop(work);
                 (session.settings, session.exchange) = (outcome.1, outcome.2);
+                drop(work);
                 let result = outcome.0.map_err(|error| {
                     if error.is::<super::import_repair::RepairRequired>() {
                         (StatusCode::CONFLICT, "import_provenance_required")
@@ -367,10 +361,12 @@ impl ProfileControl {
         let profile = self.host()?.profile();
         match action {
             Action::HandoffAuthority { successor, expected_epoch } => {
+                let _requests = self.requests.blocking_write();
                 let transfer = self.host()?.handoff_authority(successor, expected_epoch)?;
                 Ok(json!({"transfer": transfer}))
             }
             Action::AcceptAuthority { transfer } => {
+                let _requests = self.requests.blocking_write();
                 let epoch = self.host()?.accept_authority_handoff(&transfer)?;
                 Ok(json!({"authorityEpoch": epoch}))
             }
@@ -424,7 +420,7 @@ impl ProfileControl {
             } => {
                 let (invite, request) = exchange.joining.as_ref().context("no active invitation request")?;
                 let welcome: Welcome = open(profile, &welcome)?;
-                self.stage_replica(&welcome)?;
+                let _requests = self.stage_replica(&welcome)?;
                 sync.accept_onboarding(|o| {
                     o.accept_join_v2(invite, request, &welcome.pin, &welcome.entries, LocalWorkspace::Empty)
                 })?;
@@ -510,7 +506,7 @@ impl ProfileControl {
             Action::PairAccept { approval } => {
                 let asking = exchange.asking.as_ref().context("no current pairing request")?;
                 let PairWelcome { approval, welcome } = open(profile, &approval)?;
-                self.stage_replica(&welcome)?;
+                let _requests = self.stage_replica(&welcome)?;
                 sync.accept_onboarding(|o| {
                     o.accept_pair_v2(asking, &approval, &welcome.pin, &welcome.entries, LocalWorkspace::Empty)
                 })?;
@@ -579,7 +575,7 @@ impl ProfileControl {
             } => {
                 let (workspace, person) = exchange.recovering.context("no current recovery request")?;
                 let welcome: Welcome = open(profile, &welcome)?;
-                self.stage_replica(&welcome)?;
+                let _requests = self.stage_replica(&welcome)?;
                 sync.accept_onboarding(|o| {
                     o.accept_recovery_v2(workspace, person, &welcome.pin, &welcome.entries, LocalWorkspace::Empty)
                 })?;
@@ -611,6 +607,7 @@ impl ProfileControl {
         let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
         let scopes: Vec<_> =
             baseline.scopes.into_iter().filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_))).collect();
+        let _requests = self.requests.blocking_write();
         let welcome = self
             .host()?
             .admit_person(state.workspace, &request, &scopes, historical_member, |next, entries, recipient| {
@@ -708,6 +705,15 @@ impl ProfileControl {
                 r.baseline_legacy_head_v2()?,
                 baseline,
             ))
+        })?;
+        let _requests = self.requests.blocking_write();
+        profile.store.read(|r| {
+            ensure!(r.baseline_legacy_head_v2()? == head, "legacy source changed after the baseline snapshot");
+            ensure!(
+                ctx.user(r)?.is_some_and(|user| user["_id"].as_str() == Some(owner.as_str())),
+                "source sign-in changed after the baseline snapshot"
+            );
+            Ok(())
         })?;
         write_meta(&profile.store, SOURCE, source)?;
         if profile.workspace()?.is_none() {
@@ -816,7 +822,7 @@ impl ProfileControl {
         })
     }
 
-    fn stage_replica(&self, welcome: &Welcome) -> Result<()> {
+    fn stage_replica(&self, welcome: &Welcome) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
         let state = krnl_identity::replay(&welcome.pin.workspace, &welcome.entries)?;
         ensure!(
             state
@@ -834,11 +840,13 @@ impl ProfileControl {
                 && welcome.address.ip_addrs().all(|addr| self.loopback && addr.ip().is_loopback()),
             "welcome contains untrusted transport addresses"
         );
+        let requests = self.requests.blocking_write();
         ensure!(
             self.pending_pin()?.is_none_or(|previous| previous == welcome.pin),
             "another enrollment is already staged"
         );
-        write_meta(&self.app.store, REPLICA, welcome)
+        write_meta(&self.app.store, REPLICA, welcome)?;
+        Ok(requests)
     }
 
     fn pending_pin(&self) -> Result<Option<WelcomeV2>> {

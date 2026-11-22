@@ -8,7 +8,8 @@ impl V2Profile {
     /// Unchanged or increasing-only edits return false, leaving normal grants to their caller.
     pub fn author_scope_reduction(&self, select: impl FnOnce(&State) -> Result<Vec<ScopePolicy>>) -> Result<bool> {
         let _gate = self.profile.busy.lock().unwrap();
-        let (state, mut log) = self.graph()?;
+        let (state, log) = self.graph()?;
+        let mut log = log.as_ref().clone();
         self.reconcile()?;
         let selected = select(&state)?;
         let controls = state.shared_controls().context("shared policy is unavailable")?;

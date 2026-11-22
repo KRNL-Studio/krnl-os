@@ -738,6 +738,7 @@ pub struct Push {
     pub installation_id: f64,
     pub repo: RepoRef,
     pub branch: Option<WebhookText>,
+    pub after: Option<WebhookText>,
     pub commits: Vec<Commit>,
     /// Commits the push had beyond the ones kept here.
     pub dropped: Option<usize>,
@@ -752,6 +753,8 @@ pub struct Release {
     /// "published", "edited" or "deleted".
     pub action: &'static str,
     pub id: f64,
+    /// Previous body and name sent for an edit, when the provider has them.
+    pub previous: [Option<WebhookText>; 2],
     pub tag: WebhookText,
     pub name: WebhookText,
     pub notes: WebhookText,
@@ -905,10 +908,12 @@ pub fn digest(event: &str, p: &Value, now: f64) -> Option<Digest> {
             .collect();
         // Counted before the commits without a sha are left out.
         let kept = commits.len();
+        let after = text(of(p, "after"), 64);
         return Some(Digest::Push(Push {
             installation_id,
             repo,
             branch: Some(reference),
+            after: (!after.is_empty()).then_some(after),
             commits: commits.into_iter().filter(|c| !c.sha.is_empty()).collect(),
             dropped: (all.len() > kept).then(|| all.len() - kept),
             capped: all.len() >= GITHUB_PUSH_MAX,
@@ -927,11 +932,17 @@ pub fn digest(event: &str, p: &Value, now: f64) -> Option<Digest> {
         }
         let tag = text(of(r, "tag_name"), 200);
         let name = text(of(r, "name"), 300);
+        let changes = of(p, "changes");
+        let previous = [("body", 50_000), ("name", 300)].map(|(field, limit)| {
+            let value = of(of(changes, field), "from").filter(|value| value.is_string());
+            value.map(|value| text(Some(value), limit))
+        });
         return Some(Digest::Release(Release {
             installation_id,
             repo,
             action,
             id: num(of(r, "id")),
+            previous,
             name: if name.is_empty() { tag.clone() } else { name },
             tag,
             notes: text(of(r, "body"), 50_000),

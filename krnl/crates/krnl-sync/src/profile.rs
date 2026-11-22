@@ -38,8 +38,11 @@ use crate::scope::Scope;
 use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
+#[path = "profile/capture.rs"]
+mod capture;
 mod imported_source;
 pub mod welcome_v2;
+pub use capture::CaptureSnapshot;
 pub use v2::{MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
@@ -55,10 +58,12 @@ pub struct Profile {
     busy: Mutex<()>,
     /// Verified entries and their replay results, invalidated together on log changes.
     opened: Mutex<Option<OpenedLog>>,
+    capture: Mutex<(u64, Option<Arc<CaptureSnapshot>>)>,
 }
 
 struct OpenedLog {
-    entries: BTreeMap<Hash32, Entry>,
+    generation: u64,
+    entries: Arc<BTreeMap<Hash32, Entry>>,
     current: Option<Arc<State>>,
     historical: Option<(Vec<Hash32>, Arc<State>)>,
 }
@@ -212,7 +217,15 @@ impl Profile {
         let device = DeviceKeys::from_root(root);
         let db = Arc::new(SyncDb::open(&dir.join("sync.db"), &device.sync_database_key())?);
         let token = format!("local|{}", store.device());
-        let profile = Profile { store, device, token, db, busy: Mutex::new(()), opened: Mutex::new(None) };
+        let profile = Profile {
+            store,
+            device,
+            token,
+            db,
+            busy: Mutex::new(()),
+            opened: Mutex::new(None),
+            capture: Mutex::new((u64::MAX, None)),
+        };
         // Before the app writes anything, so a change it makes now is stamped after the kept ones.
         // A store holding another export of the workspace takes nothing (`receive` says why).
         if !profile.v2_pinned()? && profile.workspace()?.is_some() {
@@ -272,16 +285,17 @@ impl Profile {
     }
 
     fn opened(&self) -> Result<BTreeMap<Hash32, Entry>> {
-        self.with_opened(|log| Ok(log.entries.clone()))
+        self.with_opened(|log| Ok(log.entries.as_ref().clone()))
     }
 
     fn with_opened<T>(&self, read: impl FnOnce(&mut OpenedLog) -> Result<T>) -> Result<T> {
         let mut cache = self.opened.lock().unwrap();
-        if let Some(log) = cache.as_mut() {
+        let generation = self.db.capture_generation();
+        if let Some(log) = cache.as_mut().filter(|log| log.generation == generation) {
             return read(log);
         }
         let entries = self.db.entries()?.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect();
-        read(cache.insert(OpenedLog { entries, current: None, historical: None }))
+        read(cache.insert(OpenedLog { generation, entries: Arc::new(entries), current: None, historical: None }))
     }
 
     /// Refuse to act on a log this version does not understand enough of: until it is updated, the
@@ -335,6 +349,7 @@ impl Profile {
     /// workspace its own: a crash between the two leaves it in no workspace, free to try again.
     fn add_entries_to(&self, ws: WorkspaceId, entries: &[SignedEntry]) -> Result<usize> {
         let mut cache = self.opened.lock().unwrap();
+        let generation = self.db.capture_generation();
         let mut added = 0;
         for e in entries {
             let hash = e.hash();
@@ -346,10 +361,15 @@ impl Profile {
                 added += 1;
             }
             let Some(log) = cache.as_mut() else { continue };
-            if let std::collections::btree_map::Entry::Vacant(slot) = log.entries.entry(hash) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = Arc::make_mut(&mut log.entries).entry(hash) {
                 slot.insert(entry);
                 log.current = None;
                 log.historical = None;
+            }
+        }
+        if let Some(log) = cache.as_mut().filter(|log| log.generation == generation) {
+            if self.db.capture_generation() == generation + added as u64 {
+                log.generation = generation + added as u64;
             }
         }
         Ok(added)
@@ -1141,9 +1161,9 @@ mod v2 {
         V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
     };
 
-    const MODE: &str = "workspace/2";
+    pub(super) const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
-    const SOURCE_INTENT: &str = "source-intent/2";
+    pub(super) const SOURCE_INTENT: &str = "source-intent/2";
     const SCOPED_SEED_CURSOR: &str = "scoped-seed-cursor/2";
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
@@ -1158,6 +1178,11 @@ mod v2 {
         fn attachment_scope(&self, _read: &Read<'_>, _row: &TypedRowId) -> Option<Scope> {
             None
         }
+        /// Resolve a local reference using the same verified snapshot as the capture plan.
+        fn capture_attachment_scope(&self, read: &Read<'_>, _state: &State, row: &TypedRowId) -> Option<Scope> {
+            self.attachment_scope(read, row)
+        }
+
         /// Read a bounded part from the current published attachment.
         fn read_blob_part(
             &self,
@@ -1178,6 +1203,11 @@ mod v2 {
         fn optional_target_scope(&self, _read: &Read<'_>, _row: &TypedRowId) -> Option<Scope> {
             None
         }
+        /// Validate that this app transaction used the projection of the same signed policy.
+        fn check_capture_projection(&self, _read: &Read<'_>, _projection: Hash32) -> Result<()> {
+            Ok(())
+        }
+
         /// Called after the app-store and sync head commits. Consume durable dirty generations
         /// separately on startup and after successful apply/repair, including a lost callback.
         fn committed(&self, writes: Scopes);
@@ -1198,10 +1228,10 @@ mod v2 {
     }
 
     #[derive(Serialize, Deserialize)]
-    struct SourceIntent {
-        workspace: WorkspaceId,
+    pub(super) struct SourceIntent {
+        pub(super) workspace: WorkspaceId,
         manifest: [u8; 32],
-        entries: Vec<SignedEntry>,
+        pub(super) entries: Vec<SignedEntry>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1255,26 +1285,23 @@ mod v2 {
             let policy_check = policy.clone();
             profile.store.set_sync_write_check(move |tx, seq, rows| {
                 if !rows.iter().any(shared_capture) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let profile = weak.upgrade().context("v2 profile was closed")?;
-                let db = &profile.db;
-                ensure!(!db.has_pending_v2_removal()?, "signed removal is awaiting publication");
-                let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
-                    (postcard::from_bytes(&bytes)?, Vec::new())
-                } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
-                    let intent: SourceIntent = postcard::from_bytes(&bytes)?;
-                    (intent.workspace, intent.entries)
-                } else {
-                    (WelcomeOnboarding::pending_workspace(db)?.context("v2 workspace is not pinned")?, Vec::new())
-                };
-                let mut log = profile.opened()?;
-                for entry in pending {
-                    log.insert(entry.hash(), entry.open()?);
-                }
-                let state = replay_opened(&workspace, &log)?;
-                let plan = plan_outbox(tx, &state, &log, profile.device.id(), policy_check.as_ref(), rows, None)?;
-                tx.save_sync_outbox_plan_v2(seq, &serde_json::to_vec(&plan)?)
+                let snapshot = profile.current_capture().context("signed capture policy is not ready")?;
+                policy_check.check_capture_projection(tx, snapshot.projection())?;
+                let plan = plan_outbox_with_rotation(
+                    tx,
+                    snapshot.state(),
+                    profile.device.id(),
+                    policy_check.as_ref(),
+                    rows,
+                    None,
+                    |scope| Ok(snapshot.needs_rotation(scope)),
+                )?;
+                tx.save_sync_outbox_plan_v2(seq, &serde_json::to_vec(&plan)?)?;
+                let generation = snapshot.generation();
+                Ok(Some(Box::new(move |commit| profile.db.commit_capture(generation, commit))))
             });
             Self {
                 profile,
@@ -1314,9 +1341,12 @@ mod v2 {
             self.onboarding().pending_welcome()?.map(|pin| pin.workspace).context("v2 sync is not enabled")
         }
 
-        pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
+        pub(super) fn graph(&self) -> Result<(State, Arc<BTreeMap<Hash32, Entry>>)> {
             self.resume_removal()?;
             let workspace = self.workspace()?;
+            if let Err(error) = self.profile.capture_snapshot() {
+                tracing::debug!(%error, "signed capture snapshot is awaiting publication");
+            }
             self.profile.with_opened(|log| Ok((log.state(workspace)?.as_ref().clone(), log.entries.clone())))
         }
 
@@ -1393,6 +1423,7 @@ mod v2 {
             let intent = SourceIntent { workspace, manifest: pin.baseline.0, entries: entries.to_vec() };
             self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
             self.boundary(Boundary::BeforeSource)?;
+            self.profile.capture_snapshot()?;
             let installed = self.profile.store.write(|tx| {
                 require_matching_origin(workspace_origin(tx, pin.workspace_row.id())?.as_ref(), pin.origin.as_ref())?;
                 WelcomeOnboarding::begin_pinned_baseline(
@@ -1434,7 +1465,10 @@ mod v2 {
                 return Err(error);
             }
             self.boundary(Boundary::AfterSource)?;
-            self.recover_source()
+            self.recover_source()?;
+            self.profile.capture_snapshot()?;
+            self.policy.committed(Scopes::default());
+            Ok(())
         }
 
         fn stage_scoped_baseline(&self, tx: &krnl_store::Write<'_>, state: &State, pin: &WelcomeV2) -> Result<()> {
@@ -1832,14 +1866,25 @@ mod v2 {
         pub fn poll_onboarding(&self) -> Result<Onboarding> {
             {
                 let _gate = self.profile.busy.lock().unwrap();
-                if self.db().kv_get(SOURCE_INTENT)?.is_none()
-                    && (self.db().kv_get(MODE)?.is_some() || self.onboarding().pending_welcome()?.is_some())
-                    && self.is_active(&self.graph()?.0)?
-                {
-                    return Ok(Onboarding::Active);
+                if self.db().kv_get(SOURCE_INTENT)?.is_none() {
+                    let welcome = self.onboarding().pending_welcome()?;
+                    if self.db().kv_get(MODE)?.is_some() || welcome.is_some() {
+                        let (state, _) = self.graph()?;
+                        if self.is_active(&state)? {
+                            return Ok(Onboarding::Active);
+                        }
+                        if self.baseline_ready(&state)? && welcome.is_some() && !self.has_app_principal(&state)? {
+                            return Ok(Onboarding::CatchingUp);
+                        }
+                    }
                 }
             }
             self.recover()
+        }
+
+        fn has_app_principal(&self, state: &State) -> Result<bool> {
+            let pin = WelcomeV2::from_state(state, self.profile.device.id())?;
+            self.profile.store.read(|r| Ok(r.get(Table::Users, pin.user_row.id())?.is_some()))
         }
 
         fn baseline_ready(&self, state: &State) -> Result<bool> {
@@ -1863,7 +1908,8 @@ mod v2 {
         }
 
         pub async fn start(self: &Arc<Self>, net: Net, admission: Arc<dyn V2Admission>) -> Result<V2Node> {
-            self.recover()?;
+            let profile = self.clone();
+            tokio::task::spawn_blocking(move || profile.recover()).await??;
             V2Node::start(&self.profile.device, self.profile.db.clone(), net, self.clone(), admission).await
         }
 
@@ -2629,6 +2675,7 @@ mod v2 {
             if self.onboarding().pending_welcome()?.is_some()
                 && state.waiting.is_empty()
                 && self.baseline_ready(&state)?
+                && self.has_app_principal(&state)?
                 && !self.is_active(&state)?
             {
                 self.onboarding().resume_onboarding_v2()?;
@@ -2861,10 +2908,25 @@ mod v2 {
         rows: Vec<CapturedV2Mutation>,
         legacy_at: Option<i64>,
     ) -> Result<OutboxPlan> {
+        plan_outbox_with_rotation(read, state, local, policy, rows, legacy_at, |scope| {
+            v2_scope_needs_rotation(state, log, scope)
+        })
+    }
+
+    fn plan_outbox_with_rotation(
+        read: &Read<'_>,
+        state: &State,
+        local: DeviceId,
+        policy: &dyn ProfilePolicy,
+        rows: Vec<CapturedV2Mutation>,
+        legacy_at: Option<i64>,
+        needs_rotation: impl Fn(&Scope) -> Result<bool>,
+    ) -> Result<OutboxPlan> {
         let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
         let mut view = View::new(read, state, policy)?;
         view.legacy_at = legacy_at;
         view.protect_references = true;
+        view.capture_rows = Some(Default::default());
         let mut references = Vec::new();
         // The app transaction already authorized all of these rows. Keep that snapshot's
         // dependency decisions, including the before images of rows deleted together.
@@ -2912,13 +2974,12 @@ mod v2 {
             let route = admit_row(&view, &mutation, captured.before.as_ref(), &scope).map_err(row_error)?;
             for reference in reference_plan(&mutation.row, route) {
                 ensure!(
-                    v2_key_reader(state, &reference.target, local)
-                        && !v2_scope_needs_rotation(state, log, &reference.target)?,
+                    v2_key_reader(state, &reference.target, local) && !needs_rotation(&reference.target)?,
                     "reference target is outside readable scope or needs rotation"
                 );
                 references.push(reference);
             }
-            ensure!(!v2_scope_needs_rotation(state, log, &scope)?, "scope needs rotation before capturing writes");
+            ensure!(!needs_rotation(&scope)?, "scope needs rotation before capturing writes");
             groups.entry(scope).or_default().push(mutation);
         }
         seal::check_outbox(state, local, &groups)?;
@@ -2943,6 +3004,7 @@ mod v2 {
         policy: &'a dyn ProfilePolicy,
         workspace: TypedRowId,
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
+        capture_rows: Option<std::cell::RefCell<BTreeMap<TypedRowId, RowState>>>,
         legacy_at: Option<i64>,
         protect_references: bool,
         source_seed: bool,
@@ -2960,11 +3022,42 @@ mod v2 {
                 policy,
                 workspace: TypedRowId::new(Table::Workspaces, bootstrap.workspace_row.clone())?,
                 overlay: BTreeMap::new(),
+                capture_rows: None,
                 legacy_at: None,
                 protect_references: false,
                 source_seed: false,
                 resolved_references: BTreeMap::new(),
                 blob_db: None,
+            })
+        }
+
+        fn stored_row(&self, id: &TypedRowId) -> Result<RowState> {
+            if id.table() == Table::Members {
+                let doc = self.read.get(Table::Members, id.id())?;
+                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
+                return Ok(doc
+                    .filter(|doc| {
+                        doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
+                            && (historical
+                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
+                                    self.state.devices.keys().any(|device| {
+                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
+                                    })
+                                }))
+                    })
+                    .map_or(RowState::Missing, RowState::Live));
+            }
+            if let Some(seq) = self.legacy_at {
+                if let Some(before) = self.read.next_sync_before_v2(seq, id)? {
+                    return Ok(before.map_or(RowState::Missing, RowState::Live));
+                }
+            }
+            Ok(match self.read.sync_row_state_v2(id)? {
+                SyncRowStateV2::Live(_) => {
+                    self.read.get(id.table(), id.id())?.map_or(RowState::Missing, RowState::Live)
+                }
+                SyncRowStateV2::Tombstoned(_) => RowState::Tombstoned,
+                _ => RowState::Missing,
             })
         }
 
@@ -3097,33 +3190,13 @@ mod v2 {
             if let Some(doc) = self.overlay.get(id) {
                 return Ok(doc.clone().map_or(RowState::Tombstoned, RowState::Live));
             }
-            if id.table() == Table::Members {
-                let doc = self.read.get(Table::Members, id.id())?;
-                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
-                return Ok(doc
-                    .filter(|doc| {
-                        doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
-                            && (historical
-                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
-                                    self.state.devices.keys().any(|device| {
-                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
-                                    })
-                                }))
-                    })
-                    .map_or(RowState::Missing, RowState::Live));
+            let Some(cache) = &self.capture_rows else { return self.stored_row(id) };
+            if let Some(row) = cache.borrow().get(id) {
+                return Ok(row.clone());
             }
-            if let Some(seq) = self.legacy_at {
-                if let Some(before) = self.read.next_sync_before_v2(seq, id)? {
-                    return Ok(before.map_or(RowState::Missing, RowState::Live));
-                }
-            }
-            Ok(match self.read.sync_row_state_v2(id)? {
-                SyncRowStateV2::Live(_) => {
-                    self.read.get(id.table(), id.id())?.map_or(RowState::Missing, RowState::Live)
-                }
-                SyncRowStateV2::Tombstoned(_) => RowState::Tombstoned,
-                _ => RowState::Missing,
-            })
+            let row = self.stored_row(id)?;
+            cache.borrow_mut().insert(id.clone(), row.clone());
+            Ok(row)
         }
 
         fn epoch(&self, place: &Place, feature: Feature) -> Option<u64> {
@@ -3173,6 +3246,9 @@ mod v2 {
         }
 
         fn attachment_scope(&self, id: &TypedRowId) -> Option<Scope> {
+            if self.capture_rows.is_some() && self.legacy_at.is_none() {
+                return self.policy.capture_attachment_scope(self.read, self.state, id);
+            }
             self.policy.attachment_scope(self.read, id)
         }
 
@@ -3640,7 +3716,7 @@ mod v2_tests {
                 None => {
                     // Exercise the legacy outbox fallback for a captured user created
                     // before the authority installed its precommit check and binding.
-                    a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+                    a_profile.store.set_sync_write_check(|_, _, _| Ok(None));
                     let id = a_profile.store.write(|w| w.insert(Table::Users, doc(json!({"name":"Alex"})))).unwrap();
                     a = Arc::new(V2Profile::new(a_profile.clone(), a_pub.clone()));
                     TypedRowId::new(Table::Users, id).unwrap()
@@ -4096,9 +4172,58 @@ mod v2_tests {
     }
 
     #[test]
+    fn v2_capture_commits_while_the_sync_transaction_and_graph_are_held() {
+        use std::{sync::mpsc, time::Duration};
+
+        let f = Fixture::new(true);
+        f.issue(&f.a_profile, "warm capture");
+        let frontier = f.a.graph().unwrap().0.heads;
+        let cursor = f.a.db().v2_outbound_cursor().unwrap() as i64;
+        let (written, completion) = mpsc::channel();
+        let result = std::thread::scope(|threads| {
+            let _graph = f.a_profile.opened.lock().unwrap();
+            f.a.db().hold_write_transaction(|| {
+                let f = &f;
+                threads.spawn(move || {
+                    let id = f
+                        .a_profile
+                        .store
+                        .write_for_request(|w| {
+                            w.insert(
+                                Table::Issues,
+                                doc(json!({
+                                    "title":"independent local issue", "projectId":f.project.id(),
+                                    "workspaceId":f.issues.workspace.id()
+                                })),
+                            )
+                        })
+                        .unwrap();
+                    written.send(id).unwrap();
+                });
+                completion.recv_timeout(Duration::from_secs(3))
+            })
+        });
+        let id = result.expect("local create waited for the sync transaction or verified graph");
+        f.a_profile
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Issues, &id)?.is_some());
+                let outbox = r.sync_outbox_v2(cursor, 16)?;
+                let (seq, rows) = outbox.last_key_value().expect("local create was captured");
+                assert!(rows.iter().any(|row| row.mutation.row.id() == id));
+                let plan = r.sync_outbox_plan_v2(*seq)?.expect("capture plan committed with the local create");
+                let plan: serde_json::Value = serde_json::from_slice(&plan)?;
+                assert_eq!(plan["frontier"], serde_json::to_value(&frontier)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn v2_profile_known_removal_blocks_capture_until_a_fresh_key_can_seal() {
         let f = Fixture::new(true);
         let (before, log) = f.a.graph().unwrap();
+        assert!(f.a_profile.current_capture().is_some());
         let old = crate::keys::make_v2_epoch_key(&before, &log, &f.issues, &f.a_profile.device).unwrap();
         let retired = f.stream(&f.b_profile);
         f.a.retain_controls(&[f.removal(&f.b_profile, &retired, Default::default())]).unwrap();
@@ -4776,7 +4901,7 @@ mod v2_tests {
         for legacy in [false, true] {
             let f = Fixture::new(true);
             if legacy {
-                f.a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+                f.a_profile.store.set_sync_write_check(|_, _, _| Ok(None));
             }
             let parent = f.issue(&f.a_profile, "parent");
             f.a.seal_outbox().unwrap();
@@ -4898,6 +5023,43 @@ mod v2_tests {
     }
 
     #[tokio::test]
+    async fn v2_profile_dropping_a_pull_closes_its_open_connection() {
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = Arc::new(f.a.start(Net::loopback(), admission).await.unwrap());
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(iroh::SecretKey::from_bytes(&f.b_profile.device.endpoint_seed()))
+            .alpns(vec![crate::net::SYNC_V2_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = server.addr();
+        let (opened, pending) = tokio::sync::oneshot::channel();
+        let remote = server.clone();
+        let waiting = tokio::spawn(async move {
+            let connection = remote.accept().await.unwrap().await.unwrap();
+            let _streams = connection.accept_bi().await.unwrap();
+            opened.send(()).unwrap();
+            connection.closed().await
+        });
+        let node = a.clone();
+        let pull = tokio::spawn(async move { node.pull(addr, V2Profile::control_request()).await });
+        tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        pull.abort();
+        assert!(pull.await.unwrap_err().is_cancelled());
+        let close = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(matches!(close, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.reason.as_ref() == b"pull stopped"));
+        Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+        server.close().await;
+    }
+
+    #[tokio::test]
     async fn v2_profile_removal_interrupts_the_next_frame_in_an_open_round() {
         use crate::net::framing::{Direction, PageRequest, Target};
 
@@ -5013,6 +5175,17 @@ mod v2_tests {
             assert_eq!(profile.poll_onboarding().unwrap(), welcome_v2::Onboarding::Active);
             assert_eq!(&*profile.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
         }
+    }
+
+    #[test]
+    fn v2_profile_replica_awaiting_its_principal_leaves_recovery_to_the_pull() {
+        let f = Fixture::new(false);
+        assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+        let cursor = "reconcile-cursor/3";
+        let checkpoint = postcard::to_stdvec(&(i64::MAX, true)).unwrap();
+        f.b.db().kv_set(cursor, &checkpoint).unwrap();
+        assert_eq!(f.b.poll_onboarding().unwrap(), Onboarding::CatchingUp);
+        assert_eq!(&*f.b.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
     }
 
     #[test]
