@@ -240,6 +240,7 @@ class Scenario:
         self.mode = mode
         self.relay = relay
         self.result = {"head": args.head, "case": label, "source": source.side, "join": mode,
+                       "build_profile": getattr(args, "build_profile", "dev"),
                        "network": "forced-relay" if relay else "native-auto",
                        "workloads": args.workload or ["app", "attachments", "restart", "burst"], "checks": []}
 
@@ -252,7 +253,8 @@ class Scenario:
             result.update(status="fail", detail=str(error) if isinstance(error, CheckError) else type(error).__name__)
             owner, source = SOURCES[name.split("/")[0]]
             with (self.args.logs.parent / "findings.txt").open("a") as log:
-                print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
+                profile = getattr(self.args, "build_profile", "dev")
+                print(f"{self.args.head[:8]} | {profile} build | {self.label} | {name} | {result['detail']} | owner {owner} "
                       f"| suspect {source} | logs {self.logs}"
                       f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
@@ -660,6 +662,8 @@ def main():
     parser.add_argument("--mac-core", required=True, type=Path)
     parser.add_argument("--rog-core", required=True, type=Path)
     parser.add_argument("--head", required=True)
+    parser.add_argument("--build-profile", choices=("dev", "release"), default="dev",
+                        help="Cargo profile recorded alongside the supplied binary receipts")
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--logs", required=True, type=Path)
     parser.add_argument("--lan", nargs="+", default=["192.168.1.140", "192.168.1.86"])
@@ -728,13 +732,14 @@ def main():
                     detail = str(error) if isinstance(error, CheckError) else type(error).__name__
                     print(f"{label} FAIL fixture setup or teardown {detail}", flush=True)
                     result = {"head": args.head, "case": label, "source": source, "join": admission,
+                              "build_profile": args.build_profile,
                               "checks": [{"check": "fixture setup or teardown", "status": "fail", "detail": detail}]}
                     logs = []
                 rows.append(result)
                 paths[network].extend(logs)
                 temp = results.with_suffix(".next")
                 temp.write_text(json.dumps({
-                    "head": args.head, "run": stamp, "cases": rows,
+                    "head": args.head, "build_profile": args.build_profile, "run": stamp, "cases": rows,
                     "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
                 }, indent=2) + "\n")
                 temp.replace(results)
