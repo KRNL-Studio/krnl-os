@@ -5,7 +5,7 @@ use super::{read_meta, write_meta, Control as ProfileControl, Settings, SyncStat
 use anyhow::{bail, ensure, Context, Result};
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId, FORMAT};
 use krnl_core::Table;
 use krnl_identity::crypto::{seal_to, Sealed};
@@ -91,6 +91,13 @@ pub(super) enum Action {
         paused: bool,
     },
     Leave,
+    HandoffAuthority {
+        successor: EndpointId,
+        expected_epoch: u64,
+    },
+    AcceptAuthority {
+        transfer: String,
+    },
     Peer {
         address: EndpointAddr,
     },
@@ -171,6 +178,8 @@ impl ProfileControl {
                 | Action::PairAccept { .. }
                 | Action::Recover { welcome: Some(_), .. }
                 | Action::Leave
+                | Action::HandoffAuthority { .. }
+                | Action::AcceptAuthority { .. }
         ) {
             Some(self.requests.write().await)
         } else {
@@ -329,6 +338,14 @@ impl ProfileControl {
         let sync = self.host()?.enrollment();
         let profile = self.host()?.profile();
         match action {
+            Action::HandoffAuthority { successor, expected_epoch } => {
+                let transfer = self.host()?.handoff_authority(successor, expected_epoch)?;
+                Ok(json!({"transfer": transfer}))
+            }
+            Action::AcceptAuthority { transfer } => {
+                let epoch = self.host()?.accept_authority_handoff(&transfer)?;
+                Ok(json!({"authorityEpoch": epoch}))
+            }
             Action::Create { workspace_id, device_name } => {
                 let source = Source { workspace: workspace_id, device: name(device_name)? };
                 self.create(&source, settings)?;

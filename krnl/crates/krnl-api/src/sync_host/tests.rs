@@ -1,3 +1,4 @@
+mod authority_handoff;
 mod cross_audience;
 mod folder_access;
 mod github_import;
@@ -8,6 +9,7 @@ mod number_settlement;
 mod queue;
 mod release_feeds;
 mod removal;
+mod runner_binding;
 mod runner_move;
 
 use super::*;

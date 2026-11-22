@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026: the enrolled runner follows the signed device authority
+
+An enrolled replica validates its locally issued runner credential and presents
+a binding over its authenticated authority connection. The authority checks the
+signed member and keeps a device-bound dispatch lookup. The runner keeps using
+its original credential on its issuing device. An owner can transfer the
+authority to an enrolled administrator by retiring the old ledger and signing
+the next epoch. The recipient installs its device-encrypted ledger before
+granting claims or launch permits in that epoch.
+
 ## 22 Nov 2026: shared member removal uses signed stream cuts
 
 The pinned owner authorizes `members:remove` and local sync device revocation.
