@@ -22,9 +22,38 @@ pub struct Proposal {
 
 impl Proposal {
     pub fn prepare(state: &State, change: Control, key: &impl Signs, now_ms: u64) -> Result<Self> {
+        Self::prepare_inner(state, change, key, None, now_ms)
+    }
+
+    pub(crate) fn prepare_activation(
+        state: &State,
+        change: Control,
+        key: &impl Signs,
+        authority: &krnl_identity::DeviceKeys,
+        now_ms: u64,
+    ) -> Result<Self> {
+        ensure!(
+            state.controls.authority.is_some_and(|pin| pin.device == authority.id()),
+            "backup upgrade requires the pinned authority"
+        );
+        Self::prepare_inner(state, change, key, Some(authority), now_ms)
+    }
+
+    fn prepare_inner(
+        state: &State,
+        change: Control,
+        key: &impl Signs,
+        upgrade: Option<&krnl_identity::DeviceKeys>,
+        now_ms: u64,
+    ) -> Result<Self> {
         ensure!(state.waiting.is_empty() && state.shared_controls().is_some(), "signed backup frontier is incomplete");
         let predecessor = state.controls.head.context("backup requires a native control head")?;
         let mut following = state.follow_all(key, now_ms);
+        if let Some(authority) = upgrade {
+            let marker = SignedEntry::sign_backup_upgrade(state.workspace, following.parents, now_ms, authority);
+            following.parents = vec![marker.hash()];
+            following.merges.push(marker);
+        }
         let successor = SignedEntry::sign_witnessed_control(
             state.workspace,
             following.parents,

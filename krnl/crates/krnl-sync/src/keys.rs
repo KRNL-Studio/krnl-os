@@ -346,6 +346,14 @@ pub struct ScopedEpochKey {
 }
 
 impl ScopedEpochKey {
+    #[cfg(test)]
+    pub(crate) fn competing_key(&self) -> Self {
+        Self {
+            key: V2BatchKey::new(self.key.scope().clone(), &krnl_identity::crypto::random32()).unwrap(),
+            basis: self.basis,
+        }
+    }
+
     pub fn batch_key(&self) -> &V2BatchKey {
         &self.key
     }

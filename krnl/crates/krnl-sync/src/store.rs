@@ -10,21 +10,26 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use krnl_core::sync_types::Scope as V2Scope;
+use krnl_core::sync_types::{Scope as V2Scope, TypedRowId};
 use krnl_identity::{DeviceId, Hash32, SignedEntry};
 use krnl_store::rusqlite::{self, params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::blob_transfer::SignedBlobManifest;
 use crate::keys::{ScopeKey, SignedKeyRecord};
 use crate::scope::Scope;
-use crate::seal::{Batch, BatchHeader};
+use crate::seal::{Batch, BatchHeader, V2BatchKey};
 
 pub const V2_FRAME_BYTES: usize = 256 * 1024;
 pub const V2_ROUND_BYTES: usize = 8 * 1024 * 1024;
 pub const V2_ROUND_ITEMS: usize = 512;
 pub const V2_PEER_STAGING_BYTES: usize = 64 * 1024 * 1024;
 pub const V2_CORE_STAGING_BYTES: usize = 256 * 1024 * 1024;
+const V2_AUTHOR_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const V2_CORE_PENDING_BYTES: usize = 128 * 1024 * 1024;
+const V2_PENDING_EVIDENCE_BYTES: usize = 32 * 1024 * 1024;
+const V2_PENDING_OVERHEAD: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +168,11 @@ const V2_STORE_SCHEMA: &str = "
         seq integer not null, prev blob, bytes integer not null,
         unique (route, hash)
     );
+    create table if not exists v2_batch_pending (
+        route blob not null, hash blob not null, author blob not null, bytes integer not null,
+        evidence integer not null, primary key (route, hash)
+    ) without rowid;
+    create index if not exists v2_batch_pending_author on v2_batch_pending(evidence, author);
     create table if not exists v2_history_payload (
         position integer not null, part integer not null, body blob not null,
         primary key (position, part)
@@ -174,6 +184,15 @@ const V2_STORE_SCHEMA: &str = "
         seq integer not null default 0, hash blob, fork integer
     );
     create index if not exists v2_stream_scope on v2_streams(scope, position);
+    create table if not exists v2_blob_manifests (
+        hash blob primary key, route blob not null, storage text not null, claim text not null, body blob not null,
+        unique (route, storage, claim)
+    ) without rowid;
+    create table if not exists v2_peer_inventory (
+        peer blob not null, scope blob not null, position integer not null, author blob not null,
+        primary key (peer, scope, position),
+        unique (peer, scope, author)
+    ) without rowid;
     create table if not exists v2_peer_cursor (
         peer blob not null, route blob not null, position integer not null, offset integer not null,
         primary key (peer, route)
@@ -553,6 +572,157 @@ impl SyncDb {
         Ok(inserted)
     }
 
+    /// Keep the signed evidence and update key availability in one database transaction.
+    /// Two distinct wraps suffice to fence the epoch indefinitely, including after restart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep_v2_scoped_key(
+        &self,
+        slot: &str,
+        conflict: &str,
+        secret: &str,
+        key: &V2BatchKey,
+        recipient: DeviceId,
+        hash: Hash32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Vec<u8>> =
+            tx.query_row("select v from kv where k = ?1", [slot], |r| r.get(0)).optional()?;
+        let blocked: bool = tx.query_row("select exists(select 1 from kv where k = ?1)", [conflict], |r| r.get(0))?;
+        if blocked {
+            return Ok(());
+        }
+        if existing.as_deref() != Some(&key.id().0)
+            || !tx.query_row(
+                "select exists(select 1 from v2_history where route = ?1)",
+                [V2HistoryRoute::Key(key.scope().clone(), recipient).encoded()?],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            Self::put_v2_history(&tx, &V2HistoryRoute::Key(key.scope().clone(), recipient), hash, bytes, None)?;
+        }
+        if let Some(previous) = existing.filter(|previous| previous.as_slice() != key.id().0) {
+            let mut ids = [previous, key.id().0.to_vec()];
+            ids.sort_unstable();
+            tx.execute("insert into kv (k, v) values (?1, ?2)", (conflict, ids.concat()))?;
+        } else {
+            tx.execute(
+                "insert or ignore into kv (k, v) values (?1, ?2), (?3, ?4)",
+                (slot, key.id().0, secret, key.secret_bytes()),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reserve authenticated but unapplied ciphertext independently of transport staging.
+    /// Exact cut and fork evidence has its own bounded partition.
+    pub(crate) fn keep_v2_pending_batch(
+        &self,
+        stream: &V2Stream,
+        link: V2Link,
+        body: &[u8],
+        exact_proof: bool,
+    ) -> Result<()> {
+        let route = V2HistoryRoute::Batch(stream.clone());
+        let key = route.encoded()?;
+        let author = stream.author.0 .0;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if v2_link(&tx, &key, link.hash)?.is_some() {
+            return Ok(());
+        }
+        let evidence = exact_proof
+            || tx.query_row(
+                "select exists(select 1 from v2_history where route = ?1 and seq = ?2)",
+                params![key, link.sequence],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let charge = body.len() + V2_PENDING_OVERHEAD;
+        let (total, used): (usize, usize) = tx.query_row(
+            "select coalesce(sum(bytes), 0), coalesce(sum(case when author = ?2 then bytes end), 0)
+             from v2_batch_pending where evidence = ?1",
+            params![evidence, author],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let limit = if evidence { V2_PENDING_EVIDENCE_BYTES } else { V2_CORE_PENDING_BYTES };
+        ensure!(
+            total + charge <= limit && used + charge <= V2_AUTHOR_PENDING_BYTES,
+            "unapplied sync batch quota exceeded"
+        );
+        Self::put_v2_history(&tx, &route, link.hash, body, Some(link))?;
+        tx.execute(
+            "insert into v2_batch_pending values (?1, ?2, ?3, ?4, ?5)",
+            params![key, link.hash.0, author, charge, evidence],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn keep_v2_blob_manifest(&self, manifest: &SignedBlobManifest) -> Result<()> {
+        let body = &manifest.body;
+        let route = V2HistoryRoute::Blob(body.scope.clone());
+        let key = route.encoded()?;
+        let hash = manifest.id()?;
+        let bytes = serde_json::to_vec(manifest)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "select hash from v2_blob_manifests where route = ?1 and storage = ?2 and claim = ?3",
+                params![key, body.storage.id(), body.claim.id()],
+                |row| v2_hash(row, 0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            ensure!(existing == hash, "attachment claim has competing signed manifests");
+            return Ok(());
+        }
+        tx.execute(
+            "insert into v2_blob_manifests values (?1, ?2, ?3, ?4, ?5)",
+            params![hash.0, key, body.storage.id(), body.claim.id(), bytes],
+        )?;
+        Self::put_v2_history(&tx, &route, hash, &bytes, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn v2_blob_manifest(&self, scope: &V2Scope, hash: Hash32) -> Result<Option<SignedBlobManifest>> {
+        let route = V2HistoryRoute::Blob(scope.clone()).encoded()?;
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select body from v2_blob_manifests where hash = ?1 and route = ?2",
+                params![hash.0, route],
+                |row| row.get(0),
+            )
+            .optional()?;
+        bytes.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
+    }
+
+    pub(crate) fn v2_blob_for_claim(
+        &self,
+        scope: &V2Scope,
+        storage: &TypedRowId,
+        claim: &TypedRowId,
+    ) -> Result<Option<SignedBlobManifest>> {
+        let route = V2HistoryRoute::Blob(scope.clone()).encoded()?;
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select body from v2_blob_manifests where route = ?1 and storage = ?2 and claim = ?3",
+                params![route, storage.id(), claim.id()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        bytes.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
+    }
+
     pub fn v2_outbound_cursor(&self) -> Result<u64> {
         let db = self.db.lock().unwrap();
         Ok(db.query_row("select position from v2_outbound_cursor where singleton = 1", [], |r| r.get(0))?)
@@ -561,6 +731,16 @@ impl SyncDb {
     /// Publish all batches for a local scan and its exact continuation together. A racing or
     /// retried scan with a stale cursor publishes no competing envelopes.
     pub fn keep_v2_outbound(&self, expected: u64, next: u64, batches: &[V2OutboundBatch<'_>]) -> Result<bool> {
+        self.keep_v2_outbound_with_controls(expected, next, batches, &[])
+    }
+
+    pub(crate) fn keep_v2_outbound_with_controls(
+        &self,
+        expected: u64,
+        next: u64,
+        batches: &[V2OutboundBatch<'_>],
+        controls: &[SignedEntry],
+    ) -> Result<bool> {
         ensure!(next > expected && next <= i64::MAX as u64, "invalid v2 outbound cursor");
         ensure!(
             batches.len() <= V2_ROUND_ITEMS
@@ -579,6 +759,7 @@ impl SyncDb {
         if !updated {
             return Ok(false);
         }
+        Self::put_v2_controls(&tx, controls)?;
         for batch in batches {
             Self::put_v2_history(
                 &tx,
@@ -594,6 +775,41 @@ impl SyncDb {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Keep a scoped source seed's exact signed pin and envelope together.
+    pub(crate) fn keep_v2_scoped_baseline(
+        &self,
+        position_key: &str,
+        position: i64,
+        entries: &[SignedEntry],
+        batch: &V2OutboundBatch<'_>,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::put_v2_controls(&tx, entries)?;
+        Self::put_v2_history(
+            &tx,
+            &V2HistoryRoute::Batch(batch.stream.clone()),
+            batch.link.hash,
+            batch.bytes,
+            Some(batch.link),
+        )?;
+        tx.execute(
+            "insert into kv (k, v) values (?1, ?2) on conflict(k) do update set v = excluded.v",
+            (position_key, postcard::to_stdvec(&position)?),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn put_v2_controls(tx: &rusqlite::Transaction<'_>, entries: &[SignedEntry]) -> Result<()> {
+        for signed in entries {
+            let bytes = postcard::to_stdvec(signed)?;
+            tx.execute("insert or ignore into entries values (?1, ?2)", (signed.hash().0, &bytes))?;
+            Self::put_v2_history(tx, &V2HistoryRoute::Control, signed.hash(), &bytes, None)?;
+        }
+        Ok(())
     }
 
     fn put_v2_history(
@@ -739,6 +955,22 @@ impl SyncDb {
             "update v2_streams set seq = ?2, hash = ?3 where route = ?1",
             params![key, after.sequence, after.hash.map(|hash| hash.0)],
         )?;
+        if after.sequence > before.sequence {
+            let hash = after.hash.expect("a nonempty head has a hash").0;
+            if tx.execute("delete from v2_batch_pending where route = ?1 and hash = ?2", params![key, hash])? > 0 {
+                let (position, seq, prev, bytes): (i64, i64, Option<Vec<u8>>, i64) = tx.query_row(
+                    "delete from v2_history where route = ?1 and hash = ?2 returning position, seq, prev, bytes",
+                    params![key, hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                tx.execute(
+                    "insert into v2_history (route, hash, seq, prev, bytes) values (?1, ?2, ?3, ?4, ?5)",
+                    params![key, hash, seq, prev, bytes],
+                )?;
+                let published = tx.last_insert_rowid();
+                tx.execute("update v2_history_payload set position = ?2 where position = ?1", (position, published))?;
+            }
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -770,7 +1002,9 @@ impl SyncDb {
         let key = route.encoded()?;
         let db = self.db.lock().unwrap();
         let sql = if cursor.offset == 0 {
-            "select position, hash, bytes from v2_history where route = ?1 and position > ?2 order by position limit 1"
+            "select position, hash, bytes from v2_history h where route = ?1 and position > ?2
+             and not exists(select 1 from v2_batch_pending p where p.route = h.route and p.hash = h.hash)
+             order by position limit 1"
         } else {
             "select position, hash, bytes from v2_history where route = ?1 and position = ?2"
         };
@@ -788,7 +1022,8 @@ impl SyncDb {
         }
         let key = route.encoded()?;
         Ok(self.db.lock().unwrap().query_row(
-            "select exists (select 1 from v2_history where route = ?1 and position > ?2)",
+            "select exists (select 1 from v2_history h where route = ?1 and position > ?2
+                and not exists(select 1 from v2_batch_pending p where p.route = h.route and p.hash = h.hash))",
             params![key, cursor.position],
             |r| r.get(0),
         )?)
@@ -813,6 +1048,72 @@ impl SyncDb {
                 return Err(anyhow!("unreadable v2 stream inventory"));
             };
             Ok(V2InventoryItem { position, stream, head })
+        })
+        .collect()
+    }
+
+    pub(crate) fn v2_record_peer_stream(&self, peer: DeviceId, stream: &V2Stream, position: i64) -> Result<()> {
+        ensure!(position > 0, "invalid peer inventory position");
+        let db = self.db.lock().unwrap();
+        let scope = serde_json::to_vec(&stream.scope)?;
+        if db.execute(
+            "insert or ignore into v2_peer_inventory values (?1, ?2, ?3, ?4)",
+            params![peer.0 .0, scope, position, stream.author.0 .0],
+        )? == 0
+        {
+            ensure!(
+                db.query_row(
+                    "select exists(select 1 from v2_peer_inventory
+                 where peer = ?1 and scope = ?2 and position = ?3 and author = ?4)",
+                    params![peer.0 .0, scope, position, stream.author.0 .0],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                "peer changed a stream's inventory position"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn v2_peer_inventory_head(&self, peer: DeviceId, scope: &V2Scope) -> Result<i64> {
+        Ok(self.db.lock().unwrap().query_row(
+            "select coalesce(max(position), 0) from v2_peer_inventory where peer = ?1 and scope = ?2",
+            params![peer.0 .0, serde_json::to_vec(scope)?],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn v2_peer_stream_page(
+        &self,
+        peer: DeviceId,
+        scope: &V2Scope,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, V2Stream)>> {
+        ensure!((1..=V2_ROUND_ITEMS).contains(&limit), "invalid peer stream page size");
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare_cached(
+            "select position, author from v2_peer_inventory where peer = ?1 and scope = ?2
+             and position > ?3 order by position limit ?4",
+        )?;
+        let rows = query.query_map(params![peer.0 .0, serde_json::to_vec(scope)?, after, limit], |r| {
+            let id: [u8; 32] = r.get(1)?;
+            Ok((r.get(0)?, V2Stream { scope: scope.clone(), author: DeviceId(krnl_identity::crypto::SignPub(id)) }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn v2_stream_page(&self, after: i64, limit: usize) -> Result<Vec<(i64, V2Stream)>> {
+        ensure!((1..=V2_ROUND_ITEMS).contains(&limit), "invalid stream page size");
+        let db = self.db.lock().unwrap();
+        let mut query =
+            db.prepare_cached("select position, route from v2_streams where position > ?1 order by position limit ?2")?;
+        let rows = query.query_map((after, limit), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.map(|row| {
+            let (position, route) = row?;
+            let V2HistoryRoute::Batch(stream) = serde_json::from_slice(&route)? else {
+                return Err(anyhow!("unreadable v2 stream inventory"));
+            };
+            Ok((position, stream))
         })
         .collect()
     }
@@ -1072,6 +1373,44 @@ mod tests {
         };
         let batch = Batch::seal(&header, &[], key, device).unwrap();
         (header, batch)
+    }
+
+    #[test]
+    fn unapplied_batches_have_a_durable_author_quota_and_a_separate_evidence_allowance() {
+        let db = SyncDb::open(Path::new(":memory:"), &[3; 32]).unwrap();
+        let scope = V2Scope {
+            workspace: krnl_core::sync_types::TypedRowId::new(
+                krnl_core::Table::Workspaces,
+                krnl_core::new_id(krnl_core::Table::Workspaces),
+            )
+            .unwrap(),
+            place: krnl_core::sync_types::Place::Workspace,
+            feature: krnl_core::sync_types::Feature::Workspace,
+            epoch: 1,
+        };
+        let stream = V2Stream { scope, author: new_device().id() };
+        let route = V2HistoryRoute::Batch(stream.clone());
+        let body = vec![7; V2_AUTHOR_PENDING_BYTES / 4];
+        for sequence in 1..=5u64 {
+            let hash = Hash32::of(&sequence.to_le_bytes());
+            let previous = (sequence > 1).then(|| Hash32::of(&(sequence - 1).to_le_bytes()));
+            let link = V2Link { sequence, hash, previous };
+            if sequence > 3 {
+                assert!(db.keep_v2_pending_batch(&stream, link, &body, false).is_err());
+                assert!(db.v2_branch_link(&stream, hash).unwrap().is_none());
+            } else {
+                db.keep_v2_pending_batch(&stream, link, &body, false).unwrap();
+                db.keep_v2_pending_batch(&stream, link, &body, false).unwrap();
+            }
+        }
+        let evidence =
+            V2Link { sequence: 4, hash: Hash32::of(b"exact proof"), previous: Some(Hash32::of(&3u64.to_le_bytes())) };
+        db.keep_v2_pending_batch(&stream, evidence, &body, true).unwrap();
+        assert_eq!(db.v2_branch_link(&stream, evidence.hash).unwrap(), Some(evidence));
+        assert!(db.v2_chunk(&route, V2Cursor::default(), 1).unwrap().is_none());
+        let first = db.v2_unique_link_at(&stream, 1).unwrap().unwrap();
+        assert!(db.accept_v2_head(&stream, first).unwrap());
+        assert_eq!(db.v2_chunk(&route, V2Cursor::default(), 1).unwrap().unwrap().hash, first.hash);
     }
 
     /// A fresh database keeps a value in every table and preserves the first refusal reason.

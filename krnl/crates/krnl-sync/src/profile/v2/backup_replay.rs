@@ -115,19 +115,15 @@ impl V2Profile {
                     .iter()
                     .map(|file| (file.manifest.body.storage.clone(), file.manifest.body.scope.clone()))
                     .collect(),
-                rotate: scopes(
-                    &state,
-                    &snapshot.entries().iter().map(|entry| Ok((entry.hash(), entry.open()?))).collect::<Result<_>>()?,
-                )?
-                .into_iter()
-                .filter(|scope| {
-                    let address = v2_address(scope);
-                    state.controls.policies.get(&address).is_some_and(|policy| policy.epoch == scope.epoch)
-                        && state
-                            .sealing_to()
-                            .any(|(device, _)| state.scope_right(device, &address, scope.epoch).is_some())
-                })
-                .collect(),
+                rotate: state
+                    .controls
+                    .policies
+                    .values()
+                    .filter(|policy| {
+                        state.sealing_to().any(|(id, _)| state.scope_right(id, &policy.address, policy.epoch).is_some())
+                    })
+                    .map(|policy| scope_at(&pin.workspace_row, &policy.address, policy.epoch))
+                    .collect::<Result<_>>()?,
             };
             self.db().kv_set_all(&[
                 (STAGING, &postcard::to_stdvec(&stage)?),
@@ -151,19 +147,26 @@ impl V2Profile {
             })?;
         }
         for secret in snapshot.keys() {
-            self.save_key(&secret.batch_key()?)?;
+            let key = secret.batch_key()?;
+            let slot = route_key("scope-key/2", key.scope())?;
+            let material = format!("batch-key/2/{}", hex::encode(key.id().0));
+            ensure!(
+                self.db().kv_get(&slot)?.is_none_or(|saved| saved.as_slice() == key.id().0),
+                "backup contains competing scoped epoch keys"
+            );
+            self.db().kv_set_all(&[(&slot, &key.id().0), (&material, key.secret_bytes())])?;
         }
-        let (state, log) = self.graph()?;
+        // The exact accepted sequence was authenticated by Snapshot::open and bounded
+        // by the checkpoint format. Live peer pending quotas still apply on receive.
         for accepted in snapshot.history() {
-            self.keep_batch(
-                &state,
-                &log,
-                &accepted.stream,
+            self.db().keep_v2_history(
+                &V2HistoryRoute::Batch(accepted.stream.clone()),
                 accepted.link.hash,
                 &postcard::to_stdvec(&accepted.batch)?,
+                Some(accepted.link),
             )?;
         }
-        self.reconcile()?;
+        while self.reconcile_work()? {}
         ensure!(self.db().backup_stream_heads()? == frontier.streams, "backup history did not pass native admission");
         self.profile.store.write(|write| {
             for file in snapshot.attachments() {

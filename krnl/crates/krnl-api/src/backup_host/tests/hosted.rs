@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-use krnl_core::sync_types::{Feature, Field, Place, Scope, TypedRowId, FORMAT};
+use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId, FORMAT};
 use krnl_identity::{replay, Bootstrap, ControlRecord, ScopePolicy, ScopeRight, SignedEntry};
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
-use krnl_sync::scope::{v2_address, v2_table};
+use krnl_sync::scope::v2_address;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -138,24 +138,10 @@ fn source(host: &SyncHost) -> Result<Source> {
             })),
         )?;
         write.conn().execute("insert into fileChunks (id, n, bytes) values (?1, 0, ?2)", (&path, &data[..]))?;
-        // Board claims inherit the board's workspace and carry no workspaceId of their own.
-        let claim = write.insert(
-            Table::BoardMedia,
-            fields(json!({
-                "boardId": board, "storageId": storage, "name": "evidence"
-            })),
-        )?;
-        let ids = [
-            (Table::Workspaces, &workspace),
-            (Table::Users, &user),
-            (Table::Members, &member),
-            (Table::Boards, &board),
-            (Table::Storage, &storage),
-            (Table::BoardMedia, &claim),
-        ]
-        .into_iter()
-        .map(|(table, id)| TypedRowId::new(table, id.to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
+        let ids = [(Table::Workspaces, &workspace), (Table::Users, &user)]
+            .into_iter()
+            .map(|(table, id)| TypedRowId::new(table, id.to_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((workspace, user, board, storage, ids))
     })?;
     let words = profile.create_workspace("Restored workspace", "Owner", "Old device", None, Some(&workspace_row))?;
@@ -165,12 +151,9 @@ fn source(host: &SyncHost) -> Result<Source> {
     let (legacy_head, page) = profile.store.read(|read| {
         let mut rows = Vec::new();
         for row in ids {
-            let table = row.table();
-            rows.push(read.baseline_row_v2(row, BaselineOriginV2::Legacy, |field| match table {
-                Table::Members => matches!(field, Field::Column(name) if matches!(name.as_str(), "workspaceId" | "userId" | "role")),
-                Table::Storage => matches!(field, Field::Column(name) if matches!(name.as_str(), "workspaceId" | "size" | "sha256" | "contentType")),
-                _ => matches!(field, Field::Column(name) if v2_table(table).is_some() && name.as_str() != "createdBy"),
-            })?.context("fixture row disappeared")?);
+            rows.push(
+                read.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.context("fixture row disappeared")?,
+            );
         }
         Ok((read.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
     })?;
@@ -209,6 +192,13 @@ fn source(host: &SyncHost) -> Result<Source> {
     }
     host.enrollment().enable_source(workspace, &log, &manifest, &[page], legacy_head)?;
     host.enrollment().publish_keys(&scope)?;
+    while host.enrollment().seal_outbox()?.is_some() {}
+    profile.store.write(|write| {
+        // Board claims inherit the board's workspace and carry no workspaceId of their own.
+        write.insert(Table::BoardMedia, fields(json!({"boardId": board, "storageId": storage, "name": "evidence"})))?;
+        Ok(())
+    })?;
+
     Ok(Source { workspace, words, board, storage, path })
 }
 

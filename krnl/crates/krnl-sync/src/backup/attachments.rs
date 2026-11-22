@@ -7,7 +7,7 @@ use krnl_identity::{ControlPlace, State};
 use krnl_store::sync_rebuild::SyncRowStateV2;
 use krnl_store::{Doc, Read};
 
-use crate::row_admission::{admitted_claim_scope, AdmissionView, RowState};
+use crate::row_admission::{routed_scope, AdmissionView, RowState};
 use crate::scope::v2_address;
 
 pub fn claim_scope(read: &Read<'_>, state: &State, claim: &TypedRowId, storage: &TypedRowId) -> Result<Scope> {
@@ -26,7 +26,7 @@ pub fn claim_scope(read: &Read<'_>, state: &State, claim: &TypedRowId, storage: 
         doc.get("storageId").and_then(serde_json::Value::as_str) == Some(storage.id()),
         "backup attachment claim names a different file"
     );
-    admitted_claim_scope(&view, claim, &doc).map_err(|error| anyhow::anyhow!("backup attachment route: {error:?}"))
+    routed_scope(&view, claim, &doc).map_err(|error| anyhow::anyhow!("backup attachment route: {error:?}"))
 }
 
 struct ClaimView<'a, 'db> {
@@ -63,11 +63,6 @@ impl AdmissionView for ClaimView<'_, '_> {
 
     fn is_bound_user(&self, user: &TypedRowId) -> bool {
         self.state.controls.bindings.values().any(|id| id == user.id())
-    }
-
-    // This view only resolves claim ancestry. It never admits a mutation.
-    fn audience_can_read(&self, _: &Scope, _: &Scope) -> bool {
-        false
     }
 
     fn attachment_scope(&self, _: &TypedRowId) -> Option<Scope> {

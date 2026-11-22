@@ -40,15 +40,14 @@ fn publish_attachments(write: &Write<'_>, state: &State, files: &[Attachment]) -
     let owner = controls.bindings.get(&witness.owner).context("backup owner binding missing")?;
     let member = write
         .first(Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(owner))])?
-        .and_then(|row| row.get("_id").and_then(serde_json::Value::as_str).map(str::to_owned))
-        .context("backup attachment membership missing")?;
+        .and_then(|row| row.get("_id").and_then(serde_json::Value::as_str).map(str::to_owned));
     for file in files {
-        publish_attachment(write, workspace, &member, file)?;
+        publish_attachment(write, workspace, member.as_deref(), file)?;
     }
     Ok(())
 }
 
-fn publish_attachment(write: &Write<'_>, workspace: &str, member: &str, file: &Attachment) -> Result<()> {
+fn publish_attachment(write: &Write<'_>, workspace: &str, member: Option<&str>, file: &Attachment) -> Result<()> {
     let body = &file.manifest.body;
     let id = body.storage.id();
     let digest = hex::encode(body.sha256);
@@ -83,11 +82,14 @@ fn publish_attachment(write: &Write<'_>, workspace: &str, member: &str, file: &A
         row.remove("_creationTime").and_then(|at| at.as_f64()).unwrap_or_else(|| krnl_sync::profile::now_ms() as f64);
     row.remove("_id");
     let metadata = json!({
-        "workspaceId": workspace, "owner": member,
+        "workspaceId": workspace,
         "key": key, "path": key, "store": "postgres",
         "size": body.size, "sha256": digest, "syncBlobManifest": manifest_id,
     });
     row.extend(metadata.as_object().context("invalid restored attachment metadata")?.clone());
+    if let Some(member) = member {
+        row.insert("owner".into(), json!(member));
+    }
     if !row.contains_key("contentType") {
         let claim = write.get(body.claim.table(), body.claim.id())?.context("restored attachment claim is missing")?;
         if let Some(content_type) = claim.get("contentType") {

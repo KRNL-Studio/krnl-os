@@ -111,6 +111,7 @@ impl Enrolled {
         testing::install(&bh, &invite, &join, &welcome).unwrap();
         let a_address = ah.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
         let b_address = bh.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+        pull(&bh, &a_address).await;
         Self { a, b, ah, bh, a_address, b_address, workspace, project }
     }
 

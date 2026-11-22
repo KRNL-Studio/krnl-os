@@ -311,6 +311,24 @@ impl Read<'_> {
             .query_row((row.id(), crate::TOMBSTONE, row.table().number()), |r| r.get(0))?)
     }
 
+    pub fn next_scoped_baseline_v2(&self, after: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        let exists = self.conn().query_row(
+            "select exists(select 1 from sqlite_master where name = 'sync_scoped_seed_outbox_v2')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "select position, plan from sync_scoped_seed_outbox_v2 where position > ?1 order by position limit 1",
+            )?
+            .query_row([after], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
     pub fn baseline_progress_v2(&self) -> Result<Option<BaselineProgressV2>> {
         Ok(self.installed_baseline_v2()?.map(|state| state.progress))
     }
@@ -560,6 +578,17 @@ impl Write<'_> {
         page: &BaselinePageV2,
         sha256: BaselineSha256,
     ) -> Result<BaselineProgressV2> {
+        self.install_baseline_page_with_coverage_v2(manifest_id, page, sha256, |_| true)
+    }
+
+    /// Protocol source coverage checks the common manifest independently of encrypted scope seeds.
+    pub fn install_baseline_page_with_coverage_v2(
+        &self,
+        manifest_id: [u8; 32],
+        page: &BaselinePageV2,
+        sha256: BaselineSha256,
+        common: impl Fn(&TypedRowId) -> bool,
+    ) -> Result<BaselineProgressV2> {
         let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
         let progress = state.progress;
         ensure!(progress.manifest_id == manifest_id, "baseline page belongs to a different manifest");
@@ -608,7 +637,7 @@ impl Write<'_> {
                     "baseline must establish its live workspace"
                 );
                 if state.source_head.is_some() {
-                    self.check_baseline_coverage_v2(workspace)?;
+                    self.check_baseline_coverage_v2(workspace, &common)?;
                 }
             }
             self.mark_sync_dirty(&dirty)?;
@@ -621,21 +650,88 @@ impl Write<'_> {
     }
 
     pub fn activate_baseline_v2(&self, manifest_id: [u8; 32], device: [u8; 32]) -> Result<()> {
+        self.activate_baseline_with_coverage_v2(manifest_id, device, |_| true)
+    }
+
+    pub fn activate_baseline_with_coverage_v2(
+        &self,
+        manifest_id: [u8; 32],
+        device: [u8; 32],
+        shared: impl Fn(&TypedRowId) -> bool,
+    ) -> Result<()> {
         let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
         ensure!(state.progress.manifest_id == manifest_id && state.progress.complete(), "baseline is incomplete");
         if self.sync_capture_device_v2()?.is_none() {
             self.check_baseline_source(state.source_head)?;
             if state.source_head.is_some() {
-                self.check_baseline_coverage_v2(&state.manifest.workspace)?;
+                self.check_baseline_coverage_v2(&state.manifest.workspace, shared)?;
             }
         }
         self.enable_sync_capture_after_baseline_v2(device)
     }
 
-    fn check_baseline_coverage_v2(&self, workspace: &TypedRowId) -> Result<()> {
-        for row in self.baseline_workspace_rows_v2(workspace)? {
+    fn check_baseline_coverage_v2(&self, workspace: &TypedRowId, included: impl Fn(&TypedRowId) -> bool) -> Result<()> {
+        for row in self.baseline_workspace_rows_v2(workspace)?.into_iter().filter(included) {
             ensure!(self.sync_has_origin_v2(&row)?, "baseline omitted {} {}", row.table().name(), row.id());
         }
+        Ok(())
+    }
+
+    /// Associate an authority's scoped source row with the pinned baseline origin.
+    /// The sync profile derives the row from this transaction's local snapshot.
+    pub fn seed_scoped_source_row_v2(&self, row: &BaselineRowV2) -> Result<RowMutation> {
+        let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
+        ensure!(state.source_head.is_some(), "only a source can seed existing scoped rows");
+        let transaction = TransactionId(state.progress.manifest_id[..16].try_into().expect("SHA-256 prefix"));
+        let mutation = row.mutation(&state, transaction)?;
+        ensure!(!self.sync_has_origin_v2(&row.row)?, "scoped seed row already has an origin");
+        ensure!(
+            matches!(self.record_v2_mutation(&mutation, true)?, V2Record::Recorded { waiting: false, .. }),
+            "scoped seed row failed to establish its origin"
+        );
+        self.retain_sync_contribution_v2(&mutation, "baseline")?;
+        let local = self.read_untracked(row.row.table(), row.row.id())?;
+        self.replace_sync_parent_links_v2(&row.row, local.as_ref())?;
+        Ok(mutation)
+    }
+
+    /// Adopt the existing copy of a verified imported scope row when its pinned history
+    /// arrives. Keep its contribution under the receipt so a later cut can retract it.
+    pub fn adopt_scoped_import_v2(
+        &self,
+        mutation: &RowMutation,
+        export: impl Fn(Table, &Operation) -> Option<Operation>,
+    ) -> Result<()> {
+        if self.sync_has_origin_v2(&mutation.row)? || self.get(mutation.row.table(), mutation.row.id())?.is_none() {
+            return Ok(());
+        }
+        let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
+        ensure!(
+            state.source_head.is_none()
+                && matches!(&mutation.origin, RowOrigin::Imported(origin) if state.manifest.import.as_ref() == Some(origin)),
+            "scoped baseline does not match the verified local import"
+        );
+        let local = self
+            .baseline_row_v2(mutation.row.clone(), BaselineOriginV2::Imported, |_| true)?
+            .context("missing scoped import row")?;
+        let expected =
+            local.operations.iter().filter_map(|operation| export(mutation.row.table(), operation)).collect::<Vec<_>>();
+        ensure!(expected == mutation.operations, "scoped baseline row differs from the verified local import");
+        ensure!(
+            matches!(self.record_v2_mutation(mutation, true)?, V2Record::Recorded { waiting: false, .. }),
+            "scoped baseline row could not adopt its import origin"
+        );
+        let doc = self.read_untracked(mutation.row.table(), mutation.row.id())?;
+        self.replace_sync_parent_links_v2(&mutation.row, doc.as_ref())
+    }
+
+    pub fn queue_scoped_baseline_v2(&self, bytes: &[u8]) -> Result<()> {
+        self.conn().execute_batch(
+            "create table if not exists sync_scoped_seed_outbox_v2 (
+                position integer primary key autoincrement, plan blob not null
+            )",
+        )?;
+        self.conn().execute("insert into sync_scoped_seed_outbox_v2 (plan) values (?1)", [bytes])?;
         Ok(())
     }
 

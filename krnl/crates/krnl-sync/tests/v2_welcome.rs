@@ -1,14 +1,14 @@
 mod common;
 
 use common::{binding, obj, owner, token, user_of, Device};
-use krnl_core::sync_types::{ImportOrigin, TypedRowId, FORMAT};
+use krnl_core::sync_types::{Change, Field, ImportOrigin, Operation, TypedRowId, WriteKind, FORMAT};
 use krnl_core::{new_id, Table};
 use krnl_identity::log::{replay, ImportPin};
 use krnl_identity::{
     Asking, Bootstrap, Control, ControlRecord, Hash32, Pairing, Role, SignedEntry, UserKeys, WorkspaceId,
 };
 use krnl_store::sign_in::{bind, Binding, Via};
-use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineRowV2};
 use krnl_sync::invite::InviteLink;
 use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeOnboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
@@ -140,6 +140,21 @@ impl JoinFixture {
         Self { authority, link, join, seed, log, welcome }
     }
 
+    fn repin(&mut self, new: &Device, mut page: BaselinePageV2) {
+        page.rows.sort_by(|a, b| a.row.cmp(&b.row));
+        let manifest = BaselineManifestV2::new(
+            self.seed.manifest.workspace.clone(),
+            self.seed.manifest.import.clone(),
+            vec![page.digest(sha).unwrap()],
+        );
+        self.seed = Seed { hash: Hash32(manifest.digest(sha).unwrap()), manifest, page };
+        self.log.truncate(self.log.len() - 2);
+        let row = self.welcome.user_row.clone();
+        bootstrap(&self.authority, &mut self.log, &self.seed, self.join.user.user, &row);
+        self.welcome =
+            WelcomeV2::from_state(&replay(&self.link.workspace, &self.log).unwrap(), new.device.id()).unwrap();
+    }
+
     fn accept(&self, new: &Device) -> anyhow::Result<Onboarding> {
         with_onboarding(new, |o| {
             o.accept_join_v2(&self.link, &self.join, &self.welcome, &self.log, LocalWorkspace::Empty)
@@ -171,6 +186,91 @@ fn substituted_workspace_person_row_and_import_plan_are_refused_before_journalin
         assert_eq!(binding(&new), Binding::Unbound);
     }
     assert_eq!(fixture.accept(&new).unwrap(), Onboarding::CatchingUp);
+}
+
+fn baseline_column(field: &str, value: serde_json::Value) -> Operation {
+    Operation {
+        hlc: Operation::BASELINE_CLOCK,
+        kind: WriteKind::Baseline,
+        change: Change::Set { field: Field::Column(field.into()), value },
+    }
+}
+
+#[test]
+fn a_signed_welcome_cannot_install_a_restricted_row_or_nonportable_field() {
+    for table in [Table::DatabaseForms, Table::Users] {
+        let new = Device::new("v2-welcome-private-baseline");
+        let mut f = JoinFixture::new(&new, None);
+        let mut page = f.seed.page.clone();
+        let private_row = if table == Table::Users {
+            let user = page.rows.iter_mut().find(|row| row.row.table() == Table::Users).unwrap();
+            user.operations.push(baseline_column("tokenIdentifier", json!("device-only")));
+            user.row.clone()
+        } else {
+            let row = TypedRowId::new(table, new_id(table)).unwrap();
+            page.rows.push(BaselineRowV2 {
+                row: row.clone(),
+                origin: BaselineOriginV2::Legacy,
+                operations: vec![
+                    baseline_column("_creationTime", json!(1.0)),
+                    baseline_column("workspaceId", json!(f.welcome.workspace_row.id())),
+                    baseline_column("tokenHash", json!("device-only")),
+                ],
+            });
+            row
+        };
+        f.repin(&new, page);
+        f.accept(&new).unwrap();
+        with_onboarding(&new, |o| {
+            o.begin_baseline(&f.seed.manifest, sha).unwrap();
+            assert!(o.install_baseline_page(&f.seed.page, sha).is_err());
+        });
+        new.store
+            .read(|r| {
+                assert!(r.get(private_row.table(), private_row.id())?.is_none());
+                assert!(r.get(Table::Workspaces, f.welcome.workspace_row.id())?.is_none());
+                assert_eq!(r.baseline_progress_v2()?.unwrap().next_page, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_signed_baseline_with_a_wrong_typed_missing_or_deleted_parent_installs_no_rows() {
+    for kind in ["foreign", "missing", "deleted"] {
+        let new = Device::new("v2-welcome-typed-baseline");
+        let mut f = JoinFixture::new(&new, None);
+        let mut page = f.seed.page.clone();
+        let parent = match kind {
+            "foreign" => new_id(Table::Workspaces),
+            "missing" => new_id(Table::Users),
+            "deleted" => {
+                let user = page.rows.iter_mut().find(|row| row.row.table() == Table::Users).unwrap();
+                user.operations = vec![Operation {
+                    change: Change::Delete,
+                    hlc: Operation::BASELINE_CLOCK,
+                    kind: WriteKind::Baseline,
+                }];
+                user.row.id().into()
+            }
+            _ => unreachable!(),
+        };
+        page.rows
+            .iter_mut()
+            .find(|row| row.row.table() == Table::Workspaces)
+            .unwrap()
+            .operations
+            .push(baseline_column("createdBy", json!(parent)));
+        f.repin(&new, page);
+        f.accept(&new).unwrap();
+        with_onboarding(&new, |o| {
+            o.begin_baseline(&f.seed.manifest, sha).unwrap();
+            assert!(o.install_baseline_page(&f.seed.page, sha).is_err());
+        });
+        assert!(new.store.read(|r| r.get(Table::Workspaces, f.welcome.workspace_row.id())).unwrap().is_none());
+        assert!(new.store.read(|r| r.get(Table::Users, f.welcome.user_row.id())).unwrap().is_none());
+    }
 }
 
 #[test]
