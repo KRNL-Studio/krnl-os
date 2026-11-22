@@ -196,7 +196,7 @@ def two_archives(run, selected):
         source = control(a, "create", workspaceId=active["workspaceId"], deviceName="Two-archive source")
         attach_pair(harness, a, b, owner, source["status"]["personId"])
         compare_selected(harness, a, b, active)
-        refused(a, "create", 409, "profile_conflict", workspaceId=inactive["workspaceId"], deviceName="Other source")
+        refused(a, "create", 409, "workspace_already_enrolled", workspaceId=inactive["workspaceId"], deviceName="Other source")
         a.rpc("mutation", "issues:update", {"issueId": inactive["issue"], "title": "An edit to the local-only archive"})
         require(title(a, inactive["issue"]) == "An edit to the local-only archive", "the second archive was not editable")
         caught_up((a, b), harness.timeout)

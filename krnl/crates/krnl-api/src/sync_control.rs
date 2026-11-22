@@ -609,7 +609,13 @@ async fn control_request(
             result["status"] = json!(control.status());
             crate::json_answer(StatusCode::OK, result)
         }
-        Ok(Err((status, code))) => crate::json_answer(status, json!({"error": code})),
+        Ok(Err((status, code))) => {
+            let body = match enrollment::rejection_message(code) {
+                Some(message) => json!({"error": code, "message": message}),
+                None => json!({"error": code}),
+            };
+            crate::json_answer(status, body)
+        }
         Err(_) => crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "unavailable"})),
     }
 }
@@ -667,6 +673,36 @@ mod tests {
         })
         .await
         .expect("sync did not reach the expected state");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_refuses_second_workspace_without_writing_enrollment_state() {
+        let control = enrolled().await;
+        let persisted = || {
+            control
+                .app
+                .store
+                .read(|r| {
+                    let mut query =
+                        r.conn().prepare("select key, value from meta where key like 'sync-shell/%' order by key")?;
+                    let metadata: Vec<(String, String)> = query
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<std::result::Result<_, _>>()?;
+                    Ok((metadata, r.baseline_progress_v2()?))
+                })
+                .unwrap()
+        };
+        let before = persisted();
+        let refused = control
+            .execute(enrollment::Action::Create {
+                workspace_id: krnl_core::new_id(Table::Workspaces),
+                device_name: "Another workspace".into(),
+            })
+            .await;
+        assert_eq!(refused.unwrap_err(), (StatusCode::CONFLICT, "workspace_already_enrolled"));
+        assert!(persisted() == before, "the second create changed the saved enrollment");
+        assert_eq!(control.status().state, SyncState::UpToDate);
+        control.shutdown().await.unwrap();
     }
 
     #[tokio::test]

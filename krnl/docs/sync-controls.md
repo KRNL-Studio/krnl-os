@@ -23,6 +23,8 @@ credential or loopback caller was refused. `400 invalid_request` means the
 JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in.
 `409 profile_conflict` means this operation or enrollment was refused.
 `503 unavailable` means the core could not complete the operation.
+The `workspace_already_enrolled` and `profile_left` refusals also include a
+plain `message`.
 
 | Action | Request fields and result |
 | --- | --- |
@@ -127,6 +129,18 @@ signed scopes. Older devices refuse the version 3 welcome before enrollment.
 One workspace can be active for sync in a profile. Other verified imported
 workspaces remain local. Selecting either as the initial source keeps the
 other's rows and keys out of the shared workspace.
+
+### Switching the enrolled workspace
+
+Calling `create` for another workspace returns HTTP 409
+`workspace_already_enrolled`. The first workspace keeps its enrollment and
+the other workspace stays available locally. Pausing sync stops the endpoint
+and retains that enrollment. To sync the other workspace, create a separate
+profile for it.
+
+`leave` permanently stops sync and withdraws app access for that profile.
+The profile's database is kept. A subsequent `create` returns HTTP 409
+`profile_left`, including after restart.
 
 Admission can return these additional errors.
 
