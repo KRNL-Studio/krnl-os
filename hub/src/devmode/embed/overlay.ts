@@ -156,11 +156,12 @@ function start(cfg: Config) {
   function showStatus(text = idle) {
     idle = text;
     ui.status.textContent = pencil ? pinning : idle;
+    ui.status.classList.toggle('unavailable', frameUnavailable);
   }
 
   async function hello() {
-    showStatus('Connecting…');
     frameUnavailable = false;
+    showStatus('Connecting…');
     try {
       me = await call('hello', {});
       ui.card.classList.add('off');
@@ -689,6 +690,7 @@ const CSS_TEXT = `
   .logo { width: 10px; height: 10px; border-radius: 50%; background: #6b6b68; margin-right: 6px; }
   :host([data-connected]) .logo { background: var(--accent); }
   .status { color: var(--muted); padding-right: 6px; white-space: nowrap; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+  .status.unavailable { max-width: none; }
   .bar > button { height: 30px; min-width: 30px; padding: 0 8px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; }
   .bar > button:hover:not(:disabled) { background: #2d2d2b; }
   .bar > button:disabled { opacity: .4; cursor: default; }

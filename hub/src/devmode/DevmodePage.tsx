@@ -62,11 +62,6 @@ export function DevmodePage() {
   return (
     <>
       <PageHeader trail={[homeCrumb(w, project._id), { label: 'Dev mode' }]}>
-        {member && (
-          <Button size="sm" variant="outline" render={<Link to="/connect/devmode?member=1" />}>
-            Enter connection code
-          </Button>
-        )}
         {canManage && editing === null && (
           <Button size="sm" variant="outline" onClick={() => setEditing('new')}>
             <Plus aria-hidden /> Add a site
@@ -79,6 +74,11 @@ export function DevmodePage() {
           and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
           issues in this project can connect.
         </p>
+        {member && (
+          <Button size="sm" variant="outline" render={<Link to="/connect/devmode?member=1" />}>
+            Enter connection code
+          </Button>
+        )}
         {signing === false && !member?.signing && (
           <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
             Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
