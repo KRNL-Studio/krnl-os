@@ -558,10 +558,19 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             (call["kind"].as_str(), call["path"].as_str()),
             (
                 Some("mutation"),
-                Some(ROLE_PATH | ACCESS_PATH | RELEASE_PATH | RELEASE_DEVICE_PATH | knowledge_moves::MOVE_PATH)
+                Some(
+                    ROLE_PATH
+                        | ACCESS_PATH
+                        | RELEASE_PATH
+                        | RELEASE_DEVICE_PATH
+                        | knowledge_moves::MOVE_PATH
+                        | release_feeds::SET_PATH
+                )
             ) | (Some("action"), Some(IMPORT_PATH | github_import::IMPORT_PATH | github_link::LINK_PATH))
         ) || call["kind"] == "mutation"
             && call["path"].as_str().and_then(crate::functions::QueueIntent::from_path).is_some()
+            || release_feeds::is_project_purge(call)
+            || runner_move::is_host_move(call)
     };
     if !calls.iter().any(is_signed_call) {
         return crate::rpc::handle_as(app, caller, body).await;
@@ -615,9 +624,18 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
             github_import::IMPORT_PATH => Some(authority_transport::Command::GithubImport { args: args.clone() }),
             github_link::LINK_PATH => Some(authority_transport::Command::GithubLink { args: args.clone() }),
+            release_feeds::SET_PATH => Some(authority_transport::Command::ReleaseProject {
+                operation: release_feeds::Operation::SetFeed,
+                args: args.clone(),
+            }),
+            release_feeds::PURGE_PATH => Some(authority_transport::Command::ReleaseProject {
+                operation: release_feeds::Operation::PurgeProject,
+                args: args.clone(),
+            }),
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
+            runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
             path => crate::functions::QueueIntent::from_path(path)
                 .map(|intent| authority_transport::Command::Queue { args: args.clone(), intent }),
         };
@@ -1122,7 +1140,11 @@ mod authority_transport;
 mod blobs;
 mod github_import;
 mod github_link;
+mod github_webhook;
+pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_moves;
+mod release_feeds;
 mod runner_forward;
+mod runner_move;
 mod work_queue;
-pub(crate) use runner_forward::forward as forward_runner;
+pub(crate) use runner_forward::{accept_shared_queue_revision, forward as forward_agent};

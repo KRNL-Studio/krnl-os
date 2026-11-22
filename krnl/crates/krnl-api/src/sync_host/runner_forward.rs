@@ -17,20 +17,36 @@ use crate::{scheduler, sync_authority, App};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RunnerAction {
+enum AgentOperation {
     RunnerPoll,
     RunClaim,
     RunUpdate,
+    QueueClaim,
+    QueueResult,
 }
 
-impl RunnerAction {
-    fn of(action: &str) -> Option<Self> {
+impl AgentOperation {
+    fn of(action: &str, args: &Value) -> Option<Self> {
         match action {
             "runner_poll" => Some(Self::RunnerPoll),
             "run_claim" => Some(Self::RunClaim),
             "run_update" => Some(Self::RunUpdate),
+            "issue_update" if Self::queue_claim(args) => Some(Self::QueueClaim),
+            "work_result" => Some(Self::QueueResult),
             _ => None,
         }
+    }
+
+    fn queue_claim(args: &Value) -> bool {
+        args["claim"] == true
+            && args.get("revision").is_some()
+            && args
+                .as_object()
+                .is_some_and(|args| args.keys().all(|key| matches!(key.as_str(), "id" | "key" | "claim" | "revision")))
+    }
+
+    fn runner(self) -> bool {
+        !matches!(self, Self::QueueClaim | Self::QueueResult)
     }
 
     fn path(self) -> &'static str {
@@ -38,36 +54,42 @@ impl RunnerAction {
             Self::RunnerPoll => "runner_poll",
             Self::RunClaim => "run_claim",
             Self::RunUpdate => "run_update",
+            Self::QueueClaim => "issue_update",
+            Self::QueueResult => "work_result",
         }
     }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Runner {
-    action: RunnerAction,
-    device_key_hash: String,
+pub(super) struct AgentCall {
+    action: AgentOperation,
+    bearer_hash: String,
     agent: String,
     args: Value,
     session: Option<Session>,
 }
 
+pub(crate) fn accept_shared_queue_revision(app: &App, args: &Value) -> bool {
+    AgentOperation::queue_claim(args) && app.store.read(|r| Ok(is_hosted(app, r)?)).unwrap_or(false)
+}
+
 pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply> {
-    let action = RunnerAction::of(call.action)?;
+    let action = AgentOperation::of(call.action, call.args)?;
     let host = app.sync.0.lock().unwrap().upgrade()?;
     if call.grant_token_hash.is_some() || !app.store.read(|r| Ok(is_hosted(app, r)?)).ok()? {
         return None;
     }
-    let runner = Runner {
+    let agent_call = AgentCall {
         action,
-        device_key_hash: call.token_hash.to_owned(),
+        bearer_hash: call.token_hash.to_owned(),
         agent: call.agent.to_owned(),
         args: call.args.clone(),
         session: call.session,
     };
     let caller = app.identity.clone();
     let check = host.clone();
-    let token = runner.device_key_hash.clone();
+    let token = agent_call.bearer_hash.clone();
     let forwarded = tokio::task::spawn_blocking(move || {
         check.sync.with_active_policy(|state| {
             let (pin, workspace) = authority(state)?;
@@ -76,7 +98,9 @@ pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply>
                 return Ok(false);
             }
             let (_, user) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
-            check.profile.store.read(|r| Ok(check_runner_key(r, workspace, user, &token)?))?;
+            if action.runner() {
+                check.profile.store.read(|r| Ok(check_runner_key(r, workspace, user, &token)?))?;
+            }
             Ok(true)
         })
     })
@@ -87,14 +111,14 @@ pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply>
         Ok(Err(error)) => return Some(agent_dispatch::reply_of(crate::rpc::app_error(error))),
         Err(error) => return Some(agent_dispatch::reply_of(AppError::Internal(error.into()))),
     }
-    let answer = host.forward_command(caller, Command::Runner { runner }, rand::random()).await;
+    let answer = host.forward_command(caller, Command::Agent { call: agent_call }, rand::random()).await;
     Some(match answer {
         Ok(value) if value["status"] == "success" => {
             serde_json::from_value(value["value"].clone()).unwrap_or(Reply::Crashed)
         }
         Ok(value) => Reply::Refused {
             code: value["errorData"]["code"].as_str().unwrap_or("unavailable").into(),
-            message: value["errorData"]["message"].as_str().unwrap_or("Authority refused the runner").into(),
+            message: value["errorData"]["message"].as_str().unwrap_or("Authority refused the agent call").into(),
             status: 503,
             retry_after: None,
         },
@@ -112,7 +136,7 @@ fn check_runner_key(read: &Read, workspace: &str, user: &str, hash: &str) -> App
 }
 
 impl SyncHost {
-    pub(super) fn run_on_authority(&self, peer: EndpointId, epoch: u64, runner: Runner) -> AppResult<Value> {
+    pub(super) fn agent_on_authority(&self, peer: EndpointId, epoch: u64, agent_call: AgentCall) -> AppResult<Value> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         self.sync
             .with_active_policy(|state| {
@@ -120,16 +144,41 @@ impl SyncHost {
                 ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
-                app.store.read(|r| Ok(check_runner_key(r, workspace, user, &runner.device_key_hash)?))?;
-                let arg_keys = runner.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
+                app.store.read(|r| {
+                    if agent_call.action.runner() {
+                        check_runner_key(r, workspace, user, &agent_call.bearer_hash)?;
+                    } else {
+                        let member = peer_member(r, workspace, user)?;
+                        let ctx = Ctx::new(&app, &app.identity);
+                        let actor = crate::functions::agent_api::caller_for(
+                            &ctx,
+                            r,
+                            &agent_call.bearer_hash,
+                            &agent_call.agent,
+                            false,
+                        )?;
+                        ensure!(
+                            actor.key.get("workspaceId") == member.get("workspaceId")
+                                && actor.key.get("createdBy") == member.get("_id"),
+                            AppError::Unauthenticated
+                        );
+                        ensure!(
+                            !matches!(agent_call.action, AgentOperation::QueueClaim)
+                                || AgentOperation::queue_claim(&agent_call.args),
+                            AppError::BadArgs("Send a shared queue claim separately from other issue changes".into())
+                        );
+                    }
+                    Ok(())
+                })?;
+                let arg_keys = agent_call.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
                 let call = Dispatch {
-                    token_hash: &runner.device_key_hash,
-                    agent: &runner.agent,
-                    action: runner.action.path(),
-                    args: &runner.args,
+                    token_hash: &agent_call.bearer_hash,
+                    agent: &agent_call.agent,
+                    action: agent_call.action.path(),
+                    args: &agent_call.args,
                     arg_keys,
                     grant_token_hash: None,
-                    session: runner.session,
+                    session: agent_call.session,
                 };
                 // The existing R3 ledger owns retry and launch-permit semantics. The transport
                 // never replays a cached permit after the authority stops returning it.

@@ -410,6 +410,17 @@ struct HostChange {
 
 /// A named agent's instructions, or the device it runs on. TS: agents.ts:102 updateAgent
 fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    update_agent_for(ctx, w, a, None)
+}
+
+pub(crate) fn move_runner_from_signed_member(ctx: &Ctx, w: &Write, a: Value, member: &Doc) -> AppResult<Value> {
+    if !a["hostId"].is_string() {
+        return Err(fail("bad_request", "Pick a destination runner"));
+    }
+    update_agent_for(ctx, w, a, Some(member))
+}
+
+fn update_agent_for(ctx: &Ctx, w: &Write, a: Value, as_member: Option<&Doc>) -> AppResult<Value> {
     let UpdateArgs { member_id, instructions, host_id, authority } = args(a)?;
     id_arg(&member_id, Table::Members, "memberId")?;
     if let Some(h) = &host_id {
@@ -420,8 +431,16 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("not_found", "No such named agent"));
     };
     let workspace_id = str_of(&agent, "workspaceId");
-    let me = require_member(ctx, w, workspace_id)?;
-    assert_can(ctx, w, &me, None, Feature::Agents, Level::Edit)?;
+    let signed;
+    let me = match as_member {
+        Some(member) if str_of(member, "workspaceId") == workspace_id => member,
+        Some(_) => return Err(AppError::forbidden()),
+        None => {
+            signed = require_member(ctx, w, workspace_id)?;
+            &signed
+        }
+    };
+    assert_can(ctx, w, me, None, Feature::Agents, Level::Edit)?;
     let host = match &host_id {
         Some(h) => Some(host_for(w, workspace_id, h)?),
         None => None,
@@ -441,7 +460,7 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         }
         let mut next = agent.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
         if let Some(instructions) = &instructions {
-            put_instructions(&mut next, instructions, &me);
+            put_instructions(&mut next, instructions, me);
         }
         if let Some(host) = &host {
             next.insert("hostId".into(), json!(id(host)));
@@ -468,7 +487,7 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let result = authority_command(
         w,
         pin,
-        (parse_authority_id(&request.request_id)?, authority_digest(("run-host-member", id(&me)))?),
+        (parse_authority_id(&request.request_id)?, authority_digest(("run-host-member", id(me)))?),
         resource.as_bytes(),
         Action::Control,
         (&request.expected_host_id, &host_id, &instructions),
