@@ -7,6 +7,8 @@ pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
 mod attachments;
+#[cfg(unix)]
+mod devmode_handoff;
 pub mod functions;
 mod history_http;
 pub mod live;
