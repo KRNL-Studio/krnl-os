@@ -112,6 +112,7 @@ def bounded_catch_up(run):
                 require(len(results) == len(calls) and all(row["status"] == "success" for row in results),
                         f"source could not seed the data backlog at row {start}")
                 ids.extend(row["value"]["id"] for row in results)
+                harness.flush((a,))
             ids.append(issue(a, project, title.format(count - 1)))
             harness.flush()
             require(issue_row(b, ids[0]) is None, "B received a write before the partition healed")
