@@ -1,13 +1,11 @@
 //! Local profile lifecycle. The public forms ingress never uses this router.
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,7 +15,6 @@ use iroh::{EndpointAddr, EndpointId};
 use krnl_identity::{replay, DeviceRoot, State as SignedState};
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::Store;
-use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
 use krnl_sync::net::{Net, Relays};
 use krnl_sync::profile::welcome_v2::Onboarding;
 use serde::{Deserialize, Serialize};
@@ -376,7 +373,7 @@ impl Control {
         let mut listening = false;
         while !*stopped.borrow() {
             if !listening {
-                match host.start(net.clone(), Arc::new(LocalAdmission)).await {
+                match host.start_local_admission(net.clone()).await {
                     Ok(address) => {
                         listening = true;
                         self.status.send_modify(|s| {
@@ -558,20 +555,6 @@ async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
     tokio::select! {
         _ = stopped.changed() => true,
         _ = tokio::time::sleep(duration) => false,
-    }
-}
-
-/// Enrollment travels through local, explicit handoff controls. Remote peers cannot invoke it.
-struct LocalAdmission;
-
-impl V2Admission for LocalAdmission {
-    fn serve<'a>(
-        &'a self,
-        _: AdmissionKind,
-        _: EndpointId,
-        _: &'a mut AdmissionChannel,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async { bail!("admission requires the local sync controls") })
     }
 }
 
