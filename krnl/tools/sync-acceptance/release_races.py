@@ -8,7 +8,7 @@ from authority_cases import race
 from files_fixture import ORIGIN, PRODUCT, PRODUCT_SECRET, arm_product
 from hosted import fixture
 from integrations import REPO, configure_github, github_routes, reply, send_merge_webhook
-from support import H1, eventually, provision_seam, require
+from support import Failure, H1, eventually, provision_seam, require
 
 
 SECOND = "h4-second-release-product"
@@ -33,6 +33,23 @@ def setup_feeds(harness, products):
     workspace, project = provision_seam(harness)
     fixture(a, "armOutbound", replies=github_routes())
     repo = configure_github(harness, project, workspace)
+    if len(products) > 1:
+        # Reproduce the old multi-product fixture as a negative assertion only.
+        fixture(a, "armOutbound", replies=[
+            reply("POST", ORIGIN + "/api/integration/krnl", {
+                "ok": True, "data": {"products": [{"id": p, "name": p} for p in products]},
+            }, command="workspace.get"),
+        ])
+        try:
+            a.rpc("action", "whatChanged:link", {
+                "projectId": project, "origin": ORIGIN, "productId": products[0],
+                "token": f"{PRODUCT_SECRET}-too-wide",
+            })
+        except H1["RpcError"] as error:
+            require(error.data.get("code") == "token_scope", "a multi-product response must fail scope validation")
+            print("PROOF broad fixture token refused with token_scope", flush=True)
+        else:
+            raise Failure("multi-product fixture token reached the unlink scenario")
     for product in products:
         fixture(a, "armOutbound", replies=[
             reply("POST", ORIGIN + "/api/integration/krnl", {
@@ -73,6 +90,14 @@ def lost_external_send(run):
         harness.restart(a)
         arm_product(a)
         release_fixture(a, "loseCaptureReply")
+        try:
+            release_fixture(a, "loseCaptureReply")
+        except Failure as error:
+            require("HTTP 409" in str(error) and "File exists" in str(error),
+                    "second arming should fail solely because the independent ledger already exists")
+            print("PROOF duplicate provider arming returns HTTP 409 File exists", flush=True)
+        else:
+            raise Failure("the fixture let a second arm erase its provider ledger")
         harness.heal()
         harness.flush((b, a))
 
@@ -99,6 +124,9 @@ def lost_external_send(run):
 
         eventually("the lost reply to stop its original send", stopped, harness.timeout)
         send_merge_webhook(a, delivery, harness.timeout)
+        view = b.rpc("query", "releaseFeeds:list", {"projectId": project, "productId": PRODUCT})
+        authority = view["authorityDevice"]
+        require(authority and not view["canRetryHere"], "the replica did not identify the signed release authority")
         try:
             hint = b.rpc("mutation", "releaseFeeds:retry", {
                 "projectId": project, "githubRepoId": repo, "productId": PRODUCT,
@@ -107,15 +135,36 @@ def lost_external_send(run):
             run.authority_refused("releaseFeeds:retry", error.data)
             hint = error.data
         require(isinstance(hint, dict) and hint.get("code") == "retry_on_device"
-                and hint.get("device") == a.name.upper(), f"replica retry did not point back to the original authority: {hint!r}")
+                and hint.get("device") == authority, f"replica retry did not point back to the original authority: {hint!r}")
         release_fixture(a, "sweep")
         harness.wait_for_quiescence()
 
         expected_key = {"productId": PRODUCT, "repository": REPO, "pull": 4}
         ledger = release_fixture(a, "providerLedger")
         final = snapshot()
+        harness.transport.request(a, "stop", timeout=harness.timeout)
+        harness.restart(a)
+        # Preserve the independent first ledger. A fresh listener after the process
+        # restart records every unexpected repeat under the original logical keys.
+        ledger_path = a.db.with_suffix(".h4-provider-ledger.jsonl")
+        ledger_path.rename(ledger_path.with_suffix(".before-restart.jsonl"))
+        arm_product(a)
+        release_fixture(a, "loseCaptureReply")
+        harness.heal()
+        harness.flush((b, a))
+        send_merge_webhook(a, delivery, harness.timeout)
+        args = {"projectId": project, "githubRepoId": repo, "productId": PRODUCT}
+        authority_retry = a.rpc("mutation", "releaseFeeds:retry", args, op_id=uuid4().hex)
+        require(authority_retry == 0, "authority retried a send whose outcome remains unknown")
+        release_fixture(a, "sweep")
+        harness.wait_for_quiescence()
+        after_restart = snapshot()
+        post_restart_ledger = release_fixture(a, "providerLedger")
+        require(not post_restart_ledger and after_restart == final,
+                "restarting the authority changed the stopped send or attempted another provider request")
         (run.root / "lost-release-send.json").write_text(json.dumps({
             "provider": ledger, "before": started, "after": final, "replica_retry_hint": hint,
+            "after_restart": after_restart, "post_restart_provider": post_restart_ledger,
         }, indent=2) + "\n")
         require(ledger == [{"key": expected_key, "accepted": True}],
                 f"the provider did not record exactly one attempt and one acceptance: {ledger!r}")
@@ -169,6 +218,11 @@ def concurrent_product_unlink(run):
                 or state == "refused" and loser.get("code") in ("conflict", "not_found"),
                 f"the other unlink returned an unexpected result: {loser!r}")
         core, operation = operations[winner]
+        # The durable replay comes from the authority after restarting it.
+        harness.restart(a)
+        fixture(a, "armOutbound", replies=github_routes())
+        harness.heal()
+        harness.flush((b, a))
         try:
             replay = {"reply": reply_after_authority_ready(
                 run, core, "action", "whatChanged:unlink", unlink, operation, harness.timeout,
