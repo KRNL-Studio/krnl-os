@@ -1,0 +1,216 @@
+"""The release checklist, in plan order."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import time
+
+from faults import OFFLINE_DELIVERY, heal, partition
+from support import (
+    Blocked, ControlError, HOST, api_barrier, assert_isolation, attach_pair, connect, control, eventually, issue, issue_row,
+    opted_in, provision, provision_seam, refused, require, status, user_is, wait_issue,
+)
+
+
+def lifecycle(run):
+    def invite():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            owner, _, project, _, _ = provision(harness)
+            opted_in(harness, b)
+            invitation = control(a, "invite")["invitation"]
+            request = control(b, "accept", invitation=invitation, personName="Invited member", deviceName=b.name)["request"]
+            try:
+                welcome = control(a, "accept", request=request)["welcome"]
+            except ControlError as error:
+                if (error.status, error.code) == (503, "principal_unavailable"):
+                    raise Blocked("H3 new-member principal creation: inviter returned HTTP 503 principal_unavailable") from None
+                raise
+            control(b, "accept", welcome=welcome)
+            connect(a, b, harness.timeout)
+            connect(b, a, harness.timeout)
+            api_barrier(harness, project, "invite")
+            user = b.rpc("query", "users:me")["_id"]
+            require(user != owner and status(b)["userId"] == user, "invitations must bind a distinct signed app user")
+            person = status(b)["personId"]
+            harness.restart(b)
+            connect(a, b, harness.timeout)
+            connect(b, a, harness.timeout)
+            user_is(b, user, person, harness.timeout)
+
+    def pairing_and_restart():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            owner, _, project, person, words = provision(harness)
+            require(len(words.split()) == 24, "source did not return 24 recovery words")
+            attach_pair(harness, a, b, owner, person)
+            api_barrier(harness, project, "pair")
+            harness.stop(b)
+            pending = issue(a, project, "Committed while B is stopped")
+            eventually("offline retry after B stops", lambda left: status(a, left)["state"] == "offline_retrying",
+                       harness.timeout)
+            harness.restart(b)
+            connect(a, b, harness.timeout)
+            connect(b, a, harness.timeout)
+            user_is(b, owner, person, harness.timeout)
+            wait_issue(b, pending, "Committed while B is stopped", harness.timeout)
+            partition(harness)
+            harness.restart(b)
+            require(status(b)["paused"] and status(b)["address"] is None, "restart reopened a paused endpoint")
+            heal(harness)
+            api_barrier(harness, project, "resume")
+            control(b, "leave")
+            harness.restart(b)
+            left = status(b)
+            require(left["state"] == "removed" and left["address"] is None, "leave did not survive restart")
+
+    def recovery():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            owner, _, project, person, words = provision(harness)
+            opted_in(harness, b)
+            info = control(a, "recovery_info")["recovery"]
+            request = control(b, "recover", recovery=info, recoveryWords=words, deviceName=b.name)["request"]
+            welcome = control(a, "recover", request=request)["welcome"]
+            changed = ("B" if welcome[0] == "A" else "A") + welcome[1:]
+            refused(b, "recover", 409, "profile_conflict", welcome=changed)
+            pending = status(b)
+            require(pending["address"] is None and pending.get("userId") is None,
+                    "a changed welcome activated a signed app user")
+            control(b, "recover", welcome=welcome)
+            connect(a, b, harness.timeout)
+            connect(b, a, harness.timeout)
+            user_is(b, owner, person, harness.timeout)
+            assert_isolation(a, b)
+            api_barrier(harness, project, "recovery")
+
+    def rollout_disabled():
+        with run.native(rollout=False) as harness:
+            for core in (harness.a, harness.b):
+                state = status(core)
+                require(not state["rolloutEnabled"] and state["state"] == "off" and state["address"] is None,
+                        f"{core.name} opened an endpoint with the rollout switch disabled")
+                refused(core, "opt_in", 403, "rollout_disabled")
+
+    run.check("rollout disabled", rollout_disabled)
+    run.check("invite new person and rejoin", invite, source="sync_control/enrollment.rs:373")
+    run.check("pair, restart, pause, resume and leave", pairing_and_restart, source="sync_control.rs:290")
+    run.check("recover same user and reject a changed welcome", recovery, source="sync_control/enrollment.rs:446")
+
+
+def ambiguous_key(harness, workspace, project):
+    a, b = harness.a, harness.b
+    partition(harness)
+    first = a.rpc("mutation", "issues:create", {"projectId": project, "title": "First claim"})
+    after_first = time.time_ns() // 1_000_000
+    eventually("wall clock to pass the older claim", lambda _: time.time_ns() // 1_000_000 > after_first, harness.timeout)
+    second = b.rpc("mutation", "issues:create", {"projectId": project, "title": "Overlapping claim"})
+    require(first["key"] == second["key"] and first["id"] != second["id"],
+            "the two first offline writes did not establish a genuine ambiguous key")
+    heal(harness)
+    wait_issue(a, second["id"], "Overlapping claim", harness.timeout)
+    wait_issue(b, first["id"], "First claim", harness.timeout)
+    api_barrier(harness, project, "ambiguous key")
+    for core in (a, b):
+        resolved = core.rpc("query", "keys:resolveIssue", {"workspaceId": workspace, "key": first["key"]})
+        require(resolved == first["id"],
+                f"{core.name} keys:resolveIssue expected the original claimant, got {resolved!r}")
+    return first["key"]
+
+
+def offline_convergence(run):
+    def converge():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            owner, workspace, project, person, _ = provision(harness)
+            attach_pair(harness, a, b, owner, person)
+            key = ambiguous_key(harness, workspace, project)
+            run.record("ambiguous bare issue key", "pass", f"both replicas resolved {key} to the original claimant")
+            common = issue(a, project, "Common issue")
+            page = a.rpc("mutation", "docs:create", {"workspaceId": workspace, "projectId": project, "title": "Metadata"})
+            api_barrier(harness, project, "baseline")
+            base = [core.rpc("query", "knowledge:nativeMetadataState", {"docId": page}) for core in (a, b)]
+            require(base[0] == base[1], "base metadata state differs")
+            partition(harness)
+            offline_a = issue(a, project, "A offline")
+            offline_b = issue(b, project, "B offline")
+            require(issue_row(a, offline_b) is None and issue_row(b, offline_a) is None, "partition leaked peer issue")
+            a.rpc("mutation", "issues:update", {"issueId": common, "title": "Edited by A"})
+            b.rpc("mutation", "issues:update", {"issueId": common, "priority": 1})
+            for core, snapshot, tag in zip((a, b), base, ("source", "replica")):
+                update = {"docId": page, "baseToken": snapshot["baseToken"], "tags": [tag]}
+                if core is a:
+                    update["reviewDueAt"] = 1893456000000
+                core.rpc("mutation", "knowledge:nativeMetadataWrite", update)
+            heal(harness)
+
+            def shared(core):
+                rows = []
+                for row_id in (common, offline_a, offline_b):
+                    row = issue_row(core, row_id)
+                    require(row is not None, f"{core.name} missing issue {row_id}")
+                    rows.append({key: row.get(key) for key in ("_id", "number", "title", "priority", "status", "projectId")})
+                doc = core.rpc("query", "docs:get", {"docId": page})["doc"]
+                meta = core.rpc("query", "knowledge:nativeMetadataState", {"docId": page})
+                return rows, doc.get("reviewDueAt"), doc.get("tags"), meta
+
+            wait_issue(b, offline_a, "A offline", harness.timeout)
+            wait_issue(a, offline_b, "B offline", harness.timeout)
+            api_barrier(harness, project, "offline edits")
+            expected = shared(a)
+            require(expected == shared(b), "normalised issue rows and document metadata diverged")
+            rows, review_due, _, meta = expected
+            require(rows[0]["title"] == "Edited by A" and rows[0]["priority"] == 1,
+                    "disjoint edits to the same issue lost one write")
+            require(review_due == 1893456000000 and len(meta["conflicts"]["tags"]) == 2,
+                    "offline metadata did not retain the disjoint date and both conflicting tags")
+            a.rpc("mutation", "knowledge:nativeMetadataWrite", {
+                "docId": page, "baseToken": meta["baseToken"], "tags": ["resolved"], "resolve": ["tags"],
+            })
+            eventually("resolved metadata on B", lambda left: b.rpc(
+                "query", "docs:get", {"docId": page}, timeout=left)["doc"].get("tags") == ["resolved"], harness.timeout)
+            expected = shared(a)
+            require(expected == shared(b) and expected[3]["conflicts"] == {}, "metadata conflict survived resolution")
+            evidence = None
+            for reopen in (1, 2):
+                for core in (a, b):
+                    harness.restart(core)
+                connect(a, b, harness.timeout)
+                connect(b, a, harness.timeout)
+                evidence = api_barrier(harness, project, f"reopen {reopen}")
+                require(expected == shared(a) == shared(b), f"shared state changed after reopen {reopen}")
+            if evidence:
+                run.record("signed heads and outbox", "pass",
+                           f"{len(evidence[0]['heads'])} matching accepted heads, both outboxes sealed and local jobs idle")
+
+    def ordered_placement():
+        with run.seam() as harness:
+            workspace, project = provision_seam(harness)
+            with redirect_stdout(StringIO()):
+                HOST["metadata_and_placement"](harness, workspace, project)
+
+    run.check("partition, conflicting metadata and second reopen", converge, source="sync_control.rs:411")
+    for name, schedule in OFFLINE_DELIVERY:
+        run.record(name, "blocked", f"H3 has no frame fault control to {schedule}")
+    if not run.args.profile_probe:
+        run.record("accepted heads and outbox", "blocked",
+                   "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
+    run.record("issue key settlement", "blocked", "H2 KOB-465/A16 follow-up: settle_issue_numbers has no authority trigger")
+    run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
+
+
+def pending(run):
+    run.record("checklist", "fail", "case has not been implemented")
+
+
+CASES = {
+    "lifecycle": lifecycle,
+    "offline-convergence": offline_convergence,
+    "permissions-and-removal": pending,
+    "bounded-catch-up": pending,
+    "editors-and-imports": pending,
+    "files-and-secrets": pending,
+    "exactly-one-start": pending,
+    "normal-app-behavior": pending,
+    "store-and-forward": pending,
+    "release-evidence": pending,
+}
