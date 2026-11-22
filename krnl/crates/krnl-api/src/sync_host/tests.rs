@@ -1,3 +1,5 @@
+mod cross_audience;
+
 use super::*;
 
 use axum::body::Body;
@@ -212,6 +214,96 @@ async fn shared_form_definitions_sync_with_device_local_actors_and_tokens() {
     call(&f.b, "mutation", "databaseForms:remove", json!({"databaseId":database,"formId":form})).await;
     let member = f.b.store.read(|r| r.get(Table::Members, actor)).unwrap().unwrap();
     assert_ne!(member.get("removed"), Some(&Value::Bool(true)));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn replica_runner_uses_authority_claim_redemption_and_signed_release() {
+    let f = Enrolled::new().await;
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    // For this isolated fixture, authorize the same runner credential at each endpoint.
+    let key = "test-runner-relay-token";
+    let hash = crate::functions::sha256_hex(key);
+    let user = call(&f.b, "query", "users:me", json!({})).await["value"]["_id"].as_str().unwrap().to_owned();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, &user)?)).unwrap();
+    let member = member["_id"].as_str().unwrap();
+    for app in [&f.a, &f.b] {
+        app.store
+            .write(|w| {
+                w.insert(
+                    Table::ApiKeys,
+                    crate::functions::fields(json!({
+                        "workspaceId":f.workspace, "createdBy":member, "label":"Runner relay", "tokenHash":hash
+                    })),
+                )
+            })
+            .unwrap();
+    }
+    let agent = "codex@relay";
+    let poll = json!({
+        "device":"relay", "agents":[agent], "authorize":true, "sealed":true, "levels":true
+    });
+    async fn runner(app: &Arc<App>, key: &str, agent: &str, action: &str, args: Value) -> Value {
+        let (status, body) = crate::functions::agent_dispatch::tests::agent_tool(app, key, agent, action, args).await;
+        assert_eq!(status, 200, "{action}: {body}");
+        body["result"].clone()
+    }
+    runner(&f.b, key, agent, "runner_poll", poll.clone()).await;
+    let agent_id =
+        f.a.store
+            .read(|r| {
+                Ok(crate::access::unique(
+                    r,
+                    Table::Members,
+                    &[("workspaceId", json!(f.workspace)), ("name", json!(agent))],
+                )?)
+            })
+            .unwrap()
+            .expect("the authority registered the runner")["_id"]
+            .clone();
+    let run =
+        f.a.store
+            .write(|w| {
+                w.insert(
+                    Table::Runs,
+                    crate::functions::fields(json!({
+                        "workspaceId":f.workspace, "projectId":f.project, "agentId":agent_id,
+                        "requesterOwnerId":member, "requestedBy":member, "starterId":member, "status":"queued",
+                        "expiresAt":now_ms() + 300_000, "prompt":"Report the relay test", "level":"chat",
+                    })),
+                )
+            })
+            .unwrap();
+    let result = runner(&f.b, key, agent, "runner_poll", poll.clone()).await;
+    assert_eq!(result["runs"][0]["id"], run);
+    let nonce = "a02ec58a-63a3-4fc9-b756-444641f84323";
+    let claim = json!({
+        "id":run, "device":"relay", "nonce":nonce, "hold":true, "levels":true,
+        "authorityEpoch":1, "generation":0
+    });
+    let won = runner(&f.b, key, agent, "run_claim", claim).await;
+    assert_eq!(won["won"], true);
+    assert!(won.get("token").is_none());
+    let redeem = json!({
+        "id":run, "nonce":nonce, "requestId":"0123456789abcdeffedcba9876543210",
+        "fence":won["fence"], "operation":"redeem"
+    });
+    let grant = runner(&f.b, key, agent, "run_update", redeem.clone()).await;
+    assert_eq!(grant["mayStart"], true);
+    let replay = runner(&f.b, key, agent, "run_update", redeem).await;
+    assert_eq!(replay["mayStart"], false);
+    assert!(replay.get("token").is_none());
+
+    // B has not pulled the run. The signed-in release uses the authority's current hold.
+    assert!(f.b.store.read(|r| r.get(Table::Runs, &run)).unwrap().is_none());
+    call(&f.b, "mutation", "runs:release", json!({"runId":run})).await;
+    let released = f.a.store.read(|r| r.get(Table::Runs, &run)).unwrap().unwrap();
+    assert_eq!(released["status"], "cancelled");
+    assert!(released["releasedAt"].is_number());
     f.stop().await;
 }
 
