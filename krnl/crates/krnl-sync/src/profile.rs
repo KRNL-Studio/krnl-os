@@ -3345,8 +3345,12 @@ mod v2 {
         }
 
         fn attachment_scope_for(&self, id: &TypedRowId, claim: &TypedRowId, scope: &Scope) -> Result<Option<Scope>> {
-            if let Some(staged) = self.backup_attachments.get(id).filter(|staged| *staged == scope) {
-                return Ok(Some(staged.clone()));
+            if self
+                .backup_attachments
+                .get(id)
+                .is_some_and(|staged| crate::backup::attachments::covers_historical_scope(staged, scope))
+            {
+                return Ok(Some(scope.clone()));
             }
             if let Some(source) = self.source_attachment_scope(id, claim, scope)? {
                 return Ok(Some(source));
