@@ -341,6 +341,15 @@ pub fn set_status(w: &Write, me: &Doc, patch: &Status, alone: bool) -> AppResult
     if truthy(me.get("archivedAt")) {
         return Ok(());
     }
+    // Pre-enrolment status rows have no shared origin. Every enrolled agent path
+    // uses the same local projection, including the dispatcher's pre-call heartbeat.
+    if super::super::doc_content::shared_workspace(w, str_of(me, "workspaceId"))? {
+        return w.project_locally(|w| Ok(write_status(w, me, patch, alone)?)).map_err(crate::rpc::app_error);
+    }
+    write_status(w, me, patch, alone)
+}
+
+fn write_status(w: &Write, me: &Doc, patch: &Status, alone: bool) -> AppResult<()> {
     let row = unique(w, Table::AgentStatus, &[("memberId", me["_id"].clone())])?;
     let now = now_ms();
     let doing = patch.doing.map(|d| js_slice(d, 200));

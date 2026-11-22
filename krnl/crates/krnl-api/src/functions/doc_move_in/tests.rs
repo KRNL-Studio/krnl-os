@@ -718,3 +718,199 @@ fn a_null_attribute_round_trips_and_moves_in() {
     assert_eq!(version, 1);
     assert!(held(&w, &page).is_empty());
 }
+
+#[test]
+fn unsettled_export_typing_updates_editor_search_and_backlinks_in_one_write() {
+    let w = World::new("move-in-projection");
+    let target = page(&w);
+    let id = page(&w);
+    let saved = content(&format!("Before [Target](atlas://doc/{target})"));
+    let typing = insertion(3, " discovery ");
+    snapshot(&w, &id, 1, &saved);
+    delta(&w, &id, 2, std::slice::from_ref(&typing), json!("typing"));
+    let final_doc = apply(&saved, &[typing]);
+
+    run(&w);
+    let snap = w.ok(&w.owner, "prosemirror:getSnapshot", json!({"id": id}));
+    assert_eq!(parse_document(snap["content"].as_str().unwrap()).unwrap().to_json(), final_doc.to_json());
+    let shown = w.ok(&w.owner, "docs:get", json!({"docId": id}));
+    assert_eq!(shown["doc"]["markdown"], document_markdown(&final_doc).unwrap());
+    assert_eq!(shown["doc"]["blocks"], json!(krnl_docs::document::document_blocks(&final_doc).unwrap()));
+    let hits = w.ok(
+        &w.owner,
+        "knowledge:search",
+        json!({
+            "workspaceId": w.ws, "workspace": true, "q": "discovery", "type": "doc",
+            "paginationOpts": {"numItems": 10, "cursor": null},
+        }),
+    );
+    assert_eq!(hits["page"].as_array().unwrap().len(), 1);
+    let linked = w.ok(&w.owner, "knowledge:details", json!({"docId": target}));
+    assert_eq!(linked["backlinks"][0]["_id"], id);
+    assert!(held(&w, &id).is_empty());
+}
+
+#[test]
+fn a_failed_projection_leaves_the_seed_and_kept_rows_available_for_retry() {
+    let w = World::new("move-in-projection-failure");
+    let id = page(&w);
+    snapshot(&w, &id, 1, &content("Atomic projection"));
+    let kept = held(&w, &id);
+    let next = page(&w);
+    snapshot(&w, &next, 1, &content("Other page succeeds"));
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute_batch(&format!(
+                "create trigger fail_projection before update on docs
+                    when new.id = '{id}' begin select raise(abort, 'projection fixture'); end;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    run(&w);
+    assert_eq!(updates(&w, &next).len(), 1);
+    assert!(held(&w, &next).is_empty());
+    assert!(updates(&w, &id).is_empty());
+    assert_eq!(held(&w, &id), kept);
+    w.app.store.write(|tx| Ok(tx.conn().execute_batch("drop trigger fail_projection")?)).unwrap();
+    run(&w);
+    assert_eq!(updates(&w, &id).len(), 1);
+    assert!(held(&w, &id).is_empty());
+}
+
+#[test]
+fn a_standalone_promotion_is_verified_from_the_baseline_before_consuming_replica_kept_rows() {
+    use krnl_core::sync_types::{ImportOrigin, TypedRowId};
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+    use sha2::{Digest, Sha256};
+
+    let source = World::new("standalone-seeded-source");
+    let mut replica = World::new("standalone-seeded-replica");
+    replica.ws = source.ws.clone();
+    let id = page(&source);
+    let saved = content("Imported before enrollment");
+    snapshot(&source, &id, 1, &saved);
+    snapshot(&replica, &id, 1, &saved);
+    run(&source);
+    let origin = ImportOrigin { archive_sha256: [8; 32], importer_plan: 5 };
+    let workspace = TypedRowId::new(Table::Workspaces, source.ws.clone()).unwrap();
+    let update = updates(&source, &id)[0].0.clone();
+    assert_ne!(update, super::Seed::new(origin.clone(), &id).unwrap().id);
+    let baseline = source
+        .app
+        .store
+        .read(|r| {
+            let mut rows = [
+                workspace.clone(),
+                TypedRowId::new(Table::Docs, id.clone())?,
+                TypedRowId::new(Table::DocUpdates, update.clone())?,
+            ]
+            .into_iter()
+            .map(|row| r.baseline_row_v2(row, BaselineOriginV2::Imported, |_| true).map(Option::unwrap))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+            rows.sort_by(|a, b| a.row.cmp(&b.row));
+            Ok(BaselinePageV2::new(0, rows))
+        })
+        .unwrap();
+    let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
+    let manifest = BaselineManifestV2::new(workspace, Some(origin), vec![baseline.digest(hash).unwrap()]);
+    let pin = manifest.digest(hash).unwrap();
+    replica
+        .app
+        .store
+        .write(|w| {
+            w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, hash)?;
+            w.install_baseline_page_v2(pin, &baseline, hash)?;
+            w.activate_baseline_v2(pin, [4; 32])
+        })
+        .unwrap();
+    run(&replica);
+    assert!(held(&replica, &id).is_empty());
+    assert_eq!(updates(&source, &id), updates(&replica, &id));
+    assert_eq!(live(&replica, &id).0.to_json_string(), parse_document(&saved).unwrap().to_json_string());
+}
+
+#[test]
+fn two_imported_cores_retry_against_one_verified_seed() {
+    use krnl_core::sync_types::{BatchProvenance, Feature, ImportOrigin, Place, Scope, TypedRowId};
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+    use sha2::{Digest, Sha256};
+
+    let a = World::new("seed-source");
+    let mut b = World::new("seed-replica");
+    let id = page(&a);
+    let saved = content("**Original** [link](https://example.test)");
+    let steps = [insertion(3, "Pending ")];
+    b.ws = a.ws.clone();
+    let origin = ImportOrigin { archive_sha256: [42; 32], importer_plan: 5 };
+    let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
+    let ws = TypedRowId::new(Table::Workspaces, a.ws.clone()).unwrap();
+    let doc = TypedRowId::new(Table::Docs, id.clone()).unwrap();
+    let baseline = a
+        .app
+        .store
+        .read(|r| {
+            let rows = r
+                .baseline_workspace_rows_v2(&ws)?
+                .into_iter()
+                .map(|row| {
+                    let origin =
+                        if row == ws || row == doc { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
+                    Ok(r.baseline_row_v2(row, origin, |_| true)?.unwrap())
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(BaselinePageV2::new(0, rows))
+        })
+        .unwrap();
+    let manifest = BaselineManifestV2::new(ws.clone(), Some(origin), vec![baseline.digest(hash).unwrap()]);
+    let pin = manifest.digest(hash).unwrap();
+    for (device, source, core) in [([1; 32], true, &a), ([2; 32], false, &b)] {
+        snapshot(core, &id, 1, &saved);
+        delta(core, &id, 2, &steps, json!("kept typing"));
+        core.app
+            .store
+            .write(|w| {
+                let target = if source {
+                    BaselineTargetV2::Source { legacy_head: w.baseline_legacy_head_v2()? }
+                } else {
+                    BaselineTargetV2::Replica
+                };
+                w.begin_baseline_v2(pin, &manifest, target, hash)?;
+                w.install_baseline_page_v2(pin, &baseline, hash)?;
+                w.activate_baseline_v2(pin, device)
+            })
+            .unwrap();
+    }
+    run(&b);
+    assert!(updates(&b, &id).is_empty());
+    assert_eq!(held(&b, &id).len(), 2);
+    run(&a);
+    run(&a);
+    let outbound =
+        a.app.store.read(|r| Ok(r.sync_outbox_v2(0, 10)?.into_values().flatten().collect::<Vec<_>>())).unwrap();
+    assert_eq!(outbound.len(), 1, "only the initial shared update is captured");
+    let mutation = &outbound[0].mutation;
+    assert_eq!(mutation.row.table(), Table::DocUpdates);
+    b.app
+        .store
+        .write(|w| {
+            let batch = BatchProvenance {
+                scope: Scope { workspace: ws.clone(), place: Place::Workspace, feature: Feature::Docs, epoch: 1 },
+                author: [1; 32],
+                sequence: 1,
+                batch_hash: [9; 32],
+            };
+            let first = w.apply_batch_v2(&batch, std::slice::from_ref(mutation))?;
+            assert_eq!(w.apply_batch_v2(&batch, std::slice::from_ref(mutation))?, first);
+            Ok(())
+        })
+        .unwrap();
+    run(&b);
+    run(&b);
+    assert_eq!(updates(&a, &id), updates(&b, &id));
+    assert_eq!(updates(&b, &id).len(), 1);
+    assert_eq!(live(&b, &id).0.to_json(), apply(&saved, &steps).to_json());
+    assert!(held(&a, &id).is_empty() && held(&b, &id).is_empty());
+    assert!(b.app.store.read(|r| Ok(r.sync_outbox_v2(0, 10)?.is_empty())).unwrap());
+}

@@ -71,7 +71,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Domain, Hash32, KemPub, Sig, SignPub, SignSecret};
@@ -79,8 +79,10 @@ use crate::device::{DeviceId, DeviceKeys};
 use crate::license::License;
 use crate::user::{UserId, UserKeys};
 
-/// The format this version writes.
+/// Legacy membership entries retain their original format and hash.
 pub const FORMAT: u16 = 1;
+/// Signed native controls use a required format so a v1 reader blocks instead of ignoring them.
+pub const CONTROL_FORMAT: u16 = 2;
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
 /// few even in a large team. Someone who signs more entries at once than this leaves more heads,
@@ -185,6 +187,238 @@ pub struct Cut {
     pub stream: Vec<u8>,
     pub seq: u64,
     pub head: Hash32,
+}
+
+/// The full origin of an imported workspace, independent of the legacy clock suffix.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct ImportPin {
+    pub archive_sha256: [u8; 32],
+    pub importer_plan: u32,
+}
+
+/// Postcard addresses within the pinned workspace. The sync crate maps these to core typed IDs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug)]
+pub enum ControlPlace {
+    Workspace,
+    Project(String),
+    RestrictedFolder(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug)]
+pub enum ControlFeature {
+    Workspace,
+    Chat,
+    Issues,
+    Docs,
+    Boards,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug)]
+pub struct PolicyAddress {
+    pub place: ControlPlace,
+    pub feature: ControlFeature,
+}
+
+impl PolicyAddress {
+    fn validate(&self) -> Result<()> {
+        match &self.place {
+            ControlPlace::Workspace => Ok(()),
+            ControlPlace::Project(id) => check_app_id(id, 10012),
+            ControlPlace::RestrictedFolder(id) => check_app_id(id, 10100),
+        }
+    }
+}
+
+/// Ordered by capability. An absent grant conveys neither capability.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug)]
+pub enum ScopeRight {
+    View,
+    Edit,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct ScopePolicy {
+    pub address: PolicyAddress,
+    pub epoch: u64,
+    pub grants: BTreeMap<UserId, ScopeRight>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Bootstrap {
+    pub workspace_row: String,
+    pub origin: Option<ImportPin>,
+    pub baseline: Hash32,
+    pub authority: DeviceId,
+    pub protocol_floor: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct AuthorityEpoch {
+    pub device: DeviceId,
+    pub epoch: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug)]
+pub struct CutStream {
+    pub address: PolicyAddress,
+    pub epoch: u64,
+    pub device: DeviceId,
+}
+
+/// The exact retained head. Zero sequence and zero hash name the empty prefix.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct ScopeCut {
+    pub stream: CutStream,
+    pub sequence: u64,
+    pub head: Hash32,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Control {
+    Bootstrap(Bootstrap),
+    BindPrincipal { user: UserId, user_row: String },
+    SetPolicy { policy: ScopePolicy, cuts: Vec<ScopeCut> },
+    AdvanceAuthority(AuthorityEpoch),
+    ResolveStream(ScopeCut),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct ControlRecord {
+    /// Genesis for bootstrap, otherwise the exact previous accepted control.
+    pub predecessor: Hash32,
+    pub change: Control,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Controls {
+    pub bootstrap: Option<Bootstrap>,
+    pub head: Option<Hash32>,
+    pub authority: Option<AuthorityEpoch>,
+    pub bindings: BTreeMap<UserId, String>,
+    pub policies: BTreeMap<PolicyAddress, ScopePolicy>,
+    grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
+    pub cuts: BTreeMap<CutStream, ScopeCut>,
+    /// Valid siblings freeze activation at their common predecessor.
+    pub fork: Vec<Hash32>,
+}
+
+impl Controls {
+    fn validate(&self, workspace: WorkspaceId, author: DeviceId, record: &ControlRecord) -> Result<()> {
+        match &record.change {
+            Control::Bootstrap(bootstrap) => {
+                ensure!(record.predecessor == workspace.0, "bootstrap must follow genesis");
+                ensure!(self.bootstrap.is_none(), "workspace already bootstrapped");
+                ensure!(bootstrap.authority == author, "bootstrap must pin its signer");
+                check_app_id(&bootstrap.workspace_row, 10017)?;
+                ensure!(bootstrap.protocol_floor >= CONTROL_FORMAT, "control protocol floor is too low");
+                ensure!(bootstrap.baseline != Hash32([0; 32]), "empty baseline pin");
+                return Ok(());
+            }
+            _ => ensure!(
+                self.authority.is_some_and(|authority| authority.device == author),
+                "control is not from the pinned authority"
+            ),
+        }
+        match &record.change {
+            Control::Bootstrap(_) => unreachable!("handled above"),
+            Control::BindPrincipal { user, user_row } => {
+                check_app_id(user_row, 10016)?;
+                ensure!(!self.bindings.contains_key(user), "person already bound");
+                ensure!(!self.bindings.values().any(|row| row == user_row), "app user row already bound");
+            }
+            Control::SetPolicy { policy, cuts } => {
+                policy.address.validate()?;
+                ensure!(policy.grants.keys().all(|user| self.bindings.contains_key(user)), "unbound policy principal");
+                if let Some(previous) = self.policies.get(&policy.address) {
+                    let reduced = previous.grants.iter().any(|(user, right)| policy.grants.get(user) < Some(right));
+                    ensure!(
+                        (!reduced && policy.epoch == previous.epoch)
+                            || previous.epoch.checked_add(1) == Some(policy.epoch),
+                        "invalid scope epoch transition"
+                    );
+                    let mut streams = BTreeSet::new();
+                    for cut in cuts {
+                        ensure!(
+                            cut.stream.address == policy.address
+                                && cut.stream.epoch == previous.epoch
+                                && policy.epoch != previous.epoch,
+                            "policy cut must name the retiring scope"
+                        );
+                        ensure!(streams.insert(&cut.stream), "duplicate stream cut");
+                        self.check_cut(cut)?;
+                    }
+                } else {
+                    ensure!(policy.epoch == 1 && cuts.is_empty(), "first scope policy must start at epoch one");
+                }
+            }
+            Control::AdvanceAuthority(next) => {
+                let previous = self.authority.expect("checked above");
+                ensure!(
+                    previous.epoch.checked_add(1) == Some(next.epoch) && previous.device != next.device,
+                    "invalid authority epoch transition"
+                );
+            }
+            Control::ResolveStream(cut) => self.check_cut(cut)?,
+        }
+        Ok(())
+    }
+
+    fn check_cut(&self, cut: &ScopeCut) -> Result<()> {
+        cut.stream.address.validate()?;
+        ensure!(
+            self.policies.get(&cut.stream.address).is_some_and(|p| (1..=p.epoch).contains(&cut.stream.epoch)),
+            "cut for unknown scope epoch"
+        );
+        ensure!((cut.sequence == 0) == (cut.head == Hash32([0; 32])), "invalid cut head");
+        ensure!(!self.cuts.contains_key(&cut.stream), "stream already has a signed cut");
+        Ok(())
+    }
+
+    fn apply(&mut self, hash: Hash32, change: &Control, admissions: BTreeMap<UserId, Hash32>) {
+        self.head = Some(hash);
+        match change {
+            Control::Bootstrap(bootstrap) => {
+                self.bootstrap = Some(bootstrap.clone());
+                self.authority = Some(AuthorityEpoch { device: bootstrap.authority, epoch: 1 });
+            }
+            Control::BindPrincipal { user, user_row } => {
+                self.bindings.insert(*user, user_row.clone());
+            }
+            Control::SetPolicy { policy, cuts } => {
+                self.policies.insert(policy.address.clone(), policy.clone());
+                self.grant_admissions.insert(policy.address.clone(), admissions);
+                self.cuts.extend(cuts.iter().map(|cut| (cut.stream.clone(), cut.clone())));
+            }
+            Control::AdvanceAuthority(next) => self.authority = Some(*next),
+            Control::ResolveStream(cut) => {
+                self.cuts.insert(cut.stream.clone(), cut.clone());
+            }
+        }
+    }
+}
+
+// All four app tables in the control format have two-byte varints and 32-character IDs.
+// Check the entire ID, including its footer, without adding a dependency to the identity crate.
+fn check_app_id(id: &str, table: u32) -> Result<()> {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    ensure!(id.len() == 32, "invalid control row ID length");
+    let mut bytes = [0u8; 20];
+    for (i, chunk) in id.as_bytes().chunks_exact(8).enumerate() {
+        let mut word = 0u64;
+        for character in chunk {
+            let digit =
+                ALPHABET.iter().position(|c| c == character).ok_or_else(|| anyhow!("invalid control row ID"))?;
+            word = (word << 5) | digit as u64;
+        }
+        bytes[i * 5..(i + 1) * 5].copy_from_slice(&word.to_be_bytes()[3..]);
+    }
+    ensure!(bytes[..2] == [(table as u8 & 0x7f) | 0x80, (table >> 7) as u8], "control row ID belongs to another table");
+    let (a, b) = bytes[..18].iter().fold((0u16, 0u16), |(a, b), byte| {
+        let a = (a + u16::from(*byte)) % 255;
+        (a, (a + b) % 255)
+    });
+    ensure!(bytes[18..] == [a as u8, b as u8], "invalid control row ID footer");
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -341,6 +575,8 @@ pub struct Entry {
     /// The author's wall clock, used only to order concurrent entries the same way everywhere.
     pub at_ms: u64,
     pub body: Body,
+    /// A v2 control has no legacy membership effect.
+    pub control: Option<ControlRecord>,
 }
 
 /// An entry as written. Its fields up to `body` stay the same in every format, so any version can
@@ -374,16 +610,42 @@ impl SignedEntry {
         body: &Body,
         key: &impl Signs,
     ) -> SignedEntry {
+        Self::sign_wire(
+            Wire {
+                format: FORMAT,
+                workspace,
+                parents,
+                signer: key.signer(),
+                at_ms,
+                body: postcard::to_stdvec(body).expect("serialises"),
+            },
+            key,
+        )
+    }
+
+    pub fn sign_control(
+        workspace: WorkspaceId,
+        parents: Vec<Hash32>,
+        at_ms: u64,
+        control: &ControlRecord,
+        key: &DeviceKeys,
+    ) -> SignedEntry {
+        Self::sign_wire(
+            Wire {
+                format: CONTROL_FORMAT,
+                workspace: Some(workspace),
+                parents,
+                signer: key.signer(),
+                at_ms,
+                body: postcard::to_stdvec(control).expect("serialises"),
+            },
+            key,
+        )
+    }
+
+    fn sign_wire(mut wire: Wire, key: &impl Signs) -> SignedEntry {
         let mut named = BTreeSet::new();
-        let parents = parents.into_iter().filter(|p| named.insert(*p)).collect();
-        let wire = Wire {
-            format: FORMAT,
-            workspace,
-            parents,
-            signer: key.signer(),
-            at_ms,
-            body: postcard::to_stdvec(body).expect("serialises"),
-        };
+        wire.parents.retain(|p| named.insert(*p));
         let bytes = postcard::to_stdvec(&wire).expect("serialises");
         SignedEntry { sig: key.sign_entry(&bytes), bytes }
     }
@@ -415,12 +677,22 @@ impl SignedEntry {
         if wire.parents.iter().collect::<BTreeSet<_>>().len() != wire.parents.len() {
             return Err(anyhow!("an entry naming a parent twice"));
         }
-        let body = if wire.format > FORMAT {
-            Body::Unknown { must_update: true }
-        } else {
-            postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false })
+        let (body, control) = match wire.format {
+            CONTROL_FORMAT => match postcard::take_from_bytes::<ControlRecord>(&wire.body) {
+                Ok((control, [])) if postcard::to_stdvec(&control)? == wire.body => (Body::Merge, Some(control)),
+                _ => (Body::Unknown { must_update: true }, None),
+            },
+            0..=FORMAT => (postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false }), None),
+            _ => (Body::Unknown { must_update: true }, None),
         };
-        Ok(Entry { workspace: wire.workspace, parents: wire.parents, signer: wire.signer, at_ms: wire.at_ms, body })
+        Ok(Entry {
+            workspace: wire.workspace,
+            parents: wire.parents,
+            signer: wire.signer,
+            at_ms: wire.at_ms,
+            body,
+            control,
+        })
     }
 }
 
@@ -529,6 +801,7 @@ pub struct State {
     pub devices: BTreeMap<DeviceId, Device>,
     pub invites: BTreeMap<SignPub, InviteState>,
     pub cuts: BTreeMap<(DeviceId, Vec<u8>), Cut>,
+    pub controls: Controls,
     /// The removals that took effect, per person: a person removed can be admitted again only by an
     /// admit that follows every one of them.
     pub removals: BTreeMap<UserId, Vec<Hash32>>,
@@ -620,6 +893,34 @@ impl State {
     /// Whether this version understands enough of the log to act on it.
     pub fn up_to_date(&self) -> bool {
         self.too_new.is_empty()
+    }
+
+    /// The pinned workspace policy usable at this frontier, if it is understood and unambiguous.
+    pub fn shared_controls(&self) -> Option<&Controls> {
+        let controls = &self.controls;
+        (self.up_to_date()
+            && controls.fork.is_empty()
+            && controls.bootstrap.as_ref().is_some_and(|b| b.protocol_floor <= CONTROL_FORMAT))
+        .then_some(controls)
+    }
+
+    /// A live signed principal bound to a single app user row. The caller still verifies that
+    /// this precise row exists in the admitted app store before activating shared writes.
+    pub fn shared_principal(&self, device: &DeviceId) -> Option<(UserId, &str)> {
+        let (device, _) = self.live_device(device)?;
+        let user = device.card.user;
+        Some((user, self.shared_controls()?.bindings.get(&user)?.as_str()))
+    }
+
+    /// A device's read or edit right at this frontier. A later admission needs a fresh grant.
+    pub fn scope_right(&self, device: &DeviceId, address: &PolicyAddress, epoch: u64) -> Option<ScopeRight> {
+        let (device, member) = self.live_device(device)?;
+        let controls = self.shared_controls()?;
+        let policy = controls.policies.get(address).filter(|p| p.epoch == epoch)?;
+        let user = &device.card.user;
+        (controls.grant_admissions.get(address)?.get(user) == Some(&member.admitted_by))
+            .then(|| policy.grants.get(user).copied())
+            .flatten()
     }
 
     /// The person an entry's signer acts for, if the signer may act now.
@@ -1090,6 +1391,7 @@ impl<'a> Graph<'a> {
                 devices: BTreeMap::new(),
                 invites: BTreeMap::new(),
                 cuts: BTreeMap::new(),
+                controls: Controls::default(),
                 removals: BTreeMap::new(),
                 heads: vec![],
                 refused: vec![],
@@ -1097,6 +1399,7 @@ impl<'a> Graph<'a> {
                 unknown: vec![],
                 too_new: vec![],
             },
+            controls: BTreeMap::new(),
             took: BTreeSet::new(),
             before: BTreeMap::new(),
             fell: BTreeSet::new(),
@@ -1119,8 +1422,14 @@ struct Taken {
     devices: Vec<DeviceId>,
 }
 
+struct ControlCandidate {
+    hash: Hash32,
+    admissions: BTreeMap<UserId, Hash32>,
+}
+
 struct Run {
     state: State,
+    controls: BTreeMap<Hash32, Vec<ControlCandidate>>,
     /// The removals, leavings and changes to a lower role that took effect.
     took: BTreeSet<Hash32>,
     /// What each of those changed: the person as they were before it (for a removal or a change of
@@ -1379,10 +1688,85 @@ impl Run {
             }
             Body::Merge => {}
         }
+        if let Some(control) = &entry.control {
+            ensure!(matches!(entry.signer, Signer::Device(_)), "control must be signed by a device");
+            ensure!(graph.follows(hash, &control.predecessor), "control does not follow its predecessor");
+            let mut admissions = BTreeMap::new();
+            match &control.change {
+                Control::Bootstrap(bootstrap) => {
+                    let Body::Genesis { device, origin, .. } = &graph.opened[&state.workspace.0].body else {
+                        unreachable!("validated genesis")
+                    };
+                    ensure!(
+                        entry.signer == Signer::Device(device.card.device),
+                        "bootstrap must be signed by the founding device"
+                    );
+                    if let Some(origin) = origin {
+                        ensure!(origin.row == bootstrap.workspace_row, "bootstrap changes the legacy workspace row");
+                    }
+                }
+                Control::BindPrincipal { user, .. } => {
+                    ensure!(
+                        state.member(user).is_some_and(|m| graph.follows(hash, &m.admitted_by)),
+                        "binding does not follow a live admission"
+                    );
+                }
+                Control::SetPolicy { policy, cuts } => {
+                    for user in policy.grants.keys() {
+                        let member = state
+                            .member(user)
+                            .filter(|m| graph.follows(hash, &m.admitted_by))
+                            .ok_or_else(|| anyhow!("policy grant does not follow a live admission"))?;
+                        admissions.insert(*user, member.admitted_by);
+                    }
+                    for cut in cuts {
+                        check_control_cut_device(state, graph, hash, cut)?;
+                    }
+                }
+                Control::AdvanceAuthority(next) => {
+                    ensure!(
+                        state.live_device(&next.device).is_some_and(
+                            |(d, m)| graph.follows(hash, &d.enrolled_by) && graph.follows(hash, &m.admitted_by)
+                        ),
+                        "successor is not enrolled at the handoff"
+                    );
+                }
+                Control::ResolveStream(cut) => check_control_cut_device(state, graph, hash, cut)?,
+            }
+            self.controls.entry(control.predecessor).or_default().push(ControlCandidate { hash: *hash, admissions });
+        }
         Ok(())
     }
 
     fn into_state(mut self, graph: &Graph, voided: BTreeMap<Hash32, String>) -> State {
+        let mut predecessor = self.state.workspace.0;
+        while let Some(successors) = self.controls.remove(&predecessor) {
+            let mut valid = Vec::new();
+            for ControlCandidate { hash, admissions } in successors {
+                let record = graph.opened[&hash].control.as_ref().expect("control candidate");
+                let Signer::Device(author) = graph.opened[&hash].signer else { unreachable!("device signed") };
+                match self.state.controls.validate(self.state.workspace, author, record) {
+                    Ok(()) => valid.push((hash, &record.change, admissions)),
+                    Err(why) => self.state.refused.push((hash, why.to_string())),
+                }
+            }
+            if valid.len() > 1 {
+                self.state.controls.fork = valid.iter().map(|(hash, ..)| *hash).collect();
+                for (hash, ..) in valid {
+                    self.state.refused.push((hash, "forked workspace control".into()));
+                }
+                break;
+            }
+            let Some((hash, change, admissions)) = valid.pop() else { break };
+            self.state.controls.apply(hash, change, admissions);
+            predecessor = hash;
+        }
+        self.state.refused.extend(
+            self.controls
+                .into_values()
+                .flatten()
+                .map(|candidate| (candidate.hash, "control predecessor was not accepted".into())),
+        );
         let state = &mut self.state;
         state.refused.extend(voided);
         let still: Vec<Hash32> =
@@ -1393,6 +1777,14 @@ impl Run {
         state.heads = graph.order.iter().filter(|h| !named.contains(h)).copied().collect();
         self.state
     }
+}
+
+fn check_control_cut_device(state: &State, graph: &Graph, hash: &Hash32, cut: &ScopeCut) -> Result<()> {
+    ensure!(
+        state.devices.get(&cut.stream.device).is_some_and(|device| graph.follows(hash, &device.enrolled_by)),
+        "cut does not follow the device's enrolment"
+    );
+    Ok(())
 }
 
 fn enrol(graph: &Graph, state: &mut State, card: &DeviceCard, by: Hash32, by_words: bool) -> Result<()> {
@@ -1546,7 +1938,7 @@ pub mod testkit {
             let Following { merges, parents } = self.state().follow_all(by, at_ms);
             self.entries.extend(merges);
             let wire = Wire {
-                format: FORMAT + 1,
+                format: CONTROL_FORMAT + 1,
                 workspace: Some(self.ws),
                 parents,
                 signer: by.signer(),
@@ -2029,13 +2421,14 @@ mod tests {
         assert!(is_in(&s, &sam), "an entry after one it cannot read still counts");
         assert!(s.up_to_date());
 
-        let must = later(&alex.device, FORMAT + 1, log.state().heads, 900, postcard::to_stdvec(&invite).unwrap());
+        let must =
+            later(&alex.device, CONTROL_FORMAT + 1, log.state().heads, 900, postcard::to_stdvec(&invite).unwrap());
         log.entries.push(must.clone());
         let s = log.state();
         assert_eq!(s.too_new, vec![must.hash()]);
         assert!(!s.up_to_date(), "even a body it could read, under a format it does not know");
 
-        let stranger = later(&new_device(), FORMAT + 1, log.state().heads, 901, vec![]);
+        let stranger = later(&new_device(), CONTROL_FORMAT + 1, log.state().heads, 901, vec![]);
         let with_stranger = replay(&ws, &[log.entries.clone(), vec![stranger]].concat()).unwrap();
         assert_eq!(with_stranger.too_new, vec![must.hash()], "only members can stop a device");
 
@@ -2124,7 +2517,7 @@ mod tests {
         let mut log = Log::new(&owner);
         log.admit(&owner, &alex, Role::Member);
         let wire = Wire {
-            format: FORMAT + 1,
+            format: CONTROL_FORMAT + 1,
             workspace: Some(log.ws),
             parents: log.state().heads,
             signer: alex.keys.signer(),
@@ -2669,5 +3062,206 @@ mod tests {
             assert_eq!(replayed.refused, s.refused);
             assert_eq!(replayed.invites.len(), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::testkit::*;
+    use super::*;
+
+    const WORKSPACE: &str = "m5700000000000000000000000001vwg";
+    const USER: &str = "m1700000000000000000000000001vky";
+    const OTHER_USER: &str = "m1700000000000000000000000003vvz";
+
+    fn bootstrap(owner: &Person) -> Control {
+        Control::Bootstrap(Bootstrap {
+            workspace_row: WORKSPACE.into(),
+            origin: Some(ImportPin { archive_sha256: [3; 32], importer_plan: 4 }),
+            baseline: Hash32([5; 32]),
+            authority: owner.device.id(),
+            protocol_floor: CONTROL_FORMAT,
+        })
+    }
+
+    fn control(log: &mut Log, signer: &Person, predecessor: Hash32, change: Control) -> Hash32 {
+        write_control(log, signer, log.state().heads, 8_000, predecessor, change)
+    }
+
+    fn write_control(
+        log: &mut Log,
+        signer: &Person,
+        parents: Vec<Hash32>,
+        time: u64,
+        predecessor: Hash32,
+        change: Control,
+    ) -> Hash32 {
+        let signed =
+            SignedEntry::sign_control(log.ws, parents, time, &ControlRecord { predecessor, change }, &signer.device);
+        let hash = signed.hash();
+        log.entries.push(signed);
+        hash
+    }
+
+    fn bind(user: &Person, row: &str) -> Control {
+        Control::BindPrincipal { user: user.keys.id(), user_row: row.into() }
+    }
+
+    fn policy(user: &Person, right: ScopeRight, epoch: u64) -> ScopePolicy {
+        ScopePolicy {
+            address: PolicyAddress {
+                place: ControlPlace::Project("kh700000000000000000000000001thp".into()),
+                feature: ControlFeature::Issues,
+            },
+            epoch,
+            grants: BTreeMap::from([(user.keys.id(), right)]),
+        }
+    }
+
+    #[test]
+    fn signed_binding_scope_and_handoff_replay_in_either_order() {
+        let owner = person("Owner");
+        let guest = person("Guest");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot], 5_000, &owner, &guest, Role::Guest);
+        let bound = control(&mut log, &owner, boot, bind(&guest, USER));
+        let first = policy(&guest, ScopeRight::Edit, 1);
+        let scope = control(&mut log, &owner, bound, Control::SetPolicy { policy: first.clone(), cuts: vec![] });
+        let authority = AuthorityEpoch { device: guest.device.id(), epoch: 2 };
+        let advanced = control(&mut log, &owner, scope, Control::AdvanceAuthority(authority));
+        let cut = ScopeCut {
+            stream: CutStream { address: first.address.clone(), epoch: 1, device: guest.device.id() },
+            sequence: 4,
+            head: Hash32([8; 32]),
+        };
+        let reduced = control(
+            &mut log,
+            &guest,
+            advanced,
+            Control::SetPolicy { policy: policy(&guest, ScopeRight::View, 2), cuts: vec![cut.clone()] },
+        );
+        for _ in 0..2 {
+            let current = log.state();
+            assert!(current.refused.is_empty(), "{:?}", current.refused);
+            let controls = current.shared_controls().unwrap();
+            assert_eq!(controls.head, Some(reduced));
+            assert_eq!(controls.authority, Some(authority));
+            assert_eq!(controls.cuts[&cut.stream], cut);
+            assert_eq!(current.shared_principal(&guest.device.id()), Some((guest.keys.id(), USER)));
+            assert_eq!(current.scope_right(&guest.device.id(), &first.address, 2), Some(ScopeRight::View));
+            assert_eq!(current.scope_right(&guest.device.id(), &first.address, 1), None);
+            let opened = log.entries.iter().map(|e| (e.hash(), e.open().unwrap())).collect();
+            let earlier = replay_at(&log.ws, &opened, &[scope]).unwrap().unwrap();
+            assert_eq!(earlier.scope_right(&guest.device.id(), &first.address, 1), Some(ScopeRight::Edit));
+            log.entries.reverse();
+        }
+        log.add(&owner, Body::Remove { user: guest.keys.id(), cuts: vec![] });
+        assert!(log.state().shared_principal(&guest.device.id()).is_none());
+    }
+
+    #[test]
+    fn substitutions_duplicate_bindings_and_invalid_successors_are_refused() {
+        let owner = person("Owner");
+        let guest = person("Guest");
+        let outsider = person("Outsider");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let mut bad_pin = bootstrap(&owner);
+        let Control::Bootstrap(pin) = &mut bad_pin else { unreachable!() };
+        pin.workspace_row = USER.into();
+        let bad = control(&mut log, &owner, genesis, bad_pin);
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot, bad], 5_000, &owner, &guest, Role::Guest);
+        let missing = control(&mut log, &owner, boot, bind(&outsider, USER));
+        let unsigned = control(&mut log, &guest, boot, bind(&guest, USER));
+        let bound = control(&mut log, &owner, boot, bind(&guest, USER));
+        let changed = control(&mut log, &owner, bound, bind(&guest, OTHER_USER));
+        let alias = control(&mut log, &owner, bound, bind(&owner, USER));
+        let successor = control(
+            &mut log,
+            &owner,
+            bound,
+            Control::AdvanceAuthority(AuthorityEpoch { device: outsider.device.id(), epoch: 2 }),
+        );
+        let skip = control(
+            &mut log,
+            &owner,
+            bound,
+            Control::AdvanceAuthority(AuthorityEpoch { device: guest.device.id(), epoch: 3 }),
+        );
+        let policy = control(
+            &mut log,
+            &owner,
+            bound,
+            Control::SetPolicy { policy: policy(&guest, ScopeRight::View, 7), cuts: vec![] },
+        );
+        let state = log.state();
+        assert_eq!(state.shared_controls().unwrap().head, Some(bound));
+        for refused in [bad, missing, unsigned, changed, alias, successor, skip, policy] {
+            assert!(state.refused.iter().any(|(hash, _)| *hash == refused), "{refused:?}: {:?}", state.refused);
+        }
+    }
+
+    #[test]
+    fn forked_controls_freeze_and_neither_branch_wins_by_arrival_or_time() {
+        let owner = person("Owner");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        let a = write_control(&mut log, &owner, vec![boot], 100, boot, bind(&owner, USER));
+        let b = write_control(&mut log, &owner, vec![boot], 99, boot, bind(&owner, OTHER_USER));
+        let after_b = control(
+            &mut log,
+            &owner,
+            b,
+            Control::SetPolicy { policy: policy(&owner, ScopeRight::Edit, 1), cuts: vec![] },
+        );
+        for _ in 0..2 {
+            let state = log.state();
+            assert_eq!(state.controls.head, Some(boot));
+            assert_eq!(state.controls.fork, [b, a]);
+            assert!(state.shared_controls().is_none());
+            assert!(state.controls.bindings.is_empty());
+            assert!(state.refused.iter().any(|(h, _)| *h == after_b));
+            log.entries.reverse();
+        }
+    }
+
+    #[test]
+    fn legacy_reader_keeps_signed_bytes_and_blocks_on_controls() {
+        let owner = person("Owner");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let original = log.entries[0].clone();
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        let signed = log.entries.last().unwrap();
+        let wire = signed.verified().unwrap();
+        assert_eq!(wire.format, CONTROL_FORMAT);
+        let v1_view = Entry {
+            workspace: wire.workspace,
+            parents: wire.parents,
+            signer: wire.signer,
+            at_ms: wire.at_ms,
+            body: Body::Unknown { must_update: wire.format > FORMAT },
+            control: None,
+        };
+        let old =
+            replay_opened(&log.ws, &BTreeMap::from([(genesis, original.open().unwrap()), (boot, v1_view)])).unwrap();
+        assert!(!old.up_to_date());
+        assert_eq!(old.unknown, [boot]);
+        assert_eq!(old.heads, [boot]);
+        assert_eq!(log.entries[0], original);
+        assert_eq!(log.entries[0].hash(), genesis);
+        assert!(log.state().shared_controls().is_some());
+
+        let mut bootstrap = bootstrap(&owner);
+        let Control::Bootstrap(pin) = &mut bootstrap else { unreachable!() };
+        pin.protocol_floor = CONTROL_FORMAT + 1;
+        let mut future = Log::new(&owner);
+        let genesis = future.ws.0;
+        control(&mut future, &owner, genesis, bootstrap);
+        assert!(future.state().shared_controls().is_none());
     }
 }
