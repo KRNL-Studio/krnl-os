@@ -53,6 +53,14 @@ pub const FUNCTIONS: Functions = &[
     ("knowledge:importDocument", Run::Action(transfer::import_document)),
 ];
 
+// TS: hub/convex/lib/knowledge.ts:10 archiveOriginMatches.
+pub(super) fn archive_origin_matches(value: &str, parsed: &url::Url, origin: &url::Url) -> bool {
+    let local_path = value
+        .strip_prefix('/')
+        .is_some_and(|rest| !rest.trim_start_matches(['\t', '\r', '\n']).starts_with(['/', '\\']));
+    matches!(parsed.scheme(), "http" | "https") && (local_path || parsed.origin() == origin.origin())
+}
+
 /// The member a person's call is, who must be a person. TS: knowledge.ts:90 human
 fn human(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
     let me = require_member(ctx, r, workspace_id)?;
