@@ -304,8 +304,21 @@ def replica_owned_runner(run):
         device = "h4-replica-runner"
         agent = f"codex@{device}"
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
+
+        def replica_runner(action, args):
+            def send(left):
+                code, body = runner_call(b, left, key, agent, action, args)
+                error = body.get("error", {})
+                if error.get("code") == "unavailable" and (
+                    error.get("message") == "The shared workspace authority is unavailable"
+                ):
+                    return None
+                return code, body
+
+            return eventually(f"authority reply to {action}", send, harness.timeout)
+
         poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
-        code, body = runner_call(b, harness.timeout, key, agent, "runner_poll", poll)
+        code, body = replica_runner("runner_poll", poll)
         refusal = body.get("error", {})
         error = refusal.get("code")
         masked_refusal = code == 503 and error == "unavailable" and refusal.get("message") == "Authority refused the agent call"
@@ -321,7 +334,7 @@ def replica_owned_runner(run):
         runner = next((row["agentId"] for row in runners if row.get("device") == device and row["runner"]), None)
         require(runner is not None, "the paired runner checked in without registering on the authority")
         run_id = a.rpc("action", "runs:start", {"agentId": runner, "prompt": "Replica-owned runner"})
-        code, body = runner_call(b, harness.timeout, key, agent, "run_claim", {
+        code, body = replica_runner("run_claim", {
             "id": run_id, "device": device, "nonce": uuid4().hex, "hold": True, "levels": True,
             "authorityEpoch": 1, "generation": 0,
         })
