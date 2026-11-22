@@ -376,7 +376,10 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         sync_control::rollout_enabled(),
     ))?;
     core.sync = Some(control.clone());
-    let (_, _task) = core.block_on(async { control.serve_on(listener) })?;
+    let (_, _task) = core.block_on(async {
+        control.install_backup(&profile)?;
+        control.serve_on(listener)
+    })?;
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);

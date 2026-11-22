@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
+mod backup_tasks;
 mod enrollment;
 
 const SETTINGS: &str = "sync-shell/settings/2";
@@ -157,6 +158,7 @@ type Withdrawal = Box<dyn Fn() + Send + Sync>;
 pub struct Control {
     pub app: Arc<App>,
     host: Option<Arc<SyncHost>>,
+    backup: backup_tasks::BackupTasks,
     status: watch::Sender<Status>,
     session: Mutex<Session>,
     work: Mutex<()>,
@@ -187,6 +189,7 @@ impl Control {
         let control = Arc::new(Self {
             app,
             host,
+            backup: Default::default(),
             status,
             work: Mutex::new(()),
             requests: RwLock::new(()),
@@ -345,6 +348,7 @@ impl Control {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.stop_backup().await?;
         let mut session = self.session.lock().await;
         if session.settings.opted_in {
             self.status.send_modify(|s| s.active = false);
