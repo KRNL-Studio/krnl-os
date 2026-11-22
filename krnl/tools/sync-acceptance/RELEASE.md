@@ -12,6 +12,7 @@ scratch="$handoff/tmp/m-h4"
 logs="$handoff/logs/m-h4"
 mac_build="$handoff/tools/mac-build"
 mkdir -p "$scratch/bin" "$logs"
+import_fixture="$scratch/imported-fixture"
 target=$(cd krnl && "$mac_build" --target-dir)
 space_for_build() {
   row=$(df -h /System/Volumes/Data | tail -1)
@@ -26,12 +27,18 @@ cp "$target/debug/krnl-serve" "$scratch/bin/krnl-serve"
 space_for_build && krnl/tools/sync-acceptance/build-profile-probe.sh "$target" "$scratch/profile-probe" || exit 1
 space_for_build && (cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-api --bin krnl-serve --features test-identities --locked) || exit 1
 cp "$target/debug/krnl-serve" "$scratch/bin/krnl-serve-seam"
-python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" +  "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
+space_for_build && (cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-import --bin krnl-import --locked) || exit 1
+cp "$target/debug/krnl-import" "$scratch/bin/krnl-import"
+python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
+  "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
+  --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
   --scratch "$scratch" --out "$logs/latest.json" --findings "$logs/findings.txt" --timeout 90
 ```
+
+For the archive case, copy the hosted export fixture `workspace.jsonl.gz` and its matching `fixture.json` to `$import_fixture`. Preserve the original archive bytes. Use the same fixture on both platforms.
 
 Add `--case offline-convergence` to run that case alone. Supply a full side-by-side comparison from the same head with `--parity-json "$logs/side-by-side.json"`. Run the unchanged side-by-side gate with the checked-in `krnl/tools/side-by-side/gate/known.json`.
 
@@ -42,16 +49,20 @@ Run from the same commit on the ROG. Use the platform's normal pinned build wrap
 ```sh
 scratch="$PWD/krnl-sync-release-artifacts"
 mkdir -p "$scratch/bin"
+import_fixture="$scratch/imported-fixture"
 (cd krnl && cargo +1.93.1 build -p krnl-api --bin krnl-serve --locked)
 cp krnl/target/debug/krnl-serve "$scratch/bin/krnl-serve"
 krnl/tools/sync-acceptance/build-profile-probe.sh "$PWD/krnl/target" "$scratch/profile-probe"
 (cd krnl && cargo +1.93.1 build -p krnl-api --bin krnl-serve --features test-identities --locked)
 cp krnl/target/debug/krnl-serve "$scratch/bin/krnl-serve-seam"
+(cd krnl && cargo +1.93.1 build -p krnl-import --bin krnl-import --locked)
+cp krnl/target/debug/krnl-import "$scratch/bin/krnl-import"
 python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
   "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
+  --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
   --scratch "$scratch" --out "$scratch/latest.json" --timeout 90
 (cd krnl && cargo +1.93.1 test -p krnl-sync --lib --locked \
   profile::v2_tests::v2_profile_two_profiles_smoke -- --exact --nocapture)
