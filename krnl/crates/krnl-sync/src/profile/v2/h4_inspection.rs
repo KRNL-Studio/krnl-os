@@ -25,6 +25,7 @@ impl V2Profile {
         let mut stream_position = 0;
         let mut batches = 0;
         let mut mutations = 0;
+        let mut local_sign_ins = 0;
         let mut counts = vec![0; markers.len()];
         loop {
             let streams = self.db().v2_stream_page(stream_position, 32)?;
@@ -47,6 +48,9 @@ impl V2Profile {
                     batches += 1;
                     mutations += opened.mutations.len();
                     let plaintext = serde_json::to_string(&opened.mutations)?;
+                    if plaintext.contains("local|") {
+                        local_sign_ins += 1;
+                    }
                     for (marker, count) in markers.iter().zip(&mut counts) {
                         if plaintext.contains(marker.as_str()) {
                             *count += 1;
@@ -55,6 +59,8 @@ impl V2Profile {
                 }
             }
         }
-        Ok(serde_json::json!({"batches": batches, "mutations": mutations, "markerBatches": counts}))
+        Ok(serde_json::json!({
+            "batches": batches, "mutations": mutations, "markerBatches": counts, "localSignInBatches": local_sign_ins,
+        }))
     }
 }

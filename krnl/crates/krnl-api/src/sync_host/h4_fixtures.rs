@@ -36,6 +36,7 @@ enum Command {
     SweepFiles { now: u64 },
     ArmOutbound { replies: Vec<Reply> },
     OutboundCounts,
+    ReleaseOutbound,
 }
 
 async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -63,12 +64,15 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
             *COUNTERS.lock().unwrap() = Some((Arc::downgrade(app), Arc::clone(&counts)));
             return Ok(json!(counts.snapshot()));
         }
-        Command::OutboundCounts => {
+        Command::OutboundCounts | Command::ReleaseOutbound => {
             let guard = COUNTERS.lock().unwrap();
             let (_, counts) = guard
                 .as_ref()
                 .filter(|(owner, _)| Weak::ptr_eq(owner, &Arc::downgrade(app)))
                 .context("outbound fixture has not been armed on this core")?;
+            if matches!(command, Command::ReleaseOutbound) {
+                counts.release();
+            }
             return Ok(json!(counts.snapshot()));
         }
         Command::SecretLocations { markers } => return secret_locations(app, &markers),
