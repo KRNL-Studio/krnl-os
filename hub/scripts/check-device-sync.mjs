@@ -1,5 +1,5 @@
 // Headless Settings journey. --screenshots stubs only the sync controls; --real uses the cores as supplied.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp } from 'node:fs/promises';
@@ -32,7 +32,7 @@ const addressSaved = (page) => page.getByText('Device address saved.', { exact: 
 const status = (page, name) => expect(page.getByRole('region', { name: 'Device sync' }).getByText(name, { exact: true }))
   .toBeVisible({ timeout: 45_000 });
 
-function core(name) {
+function core(name, { rollout = true } = {}) {
   const folder = path.join(dir, name);
   const key = randomBytes(32).toString('hex');
   const root = randomBytes(32).toString('hex');
@@ -67,12 +67,25 @@ function core(name) {
     replies.push(JSON.stringify({ device: name, route, call, http: status, answer }));
     if (replies.length > 30) replies.shift();
   };
+  const requestReply = async (route, body) => {
+    const response = await fetch(url + route, {
+      method: 'POST', cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const reply = await response.json().catch(() => null);
+    record(route, body, response.status, reply);
+    return { http: response.status, reply };
+  };
   return {
     get url() { return url; },
+    get pid() { return process?.pid; },
     token,
     retries,
     replies,
     record,
+    requestReply,
     async start() {
       await mkdir(folder, { recursive: true });
       process = spawn(values.core, [
@@ -80,7 +93,10 @@ function core(name) {
         '--sync-loopback', '--port', port, '--ui', values.ui, '--token', token, '--name', name,
       ], {
         cwd: folder,
-        env: { PATH: '/usr/bin:/bin', HOME: folder, TMPDIR: folder, KRNL_SYNC_ROLLOUT: '1', RUST_LOG: 'krnl_api::sync_control=debug' },
+        env: {
+          PATH: '/usr/bin:/bin', HOME: folder, TMPDIR: folder, RUST_LOG: 'krnl_api::sync_control=debug',
+          ...(rollout ? { KRNL_SYNC_ROLLOUT: '1' } : {}),
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const stderr = createInterface({ input: process.stderr });
@@ -118,15 +134,8 @@ function core(name) {
       try { await done; } finally { clearTimeout(timeout); }
     },
     async request(route, body) {
-      const response = await fetch(url + route, {
-        method: 'POST', cache: 'no-store',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const reply = await response.json().catch(() => null);
-      record(route, body, response.status, reply);
-      if (!response.ok || !reply) throw new Error(`${name}: ${route} refused a request (${response.status})`);
+      const { http, reply } = await requestReply(route, body);
+      if (http < 200 || http >= 300 || !reply) throw new Error(`${name}: ${route} refused a request (${http})`);
       return reply;
     },
   };
@@ -852,7 +861,70 @@ async function seed(profile) {
   return { workspaceId, projectId };
 }
 
+async function checkRolloutOff(browser) {
+  const profile = core('rollout-off', { rollout: false });
+  let page;
+  let phase = 'start an isolated core with rollout unset';
+  try {
+    await profile.start();
+    const { workspaceId } = await seed(profile);
+    phase = 'check authenticated rollout-off replies';
+    const status = await read(profile);
+    expect(status).toMatchObject({ state: 'off', optedIn: false, rolloutEnabled: false, address: null, restartRequired: false });
+    expect(await profile.requestReply('/api/sync', { action: 'opt_in' })).toEqual({
+      http: 403, reply: { error: 'rollout_disabled' },
+    });
+    const { status: backup } = await profile.request('/api/backup', { action: 'status' });
+    expect(backup).toMatchObject({ configured: false, canEnable: false, canRestore: false, state: 'off' });
+
+    phase = 'open real Settings with rollout off';
+    page = await tab(browser, profile, 1280);
+    let externalRequests = 0;
+    const backupActions = [];
+    await page.route('**/*', (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== profile.url) {
+        externalRequests++;
+        return route.abort();
+      }
+      if (url.pathname === '/api/backup') backupActions.push(request.postDataJSON()?.action);
+      return route.continue();
+    });
+    page.on('websocket', (socket) => {
+      if (new URL(socket.url()).host !== new URL(profile.url).host) externalRequests++;
+    });
+    const settingsRead = page.waitForResponse((response) => response.url() === profile.url + '/api/sync' &&
+      response.request().postDataJSON()?.action === 'status');
+    await page.goto(profile.url + ownerSettings(workspaceId));
+    await expect(page.getByRole('heading', { name: 'Your name', exact: true })).toBeVisible();
+    expect((await settingsRead).status()).toBe(200);
+    await expect(page.getByRole('heading', { name: 'Device sync', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Backup', exact: true })).toHaveCount(0);
+    expect(backupActions.every((action) => action === 'status')).toBe(true);
+    expect(externalRequests).toBe(0);
+
+    phase = 'inspect the rollout-off core’s network sockets';
+    const lsof = (args) => execFileSync('lsof', ['-nP', '-a', '-p', String(profile.pid), ...args], { encoding: 'utf8' });
+    const apiPort = new URL(profile.url).host;
+    const listeners = lsof(['-iTCP', '-sTCP:LISTEN', '-Fn']).split('\n')
+      .filter((line) => line.startsWith('n')).map((line) => line.slice(1));
+    expect(listeners).toEqual([apiPort]);
+    const sockets = lsof(['-i', '-FPn']).split('\n');
+    expect(sockets.filter((line) => line.startsWith('P')).every((line) => line === 'PTCP')).toBe(true);
+    expect(sockets.filter((line) => line.startsWith('n')).every((line) =>
+      line === `n${apiPort}` || line.startsWith(`n${apiPort}->127.0.0.1:`),
+    )).toBe(true);
+    console.log('PASS: rollout unset returned authenticated 403 rollout_disabled on opt_in, hid Settings sync and Backup, and exposed only the loopback API listener');
+  } catch (error) {
+    await failure(phase, error, [['rollout off', profile]]);
+  } finally {
+    await Promise.all([page?.close(), profile.stop()]);
+  }
+}
+
 async function real(browser, aCore, bCore, workspaceId, projectId) {
+  await checkRolloutOff(browser);
   const a = await tab(browser, aCore, 1280);
   const b = await tab(browser, bCore, 1280);
   try {

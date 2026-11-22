@@ -217,15 +217,16 @@ impl Control {
     pub async fn open(app: Arc<App>, net: Net, configured: bool, rollout: bool) -> Result<Arc<Self>> {
         let settings: Settings = read_meta(&app.store, SETTINGS)?.unwrap_or_default();
         let loopback = matches!(net.relays, Relays::Loopback);
+        let rollout_enabled = rollout && configured;
         let host = if settings.opted_in && !settings.left {
-            Some(SyncHost::prepare_with_hosted_backup(&app, !loopback)?)
+            Some(SyncHost::prepare_with_hosted_backup(&app, rollout_enabled && !loopback)?)
         } else {
             None
         };
         let (status, _) = watch::channel(Status {
             state: if settings.left { SyncState::Removed } else { SyncState::Off },
             opted_in: settings.opted_in,
-            rollout_enabled: rollout && configured,
+            rollout_enabled,
             paused: settings.paused,
             restart_required: false,
             recovery_words_pending: false,
@@ -742,9 +743,23 @@ mod tests {
     async fn sync_does_not_open_a_device_root_or_endpoint_before_opt_in() {
         let (db, store, identity) = profile();
         let app = build_app(store, identity, None, |_, _| panic!("off profile asked for a key")).unwrap();
-        let control = Control::open(Arc::new(app), Net::loopback(), true, false).await.unwrap();
+        let control = Control::open(Arc::new(app), Net::default(), true, false).await.unwrap();
+        control.install_backup("rollout-off-test").unwrap();
+        assert!(control.backup.entry.get().is_none());
         assert_eq!(control.status().state, SyncState::Off);
-        assert_eq!(control.execute(enrollment::Action::OptIn).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", control.app.token).parse().unwrap());
+        let reply = control_request(
+            State(control.clone()),
+            ConnectInfo("127.0.0.1:41001".parse().unwrap()),
+            headers,
+            axum::body::Bytes::from_static(br#"{"action":"opt_in"}"#),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, json!({"error":"rollout_disabled"}));
         assert!(control.status().address.is_none());
         assert!(control.host.is_none());
         assert!(!profile_dir(&db).exists());

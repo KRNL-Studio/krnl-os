@@ -21,6 +21,8 @@ All requests have an `action`. Success is `{"status":{...}}` with any additional
 fields below. Errors use `{"error":"code"}`. `401 unauthorized` means the launch
 credential or loopback caller was refused. `400 invalid_request` means the
 JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in.
+With the rollout off, an authenticated `opt_in` returns this error. An
+authenticated `status` still returns HTTP 200 with `rolloutEnabled: false`.
 `409 profile_conflict` means this operation or enrollment was refused.
 `503 unavailable` means the core could not complete the operation.
 

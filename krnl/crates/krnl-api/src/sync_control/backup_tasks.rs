@@ -37,9 +37,9 @@ impl Default for BackupTasks {
 
 impl Control {
     /// Call from the desktop's before-serve hook with the selected profile. The database is
-    /// already canonicalized and locked by the app. Loopback-only launches have no hosted backup.
+    /// already canonicalized and locked by the app. Hosted backup requires rollout and standard transport.
     pub fn install_backup(self: &Arc<Self>, profile: &str) -> Result<()> {
-        if self.loopback || receipt_pin().is_err() {
+        if !self.status().rollout_enabled || self.loopback || receipt_pin().is_err() {
             return Ok(());
         }
         let entry = BackupEntry::new(profile, self.app.store.path())?;
