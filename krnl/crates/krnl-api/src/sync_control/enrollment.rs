@@ -14,14 +14,16 @@ use krnl_identity::{
     PairRequest, Pairing, PairingOffer, Pending, RecoveryWords, ScopePolicy, ScopeRight, SignedEntry, State, UserKeys,
     WorkspaceId,
 };
-use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
-use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselinePageV2};
+use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
 use krnl_sync::scope::v2_address;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+mod import_source;
 
 const SOURCE: &str = "sync-shell/source/2";
 const BASELINE: &str = "sync-shell/baseline/2";
@@ -590,11 +592,8 @@ impl ProfileControl {
         }
         let ctx = crate::rpc::Ctx::new(&self.app, &self.app.identity);
         let (owner, person, title, head, baseline) = profile.store.read(|r| {
-            use krnl_store::sign_in::{bound_user, needs_shared_reselection, Binding, Via};
-            ensure!(
-                !matches!(bound_user(r, &self.app.identity.token_identifier)?, Binding::Bound { via: Via::Import, .. }),
-                "imported profiles require a verified import baseline"
-            );
+            use krnl_store::sign_in::needs_shared_reselection;
+            let origin = import_source::verified_origin(r, &workspace, &self.app.identity.token_identifier)?;
             ensure!(
                 !needs_shared_reselection(r, &self.app.identity.token_identifier)?,
                 "select the source sign-in before sharing"
@@ -612,7 +611,7 @@ impl ProfileControl {
                 let table = row.table();
                 let doc = r.get(table, row.id())?.context("baseline contains deleted data")?;
                 ensure!(
-                    allowed_baseline_row(table, &doc, &user),
+                    origin.is_some() || allowed_baseline_row(table, &doc, &user),
                     "workspace contains data that needs scoped baseline transfer"
                 );
                 if table == Table::Projects {
@@ -620,7 +619,7 @@ impl ProfileControl {
                 } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
                     places.push(Place::RestrictedFolder(row.clone()));
                 }
-                if let Some(common) = common_baseline_row(r, row, BaselineOriginV2::Legacy)? {
+                if let Some(common) = import_source::common(r, row, origin.as_ref())? {
                     rows.push(common);
                 }
             }
@@ -630,7 +629,7 @@ impl ProfileControl {
                 .map(|(index, rows)| BaselinePageV2::new(index as u32, rows.to_vec()))
                 .collect::<Vec<_>>();
             let hashes = pages.iter().map(|page| page.digest(sha)).collect::<Result<Vec<_>>>()?;
-            let manifest = BaselineManifestV2::new(workspace.clone(), None, hashes);
+            let manifest = BaselineManifestV2::new(workspace.clone(), origin, hashes);
             let scopes = places
                 .into_iter()
                 .flat_map(|place| {
@@ -669,7 +668,7 @@ impl ProfileControl {
             let owner_id = device.card.user;
             let pin = Control::Bootstrap(Bootstrap {
                 workspace_row: source.workspace.clone(),
-                origin: None,
+                origin: import_source::pin(baseline.manifest.import.as_ref()),
                 baseline: Hash32(baseline.manifest.digest(sha)?),
                 authority: profile.device.id(),
                 protocol_floor: FORMAT,
