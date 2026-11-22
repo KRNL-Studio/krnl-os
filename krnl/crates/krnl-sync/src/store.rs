@@ -65,6 +65,7 @@ impl V2Link {
 }
 
 pub(crate) const V2_OUTBOUND_INTENT: &str = "outbound-intent/2";
+pub(crate) const V2_APPLY_INTENT: &str = "apply-intent/2";
 
 /// A newly sealed item accompanying an outbound journal scan.
 pub struct V2OutboundBatch<'a> {
@@ -971,16 +972,31 @@ impl SyncDb {
         let before = V2Head::checked(link.sequence - 1, link.previous)?;
         let after = V2Head::checked(link.sequence, Some(link.hash))?;
         ensure!(v2_link(&self.db.lock().unwrap(), &key, link.hash)? == Some(link), "batch link is not retained");
-        self.replace_v2_head_at(&key, before, after, true)
+        self.replace_v2_head_at(&key, before, after, true, None)
     }
 
     /// Publish the accepted head after the corresponding app-store row repair is durable.
     pub fn replace_v2_head(&self, stream: &V2Stream, before: V2Head, after: V2Head) -> Result<bool> {
         let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
-        self.replace_v2_head_at(&key, before, after, false)
+        self.replace_v2_head_at(&key, before, after, false, None)
     }
 
-    fn replace_v2_head_at(&self, key: &[u8], before: V2Head, after: V2Head, check_fork: bool) -> Result<bool> {
+    /// Publish a received batch's head and clear its recovery intent together.
+    /// The corresponding app-store receipt must already be durable.
+    pub(crate) fn finish_v2_apply(&self, stream: &V2Stream, before: V2Head, link: V2Link) -> Result<bool> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let after = V2Head::checked(link.sequence, Some(link.hash))?;
+        self.replace_v2_head_at(&key, before, after, false, Some((stream, link)))
+    }
+
+    fn replace_v2_head_at(
+        &self,
+        key: &[u8],
+        before: V2Head,
+        after: V2Head,
+        check_fork: bool,
+        applied: Option<(&V2Stream, V2Link)>,
+    ) -> Result<bool> {
         V2Head::checked(before.sequence, before.hash)?;
         V2Head::checked(after.sequence, after.hash)?;
         let mut db = self.db.lock().unwrap();
@@ -992,6 +1008,12 @@ impl SyncDb {
         }
         if current == after || current != before {
             return Ok(false);
+        }
+        if let Some((stream, link)) = applied {
+            let intent: Vec<u8> =
+                tx.query_row("delete from kv where k = ?1 returning v", [V2_APPLY_INTENT], |r| r.get(0))?;
+            let (pending_stream, pending_link): (V2Stream, V2Link) = serde_json::from_slice(&intent)?;
+            ensure!(&pending_stream == stream && pending_link == link, "apply intent differs from accepted link");
         }
         if let Some(hash) = after.hash {
             ensure!(
@@ -1637,6 +1659,39 @@ mod tests {
                 },
                 author: peer(1),
             }
+        }
+
+        #[test]
+        fn received_head_and_pending_apply_intent_commit_together() {
+            let dir = TestDir::new();
+            let path = dir.0.join("v2-apply.db");
+            let key = [9; 32];
+            let db = SyncDb::open(&path, &key).unwrap();
+            let stream = stream();
+            let body = b"received batch";
+            let link = V2Link { sequence: 1, hash: Hash32::of(body), previous: None };
+            db.keep_v2_pending_batch(&stream, link, body, false).unwrap();
+            let intent = serde_json::to_vec(&(&stream, link)).unwrap();
+            db.kv_set(V2_APPLY_INTENT, &intent).unwrap();
+            db.db
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "create trigger reject_intent_cleanup before delete on kv when old.k = 'apply-intent/2'
+                     begin select raise(abort, 'interrupted cleanup'); end;",
+                )
+                .unwrap();
+
+            assert!(db.finish_v2_apply(&stream, V2Head::default(), link).is_err());
+            assert_eq!(db.v2_accepted_head(&stream).unwrap(), V2Head::default());
+            assert_eq!(db.kv_get(V2_APPLY_INTENT).unwrap().unwrap().as_slice(), intent.as_slice());
+
+            db.db.lock().unwrap().execute_batch("drop trigger reject_intent_cleanup").unwrap();
+            assert!(db.finish_v2_apply(&stream, V2Head::default(), link).unwrap());
+            drop(db);
+            let db = SyncDb::open(&path, &key).unwrap();
+            assert_eq!(db.v2_accepted_head(&stream).unwrap(), V2Head::checked(1, Some(link.hash)).unwrap());
+            assert!(db.kv_get(V2_APPLY_INTENT).unwrap().is_none());
         }
 
         #[test]
