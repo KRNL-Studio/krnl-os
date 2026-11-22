@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026 · GitHub release receipts outlast delivery IDs
+
+GitHub release actions retain their repository, release ID and action as a
+durable changelog receipt. Edits distinguish the normalized revision and
+reported previous values, so an intentional edit back can still be accepted.
+External GitHub captures keep their repository and change identity with the
+linked product. Receipt and changelog or queue write share a transaction. The
+signed authority transfers its receipts with its ledger. Delivery IDs still
+expire on their existing schedule.
+
 ## 23 Nov 2026 · Durable manual release commands
 
 A manually dispatched provider mutation records the caller and operation ID with

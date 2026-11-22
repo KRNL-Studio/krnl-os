@@ -1492,6 +1492,7 @@ fn authority_delivery_queues_only_feeds_in_its_pinned_workspace() {
         super::forward_authoritative(w, &f.w.ws, &delivery)?;
         Ok(())
     });
+    f.write(|w| super::forward_authoritative(w, &f.w.ws, &delivery));
     let queue = f.queue();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0]["workspaceId"], f.w.ws);
@@ -1673,4 +1674,21 @@ fn a_standalone_release_send_recorded_before_restart_is_never_scheduled_again() 
         .unwrap();
     forward(&ActionCtx::new(&restarted, None), json!({"queueId":queue})).unwrap();
     assert!(routes.seen().is_empty());
+}
+
+#[test]
+fn a_merged_change_reaches_the_provider_once_across_deliveries() {
+    let f = Feeds::new("release-semantic-receipts");
+    f.choose("pulls").unwrap();
+    f.webhook("pull_request", merged_payload(9));
+    assert_eq!(f.sent().len(), 1);
+    f.webhook("pull_request", merged_payload(9));
+    for row in f.rows(Table::GithubDeliveries) {
+        f.w.patch(Table::GithubDeliveries, row["_id"].as_str().unwrap(), json!({"at": 1}));
+    }
+    f.webhook("pull_request", merged_payload(10));
+    let body = delivery(INSTALLATION, &repo_sent(), &merged_payload(9));
+    assert_eq!(webhook(&f.w.app, "pull_request", "d-1", SECRET, &body).status, 200);
+    f.finish();
+    assert_eq!(f.sent().len(), 2);
 }

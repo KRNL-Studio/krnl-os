@@ -469,6 +469,23 @@ test('a release becomes a changelog entry with the issues merged since the last 
   expect((await page())[0]).toMatchObject({ name: 'Changelog', notes: 'New notes' });
   await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z', 'deleted'));
   expect((await page()).map((e) => e.tag)).toEqual(['v1.1']);
+
+  const revised = release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited');
+  revised.release.body = 'Corrected notes';
+  await send('release', revised);
+  await send('release', {
+    ...release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited'),
+    release: { ...release(2, 'v1.1', '').release, name: 'Changelog', body: 'New notes' },
+  }, { delivery: 'late-edit-another-id' });
+  expect((await page())[0].notes).toBe('Corrected notes');
+  await send('release', {
+    ...release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited'),
+    release: { ...release(2, 'v1.1', '').release, name: 'Changelog', body: 'New notes' },
+    changes: { body: { from: 'Corrected notes' } },
+  }, { delivery: 'intentional-edit-back' });
+  expect((await page())[0].notes).toBe('New notes');
+  await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z'), { delivery: 'late-publish-another-id' });
+  expect((await page()).map((e) => e.tag)).toEqual(['v1.1']);
 });
 
 test('uninstalling, or taking a repository away, disconnects it', async () => {

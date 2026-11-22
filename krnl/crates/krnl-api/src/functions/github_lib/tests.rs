@@ -296,6 +296,7 @@ fn a_release_is_kept_unless_it_is_a_draft() {
             repo: repo_ref(),
             action: "published",
             id: 7.0,
+            previous: [None, None],
             tag: "v2".into(),
             name: "v2".into(),
             notes: "Notes".into(),

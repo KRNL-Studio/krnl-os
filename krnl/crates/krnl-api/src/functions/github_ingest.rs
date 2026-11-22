@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use krnl_core::{AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Write};
 use serde_json::{json, Map, Value};
 
@@ -116,6 +116,9 @@ fn push_sent(d: &Push) -> Value {
                           "commits": commits });
     if let Some(branch) = &d.branch {
         out["branch"] = json!(branch);
+    }
+    if let Some(after) = &d.after {
+        out["after"] = json!(after);
     }
     if let Some(dropped) = d.dropped {
         out["dropped"] = json!(dropped);
@@ -459,6 +462,33 @@ fn on_push(w: &Write, workspace: Option<&str>, d: &Push) -> AppResult<()> {
     Ok(())
 }
 
+/// A semantic receipt commits with its changelog write or queue insertion.
+pub(super) fn remember_release(w: &Write, shared: bool, workspace: &str, identity: &Value) -> AppResult<bool> {
+    use super::agents::{authority_digest, authority_id};
+    use super::delete_forever::release_authority;
+    use krnl_store::sync_authority_store::{Action, Command};
+
+    let digest = authority_digest(("github-release/1", workspace, identity))?;
+    let key = format!("github-release/1:{}", hex::encode(digest));
+    if shared {
+        let pin = release_authority(w, workspace)?
+            .ok_or_else(|| AppError::app("unavailable", "Release capture needs the workspace authority"))?;
+        let command = Command {
+            request: authority_id(key.as_bytes())?,
+            claimant: authority_digest("github-release/1")?,
+            intent: digest,
+            resource: key.as_bytes(),
+            action: Action::Control,
+        };
+        return Ok(!w.execute_authority(pin, &command, |_, _| Ok(Value::Null))?.replayed);
+    }
+    let inserted = w
+        .conn()
+        .execute("insert or ignore into meta (key,value) values (?1,'seen')", [&key])
+        .map_err(anyhow::Error::from)?;
+    Ok(inserted == 1)
+}
+
 // TS: github.ts:1149-1215 (onRelease)
 fn on_release(w: &Write, workspace: Option<&str>, d: &Release) -> AppResult<()> {
     let places = connected(w, workspace, d.installation_id, &d.repo)?;
@@ -466,26 +496,45 @@ fn on_release(w: &Write, workspace: Option<&str>, d: &Release) -> AppResult<()> 
     let range = Index::get(Table::ChangelogEntries, "by_releaseId")?.eq("releaseId", js_number(d.id));
     let (entries, _) = take_kept(w, &range, 50, |e| {
         Ok(in_workspace(e, workspace)
+            && e.get("repoId") == Some(&js_number(d.repo.id))
             && live_project(w, str_of(e, "projectId"))?.is_some_and(|p| in_workspace(&p, workspace)))
     })?;
+    let revision = if d.action == "edited" {
+        json!([d.tag, d.name, d.notes, d.url, d.prerelease, d.previous])
+    } else {
+        Value::Null
+    };
+    let identity = json!(["release", js_number(d.repo.id), js_number(d.id), d.action, revision]);
+    let workspaces: HashSet<&str> = places
+        .iter()
+        .map(|place| str_of(&place.project, "workspaceId"))
+        .chain(entries.iter().map(|e| str_of(e, "workspaceId")))
+        .collect();
+    let mut fresh = HashSet::new();
+    for ws in workspaces {
+        if remember_release(w, workspace.is_some(), ws, &identity)? {
+            fresh.insert(ws);
+        }
+    }
+    let entries = entries.iter().filter(|e| fresh.contains(str_of(e, "workspaceId")));
     if d.action == "deleted" {
-        for e in &entries {
+        for e in entries {
             w.delete(Table::ChangelogEntries, str_of(e, "_id"))?;
         }
         return Ok(());
     }
     if d.action == "edited" {
-        for e in &entries {
+        for e in entries {
             let edited = fields(json!({ "tag": d.tag, "name": d.name, "notes": d.notes, "url": d.url,
                                         "prerelease": d.prerelease }));
             w.patch(Table::ChangelogEntries, str_of(e, "_id"), stored(edited)?)?;
         }
         return Ok(());
     }
-    let already: HashSet<&str> = entries.iter().map(|e| str_of(e, "projectId")).collect();
+    let already: HashSet<&str> = entries.map(|e| str_of(e, "projectId")).collect();
     for Connected { project, .. } in &places {
         let project_id = str_of(project, "_id");
-        if already.contains(project_id) {
+        if !fresh.contains(str_of(project, "workspaceId")) || already.contains(project_id) {
             continue;
         }
         let range = Index::get(Table::ChangelogEntries, "by_projectId_and_repoId_and_publishedAt")?

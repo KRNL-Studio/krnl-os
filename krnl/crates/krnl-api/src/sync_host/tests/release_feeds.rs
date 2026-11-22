@@ -145,8 +145,8 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
     tokio::task::spawn_blocking(move || {
         let repo = json!({"id":571,"full_name":"example/repository","default_branch":"main","private":false});
         let body = delivery(59, &repo, &pr(MERGED));
-        for _ in 0..2 {
-            assert_eq!(webhook(&a, "pull_request", "one-merge-two-feeds", SECRET, &body).status, 200);
+        for delivery_id in ["one-merge-two-feeds", "one-merge-two-feeds", "same-merge-new-delivery"] {
+            assert_eq!(webhook(&a, "pull_request", delivery_id, SECRET, &body).status, 200);
         }
     })
     .await
