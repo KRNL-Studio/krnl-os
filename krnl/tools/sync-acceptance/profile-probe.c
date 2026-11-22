@@ -12,20 +12,24 @@ static const char *app_query =
     "(julianday('now') - 2440587.5) * 86400000.0)), "
     "(select count(*) from sync_receipts_v2)";
 
-/* Read counts from already admitted operations; do not return any values. */
+/* The v2 journal stores IDs, separately from legacy ops. Inspect the materialized
+ * rows that have admitted batch provenance and return counts only. */
 static const char *secrets_query =
-    "select count(case when o.tbl = 10131 then 1 end), "
-    "count(case when (o.tbl = 10131 and o.field in ('token', 'tokenHash')) "
-    "or (o.tbl = 10016 and o.field in ('tokenIdentifier', 'previousTokenIdentifier')) "
-    "or (o.tbl = 10360 and o.field in ('credential', 'tokenId')) then 1 end), "
-    "(select count(*) from databaseFormPublications) "
-    "from sync_batch_ops_v2 b join sync_journal_v2 j on b.op_id = j.op_id "
-    "join ops o on o.seq = j.seq";
+    "with admitted as (select distinct j.tbl, j.id from sync_batch_ops_v2 b "
+    "join sync_journal_v2 j on b.op_id = j.op_id) "
+    "select (select count(*) from databaseForms d join admitted a on a.tbl = 10131 and a.id = d.id), "
+    "(select count(*) from databaseForms d join admitted a on a.tbl = 10131 and a.id = d.id "
+    "where json_type(d.doc, '$.token') is not null or json_type(d.doc, '$.tokenHash') is not null) + "
+    "(select count(*) from users u join admitted a on a.tbl = 10016 and a.id = u.id "
+    "where json_type(u.doc, '$.tokenIdentifier') is not null or json_type(u.doc, '$.previousTokenIdentifier') is not null) + "
+    "(select count(*) from whatsTrueLinks w join admitted a on a.tbl = 10360 and a.id = w.id "
+    "where json_type(w.doc, '$.credential') is not null or json_type(w.doc, '$.tokenId') is not null), "
+    "(select count(*) from databaseFormPublications)";
 
 static const char *message_query =
-    "select count(distinct j.op_id) from sync_batch_ops_v2 b "
-    "join sync_journal_v2 j on b.op_id = j.op_id join ops o on j.seq = o.seq "
-    "where o.tbl = 10010 and o.id = ?1 and o.field = 'body'";
+    "select count(*) from messages m where m.id = ?1 and json_type(m.doc, '$.body') = 'text' "
+    "and exists (select 1 from sync_batch_ops_v2 b join sync_journal_v2 j on b.op_id = j.op_id "
+    "where j.tbl = 10010 and j.id = m.id)";
 
 static const char *sync_query =
     "select 0, position, 0, '', '' from v2_outbound_cursor "
