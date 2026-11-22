@@ -8,6 +8,13 @@ impl V2Profile {
         self.db()
     }
 
+    #[doc(hidden)]
+    pub fn h4_fixture_streams(&self) -> Result<Vec<V2Stream>> {
+        let page = self.db().v2_stream_page(0, 64)?;
+        ensure!(page.len() < 64, "fixture stream list exceeds 63 streams");
+        Ok(page.into_iter().map(|(_, stream)| stream).collect())
+    }
+
     /// Count markers in decrypted envelopes without returning rows, keys or marker values.
     #[doc(hidden)]
     pub fn h4_decrypted_markers(&self, markers: &[String]) -> Result<serde_json::Value> {

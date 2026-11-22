@@ -30,6 +30,7 @@ enum Command {
     Deliver { peer: EndpointId, route: V2HistoryRoute, chunk: V2Chunk },
     Ack { peer: EndpointId, route: V2HistoryRoute, cursor: V2Cursor },
     Cursor { peer: EndpointId, route: V2HistoryRoute },
+    Routes,
     DecryptedMarkers { markers: Vec<String> },
     SecretLocations { markers: Vec<String> },
     SweepFiles { now: u64 },
@@ -104,6 +105,10 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
         Command::Cursor { peer, route } => {
             Ok(serde_json::to_value(store.v2_peer_cursor(profile.member(peer)?, &route)?)?)
         }
+        Command::Routes => Ok(json!({
+            "device": host.profile().device.id(),
+            "streams": profile.h4_fixture_streams()?,
+        })),
         Command::DecryptedMarkers { markers } => profile.h4_decrypted_markers(&markers),
         _ => unreachable!("handled before opening a sync profile"),
     }
@@ -142,6 +147,7 @@ fn secret_locations(app: &App, markers: &[String]) -> Result<Value> {
         )?;
         let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)))?;
         let credentials = rows.collect::<krnl_store::rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
-        Ok(json!({"markers": result, "privateProductCredentials": credentials}))
+        let local_sign_ins: u64 = r.conn().query_row("select count(*) from deviceSignIns", [], |row| row.get(0))?;
+        Ok(json!({"markers": result, "privateProductCredentials": credentials, "localSignIns": local_sign_ins}))
     })
 }

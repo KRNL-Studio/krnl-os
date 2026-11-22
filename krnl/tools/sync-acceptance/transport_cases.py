@@ -3,7 +3,8 @@
 import json
 import subprocess
 
-from faults import CATCH_UP_RESTARTS, REMOVAL_ORDERS, restart_after_checkpoint
+from faults import REMOVAL_ORDERS, restart_after_checkpoint
+from hosted import MODE, control_and_key_restarts
 from profile_state import caught_up
 from support import (
     H1, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
@@ -242,9 +243,8 @@ def bounded_catch_up(run):
             return f"both APIs returned all {count} issues and the during/after writes after {batch_round + 1} round pairs"
 
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
-    for phase, trigger in CATCH_UP_RESTARTS:
-        if phase in ("control", "key"):
-            run.record(f"restart in {phase} phase", "blocked", f"H3 has no control to {trigger}")
+    run.check("restart after each retained control and recipient wrap", lambda: control_and_key_restarts(run), mode=MODE,
+              source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
     run.record("long cut proof", "blocked", "H2 cannot issue a hosted cut with exact stream heads and key rotation")
     run.record("memory, concurrent rounds and encrypted staging caps", "blocked",

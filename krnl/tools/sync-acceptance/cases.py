@@ -6,7 +6,8 @@ import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
 from authority_cases import human_queue_race, native_launch_fence
-from faults import OFFLINE_DELIVERY, heal, partition
+from faults import heal, partition
+from hosted import MODE, delivery_faults
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
@@ -218,8 +219,8 @@ def offline_convergence(run):
                 HOST["metadata_and_placement"](harness, workspace, project)
 
     run.check("partition, conflicting metadata and second reopen", converge, source="sync_control.rs:411")
-    for name, schedule in OFFLINE_DELIVERY:
-        run.record(name, "blocked", f"H3 has no frame fault control to {schedule}")
+    run.check("signed history reorder, replay and acknowledgement", lambda: delivery_faults(run), mode=MODE,
+              source="krnl-sync/src/profile.rs:V2Host::commit")
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
