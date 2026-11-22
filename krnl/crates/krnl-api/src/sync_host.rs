@@ -30,6 +30,7 @@ const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
+const IMPORT_PATH: &str = "knowledge:importDocument";
 const SCOPED_LEVELS: [(ControlFeature, &str); 4] = [
     (ControlFeature::Boards, "boards"),
     (ControlFeature::Chat, "chat"),
@@ -85,6 +86,7 @@ pub struct SyncHost {
     node: tokio::sync::Mutex<Option<V2Node>>,
     membership: Mutex<()>,
     sealing: Mutex<()>,
+    command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
 }
 
 impl SyncHost {
@@ -109,6 +111,7 @@ impl SyncHost {
             node: Default::default(),
             membership: Default::default(),
             sealing: Default::default(),
+            command_peers: Default::default(),
         });
         *slot = Arc::downgrade(&host);
         Ok(host)
@@ -164,7 +167,8 @@ impl SyncHost {
     /// current membership graph. The shell serializes its retry scheduling and supplies addresses.
     pub async fn pull_next(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
         let node = self.node.lock().await;
-        let progress = self.sync.pull_next(node.as_ref().context("sync transport is stopped")?, peer).await?;
+        let progress = self.sync.pull_next(node.as_ref().context("sync transport is stopped")?, peer.clone()).await?;
+        self.command_peers.lock().unwrap().insert(peer.id, peer);
         let host = self.clone();
         tokio::task::spawn_blocking(move || host.policy.publish(Scopes::default())).await??;
         Ok(progress)
@@ -545,9 +549,13 @@ fn feature_scope(
 
 pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -> Value {
     let calls = crate::rpc::calls_of(&body);
-    let is_member_change =
-        |call: &Value| call["kind"] == "mutation" && matches!(call["path"].as_str(), Some(ROLE_PATH | ACCESS_PATH));
-    if !calls.iter().any(is_member_change) {
+    let is_signed_call = |call: &Value| {
+        matches!(
+            (call["kind"].as_str(), call["path"].as_str()),
+            (Some("mutation"), Some(ROLE_PATH | ACCESS_PATH)) | (Some("action"), Some(IMPORT_PATH))
+        )
+    };
+    if !calls.iter().any(is_signed_call) {
         return crate::rpc::handle_as(app, caller, body).await;
     }
     let host = app.sync.0.lock().unwrap().upgrade();
@@ -559,7 +567,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
     let mut signed = Vec::new();
     let mut normal = Vec::new();
     for (index, call) in calls.into_iter().enumerate() {
-        if is_member_change(&call) {
+        if is_signed_call(&call) {
             signed.push((index, call));
         } else {
             normal.push((index, call));
@@ -590,7 +598,17 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         let host = host.clone();
         let caller = caller.clone();
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-        let path = call["path"].as_str().expect("selected member change").to_owned();
+        let path = call["path"].as_str().expect("selected signed call").to_owned();
+        if path == IMPORT_PATH {
+            let request = op.as_deref().map_or_else(rand::random, |op| {
+                krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
+            });
+            results[index] = host
+                .forward_command(caller, authority_transport::Command::Import { args }, request)
+                .await
+                .unwrap_or_else(|error| error.to_result());
+            continue;
+        }
         results[index] =
             match tokio::task::spawn_blocking(move || host.change_member(&caller, &path, args, op.as_deref())).await {
                 Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
@@ -1086,4 +1104,5 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
+mod authority_transport;
 mod blobs;

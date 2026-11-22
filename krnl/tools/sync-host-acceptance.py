@@ -125,6 +125,7 @@ def scenario(binary, scratch, timeout, knowledge):
         attachment_crosses_after_restart(harness, transport, workspace, project, timeout)
 
         if knowledge:
+            replica_source_import(harness, workspace, project)
             metadata_and_placement(harness, workspace, project)
 
 
@@ -188,6 +189,24 @@ def attachment_crosses_after_restart(harness, transport, workspace, project, tim
     assert raw_request(b, "GET", path, timeout=timeout) == payload
     assert raw_request(b, "GET", path, timeout=timeout, headers={"Range": "bytes=31-103"}, status=206) == payload[31:104]
     print("PASS: resumable upload finished after restarting A, then B resumed transfer after restart")
+
+
+def replica_source_import(harness, workspace, project):
+    a, b = harness.a, harness.b
+    # Both command clients need the current peer endpoint after the attachment restart.
+    harness.flush()
+    args = {"workspaceId": workspace, "projectId": project, "title": "Imported on the replica",
+            "markdown": "A signed source", "sourceId": "wiki:replica-import", "sourceHash": "v1"}
+    op = "replica-import-retry-0001"
+    first = b.rpc("action", "knowledge:importDocument", args, op_id=op)
+    page = first["docId"]
+    assert a.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
+    assert b.rpc("query", "docs:get", {"docId": page}) is None
+    assert b.rpc("action", "knowledge:importDocument", args, op_id=op)["docId"] == page
+    assert a.rpc("action", "knowledge:importDocument", args)["docId"] == page
+    harness.flush()
+    assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
+    print("PASS: a signed replica import and its retry used the same authority source page")
 
 
 def metadata_and_placement(harness, workspace, project):
