@@ -376,6 +376,12 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         sync_control::rollout_enabled(),
     ))?;
     core.sync = Some(control.clone());
+    #[cfg(unix)]
+    if let Some(config) = arg("--public-ingress") {
+        tauri_app.manage(
+            core.block_on(krnl_api::public_ingress::DesktopPublication::start(Path::new(&config), control.clone()))?,
+        );
+    }
     let (_, _task) = core.block_on(async { control.serve_on(listener) })?;
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
