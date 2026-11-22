@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod client;
 pub mod export;
 pub mod format;
+pub mod kit;
 pub mod restore;
 
 use anyhow::{ensure, Context, Result};

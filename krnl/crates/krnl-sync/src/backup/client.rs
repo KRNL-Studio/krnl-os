@@ -42,6 +42,18 @@ impl Locator {
         Zeroizing::new(format!("krnl-backup-v1:{}", hex::encode(*self.0)))
     }
 
+    pub(super) fn from_raw(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
+    }
+
+    pub(super) fn raw_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn backup_id(&self) -> Hex<32> {
+        Hex(sha256(self.0.as_ref()))
+    }
+
     fn path(&self, operation: &str) -> Zeroizing<String> {
         Zeroizing::new(format!("/api/backup/v1/{}/{operation}", hex::encode(*self.0)))
     }
@@ -377,7 +389,7 @@ pub struct Client<T> {
 
 impl<T: Transport> Client<T> {
     pub fn new(transport: T, locator: Locator, workspace: WorkspaceId, receipt_key: SignPub) -> Self {
-        let target = Target { workspace, backup_id: Hex(sha256(locator.0.as_ref())) };
+        let target = Target { workspace, backup_id: locator.backup_id() };
         Self { transport, locator, target, receipt_key }
     }
 

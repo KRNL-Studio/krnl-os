@@ -310,7 +310,8 @@ impl V2Profile {
             )?;
             project_owner(tx, &state)
         })?;
-        self.pin_backup_restore(pin.workspace, locator)?;
+        let activation = state.controls.backup.as_ref().context("backup recovery witness is missing")?.activation;
+        self.pin_backup_restore(pin.workspace, locator, activation)?;
         self.reconcile()
     }
 }

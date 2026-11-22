@@ -261,6 +261,10 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let locator = Locator::generate().kit_value();
     let client = BackupHost::new(&host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     let activation = client.activate(&source.words, vec![]).await?;
+    assert!(host.enrollment().backup_kit_pending(activation.successor)?);
+    assert!(host.enrollment().acknowledge_backup_kit(Hash32([0; 32])).is_err());
+    host.enrollment().acknowledge_backup_kit(activation.successor)?;
+    assert!(!host.enrollment().backup_kit_pending(activation.successor)?);
     client.with_authority(|_| Ok(())).await?;
     assert!(app
         .store
@@ -319,6 +323,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let (stage_app, stage_host) = staging.open()?;
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await?;
+    assert!(!stage_host.enrollment().backup_kit_pending(activation.successor)?);
     let board =
         stage_app.store.read(|read| read.get(Table::Boards, &source.board))?.context("restored board missing")?;
     assert_eq!(board["name"], json!("Checkpoint name"));

@@ -6,6 +6,7 @@ use krnl_store::sync_authority_store::{AuthorityPin, AuthorityTransfer};
 use super::*;
 use crate::backup::client::{Floors, Journal, Locator, Status};
 
+const KIT_ACKNOWLEDGED: &str = "backup/kit-acknowledged/1";
 const LOCATOR: &str = "backup/authority-locator/1";
 
 impl V2Profile {
@@ -17,9 +18,33 @@ impl V2Profile {
         self.db().kv_set(LOCATOR, locator.kit_value().as_bytes())
     }
 
-    pub(super) fn pin_backup_restore(&self, workspace: WorkspaceId, locator: &Locator) -> Result<()> {
-        self.db()
-            .kv_set_all(&[("workspace", &postcard::to_stdvec(&workspace)?), (LOCATOR, locator.kit_value().as_bytes())])
+    pub(super) fn pin_backup_restore(
+        &self,
+        workspace: WorkspaceId,
+        locator: &Locator,
+        activation: Hash32,
+    ) -> Result<()> {
+        self.db().kv_set_all(&[
+            ("workspace", &postcard::to_stdvec(&workspace)?),
+            (LOCATOR, locator.kit_value().as_bytes()),
+            (KIT_ACKNOWLEDGED, &activation.0),
+        ])
+    }
+
+    pub fn backup_kit_pending(&self, activation: Hash32) -> Result<bool> {
+        Ok(self.db().kv_get(KIT_ACKNOWLEDGED)?.is_none_or(|saved| saved.as_slice() != activation.0))
+    }
+
+    pub fn acknowledge_backup_kit(&self, activation: Hash32) -> Result<()> {
+        let _gate = self.profile.busy.lock().unwrap();
+        let (state, _) = self.graph()?;
+        let controls = state.shared_controls().context("backup policy is unavailable")?;
+        ensure!(
+            controls.authority.is_some_and(|authority| authority.device == self.profile.device.id())
+                && controls.backup.as_ref().is_some_and(|w| w.enabled() && w.activation == activation),
+            "the recovery kit is for a different backup activation"
+        );
+        self.db().kv_set(KIT_ACKNOWLEDGED, &activation.0)
     }
 
     pub fn forget_backup_locator(&self) -> Result<()> {
