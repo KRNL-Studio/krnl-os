@@ -1044,6 +1044,7 @@ impl Profile {
 }
 
 mod v2 {
+    mod backup_authority;
     mod backup_replay;
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -1712,31 +1713,6 @@ mod v2 {
                 self.db().kv_delete("backup/control-pending/1")?;
             }
             Ok(())
-        }
-
-        /// Keep the policy stable across the host's singleton ledger transaction. A freshly
-        /// authenticated status is required while backup is enabled.
-        pub fn with_backup_authority<R>(
-            &self,
-            status: Option<crate::backup::client::Status>,
-            recovery_reconciled: bool,
-            effect: impl FnOnce(&State) -> Result<R>,
-        ) -> Result<R> {
-            let _gate = self.profile.busy.lock().unwrap();
-            let (state, _) = self.graph()?;
-            ensure!(state.shared_controls().is_some(), "backup authority policy is unavailable");
-            if state.controls.backup.as_ref().is_none_or(|backup| !backup.enabled())
-                && self.pending_backup_control()?.is_some()
-            {
-                anyhow::bail!("backup activation is pending");
-            }
-            crate::backup::require_current_authority(
-                &state,
-                self.profile.device.id(),
-                status.as_ref().map(crate::backup::client::Status::receipt),
-                recovery_reconciled,
-            )?;
-            effect(&state)
         }
 
         pub fn backup_control_intent(

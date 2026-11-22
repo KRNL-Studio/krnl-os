@@ -161,5 +161,5 @@ pub async fn restore<T: Transport>(
     }
     let status = client.status(fresh, None, sync.backup_floors()?).await?;
     sync.remember_backup_status(&status)?;
-    sync.activate_backup_restore(project.1)
+    sync.activate_backup_restore(client.locator(), project.1)
 }

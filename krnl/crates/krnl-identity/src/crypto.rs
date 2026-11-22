@@ -46,6 +46,7 @@ pub enum Domain {
     BackupChallenge,
     BackupRequest,
     BackupAcknowledgement,
+    BackupAuthorityRetirement,
 }
 
 impl Domain {
@@ -64,6 +65,7 @@ impl Domain {
             Domain::BackupCheckpointReceipt => b"krnl backup v1 checkpoint receipt",
             Domain::BackupChallenge => b"krnl backup v1 challenge",
             Domain::BackupRequest => b"krnl backup v1 request",
+            Domain::BackupAuthorityRetirement => b"krnl native backup authority retirement v1",
             Domain::BackupAcknowledgement => b"krnl native backup upgrade acknowledgement v1",
         }
     }

@@ -27,7 +27,7 @@ impl<T: Transport> BackupHost<'_, T> {
     /// of a backup snapshot alone, including actions absent from the captured fence evidence.
     pub async fn with_authority<R>(&self, effect: impl FnOnce(&State) -> Result<R>) -> Result<R> {
         let status = self.refresh().await?;
-        self.host.enrollment().with_backup_authority(status, false, effect)
+        self.host.enrollment().with_backup_authority(None, |_, _| Ok(status), effect)
     }
 }
 

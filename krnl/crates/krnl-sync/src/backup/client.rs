@@ -381,6 +381,10 @@ impl<T: Transport> Client<T> {
         Self { transport, locator, target, receipt_key }
     }
 
+    pub fn locator(&self) -> &Locator {
+        &self.locator
+    }
+
     pub fn target(&self) -> Target {
         self.target
     }

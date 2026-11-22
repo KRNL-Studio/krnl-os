@@ -2,10 +2,12 @@
 
 use krnl_identity::backup::{CheckpointRef, ControlReceipt};
 use krnl_identity::{SignPub, UserKeys};
+use krnl_store::sync_authority_store::AuthorityPin;
 use krnl_store::sync_seed::BackupFence;
 use krnl_store::Write;
 
 use super::*;
+use crate::backup::client::Locator;
 use crate::backup::export::{Attachment, Snapshot};
 use crate::backup::Proposal;
 
@@ -275,6 +277,7 @@ impl V2Profile {
 
     pub(crate) fn activate_backup_restore(
         &self,
+        locator: &Locator,
         project_owner: impl FnOnce(&Write<'_>, &State) -> Result<()>,
     ) -> Result<()> {
         let _gate = self.profile.busy.lock().unwrap();
@@ -300,9 +303,14 @@ impl V2Profile {
             );
             tx.activate_baseline_v2(pin.baseline.0, self.profile.device.id().0 .0)?;
             sign_in::bind(tx, &self.profile.token, pin.user_row.id(), Via::Sync)?;
+            let authority = state.controls.authority.context("backup recovery authority is missing")?;
+            tx.adopt_backup_authority(
+                AuthorityPin { workspace: state.workspace.0 .0, device: authority.device.0 .0, epoch: authority.epoch },
+                &self.recovery_fences()?,
+            )?;
             project_owner(tx, &state)
         })?;
-        self.db().kv_set("workspace", &postcard::to_stdvec(&pin.workspace)?)?;
+        self.pin_backup_restore(pin.workspace, locator)?;
         self.reconcile()
     }
 }

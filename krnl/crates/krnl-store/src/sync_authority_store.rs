@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::schema::Migration;
 use crate::{Read, Write};
 
+mod backup;
+
 pub(crate) const MIGRATION: Migration = Migration {
     name: "sync/004-authority-ledger-v2",
     sql: "create table sync_authority_epochs_v2 (
@@ -404,6 +406,24 @@ impl Write<'_> {
         if let Some(receipt) = self.authority_receipt(pin.workspace, command)? {
             return Ok(receipt);
         }
+        let check = self.store.backup_authority_check.lock().unwrap().clone();
+        let mut effect = Some(effect);
+        let mut run = || {
+            let effect = effect.take().expect("authority effect runs once");
+            self.execute_authority_effect(pin, command, effect)
+        };
+        match check {
+            Some(check) => check(self, pin, &mut run),
+            None => run(),
+        }
+    }
+
+    fn execute_authority_effect(
+        &self,
+        pin: AuthorityPin,
+        command: &Command<'_>,
+        effect: impl FnOnce(&Write, Option<Reservation>) -> Result<serde_json::Value>,
+    ) -> Result<AuthorityReceipt> {
         let epoch = self.current_authority_epoch(pin)?;
         ensure!(epoch.state != "retired", Refusal::Unavailable);
         self.sync_atomic(|| {

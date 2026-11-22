@@ -113,6 +113,7 @@ impl<'a, T: Transport> BackupHost<'a, T> {
             opt_in.acknowledgements.push((device.id(), signature));
             sync.stage_backup_control(Control::Backup(Box::new(Change::Activate(opt_in))), &owner, now_ms())?
         };
+        sync.remember_backup_locator(self.client.locator())?;
         if let Some(receipt) = self.published(&proposal)? {
             return Ok(receipt);
         }
@@ -156,12 +157,14 @@ impl<'a, T: Transport> BackupHost<'a, T> {
             if let Some(pending) = sync.pending_backup_control()? {
                 self.published(&pending)?;
             }
+            sync.forget_backup_locator()?;
             return Ok(witness.receipt.clone());
         }
         let proposal = sync.stage_backup_control(Control::Backup(Box::new(Change::Disable)), &owner, now_ms())?;
         let intent = sync.backup_control_intent(&proposal)?;
         let receipt = self.client.disable(&proposal, &intent, &owner).await?;
         sync.publish_backup_control(&proposal, self.pin, &receipt)?;
+        sync.forget_backup_locator()?;
         Ok(receipt)
     }
 
