@@ -281,8 +281,6 @@ pub struct MemberGrants {
     /// None preserves the implicit workspace rights from old admissions.
     pub workspace: Option<GrantLevels>,
     pub projects: BTreeMap<String, GrantLevels>,
-    /// Restricted folders the person could reach before an admin promotion.
-    pub folders: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -403,9 +401,6 @@ impl Controls {
                 }
                 for project in grants.projects.keys() {
                     check_app_id(project, 10012)?;
-                }
-                for folder in grants.folders.iter().flatten() {
-                    check_app_id(folder, 10100)?;
                 }
                 let mut addresses = BTreeSet::new();
                 for PolicyUpdate { policy, cuts } in policies {

@@ -82,12 +82,6 @@ fn original_grants(state: &State, user: UserId) -> MemberGrants {
     grants
 }
 
-fn restricts(state: &State, user: UserId, folder: &str) -> bool {
-    let address =
-        PolicyAddress { place: ControlPlace::RestrictedFolder(folder.to_owned()), feature: ControlFeature::Workspace };
-    state.controls.policies.get(&address).is_some_and(|policy| policy.grants.contains_key(&user))
-}
-
 fn root_right(grants: &MemberGrants, place: &ControlPlace, feature: ControlFeature) -> Option<ScopeRight> {
     match place {
         ControlPlace::Workspace if feature == ControlFeature::Workspace || grants.workspace.is_none() => {
@@ -103,38 +97,52 @@ fn root_right(grants: &MemberGrants, place: &ControlPlace, feature: ControlFeatu
     }
 }
 
+/// An explicit folder invitation may inherit per-feature access. Implicit
+/// project administrator rights do not set the audience of a sealed scope.
+pub(super) fn inherited_folder_right(
+    state: &State,
+    user: UserId,
+    parent: &PolicyAddress,
+    right: ScopeRight,
+) -> Option<ScopeRight> {
+    if parent.feature == ControlFeature::Workspace || matches!(parent.place, ControlPlace::RestrictedFolder(_)) {
+        return Some(right);
+    }
+    match app_grants(state, user).filter(|_| state.member(&user).is_some_and(|member| member.role.can_admin())) {
+        Some(grants) => root_right(grants, &parent.place, parent.feature).map(|explicit| explicit.min(right)),
+        None => Some(right),
+    }
+}
+
 fn effective_policies(
     r: &Read,
     state: &State,
     user: UserId,
-    before: Role,
     after: Role,
     grants: &MemberGrants,
 ) -> Result<Vec<ScopePolicy>> {
     let mut update = Vec::new();
     for previous in state.controls.policies.values() {
         let address = &previous.address;
-        let right = if after.can_admin() {
-            Some(ScopeRight::Edit)
-        } else if let ControlPlace::RestrictedFolder(folder) = &address.place {
-            let allowed = if before.can_admin() {
-                grants.folders.as_ref().is_some_and(|folders| folders.contains(folder))
-            } else {
-                restricts(state, user, folder)
-            };
-            if allowed {
-                let row = r.get(Table::Folders, folder)?.context("signed restricted folder is missing")?;
-                let root =
-                    row["projectId"].as_str().map_or(ControlPlace::Workspace, |p| ControlPlace::Project(p.into()));
-                root_right(grants, &root, address.feature)
-            } else {
-                None
+        let current = previous.grants.get(&user).copied();
+        let right = if let ControlPlace::RestrictedFolder(folder) = &address.place {
+            // A role change never adds a principal to a sealed folder's audience.
+            match (current, after.can_admin()) {
+                (Some(current), false) => {
+                    let row = r.get(Table::Folders, folder)?.context("signed restricted folder is missing")?;
+                    let root =
+                        row["projectId"].as_str().map_or(ControlPlace::Workspace, |p| ControlPlace::Project(p.into()));
+                    root_right(grants, &root, address.feature).map(|right| right.min(current))
+                }
+                _ => current,
             }
+        } else if after.can_admin() {
+            Some(ScopeRight::Edit)
         } else {
             root_right(grants, &address.place, address.feature)
         };
         let right = cap(after, right);
-        if right == previous.grants.get(&user).copied() {
+        if right == current {
             continue;
         }
         let mut policy = previous.clone();
@@ -198,20 +206,7 @@ fn draft_role(
     let (user, role) = check_role_change(ctx, workspace, actor, args)?;
     let user = signed_user(state, &user)?;
     let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
-    let mut grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
-    if !before.can_admin() && role.can_admin() {
-        grants.folders = Some(
-            state
-                .controls
-                .policies
-                .keys()
-                .filter_map(|address| match &address.place {
-                    ControlPlace::RestrictedFolder(folder) if restricts(state, user, folder) => Some(folder.clone()),
-                    _ => None,
-                })
-                .collect(),
-        );
-    }
+    let grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
     Ok((user, (before != role).then_some(role), grants))
 }
 
@@ -254,7 +249,7 @@ impl SyncHost {
                         || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
                     AppError::app("unavailable", "Hand off authority before lowering its role")
                 );
-                let policies = app.store.read(|r| effective_policies(r, state, user, member.role, after, &grants))?;
+                let policies = app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
                 Ok(Some(MemberAccessChange { user, role, grants, policies, operation }))
             })
             .map_err(crate::rpc::app_error)?;
