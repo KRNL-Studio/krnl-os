@@ -1229,8 +1229,8 @@ fn an_export_from_a_clock_running_fast_never_moves_this_clock_ahead() {
     assert!(latest < ahead, "a reading at {latest}, the export's time {ahead}");
 }
 
-/// KOB-426: a database moves in with its rows, views, history, comments and relation edges, through
-/// the change log like any other row, and without the time its next clock round was due.
+/// KOB-426: a database moves in with its rows, views, history, comments and local relation edges.
+/// Shared rows use the change log. The previous clock round deadline is cleared.
 #[test]
 fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges() {
     let t = Temp::new("databases");
@@ -1331,13 +1331,12 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
             assert!(r.get(Table::DatabaseChanges, &change)?.is_some());
             assert!(r.get(Table::DatabaseComments, &comment)?.is_some());
             assert_eq!(r.get(Table::DatabaseRelationEdges, &edge)?.unwrap()["targetId"], json!(acme));
-            // Each landed field is in the change log, so sync sends it on.
-            let logged: i64 = r.conn().query_row(
-                "select count(*) from ops where id in (?1, ?2, ?3)",
-                [&db, &lead, &edge],
-                |row| row.get(0),
-            )?;
+            let logged: i64 =
+                r.conn().query_row("select count(*) from ops where id in (?1, ?2)", [&db, &lead], |row| row.get(0))?;
             assert!(logged > 10, "{logged}");
+            let edge_logged: i64 =
+                r.conn().query_row("select count(*) from ops where id = ?1", [&edge], |row| row.get(0))?;
+            assert_eq!(edge_logged, 0);
             // Of the database tables nothing is kept aside but the note that the clock round is to start again.
             let kept: Vec<String> = r
                 .conn()
@@ -2657,6 +2656,17 @@ fn an_export_made_under_other_validators_is_refused_before_any_row() {
     assert_eq!(ops(&store), 0);
     // Rows this app reads move in, whichever exporter wrote them.
     import(&store, &t.file(&s.edited(without)), "verify@atlas.test").unwrap();
+}
+
+#[test]
+fn an_export_from_before_github_import_source_still_imports() {
+    let t = Temp::new("schema-before-import-source");
+    let s = complete_sample();
+    let lines = s.edited(|l| {
+        l[0]["schemaDigest"] = json!("85e6fb68ad01d43faa937de3214b7fc6d2058f861d83378233f553beb51d022a");
+    });
+    let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["githubLinks"], count(1, 1, 0));
 }
 
 /// JSON with each object's keys sorted, as krnl/tools/export/schema-digest.mts writes it.

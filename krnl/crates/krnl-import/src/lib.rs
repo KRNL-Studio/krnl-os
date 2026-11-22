@@ -188,7 +188,7 @@ struct Header {
     tables: HashSet<String>,
     /// The fields the export left out of each table (its header's `removed`).
     removed: HashMap<String, HashSet<String>>,
-    /// Whether the header named this build's validators (`schemaDigest`). An older exporter names none.
+    /// Whether the header named compatible validators (`schemaDigest`). An older exporter names none.
     digested: bool,
     millis: u64,
 }
@@ -512,6 +512,11 @@ impl<'a, 'c> Run<'a, 'c> {
         person_here: bool,
     ) -> Result<()> {
         match place {
+            Place::Store(Table::DatabaseRelationEdges) => {
+                // Keep subsequent archive stamps stable. The edge itself is a local projection.
+                self.seq += doc.len() as u64 + 1;
+                self.w.insert_moved(Table::DatabaseRelationEdges, id, created, doc)?;
+            }
             Place::Store(t) => {
                 ensure!(table_number_of(id) == Some(t.number()), "{name} {id} is not an id of that table");
                 let mut ops = vec![self.op(t, id, "_creationTime", Value::from(created))];

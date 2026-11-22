@@ -37,17 +37,18 @@ fn tables() -> &'static HashMap<String, (u64, Option<Value>)> {
     })
 }
 
-/// Whether an export's digest of the rows it carries (its header's `schemaDigest`, written by
-/// export.mts) is the digest of this build's snapshot: then every row was made under these validators.
+/// Whether the export header names this build's validators or a compatible earlier snapshot.
 pub(super) fn same_schema(digest: &Value) -> bool {
-    digest == &snapshot()["digest"]
+    // The only descriptor change from this snapshot is optional githubLinks.importSource.
+    const BEFORE_IMPORT_SOURCE: &str = "85e6fb68ad01d43faa937de3214b7fc6d2058f861d83378233f553beb51d022a";
+    digest == &snapshot()["digest"] || digest.as_str() == Some(BEFORE_IMPORT_SOURCE)
 }
 
 const UNDECLARED: &str = "expected no undeclared field";
 
 /// A row of a table the snapshot names must have an id of that table and match its validator. Other
 /// tables keep the importer's policy of keeping a row aside as it came. `digested` says the export's
-/// header carried this build's digest. Without one (an older exporter), a field refused as undeclared
+/// header carried a compatible digest. Without one (an older exporter), a field refused as undeclared
 /// may be one a newer hosted app added, and the refusal says so.
 pub(super) fn validate(table: &str, id: &str, doc: &Map<String, Value>, digested: bool) -> Result<()> {
     let Some((number, descriptor)) = tables().get(table) else { return Ok(()) };
