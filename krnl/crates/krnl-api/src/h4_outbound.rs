@@ -1,6 +1,6 @@
 //! Counted outbound responses for isolated real-core tests. Unmatched calls fail closed.
 
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;

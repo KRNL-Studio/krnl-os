@@ -1,20 +1,20 @@
 //! H4 controls for a loopback test-identity core. Only the launch token can invoke them.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::post};
+use axum::{routing::post, Json, Router};
 use iroh::EndpointId;
 use krnl_sync::net::framing::{Direction, PageItem, Target, V2Host};
-use krnl_sync::store::{V2_FRAME_BYTES, V2Chunk, V2Cursor, V2HistoryRoute};
+use krnl_sync::store::{V2Chunk, V2Cursor, V2HistoryRoute, V2_FRAME_BYTES};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::open;
-use crate::App;
 use crate::outbound::h4_outbound::{Counts, Reply};
+use crate::App;
 
 type Counter = (Weak<App>, Arc<Counts>);
 static COUNTERS: Mutex<Option<Counter>> = Mutex::new(None);

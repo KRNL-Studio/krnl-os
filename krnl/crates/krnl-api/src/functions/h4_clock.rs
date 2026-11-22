@@ -4,13 +4,13 @@ use std::cell::Cell;
 
 use anyhow::Result;
 use krnl_core::{AppResult, Table};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::Job;
 use super::database_computed::sync_projection::refresh_marker;
 use super::file_sweep::JOBS;
-use crate::{App, rpc::ActionCtx};
+use super::Job;
+use crate::{rpc::ActionCtx, App};
 
 thread_local! {
     static FIXTURE_TIME: Cell<Option<f64>> = const { Cell::new(None) };

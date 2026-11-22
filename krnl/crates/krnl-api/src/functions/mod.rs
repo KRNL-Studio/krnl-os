@@ -77,8 +77,6 @@ mod export_walk;
 mod exports;
 mod file_move_in;
 mod file_sweep;
-#[cfg(feature = "test-identities")]
-pub(crate) mod h4_clock;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
@@ -94,6 +92,8 @@ mod github_move_in;
 mod github_read;
 mod github_store;
 mod google_sheets;
+#[cfg(feature = "test-identities")]
+pub(crate) mod h4_clock;
 mod history;
 mod history_web;
 pub(crate) mod knowledge;
