@@ -34,6 +34,9 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+mod backup;
+pub use backup::BackupEntry;
+
 #[cfg(target_os = "linux")]
 mod systemd_creds;
 
