@@ -2911,14 +2911,16 @@ mod v2 {
             }
             if id.table() == Table::Members {
                 let doc = self.read.get(Table::Members, id.id())?;
+                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
                 return Ok(doc
                     .filter(|doc| {
                         doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
-                            && doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
-                                self.state.devices.keys().any(|device| {
-                                    self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
-                                })
-                            })
+                            && (historical
+                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
+                                    self.state.devices.keys().any(|device| {
+                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
+                                    })
+                                }))
                     })
                     .map_or(RowState::Missing, RowState::Live));
             }
