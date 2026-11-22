@@ -182,14 +182,33 @@ def bounded_catch_up(run):
                 round_count += 1
             require(issue_row(b, ids[-1]) is None, "the data checkpoint was already the end of catch-up")
             rss = subprocess.check_output(["ps", "-p", str(b._process.pid), "-o", "rss="], text=True).strip()
+            run.record("durable partial data checkpoint", "pass", f"B RSS at checkpoint {rss} KiB",
+                       mode="through the test seam")
             during = issue(b, project, "B write during data catch-up")
             require(issue_row(b, during) is not None and issue_row(b, ids[-1]) is None,
                     "B did not commit ordinary API work during its partial data catch-up")
             restart_after_checkpoint(harness, b, "data")
             require(issue_row(b, ids[0]) is not None and issue_row(b, ids[-1]) is None,
                     "B lost its checkpoint or finished catch-up without a pull")
+            require(issue_row(b, during) is not None, "B lost the local catch-up write at restart")
+            run.record("data checkpoint and ordinary write survived restart", "pass",
+                       mode="through the test seam")
             harness.heal()
             extra = issue(a, project, "A write after B reopened")
+            # The stock flush gives all pages and both directions one deadline.
+            # Keep this workload bounded by individual rounds and a round count.
+            for batch_round in range(32):
+                seals = [transport.request(core, "seal", timeout=harness.timeout) for core in (a, b)]
+                pulls = [
+                    transport.request(receiver, "pull", peer=transport.addresses[sender.name], timeout=harness.timeout)
+                    for receiver, sender in ((b, a), (a, b))
+                ]
+                if all(row["idle"] and not row["sealed"] for row in seals) and all(
+                    not row["more"] and not row["committed"] for row in pulls
+                ):
+                    break
+            else:
+                raise AssertionError("replicas did not drain their data in 32 bounded round pairs after restart")
             harness.flush()
             harness.wait_for_quiescence()
             for core in (a, b):
@@ -205,7 +224,7 @@ def bounded_catch_up(run):
                     require(received == required, f"{core.name} lost or changed an issue in data batch {start}")
                 require(issue_row(core, during) and issue_row(core, extra),
                         f"{core.name} did not receive a write committed during or after catch-up")
-            return f"{count} distinct commits caught up after a partial data checkpoint; B RSS at checkpoint {rss} KiB"
+            return f"{count} distinct commits caught up after a partial data checkpoint in {batch_round + 1} round pairs"
 
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
     for phase, trigger in CATCH_UP_RESTARTS:
