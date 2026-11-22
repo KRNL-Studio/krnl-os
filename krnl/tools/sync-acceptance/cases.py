@@ -70,6 +70,20 @@ def lifecycle(run):
         with run.native() as harness:
             a, b = harness.a, harness.b
             owner, _, project, person, words = provision(harness)
+            require(status(a)["recoveryWordsPending"], "the source did not report pending recovery words")
+            harness.restart(a)
+            user_is(a, owner, person, harness.timeout)
+            resumed = status(a)
+            require(resumed["recoveryWordsPending"] and "recoveryWords" not in resumed,
+                    "pending state was lost on relaunch or status revealed the words")
+            control(a, "pause", paused=True)
+            require(control(a, "read_pending_words")["recoveryWords"] == words,
+                    "explicit recovery words changed across relaunch and pause")
+            acknowledged = control(a, "acknowledge_words")["status"]
+            require(not acknowledged["recoveryWordsPending"]
+                    and control(a, "read_pending_words")["recoveryWords"] is None,
+                    "acknowledgement did not clear the pending copy")
+            control(a, "pause", paused=False)
             opted_in(harness, b)
             info = control(a, "recovery_info")["recovery"]
             request = control(b, "recover", recovery=info, recoveryWords=words, deviceName=b.name)["request"]
@@ -77,7 +91,8 @@ def lifecycle(run):
             changed = ("B" if welcome[0] == "A" else "A") + welcome[1:]
             refused(b, "recover", 409, "profile_conflict", welcome=changed)
             pending = status(b)
-            require(pending["address"] is None and pending.get("userId") is None,
+            require(pending["address"] is None and pending.get("userId") is None
+                    and b.rpc("query", "users:me") is None,
                     "a changed welcome activated a signed app user")
             control(b, "recover", welcome=welcome)
             connect(a, b, harness.timeout)
@@ -197,7 +212,7 @@ def offline_convergence(run):
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
-    run.record("issue key settlement", "blocked", "H2 KOB-465/A16 follow-up: settle_issue_numbers has no authority trigger")
+    run.record("issue key settlement", "blocked", "H2 A16 follow-up: settle_issue_numbers has no authority trigger")
     run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
 
 
