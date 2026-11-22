@@ -68,7 +68,7 @@ export function Welcome() {
         <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
-        {deviceSync && <div className="mt-6 text-left"><SettingsBackup /></div>}
+        {deviceSync && <div className="mt-6 text-left"><SettingsBackup surface="welcome" /></div>}
         {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
         <p className="mt-6 text-center">
           <Link to="/connections" className="text-base text-muted-foreground underline underline-offset-4">
