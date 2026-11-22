@@ -4799,6 +4799,7 @@ mod v2_tests {
         struct StallAfterAck {
             profile: Arc<V2Profile>,
             send_checks: AtomicUsize,
+            stalled: tokio::sync::Notify,
             release: Mutex<mpsc::Receiver<()>>,
         }
 
@@ -4811,7 +4812,8 @@ mod v2_tests {
             }
             fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
                 if direction == Direction::Send && self.send_checks.fetch_add(1, Ordering::SeqCst) == 2 {
-                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(20))?;
+                    self.stalled.notify_one();
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(30))?;
                 }
                 self.profile.authorize(peer, direction, target)
             }
@@ -4835,19 +4837,29 @@ mod v2_tests {
         let server = Arc::new(StallAfterAck {
             profile: f.a.clone(),
             send_checks: AtomicUsize::new(0),
+            stalled: tokio::sync::Notify::new(),
             release: Mutex::new(wait),
         });
         let a = crate::net::V2Node::start(
             &f.a_profile.device,
             f.a_profile.db.clone(),
             Net::loopback(),
-            server,
+            server.clone(),
             admission.clone(),
         )
         .await
         .unwrap();
         let b = f.b.start(Net::loopback(), admission.clone()).await.unwrap();
-        let result = b.pull_until(a.addr(), request(), tokio::time::Instant::now() + Duration::from_secs(4)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let result = {
+            let pull = b.pull_until(a.addr(), request(), deadline);
+            tokio::pin!(pull);
+            tokio::select! {
+                early = &mut pull => panic!("pull finished before the second item stalled: {early:?}"),
+                _ = server.stalled.notified() => {}
+            }
+            pull.await
+        };
         release.send(()).unwrap();
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
