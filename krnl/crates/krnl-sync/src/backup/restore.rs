@@ -13,7 +13,7 @@ use super::Proposal;
 use crate::profile::{now_ms, V2Profile};
 
 mod confirmation;
-pub use confirmation::{preview, RecoveryPreview};
+pub use confirmation::{open_read_only, preview, ReadOnlyCheckpoint, RecoveryPreview};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -289,3 +289,40 @@ test('confirmation revokes a waiting device and discards the former approval dra
   await submit();
   expect(host.textContent).toContain('I saved the kit');
 });
+
+test('a stale checkpoint opens a dated read-only copy with separate local content reads', async () => {
+  const empty = { ...off, canEnable: false, canRestore: true, workspaceId: null };
+  const checkpoint = { generation: 4, digest: 'a'.repeat(64) };
+  const checkpointAt = 1_750_000_000_000;
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    const status = request.action === 'status' ? empty : { ...empty, state: 'restoring' };
+    if (request.action === 'preview_restore')
+      return Response.json({ status, recoveryPreview: { checkpoint, checkpointAt, canDeclareLoss: false } });
+    if (request.action === 'open_recovered_copy')
+      return Response.json({ status, recoveredCopy: { workspaceId: workspace.id, checkpointAt } });
+    if (request.action === 'read_recovered_copy' && request.read.kind === 'query')
+      return Response.json({ status, recoveredValue: { rows: [], files: [{ path: 'test.md', text: 'Recovered text' }], cursor: null } });
+    if (request.action === 'read_recovered_copy' && request.read.kind === 'files')
+      return Response.json({ status, recoveredValue: [{ storageId: 'example', size: 8, name: 'Recovered invoice' }] });
+    return Response.json({ status });
+  });
+  await show(null);
+  await press('Restore from a kit');
+  await type('Device name', 'Fresh Mac');
+  await type('Recovery kit', 'synthetic kit');
+  await submit();
+  await press('Open read-only copy');
+  expect(host.textContent).toContain('Read-only recovered copy');
+  expect(host.textContent).toContain('Recovered text');
+  expect(host.querySelector('time')?.dateTime).toBe(new Date(checkpointAt).toISOString());
+  expect(host.textContent).not.toContain('Restore this checkpoint');
+  await press('Attachments');
+  expect(host.textContent).toContain('Recovered invoice');
+  expect(host.textContent).toContain('Read-only recovered copy');
+  expect(requests.some((request) => request.action === 'declare_total_loss')).toBe(false);
+  await press('Close copy');
+  expect(requests.at(-1)).toEqual({ action: 'close_recovered_copy' });
+  expect(host.textContent).not.toContain('Read-only recovered copy');
+});

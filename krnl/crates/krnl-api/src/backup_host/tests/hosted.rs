@@ -515,6 +515,27 @@ async fn backup_total_loss_cannot_replace_controls_missing_from_the_checkpoint()
     let preview = restore.preview_restore(anchor, &source.words).await?;
     assert_eq!(preview.checkpoint, receipt.checkpoint);
     assert!(!preview.can_declare_loss);
+    use crate::backup_host::recovered_copy::{RecoveredCopy, SnapshotRead};
+    let verified = restore.read_only_checkpoint(anchor, &source.words, preview.checkpoint).await?;
+    let recovered = RecoveredCopy::open(&empty.dir, verified, &source.words)?;
+    let workspace = recovered.info.workspace_id.clone();
+    assert_eq!(recovered.info.checkpoint_at, preview.checkpoint_at);
+    let plan =
+        recovered.read(SnapshotRead::Query { path: "exports:plan".into(), args: json!({"workspaceId":workspace}) })?;
+    assert!(plan["tables"].as_array().unwrap().contains(&json!("boards")));
+    let boards = recovered.read(SnapshotRead::Query {
+        path: "exports:page".into(),
+        args: json!({"workspaceId":workspace,"table":"boards", "cursor":null}),
+    })?;
+    assert!(boards["rows"].as_array().unwrap().iter().any(|row| row["_id"] == source.board));
+    let files = recovered.read(SnapshotRead::Files)?;
+    assert_eq!(files[0]["storageId"], source.storage);
+    let part = recovered.read(SnapshotRead::Part { storage_id: source.storage.clone(), offset: 0 })?;
+    assert_eq!(part, json!({"data":"dmVyaWZpZWQgYm9hcmQgZmlsZQ==","done":true}));
+    assert!(recovered.read(SnapshotRead::Part { storage_id: "some-other-file".into(), offset: 0 }).is_err());
+    assert!(recovered
+        .read(SnapshotRead::Query { path: "exports:plan".into(), args: json!({"workspaceId":"other-workspace"}) })
+        .is_err());
     let error = restore.restore_checkpoint(anchor, &source.words, "Replacement", preview.checkpoint).await.unwrap_err();
     assert!(error.to_string().contains("behind the witnessed"));
     assert_eq!(client.refresh().await?.context("old authority was replaced")?.receipt(), &next);

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 use super::backup_tasks::Progress;
 use super::{write_meta, Control, Settings, SETTINGS};
+use crate::backup_host::recovered_copy::{RecoveredCopy, SnapshotRead};
 use crate::backup_host::{acknowledgements, keys, receipt_pin, BackupHost, HostedTransport};
 
 #[derive(Deserialize)]
@@ -48,6 +49,14 @@ enum Action {
     PreviewRestore {
         kit: String,
     },
+    OpenRecoveredCopy {
+        kit: String,
+        checkpoint: Reference,
+    },
+    ReadRecoveredCopy {
+        read: SnapshotRead,
+    },
+    CloseRecoveredCopy,
     DeclareTotalLoss {
         kit: String,
         device_name: String,
@@ -216,6 +225,17 @@ impl Control {
                     self.record_recovery_review(epoch, index, decision)?;
                     json!({"recoveryWork": self.recovery_review()?})
                 }
+                Action::OpenRecoveredCopy { kit, checkpoint } => self.open_recovered_copy(kit, checkpoint).await?,
+                Action::ReadRecoveredCopy { read } => {
+                    ensure!(!self.status().active, "the recovered copy is closed");
+                    let saved = self.backup.recovered_copy.lock().unwrap();
+                    let copy = saved.as_ref().context("the recovered copy is closed")?;
+                    json!({"recoveredValue": copy.read(read)?})
+                }
+                Action::CloseRecoveredCopy => {
+                    self.backup.recovered_copy.lock().unwrap().take();
+                    json!({})
+                }
                 Action::PreviewRestore { kit } => self.restore_backup(kit, None, entry).await?,
                 Action::DeclareTotalLoss { kit, device_name, checkpoint } => {
                     self.restore_backup(kit, Some((&device_name, checkpoint)), entry).await?
@@ -227,6 +247,30 @@ impl Control {
         let mut result = reply;
         result["status"] = json!(self.backup_status(&settings)?);
         Ok(result)
+    }
+
+    async fn open_recovered_copy(&self, text: String, checkpoint: Reference) -> Result<Value> {
+        ensure!(text.len() <= 4096, "invalid backup kit");
+        let kit = RecoveryKit::parse(&text).context("invalid backup kit")?;
+        ensure!(kit.pin == receipt_pin()?, "invalid backup kit receipt key");
+        let session = self.session.lock().await;
+        ensure!(
+            session.settings.backup_restoring
+                && !session.settings.left
+                && session.settings.workspace.is_none()
+                && !self.status().active,
+            "review the signed backup checkpoint before opening a copy"
+        );
+        drop(session);
+        let host = self.host()?;
+        let locator = Locator::from_kit(&kit.locator.kit_value())?;
+        let client = BackupHost::<HostedTransport>::hosted(host, locator, kit.workspace)?;
+        let checkpoint = client.read_only_checkpoint(kit.activation, &kit.words, checkpoint).await?;
+        let parent = self.app.store.path().parent().context("backup profile has no data directory")?.to_owned();
+        let copy = tokio::task::spawn_blocking(move || RecoveredCopy::open(&parent, checkpoint, &kit.words)).await??;
+        let reply = json!({"recoveredCopy": copy.info});
+        self.backup.recovered_copy.lock().unwrap().replace(copy);
+        Ok(reply)
     }
 
     async fn restore_backup(
@@ -281,6 +325,7 @@ impl Control {
         let keys = LocalBackupKeys::after_restore(&kit);
         keys.save(|record| entry.save(record)).context("backup keychain is unavailable")?;
         client.restore_checkpoint(kit.activation, &kit.words, device_name, checkpoint).await?;
+        self.backup.recovered_copy.lock().unwrap().take();
         let mut session = self.session.lock().await;
         self.resume_backup_shell(&mut session.settings)?;
         ensure!(session.settings.workspace == Some(kit.workspace), "backup profile did not finish restoring");
@@ -340,6 +385,8 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "backup_approval"
     } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
+    } else if why.contains("the recovered copy is closed") {
+        "copy_closed"
     } else if why.contains("review the signed backup checkpoint") {
         "review_checkpoint"
     } else if why.contains("required backup attachment") {
@@ -373,7 +420,10 @@ pub(super) async fn request(
     {
         crate::json_answer(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
     } else if let Ok(action) = serde_json::from_slice::<Action>(&body) {
-        let restoring = matches!(action, Action::PreviewRestore { .. } | Action::DeclareTotalLoss { .. });
+        let restoring = matches!(
+            action,
+            Action::PreviewRestore { .. } | Action::DeclareTotalLoss { .. } | Action::OpenRecoveredCopy { .. }
+        );
         match tokio::spawn(async move { control.run_backup_control(action).await }).await {
             Ok(Ok(reply)) => crate::json_answer(StatusCode::OK, reply),
             Ok(Err(error)) => {

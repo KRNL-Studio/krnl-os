@@ -9,6 +9,7 @@ export const BACKUP_ERRORS = {
   unavailable: 'Backup is unavailable. Try again in a moment.',
   wrong_kit: 'The recovery kit could not be verified. Paste the full kit you saved when you turned backup on.',
   wrong_words: 'These recovery words do not match the workspace owner.',
+  copy_closed: 'The recovered copy is closed. Review the checkpoint and open the copy again.',
   review_checkpoint: 'Review the signed checkpoint before confirming the restore.',
   restore_incomplete: 'The latest checkpoint is behind the service’s signed history. This profile is still closed.',
   changed_backup: 'The service has a newer backup or authority. Check the other device before retrying.',
@@ -45,6 +46,12 @@ export type RecoveryPreview = {
   canDeclareLoss: boolean;
 };
 
+export type CopyInfo = { workspaceId: string; checkpointAt: number };
+export type SnapshotRead =
+  | { kind: 'query'; path: string; args: Record<string, unknown> }
+  | { kind: 'files' }
+  | { kind: 'part'; storageId: string; offset: number };
+
 export type BackupRequest =
   | { action: 'status' | 'acknowledge_kit' | 'checkpoint' }
   | { action: 'enable'; recoveryWords: string; approvals?: string }
@@ -53,6 +60,9 @@ export type BackupRequest =
   | { action: 'recovery_work' }
   | { action: 'record_recovery_work'; epoch: number; index: number; decision: WorkDecision }
   | { action: 'preview_restore'; kit: string }
+  | { action: 'open_recovered_copy'; kit: string; checkpoint: CheckpointReference }
+  | { action: 'read_recovered_copy'; read: SnapshotRead }
+  | { action: 'close_recovered_copy' }
   | { action: 'declare_total_loss'; kit: string; deviceName: string; checkpoint: CheckpointReference };
 
 export type BackupReply = {
@@ -61,6 +71,8 @@ export type BackupReply = {
   approvalDraft?: ApprovalDraft;
   signedApproval?: string;
   recoveryPreview?: RecoveryPreview;
+  recoveredCopy?: CopyInfo;
+  recoveredValue?: unknown;
   recoveryWork?: RecoveredWork | null;
 };
 
@@ -98,6 +110,13 @@ function validRecoveryWork(value: unknown): value is RecoveredWork | null {
       && typeof item.kind === 'string' && [null, 'mark_done', 'do_not_retry'].includes(item.decision));
 }
 
+function validCopy(value: unknown): value is CopyInfo {
+  if (!value || typeof value !== 'object') return false;
+  const copy = value as Partial<CopyInfo>;
+  return typeof copy.workspaceId === 'string' && typeof copy.checkpointAt === 'number'
+    && Number.isSafeInteger(copy.checkpointAt) && copy.checkpointAt >= 0 && copy.checkpointAt <= 8_640_000_000_000_000;
+}
+
 function validDevices(value: unknown): value is BackupDevice[] {
   return Array.isArray(value) && value.every((device) => device && typeof device === 'object'
     && typeof device.name === 'string' && /^[a-f0-9]{64}$/.test(device.deviceId)
@@ -117,7 +136,7 @@ export async function backupControl(getToken: GetSyncToken, request: BackupReque
   const token = await getToken();
   if (!token) throw new BackupError(BACKUP_ERRORS.unauthorized);
   let response: Response;
-  let body: { status?: unknown; kit?: unknown; approvalDraft?: unknown; signedApproval?: unknown; recoveryPreview?: unknown; recoveryWork?: unknown; error?: unknown } | null;
+  let body: { status?: unknown; kit?: unknown; approvalDraft?: unknown; signedApproval?: unknown; recoveryPreview?: unknown; recoveredCopy?: unknown; recoveredValue?: unknown; recoveryWork?: unknown; error?: unknown } | null;
   try {
     response = await fetch('/api/backup', {
       method: 'POST',
@@ -141,6 +160,9 @@ export async function backupControl(getToken: GetSyncToken, request: BackupReque
     throw new BackupError(message);
   }
   if (!validStatus(body?.status)) throw new BackupError(BACKUP_ERRORS.unavailable);
+  if (body.recoveredCopy !== undefined && !validCopy(body.recoveredCopy)) {
+    throw new BackupError(BACKUP_ERRORS.unavailable);
+  }
   if (body.recoveryPreview !== undefined && !validPreview(body.recoveryPreview)) {
     throw new BackupError(BACKUP_ERRORS.unavailable);
   }
@@ -156,6 +178,8 @@ export async function backupControl(getToken: GetSyncToken, request: BackupReque
     approvalDraft: body.approvalDraft,
     signedApproval: typeof body.signedApproval === 'string' ? body.signedApproval : undefined,
     recoveryPreview: body.recoveryPreview,
+    recoveredCopy: body.recoveredCopy,
+    recoveredValue: body.recoveredValue,
     recoveryWork: body.recoveryWork,
   };
 }

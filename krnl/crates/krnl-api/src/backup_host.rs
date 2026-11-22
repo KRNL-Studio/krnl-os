@@ -3,6 +3,7 @@
 pub(crate) mod acknowledgements;
 mod attachments;
 pub mod keys;
+pub(crate) mod recovered_copy;
 mod restore;
 pub(crate) mod schedule;
 mod transport;

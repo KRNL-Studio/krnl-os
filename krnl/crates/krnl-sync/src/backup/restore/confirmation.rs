@@ -127,3 +127,43 @@ pub async fn preview<T: Transport>(
     journal.save(sync)?;
     Ok(RecoveryPreview::from_entry(&entry, journal.lease.as_ref().context("restore reservation is missing")?))
 }
+
+/// A verified historical checkpoint. This never proposes a control successor.
+pub struct ReadOnlyCheckpoint {
+    pub snapshot: Snapshot,
+    pub reference: krnl_identity::backup::CheckpointRef,
+    pub at_ms: u64,
+}
+
+pub async fn open_read_only<T: Transport>(
+    sync: &V2Profile,
+    client: &Client<T>,
+    trust: RestoreTrust,
+    words: &RecoveryWords,
+    reviewed: Reference,
+) -> Result<ReadOnlyCheckpoint> {
+    let activation = trust.activation;
+    let pin = trust.pin;
+    let owner = UserKeys::from_words(words);
+    let journal = Journal::reserve(sync, client, trust, &owner).await?;
+    ensure!(journal.finalizing.is_none(), "writable recovery has already started");
+    let entry = journal.checkpoint(sync, client).await?;
+    ensure!(entry.receipt.checkpoint == reviewed, "the confirmed backup checkpoint changed");
+    ensure!(journal.reviewed == Some(reviewed), "review the signed backup checkpoint before opening a copy");
+    let lease = journal.lease.as_ref().context("restore reservation is missing")?;
+    ensure!(
+        entry.manifest.control_generation < lease.receipt.generation,
+        "the checkpoint is not behind the signed control head"
+    );
+    let ciphertext = client.download(&entry, sync.restore_device(), Some(lease)).await?;
+    let target = client.target();
+    let reference = reviewed.into();
+    let snapshot = Snapshot::open(target, words, reference, &ciphertext)?;
+    let state = krnl_identity::replay(&target.workspace, snapshot.entries())?;
+    let witness = state.controls.backup.context("backup witness is missing")?;
+    ensure!(
+        witness.activation == activation && witness.receipt_key == pin && witness.owner == owner.id(),
+        "backup checkpoint differs from the kit or witnessed owner"
+    );
+    Ok(ReadOnlyCheckpoint { snapshot, reference, at_ms: entry.receipt.at_ms })
+}
