@@ -1,9 +1,8 @@
 //! Public form HTTP controller. TS: hub/convex/databaseFormHttp.ts.
 //! The existing loopback listener and Host/person/HEAD boundaries still apply. Every form helper
 //! runs as nobody; this profile's token lookup and the current publisher's access decide what is available.
-//! Addresses come from the socket (`pair::client_address`), so on this loopback listener every caller
-//! shares one `formPage` and one `formIP` bucket. A tunnel that serves these pages to others must give
-//! the controller the address its clients connect from.
+//! Loopback takes its address from the socket. The tunnel supplies a typed address and workspace scope
+//! after checking the request on its separate Unix socket.
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,11 +17,16 @@ use krnl_core::{AppError, AppResult};
 use krnl_store::Write;
 use serde_json::{Map, Value};
 
-use super::database_form_html::{form_html, Feedback, FORM_BODY_LIMIT, TURNSTILE_ORIGIN};
+use super::database_form_html::{
+    form_html, Feedback, FORM_ANSWER_PREFIX, FORM_BODY_LIMIT, FORM_ENCODED_LIMIT, TURNSTILE_ORIGIN,
+};
 use super::database_form_limits::{limit, FORM_PAGE};
+use super::database_forms::{self, FormLink};
 use super::form_turnstile::{challenge, verdict, Setup, Verdict, TURNSTILE_FIELD};
 use super::keys::caller_key;
-use super::{database_forms, now_ms};
+use super::now_ms;
+#[cfg(unix)]
+use crate::public_ingress::RequestContext;
 use crate::rpc::{Ctx, Identity};
 use crate::{App, BASELINE_HEADERS};
 
@@ -31,6 +35,14 @@ type Env = dyn Fn(&str) -> Option<String> + Sync;
 
 pub(crate) fn router() -> Router<Arc<App>> {
     routes(|name: &str| std::env::var(name).ok(), verdict)
+}
+
+#[cfg(unix)]
+pub(crate) async fn serve_public_form(app: Arc<App>, request: Request) -> Response {
+    if request.extensions().get::<RequestContext>().is_none() {
+        return crate::no_route();
+    }
+    handle(app, request, &|name| std::env::var(name).ok(), verdict).await
 }
 
 /// The routes, given the environment and the call that asks Siteverify: the process's and Cloudflare's for
@@ -51,7 +63,7 @@ where
         .route("/api/forms/{*path}", any(page))
 }
 
-// TS: hub/convex/databaseFormHttp.ts:14 policy, :16 response.
+// TS: hub/convex/databaseFormHttp.ts:9 policy, :11 response.
 fn response(body: String, status: StatusCode, check: bool) -> Response {
     let allowed = if check {
         format!("script-src {TURNSTILE_ORIGIN}; frame-src {TURNSTILE_ORIGIN}; connect-src {TURNSTILE_ORIGIN}; ")
@@ -105,9 +117,17 @@ enum ReadError {
     Malformed,
 }
 
-// TS: hub/convex/databaseFormHttp.ts:32 readValues. Ignore Content-Length: count actual streamed bytes,
+// TS: hub/convex/databaseFormHttp.ts:26 (encoded).
+fn encoded(request: &Request) -> bool {
+    url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "answers")
+        .is_some_and(|(_, value)| value == "1")
+}
+
+// TS: hub/convex/databaseFormHttp.ts:27 readValues. Ignore Content-Length: count actual streamed bytes,
 // dropping the reader at the first excess chunk, before asking for another.
 async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> {
+    let limit = if encoded(&request) { FORM_ENCODED_LIMIT } else { FORM_BODY_LIMIT };
     // `Headers` holds each value without the HTTP whitespace around it (Fetch, "normalize").
     let kind = krnl_mcp::header_text(request.headers(), "content-type").unwrap_or_default();
     let kind = kind.trim_matches(['\t', '\n', '\r', ' ']);
@@ -115,7 +135,7 @@ async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> 
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| ReadError::Malformed)?;
-        if chunk.len() > FORM_BODY_LIMIT - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(ReadError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
@@ -154,19 +174,52 @@ async fn read_values(request: Request) -> Result<Map<String, Value>, ReadError> 
     }
 }
 
+#[derive(Clone)]
+struct Link {
+    token: String,
+    #[cfg(unix)]
+    ingress: Option<RequestContext>,
+}
+
+impl Link {
+    fn scoped(&self) -> FormLink<'_> {
+        FormLink {
+            token: &self.token,
+            #[cfg(unix)]
+            workspace: self.ingress.as_ref().map(RequestContext::workspace),
+            #[cfg(not(unix))]
+            workspace: None,
+        }
+    }
+
+    fn enter(&self) -> AppResult<Option<std::sync::RwLockReadGuard<'_, ()>>> {
+        #[cfg(unix)]
+        if let Some(ingress) = &self.ingress {
+            return ingress
+                .enter()
+                .map(Some)
+                .ok_or_else(|| AppError::app("profile_unavailable", "Profile unavailable"));
+        }
+        Ok(None)
+    }
+}
+
 struct Controller {
     app: Arc<App>,
-    token: String,
+    link: Link,
     ip: Option<String>,
 }
 impl Controller {
     async fn form(&self) -> AppResult<Option<Value>> {
-        let (app, token) = (self.app.clone(), self.token.clone());
+        let (app, link) = (self.app.clone(), self.link.clone());
         tokio::task::spawn_blocking(move || {
             let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
             let ctx = Ctx::new(&app, &nobody);
             app.store
-                .read(|r| Ok(database_forms::public_form(&ctx, r, &token)?))
+                .read(|r| {
+                    let _active = link.enter()?;
+                    Ok(database_forms::public_form(&ctx, r, link.scoped())?)
+                })
                 .map(|v| (!v.is_null()).then_some(v))
                 .map_err(crate::rpc::app_error)
         })
@@ -178,16 +231,21 @@ impl Controller {
     // private limiter turns have no domain operations to announce.
     async fn mutate<T: Send + 'static>(
         &self,
-        run: impl FnOnce(&Ctx, &Write) -> AppResult<T> + Send + 'static,
+        run: impl FnOnce(&Ctx, &Write, FormLink<'_>) -> AppResult<T> + Send + 'static,
     ) -> AppResult<T> {
-        let app = self.app.clone();
+        let (app, link) = (self.app.clone(), self.link.clone());
         tokio::task::spawn_blocking(move || {
             let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
             let ctx = Ctx::new(&app, &nobody);
+            let mut active = None;
             let (value, writes) = app
                 .store
-                .write_tracked(|w| run(&ctx, w).map_err(anyhow::Error::from))
+                .write_tracked(|w| {
+                    active = link.enter()?;
+                    Ok(run(&ctx, w, link.scoped())?)
+                })
                 .map_err(crate::rpc::app_error)?;
+            drop(active);
             crate::scheduler::announce(&app, &writes);
             Ok(value)
         })
@@ -195,15 +253,19 @@ impl Controller {
         .map_err(|e| AppError::Internal(e.into()))?
     }
 
-    // TS: hub/convex/databaseFormHttp.ts:76 rerender. Read current questions and publisher access again.
+    // TS: hub/convex/databaseFormHttp.ts:71 rerender. Read current questions and publisher access again.
     async fn rerender(&self, status: StatusCode, feedback: Feedback, site_key: Option<&str>) -> AppResult<Response> {
         let Some(form) = self.form().await? else {
             return Ok(unavailable());
         };
-        Ok(response(form_html(Some(&form), &self.token, false, Some(&feedback), site_key), status, site_key.is_some()))
+        Ok(response(
+            form_html(Some(&form), &self.link.token, false, Some(&feedback), site_key),
+            status,
+            site_key.is_some(),
+        ))
     }
 
-    // TS: hub/convex/databaseFormHttp.ts:105 page.
+    // TS: hub/convex/databaseFormHttp.ts:100 page.
     async fn page<V, F>(&self, request: Request, env: &Env, check: V) -> AppResult<Response>
     where
         V: Fn(String, String) -> F,
@@ -211,7 +273,7 @@ impl Controller {
     {
         if request.method() == Method::GET {
             let key = caller_key(self.ip.as_deref());
-            let turn = self.mutate(move |_, w| limit(w, &FORM_PAGE, &key, 1.0, now_ms())).await?;
+            let turn = self.mutate(move |_, w, _| limit(w, &FORM_PAGE, &key, 1.0, now_ms())).await?;
             if let Err(retry) = turn {
                 let mut busy=response("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>Too many requests</title></head><body><p>Too many requests. Wait a minute, then try again.</p></body></html>".into(),StatusCode::TOO_MANY_REQUESTS,false);
                 if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
@@ -244,11 +306,12 @@ impl Controller {
         let site_key = setup.as_ref().map(|c| c.site_key.as_str());
         if request.method() == Method::GET {
             return Ok(response(
-                form_html(Some(&form), &self.token, false, None, site_key),
+                form_html(Some(&form), &self.link.token, false, None, site_key),
                 StatusCode::OK,
                 setup.is_some(),
             ));
         }
+        let encoded = encoded(&request);
         let mut values = match read_values(request).await {
             Ok(v) => v,
             Err(e) => {
@@ -263,12 +326,24 @@ impl Controller {
             }
         };
         if values.get("_atlas_contact").is_some_and(|v| v != &Value::String(String::new())) {
-            let token = self.token.clone();
-            self.mutate(move |ctx, w| database_forms::trap(ctx, w, &token, now_ms())).await?;
-            return Ok(success(&form, &self.token));
+            self.mutate(move |ctx, w, link| database_forms::trap(ctx, w, link, now_ms())).await?;
+            return Ok(success(&form, &self.link.token));
         }
         values.remove("_atlas_contact");
         let proof = values.remove(TURNSTILE_FIELD);
+        // TS: hub/convex/databaseFormHttp.ts:156. Only pages with the encoded action rewrite names.
+        if encoded {
+            let answer_count = values.len();
+            values = values
+                .into_iter()
+                .map(|(key, value)| (key.strip_prefix(FORM_ANSWER_PREFIX).map(str::to_owned).unwrap_or(key), value))
+                .collect();
+            if values.len() != answer_count {
+                return self
+                    .rerender(StatusCode::BAD_REQUEST, notice(Map::new(), UNREADABLE, Map::new()), site_key)
+                    .await;
+            }
+        }
         if setup.is_some() && proof.as_ref().and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
             return self
                 .rerender(
@@ -278,9 +353,9 @@ impl Controller {
                 )
                 .await;
         }
-        let (token, ip) = (self.token.clone(), self.ip.clone());
+        let ip = self.ip.clone();
         let allowed =
-            self.mutate(move |ctx, w| database_forms::attempt(ctx, w, ip.as_deref(), &token, now_ms())).await?;
+            self.mutate(move |ctx, w, link| database_forms::attempt(ctx, w, ip.as_deref(), link, now_ms())).await?;
         match allowed.as_str() {
             Some("unavailable") => return Ok(unavailable()),
             Some("limited") => {
@@ -326,8 +401,8 @@ impl Controller {
                 }
             }
         }
-        let (token, answers) = (self.token.clone(), Value::Object(values.clone()));
-        match self.mutate(move |ctx, w| database_forms::submit(ctx, w, &token, &answers, now_ms())).await {
+        let answers = Value::Object(values.clone());
+        match self.mutate(move |ctx, w, link| database_forms::submit(ctx, w, link, &answers, now_ms())).await {
             Ok(result) => {
                 let errors = result.get("errors").and_then(Value::as_object);
                 if let Some(errors) = errors {
@@ -359,6 +434,7 @@ impl Controller {
                 }
             }
             Err(AppError::App { code: "not_found", .. }) => return Ok(unavailable()),
+            Err(e @ AppError::App { code: "profile_unavailable", .. }) => return Err(e),
             Err(_) => {
                 return self
                     .rerender(
@@ -373,7 +449,7 @@ impl Controller {
                     .await
             }
         }
-        Ok(success(&form, &self.token))
+        Ok(success(&form, &self.link.token))
     }
 }
 
@@ -388,12 +464,24 @@ where
     if !path.starts_with("/api/forms/") || !matches!(*request.method(), Method::GET | Method::POST) {
         return crate::no_route();
     }
-    // TS: databaseFormHttp.ts:106. The raw path's last component, never Axum's decoded wildcard.
+    // TS: databaseFormHttp.ts:101. The raw path's last component, never Axum's decoded wildcard.
     let token = path.rsplit('/').next().unwrap_or_default().to_owned();
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| *a);
-    let control = Controller { app, token, ip: crate::pair::client_address(peer) };
+    let ip = crate::pair::client_address(peer);
+    #[cfg(unix)]
+    let ingress = request.extensions().get::<RequestContext>().cloned();
+    #[cfg(unix)]
+    let ip = ingress.as_ref().map(|context| context.client().to_string()).or(ip);
+    let link = Link {
+        token,
+        #[cfg(unix)]
+        ingress,
+    };
+    let control = Controller { app, link, ip };
     match control.page(request, env, check).await {
         Ok(reply) => reply,
+        #[cfg(unix)]
+        Err(AppError::App { code: "profile_unavailable", .. }) => crate::public_ingress::unavailable(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Server Error").into_response(),
     }
 }

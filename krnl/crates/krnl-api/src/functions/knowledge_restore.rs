@@ -2,7 +2,6 @@
 //! preparation; the final mutation rechecks the caller, destination, mappings and live guards.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -12,7 +11,6 @@ use krnl_docs::document::{blocks_node, document_blocks, parse_document};
 use krnl_docs::knowledge::{review_date, tags, MAX_DOCUMENT_DEPTH, MAX_LINKS};
 use krnl_docs::revisions::RevisionKind;
 use krnl_store::{Doc, Read, Write};
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -351,30 +349,17 @@ fn state(ctx: &Ctx, w: &Write, a: &RestoreArgs) -> AppResult<State> {
 }
 // TS: hub/convex/knowledgeRestore.ts:214 authorize (internalMutation)
 fn authorize(ctx: &Ctx, w: &Write, value: Value) -> AppResult<Value> {
-    state(ctx, w, &args(value)?)?;
-    Ok(Value::Null)
+    let s = state(ctx, w, &args(value)?)?;
+    Ok(s.target.as_ref().map_or(Value::Null, |doc| js_number(metadata_version(doc))))
+}
+
+fn metadata_version(doc: &Doc) -> f64 {
+    doc.get("metadataVersion").and_then(Value::as_f64).unwrap_or(0.0)
 }
 // TS: hub/convex/knowledgeRestore.ts:223 attachmentDigest.
 fn attachment_digest(value: &str) -> Option<[u8; 32]> {
     let bytes = if value.len() == 64 { hex::decode(value).ok()? } else { STANDARD.decode(value).ok()? };
     bytes.try_into().ok()
-}
-
-// TS: hub/convex/knowledgeRestore.ts:225 fileId
-pub(crate) fn file_id(value: &str) -> Option<String> {
-    static ATLAS: OnceLock<Regex> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| {
-        Regex::new(r"^atlas://file/([^/?#]+)(?:[?#][^\n\r\x{2028}\x{2029}]*)?$").expect("valid pattern")
-    });
-    if let Some(c) = atlas.captures(value) {
-        return Some(c[1].into());
-    }
-    let url =
-        Url::options().base_url(Some(&Url::parse("https://archive.invalid").expect("valid base"))).parse(value).ok()?;
-    url.path()
-        .starts_with("/api/storage/")
-        .then(|| url.query_pairs().find(|(k, _)| k == "storageId").map(|(_, v)| v.into_owned()))
-        .flatten()
 }
 
 /// Native's storage transaction owns the bytes alongside their metadata and claims.
@@ -659,6 +644,8 @@ fn remap(
 }
 // TS: hub/convex/knowledgeRestore.ts:380 commit (internalMutation)
 fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
+    let expected_metadata_version =
+        value.as_object_mut().and_then(|m| m.remove("expectedMetadataVersion")).and_then(|n| n.as_f64());
     let content = value
         .as_object_mut()
         .and_then(|m| m.remove("content"))
@@ -666,6 +653,13 @@ fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
         .ok_or_else(|| AppError::BadArgs("content must be a string".into()))?;
     let a: RestoreArgs = args(value)?;
     let s = state(ctx, w, &a)?;
+    let metadata_version = s.target.as_ref().map(metadata_version);
+    if expected_metadata_version.is_some() && expected_metadata_version != metadata_version {
+        return Err(AppError::app(
+            "conflict",
+            "These details changed since you opened them; review the current details before saving",
+        ));
+    }
     let d = &a.document;
     if a.phase == Phase::Links {
         let (blocks, successor, source_url) = remap(ctx, w, &a, &s, document_blocks(&parse_document(&content)?)?)?;
@@ -757,6 +751,7 @@ fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
         "tags": archive_tags(d)?, "reviewDueAt": archive_review(d)?.map(js_number), "sourceUrl": source_url, "restoreProvenance": provenance,
         "status": "draft", "reviewedAt": null, "reviewedBy": null, "supersededBy": null,
         "sourceHash": null, "sourceRevision": null, "sourceBaseVersion": null, "updatedAt": js_number(now_ms()), "updatedBy": str_of(&s.me, "_id"),
+        "metadataVersion": metadata_version.map(|version| js_number(version + 1.0)),
     })))?;
     Ok(json!({ "documentId": id, "revision": written.revision, "baseVersion": written.base_version }))
 }
@@ -776,7 +771,8 @@ thread_local! { static BEFORE_COMMIT: std::cell::RefCell<Option<CommitHook>> = c
 pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     let a: RestoreArgs = args(value.clone())?;
     let d = archive(&a)?;
-    ctx.write(|w| authorize(&Ctx::new(ctx.app, &super::prosemirror::nobody()), w, value.clone()))?;
+    let expected_metadata_version =
+        ctx.write(|w| authorize(&Ctx::new(ctx.app, &super::prosemirror::nobody()), w, value.clone()))?;
     let input = if let Some(blocks) = d.get("blocks") {
         json!({ "blocks": blocks })
     } else {
@@ -795,6 +791,9 @@ pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     });
     let mut value = value;
     value["content"] = json!(content);
+    if !expected_metadata_version.is_null() {
+        value["expectedMetadataVersion"] = expected_metadata_version;
+    }
     ctx.write(|w| commit(&Ctx::new(ctx.app, &super::prosemirror::nobody()), w, value))
 }
 #[cfg(test)]

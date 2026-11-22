@@ -26,6 +26,7 @@ const HEARTBEAT: Duration = Duration::from_secs(25);
 /// TS: `backoff = 1000`, and at most a minute between tries to reconnect.
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A pass is renewed once it has less than this left. TS: `pass.expiresAt - Date.now() > 120_000`
 const RENEW_BEFORE_MS: f64 = 120_000.0;
 
@@ -283,8 +284,46 @@ struct Watch {
 }
 
 impl Watch {
+    fn depends_on(&self, topic: &str) -> bool {
+        self.deps.iter().any(|d| d.topic == topic)
+    }
+
     fn hears(&self, topic: &str, tables: &[String]) -> bool {
         self.deps.iter().any(|d| d.topic == topic && d.tables.iter().any(|t| tables.contains(t)))
+    }
+}
+
+// TS: hub/public/agent/atlas-live.mjs:119 (join, retryJoin, onmessage).
+#[derive(Default)]
+struct Topic {
+    watches: usize,
+    pending: Option<u64>,
+    joined: Option<u64>,
+    deadline: Option<Instant>,
+    failures: u32,
+}
+
+impl Topic {
+    fn failed(&mut self, now: Instant) {
+        self.pending = None;
+        self.joined = None;
+        let backoff = (RECONNECT_FIRST * 2u32.pow(self.failures.min(6))).min(RECONNECT_MAX);
+        self.deadline = Some(now + backoff);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn acknowledged(&mut self, reply_ref: Option<u64>, ok: bool, now: Instant) -> bool {
+        if self.pending.is_none() || self.pending != reply_ref {
+            return false;
+        }
+        if !ok {
+            self.failed(now);
+            return false;
+        }
+        self.joined = self.pending.take();
+        self.deadline = None;
+        self.failures = 0;
+        true
     }
 }
 
@@ -299,8 +338,7 @@ struct Connection {
     pass: Option<Pass>,
     say: mpsc::UnboundedSender<Say>,
     watches: Vec<Watch>,
-    /// topic -> number of watches on it
-    topics: HashMap<String, usize>,
+    topics: HashMap<String, Topic>,
     ws: Option<Socket>,
     r#ref: u64,
     backoff: Duration,
@@ -325,6 +363,7 @@ impl Connection {
         loop {
             let retry_at = self.watches.iter().filter_map(|w| w.retry_at).min();
             let reconnect_at = self.reconnect_at.filter(|_| self.ws.is_none());
+            let join_at = self.topics.values().filter_map(|topic| topic.deadline).min();
             tokio::select! {
                 said = heard.recv() => match said {
                     Some(Say::Watch { name, args, on_update, on_error }) => {
@@ -346,6 +385,9 @@ impl Connection {
                     if self.connect().await {
                         heartbeat.reset();
                     }
+                }
+                _ = sleep_until(join_at), if join_at.is_some() && self.ws.is_some() => {
+                    self.retry_joins().await;
                 }
                 _ = sleep_until(retry_at), if retry_at.is_some() => {
                     let now = Instant::now();
@@ -394,6 +436,11 @@ impl Connection {
         }
         self.open.store(false, Ordering::Relaxed);
         self.ws = None;
+        for topic in self.topics.values_mut() {
+            topic.pending = None;
+            topic.joined = None;
+            topic.deadline = None;
+        }
         self.reconnect_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
     }
@@ -410,17 +457,47 @@ impl Connection {
 
     /// TS: join
     async fn join(&mut self, topic: &str) {
+        let sent = self.r#ref + 1;
         let token = self.pass.as_ref().map(|p| p.token.clone());
         let msg = json!({
             "topic": format!("realtime:{topic}"),
             "event": "phx_join",
-            "join_ref": (self.r#ref + 1).to_string(),
+            "join_ref": sent.to_string(),
             "payload": {
                 "config": { "broadcast": { "self": false }, "presence": { "key": "" }, "private": true },
                 "access_token": token,
             },
         });
         self.send(msg).await;
+        if self.ws.is_some() {
+            if let Some(state) = self.topics.get_mut(topic) {
+                state.pending = Some(sent);
+                state.deadline = Some(Instant::now() + JOIN_TIMEOUT);
+            }
+        }
+    }
+
+    /// TS: hub/public/agent/atlas-live.mjs:130 (retryJoin). One renewed pass serves every topic due to retry on this wake.
+    async fn retry_joins(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (topic, state) in &mut self.topics {
+            if state.deadline.is_none_or(|at| at > now) {
+                continue;
+            }
+            if state.pending.is_some() {
+                state.failed(now);
+            } else {
+                state.deadline = None;
+                due.push(topic.clone());
+            }
+        }
+        if !due.is_empty() {
+            self.renew(true).await;
+            for topic in due {
+                self.join(&topic).await;
+            }
+        }
     }
 
     /// TS: renew. A renewed pass goes to every channel, as Supabase's own client does. A failure
@@ -446,11 +523,43 @@ impl Connection {
     /// TS: onmessage. A change notice on a topic a watch read, naming a table it read there.
     fn on_frame(&mut self, text: &str) {
         let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+        let full = m["topic"].as_str().unwrap_or_default();
+        let topic = full.strip_prefix("realtime:").unwrap_or(full);
+        if matches!(m["event"].as_str(), Some("phx_error" | "phx_close")) {
+            if let Some(state) = self.topics.get_mut(topic) {
+                let reference = if m["join_ref"].is_null() { &m["ref"] } else { &m["join_ref"] };
+                let matches = if reference.is_null() {
+                    state.joined.is_some()
+                } else {
+                    reference
+                        .as_str()
+                        .and_then(|r| r.parse().ok())
+                        .is_some_and(|r| state.joined.or(state.pending) == Some(r))
+                };
+                if matches {
+                    state.failed(Instant::now());
+                }
+            }
+            return;
+        }
+        if m["event"] == "phx_reply" {
+            let joined = self.topics.get_mut(topic).is_some_and(|state| {
+                let reply_ref = m["ref"].as_str().and_then(|r| r.parse().ok());
+                state.acknowledged(reply_ref, m["payload"]["status"] == "ok", Instant::now())
+            });
+            // TS: hub/public/agent/atlas-live.mjs:168 (onmessage). A write may have landed between the read and joining.
+            if joined {
+                for i in 0..self.watches.len() {
+                    if self.watches[i].depends_on(topic) {
+                        self.refresh(i);
+                    }
+                }
+            }
+            return;
+        }
         if m["event"] != "broadcast" || m["payload"]["event"] != "changed" {
             return;
         }
-        let full = m["topic"].as_str().unwrap_or_default();
-        let topic = full.strip_prefix("realtime:").unwrap_or(full);
         let tables: Vec<String> = m["payload"]["payload"]["tables"]
             .as_array()
             .map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect())
@@ -489,6 +598,15 @@ impl Connection {
             Ok((value, deps)) => {
                 self.watches[i].failures = 0;
                 self.watches[i].retry_at = None;
+                // A broadcast on an already joined topic may have reached only other watches.
+                let watch = &self.watches[i];
+                let catch_up = deps.iter().any(|dep| {
+                    self.topics.get(&dep.topic).is_some_and(|topic| topic.joined.is_some())
+                        && dep.tables.iter().any(|table| {
+                            !watch.deps.iter().any(|old| old.topic == dep.topic && old.tables.contains(table))
+                        })
+                });
+                self.watches[i].again |= catch_up;
                 self.track(&deps, true).await;
                 let old = std::mem::replace(&mut self.watches[i].deps, deps);
                 self.track(&old, false).await;
@@ -515,18 +633,20 @@ impl Connection {
     /// TS: track. Joins a topic when a first watch reads it and leaves it when the last stops.
     async fn track(&mut self, deps: &[Dep], add: bool) {
         for d in deps {
-            let n = self.topics.get(&d.topic).copied().unwrap_or(0);
+            let n = self.topics.get(&d.topic).map_or(0, |state| state.watches);
             if !add && n <= 1 {
                 self.topics.remove(&d.topic);
                 self.send(json!({ "topic": format!("realtime:{}", d.topic), "event": "phx_leave", "payload": {} }))
                     .await;
             } else if add {
                 if n == 0 {
+                    self.topics.insert(d.topic.clone(), Topic { watches: 1, ..Topic::default() });
                     self.join(&d.topic).await;
+                } else if let Some(state) = self.topics.get_mut(&d.topic) {
+                    state.watches += 1;
                 }
-                self.topics.insert(d.topic.clone(), n + 1);
-            } else {
-                self.topics.insert(d.topic.clone(), n - 1);
+            } else if let Some(state) = self.topics.get_mut(&d.topic) {
+                state.watches -= 1;
             }
         }
     }
@@ -554,6 +674,168 @@ async fn sleep_until(at: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TS: hub/tests/atlas-live.test.ts:164 (an acknowledged join refreshes the read).
+    #[test]
+    fn a_join_acknowledgement_coalesces_with_an_in_flight_read() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (say, _) = mpsc::unbounded_channel();
+        let watch = |topic: &str| Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps: vec![Dep { topic: topic.into(), tables: vec!["runs".into()] }],
+            running: true,
+            again: false,
+            failures: 0,
+            retry_at: None,
+            asking: None,
+        };
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(false)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            url: String::new(),
+            pass: None,
+            say,
+            watches: vec![watch("watched"), watch("other")],
+            topics: HashMap::from([("watched".into(), Topic { watches: 1, pending: Some(5), ..Topic::default() })]),
+            ws: None,
+            r#ref: 5,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: None,
+        };
+        let ack = |reference: &str| {
+            json!({ "topic": "realtime:watched", "event": "phx_reply", "ref": reference, "payload": { "status": "ok" } }).to_string()
+        };
+        conn.on_frame(&ack("4"));
+        assert!(!conn.watches[0].again);
+        conn.on_frame(&ack("5"));
+        assert!(conn.watches[0].again);
+        assert!(!conn.watches[1].again);
+        conn.watches[0].again = false;
+        conn.on_frame(&ack("5"));
+        assert!(!conn.watches[0].again);
+    }
+
+    // TS: hub/tests/atlas-live.test.ts:106 (a refused join retries with a fresh pass).
+    #[test]
+    fn refused_joins_back_off_and_only_the_pending_acknowledgement_counts() {
+        let now = Instant::now();
+        let mut topic = Topic { watches: 1, pending: Some(4), ..Topic::default() };
+        assert!(!topic.acknowledged(Some(3), true, now));
+        assert_eq!(topic.pending, Some(4));
+        assert!(!topic.acknowledged(Some(4), false, now));
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(1)));
+        assert_eq!(topic.pending, None);
+        topic.pending = Some(5);
+        assert!(!topic.acknowledged(Some(5), false, now));
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(2)));
+        for _ in 0..10 {
+            topic.failed(now);
+        }
+        assert_eq!(topic.deadline, Some(now + Duration::from_secs(60)));
+        topic.pending = Some(6);
+        assert!(topic.acknowledged(Some(6), true, now));
+        assert_eq!(topic.deadline, None);
+        assert_eq!(topic.failures, 0);
+    }
+
+    // TS: hub/tests/atlas-live.test.ts (a second watch catches up after its first read).
+    #[tokio::test]
+    async fn a_second_watch_catches_up_on_a_topic_that_is_already_joined() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (say, _) = mpsc::unbounded_channel();
+        let dep = Dep { topic: "watched".into(), tables: vec!["runs".into()] };
+        let watch = |deps| Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps,
+            running: true,
+            again: false,
+            failures: 0,
+            retry_at: None,
+            asking: None,
+        };
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(true)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            url: String::new(),
+            pass: None,
+            say,
+            watches: vec![watch(vec![dep.clone()]), watch(Vec::new())],
+            topics: HashMap::from([("watched".into(), Topic { watches: 1, joined: Some(1), ..Topic::default() })]),
+            ws: None,
+            r#ref: 1,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: None,
+        };
+        conn.on_frame(r#"{"topic":"realtime:watched","event":"broadcast","payload":{"event":"changed","payload":{"tables":["runs"]}}}"#);
+        assert!(conn.watches[0].again);
+        assert!(!conn.watches[1].again);
+        conn.answered(1, Ok((json!(1), vec![dep.clone()]))).await;
+        assert!(conn.watches[1].running);
+        conn.watches[1].asking.take().unwrap().abort();
+        conn.answered(1, Ok((json!(2), vec![dep]))).await;
+        assert!(!conn.watches[1].running);
+        assert_eq!(conn.topics["watched"].watches, 2);
+    }
+
+    // TS: hub/tests/atlas-live.test.ts (a channel error rejoins while the socket stays open).
+    #[tokio::test]
+    async fn a_dropped_channel_rejoins_on_the_same_socket() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            loop {
+                let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let join: Value = serde_json::from_str(&message).unwrap();
+                assert_eq!(join["event"], "phx_join");
+                if join["ref"] == "2" {
+                    return join;
+                }
+                let ack = json!({ "topic": join["topic"], "event": "phx_reply", "ref": join["ref"], "payload": { "status": "ok" } });
+                socket.send(Message::Text(ack.to_string().into())).await.unwrap();
+            }
+        });
+        let (say, _) = mpsc::unbounded_channel();
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(true)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            url: String::new(),
+            pass: None,
+            say,
+            watches: Vec::new(),
+            topics: HashMap::from([("watched".into(), Topic { watches: 1, ..Topic::default() })]),
+            ws: Some(ws),
+            r#ref: 0,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: None,
+        };
+        conn.join("watched").await;
+        let ack = tokio::time::timeout(Duration::from_secs(5), next_frame(&mut conn.ws)).await.unwrap().unwrap();
+        conn.on_frame(&ack);
+        conn.on_frame(r#"{"topic":"realtime:watched","event":"phx_error","join_ref":"0"}"#);
+        assert_eq!(conn.topics["watched"].joined, Some(1));
+        conn.on_frame(r#"{"topic":"realtime:watched","event":"phx_error","join_ref":"1"}"#);
+        let state = conn.topics.get_mut("watched").unwrap();
+        assert!(state.deadline.is_some() && state.joined.is_none());
+        state.deadline = Some(Instant::now());
+        conn.retry_joins().await;
+        let join = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert_eq!(join["topic"], "realtime:watched");
+        assert_eq!(join["join_ref"], "2");
+        assert_eq!(conn.topics["watched"].pending, Some(2));
+    }
 
     #[test]
     fn a_key_is_encoded_as_encode_uri_component_encodes_it() {

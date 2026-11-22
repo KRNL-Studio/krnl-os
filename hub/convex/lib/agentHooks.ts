@@ -1,10 +1,9 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, atLeast, foldersOf, lets, permsFor } from './access';
+import { access, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
-import { channelWithin } from '../folders';
 import { notify } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
@@ -106,7 +105,8 @@ export async function onAgentAddressed(
   // One run at a time per agent per conversation. A mention while one waits to start joins it; one
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
   const issueIds = a.batch ? a.batch.map((i) => i._id) : a.issueId ? [a.issueId] : [];
-  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id });
+  const ac = access(ctx, a.by);
+  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channel: a.channel }, (r) => ac.runVisible(r));
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
   const newest = (status: Doc<'runs'>['status']) =>
     live.filter((r) => r.status === status).sort((x, y) => (comesBefore(x, y) ? 1 : -1))[0] as Doc<'runs'> | undefined;
@@ -121,25 +121,23 @@ export async function onAgentAddressed(
     notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
   // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
   const joined = queued && said && !queued.prompt.endsWith(said) ? `${queued.prompt}\n\n${a.by.name} added:\n\n${said}` : queued?.prompt;
-  if (queued && joined !== undefined && joined.length <= JOINED_MAX) {
-    if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
-    await heard(queued._id, 'It was added to the run waiting to start.');
-    return true;
-  }
+  const join = queued && joined !== undefined && joined.length <= JOINED_MAX ? { run: queued, prompt: joined } : undefined;
   if (!prompt) return;
   // It waits for the run before it in this conversation: the one waiting, or the one running.
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId: !a.issueId && sealedRun(ctx, a.by) ? undefined : projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session }, join);
+  if (join && result === join.run._id) {
+    await heard(result, 'It was added to the run waiting to start.');
+    return true;
+  }
   if (typeof result === 'string' && a.batch) await cover(ctx, result, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
-    // Never wider than the issue it is about (see folders.ts, channelWithin).
-    const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));
-    // A trusted system reply needs no posting grant on the target agent. The
-    // person's original message has already passed the channel's access check.
+    // Only a visible chat mention gets an acknowledgement. Details belong in the asker's inbox.
+    const channelId = a.messageId && a.rootId ? a.channel?._id : undefined;
     const messageId = channelId ? await ctx.db.insert('messages', {
       workspaceId: a.by.workspaceId, authorId: a.agent._id, mentions: [],
-      channelId, parentId: a.rootId, kind: 'system', issueId: a.issueId,
-      body: `Run not started: ${result.error.message}`,
+      channelId, parentId: a.rootId, kind: 'system',
+      body: RUN_REFUSAL_ACK,
     }) : undefined;
     if (a.rootId && messageId) {
       const root = await ctx.db.get('messages', a.rootId);
@@ -159,40 +157,47 @@ const JOINED_MAX = 40_000;
 async function conversationRuns(
   ctx: MutationCtx,
   agentId: Id<'members'>,
-  c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channelId?: Id<'channels'> },
+  c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channel?: Doc<'channels'> },
+  visible: (r: Doc<'runs'>) => Promise<boolean>,
 ) {
   const found = new Map<Id<'runs'>, Doc<'runs'>>();
-  const live = (r: Doc<'runs'> | null): r is Doc<'runs'> =>
-    !!r && r.agentId === agentId && (r.status === 'queued' || r.status === 'running');
   for (const issueId of c.issueIds) {
     for (const status of ['queued', 'running'] as const)
-      for (const r of await ctx.db
-        .query('runs')
+      for (const r of (await takeVisible(ctx.db.query('runs')
         .withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
-        .order('desc')
-        .take(50))
+        .order('desc'), 50, visible, 500)).rows)
         found.set(r._id, r);
     const { rows } = await takeVisible(
       ctx.db.query('runIssues').withIndex('by_issueId_and_agentId_and_runOrder', (q) => q.eq('issueId', issueId).eq('agentId', agentId)).order('desc'),
       50,
-      async (x) => !!(await liveRunOf(ctx, x)),
+      async (x) => { const run = await liveRunOf(ctx, x); return !!run && await visible(run); },
       500,
     );
     for (const x of rows) found.set(x.runId, (await ctx.db.get('runs', x.runId))!);
   }
   if (c.rootId) {
     const rootId = c.rootId;
-    const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', rootId)).order('desc'), 50, live, 500);
-    for (const r of rows) found.set(r._id, r);
-    // A run the summon tool started names its thread only in its prompt.
     for (const status of ['queued', 'running'] as const) {
-      const named = await takeVisible(
-        ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agentId).eq('status', status)),
-        50,
-        (r) => r.channelId === c.channelId && r.prompt.includes(rootId),
-        50,
-      );
-      for (const r of named.rows) found.set(r._id, r);
+      const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId_and_agentId_and_status', (q) => q.eq('threadId', rootId).eq('agentId', agentId).eq('status', status)).order('desc'), 50, visible, 500);
+      for (const r of rows) found.set(r._id, r);
+      // A legacy summon can name a thread in its prompt without recording the channel or thread.
+      const channel = c.channel;
+      for (const channelId of channel ? [channel._id, undefined] : [undefined]) {
+        const named = await takeVisible(
+          ctx.db.query('runs').withIndex('by_channelId_and_agentId_and_status_and_threadId', (q) => q.eq('channelId', channelId).eq('agentId', agentId).eq('status', status).eq('threadId', undefined)).order('desc'),
+          50,
+          async (r) => {
+            if (!r.prompt.includes(rootId) || !(await visible(r))) return false;
+            if (channelId || !channel) return true;
+            // A prompt alone cannot associate a run with another workspace or an inaccessible channel.
+            if (r.workspaceId !== channel.workspaceId || (r.projectId && r.projectId !== channel.projectId)) return false;
+            const requester = await ctx.db.get('members', r.requestedBy);
+            return !!requester && !requester.removed && requester.workspaceId === channel.workspaceId
+              && await access(ctx, requester).can(channel, 'chat', 'view');
+          },
+        );
+        for (const r of named.rows) found.set(r._id, r);
+      }
     }
   }
   return [...found.values()];
@@ -319,3 +324,5 @@ export async function onAgentGivenIssues(ctx: MutationCtx, a: { agent: Doc<'memb
   for (const issues of places.values())
     await onAgentAddressed(ctx, { agent: a.agent, by: a.by, issueId: issues[0]._id, batch: issues.length > 1 ? issues : undefined });
 }
+
+export const RUN_REFUSAL_ACK = 'Run not started. The requester was notified.';

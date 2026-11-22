@@ -49,12 +49,12 @@ test('indexes are built concurrently, and an interrupted build is redone when th
 
   // A build killed part way leaves an invalid index that `if not exists` would keep forever.
   await sql.unsafe(`update pg_index set indisvalid = false where indexrelid = '${schema}.scheduled_due'::regclass`);
-  await sql.unsafe(`drop index ${schema}.documents_by_creation_time`);
+  await sql.unsafe(`drop index ${schema}.documents_by_creation_time_c`);
   ran.length = 0;
   await migrate(recording, schema);
   const after = await indexes(schema);
   expect(after.map((i) => i.name).sort()).toEqual(first.map((i) => i.name).sort());
   expect(after.every((i) => i.valid)).toBe(true);
   // Only the two broken indexes were touched.
-  expect(ran.filter((s) => /create (unique )?index/i.test(s)).map((s) => /exists (\w+)/.exec(s)![1]).sort()).toEqual(['documents_by_creation_time', 'scheduled_due']);
+  expect(ran.filter((s) => /create (unique )?index/i.test(s)).map((s) => /exists (\w+)/.exec(s)![1]).sort()).toEqual(['documents_by_creation_time_c', 'scheduled_due']);
 });

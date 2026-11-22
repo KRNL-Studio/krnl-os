@@ -10,6 +10,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { internal } from '../_generated/api';
 import { access, fail } from './access';
+import { relationTarget } from './databaseRelations';
 import {
   computed,
   displayValue,
@@ -106,15 +107,15 @@ class Computation {
   async database(id: string) {
     if (!this.databases.has(id)) {
       const databaseId = this.ctx.db.normalizeId('databases', id);
-      const db = databaseId && (await this.ctx.db.get('databases', databaseId));
-      if (
-        !db ||
-        db.archived ||
-        (this.me &&
-          (db.workspaceId !== this.me.workspaceId || !(await access(this.ctx, this.me).can(db, 'docs', 'view'))))
-      )
+      try {
+        const db = this.me
+          ? await relationTarget(this.ctx, this.me, id)
+          : databaseId && (await this.ctx.db.get('databases', databaseId));
+        if (!db || db.archived) throw new Error('Missing relation database');
+        this.databases.set(id, db);
+      } catch {
         throw new Error('Related database is restricted');
-      this.databases.set(id, db);
+      }
     }
     return this.databases.get(id)!;
   }
@@ -203,6 +204,7 @@ class Computation {
   }
   async value(database: Doc<'databases'>, row: DatabaseRow, property: Property, depth = 0): Promise<CellValue> {
     if (++this.steps > 1_000_000 || depth > 24) throw new Error('Computed dependency limit reached');
+    if (property.type === 'relation' && this.me) await this.database(property.settings?.relation?.databaseId ?? '');
     if (!computed(property.type)) return row.values[property.id] ?? null;
     const key = `${row._id}:${property.id}`;
     if (this.results.has(key)) return this.results.get(key)!;
@@ -500,18 +502,13 @@ export async function assertComputedVisible(
     visited.add(key);
     async function related(relationId: string, propertyRef?: string) {
       const relation = db.properties.find((p) => p.id === relationId);
-      const id = ctx.db.normalizeId('databases', relation?.settings?.relation?.databaseId ?? '');
-      const target = id && (await ctx.db.get('databases', id));
-      if (
-        !target ||
-        target.archived ||
-        target.workspaceId !== me.workspaceId ||
-        !(await access(ctx, me).can(target, 'docs', 'view'))
-      )
-        fail('forbidden', 'Computed filter uses a restricted database');
+      const target = await relationTarget(ctx, me, relation?.settings?.relation?.databaseId ?? '').catch(() =>
+        fail('forbidden', 'Computed filter uses a restricted database'),
+      );
       const input = target.properties.find((p) => p.id === propertyRef || p.name === propertyRef);
-      if (input && computed(input.type)) await visit(target, input);
+      if (input) await visit(target, input);
     }
+    if (property.type === 'relation') await related(property.id);
     if (property.type === 'rollup') {
       const config = property.settings!.rollup!;
       await related(config.relationId, config.propertyId);
@@ -521,7 +518,7 @@ export async function assertComputedVisible(
       const deps = formulaDependencies(parseFormula(config.expression));
       for (const name of deps.properties) {
         const input = db.properties.find((p) => p.name === name || p.id === config.bindings?.[name]);
-        if (input && computed(input.type)) await visit(db, input);
+        if (input) await visit(db, input);
       }
       for (const dep of deps.related) {
         const relation = db.properties.find((p) => p.name === dep.relation || p.id === config.bindings?.[dep.relation]);

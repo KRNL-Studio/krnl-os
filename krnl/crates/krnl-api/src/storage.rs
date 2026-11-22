@@ -19,7 +19,7 @@ use krnl_core::id::is_id_of;
 use krnl_core::{AppError, Table};
 use krnl_store::{
     rusqlite::{params, OptionalExtension},
-    Read, Write,
+    Doc, Read, Write,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::functions::fields;
 use crate::functions::files_access::{attachment_name, authorize};
 use crate::functions::js::js_trim;
 use crate::{App, Identity};
@@ -127,6 +128,7 @@ pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
 struct Total {
     bytes: u64,
     read_at: u64,
+    generation: u64,
 }
 
 fn now_ms() -> u64 {
@@ -221,7 +223,16 @@ pub fn upload_url(app: &App, grant: &UploadGrant) -> String {
     .map(|(k, v)| format!("{k}={}", encode_component(v, true)))
     .collect::<Vec<_>>()
     .join("&");
-    format!("http://127.0.0.1:{}/api/storage/upload?{query}", app.port.get().copied().unwrap_or(0))
+    format!("{}/api/storage/upload?{query}", public_origin(app))
+}
+
+// TS: hub/server/files.ts:28 publicOrigin. The native storage routes are loopback only.
+pub(crate) fn file_origin(app: &App) -> url::Url {
+    url::Url::parse(&public_origin(app)).expect("the configured loopback origin has a valid port")
+}
+
+pub(crate) fn public_origin(app: &App) -> String {
+    format!("http://127.0.0.1:{}", app.port.get().copied().unwrap_or(0))
 }
 
 // TS: hub/server/files.ts:65
@@ -240,8 +251,8 @@ pub fn public_url(app: &App, path: &str, storage_id: Option<&str>, context: Opti
     let payload = Payload { v: 1, path, storage_id, exp: link_expiry(now_ms()), context: minimal_context(context) };
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("download payload is JSON"));
     format!(
-        "http://127.0.0.1:{}/api/storage/{}?storageId={}&token={payload}.{}",
-        app.port.get().copied().unwrap_or(0),
+        "{}/api/storage/{}?storageId={}&token={payload}.{}",
+        public_origin(app),
         encode_component(path, false),
         encode_component(storage_id, false),
         sign(&app.secrets.topic, "download", &payload)
@@ -253,9 +264,21 @@ pub fn storage_generate_upload_url() -> Result<String> {
     bail!("Upload links need an owner, a target and a workspace")
 }
 
-// TS: hub/server/engine/runtime.ts:1533
+pub(crate) fn ambiguous_claims(row: &Doc) -> bool {
+    row.get("ambiguousClaims").and_then(Value::as_bool) == Some(true)
+}
+
+// TS: hub/server/engine/runtime.ts:1637 blockAmbiguousFile.
+pub(crate) fn block_ambiguous_file(w: &Write, storage_id: &str) -> Result<()> {
+    if w.get(Table::Storage, storage_id)?.is_some_and(|row| !ambiguous_claims(&row)) {
+        w.patch(Table::Storage, storage_id, Doc::from_iter([("ambiguousClaims".into(), Value::Bool(true))]))?;
+    }
+    Ok(())
+}
+
+// TS: hub/server/engine/runtime.ts:1508
 pub fn get_url(app: &App, r: &Read, storage_id: &str, context: Option<&StorageContext>) -> Result<Option<String>> {
-    let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
+    let Some(row) = r.get(Table::Storage, storage_id)?.filter(|row| !ambiguous_claims(row)) else { return Ok(None) };
     Ok(Some(public_url(app, row.get("path").and_then(Value::as_str).unwrap_or("undefined"), Some(storage_id), context)))
 }
 
@@ -369,7 +392,9 @@ pub(crate) fn copy_stored_files(
 ) -> Result<Vec<String>> {
     let mut sources = Vec::new();
     for id in storage_ids {
-        let Some(row) = w.get(Table::Storage, id)? else { bail!("No such template attachment") };
+        let Some(row) = w.get(Table::Storage, id)?.filter(|row| !ambiguous_claims(row)) else {
+            bail!("No such template attachment")
+        };
         sources.push(row);
     }
     let key = |row: &krnl_store::Doc| {
@@ -428,6 +453,12 @@ pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<S
     Ok(rows)
 }
 
+// TS: hub/server/engine/runtime.ts:1630 moveStoredFileWorkspace
+pub(crate) fn move_stored_file_workspace(w: &Write, storage_id: &str, workspace_id: &str) -> Result<()> {
+    w.patch(Table::Storage, storage_id, fields(json!({ "workspaceId": workspace_id, "owner": null, "grant": null })))?;
+    Ok(())
+}
+
 // TS: hub/server/blobs.ts:223
 pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> Result<()> {
     // A write that does not commit stored nothing, so the total forgets it and the next upload reads
@@ -441,18 +472,22 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
     };
     let mut total = app.stored_total.0.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
+    let generation = w.conn().query_row("select generation from storageCeilingGeneration", [], |r| r.get(0))?;
+    let read_here = total
+        .as_ref()
+        .is_none_or(|t| t.generation != generation || now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
     if read_here {
         // Kept files already count through importedFiles. A synced _storage row can overlap
         // before move-in, and it can arrive one field at a time.
         let stored = w.conn().query_row(
             "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage s
                      where not exists (select 1 from importedFiles f where f.id = s.id))
-             + (select coalesce(sum(size), 0) from importedFiles)",
-            [],
+             + (select coalesce(sum(size), 0) from importedFiles)
+             + (select coalesce(sum(size), 0) from fileUploads where storage_id is null and expires_at > ?1)",
+            [now],
             |r| r.get(0),
         )?;
-        *total = Some(Total { bytes: stored, read_at: now_ms() });
+        *total = Some(Total { bytes: stored, read_at: now_ms(), generation });
         forget();
     }
     let total = total.as_mut().expect("stored total was read");
@@ -1566,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
+    fn storage_ceiling_refreshes_after_deletion_and_forgets_a_rolled_back_reservation() {
         let test = app("total-ttl");
         let app = &test.app;
         let id = app
@@ -1589,9 +1624,11 @@ mod tests {
             })
             .unwrap();
         app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap();
-        app.store.write(|w| delete(w, &id)).unwrap();
         let error = app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap_err();
         assert_eq!(error.to_string(), STORAGE_FULL);
+        app.store.write(|w| delete(w, &id)).unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 0, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 0);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = now_ms() - STORED_TOTAL_TTL_MS;
         let rolled_back: Result<()> = app.store.write(|w| {
             reserve_ceiling(w, app, 3, 3)?;
@@ -1603,6 +1640,23 @@ mod tests {
         assert!(app.stored_total.0.lock().unwrap().is_none());
         app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
         assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    // TS: hub/server/files.test.ts, committed file deletion and upload expiry.
+    #[test]
+    fn storage_ceiling_refreshes_after_pending_upload_cleanup() {
+        let test = app("total-pending-expiry");
+        let app = &test.app;
+        app.store.write(|w| pending(w, "upload", "workspace", 3, now_ms() + UPLOAD_TTL_MS)).unwrap();
+        let error = app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+        app.store
+            .write(|w| {
+                w.conn().execute("update fileUploads set expires_at = 0 where id = 'upload'", [])?;
+                crate::attachments::cleanup_expired_uploads(w)
+            })
+            .unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
     }
 
     #[test]
@@ -1717,10 +1771,9 @@ mod tests {
             .unwrap();
     }
 
-    // TS: hub/server/blobs.ts:223-234,252-266. The ceiling's total is the stored files' sizes only,
-    // read again once it is 30 seconds old; sessions still open are not part of it. Files the importer
-    // kept aside count once each, toward their workspace's quota and the ceiling, as their `_storage`
-    // rows do on today's backend.
+    // TS: hub/server/blobs.ts:223-232,252-265. The ceiling counts stored files and pending uploads.
+    // Files the importer kept aside count once each, toward their workspace's quota and the ceiling,
+    // as their `_storage` rows do on today's backend.
     #[test]
     fn storage_the_ceiling_reads_stored_and_kept_imported_files_and_the_quota_counts_kept_files_once() {
         let test = app("imported");
@@ -1746,11 +1799,11 @@ mod tests {
             })
             .unwrap();
         app.store.write(|w| reserve_storage(w, app, "other", 0, "", limits)).unwrap();
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 6);
-        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 26);
+        app.store.write(|w| reserve_ceiling(w, app, 74, 100)).unwrap();
         assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 100)).unwrap_err().to_string(), STORAGE_FULL);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = 0;
-        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 74, 100)).unwrap();
     }
 
     // TS: hub/server/blobs.ts:223,252. Desktop sync can temporarily store metadata beside a kept file.

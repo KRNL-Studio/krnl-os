@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use krnl_core::{AppError, AppResult};
-use krnl_store::Write;
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Read, Write};
 use serde_json::{json, Value};
 
 use super::agent_api::args::string_to_number;
@@ -20,7 +20,8 @@ use super::github::{project_args, save_installation, Installed};
 use super::github_actions::NOT_SET_UP;
 use super::github_ingest::ingest;
 use super::github_lib::{
-    digest, gh, github_config, read_state, sign_state, user_token, verify_signature, GitHubConfig, Init, State as Sent,
+    digest, gh, hosted_config, read_state, setup_cookie_value, sign_state, user_token, verify_setup_cookie,
+    verify_signature, GitHubConfig, Init, State as Sent,
 };
 use super::github_management::managed;
 use super::js::{js_number_text, js_slice};
@@ -36,6 +37,7 @@ pub const FUNCTIONS: Functions = &[("github:connectUrl", Run::Mutation(connect_u
 
 /// How long the link to install the App is good for. TS: github.ts:36 STATE_TTL
 const STATE_TTL: f64 = 60.0 * 60_000.0;
+const SETUP_COOKIE: &str = "krnl_github_setup";
 /// TS: http.ts:219
 pub(crate) const SETUP_PATH: &str = "/api/github/setup";
 /// TS: http.ts:260
@@ -52,7 +54,7 @@ const WEBHOOK_MAX_BYTES: usize = 4_500_000;
 fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let project_id = project_args(a)?;
     let (project, me) = managed(ctx, w, &project_id, None)?;
-    let Some(c) = github_config(&ctx.app.outbound) else {
+    let Some(c) = hosted_config(ctx.app) else {
         return Err(AppError::app("bad_request", NOT_SET_UP));
     };
     let state = sign_state(
@@ -62,6 +64,7 @@ fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             m: str_of(&me, "_id").to_owned(),
             p: project_id,
             exp: now_ms() + STATE_TTL,
+            nonce: Some(crate::storage::new_path()),
         },
     );
     Ok(json!(format!(
@@ -69,6 +72,36 @@ fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         encode_component(&c.slug, false),
         encode_component(&state, false)
     )))
+}
+
+// TS: hub/convex/lib/github.ts:93 (githubSetupCookie). The core's origin is HTTP loopback.
+pub(crate) fn setup_cookie(app: &App, url: &str) -> Option<HeaderValue> {
+    let c = hosted_config(app)?;
+    let url = url::Url::parse(url).ok()?;
+    let (_, raw) = url.query_pairs().find(|(key, _)| key == "state")?;
+    let state = read_state(&c.webhook_secret, Some(&raw), now_ms())?;
+    state.nonce.as_ref()?;
+    let session = app.store.read(|r| setup_session(app, r, &state)).ok()??;
+    let proof = setup_cookie_value(&c.webhook_secret, &raw, &session);
+    format!("{SETUP_COOKIE}={proof}; Path={SETUP_PATH}; Max-Age=3600; HttpOnly; SameSite=Lax").parse().ok()
+}
+
+// The local sign-in replaces WorkOS's session. The binding row changes on sign-in replacement,
+// and the launch token changes whenever the App restarts.
+fn setup_session(app: &App, r: &Read, state: &Sent) -> anyhow::Result<Option<String>> {
+    let Some(binding) = r.first(Table::DeviceSignIns, &[("tokenIdentifier", json!(app.identity.token_identifier))])?
+    else {
+        return Ok(None);
+    };
+    let Some(member) = r.get(Table::Members, &state.m)? else { return Ok(None) };
+    if member.get("removed") == Some(&Value::Bool(true))
+        || member.get("workspaceId").and_then(Value::as_str) != Some(&state.w)
+        || binding.get("userId").is_none()
+        || member.get("userId") != binding.get("userId")
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!("{}:{}", app.token, str_of(&binding, "_id"))))
 }
 
 /// The routes. Today's server drops every trailing slash before it routes (hub/server/handler.ts:247), and answers
@@ -129,29 +162,47 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 // TS: http.ts:215-256
 async fn setup(app: Arc<App>, req: Request) -> Response {
     let query = req.uri().query().unwrap_or_default().to_owned();
+    let cookie = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == SETUP_COOKIE).then_some(value))
+        .unwrap_or_default()
+        .to_owned();
     // Asking GitHub blocks, as every outbound call here does.
-    match tokio::task::spawn_blocking(move || setup_answer(&app, &query)).await {
+    match tokio::task::spawn_blocking(move || setup_answer(&app, &query, &cookie)).await {
         Ok(res) => res,
         Err(e) => server_error(e),
     }
 }
 
-fn setup_answer(app: &App, query: &str) -> Response {
+fn setup_answer(app: &App, query: &str, cookie: &str) -> Response {
     // `url.searchParams.get(name)`: the first, decoded.
     let param = |name: &str| {
         url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
     };
-    let c = github_config(&app.outbound);
-    let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, param("state").as_deref(), now_ms()));
+    let c = hosted_config(app);
+    let raw = param("state");
+    let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, raw.as_deref(), now_ms()));
     // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
-    let (Some(c), Some(state)) = (c, state) else { return redirect("/") };
+    let (Some(c), Some(state), Some(raw)) = (c, state, raw) else { return redirect("/") };
+    let session = app.store.read(|r| setup_session(app, r, &state)).ok().flatten();
+    let Some(session) = session
+        .filter(|session| state.nonce.is_some() && verify_setup_cookie(&c.webhook_secret, &raw, session, cookie))
+    else {
+        return redirect("/");
+    };
     let back = |outcome: &str| redirect(&format!("/w/{}/p/{}/changelog?github={outcome}", state.w, state.p));
     // `Number(url.searchParams.get('installation_id'))`: Number(null) is 0.
     let installation_id = param("installation_id").map_or(0.0, |s| string_to_number(&s));
     let code = param("code").filter(|c| !c.is_empty());
     let safe = installation_id.fract() == 0.0 && installation_id.abs() <= 9_007_199_254_740_991.0;
     let Some(code) = code.filter(|_| safe && installation_id > 0.0) else { return back("failed") };
-    match connect(app, &c, &state, installation_id, &code) {
+    match connect(app, &c, &state, &session, installation_id, &code) {
+        Ok("signed-out") => redirect("/"),
         Ok(outcome) => back(outcome),
         Err(e) => {
             tracing::error!("GitHub setup: {e}");
@@ -163,7 +214,14 @@ fn setup_answer(app: &App, query: &str) -> Response {
 
 /// The `try` of the setup page: whether GitHub lists the installation as the person's, and saving it if so.
 // TS: http.ts:231-251
-fn connect(app: &App, c: &GitHubConfig, state: &Sent, installation_id: f64, code: &str) -> AppResult<&'static str> {
+fn connect(
+    app: &App,
+    c: &GitHubConfig,
+    state: &Sent,
+    session: &str,
+    installation_id: f64,
+    code: &str,
+) -> AppResult<&'static str> {
     // Reading a field of what GitHub answered throws a TypeError where that is not an object, and a value of the
     // wrong type fails saveInstallation's validator. Neither is a ConvexError, so the page says it failed.
     let thrown = |what: &str| AppError::Internal(anyhow::anyhow!("GitHub's list of installations has no {what}"));
@@ -205,18 +263,29 @@ fn connect(app: &App, c: &GitHubConfig, state: &Sent, installation_id: f64, code
         account: &account,
         account_type: &account_type,
     };
-    let ((), writes) = app
+    let (saved, writes) = app
         .store
-        .write_tracked(|w| save_installation(w, &installed).map_err(anyhow::Error::from))
+        .write_tracked(|w| {
+            if setup_session(app, w, state)?.as_deref() != Some(session) {
+                return Ok(false);
+            }
+            save_installation(w, &installed)?;
+            Ok(true)
+        })
         .map_err(crate::rpc::app_error)?;
-    crate::scheduler::announce(app, &writes);
-    Ok("connected")
+    if saved {
+        crate::scheduler::announce(app, &writes);
+        Ok("connected")
+    } else {
+        Ok("signed-out")
+    }
 }
 
 /// GitHub webhooks for the App. The bounded request text is read to verify the signature before parsing JSON.
 // TS: http.ts:258-281
 async fn webhook(app: Arc<App>, req: Request) -> Response {
-    let Some(secret) = app.outbound.env("GITHUB_WEBHOOK_SECRET").filter(|s| !s.is_empty()) else {
+    let secret = if app.github_desktop { None } else { app.outbound.env("GITHUB_WEBHOOK_SECRET") };
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return reply(503, &json!({ "error": { "code": "not_configured", "message": "GitHub is not set up" } }));
     };
     let headers = req.headers().clone();

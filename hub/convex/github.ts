@@ -176,7 +176,7 @@ export const connectUrl = mutation({
       w: project.workspaceId,
       m: me._id,
       p: projectId,
-      exp: Date.now() + STATE_TTL,
+      exp: Date.now() + STATE_TTL, nonce: crypto.randomUUID(),
     });
     return `https://github.com/apps/${encodeURIComponent(c.slug)}/installations/new?state=${encodeURIComponent(state)}`;
   },

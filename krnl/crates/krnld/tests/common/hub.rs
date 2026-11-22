@@ -33,6 +33,10 @@ impl FakeHub {
                 let (seen, answer) = (seen.clone(), answer.clone());
                 tokio::spawn(async move {
                     let Some((head, body)) = read_request(&mut conn).await else { return };
+                    if head.starts_with("GET /api/config HTTP/1.1\r\n") {
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                        return;
+                    }
                     assert!(head.starts_with("POST /api/agent HTTP/1.1\r\n"), "{head}");
                     let auth = header(&head, "authorization").unwrap_or_default();
                     let body: Value = serde_json::from_slice(&body).unwrap();

@@ -7,6 +7,7 @@ import type { Id } from './_generated/dataModel';
 import { recordUpload } from '../server/engine/runtime';
 import { validateCell, validateProperties } from './lib/databaseValues';
 import { propertyTypes, automatic, type Property, type ViewResult } from '../shared/databases';
+import { pasteRange } from '../src/databases/clipboard';
 
 const properties: Property[] = [
   { id: 'title', name: 'Name', type: 'title' },
@@ -388,6 +389,22 @@ test('row attachment pages are lazy, idempotent, scoped, and follow row archival
     edits: [{ rowId: ids[0], values: {}, archived: true }],
   });
   await expect(owner.query(api.prosemirror.getSnapshot, { id: a })).rejects.toThrow('row page');
+});
+
+test('pasted fractional dates use PostgreSQL’s rounded millisecond in a view', async () => {
+  const { owner, databaseId } = await fixture();
+  const date: Property = { id: 'date', name: 'Date', type: 'date' };
+  await owner.mutation(api.databases.properties, { databaseId, properties: [...properties, date] });
+  const text = '2026-11-21T10:00:00.0009999Z';
+  const [pasted] = pasteRange(text, [date], 0);
+  expect(pasted).toEqual({ date: { start: text } });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Pasted', ...pasted }] });
+  for (const [millisecond, hits] of [['000', []], ['001', ids]] as const) {
+    const view = await owner.query(api.databases.view, { databaseId, request: { filters: { op: 'and', filters: [
+      { propertyId: 'date', op: 'equals', value: { start: `2026-11-21T10:00:00.${millisecond}Z` } },
+    ] } } });
+    expect(view.rows.map((r) => r._id)).toEqual(hits);
+  }
 });
 
 test('calendar paging includes date ranges that overlap the viewport and rejects unsafe property paths', async () => {

@@ -15,6 +15,8 @@ pub mod native_auth;
 pub mod outbound;
 mod pair;
 pub mod presence;
+#[cfg(unix)]
+pub mod public_ingress;
 pub mod realtime;
 pub mod rpc;
 mod rpc_limit;
@@ -112,6 +114,8 @@ pub struct App {
     pub identity: Identity,
     /// The built UI (hub/dist-desktop), if this core serves it.
     pub ui: Option<PathBuf>,
+    #[cfg(unix)]
+    pub(crate) public_forms: std::sync::Mutex<Option<std::sync::Weak<public_ingress::Profile>>>,
     /// The port, once bound: requests for any other host are refused.
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
@@ -126,6 +130,8 @@ pub struct App {
     pub(crate) stored_total: storage::StoredTotal,
     /// Fresh OS authentication belongs only to this running native profile.
     native_auth: native_auth::NativeAuth,
+    github_desktop: bool,
+    github_device: Option<functions::github_device::Device>,
     /// The network and the configuration other services need (`outbound`): a route table in tests.
     pub outbound: outbound::Outbound,
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given
@@ -150,6 +156,8 @@ impl App {
             token: hex::encode(token),
             identity,
             ui,
+            #[cfg(unix)]
+            public_forms: Default::default(),
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             errors: Default::default(),
@@ -157,6 +165,8 @@ impl App {
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
+            github_desktop: false,
+            github_device: None,
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
@@ -176,6 +186,18 @@ impl App {
     /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
     pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
+    }
+
+    /// Enable native GitHub sign-in for this locked local profile. Only the desktop shell calls this.
+    pub fn install_github_device(
+        &mut self,
+        public_client_id: Option<&str>,
+        entry: krnl_keys::GitHubEntry,
+        open_browser: fn(&'static str) -> bool,
+    ) {
+        self.github_desktop = true;
+        self.github_device =
+            public_client_id.and_then(|id| functions::github_device::Device::new(id, entry, open_browser));
     }
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
@@ -202,6 +224,48 @@ fn json_answer(status: StatusCode, body: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+// TS: hub/server/handler.ts:225 (health). The core checks its own store.
+async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
+    let deep = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "deep")
+        .is_some_and(|(_, value)| value == "1");
+    if deep {
+        let secret = app.outbound.env("CRON_SECRET").filter(|s| !s.is_empty());
+        if secret
+            .as_deref()
+            .zip(bearer(req.headers()))
+            .is_none_or(|(want, got)| !bool::from(subtle::ConstantTimeEq::ct_eq(want.as_bytes(), got.as_bytes())))
+        {
+            return json_answer(StatusCode::FORBIDDEN, json!({"error":"forbidden"}));
+        }
+    }
+    let commit = app
+        .outbound
+        .env("VERCEL_GIT_COMMIT_SHA")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .or_else(|| option_env!("KRNL_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+    let started = std::time::Instant::now();
+    let check = tokio::task::spawn_blocking(move || {
+        app.store.read(|r| Ok(r.conn().query_row("select 1", [], |row| row.get::<_, i64>(0))?))
+    });
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(3), check).await, Ok(Ok(Ok(1)))) {
+        tracing::error!("[health] database check failed");
+        return json_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"database":"unreachable","commit":commit}),
+        );
+    }
+    let mut value = json!({"ok":true,"database":"ok","ms":started.elapsed().as_millis(),"commit":commit});
+    if deep {
+        value["config"] = json!([]);
+    }
+    if SERVES_TEST_PEOPLE {
+        value["people"] = json!(true);
+    }
+    json_answer(StatusCode::OK, value)
+}
+
 /// A request naming a person this build cannot answer as.
 fn no_such_person() -> Response {
     let why = if SERVES_TEST_PEOPLE { "x-krnl-person takes 1 to 20 lower-case letters" } else { ONE_PERSON };
@@ -216,7 +280,7 @@ async fn rpc(
     body: axum::body::Bytes,
 ) -> Response {
     // Refused before anything runs, so the client knows no write in the batch happened. A signed-in
-    // caller is counted by their account, anyone else by network address. TS: hub/server/handler.ts:383-387
+    // caller is counted by their account, anyone else by network address. TS: hub/server/handler.ts:383-388
     let limited = |who: Option<&str>, body: &Value| {
         let calls = rpc::calls_of(body).len().max(1);
         let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
@@ -230,7 +294,7 @@ async fn rpc(
     if !authorized(&app, &headers) {
         // With no sign-in at all, the agent kit's live queries may still run: they sign in with the
         // device key in their arguments (rpc.rs handle_keyed). A sign-in that is wrong is refused
-        // whole, as today's backend refuses one it cannot verify. TS: hub/server/handler.ts:374-405
+        // whole, as today's backend refuses one it cannot verify. TS: hub/server/handler.ts:374-407
         if functions::bearer_token(&headers).is_none() {
             let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
             if rpc::asks_agent_live(&body) {
@@ -259,6 +323,14 @@ async fn rpc(
     if let Some(refused) = limited(Some(&caller.token_identifier), &body) {
         return refused;
     }
+    let setup_calls: Vec<_> = body["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .enumerate()
+        .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
+        .collect();
     // Its own task, so a window that closes mid-write still has the write announced to the others.
     let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
         Ok(a) => a,
@@ -274,13 +346,22 @@ async fn rpc(
     if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!(target: "krnl::timing", "first answer at {} ms", app.started.elapsed().as_millis());
     }
-    json_answer(StatusCode::OK, answer)
+    let setup = setup_calls.into_iter().rev().find_map(|i| {
+        let result = &answer["results"][i];
+        (result["status"] == "success").then(|| result["value"].as_str()).flatten()
+    });
+    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url));
+    let mut response = json_answer(StatusCode::OK, answer);
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// A pass to listen on the realtime socket: for the person this app is for, or for an agent key (the
 /// agent kit's device key, or a workspace API key), when it is sent in place of the launch token. It
 /// names the workspaces the caller is a current member of, or the key's one workspace and no user.
-/// TS: hub/server/handler.ts:438-451
+/// TS: hub/server/handler.ts:449-462
 async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     enum Who {
         Person(Identity),
@@ -381,7 +462,7 @@ fn security_headers(port: u16) -> Vec<(header::HeaderName, String)> {
     headers
 }
 
-/// An /api path no route answers. TS: hub/server/handler.ts:482, with its `json` (:78-79).
+/// An /api path no route answers. TS: hub/server/handler.ts:492, with its `json` (:78-79).
 pub(crate) fn no_route() -> Response {
     (
         StatusCode::NOT_FOUND,
@@ -408,14 +489,32 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+// TS: hub/server/handler.ts:256 missing-asset
+fn missing_asset(method: &Method) -> Response {
+    let body = if *method == Method::HEAD { "" } else { "Not found" };
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        body,
+    )
+        .into_response()
+}
+
+fn is_versioned_asset(path: &str) -> bool {
+    path.starts_with("/assets/") || path.starts_with("/devmode/v/")
+}
+
 /// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
 /// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     if req.extensions().get::<FromNormalizedApiPath>().is_some() {
         return no_route();
     }
-    let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
     let path = req.uri().path();
+    let pinned = is_versioned_asset(path);
+    let Some(root) = &app.ui else {
+        return if pinned { missing_asset(req.method()) } else { (StatusCode::NOT_FOUND, "Not found").into_response() };
+    };
     if path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
     }
@@ -428,15 +527,16 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     // TS: hub/vercel.json:25-26,54 and hub/server/vite.ts:72-83. Built assets and the released dev mode
     // overlays never change, so they are cached for a year, and one that is missing is a 404: the app
     // shell in its place would be cached as the script.
-    let pinned = rel.starts_with("assets/") || rel.starts_with("devmode/v/");
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
         (file, pinned)
     } else if pinned {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
+        return missing_asset(req.method());
     } else {
         (root.join("index.html"), false)
     };
-    let Ok(bytes) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return if pinned { missing_asset(req.method()) } else { StatusCode::NOT_FOUND.into_response() };
+    };
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
@@ -489,16 +589,20 @@ fn request_id_of(headers: &HeaderMap) -> String {
     good("x-request-id").or_else(|| good("x-vercel-id")).unwrap_or_else(storage::new_path)
 }
 
-// TS: hub/server/handler.ts:200-210. Every answer the handler gives names its request. The handler
-// is sent `/api/*` and `/.well-known/*` (hub/vercel.json, hub/server/vite.ts:24), so only those do.
-async fn request_id(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
-        return next.run(req).await;
-    }
-    let id = request_id_of(req.headers());
+fn api_path(path: &str) -> bool {
+    path.starts_with("/api/") || path.starts_with("/.well-known/")
+}
+
+// TS: hub/server/handler.ts:200-210. Include refusals before the request reaches its effective route.
+async fn request_id(mut req: Request, next: Next) -> Response {
+    let path = EffectivePath::of(req.uri());
+    let api = [req.uri().path(), path.route.as_str(), path.url.path()].into_iter().any(api_path);
+    let versioned = is_versioned_asset(req.uri().path());
+    let id = (api || versioned).then(|| request_id_of(req.headers()));
+    req.extensions_mut().insert(path);
     let mut res = next.run(req).await;
-    if let Ok(id) = HeaderValue::from_str(&id) {
+    let names_request = api || res.status() == StatusCode::NOT_FOUND;
+    if let Some(id) = id.filter(|_| names_request).and_then(|id| HeaderValue::from_str(&id).ok()) {
         res.headers_mut().insert(header::HeaderName::from_static("x-request-id"), id);
     }
     res
@@ -508,49 +612,61 @@ fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
 }
 
-fn is_pair_path(path: &str) -> bool {
-    path.trim_end_matches('/') == "/api/pair"
+fn needs_normalized_path(path: &str) -> bool {
+    is_mcp_path(path) || matches!(path.trim_end_matches('/'), "/api/pair" | "/api/health")
 }
 
-// TS: hub/server/handler.ts:244-250,307. The parsed pathname or the rewrite selects the route.
+// TS: hub/server/handler.ts:244-250,307. The rewrite selects the route; URL.pathname is
+// normalized separately for handlers that inspect the request URI.
+#[derive(Clone)]
+struct EffectivePath {
+    url: url::Url,
+    route: String,
+}
+
+impl EffectivePath {
+    fn of(uri: &Uri) -> Self {
+        let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
+        url.set_path(uri.path());
+        let rewritten = uri.query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "__path")
+                .filter(|(_, path)| !path.is_empty())
+                .map(|(_, path)| {
+                    let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
+                    format!("{prefix}{path}")
+                })
+        });
+        let route = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/').to_owned();
+        Self { url, route }
+    }
+}
+
+// TS: hub/server/handler.ts:245-251,308. The parsed pathname or the rewrite selects the route.
 // Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
 async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let EffectivePath { mut url, route } =
+        req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
     let raw = req.uri().path();
-    let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
-    url.set_path(raw);
-    let rewritten = req.uri().query().and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "__path")
-            .filter(|(_, path)| !path.is_empty())
-            .map(|(_, path)| {
-                let prefix = if path.starts_with(".well-known/") { "/" } else { "/api/" };
-                format!("{prefix}{path}")
-            })
-    });
-    let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
+    let path = route.as_str();
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
-    if req.method() == Method::HEAD {
-        if path == "/api/missing-asset" {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
-            )
-                .into_response();
-        }
-        if [path, raw]
+    if path == "/api/missing-asset" {
+        return missing_asset(req.method());
+    }
+    if req.method() == Method::HEAD
+        && [path, raw]
             .iter()
             .any(|p| is_mcp_path(p) || p.starts_with("/api/") || p.starts_with("/.well-known/devmode-jwks.json"))
-        {
-            return (
-                StatusCode::METHOD_NOT_ALLOWED,
-                [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
-            )
-                .into_response();
-        }
+    {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
     }
     let mcp = is_mcp_path(path);
-    if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
+    if ![path, raw, url.path()].into_iter().any(needs_normalized_path) {
         return next.run(req).await;
     }
 
@@ -574,17 +690,17 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let routes = Router::new()
+    let mut routes = Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route(native_auth::PATH, post(native_auth::reauthenticate))
         .route("/api/config", any(config))
         .route("/api/client-error", post(functions::client_errors::handle))
-        // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
+        // TS: hub/server/handler.ts:420-421. A GET of the upload path is a download like any other.
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
-        .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
+        .route("/api/health", axum::routing::any(health))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -596,10 +712,12 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
-        .fallback(static_ui)
-        .with_state(app.clone());
+        .fallback(static_ui);
+    if app.github_desktop {
+        routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
+    }
     Router::new()
-        .fallback_service(routes)
+        .fallback_service(routes.with_state(app.clone()))
         .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
         .layer(middleware::from_fn_with_state(app, local_only))
         .layer(middleware::from_fn(request_id))
@@ -789,9 +907,129 @@ mod tests {
         // A refusal names its request too, and so does a path under /.well-known.
         assert!(request_id_in(&head_of(&app, "/api/no-such-route", "").await).is_some());
         assert!(request_id_in(&head_of(&app, "/.well-known/oauth-authorization-server", "").await).is_some());
-        // The UI's own files are not the handler's, so they carry none.
+        // The app shell has no request id. Missing assets get one through the handler.
         assert_eq!(request_id_in(&head_of(&app, "/", "").await), None);
-        assert_eq!(request_id_in(&head_of(&app, "/assets/missing.js", "").await), None);
+        assert!(request_id_in(&head_of(&app, "/assets/missing.js", "").await).is_some());
+    }
+
+    // TS: hub/server/vite.ts:72-83. Versioned overlays have the same file policy as assets.
+    #[tokio::test]
+    async fn a_missing_devmode_overlay_returns_a_plain_uncached_404() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let mut with_ui = app("routes-overlay");
+        let ui = std::env::temp_dir().join(format!("krnl-caller-{}-routes-overlay", std::process::id()));
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        with_ui.ui = Some(ui);
+        for app in [with_ui, app("routes-overlay-headless")] {
+            let router = router(Arc::new(app));
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri("/devmode/v/never-built/overlay.js")
+                    .header("host", "127.0.0.1:0")
+                    .header("x-request-id", "overlay-missing-1")
+                    .body(Body::empty())
+                    .unwrap();
+                let res = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::NOT_FOUND);
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(res.headers()["x-request-id"], "overlay-missing-1");
+                let expected = if method == Method::HEAD { "" } else { "Not found" };
+                assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), expected);
+            }
+        }
+    }
+
+    // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
+    #[tokio::test]
+    async fn health_reports_store_reachability_and_requires_the_cron_secret_for_deep_checks() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let app = Arc::new(app("routes-health"));
+        app.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("VERCEL_GIT_COMMIT_SHA", "test-commit")]);
+        let router = router(app);
+        let ask = |query: &str, auth: &str| {
+            let request = Request::builder()
+                .uri(format!("/api/health{query}"))
+                .header("host", "127.0.0.1:0")
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let res = router.oneshot(request).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let (status, value) = ask("", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["database"], "ok");
+        assert!(value["ms"].is_u64());
+        assert_eq!(value["commit"], "test-commit");
+        assert_eq!(ask("/", "").await.0, StatusCode::OK);
+        assert_eq!(ask("?deep=1", "").await, (StatusCode::FORBIDDEN, json!({"error":"forbidden"})));
+        assert_eq!(ask("?deep=1", "Bearer test-cron").await.1["config"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn rewritten_routes_and_early_responses_name_the_request() {
+        use tower::ServiceExt;
+        let app = Arc::new(app("rewritten-request-id"));
+        let routes = router(app);
+        for (method, target, host, status) in [
+            (Method::POST, "/rewritten?__path=mcp%2Ftoken", "localhost:0", None),
+            (Method::HEAD, "/rewritten?__path=mcp%2Ftoken", "localhost:0", Some(405)),
+            (Method::HEAD, "/rewritten?__path=missing-asset", "localhost:0", Some(404)),
+            (Method::GET, "/rewritten?__path=pair", "foreign.test", Some(403)),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(target)
+                .header(header::HOST, host)
+                .header("x-request-id", "effective-route-test")
+                .body(Body::empty())
+                .unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            if let Some(status) = status {
+                assert_eq!(res.status(), status, "{target}");
+            }
+            assert_eq!(res.headers()["x-request-id"], "effective-route-test");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_deep_health_is_forbidden() {
+        use tower::ServiceExt;
+        let routes = router(Arc::new(app("deep-health")));
+        for path in ["/api/health?deep=1", "/rewritten?__path=health&deep=1"] {
+            let req = Request::builder().uri(path).header(header::HOST, "localhost:0").body(Body::empty()).unwrap();
+            let res = routes.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({ "error": "forbidden" }));
+        }
+    }
+
+    // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
+    #[tokio::test]
+    async fn a_missing_overlay_version_does_not_serve_the_app_shell() {
+        let ui = std::env::temp_dir().join(format!("krnl-overlay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        let mut app = app("missing-overlay");
+        app.ui = Some(ui.clone());
+        let req = Request::builder().uri("/devmode/v/missing/overlay.js").body(Body::empty()).unwrap();
+        let response = static_ui(State(Arc::new(app)), req).await;
+        std::fs::remove_dir_all(ui).unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"Not found");
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.

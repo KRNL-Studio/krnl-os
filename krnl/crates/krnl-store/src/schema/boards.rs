@@ -29,11 +29,17 @@ const TABLES: &str = concat!(
     "create index boardMedia_by_storageId on boardMedia (ix_storageId_t, ix_storageId_v, created, id);\n",
 );
 
+const ACTIVE: &str = "create index boards_by_workspaceId_and_archived on boards (ix_workspaceId_t, ix_workspaceId_v, ix_archived_t, ix_archived_v, created, id);";
+
 pub(super) static SCHEMA: Schema = Schema {
-    migrations: &[Migration { name: "boards/001-tables", sql: TABLES }],
+    migrations: &[
+        Migration { name: "boards/001-tables", sql: TABLES },
+        Migration { name: "boards/002-active", sql: ACTIVE },
+    ],
     indexes: &[
         Index::new(Table::Notifications, "by_boardId", &["boardId"]),
         Index::new(Table::Boards, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::Boards, "by_workspaceId_and_archived", &["workspaceId", "archived"]),
         Index::new(Table::Boards, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
         Index::new(
             Table::Boards,

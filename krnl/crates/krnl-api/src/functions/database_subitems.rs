@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, required};
 use super::database_computed::{properties, refresh_computed};
 use super::database_relations::random_uuid;
-use super::database_runtime::database_descendants;
+use super::database_runtime::{database_descendants, move_kept_descendants};
 use super::database_shared::{field, js_string};
 use super::databases::{add_for, database_for, update_for, AddRows, RowEdit};
 use super::js::{js_number, truthy};
@@ -92,6 +92,7 @@ pub(crate) fn set_parent_for(
     if ancestors.contains(&json!(row_id)) {
         return Err(fail("bad_request", "A row cannot be its own ancestor"));
     }
+    move_kept_descendants(w, &database, &row)?;
     let descendants = database_descendants(w, database_id, row_id)?;
     let previous = ids(row.get("ancestors")).len();
     let deep = |r: &Value| ancestors.len() + ids(r.get("ancestors")).len() >= 5 + previous;
@@ -179,6 +180,9 @@ pub(crate) fn hierarchy_update(
 ) -> AppResult<()> {
     let database_id = js_string(Some(field(database, "_id")));
     let row_id = js_string(Some(field(row, "_id")));
+    if order.is_some() || (archived == Some(true) && !truthy(row.get("archived"))) {
+        move_kept_descendants(w, database, row)?;
+    }
     let path_of = |r: &Value| match r.get("hierarchyOrder").filter(|v| !v.is_null()) {
         Some(path) => ids(Some(path)),
         None => vec![r.get("order").cloned().unwrap_or(Value::Null)],

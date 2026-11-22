@@ -20,7 +20,7 @@
 
 use krnl_core::sync_types::ImportOrigin;
 use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
-use krnl_store::rusqlite::{params, ToSql};
+use krnl_store::rusqlite::{params, OptionalExtension, ToSql};
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
@@ -62,13 +62,25 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
     }
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    if let Some(id) = move_batch(w, after)? {
+        crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
+    }
+    Ok(Value::Null)
+}
+
+fn move_batch(w: &Write, after: &str) -> AppResult<Option<String>> {
     let databases = kept(
         w,
-        "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id",
-        params![Table::Databases.name(), after],
+        "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id limit ?3",
+        params![Table::Databases.name(), after, BATCH],
     )?;
+    let mut last = None;
     let mut looked = 0;
     for (id, created, doc) in databases {
+        if looked >= BATCH {
+            return Ok(last);
+        }
+        last = Some(id.clone());
         looked += 1;
         // One here already (moved in, or arrived by sync) is `move_one`'s to settle, wherever it is now.
         if !w.moved_in_already(&id)?
@@ -96,41 +108,38 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             )
             .map_err(anyhow::Error::from)?;
         for &(table, by) in CHILDREN {
-            let rows = kept(
-                w,
-                &format!(
-                    "select id, created, doc from importedRows where tbl = ?1
-                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2 order by id"
-                ),
-                params![table.name(), id],
-            )?;
-            for (row, created, doc) in rows {
+            let sql = format!(
+                "select id, created, doc from importedRows where tbl = ?1
+                 and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2
+                 and id > ?3 order by id limit ?4"
+            );
+            kept_pages(w, &sql, &[&table.name(), &id], |row, created, doc| {
                 looked += 1;
                 // A row of another workspace that names this database never moves into it. Every table
                 // here names its workspace but the relation edges, whose rows mirror a cell of a row that
                 // does (`mirrors_its_cell`).
-                if table.in_workspace() && !of_workspace(&doc, database.get("workspaceId")) {
+                if table.in_workspace() && !of_workspace(doc, database.get("workspaceId")) {
                     tracing::warn!(id = row, table = table.name(), "Kept row is not of its database's workspace");
-                    continue;
+                    return Ok(());
                 }
-                if table == Table::DatabaseForms && !own_actor(w, &row, &doc)? {
-                    continue;
+                if table == Table::DatabaseForms && !own_actor(w, row, doc)? {
+                    return Ok(());
                 }
-                let projected_edge = table == Table::DatabaseRelationEdges && kept_origin(w, table, &row)?.is_some();
+                let projected_edge = table == Table::DatabaseRelationEdges && kept_origin(w, table, row)?.is_some();
                 if projected_edge {
-                    continue;
+                    return Ok(());
                 }
-                if move_one(w, table, &row, created, &doc)? {
+                if move_one(w, table, row, created, doc)? {
                     w.conn()
                         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
                         .map_err(anyhow::Error::from)?;
                 }
-            }
+                Ok(())
+            })?;
         }
-        if looked >= BATCH {
-            crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
-            return Ok(Value::Null);
-        }
+    }
+    if looked >= BATCH {
+        return Ok(last);
     }
     kept_forms(w)?;
     // Every database has moved in that can, so a formula that reads another's clock finds it.
@@ -146,7 +155,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             Some(database) => {
                 if rebuild_kept_edges(w, &id, &database, &progress)? {
                     crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
-                    return Ok(Value::Null);
+                    return Ok(None);
                 }
                 if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
                     tracing::warn!(id, ?error, "Could not start a moved database's clock round");
@@ -161,7 +170,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     if more {
         crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({}))?;
     }
-    Ok(Value::Null)
+    Ok(None)
 }
 
 /// Whether a kept row has lost its workspace or project to a purge. An earlier import may have kept a row
@@ -210,48 +219,48 @@ fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
 /// One whose database is kept moves in with that database instead. A form is taken for an orphan only when
 /// its own id and its database's are ids of those tables.
 fn kept_forms(w: &Write) -> AppResult<()> {
-    let forms = kept(
+    kept_pages(
         w,
-        "select id, created, doc from importedRows where tbl = ?1 order by id",
-        params![Table::DatabaseForms.name()],
-    )?;
-    for (id, created, doc) in forms {
-        let Ok(fields) = serde_json::from_str::<Doc>(&doc) else { continue };
-        let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
-        let go = match w.get(Table::Databases, database_id)? {
-            Some(database) => {
-                same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
-                    && own_actor(w, &id, &doc)?
-                    && move_one(w, Table::DatabaseForms, &id, created, &doc)?
-            }
-            // Only a form and a database the ids say they are can be known an orphan: anything else is
-            // not this pass's to judge, and stays.
-            None if !is_id_of(&id, Table::DatabaseForms) || !is_id_of(database_id, Table::Databases) => {
-                tracing::warn!(id, "Kept form or its database has an id of another table");
-                false
-            }
-            None => {
-                let kept_database: i64 = w
-                    .conn()
-                    .query_row(
-                        "select count(*) from importedRows where id = ?1 and tbl = ?2",
-                        params![database_id, Table::Databases.name()],
-                        |row| row.get(0),
+        "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id limit ?3",
+        &[&Table::DatabaseForms.name()],
+        |id, created, doc| {
+            let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return Ok(()) };
+            let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { return Ok(()) };
+            let go = match w.get(Table::Databases, database_id)? {
+                Some(database) => {
+                    same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
+                        && own_actor(w, id, doc)?
+                        && move_one(w, Table::DatabaseForms, id, created, doc)?
+                }
+                // Only a form and a database the ids say they are can be known an orphan: anything else is
+                // not this pass's to judge, and stays.
+                None if !is_id_of(id, Table::DatabaseForms) || !is_id_of(database_id, Table::Databases) => {
+                    tracing::warn!(id, "Kept form or its database has an id of another table");
+                    false
+                }
+                None => {
+                    let kept_database: i64 = w
+                        .conn()
+                        .query_row(
+                            "select count(*) from importedRows where id = ?1 and tbl = ?2",
+                            params![database_id, Table::Databases.name()],
+                            |row| row.get(0),
+                        )
+                        .map_err(anyhow::Error::from)?;
+                    kept_database == 0
+                }
+            };
+            if go {
+                w.conn()
+                    .execute(
+                        "delete from importedRows where id = ?1 and tbl = ?2",
+                        params![id, Table::DatabaseForms.name()],
                     )
                     .map_err(anyhow::Error::from)?;
-                kept_database == 0
             }
-        };
-        if go {
-            w.conn()
-                .execute(
-                    "delete from importedRows where id = ?1 and tbl = ?2",
-                    params![id, Table::DatabaseForms.name()],
-                )
-                .map_err(anyhow::Error::from)?;
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 /// Whether a kept row's fields name this workspace. A workspace that is missing on either side is no match.
@@ -294,6 +303,29 @@ fn own_actor(w: &Write, id: &str, doc: &str) -> AppResult<bool> {
         tracing::warn!(id, "Kept form's actor is not its own");
     }
     Ok(own)
+}
+
+/// Read an ID-ordered page at a time in the same transaction, including rows left behind for retry.
+/// The cursor advances even when a row cannot move.
+fn kept_pages(
+    w: &Write,
+    sql: &str,
+    keys: &[&dyn ToSql],
+    mut visit: impl FnMut(&str, f64, &str) -> AppResult<()>,
+) -> AppResult<()> {
+    let mut after = String::new();
+    loop {
+        let mut args = keys.to_vec();
+        args.extend([&after as &dyn ToSql, &BATCH as &dyn ToSql]);
+        let page = kept(w, sql, &args)?;
+        for (id, created, doc) in &page {
+            visit(id, *created, doc)?;
+        }
+        if page.len() < BATCH {
+            return Ok(());
+        }
+        after = page.last().expect("full page").0.clone();
+    }
 }
 
 fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64, String)>> {
@@ -405,7 +437,7 @@ fn kept_origin(w: &Write, table: Table, id: &str) -> AppResult<Option<ImportOrig
 /// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
 /// already. An edge moves in only while its row's cell still names the row it points at, as an edge is
 /// kept only for a cell that does; one that does not is stale, and goes.
-fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
+pub(super) fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
     if table_number_of(id) != Some(table.number()) {
         tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
         return Ok(false);
@@ -435,9 +467,15 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         tracing::warn!(id, "Kept row names a page that is not its own");
         return Ok(false);
     }
-    if table == Table::DatabaseRelationEdges && !mirrors_its_cell(w, &fields)? {
-        tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
-        return Ok(true);
+    if table == Table::DatabaseRows && !own_parent(w, id, &fields)? {
+        return Ok(false);
+    }
+    if table == Table::DatabaseRelationEdges {
+        match mirrors_its_cell(w, &fields)? {
+            Some(true) => {}
+            Some(false) => return Ok(true),
+            None => return Ok(false),
+        }
     }
     insert_kept(w, table, id, created, fields)
 }
@@ -470,12 +508,50 @@ fn holds_its_page(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
         && page.get("workspaceId") == row.get("workspaceId"))
 }
 
-/// Whether an edge's row is here and its cell for the edge's property names the edge's target.
-fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<bool> {
+/// A parent may move in later in this batch, but it must be a row of the same database and workspace.
+fn own_parent(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
+    let Some(parent) = row.get("parentId").filter(|v| !v.is_null()) else { return Ok(true) };
+    let Some(parent) = parent.as_str().filter(|p| *p != id && is_id_of(p, Table::DatabaseRows)) else {
+        return Ok(false);
+    };
+    Ok(row_live_or_kept(w, parent, row)?.is_some_and(|p| p.get("databaseId") == row.get("databaseId")))
+}
+
+fn row_live_or_kept(w: &Write, id: &str, owner: &Doc) -> AppResult<Option<Doc>> {
+    if let Some(row) = w.get(Table::DatabaseRows, id)? {
+        return Ok(same_workspace(row.get("workspaceId"), owner.get("workspaceId")).then_some(row));
+    }
+    let Some(workspace) = owner.get("workspaceId").and_then(Value::as_str) else { return Ok(None) };
+    if w.moved_in_already(id)? {
+        return Ok(None);
+    }
+    let stored: Option<String> = w
+        .conn()
+        .query_row(
+            "select doc from importedRows where id = ?1 and tbl = 'databaseRows' and workspaceId = ?2",
+            params![id, workspace],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    Ok(stored
+        .and_then(|doc| serde_json::from_str::<Doc>(&doc).ok())
+        .filter(|row| same_workspace(row.get("workspaceId"), owner.get("workspaceId"))))
+}
+
+/// A live cell that dropped its target makes the edge stale. An unverified endpoint stays kept.
+fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<Option<bool>> {
     let text = |k: &str| edge.get(k).and_then(Value::as_str).unwrap_or_default();
-    let Some(source) = w.get(Table::DatabaseRows, text("sourceId"))? else { return Ok(false) };
+    let Some(source) = w.get(Table::DatabaseRows, text("sourceId"))? else { return Ok(None) };
+    if source.get("databaseId") != edge.get("databaseId") {
+        return Ok(None);
+    }
     let cell = source.get("values").and_then(|v| v.get(text("propertyId")));
-    Ok(cell.and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|t| t.as_str() == Some(text("targetId")))))
+    let target = text("targetId");
+    if !cell.and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|t| t.as_str() == Some(target))) {
+        return Ok(Some(false));
+    }
+    Ok(row_live_or_kept(w, target, &source)?.map(|_| true))
 }
 
 #[cfg(test)]

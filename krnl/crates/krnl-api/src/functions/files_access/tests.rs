@@ -396,7 +396,7 @@ async fn attachment_bytes_cannot_cross_workspaces_or_be_rebound_to_another_docum
     assert_eq!(got.json(), json!({ "error": "No access to that workspace", "code": "forbidden" }));
 }
 
-// TS: files.test.ts:155
+// TS: hub/server/files.test.ts, "an editor can remove an attachment" and "only an app file URL claims an escaped storage id".
 #[tokio::test]
 async fn an_editor_can_remove_an_attachment_the_page_no_longer_shows_and_its_bytes_go_with_it() {
     let f = files("detach");
@@ -408,10 +408,12 @@ async fn an_editor_can_remove_an_attachment_the_page_no_longer_shows_and_its_byt
     // The page still shows the file: removing it would break the page.
     f.w.patch(Table::Docs, &f.doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
     assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
-    let block = json!([{ "type": "file", "props": { "url": format!("https://x/api/storage/p?storageId={id}") } }]);
-    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "No file here now", "blocks": block }));
+    let block = |url: &str| json!([{ "type": "file", "props": { "url": url } }]);
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "No file here now", "blocks": block(url_of(&file)) }));
     assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
-    f.w.patch(Table::Docs, &f.doc, json!({ "blocks": [] }));
+    // An outside URL with the same path and query is not a reference to this file.
+    let foreign = format!("https://example.com/api/storage/p?storageId={id}");
+    f.w.patch(Table::Docs, &f.doc, json!({ "blocks": block(&foreign) }));
     assert_eq!(refused(detach(&f.outsider, &f.doc)), "No access to that workspace");
     assert_eq!(refused(detach(&f.w.owner, &f.other_doc)), "That file is not attached to this page");
     assert_eq!(detach(&f.w.owner, &f.doc).unwrap(), Value::Null);
@@ -462,7 +464,15 @@ fn a_page_with_more_revisions_than_are_read_keeps_the_file() {
             Ok(())
         })
         .unwrap();
-    let uses = |doc: &str| f.app().store.read(|r| Ok(revision_uses(r, doc, id)?)).unwrap();
+    let uses = |doc: &str| {
+        f.app()
+            .store
+            .read(|r| {
+                let doc = r.get(Table::Docs, doc)?.unwrap();
+                Ok(revision_uses(r, &doc, id, None, Some(&Cell::new(REVISIONS_CHECKED)), false)?)
+            })
+            .unwrap()
+    };
     assert!(uses(&f.doc));
     f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 2000", [])?)).unwrap();
     assert!(!uses(&f.doc));
@@ -513,13 +523,12 @@ async fn a_file_another_page_or_its_revision_shows_stays_when_it_is_taken_off_it
     assert_ne!(download(&f, url_of(&third)).await.status, StatusCode::OK);
 }
 
-// TS: filesAccess.ts:177: past 2000 pages and revisions of other pages read, the file is kept.
+// TS: hub/server/files.test.ts:229, KOB-441.
 #[test]
-fn other_pages_past_what_is_read_keep_the_file() {
+fn unrelated_revisions_do_not_count_against_the_other_page_limit() {
     let f = files("elsewhere-cap");
     let file = f.uploaded(&f.w.owner);
     let id = file["storageId"].as_str().unwrap();
-    // The other page and 1999 of its revisions are the 2000 rows read.
     f.app()
         .store
         .write(|w| {
@@ -534,9 +543,15 @@ fn other_pages_past_what_is_read_keep_the_file() {
         })
         .unwrap();
     let doc = f.app().store.read(|r| Ok(r.get(Table::Docs, &f.doc)?.unwrap())).unwrap();
-    let uses = || f.app().store.read(|r| Ok(elsewhere_uses(r, &doc, id)?)).unwrap();
+    let origin = storage::file_origin(f.app());
+    let uses = || f.app().store.read(|r| Ok(elsewhere_uses(r, &doc, id, &origin)?)).unwrap();
+    assert!(!uses());
+    let last = f.w.put(Table::DocRevisions, json!({
+        "docId": f.other_doc, "workspaceId": f.w.ws, "revision": 2000,
+        "blocks": [{ "props": { "url": format!("/api/storage/test?storageId=%{:02X}{}", id.as_bytes()[0], &id[1..]) } }],
+    }));
     assert!(uses());
-    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 1999", [])?)).unwrap();
+    f.w.patch(Table::DocRevisions, &last, json!({ "blocks": [] }));
     assert!(!uses());
 }
 
@@ -626,8 +641,9 @@ fn replace(f: &Files, ctx: &Ctx, doc: &str, content: String) -> Result<(), Strin
 
 // TS: files.test.ts:246
 #[tokio::test]
-async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() {
+async fn only_an_app_file_url_claims_an_escaped_storage_id() {
     let f = files("escaped-link");
+    f.app().port.set(32123).unwrap();
     let file = f.uploaded(&f.w.owner);
     let id = file["storageId"].as_str().unwrap();
     // The browser reads `storageId=%6b...` as `storageId=k...`.
@@ -636,10 +652,23 @@ async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() 
     let ctx = Ctx::new(f.app(), &f.w.owner);
     init(&f, &ctx, &f.other_doc, showing(&loose, "See the file"));
     let refusal = "That file is attached to another page. Upload it to this page instead.";
-    let link = format!("https://atlas.test/api/storage/x?storageId={escaped}");
-    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &link)).unwrap_err(), refusal);
-    let nested = format!("storageId=atlas://file/{id}");
-    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &nested)).unwrap_err(), refusal);
+    let link = format!("{}/api/storage/x?storageId={escaped}", storage::public_origin(f.app()));
+    let content = |url: &str| {
+        krnl_docs::document::blocks_node(&json!([{ "type": "image", "props": { "url": url } }]))
+            .unwrap()
+            .to_json_string()
+    };
+    assert_eq!(replace(&f, &ctx, &f.other_doc, content(&link)).unwrap_err(), refusal);
+    let alias = link.replace("127.0.0.1", "localhost");
+    assert_eq!(replace(&f, &ctx, &f.other_doc, content(&alias)).unwrap_err(), refusal);
+    replace(&f, &ctx, &f.other_doc, content(&alias.replace(":32123", ":32124"))).unwrap();
+    for url in [
+        format!("storageId=atlas://file/{id}"),
+        format!("https://example.com/api/storage/x?storageId={id}"),
+        format!("/other?storageId={id}"),
+    ] {
+        replace(&f, &ctx, &f.other_doc, content(&url)).unwrap();
+    }
     // A page that came to show it through an escaped link keeps it when it is taken off its own page.
     f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![]({link})") }));
     let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
@@ -673,8 +702,13 @@ async fn detach_first_records_typing_not_yet_in_the_page_row() {
 #[tokio::test]
 async fn a_file_stays_while_typing_on_another_page_is_not_yet_recorded() {
     let f = files("unsettled-elsewhere");
-    let file = f.uploaded(&f.w.owner);
-    let id = file["storageId"].as_str().unwrap();
+    let id = f.stored(b"pending", "application/pdf");
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    init(&f, &ctx, &f.other_doc, showing(&id, "Pending file"));
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown":"", "blocks":[] }));
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions", [])?)).unwrap();
+    let file =
+        f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": id, "name":"pending.pdf" }));
     // The other page took the file in by typing while no page held it; its row has not settled yet.
     f.w.put(
         Table::DocEdits,
@@ -1313,4 +1347,420 @@ fn shared_detached_orphans_can_be_found_and_purged_by_the_owner_after_restart() 
             storage::reserve_quota(w, &f.w.ws, bytes.len() as u64, bytes.len() as u64, "")
         })
         .unwrap();
+}
+
+// TS: hub/server/files.test.ts:475
+#[tokio::test]
+async fn attachments_kept_for_revision_reads_leave_room_at_the_active_limit() {
+    let f = files("active-attachment-limit");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.w.put(
+        Table::DocRevisions,
+        json!({ "docId": f.doc, "workspaceId": f.w.ws, "revision": 1, "markdown": format!("![](atlas://file/{id})"),
+                "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" }),
+    );
+    f.app()
+        .store
+        .write(|w| {
+            for _ in 0..499 {
+                w.insert(
+                    Table::DocMedia,
+                    fields(json!({ "docId": f.doc, "workspaceId": f.w.ws, "storageId": krnl_core::new_id(Table::Storage),
+                                   "createdBy": f.w.me, "name": "active.pdf", "size": 1, "contentType": "application/pdf" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    let attach = |storage_id: &str| {
+        f.w.call(
+            &f.w.owner,
+            "filesAccess:attach",
+            json!({ "docId": f.doc, "storageId": storage_id, "name": "new.pdf" }),
+        )
+    };
+    let fresh = f.stored(b"small", "application/pdf");
+    assert_eq!(attach(&fresh).unwrap()["storageId"], fresh);
+    let extra = f.stored(b"small", "application/pdf");
+    assert_eq!(attach(&extra).unwrap_err().to_string(), "Document has too many attachments");
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: hub/server/files.test.ts:494
+#[tokio::test]
+async fn purging_a_page_keeps_a_shared_file_within_the_original_access_scope() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    let f = files("purge-page-files");
+    let shared = f.uploaded(&f.w.owner);
+    let only_here = f.uploaded(&f.w.owner);
+    let foreign = f.uploaded(&f.w.owner);
+    let file_id = |file: &Value| file["storageId"].as_str().unwrap().to_owned();
+    let image = |file: &Value| format!("![](atlas://file/{})", file_id(file));
+    f.restrict(Some(vec![]));
+    let source_markdown = [&shared, &only_here, &foreign].map(image).join("\n");
+    f.w.patch(Table::Docs, &f.doc, json!({ "archived": true, "markdown": source_markdown }));
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": image(&shared) }));
+    f.w.patch(Table::Docs, &f.foreign_doc, json!({ "markdown": image(&foreign) }));
+    assert!(f.read(&f.viewer, &file_id(&shared)).is_null());
+    assert_eq!(download(&f, url_of(&shared)).await.status, StatusCode::OK);
+    let progress = f
+        .app()
+        .store
+        .write(|w| Ok(purge(w, &Root { kind: RootKind::Doc, id: f.doc.clone() }, Options::default())?))
+        .unwrap();
+    assert!(progress.done);
+    assert_eq!(progress.to_json()["removed"]["files"], 2);
+    let kept = f.read(&f.w.owner, &file_id(&shared));
+    assert_eq!(kept["storageId"], shared["storageId"]);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    assert!(f.read(&f.viewer, &file_id(&shared)).is_null());
+    assert!(f.read(&f.outsider, &file_id(&foreign)).is_null());
+    f.app()
+        .store
+        .read(|r| {
+            let claims = claims_of(r, &file_id(&shared))?;
+            assert_eq!(claims.count, 1);
+            assert_eq!(claims.doc_media[0]["docId"], f.other_doc);
+            assert!(r.get(Table::Storage, &file_id(&only_here))?.is_none());
+            assert!(r.get(Table::Storage, &file_id(&foreign))?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: hub/server/files.test.ts:523
+#[tokio::test]
+async fn workspace_purge_advances_past_files_independently_claimed_by_another_workspace() {
+    use crate::functions::purge::{purge_within, Options, Root, RootKind};
+
+    let f = files("purge-workspace-files");
+    let shared = f.uploaded(&f.w.owner);
+    let foreign = f.uploaded(&f.w.owner);
+    let id = |file: &Value| file["storageId"].as_str().unwrap().to_owned();
+    f.app()
+        .store
+        .write(|w| {
+            let claim = &claims_of(w, &id(&shared))?.doc_media[0];
+            w.patch(
+                Table::DocMedia,
+                str_of(claim, "_id"),
+                fields(json!({ "docId": f.foreign_doc, "workspaceId": f.foreign_ws, "createdBy": f.outsider_id })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let image = |file: &Value| format!("![](atlas://file/{})", id(file));
+    let markdown = [&shared, &foreign].map(image).join("\n");
+    f.w.patch(Table::Docs, &f.foreign_doc, json!({ "markdown": markdown }));
+    let kept = f.read(&f.outsider, &id(&shared));
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    let target = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    let batch = |deletion_id| {
+        f.app().store.write(|w| Ok(purge_within(w, &target, Options { deletion_id, by: None }, Some(&mut 2))?)).unwrap()
+    };
+    let mut progress = batch(None);
+    assert!(!progress.done);
+    for _ in 0..30 {
+        if progress.done {
+            break;
+        }
+        progress = batch(Some(progress.deletion_id));
+    }
+    assert!(progress.done);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+    assert!(f.read(&f.outsider, &id(&foreign)).is_null());
+    f.app()
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Workspaces, &f.w.ws)?.is_none());
+            assert!(r.get(Table::Storage, &id(&foreign))?.is_none());
+            let meta = r.get(Table::Storage, &id(&shared))?.unwrap();
+            assert_eq!(meta["workspaceId"], f.foreign_ws);
+            assert!(!meta.contains_key("owner"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: hub/server/files.test.ts:586 purging an active row keeps its shared page file across a continuation.
+#[test]
+fn purging_an_active_row_keeps_its_shared_page_file_across_a_continuation() {
+    let f = files("purge-row-page-file");
+    let folder = f.app().store.read(|r| r.get(Table::Folders, &f.folder)).unwrap().unwrap();
+    let database = f.w.ok(
+        &f.w.owner,
+        "databases:create",
+        json!({
+            "workspaceId": f.w.ws, "name": "Database", "projectId": folder["projectId"], "folderId": f.folder,
+        }),
+    );
+    let ids = f.w.ok(&f.w.owner, "databases:rowsAdd", json!({ "databaseId": database, "rows": [{"title":"Row"}] }));
+    let row = ids["ids"][0].as_str().unwrap();
+    let file = f.uploaded(&f.w.owner);
+    let id = str_of(file.as_object().unwrap(), "storageId");
+    f.w.patch(Table::DatabaseRows, row, json!({ "pageId": f.doc }));
+    f.w.patch(Table::Docs, &f.doc, json!({ "databaseRowId": row }));
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+    f.app()
+        .store
+        .write(|w| {
+            for revision in 1..=500 {
+                w.insert(
+                    Table::DocRevisions,
+                    fields(json!({
+                        "docId":f.doc, "workspaceId":f.w.ws, "revision": revision, "markdown":"",
+                        "createdBy":f.w.me, "createdAt":now_ms(), "kind":"edit",
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.read(&f.viewer, id)["storageId"], id);
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    let done = f
+        .app()
+        .store
+        .write(|w| {
+            let me = w.get(Table::Members, &f.w.me)?.unwrap();
+            let target = f::delete_forever::Target::Row(row.to_owned());
+            let done = f::delete_forever::delete_forever_for(&ctx, w, &me, &target, "Row")?;
+            f::folders::remove_folder(&ctx, w, &me, &f.folder)?;
+            Ok(done)
+        })
+        .unwrap();
+    assert!(!done);
+    crate::scheduler::run_due(f.app(), now_ms() + 60_000.0).unwrap();
+    assert!(f.app().store.read(|r| r.get(Table::DatabaseRows, row)).unwrap().is_none());
+    assert_eq!(f.read(&f.viewer, id)["storageId"], id);
+}
+
+// TS: hub/server/files.test.ts:607 folder deletion preserves a retained file audience until its project ends.
+#[tokio::test]
+async fn folder_deletion_preserves_a_retained_file_audience_until_its_project_ends() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    for restricted in [false, true] {
+        let f = files(&format!("purge-file-folder-{restricted}"));
+        let folder = f.app().store.read(|r| r.get(Table::Folders, &f.folder)).unwrap().unwrap();
+        let file = f.uploaded(&f.w.owner);
+        let id = file["storageId"].as_str().unwrap();
+        if restricted {
+            f.restrict(Some(vec![]));
+        }
+        f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+        let purge_root = |kind, id: &str| {
+            f.app().store.write(|w| Ok(purge(w, &Root { kind, id: id.into() }, Options::default())?)).unwrap()
+        };
+        assert!(purge_root(RootKind::Doc, &f.doc).done);
+        assert_eq!(f.read(&f.viewer, id).is_null(), restricted);
+        f.w.ok(&f.w.owner, "folders:remove", json!({ "folderId": f.folder }));
+        assert_eq!(f.read(&f.viewer, id).is_null(), restricted);
+        assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+        f.app()
+            .store
+            .read(|r| {
+                let claims = claims_of(r, id)?;
+                assert!(claims.doc_media[0]["retainedPlace"].get("folderId").is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(purge_root(RootKind::Project, str_of(&folder, "projectId")).done);
+        f.app()
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Storage, id)?.is_none());
+                assert_eq!(claims_of(r, id)?.count, 0);
+                assert!(r.get(Table::Docs, &f.other_doc)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+// TS: hub/server/files.test.ts:629 workspace purge never grants access to an ambiguous file.
+#[test]
+fn workspace_purge_never_grants_access_to_an_ambiguous_file() {
+    use crate::functions::purge::{purge_within, Options, Root, RootKind};
+
+    let f = files("purge-ambiguous-file");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.w.put(
+        Table::DocMedia,
+        json!({
+            "docId": f.foreign_doc, "workspaceId": f.foreign_ws, "storageId": id,
+            "createdBy": f.outsider_id, "name": file["name"], "size": file["size"], "contentType": file["contentType"],
+        }),
+    );
+    let root = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    let mut deletion_id = None;
+    let mut done = false;
+    let mut saw_one = false;
+    for _ in 0..30 {
+        assert!(f.read(&f.outsider, id).is_null());
+        let p = f
+            .app()
+            .store
+            .write(|w| {
+                Ok(purge_within(w, &root, Options { by: None, deletion_id: deletion_id.clone() }, Some(&mut 2))?)
+            })
+            .unwrap();
+        saw_one |=
+            f.app().store.read(|r| Ok(claims_of(r, id)?.count == 1 && r.get(Table::Storage, id)?.is_some())).unwrap();
+        if p.done {
+            done = true;
+            break;
+        }
+        deletion_id = Some(p.deletion_id);
+    }
+    assert!(done && saw_one);
+    assert!(f.read(&f.outsider, id).is_null());
+    assert!(f.app().store.read(|r| r.get(Table::Storage, id)).unwrap().is_none());
+}
+
+// TS: hub/server/files.test.ts:650 workspace purge preserves an archived board's independent claim.
+#[tokio::test]
+async fn workspace_purge_preserves_an_archived_boards_independent_claim() {
+    use crate::functions::purge::{purge, Options, Root, RootKind};
+
+    let f = files("purge-archived-board-file");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let board = f.w.put(
+        Table::Boards,
+        json!({
+            "workspaceId":f.foreign_ws, "name":"Board", "board":"{}", "archived":true,
+            "createdBy":f.outsider_id, "updatedBy":f.outsider_id,
+        }),
+    );
+    f.app()
+        .store
+        .write(|w| {
+            w.delete(Table::DocMedia, str_of(&claims_of(w, id)?.doc_media[0], "_id"))?;
+            w.insert(Table::BoardMedia, fields(json!({ "boardId":board, "storageId":id, "name":"image.png" })))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.read(&f.outsider, id).is_null());
+    let root = Root { kind: RootKind::Workspace, id: f.w.ws.clone() };
+    assert!(f.app().store.write(|w| Ok(purge(w, &root, Options::default())?)).unwrap().done);
+    assert!(f.read(&f.outsider, id).is_null());
+    let stored = f.app().store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+    assert_eq!(stored["workspaceId"], f.foreign_ws);
+    f.w.patch(Table::Boards, &board, json!({ "archived": false }));
+    let kept = f.read(&f.outsider, id);
+    assert_eq!(download(&f, url_of(&kept)).await.status, StatusCode::OK);
+}
+
+// TS: hub/server/files.test.ts:671 detach/purge ignores external and literal file-like references.
+#[tokio::test]
+async fn detach_and_purge_ignore_external_and_literal_file_like_references() {
+    use crate::functions::purge::{purge_from, Options, Root, RootKind};
+
+    for purging in [false, true] {
+        let f = files(&format!("external-file-reference-{purging}"));
+        let file = f.uploaded(&f.w.owner);
+        let id = file["storageId"].as_str().unwrap();
+        let external = format!("https://example.com/api/storage/image?storageId={id}");
+        f.w.patch(
+            Table::Docs,
+            &f.other_doc,
+            json!({ "markdown":format!("![external]({external})\n\n`atlas://file/{id}`") }),
+        );
+        f.w.put(
+            Table::DocRevisions,
+            json!({
+                "docId":f.other_doc, "workspaceId":f.w.ws, "revision":1, "createdBy":f.w.me,
+                "createdAt":now_ms(), "kind":"edit", "blocks":[{"type":"image","props":{"url":external}}],
+            }),
+        );
+        if purging {
+            let root = Root { kind: RootKind::Doc, id: f.doc.clone() };
+            let origin = storage::file_origin(f.app());
+            assert!(
+                f.app()
+                    .store
+                    .write(|w| Ok(purge_from(w, &root, Options::default(), None, None, Some(&origin))?))
+                    .unwrap()
+                    .done
+            );
+        } else {
+            f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId":f.doc, "storageId":id }));
+        }
+        assert!(f.read(&f.w.owner, id).is_null());
+        assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::FORBIDDEN);
+    }
+}
+
+// TS: hub/server/files.test.ts:688 purge keeps a real URL in pending blocks after URL whitespace normalisation.
+#[tokio::test]
+async fn purge_keeps_a_real_url_in_pending_blocks_after_url_whitespace_normalisation() {
+    use crate::functions::purge::{purge_from, Options, Root, RootKind};
+
+    let f = files("pending-real-file-url");
+    f.app().port.set(32123).unwrap();
+    let id = f.stored(b"pending", "application/pdf");
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    let url = format!("http://localhost:32123/api/storage/image?storageId={}\t{}", &id[..2], &id[2..]);
+    let content =
+        krnl_docs::document::blocks_node(&json!([{ "type":"image", "props":{ "url":url } }])).unwrap().to_json_string();
+    init(&f, &ctx, &f.other_doc, content);
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown":"", "blocks":[] }));
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions", [])?)).unwrap();
+    f.w.put(Table::DocEdits, json!({ "docId":f.other_doc, "workspaceId":f.w.ws, "memberId":f.w.me, "fromVersion":0 }));
+    let file = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId":f.doc, "storageId":id, "name":"pending.pdf" }));
+    let root = Root { kind: RootKind::Doc, id: f.doc.clone() };
+    let origin = storage::file_origin(f.app());
+    assert!(
+        f.app().store.write(|w| Ok(purge_from(w, &root, Options::default(), None, None, Some(&origin))?)).unwrap().done
+    );
+    assert_eq!(f.read(&f.w.owner, &id)["storageId"], id);
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: hub/server/files.test.ts:705 a legacy Markdown reference link keeps a file after detachment.
+#[tokio::test]
+async fn a_legacy_markdown_reference_link_keeps_a_file_after_detachment() {
+    let f = files("legacy-markdown-reference");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let escaped_id = format!("&#{};{}", id.as_bytes()[0], &id[1..]);
+    f.w.patch(
+        Table::Docs,
+        &f.other_doc,
+        json!({ "markdown":format!("[Open the file][download]\n\n[download]: atlas://file/{escaped_id}") }),
+    );
+    f.w.ok(&f.w.owner, "filesAccess:detach", json!({ "docId":f.doc, "storageId":id }));
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: filesAccess.ts:177: past 2000 pages and revisions of other pages read, the file is kept.
+#[test]
+fn other_pages_past_what_is_read_keep_the_file() {
+    let f = files("elsewhere-cap");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The other page and 1999 of its revisions are the 2000 rows read.
+    f.app()
+        .store
+        .write(|w| {
+            for revision in 1..=1999 {
+                w.insert(
+                    Table::DocRevisions,
+                    fields(json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "revision": revision,
+                                   "markdown": "![](atlas://file/another-file)", "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let doc = f.app().store.read(|r| Ok(r.get(Table::Docs, &f.doc)?.unwrap())).unwrap();
+    let uses = || f.app().store.read(|r| Ok(elsewhere_uses(r, &doc, id, &storage::file_origin(f.app()))?)).unwrap();
+    assert!(uses());
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 1999", [])?)).unwrap();
+    assert!(!uses());
 }

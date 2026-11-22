@@ -146,6 +146,7 @@ impl Launcher for Slow {
 #[derive(Default)]
 struct Stoppable {
     stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+    start: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Stopping {
@@ -165,9 +166,13 @@ impl Launcher for Stoppable {
     fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
         let end = Arc::new(tokio::sync::Notify::new());
         let going = Stopping { id: run.id, stopped: self.stopped.clone(), end: end.clone() };
-        Box::pin(
-            async move { Ok(Started { run: Arc::new(going), ended: Box::pin(async move { end.notified().await }) }) },
-        )
+        let start = self.start.clone();
+        Box::pin(async move {
+            if let Some(start) = start {
+                start.notified().await;
+            }
+            Ok(Started { run: Arc::new(going), ended: Box::pin(async move { end.notified().await }) })
+        })
     }
 }
 
@@ -269,12 +274,140 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     assert_eq!(uuid::Uuid::parse_str(nonce).unwrap().get_version_num(), 4);
     assert_eq!(asked[0]["id"], "r1");
     assert_eq!(asked[0]["device"], "dev");
+    assert_eq!(asked[0]["authorize"], true);
+    assert_eq!(claim.nonce.as_deref(), Some(nonce));
     assert_eq!((&asked[0]["hold"], &asked[0]["levels"]), (&json!(true), &json!(true)));
     let (file, mode) = seen.lock().unwrap().clone().unwrap();
     assert_eq!((&file["id"], &file["nonce"], mode), (&json!("r1"), &json!(nonce), 0o600));
     assert!(file["at"].as_u64().is_some());
     assert!(!device.claims().exists());
     assert_eq!(std::fs::read_dir(device.claims().parent().unwrap()).unwrap().count(), 0);
+}
+
+// TS: hub/tests/atlas-runner.test.ts:231
+#[tokio::test]
+async fn a_launch_record_left_by_a_reused_runner_pid_is_reported_after_polling() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("r1.nonce.json");
+    let record = json!({
+        "id": "r1", "nonce": "nonce", "scope": null, "owner": std::process::id(), "ownerIdentity": "previous process",
+        "url": hub.url, "device": "dev",
+    });
+    std::fs::write(&file, record.to_string()).unwrap();
+    runner.run_loop().await.unwrap();
+    assert_eq!(
+        hub.args("run_update"),
+        [json!({
+            "id": "r1", "nonce": "nonce", "recover": true,
+            "tail": "[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.",
+        })]
+    );
+    assert_eq!(hub.calls.lock().unwrap()[0].body["action"], "runner_poll");
+    assert!(file.exists(), "the attempted run is still held");
+}
+
+// TS: atlas-runner.test.ts, KOB-416
+#[tokio::test]
+async fn a_temporary_recovery_failure_is_retried_without_stopping_polls() {
+    use std::sync::atomic::AtomicUsize;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let hub = FakeHub::start(move |body, _| match body["action"].as_str().unwrap() {
+        "run_update" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Answer::Reply(503, json!({ "error": { "message": "Try again" } }))
+        }
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record =
+        json!({ "id": "r1", "nonce": "nonce", "scope": null, "owner": i32::MAX, "url": hub.url, "device": "dev" });
+    std::fs::write(folder.join("r1.nonce.json"), record.to_string()).unwrap();
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("later polls retry recovery", || attempts.load(Ordering::SeqCst) >= 2).await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    assert!(hub.args("runner_poll").len() >= 2);
+}
+
+// TS: atlas-runner.test.ts, bounded launch recovery (KOB-416).
+#[tokio::test]
+async fn a_single_poll_recovers_only_one_batch_of_saved_launch_records() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [] } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for i in 0..12 {
+        let id = format!("old-{i}");
+        let record =
+            json!({ "id": id, "nonce": "nonce", "scope": null, "owner": i32::MAX, "url": hub.url, "device": "dev" });
+        std::fs::write(folder.join(format!("{id}.nonce.json")), record.to_string()).unwrap();
+    }
+    runner.run_loop().await.unwrap();
+    assert_eq!(hub.calls.lock().unwrap()[0].body["action"], "runner_poll");
+    assert_eq!(hub.args("run_update").len(), 8);
+}
+
+// TS: hub/tests/atlas-runner.test.ts:257
+#[tokio::test]
+async fn recovery_keeps_a_saved_pty_hold_when_only_the_leading_group_is_gone() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("r1.nonce.json");
+    let record = json!({
+        "id": "r1", "nonce": "nonce", "scope": null, "container": "session", "owner": i32::MAX,
+        "url": hub.url, "device": "dev",
+        "cleanup": {
+            "group": i32::MAX,
+            "report": { "status": "done", "exit": 0, "tail": "work", "release": "held-release" },
+        },
+    });
+    std::fs::write(&file, record.to_string()).unwrap();
+    runner.run_loop().await.unwrap();
+    assert_eq!(
+        hub.args("run_update"),
+        [json!({
+            "id": "r1", "nonce": "nonce", "recover": true,
+            "tail": "[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.",
+        })]
+    );
+    assert!(file.exists(), "the scope could not be verified");
 }
 
 #[tokio::test]
@@ -324,7 +457,7 @@ async fn a_cycle_claims_only_its_own_agents_runs_and_no_more_than_it_may_run() {
     let platform = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
     let expected = json!({
         "device": "dev", "agents": ["my-tool@dev", "helper@dev"], "platform": platform,
-        "sealed": true, "levels": true, "projects": false,
+        "sealed": true, "levels": true, "authorize": true, "projects": false,
     });
     assert_eq!(*poll, expected);
     let call = hub.calls.lock().unwrap()[0].clone();
@@ -357,7 +490,7 @@ async fn a_run_that_cannot_start_is_reported_failed_and_let_go_of() {
     runner.cycle().await.unwrap();
     eventually("the run is reported", || !hub.args("run_update").is_empty()).await;
     let expected = json!({
-        "id": "r9", "status": "failed",
+        "id": "r9", "nonce": hub.args("run_claim")[0]["nonce"], "status": "failed",
         "tail": "[atlas-runner] atlas-runner.mjs launch is not ported to krnld yet", "release": "atlasrel_s",
     });
     assert_eq!(hub.args("run_update"), [expected]);
@@ -404,7 +537,12 @@ async fn once_and_the_hold_on_krnld_last_until_a_refused_runs_report_has_gone() 
     // The first report was lost and sent again (after 2 s) before the loop ended.
     let reports = hub.args("run_update");
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[1], json!({ "id": "r1", "status": "failed", "tail": "[atlas-runner] no room" }));
+    assert_eq!(
+        reports[1],
+        json!({
+            "id": "r1", "nonce": hub.args("run_claim")[0]["nonce"], "status": "failed", "tail": "[atlas-runner] no room",
+        })
+    );
     assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
 }
 
@@ -429,9 +567,9 @@ async fn an_update_press_goes_to_krnlds_updates_once_and_new_runs_wait_while_it_
     updates.hold_runs(true);
     runner.cycle().await.unwrap();
     assert!(hub.args("run_claim").is_empty(), "new runs wait for the update");
-    // The press was handed over and kept: the same press again is not new.
+    // The press is kept pending for the updater. The same press again is not new.
     assert!(!updates.requested(1762500000000.0));
-    assert_eq!(std::fs::read_to_string(device.dir.join("update-request")).unwrap(), "1762500000000");
+    assert_eq!(std::fs::read_to_string(device.dir.join("update-request")).unwrap(), "-1762500000000");
     updates.hold_runs(false);
     runner.cycle().await.unwrap();
     assert_eq!(hub.args("run_claim").len(), 1);
@@ -445,6 +583,32 @@ async fn no_run_is_claimed_while_krnld_is_being_replaced() {
     runner.cycle().await.unwrap();
     assert!(hub.args("run_claim").is_empty());
     assert_eq!(runner.busy(), 0);
+}
+
+#[tokio::test]
+async fn a_cancellation_during_launch_reaches_the_entry_as_soon_as_it_is_registered() {
+    let hub = FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "runner_poll" if n == 0 => Answer::Reply(
+            200,
+            json!({ "result": { "runs": [{ "id": "r1", "agent": "my-tool@dev", "prompt": "p" }], "cancelled": [] } }),
+        ),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": ["r1"] } })),
+        "run_claim" => won(),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let start = Arc::new(tokio::sync::Notify::new());
+    let launcher = Arc::new(Stoppable { start: Some(start.clone()), ..Stoppable::default() });
+    let runner = device.runner(launcher.clone());
+    runner.cycle().await.unwrap();
+    assert_eq!(runner.active(), 0);
+    runner.cycle().await.unwrap();
+    start.notify_one();
+
+    eventually("the cancellation stops the newly registered run", || runner.busy() == 0).await;
+    assert_eq!(*launcher.stopped.lock().unwrap(), [("r1".to_string(), Stop::Cancelled)]);
+    assert_eq!(hub.args("run_claim").len(), 1);
 }
 
 #[tokio::test]
@@ -483,7 +647,12 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let device = Device::new(&hub.url, 1);
     let first = Hub::new(load_config(&device.config).unwrap()).unwrap();
     let run: Run = serde_json::from_value(json!({ "id": "r/1", "agent": "my-tool@dev", "prompt": "p" })).unwrap();
-    let claim = Claim { won: true, release: Some("release-secret".into()), ..Claim::default() };
+    let claim = Claim {
+        won: true,
+        release: Some("release-secret".into()),
+        nonce: Some("original-attempt".into()),
+        ..Claim::default()
+    };
     let report = Report { status: "failed".into(), tail: "[atlas-runner] runner stopped".into(), ..Report::default() };
     let sending = tokio::time::timeout(Duration::from_millis(500), first.final_report(&run, &claim, report, true));
     assert!(sending.await.is_err(), "the hub is down, so the report is still being sent");
@@ -500,6 +669,9 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     std::fs::write(reports.join("r3.json"), bad.to_string()).unwrap();
     let other = json!({ "url": "https://elsewhere.example", "device": "dev", "id": "r2", "report": { "status": "done", "tail": "" } });
     std::fs::write(reports.join("r2.json"), other.to_string()).unwrap();
+    // A report from an older runner, kept before a device key was rotated, cannot name its attempt.
+    let legacy = json!({ "url": hub.url, "device": "dev", "id": "r4", "report": { "status": "done", "tail": "" } });
+    std::fs::write(reports.join("r4.json"), legacy.to_string()).unwrap();
 
     up.store(true, Ordering::SeqCst);
     let runner = device.runner_once(Arc::new(Unported), true);
@@ -508,17 +680,53 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     assert_eq!(sent.len(), 2);
     assert_eq!(
         sent[1],
-        json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped", "release": "release-secret" })
+        json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped",
+            "release": "release-secret", "nonce": "original-attempt" })
     );
-    // Sent before the runner asks for runs: an old report never ends a new attempt of its run.
+    // Polling and replay are independent. The report still addresses its original nonce.
     let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
-    assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
+    assert_eq!(order[1..3], [json!("runner_poll"), json!("run_update")]);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
-    for left in ["notes.json", "r2.json", "r3.json"] {
+    for left in ["notes.json", "r2.json", "r3.json", "r4.json"] {
         assert!(reports.join(left).exists(), "{left}");
     }
     // Nothing is sent twice by a runner after that.
     let again = device.runner_once(Arc::new(Unported), true);
     again.run_loop().await.unwrap();
     assert_eq!(hub.args("run_update").len(), 2);
+}
+
+// TS: hub/tests/atlas-runner.test.ts, durable Update with an unsent report (KOB-480).
+#[tokio::test]
+async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
+    let hub = FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "run_update" => Answer::Reply(503, json!({ "error": { "message": "Reports are down" } })),
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": n + 2 } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(75);
+    let reports = device.claims().parent().unwrap().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    let kept = reports.join("old.json");
+    let record = json!({ "url": hub.url, "device": "dev", "id": "old",
+        "report": { "nonce": "original", "status": "failed", "tail": "old report" } });
+    std::fs::write(&kept, record.to_string()).unwrap();
+    let request = device.dir.join("update-request");
+    std::fs::write(&request, "-1").unwrap();
+    runner.set_updates(Arc::new(krnld::update::Updates::new(&device.dir, false)));
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("a later poll and report retry happen", || {
+        hub.args("run_update").len() >= 2
+            && std::fs::read_to_string(&request).is_ok_and(|text| text.parse::<i32>().is_ok_and(|at| at <= -3))
+    })
+    .await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    assert!(kept.exists());
 }

@@ -1,7 +1,12 @@
 import type { QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
+import { v } from 'convex/values';
 import { takeVisible } from './scan';
 import { CLAIM_LAPSE_MS } from '../../shared/claims';
+
+export const SESSION = v.object({ cli: v.union(v.literal('claude'), v.literal('codex')), id: v.string(), cwd: v.optional(v.string()) });
+export type SessionRef = { cli: 'claude' | 'codex'; id: string; cwd?: string };
+export const validSessionId = (id: string) => /^[A-Za-z0-9-]{8,100}$/.test(id);
 
 /*
  * Which of an agent's sessions an inbox item is for (KOB-13). The first that applies and is still live wins:

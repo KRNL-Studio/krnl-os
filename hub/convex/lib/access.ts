@@ -1,5 +1,6 @@
 import { ConvexError, type Infer } from 'convex/values';
-import type { Doc, Id } from '../_generated/dataModel';
+import type { FilterBuilder } from 'convex/server';
+import type { DataModel, Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
@@ -135,7 +136,6 @@ export function isAdmin(m: Doc<'members'>) {
 
 export const STALE_RUN_MS = 30 * 60_000;
 export const RUNS_READ = 50;
-export const STALE_OWNER_RUN_MS = 6 * 60 * 60_000;
 
 /** Whoever started a run: who asked and, when an agent asked, the person behind it. */
 export function startersOf(r: Doc<'runs'>) {
@@ -151,7 +151,21 @@ export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
  *  is held until the runner (or the owner) lets go of it. A run with no release secret (the owner's
  *  own, or one claimed by an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
 export function heldRun(r: Doc<'runs'>) {
-  return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !r.endedAt);
+  return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !!r.retained || !r.endedAt);
+}
+
+/** Every hold the signed-in owner can release, without using the foreign access cap. */
+export async function deviceReleaseRuns(ctx: Ctx, keyId: Id<'apiKeys'>, limit: number) {
+  const held = (q: FilterBuilder<DataModel['runs']>) =>
+    q.and(q.eq(q.field('releasedAt'), undefined), q.or(q.neq(q.field('releaseHash'), undefined), q.eq(q.field('retained'), true), q.eq(q.field('endedAt'), undefined)));
+  const rows = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId))
+    .filter((q) => q.and(q.neq(q.field('status'), 'queued'), held(q))).take(limit);
+  for (const status of ['running', 'cancelled'] as const) rows.push(...await ctx.db.query('runs')
+    .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', status)).filter(held).take(limit));
+  for (const status of ['done', 'failed'] as const) rows.push(...await ctx.db.query('runs')
+    .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', status))
+    .filter((q) => q.and(q.eq(q.field('retained'), true), held(q))).take(limit));
+  return [...new Map(rows.map((run) => [run._id, run])).values()].slice(0, limit);
 }
 
 /** When the runner was last heard from about a run. */
@@ -420,6 +434,7 @@ export async function actor(ctx: Ctx, workspaceId: Id<'workspaces'>, projectId: 
    that shuts the member out. Nothing checks folders any other way. */
 
 export type Place = { projectId?: Id<'projects'>; folderId?: Id<'folders'>; _id?: string };
+type DocLocation = Pick<Doc<'docs'>, '_id' | 'workspaceId' | 'projectId' | 'folderId' | 'parentId' | 'databaseRowId' | 'databaseTemplateId'>;
 export type Audience = 'all' | Set<Id<'members'>>;
 
 const MAX_DEPTH = 32;
@@ -566,43 +581,10 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     at: async (place: Place): Promise<Perms> =>
       (await a.open(place.folderId)) && !(place._id && await activeDeletion(ctx, place._id)) ? await a.perms(place.projectId) : NONE,
     can: async (place: Place, feature: Feature, need: Level) => atLeast((await a.at(place))[feature], need),
-    /** Where a doc is: a child page is filed wherever its top page is. A page whose top page
-     *  cannot be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list. */
-    docPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
-      let top = doc;
-      let rootId: string = doc._id;
-      for (let i = 0; top.parentId; i++) {
-        const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
-        if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED, _id: rootId };
-        if (await activeDeletion(ctx, parent._id)) rootId = parent._id;
-        top = parent;
-      }
-      if (top.databaseTemplateId) {
-        const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
-        const database = template ? await ctx.db.get('databases', template.databaseId) : null;
-        if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
-          fail('not_found', 'No such template page');
-        return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
-      }
-      if (top.databaseRowId) {
-        const row = await ctx.db.get('databaseRows', top.databaseRowId);
-        const database = row ? await ctx.db.get('databases', row.databaseId) : null;
-        if (
-          !row ||
-          row.archived ||
-          row.pageId !== top._id ||
-          !database ||
-          database.archived ||
-          database.workspaceId !== doc.workspaceId
-        )
-          fail('not_found', 'No such row page');
-        return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
-      }
-      return { projectId: doc.projectId, folderId: top.folderId, _id: rootId };
-    },
+    docPlace: (doc: DocLocation, known?: Map<string, Doc<'docs'>>) => docPlace(ctx, doc, known),
     /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
      *  so the list skips it, while a direct read still fails with not_found. */
-    listPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
+    listPlace: async (doc: DocLocation, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
       try {
         return await a.docPlace(doc, known);
       } catch {
@@ -624,10 +606,14 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  are in (a run asked for from a channel names no project of its own), its sources open to them, and its issue
      *  and channel theirs to see. The browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
-      // Its own project first, which settles most refusals without reading where the run came from.
-      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
-      const issue = await source(run, 'issue');
-      const channel = await source(run, 'channel');
+      const chain = await runLineage(ctx, run);
+      if (!chain) return false;
+      for (const part of chain) if (!(await a.runSourceVisible(part))) return false;
+      return true;
+    },
+    runSourceVisible: async (run: Doc<'runs'>) => {
+      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false; // settles most
+      const [issue, channel] = [await source(run, 'issue'), await source(run, 'channel')];
       if (issue && !(await a.can(issue, 'issues', 'view'))) return false; // its prompt quotes the issue (kob-513)
       if (channel && !(await a.can(channel, 'chat', 'view'))) return false; // and the message that asked (kob-490)
       const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
@@ -693,4 +679,57 @@ export async function clearGrants(ctx: MutationCtx, memberId: Id<'members'>) {
     if (!rows.length) return;
     for (const g of rows) await ctx.db.delete('grants', g._id);
   }
+}
+
+/** Where a doc is filed, including the database or top page it belongs to. */
+export async function docPlace(ctx: Ctx, doc: DocLocation, known?: Map<string, Doc<'docs'>>): Promise<Place> {
+  let top = doc;
+  let rootId: string = doc._id;
+  for (let i = 0; top.parentId; i++) {
+    const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
+    if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED, _id: rootId };
+    if (await activeDeletion(ctx, parent._id)) rootId = parent._id;
+    top = parent;
+  }
+  if (top.databaseTemplateId) {
+    const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
+    const database = template ? await ctx.db.get('databases', template.databaseId) : null;
+    if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
+      fail('not_found', 'No such template page');
+    return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
+  }
+  if (top.databaseRowId) {
+    const row = await ctx.db.get('databaseRows', top.databaseRowId);
+    const database = row ? await ctx.db.get('databases', row.databaseId) : null;
+    if (
+      !row ||
+      row.archived ||
+      row.pageId !== top._id ||
+      !database ||
+      database.archived ||
+      database.workspaceId !== doc.workspaceId
+    )
+      fail('not_found', 'No such row page');
+    return { projectId: database.projectId, folderId: database.folderId, _id: database._id };
+  }
+  return { projectId: doc.projectId, folderId: top.folderId, _id: rootId };
+}
+
+/** A hand-off carries the access restrictions of every run it came from, including older rows. */
+export async function runLineage(ctx: Ctx, run: Doc<'runs'>) {
+  const chain = [run];
+  while (run.parentRunId) {
+    const parent = await ctx.db.get('runs', run.parentRunId);
+    if (!parent || parent.workspaceId !== run.workspaceId || chain.length === 4) return null;
+    chain.push(parent);
+    run = parent;
+  }
+  return chain;
+}
+
+// A runner sees up to 200 named agents for each configured host, in both poll and watch.
+export function namedRunnerAgents(ctx: Ctx, key: Doc<'apiKeys'>, host: Doc<'members'>) {
+  return ctx.db.query('members').withIndex('by_workspaceId_and_agentKeyId_and_hostId', (q) => q.eq('workspaceId', host.workspaceId).eq('agent.keyId', key._id).eq('agent.hostId', host._id))
+    .filter((q) => q.and(q.neq(q.field('removed'), true), q.eq(q.field('archivedAt'), undefined)))
+    .take(200);
 }

@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
+import { replayBoard, stringifyBoard } from './lib/boardOps';
 
 test('board edits arrive as ops and an archived board disappears', async () => {
   const t = setup();
@@ -85,6 +86,51 @@ test('a board can be created with its starting document', async () => {
   const doc = JSON.stringify({ id: 'b1', name: 'Fresh', theme: 'paper', cards: [{ id: 'c1', x: 0, y: 0 }] });
   const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Fresh', board: doc });
   expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(doc);
+});
+
+test('board writes refuse nesting past the replay limit', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const nested = (depth: number) => '['.repeat(depth) + ']'.repeat(depth);
+  const board = `{"cards":[],"metadata":${nested(200)},"label":${JSON.stringify('\\"['.repeat(300))}}`;
+  const deepBoard = `{"cards":[],"metadata":${nested(20_000)}}`;
+  const error = /Board nesting is too deep/;
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, board });
+  await expect(owner.mutation(api.boards.create, { workspaceId, board: deepBoard })).rejects.toThrow(error);
+  await expect(owner.mutation(api.boards.saveSnapshot, { boardId, board: deepBoard, at: 1 })).rejects.toThrow(error);
+  const noop = '{"type":"noop"}';
+  const deepOp = `{"type":"noop","metadata":${nested(20_000)}}`;
+  for (const [op, inv] of [[deepOp, noop], [noop, deepOp]]) {
+    await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [{ hid: 'deep', label: 'Deep', op, inv }] })).rejects.toThrow(error);
+  }
+  expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(board);
+  expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toEqual([]);
+});
+
+test('board replay accepts either leaf at the write limit and legacy boards can still be saved', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const snapshot = (depth: number, leaf = '') =>
+    `{"id":"legacy","cards":[{"x":1,"y":2}],"metadata":${'['.repeat(depth)}${leaf}${']'.repeat(depth)}}`;
+  for (const leaf of ['', '0']) {
+    const board = snapshot(200, leaf);
+    const boardId = await owner.mutation(api.boards.create, { workspaceId, board });
+    await owner.mutation(api.boards.saveSnapshot, { boardId, board, at: 1 });
+    expect(replayBoard(board, []).id).toBe('legacy');
+  }
+  const boardId = await owner.mutation(api.boards.create, { workspaceId });
+  await t.run((ctx) => ctx.db.patch('boards', boardId, { board: snapshot(20_000, '0') }));
+  expect((await owner.query(api.boards.list, { workspaceId }))?.boards.find((b) => b._id === boardId))
+    .toMatchObject({ key: 'legacy', preview: [{ x: 1, y: 2 }] });
+  await expect(owner.mutation(api.boards.saveSnapshot, { boardId, board: snapshot(20_001, '1'), at: 2 }))
+    .rejects.toThrow('Board nesting is too deep');
+  const updated = snapshot(20_000, '1');
+  expect(stringifyBoard(replayBoard(snapshot(20_000, '0'), ['{"type":"setBoard","patch":{"name":"Replay"}}'])))
+    .toBe(snapshot(20_000, '0').slice(0, -1) + ',"name":"Replay"}');
+  await owner.mutation(api.boards.saveSnapshot, { boardId, board: updated, at: 2 });
+  expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(updated);
 });
 
 test('a board opens with the changes its snapshot holds as history, and only those (KOB-112)', async () => {

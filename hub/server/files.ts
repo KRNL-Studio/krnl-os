@@ -72,8 +72,7 @@ export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blob
       await dropBytes(db, schema, file);
     },
     async copy(db, files, workspaceId, onRollback) {
-      const release = await reserveStorage(db, schema, blobs, workspaceId, files.reduce((size, file) => size + file.size, 0));
-      if (release) onRollback?.(release);
+      await reserveStorage(db, schema, blobs, workspaceId, files.reduce((size, file) => size + file.size, 0));
       const target = blobs.driver(blobs.write);
       const copies = [];
       try {
@@ -92,7 +91,6 @@ export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blob
           copies.push({ path: fileId, store: target.store, key });
         }
       } catch (error) {
-        if (!onRollback) release?.();
         if (error instanceof ConvexError && error.data?.code === 'not_found') throw missingCopySource();
         throw error;
       }

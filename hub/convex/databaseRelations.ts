@@ -4,6 +4,7 @@ import { databaseFor } from './databases';
 import { databaseView } from '../server/engine/runtime';
 import { displayValue } from '../shared/databases';
 import { requireMember, fail, access } from './lib/access';
+import { relationProperties, restrictedRelations } from './lib/databaseRelations';
 
 export const targets = query({
   args: { databaseId: v.id('databases') },
@@ -20,7 +21,7 @@ export const targets = query({
     const out = [];
     for (const target of candidates)
       if (!target.archived && (await access(ctx, me).can(target, 'docs', 'view')))
-        out.push({ id: target._id, name: target.name, properties: target.properties });
+        out.push({ id: target._id, name: target.name, properties: relationProperties(target.properties, await restrictedRelations(ctx, me, target.properties)) });
     return out;
   },
 });

@@ -14,12 +14,14 @@ use super::agent_api::names::project_for;
 use super::agent_caller::{agent_member, Caller};
 use super::args::{args, id_arg};
 use super::github::{import_batch, managed_repo, save_proposals, save_repo, Imported, MergedPull, RepoToSave};
-use super::github_lib::{finished_keys, gh, github_config, installation_token, GitHubConfig, Init};
+use super::github_lib::{finished_keys, gh, hosted_config, installation_token, GitHubConfig, Init};
 use super::github_management::managed;
 use super::github_store::{connected_repo, installations, project_repos, repo_name};
 use super::js::{date_parse, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::{now_ms, str_of, Functions, Run};
 use crate::rpc::ActionCtx;
+
+mod native;
 
 #[cfg(test)]
 mod tests;
@@ -44,7 +46,7 @@ fn fail(code: &'static str, message: impl Into<String>) -> AppError {
 }
 
 fn config(ctx: &ActionCtx) -> AppResult<GitHubConfig> {
-    github_config(&ctx.app.outbound).ok_or_else(|| fail("bad_request", NOT_SET_UP))
+    hosted_config(ctx.app).ok_or_else(|| fail("bad_request", NOT_SET_UP))
 }
 
 /// A field of GitHub's answer as TypeScript reads it: absent from anything that is not an object.
@@ -105,8 +107,12 @@ struct ProjectArgs {
 fn available_repos(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let ProjectArgs { project_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
+    let choices = match &ctx.app.github_device {
+        Some(device) => native::available(ctx, device, &project_id)?,
+        None => available_for(ctx, &project_id, None)?,
+    };
     let mut out = Vec::new();
-    for r in available_for(ctx, &project_id, None)? {
+    for r in choices {
         let private = r.private.filter(Value::is_boolean).ok_or_else(|| shape("visibility"))?;
         out.push(json!({ "installationId": js_number(r.installation_id), "account": r.account,
                          "repoId": js_number(r.repo_id), "fullName": r.full_name, "private": private,
@@ -163,7 +169,11 @@ struct LinkArgs {
 fn link_repo(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let LinkArgs { project_id, installation_id, repo_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
-    Ok(json!(link_repo_for(ctx, &project_id, installation_id, repo_id, None)?))
+    let id = match &ctx.app.github_device {
+        Some(device) => native::link(ctx, device, &project_id, installation_id, repo_id)?,
+        None => link_repo_for(ctx, &project_id, installation_id, repo_id, None)?,
+    };
+    Ok(json!(id))
 }
 
 // TS: github.ts:296-326 (linkRepoFor)
@@ -200,7 +210,7 @@ fn link_repo_for(
     // Once, when it is first connected: what merged before, for a person to accept or dismiss (KOB-128). The
     // repository is connected either way, so GitHub failing here only means no suggestions.
     if fresh {
-        let made = recent_merges(ctx, &token, found.full_name, now_ms())
+        let made = recent_merges(found.full_name, now_ms(), |path| Ok(gh(out, path, &token, Init::default())?))
             .and_then(|pulls| ctx.mutation(|_, w| save_proposals(w, &id, &pulls)));
         if let Err(e) = made {
             tracing::error!("[github] could not read the pull requests merged in repository {id}: {e}");
@@ -211,13 +221,13 @@ fn link_repo_for(
 
 /// The pull requests merged in a repository in the last 30 days that say they finish an issue, newest first.
 // TS: github.ts:470-496 (recentMerges)
-fn recent_merges(ctx: &ActionCtx, token: &str, full_name: &str, now: f64) -> AppResult<Vec<MergedPull>> {
+fn recent_merges(full_name: &str, now: f64, get: impl Fn(&str) -> AppResult<Value>) -> AppResult<Vec<MergedPull>> {
     let since = now - BACKFILL_DAYS * DAY;
     let mut out = Vec::new();
     for page in 1..=BACKFILL_PAGES {
         let path =
             format!("/repos/{full_name}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}");
-        let answer = gh(&ctx.app.outbound, &path, token, Init::default())?;
+        let answer = get(&path)?;
         let pulls = answer.as_array().ok_or_else(|| shape("list of pull requests"))?;
         for p in pulls {
             let merged_at = match field(p, "merged_at") {
@@ -274,7 +284,10 @@ struct RepoArgs {
 fn import_issues(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let RepoArgs { id } = args(a)?;
     id_arg(&id, Table::GithubRepos, "id")?;
-    import_issues_for(ctx, &id, None)
+    match &ctx.app.github_device {
+        Some(device) => native::import(ctx, device, &id),
+        None => import_issues_for(ctx, &id, None),
+    }
 }
 
 // TS: github.ts:728-773 (importIssuesFor), with importTarget (:700-707)
@@ -290,10 +303,28 @@ fn import_issues_for(ctx: &ActionCtx, id: &str, by: Option<&Caller>) -> AppResul
     })?;
     let out = &ctx.app.outbound;
     let token = installation_token(out, &c, installation_id)?;
+    import_open_issues(
+        &full_name,
+        |path| Ok(gh(out, path, &token, Init::default())?),
+        |issues| {
+            ctx.mutation(|ctx, w| {
+                let me = agent_member(ctx, w, by)?;
+                import_batch(ctx, w, id, issues, me.as_ref())
+            })
+        },
+    )
+}
+
+/// Both transports use the same issue page parser, limits and deduplication.
+fn import_open_issues(
+    full_name: &str,
+    get: impl Fn(&str) -> AppResult<Value>,
+    commit: impl Fn(&[Imported]) -> AppResult<(usize, usize)>,
+) -> AppResult<Value> {
     let (mut created, mut skipped, mut more) = (0, 0, false);
     for page in 1..=IMPORT_PAGES {
         let path = format!("/repos/{full_name}/issues?state=open&sort=created&direction=asc&per_page=100&page={page}");
-        let answer = gh(out, &path, &token, Init::default())?;
+        let answer = get(&path)?;
         let rows = answer.as_array().ok_or_else(|| shape("list of issues"))?;
         // The issues API lists pull requests too; those are linked, not imported.
         let mut issues = Vec::new();
@@ -333,10 +364,7 @@ fn import_issues_for(ctx: &ActionCtx, id: &str, by: Option<&Caller>) -> AppResul
             });
         }
         if !issues.is_empty() {
-            let (c, s) = ctx.mutation(|ctx, w| {
-                let me = agent_member(ctx, w, by)?;
-                import_batch(ctx, w, id, &issues, me.as_ref())
-            })?;
+            let (c, s) = commit(&issues)?;
             created += c;
             skipped += s;
         }

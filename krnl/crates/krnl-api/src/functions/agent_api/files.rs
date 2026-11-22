@@ -58,18 +58,13 @@ pub(super) fn session_waiting(
     };
     let ac = access(ctx, w, me);
     let viewer = viewer_for(me);
-    let walk = w.scan(
-        Table::Notifications,
-        &[("recipientId", me["_id"].clone()), ("doneAt", Value::Null)],
-        Order::Desc,
-        None,
-    )?;
+    let range = Index::get(Table::Notifications, "by_recipientId_and_sessionId_and_doneAt")?
+        .eq("recipientId", me["_id"].clone())
+        .eq("sessionId", session)
+        .eq("doneAt", Value::Null);
+    let walk = w.walk(&range, Order::Desc, None)?;
     let mut take = Take::new(&viewer, 10, 200);
-    take.feed(walk, &|n| {
-        Ok(n.get("sessionId").and_then(Value::as_str) == Some(session)
-            && ac.sees_notice(n)?
-            && may_push(w, &key, n.get("actorId").and_then(Value::as_str))?)
-    })?;
+    take.feed(walk, &|n| Ok(ac.sees_notice(n)? && may_push(w, &key, n.get("actorId").and_then(Value::as_str))?))?;
     let (rows, _) = take.finish();
     let waiting: Vec<Value> = rows
         .into_iter()
@@ -240,7 +235,7 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         "folder": folder_path(ac.folders()?.as_ref(), folder.as_ref().map(|f| str_of(f, "_id"))) })))
 }
 
-// TS: hub/convex/agentApi.ts:3054 (doc_update)
+// TS: hub/convex/agentApi.ts:3055 (doc_update)
 pub(super) fn doc_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, w, me, a, false)?;
     // A database row's page names its row, which takes a longer title than a page does.

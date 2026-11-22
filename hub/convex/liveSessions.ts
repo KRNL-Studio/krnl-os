@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { agentFor, HEARTBEAT_MS } from './agentApi';
 import { access, fail, memberOf } from './lib/access';
 import { claimLapsesAt } from './lib/claims';
+import { SESSION, validSessionId, type SessionRef } from './lib/sessionRoute';
 
 /*
  * Interactive Claude Code and Codex sessions on a device (KOB-13). The MCP server sends its CLI's own session id
@@ -13,16 +14,8 @@ import { claimLapsesAt } from './lib/claims';
  * apart; it is not a security boundary. A run has its own token and identity and records no session.
  */
 
-export const SESSION = v.object({
-  cli: v.union(v.literal('claude'), v.literal('codex')),
-  id: v.string(),
-  cwd: v.optional(v.string()),
-});
-export type SessionRef = { cli: 'claude' | 'codex'; id: string; cwd?: string };
-
 /** How long the Agents page lists a session after it was last seen. */
 export const SESSION_DAYS = 7;
-const SESSION_ID = /^[A-Za-z0-9-]{8,100}$/;
 const SHORTEST = 4;
 
 /** The folder's own name: a path says more about the device than the Agents page needs. */
@@ -44,7 +37,7 @@ async function handleFor(ctx: MutationCtx, agentId: Id<'members'>, id: string) {
 
 /** Note that a session of this agent called. A write at most every HEARTBEAT_MS, unless its folder changed. */
 export async function sessionSeen(ctx: MutationCtx, me: Doc<'members'>, key: Doc<'apiKeys'>, session: SessionRef) {
-  if (!SESSION_ID.test(session.id)) fail('bad_request', 'session.id must be the CLI’s own session id');
+  if (!validSessionId(session.id)) fail('bad_request', 'session.id must be the CLI’s own session id');
   const now = Date.now();
   const cwd = folderName(session.cwd);
   const row = await ctx.db
@@ -70,8 +63,7 @@ export async function sessionSeen(ctx: MutationCtx, me: Doc<'members'>, key: Doc
   });
 }
 
-/** Called by the agent API before the action itself, so reads (which cannot write) note the session too. Returns the
- *  session, for the action to act as (a claim belongs to a session, KOB-14). */
+/** Records the session after a query or action succeeds. Mutations note it in their own transaction. */
 export const seen = internalMutation({
   args: { tokenHash: v.string(), agent: v.string(), session: SESSION },
   returns: v.union(v.id('liveSessions'), v.null()),

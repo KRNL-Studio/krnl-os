@@ -172,6 +172,11 @@ pub fn search_tail(markdown: &str) -> Option<String> {
 /// TS: lib/knowledge.ts:103 richText: the words a person reads in blocks or a board, one line
 /// per block, cell, item or separate string, with adjacent inline runs joined.
 pub fn rich_text(value: &JsValue) -> AppResult<String> {
+    rich_text_with_limit(value, 100)
+}
+
+/// Read visible text using the nesting limit of the content format.
+pub fn rich_text_with_limit(value: &JsValue, max_depth: usize) -> AppResult<String> {
     const KEYS: [&str; 11] =
         ["text", "title", "name", "caption", "description", "label", "content", "value", "items", "body", "boardName"];
     struct Reader {
@@ -192,8 +197,8 @@ pub fn rich_text(value: &JsValue) -> AppResult<String> {
             Some(_) => false,
         }
     }
-    fn visit(r: &mut Reader, node: &JsValue, depth: usize, text: bool) -> AppResult<()> {
-        if depth > 100 {
+    fn visit(r: &mut Reader, node: &JsValue, depth: usize, max_depth: usize, text: bool) -> AppResult<()> {
+        if depth > max_depth {
             return Err(bad("Content nesting is too deep to search"));
         }
         match node {
@@ -212,7 +217,7 @@ pub fn rich_text(value: &JsValue) -> AppResult<String> {
                     if breaks {
                         r.flush();
                     }
-                    visit(r, child, depth + 1, text)?;
+                    visit(r, child, depth + 1, max_depth, text)?;
                 }
                 r.flush();
             }
@@ -222,7 +227,7 @@ pub fn rich_text(value: &JsValue) -> AppResult<String> {
                     r.flush();
                 }
                 for (key, child) in entries {
-                    visit(r, child, depth + 1, KEYS.contains(&key.as_str()))?;
+                    visit(r, child, depth + 1, max_depth, KEYS.contains(&key.as_str()))?;
                 }
                 if !inline {
                     r.flush();
@@ -233,7 +238,7 @@ pub fn rich_text(value: &JsValue) -> AppResult<String> {
         Ok(())
     }
     let mut r = Reader { out: Vec::new(), run: String::new() };
-    visit(&mut r, value, 0, true)?;
+    visit(&mut r, value, 0, max_depth, true)?;
     r.flush();
     Ok(r.out.join("\n"))
 }

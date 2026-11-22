@@ -143,7 +143,7 @@ impl Hist {
     fn agent(&self, key: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = crate::rpc::Ctx::new(&self.w.app, &nobody);
-        let call = Call { token_hash: key, agent, action, args: &args, session_id: None };
+        let call = Call { token_hash: key, agent, action, args: &args, session: None };
         let ran = self.w.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(|v| v.into_inner())));
         ran.unwrap()
     }
@@ -1090,6 +1090,38 @@ fn a_page_is_read_in_batches_with_no_cap_and_a_page_of_none_stops_at_the_first_r
     let all = h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": { "numItems": 1001, "cursor": null } }));
     assert_eq!(all["page"].as_array().unwrap().len(), 1001);
     assert_eq!(all["isDone"], true);
+}
+
+#[test]
+fn history_end_cursor_refuses_a_nul_before_reading_rows() {
+    let h = world("history-end-cursor-nul");
+    let end = json!([json!("user\0").to_string(), "0", "0", "\"row\""]).to_string();
+    let err =
+        h.w.call(
+            &h.rohit,
+            "history:list",
+            json!({
+                "paginationOpts": { "numItems": 1, "cursor": null, "endCursor": end }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(server_error(err), "U+0000 in a JSON value");
+}
+
+// TS: hub/server/engine/floatDigits.test.ts:277 an end cursor ignores keys beyond the index.
+#[test]
+fn history_end_cursor_ignores_unused_keys() {
+    let h = world("history-end-cursor-unused");
+    h.send(json!([session(json!({"id":"s1"})), session(json!({"id":"s2","startedAt":AT + 1}))]));
+    let list = |opts: Value| h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": opts }));
+    let first = list(json!({ "numItems": 1, "cursor": null }));
+    let keys = serde_json::from_str::<Vec<Value>>(first["continueCursor"].as_str().unwrap()).unwrap();
+    for extra in [json!(json!("unused\0").to_string()), json!("unused is not JSON")] {
+        let end = json!(keys.iter().cloned().chain([extra]).collect::<Vec<_>>()).to_string();
+        let page = list(json!({ "numItems": 1, "cursor": null, "endCursor": end }));
+        assert_eq!(page["page"], first["page"]);
+        assert_eq!(page["continueCursor"], end);
+    }
 }
 
 #[test]

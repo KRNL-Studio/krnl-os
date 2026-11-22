@@ -4,6 +4,78 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: restore normalizes managed destinations before mapping
+
+Decided for KOB-437 after review. Both restore implementations normalize route names
+and dot segments before writing placeholders or resolving claims. The Links walk keeps
+document order. A mapped archived target can be resolved with ordinary Docs access when
+its recorded provenance names the archive page and workspace being mapped.
+
+## 21 Nov 2026: product credentials belong to the device that holds them
+
+Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypted profile
+holds a random sealing key and the `productCredentials` table. A Docs credential is sealed
+to the link, project, product and origin. Native links carry a non-secret `credentialMode`
+that lets a replica configure the same product locally. Older imported links retain their
+unlink flow. The Docs actions and tools report when this device needs a token.
+Hosted provisioning remains governed by D4.
+
+On upgrade the migration moves live credentials and token IDs out of shared rows and
+removes those fields from legacy outbound operations. A readable legacy credential stays
+available locally. A sealed credential needs its original key. Old prototype batches
+follow the v2 reseed requirement. The Releases library can open device-sealed credentials.
+The release-link writers and callers switch to the local table in R5.
+
+## 21 Nov 2026: native clock continuations use creation time and row ID
+
+Decided for KOB-425. The encrypted `databaseRefreshCursorLocal` table records the last
+row ID for its marker's generation. The marker's timestamp and this ID identify the
+last processed row. An upgraded timestamp-only continuation replays the full boundary
+timestamp once. Recovery schedules a missing continuation from the committed marker
+and cursor when the scheduler starts or performs its periodic check.
+
+## 21 Nov 2026: legacy form URLs may have only a lookup hash
+
+Decided for m-sync-form-token after review. The encrypted local publication accepts an
+absent token when the old row retained a valid hash. Public requests still prove the token
+by hashing it. The list can show a token only when this profile knows it. An explicit
+regenerate creates a replacement local link even while the form is disabled.
+
+## 21 Nov 2026: credential migration follows the local reader
+
+Decided for m-sync-link-credential after review. A readable legacy Docs credential is
+resealed with the device key on its first authenticated use. Native accepts the same
+base64 key encodings as the hosted writer. Link creation checks its original link again
+before saving, so a peer's arriving link remains intact. Releases keeps its legacy
+reader and row shape until R5 can switch the reader and remove the inline fields in one
+migration.
+
+## 21 Nov 2026: archive restore revisions hold placeholders
+
+Decided in the v0.2 sync plan (KOB-437). Content commits inert `#attachment-unavailable`
+and `#document-unavailable` destinations in Markdown and blocks. Links receives the original
+archive again and resolves those destinations against the live target and its exclusive
+attachment claim. Managed IDs are decoded once before lookup. This also covers URLs with
+line terminators in their query or fragment.
+
+Both cores check the committed upload metadata and digest. Native also hashes the
+destination's stored chunks in the Links transaction. The hosted mutation interface
+exposes the upload's verified digest and metadata. Direct verification of the hosted
+backing object needs a storage engine hook.
+
+## 21 Nov 2026: a form's public link belongs to its publishing device
+
+Decided in the v0.2 sync plan (m-sync-form-token). Native stores the token and its hash in
+`databaseFormPublications` in the encrypted profile database. The form row carries its definition,
+publisher and enabled state. An authorized list adds the local token, and the public endpoint uses the
+local hash index. Publication and its local secret commit together. Disabling keeps the local token
+for re-enabling, and deleting the form removes it. A non-secret publication ID makes the previous
+link stop serving once it sees that another device has republished the form.
+
+The migration moves existing token pairs and removes their fields from both rows and the outbound
+operation log. A profile without a usable pair can publish again to create a local link. Already
+sealed prototype batches follow the v2 reseed requirement.
+
 ## 21 Nov 2026: workspace owners can purge retained native file orphans
 
 Decided for m-sweep-sync-claim. `filesAccess:listRetainedOrphans` lists unclaimed metadata
@@ -237,6 +309,24 @@ success-only body buffering with the 20 MB cap
 `krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
 without waiting for the response body.
 
+## 2026-11-21 · Member-device public ingress (KOB-187)
+
+A designated member device can explicitly bind an ingress-only Unix socket for one configured HTTPS
+hostname and workspace. A supervised named Cloudflare Tunnel forwards to that socket. The public
+listener checks the raw host, method and path, accepts a single connector-supplied client address,
+and bounds request volume, concurrency, size and duration before serving forms. Cloudflare terminates
+browser HTTPS. The native listener uses the local store and sends no request to KRNL OS's hosted
+application. H3 owns activation and withdrawal of the enrolled home profile.
+
+## 2026-11-21 · Member-device form links (KOB-187)
+
+The native ingress serves the existing form controller at the exact single-token path, keyed by the
+ingress address and scoped to the configured workspace on every lookup and write. The current
+single-device build adds the configured HTTPS URL to its authorised Forms list while the home profile
+is attached. Hosted links and the native app's unconfigured loopback links retain their existing
+behaviour. A14 adds device-local publication ownership for synced profiles. Moving publication to
+another device requires republishing with a new token.
+
 ## 21 Nov 2026: shared work queue attempts reserve their working revision
 
 Decided for KOB-448. Shared work queue mutations run at the workspace authority.
@@ -253,6 +343,13 @@ same run ID on retry. The attempt uses the existing job `runId` field. Its run
 must match the verified credential at submission. Review or recovery can cancel
 an unstarted associated run and retire its reservation in the same transaction.
 A redeemed run needs confirmed stop before review or recovery can proceed.
+
+## 21 Nov 2026: imported open work queue snapshots stay inert
+
+A workspace export can be followed by hosted claims, recoveries and completions.
+Without a source cutover, native import keeps queued, working and in-review job
+fields under `issues.workQueue`. Native cannot claim or recover these snapshots.
+A locally configured job uses the usual queue rules.
 
 ## 21 Nov 2026: shared run claims require an authority fence before launch
 
@@ -275,6 +372,40 @@ the authority's active holds in the same write transaction. The host installs
 the signed pin and forwards other devices' authorized commands in H2. R3
 uses the redemption permit before spawning. Standalone runner calls retain
 their current contract.
+
+## 21 Nov 2026: the desktop links and imports with a GitHub user token
+
+Decided in KOB-187, plan G2. The owner or admin uses their local GitHub user credential to list
+installations and repositories. Linking and each issue import batch prove repository access before
+fetching and again before committing. The desktop claims an installation when a repository first
+links and rejects an installation claimed by another workspace. Single-device writes use the
+existing repository and issue helpers. Sync authority integration (R7) is pending. New native
+links start with automatic issue movement off while GitHub activity polling is pending (G3).
+
+## 21 Nov 2026: the desktop confirms GitHub sign-in through Device Flow
+
+Decided in KOB-187, plan G1. A desktop build with the KRNL GitHub App's public Client ID lets a
+workspace owner or admin request a code. The app opens GitHub in the default browser and asks
+the person to confirm the account it verified with GitHub before saving the rotating token pair
+in the system keychain for the local profile. Renewal is serialised with account replacement and
+disconnect. An uncertain renewal requires a fresh sign-in. The hosted installation callback
+and installation-token flow continue to use their existing configuration.
+
+## 21 Nov 2026: the desktop GitHub webhook is disabled
+
+KOB-187 decision D1 keeps the hosted callback and webhook in the headless core for parity.
+The desktop setup route redirects home and its webhook returns 503. The loopback desktop uses
+Device Flow for user approval and will use polling for GitHub activity (plan G3 and decision D2).
+The agent GitHub tools that fetch from GitHub still require the hosted App configuration, so a
+device key or a run cannot borrow a person's GitHub sign-in.
+
+## 21 Nov 2026: Linux desktop deletion asks polkit for administrator authentication
+
+The Linux shell extends native deletion reauthentication to an active local desktop session.
+It uses the root-managed `studio.krnl.os.delete-local-data` polkit action and requires a fresh
+administrator challenge. Without the policy or a session agent, both schedules stay blocked.
+The same profile-bound proof and deletion schedules apply on macOS and Linux. See
+[Linux deletion authentication](../docs/linux-deletion-auth.md) for package setup and checks.
 
 ## 21 Nov 2026: native issue assignments and former numbers survive settlement
 
@@ -313,6 +444,20 @@ failures. The signed-policy host records the authority's display name under
 queue untouched when asked to retry. H2 supplies the authenticated delivery adapter
 and must reconcile queued work before an authority handoff.
 
+## 21 Nov 2026: kept databases move in while the core serves (KOB-500)
+
+Hosted reads its database tables directly. The desktop starts serving health and the UI while
+its scheduler promotes legacy imports. Queries can find a kept database and its rows once their
+transaction commits. The promotion reads bounded pages inside that transaction, so a query
+cannot see a newly promoted database before its rows and views arrive.
+
+## 21 Nov 2026: GitHub setup follows the native sign-in (KOB-187)
+
+Hosted checks the browser's active WorkOS session. The core uses the running app's launch
+token and local sign-in binding to constrain the browser proof. Restarting the app or replacing
+the binding invalidates the proof. The callback checks the binding again when it saves the
+installation.
+
 ## 21 Nov 2026: shared release link changes and purges use the project reservation
 
 Decided for m-releases-device-races. The enrolled profile uses the verified baseline
@@ -341,14 +486,6 @@ cell is empty. The host can advance the dirty generation across transactions and
 acknowledges it after all affected rows are current. Computed filters and sorts check
 their own database dependencies.
 
-## 21 Nov 2026: native clock continuations use creation time and row ID
-
-Decided for KOB-425. The encrypted `databaseRefreshCursorLocal` table records the last
-row ID for its marker's generation. The marker's timestamp and this ID identify the
-last processed row. An upgraded timestamp-only continuation replays the full boundary
-timestamp once. Recovery schedules a missing continuation from the committed marker
-and cursor when the scheduler starts or performs its periodic check.
-
 ## 21 Nov 2026: kept database relation indexes rebuild in pages
 
 Decided for KOB-423 and KOB-509. The encrypted `databases.timeRefresh` note carries
@@ -372,6 +509,14 @@ destination filter applies to the kept editor payloads.
 
 The import plan version is 2. Both devices must attest the same plan before accepting
 a shared import. Local profiles can continue to use their previously imported rows.
+
+## 21 Nov 2026: a native terminal is published after target exec succeeds
+
+Decided in KOB-396. The kit receives the target's exec result directly for pipe runs
+and through a helper in a systemd scope. Native runs use the helper inside their
+terminal, including without a scope. The daemon publishes the terminal only after the
+target's positive reply. If startup cannot be verified, the launch record preserves
+the hold.
 
 ## 21 Nov 2026: native run links follow the current parent and mentions keep their sources
 
@@ -405,6 +550,13 @@ shared profile replaces the view ID. Publication creates a shared row and withdr
 deletes the shared row while creating a personal row for the member making the change.
 Saved document links resolve previous IDs through opaque aliases after the usual database
 and view checks.
+
+## 21 Nov 2026: native file references use both loopback hostnames
+
+KOB-443 applies the native server's host check to file links in pages and revisions.
+Both `localhost` and `127.0.0.1` are valid over HTTP on the app's bound port. The
+hosted backend recognises only its configured origin. Both accept durable
+`atlas://file/…` references.
 
 ## 21 Nov 2026: native attachment manifests bind the admitted claim and digest
 
@@ -484,6 +636,22 @@ Decided for KOB-435 and KOB-510. V2 export, batch verification and row admission
 affect routing. Onboarding checks the installed baseline's workspace and full import origin
 against signed controls before it activates capture and binds sign-in.
 
+## 21 Nov 2026: device pairing stays on the desktop loopback listener (KOB-478)
+
+The desktop binds to `127.0.0.1` and accepts only its own loopback Host header
+(`krnl-api/src/lib.rs`, `bind` and `local_only`). Its `/api/pair` route serves callers on the
+same machine. Hosted pairing serves its public origin. Keeping the desktop listener local
+preserves the trust boundary of the app's other routes. Remote device pairing needs a transport
+that expressly exposes pairing without exposing the rest of the desktop API.
+
+## 21 Nov 2026: desktop health checks the local store (m-routes-leftovers)
+
+TypeScript checks Postgres and the core checks the local store. Both report the database status,
+timing on success and the commit if known. A cron-authorized `?deep=1` also checks hosted
+configuration on TypeScript. On the core that check returns an empty configuration list because
+the hosted services are absent. Builds with test identities still report `people: true` for the
+side-by-side runner (`krnl/tools/side-by-side/run.mjs:316`).
+
 ## 21 Nov 2026: shared GitHub writes run at the workspace authority
 
 Decided for KOB-187. A native shared workspace keys GitHub installations by workspace and
@@ -504,6 +672,13 @@ that provenance and applies the digest in its signed workspace. Local poll deliv
 carry the workspace ID. Shared pull and push release capture uses the R6 producer. H2 wires
 the verified callers to these handlers. Shared calls through a legacy mutation entry point
 return `unavailable`.
+
+## 21 Nov 2026: native OS proof supports the 64-bit release targets (m-os-proof-32bit)
+
+The desktop releases support 64-bit Linux and macOS. The native clock conversion
+(`krnl-api/src/native_auth.rs`, `continuous_time`) uses the clock types on those targets.
+Some 32-bit Linux ABIs would need an explicit widening conversion. Revisit that with the
+first 32-bit release target. Hosted sign-in uses the service session and has no native clock.
 
 ## 21 Nov 2026: native database relation edges are local projections
 
@@ -632,12 +807,12 @@ inactive reservation. The receiver enforces contiguous full-sized nonfinal fragm
 Admission reserves space for the final frame. Pairing allows the same ten-minute confirmation
 window and three thirty-second transport windows as the existing native pairing server.
 
-## 21 Nov 2026: restore normalizes managed destinations before mapping
+## 21 Nov 2026: restart requires a verified process container to release a run
 
-Decided for KOB-437 after review. Both restore implementations normalize route names
-and dot segments before writing placeholders or resolving claims. The Links walk keeps
-document order. A mapped archived target can be resolved with ordinary Docs access when
-its recorded provenance names the archive page and workspace being mapped.
+Decided in KOB-419. Both runners tag their process container in the saved launch record.
+The native runner starts PTY sessions. The kit runner starts process groups. Either can
+recover a systemd scope. An empty leading process group cannot establish that an
+uncontained run is gone, so both runners preserve its hold for its owner.
 
 ## 21 Nov 2026: verified onboarding can resume enrollment and adopt an exact import
 
@@ -665,21 +840,12 @@ commits the original resource scope and action. The host authorizes that scope u
 rights even when the effect deleted the target. The active epoch is required for new execution.
 A recovered start reply never grants another launch permit.
 
-## 21 Nov 2026: credential migration follows the local reader
+## 21 Nov 2026: an unverified terminal cleanup stays held
 
-Decided for m-sync-link-credential after review. A readable legacy Docs credential is
-resealed with the device key on its first authenticated use. Native accepts the same
-base64 key encodings as the hosted writer. Link creation checks its original link again
-before saving, so a peer's arriving link remains intact. Releases keeps its legacy
-reader and row shape until R5 can switch the reader and remove the inline fields in one
-migration.
-
-## 21 Nov 2026: legacy form URLs may have only a lookup hash
-
-Decided for m-sync-form-token after review. The encrypted local publication accepts an
-absent token when the old row retained a valid hash. Public requests still prove the token
-by hashing it. The list can show a token only when this profile knows it. An explicit
-regenerate creates a replacement local link even while the form is disabled.
+Decided in KOB-404. Stopping a macOS run can signal the leader's group while it still owns
+the process ID. A terminal job can move into another group, so an uncontained run that
+requires cleanup ends with a hold and a message asking its device owner to verify the
+remaining processes before releasing it.
 
 ## 21 Nov 2026: the baseline source publishes the imported document seed
 
@@ -708,6 +874,53 @@ needed by other pages or revision history. An enrolled device excludes the pinne
 workspace's storage from orphan sweep, including in the final delete transaction. Rows
 whose workspace is ambiguous are retained on an enrolled device. The upload nonce cleanup,
 standalone arrival grace and existing explicitly authorised purge use their existing rules.
+
+## 21 Nov 2026: board JSON keeps the core's number and text limits (m-js-values)
+
+Keep the current desktop behaviour for v0.1.0. Revisit an individual case when a supported
+client or saved board depends on it.
+
+The hosted board and agent code uses JavaScript numbers and UTF-16. The core's JSON parser
+refuses a lone surrogate escape or a number outside the supported range
+(`board_ops.rs`, `parse_board_json`). Board output already uses JavaScript-style number
+rendering, including zero and rounding to a double (`Node::json`).
+The core's 40-unit diagnostic truncation stops at a whole character (`agent_boards.rs`,
+`shown`, and `js.rs`, `js_slice`). Resize undo spreads a string into Unicode characters
+(`board_ops.rs`, `assign`), where the hosted spread uses UTF-16 units.
+Field handling keeps the existing own-property checks and board ID rules. The base64 decoder
+for a stored board image digest can accept partial padding that hosted `atob` refuses
+(`agent_api/boards.rs`, `digest_hex`).
+
+## 21 Nov 2026: relation settings compare by key and value (KOB-430)
+
+Keep the core's sorted JSON maps. Reordering keys in a relation setting preserves its target,
+direction and paired property. The core accepts the reorder and emits no schema change for it
+(`database_relations.rs`, `prepare_relations`, and `krnl-store/src/track.rs`).
+The hosted write checks compare JSON text, so a reorder can be refused as a relation target change
+or counted as a schema change (`hub/convex/lib/databaseRelations.ts:115` and
+`hub/server/engine/runtime.ts:285`). Changing an actual relation setting still requires removing
+and recreating the relation.
+
+## 21 Nov 2026: unusual database view requests keep the desktop evaluator's limits (KOB-409)
+
+Keep the following differences for requests and stored rows the hub client does not produce.
+The stored-data cases would widen the desktop query or require a fuller PostgreSQL cast implementation.
+
+- Node's base64url decoder can stop at characters the core skips (`cursor_keys` and
+  `base64_lenient`). A hand-written view cursor can therefore decode on the core alone.
+- A valid cursor sent with `rowIds` passes the core's cursor checks and the IDs select the
+  rows. The hosted query refuses its unused cursor parameters. The client sends a null
+  cursor with changed row IDs.
+- For a nested view with sorts, PostgreSQL can join a first ancestor from another database.
+  The core reads only this database's rows and falls back to the child's sort values
+  (`database_view` and `view`).
+- PostgreSQL accepts text array literals as cursor paths and some float spellings, such as
+  hexadecimal floats, inside paths. The core accepts JSON arrays and its decimal and
+  special float syntax (`key_param` and `float8`).
+- PostgreSQL can compute calendar days outside the core's timezone and epoch range. The
+  core answers “timestamp out of range” for those values (`micros_of_seconds` and `zone_day`).
+
+The hosted reference is `hub/server/engine/databaseQuery.ts` in `compileDatabaseView`.
 
 ## 21 Nov 2026: shared document intents carry causal checkpoint heads
 
@@ -741,33 +954,48 @@ return the merged snapshot. Native submissions compare the token in the write tr
 A retry with the original 128-bit request ID and payload returns its accepted base token
 while its update remains admitted. Standalone editor calls keep their numeric contract.
 
-## 21 Nov 2026: archive restore revisions hold placeholders
+## 21 Nov 2026: issue export Markdown includes kept activity
 
-Decided in the v0.2 sync plan (KOB-437). Content commits inert `#attachment-unavailable`
-and `#document-unavailable` destinations in Markdown and blocks. Links receives the original
-archive again and resolves those destinations against the live target and its exclusive
-attachment claim. Managed IDs are decoded once before lookup. This also covers URLs with
-line terminators in their query or fragment.
+Native issue Markdown uses the same merged activity scan as the native table export.
+Kept activity shares the live ordering and count limit, and a live copy takes precedence.
+The hosted exporter reads the same activity from its live index.
 
-Both cores check the committed upload metadata and digest. Native also hashes the
-destination's stored chunks in the Links transaction. The hosted mutation interface
-exposes the upload's verified digest and metadata. Direct verification of the hosted
-backing object needs a storage engine hook.
+## 21 Nov 2026: exports check kept document and database parents
 
-## 21 Nov 2026: product credentials belong to the device that holds them
+A legacy native export can read a kept parent after checking its workspace stamp and the
+same project and folder access used for a live parent. A live copy takes precedence.
+An unresolved kept page stays out of the export. The hosted backend reads live parents.
 
-Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypted profile
-holds a random sealing key and the `productCredentials` table. A Docs credential is sealed
-to the link, project, product and origin. Native links carry a non-secret `credentialMode`
-that lets a replica configure the same product locally. Older imported links retain their
-unlink flow. The Docs actions and tools report when this device needs a token.
-Hosted provisioning remains governed by D4.
+## 21 Nov 2026: imported keys and incomplete work stay inert
 
-On upgrade the migration moves live credentials and token IDs out of shared rows and
-removes those fields from legacy outbound operations. A readable legacy credential stays
-available locally. A sealed credential needs its original key. Old prototype batches
-follow the v2 reseed requirement. The Releases library can open device-sealed credentials.
-The release-link writers and callers switch to the local table in R5.
+`krnl-import` keeps API key rows aside because an export leaves out the token hash and hint.
+A key made on the hosted app cannot authenticate against the core from this data.
+
+An unfinished run stays kept because its claim, resume and execution state cannot be
+recreated. Ended runs import as history. A scheduled function supplied by a legacy file stays
+kept because workspace exports exclude scheduler state and the function may already have run.
+Keeping these records neither restores an authority nor schedules new work.
+
+## 21 Nov 2026: a table port includes move-in for its kept rows
+
+Every workspace table carried by the hosted export must have a native table at release
+(`krnl/crates/krnl-import/src/tests.rs`, `carried_follows_the_cascade_maps_export_rules`).
+A later release that adds a carried table also moves compatible rows kept by existing
+installs through the native change log, with their original ids and creation times.
+
+## 21 Nov 2026: hierarchy edits include kept database descendants
+
+Before changing a row's parent, order or archive state, the core moves in its verified
+descendants from the same database and workspace. They then use the existing depth, archive
+and relation rules. A legacy row whose ownership cannot be verified stays kept. The hosted
+backend already has these rows in its database tables.
+
+## 21 Nov 2026: deletion follows kept row ownership and file claims
+
+The hosted backend walks live rows. The core also checks kept sub-items and their incoming edges
+during a purge, within the original workspace and database. Move-in checks the same ownership
+before it promotes a row or claim. A file still claimed in a surviving workspace keeps its bytes
+and moves its storage accounting to that workspace, following the live-file deletion rule.
 
 ## 21 Nov 2026: scoped key wraps bind readers and policy epochs
 
@@ -859,19 +1087,6 @@ blocked. If both membership and scope controls pin a stream, their common verifi
 bounds replay. The repair transaction publishes the replacement accepted head after it has
 rebuilt the affected app rows and dependencies.
 
-## 21 Nov 2026: a form's public link belongs to its publishing device
-
-Decided in the v0.2 sync plan (m-sync-form-token). Native stores the token and its hash in
-`databaseFormPublications` in the encrypted profile database. The form row carries its definition,
-publisher and enabled state. An authorized list adds the local token, and the public endpoint uses the
-local hash index. Publication and its local secret commit together. Disabling keeps the local token
-for re-enabling, and deleting the form removes it. A non-secret publication ID makes the previous
-link stop serving once it sees that another device has republished the form.
-
-The migration moves existing token pairs and removes their fields from both rows and the outbound
-operation log. A profile without a usable pair can publish again to create a local link. Already
-sealed prototype batches follow the v2 reseed requirement.
-
 ## 21 Nov 2026: native sync history has indexed, durable pages
 
 Decided for KOB-447 and KOB-462. The encrypted sync database keeps v2 signed history under
@@ -900,12 +1115,34 @@ grants and folder audiences come from signed controls. The data stream filters l
 projections, ephemeral state, sign-in, form tokens and product credentials. Storage metadata
 uses the separately authorized attachment manifest path. Legacy sync keeps its v1 table map.
 
+## 21 Nov 2026: Purging a page preserves existing file access
+
+Decided in KOB-431 and KOB-501 for both backends. A surviving page in the same workspace can
+keep a file it already shows in its body, pending edits or revisions. The sole claim moves as a
+detached claim and keeps the original page's project and folder access. A reference in another
+workspace needs its own existing claim to keep the file. Workspace purge moves the storage
+accounting to that claim's workspace so later batches can finish.
+
 ## 21 Nov 2026: pairing requires a verified local sign-in selection
 
 Decided for KOB-391 after review. The existing device reads its local binding before approving
 pairing. A binding marked `legacy_unverified` requires local reselection before the device
 writes any enrolment entries or names an app user in the welcome. Standalone sign-in can
 continue using the local binding. An unbound device may pair without naming an app user.
+
+## 21 Nov 2026: End on a native run terminal cancels the run
+
+Decided in KOB-418. Ending a live run from its native terminal enters the same stop path as
+cancelling the run. Without a systemd scope, krnld on Linux also stops jobs in the terminal's
+other process groups using process handles opened while the session ID is pinned. The Node
+runner has no native terminal End command. If ownership cannot be verified, a held run stays
+held.
+
+## 21 Nov 2026: Yjs compares table widths by array position
+
+Decided in KOB-454. The upstream `y-prosemirror` writer compares arrays as objects and skips null
+values. The core's writer (`krnl/crates/krnl-docs/src/yjs.rs`) compares array lengths and positions so
+a change from `[120]` to `[120, null]` reaches Yjs. It still skips null fields in attribute objects.
 
 ## 21 Nov 2026: v2 sync reduces fields within one row creation
 
@@ -990,15 +1227,16 @@ turned off, and its reader takes a stack frame for every level: text nested deep
 thread out of stack (serde_json's own documentation of `disable_recursion_limit` warns of it), which
 stops the whole app, not the one call.
 
-Board text that nests deeper than 512 levels is now refused before it is read, as JSON that does not
-parse: "Invalid board snapshot", "Invalid board change", "Board is not valid JSON" or "That change is
-not valid JSON", by where it arrived. It is the limit pages already have
-(`krnl/crates/krnl-docs/src/document.rs`, `MAX_STORED_JSON_DEPTH`), counted without parsing. Between
-201 and 512 levels the answer is still `main`'s "Board nesting is too deep". Past 512, `main` would say
-"Board nesting is too deep" where its other checks pass, and the core says the text is not valid. No
-board the app makes nests past a few dozen levels.
+New board text is refused without deserializing it when it exceeds 201 container levels.
+From 202 through 512 levels the core and hosted say "Board nesting is too deep". Above
+512, the core keeps the original invalid-JSON refusal for new input. The iterative
+desktop snapshot reader can now read older snapshots beyond both limits without
+growing the stack. A checkpoint of a legacy snapshot may keep or reduce its depth.
+The existing board and replay size limits still apply.
 
 ## 21 Nov 2026: an open work queue job comes back as it was
+
+The decision “imported open work queue snapshots stay inert” above superseded this earlier policy.
 
 Decided by the orchestrator.
 
@@ -1045,6 +1283,8 @@ a local identity at launch and installs its native reauthentication verifier
 
 ## 21 Nov 2026: desktop health reports local liveness
 
+This earlier decision was superseded by “desktop health checks the local store” above.
+
 TypeScript checks Postgres reachability and reports the deployed commit and database timing on
 success. A cron-authorized `?deep=1` also checks hosted configuration
 (`hub/server/handler.ts:220-241,438`). The local `GET /api/health` returns `{ok: true, people: …}` for
@@ -1053,6 +1293,9 @@ server and reports whether the running build serves test identities. The desktop
 store before it starts the server (`krnl/crates/krnl-desktop/src/main.rs:260-288`).
 
 ## 21 Nov 2026: desktop GitHub needs Device Flow and polling
+
+This records the state before Device Flow. See the GitHub decisions above for current desktop
+sign-in and webhook behaviour. Polling is still pending.
 
 Under KOB-187 decision D1, TypeScript and the core read six `GITHUB_*` settings from the
 environment (`hub/convex/lib/github.ts:18-29`, `krnl/crates/krnl-api/src/functions/github_lib.rs:53-69`,
@@ -1351,9 +1594,8 @@ dialog and keeps an in-memory proof bound to the open profile for 10 minutes. Wi
 refusal is the same as `main`'s: `reauth` "Sign in again to confirm. Deleting needs a sign-in from the
 last 10 minutes."
 
-Only macOS has a prompt today (LocalAuthentication). On Linux, Windows and a headless core the route
-answers `unavailable` and both schedules keep refusing with `reauth`, so neither a local profile nor a
-workspace can be deleted there until the platform has a prompt.
+macOS uses LocalAuthentication. Linux support is recorded above. On Windows and a headless core
+the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.

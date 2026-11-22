@@ -3,7 +3,7 @@
 //! tables changed and the window re-runs the queries that read them. The topic names and their
 //! rules are today's (wire-protocol notes, section 6), so the UI's client needs no change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -49,16 +49,31 @@ impl Topics {
     pub fn deps(&self, read: &Read, scopes: &Scopes, may_hear: Option<&dyn Fn(&str) -> bool>) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for (scope, tables) in &scopes.0 {
+            // Older write receipts can still name tables that never reach live subscribers.
+            let tables: Vec<_> = tables.iter().filter(|table| public_dependency(table)).collect();
+            if tables.is_empty() {
+                continue;
+            }
             let Some(home) = home_of(read, scope)? else { continue };
             if let Some(f) = may_hear {
                 if !f(&home) {
                     continue;
                 }
             }
-            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables.iter().collect::<Vec<_>>() }));
+            // TS: hub/server/engine/runtime.ts:427 topicsOf. Old write receipts can still carry row-specific event keys.
+            let tables: BTreeSet<_> = tables
+                .iter()
+                .map(|table| if table.starts_with("databaseRow:") { "databaseRows" } else { table.as_str() })
+                .collect();
+            out.push(json!({ "topic": self.topic(scope, &home), "tables": tables }));
         }
         Ok(out)
     }
+}
+
+/// System tables are never sent as live dependencies.
+pub(crate) fn public_dependency(table: &str) -> bool {
+    !table.starts_with('_')
 }
 
 /// The home of a scope: `g`, `u<user>`, or `w<workspace>` (an `id:` scope lives in its row's workspace).
@@ -155,6 +170,32 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TS: hub/server/engine/readwrite.test.ts (live dependencies are ordered by scope and table).
+    #[test]
+    fn dependencies_are_sorted_by_scope_then_table() {
+        let world = crate::functions::agent_api::tests::World::new("live-dependency-order");
+        let mut scopes = Scopes::default();
+        for (scope, table) in [
+            ("ws:z", "runs"),
+            ("ws:z", "apiKeys"),
+            ("global", "workspaces"),
+            ("ws:a", "messages"),
+            ("ws:a", "channels"),
+        ] {
+            scopes.add(scope, table);
+        }
+        let topics = Topics::new([0; 32]);
+        let actual = world.app.store.read(|read| topics.deps(read, &scopes, None)).unwrap();
+        assert_eq!(
+            actual,
+            [
+                json!({ "topic": topics.topic("global", "g"), "tables": ["workspaces"] }),
+                json!({ "topic": topics.topic("ws:a", "wa"), "tables": ["channels", "messages"] }),
+                json!({ "topic": topics.topic("ws:z", "wz"), "tables": ["apiKeys", "runs"] }),
+            ]
+        );
+    }
 
     /// Same secret and scope as today's backend gives the same topic (hub/server/engine/runtime.ts topicFor).
     #[test]

@@ -139,8 +139,16 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
         if !is_id_of(&claim_id, table) || w.moved_in_already(&claim_id)? {
             return stays("a claim is here already, or has an id of another table");
         }
-        if w.get(parent, fields.get(field).and_then(Value::as_str).unwrap_or_default())?.is_none() {
-            return stays("a claim's page, issue or board is not here");
+        // Board media has no workspace field. Its import stamp identifies the board's workspace.
+        let workspace: String = w
+            .conn()
+            .query_row("select workspaceId from importedRows where id = ?1", [&claim_id], |row| row.get(0))
+            .map_err(anyhow::Error::from)?;
+        let home = w.get(parent, fields.get(field).and_then(Value::as_str).unwrap_or_default())?;
+        if (table.in_workspace() && fields.get("workspaceId").and_then(Value::as_str) != Some(&workspace))
+            || home.is_none_or(|home| home.get("workspaceId").and_then(Value::as_str) != Some(&workspace))
+        {
+            return stays("a claim's page, issue or board is not in its workspace");
         }
         claims.push(Claim { table, id: claim_id, created: claim_created, doc: fields });
     }

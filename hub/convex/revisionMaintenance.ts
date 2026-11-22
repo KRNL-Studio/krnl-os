@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { revisionPage } from '../server/engine/runtime';
 import { internalMutation } from './_generated/server';
 import { internal } from './_generated/api';
 import { isRestoreRevision, OLD_HISTORY_BYTES } from './lib/revisions';
@@ -19,11 +20,7 @@ export const compact = internalMutation({
   handler: async (ctx, a): Promise<null> => {
     if (!(await ctx.db.get('docs', a.docId))) return null;
     if ((a.phase ?? 'protect') === 'protect') {
-      const rows = await ctx.db
-        .query('docRevisions')
-        .withIndex('by_docId_and_revision', (q) => q.eq('docId', a.docId))
-        .order('desc')
-        .paginate({ numItems: 50, cursor: a.cursor ?? null });
+      const rows = await revisionPage(a.docId, a.cursor ?? null);
       for (const row of rows.page) {
         if (!isRestoreRevision(row)) continue;
         const sourceRevision = row.restoredFrom ?? Number(row.reason?.match(/restore revision (\d+)/i)?.[1]);
@@ -50,11 +47,7 @@ export const compact = internalMutation({
       .withIndex('by_docId_and_revision', (q) => q.eq('docId', a.docId))
       .order('desc')
       .first();
-    const rows = await ctx.db
-      .query('docRevisions')
-      .withIndex('by_docId_and_createdAt', (q) => q.eq('docId', a.docId).lt('createdAt', a.cutoff))
-      .order('desc')
-      .paginate({ numItems: 50, cursor: a.cursor ?? null });
+    const rows = await revisionPage(a.docId, a.cursor ?? null, a.cutoff);
     let hour = a.hour;
     let authors = new Set(a.authors ?? []);
     let oldBytes = a.oldBytes ?? 0;

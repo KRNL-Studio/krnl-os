@@ -14,24 +14,7 @@ use super::config::join;
 use super::cwd::{mtime_ms, now_ms, resolve_cwd, resume_cwd, system_ms};
 use super::js::string_number;
 use super::tools::Level;
-use super::{Config, Hub, Preset, Run};
-
-// TS: atlas-runner.mjs RESUME_FAIL_MS
-const RESUME_FAIL_MS: f64 = 30_000.0;
-
-// TS: atlas-runner.mjs RESUME_FAIL_MS
-pub(super) fn resume_fail_ms() -> f64 {
-    resume_fail_value(std::env::var("ATLAS_RUNNER_RESUME_FAIL_MS").ok().as_deref())
-}
-
-fn resume_fail_value(value: Option<&str>) -> f64 {
-    let n = value.map_or(f64::NAN, string_number);
-    if n == 0.0 || n.is_nan() {
-        RESUME_FAIL_MS
-    } else {
-        n
-    }
-}
+use super::{Config, Preset, Run};
 
 // TS: atlas-runner.mjs SESSION_ID, /^[A-Za-z0-9_-]{8,80}$/
 fn session_id(id: &str) -> bool {
@@ -69,53 +52,6 @@ fn codex_time(name: &str) -> Option<[i32; 6]> {
         parts[i] = digits.iter().fold(0, |n, b| n * 10 + i32::from(b - b'0'));
     }
     Some(parts)
-}
-
-// TS: atlas-runner.mjs RESUME_REFUSED,
-// /no conversation found|session[^\n]{0,40}not found|no (?:such )?(?:session|conversation|thread)|could not (?:find|load|resume)[^\n]{0,40}(?:session|conversation|thread|rollout)/i
-fn resume_refused(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    if text.contains("no conversation found") {
-        return true;
-    }
-    if text.match_indices("session").any(|(at, _)| after_gap(&text[at + 7..], &["not found"])) {
-        return true;
-    }
-    for such in ["", "such "] {
-        for kind in ["session", "conversation", "thread"] {
-            if text.contains(&format!("no {such}{kind}")) {
-                return true;
-            }
-        }
-    }
-    for (at, _) in text.match_indices("could not ") {
-        for verb in ["find", "load", "resume"] {
-            if text[at + 10..]
-                .strip_prefix(verb)
-                .is_some_and(|rest| after_gap(rest, &["session", "conversation", "thread", "rollout"]))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn after_gap(text: &str, words: &[&str]) -> bool {
-    let mut units = 0;
-    for (at, c) in text.char_indices() {
-        if words.iter().any(|w| text[at..].starts_with(w)) {
-            return true;
-        }
-        if c == '\n' {
-            return false;
-        }
-        units += c.len_utf16();
-        if units > 40 {
-            return false;
-        }
-    }
-    false
 }
 
 #[derive(Debug, Default)]
@@ -416,24 +352,6 @@ pub(super) fn codex_session_of(
     Some(id)
 }
 
-// TS: atlas-runner.mjs resumeFailed
-pub(super) async fn resume_failed(hub: &Hub, run: &Run, ring: &str) -> bool {
-    let answer = hub.api("run_update", &serde_json::json!({ "id": run.id })).await.ok();
-    resume_failed_reply(answer.as_ref(), ring)
-}
-
-fn resume_failed_reply(hub: Option<&Value>, ring: &str) -> bool {
-    if let Some(hub) = hub.filter(|h| truthy(h)) {
-        if hub.get("status").and_then(Value::as_str) != Some("running") {
-            return false;
-        }
-    }
-    if let Some(acted) = hub.and_then(|h| h.get("acted")).and_then(Value::as_bool) {
-        return !acted;
-    }
-    resume_refused(ring)
-}
-
 // TS: atlas-runner.mjs codexResume
 pub(super) fn codex_resume(cmd: &[String], id: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -454,12 +372,6 @@ pub(super) fn codex_resume(cmd: &[String], id: &str) -> Vec<String> {
         i += 1;
     }
     out
-}
-
-#[derive(Debug, Default)]
-pub(super) struct Attempt {
-    pub fresh: bool,
-    pub note: Option<String>,
 }
 
 #[derive(Debug)]
@@ -484,7 +396,6 @@ pub(super) async fn session_for(
     env: &SessionEnv,
     agent: &str,
     run: &Run,
-    attempt: &Attempt,
     level: Level,
 ) -> anyhow::Result<SessionPlan> {
     let cmd = if level == Level::Edit {
@@ -504,8 +415,8 @@ pub(super) async fn session_for(
             session: Session { preset: None, id: None, resumed: false, note: None },
         });
     };
-    let mut note = attempt.note.clone();
-    let want = run.resume.as_ref().filter(|want| !attempt.fresh && truthy(want));
+    let mut note = None;
+    let want = run.resume.as_ref().filter(|want| truthy(want));
     if let Some(want) = want {
         let id = want.get("sessionId").and_then(Value::as_str).filter(|id| session_id(id));
         let live = want.get("live").is_some_and(truthy);
@@ -629,7 +540,7 @@ mod tests {
         }
 
         async fn plan(&self, cfg: &Config, agent: &str, run: &Run, level: Level) -> SessionPlan {
-            session_for(cfg, &self.0, &SessionEnv::default(), agent, run, &Attempt::default(), level).await.unwrap()
+            session_for(cfg, &self.0, &SessionEnv::default(), agent, run, level).await.unwrap()
         }
     }
 
@@ -736,52 +647,6 @@ mod tests {
             946_764_000_000.0
         );
         assert!(local_ms_with([2000, 1, 1, 0, 0, 0], |_| None).is_nan());
-    }
-
-    #[test]
-    fn resume_refusals_cover_every_alternative_and_gap_boundary() {
-        assert!(resume_refused("prefix NO CONVERSATION FOUND suffix"));
-        assert!(resume_refused("sessionnot found"));
-        assert!(resume_refused(&format!("session{}not found", "x".repeat(40))));
-        assert!(!resume_refused(&format!("session{}not found", "x".repeat(41))));
-        assert!(resume_refused(&format!("session{}not found", "😀".repeat(20))));
-        assert!(!resume_refused(&format!("session{}not found", "😀".repeat(21))));
-        assert!(resume_refused("Session\rnot found"));
-        assert!(!resume_refused("Session\nnot found"));
-        for such in ["", "such "] {
-            for kind in ["session", "conversation", "thread"] {
-                assert!(resume_refused(&format!("no {such}{kind}")));
-            }
-        }
-        for verb in ["find", "load", "resume"] {
-            for kind in ["session", "conversation", "thread", "rollout"] {
-                assert!(resume_refused(&format!("Could not {verb}{kind}")));
-                assert!(resume_refused(&format!("could not {verb}{}{kind}", "x".repeat(40))));
-                assert!(!resume_refused(&format!("could not {verb}{}{kind}", "x".repeat(41))));
-                assert!(!resume_refused(&format!("could not {verb}\n{kind}")));
-            }
-        }
-        for text in [
-            "session found",
-            "no discussions here",
-            "no such rollout",
-            "could not open session",
-            "could not find file",
-            "no  session",
-            "resuming a conversation",
-        ] {
-            assert!(!resume_refused(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn resume_failure_delay_uses_number_or_default_without_timer_clamping() {
-        for value in [None, Some(""), Some("0"), Some("NaN"), Some("bad")] {
-            assert_eq!(resume_fail_value(value), 30_000.0);
-        }
-        for (value, expected) in [(" 250 ", 250.0), ("0x10", 16.0), ("-5", -5.0), ("Infinity", f64::INFINITY)] {
-            assert_eq!(resume_fail_value(Some(value)), expected);
-        }
     }
 
     #[test]
@@ -1016,33 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn hub_status_then_acted_then_the_cli_words_decide_a_resume_failure() {
-        let refused = "no such session";
-        for reply in [
-            None,
-            Some(Value::Null),
-            Some(Value::Bool(false)),
-            Some(serde_json::json!({ "status": "running" })),
-            Some(serde_json::json!({ "status": "running", "acted": "false" })),
-        ] {
-            assert!(resume_failed_reply(reply.as_ref(), refused));
-            assert!(!resume_failed_reply(reply.as_ref(), "completed work"));
-        }
-        for reply in [
-            serde_json::json!({ "status": "done", "acted": false }),
-            serde_json::json!({ "acted": false }),
-            Value::Array(Vec::new()),
-        ] {
-            assert!(!resume_failed_reply(Some(&reply), refused));
-        }
-        assert!(resume_failed_reply(
-            Some(&serde_json::json!({ "status": "running", "acted": false })),
-            "completed work"
-        ));
-        assert!(!resume_failed_reply(Some(&serde_json::json!({ "status": "running", "acted": true })), refused));
-    }
-
-    #[test]
     fn codex_resume_rewrites_exec_sandbox_and_only_exact_prompt_elements() {
         assert_eq!(
             codex_resume(&strings(&["codex", "exec", "--sandbox", "workspace-write", "--flag", "{prompt}"]), ID),
@@ -1079,14 +917,12 @@ mod tests {
         let t = Temp::new();
         let cfg = t.config();
         let r = run();
-        let attempt = Attempt { fresh: false, note: Some("earlier attempt".into()) };
-        let claude =
-            session_for(&cfg, &t.0, &SessionEnv::default(), "claude", &r, &attempt, Level::Edit).await.unwrap();
+        let claude = session_for(&cfg, &t.0, &SessionEnv::default(), "claude", &r, Level::Edit).await.unwrap();
         let id = claude.session.id.as_deref().unwrap();
         assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
         assert_eq!(claude.session.preset, Some(Preset::Claude));
         assert!(!claude.session.resumed);
-        assert_eq!(claude.session.note.as_deref(), Some("earlier attempt"));
+        assert_eq!(claude.session.note, None);
         assert_eq!(&claude.cmd[claude.cmd.len() - 2..], ["--session-id", id]);
         assert_eq!(claude.cwd, t.0.join("code"));
         let codex = t.plan(&cfg, "codex", &r, Level::Edit).await;
@@ -1105,24 +941,22 @@ mod tests {
         let cfg = t.config();
         let mut r = run();
         r.resume = Some(serde_json::json!({ "sessionId": ID, "live": true }));
-        let attempt = Attempt { note: Some("ignored".into()), ..Attempt::default() };
-        let custom =
-            session_for(&cfg, &t.0, &SessionEnv::default(), "custom", &r, &attempt, Level::Edit).await.unwrap();
+        let custom = session_for(&cfg, &t.0, &SessionEnv::default(), "custom", &r, Level::Edit).await.unwrap();
         assert_eq!(custom.cmd, cfg.agents[2].1);
         assert_eq!(custom.session.preset, None);
         assert_eq!(custom.session.id, None);
         assert_eq!(custom.session.note, None);
         assert!(!custom.session.resumed);
         r.cwd = Some(t.0.join("gone").to_string_lossy().into_owned());
-        let e = session_for(&cfg, &t.0, &SessionEnv::default(), "custom", &r, &attempt, Level::Chat).await.unwrap_err();
+        let e = session_for(&cfg, &t.0, &SessionEnv::default(), "custom", &r, Level::Chat).await.unwrap_err();
         assert_eq!(e.to_string(), format!("this run may use the KRNL OS tools only, and custom has a command line of its own in {}, which cannot be held to that. Only the claude and codex presets take chat-only runs.", cfg.path.display()));
         assert!(!t.0.join("runs").exists());
-        let e = session_for(&cfg, &t.0, &SessionEnv::default(), "claude", &r, &attempt, Level::Edit).await.unwrap_err();
+        let e = session_for(&cfg, &t.0, &SessionEnv::default(), "claude", &r, Level::Edit).await.unwrap_err();
         assert!(e.to_string().starts_with("working directory "));
     }
 
     #[tokio::test]
-    async fn session_for_resumes_both_presets_and_drops_attempt_notes_on_success() {
+    async fn session_for_resumes_both_presets_without_a_fallback_note() {
         let t = Temp::new();
         let cfg = t.config();
         let cwd = t.0.join("code").to_string_lossy().into_owned();
@@ -1131,8 +965,7 @@ mod tests {
         let mut r = run();
         r.resume = Some(serde_json::json!({ "sessionId": ID, "cwd": cwd }));
         for agent in ["claude", "codex"] {
-            let attempt = Attempt { note: Some("ignored".into()), ..Attempt::default() };
-            let p = session_for(&cfg, &t.0, &SessionEnv::default(), agent, &r, &attempt, Level::Edit).await.unwrap();
+            let p = session_for(&cfg, &t.0, &SessionEnv::default(), agent, &r, Level::Edit).await.unwrap();
             assert!(p.session.resumed);
             assert_eq!(p.session.id.as_deref(), Some(ID));
             assert_eq!(p.session.note, None);
@@ -1196,10 +1029,6 @@ mod tests {
         let p = t.plan(&cfg, "claude", &r, Level::Edit).await;
         assert!(!p.session.resumed);
         assert_eq!(p.session.note.as_deref(), Some("its session is still open on this device; started a fresh one"));
-        let attempt = Attempt { fresh: true, note: Some("fresh requested".into()) };
-        let p = session_for(&cfg, &t.0, &SessionEnv::default(), "claude", &r, &attempt, Level::Edit).await.unwrap();
-        assert!(!p.session.resumed);
-        assert_eq!(p.session.note.as_deref(), Some("fresh requested"));
     }
 
     #[tokio::test]
@@ -1236,16 +1065,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falsy_resume_values_leave_the_attempt_note_alone() {
+    async fn falsy_resume_values_start_a_new_session_without_a_note() {
         let t = Temp::new();
         let cfg = t.config();
         let mut r = run();
-        let attempt = Attempt { note: Some("unchanged".into()), ..Attempt::default() };
         for resume in [Value::Null, Value::Bool(false), serde_json::json!(0), serde_json::json!("")] {
             r.resume = Some(resume);
-            let p = session_for(&cfg, &t.0, &SessionEnv::default(), "codex", &r, &attempt, Level::Edit).await.unwrap();
+            let p = session_for(&cfg, &t.0, &SessionEnv::default(), "codex", &r, Level::Edit).await.unwrap();
             assert!(!p.session.resumed);
-            assert_eq!(p.session.note.as_deref(), Some("unchanged"));
+            assert_eq!(p.session.note, None);
         }
     }
 }

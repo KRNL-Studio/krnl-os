@@ -169,14 +169,17 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!({ "at": js_number(at) }))
 }
 
-// TS: hub/convex/accountDeletion.ts:115-125. Cancellation needs no fresh OS proof.
+// TS: hub/convex/accountDeletion.ts:115-126. Cancellation needs no fresh OS proof.
 fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     no_args(a)?;
     let user = require_user(ctx, w)?;
-    if !truthy(user.get("deletion")) {
+    let Some(deletion) = user.get("deletion").filter(|d| truthy(Some(d))) else {
         return Ok(Value::Null);
+    };
+    if deletion.get("at").and_then(Value::as_f64).is_some_and(|at| at <= now_ms()) {
+        return Err(AppError::app("conflict", "The cancellation period has ended"));
     }
-    scheduler::cancel(w, user.get("deletion").and_then(|d| d.get("job")).and_then(Value::as_str).unwrap_or_default())?;
+    scheduler::cancel(w, deletion.get("job").and_then(Value::as_str).unwrap_or_default())?;
     w.patch(Table::Users, str_of(&user, "_id"), fields(json!({ "deletion": null })))?;
     Ok(Value::Null)
 }
@@ -187,7 +190,7 @@ struct DueArgs {
     user_id: String,
 }
 
-// TS: hub/convex/accountDeletion.ts:128-157, excluding :142-143 hosted login deletion by decision.
+// TS: hub/convex/accountDeletion.ts:129-158, excluding :143-144 hosted login deletion by decision.
 fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let DueArgs { user_id } = args(a)?;
     id_arg(&user_id, Table::Users, "userId")?;
@@ -214,7 +217,7 @@ fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-// TS: hub/convex/accountDeletion.ts:150-157. End membership before run settlement and batched purge.
+// TS: hub/convex/accountDeletion.ts:151-158. End membership before run settlement and batched purge.
 fn settle(ctx: &Ctx, w: &Write, m: &Doc, alone: bool, user_id: &str) -> AppResult<()> {
     super::members::end_for_deleted_account(ctx, w, m)?;
     if alone {

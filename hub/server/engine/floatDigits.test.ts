@@ -16,7 +16,7 @@ import { ddl } from './sql';
 // A database of its own, so the setting reaches every connection made to it (as in production)
 // without touching what the rest of the suite runs on. It is kept between runs, like migrate.test.ts's.
 const base = new URL(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
-const database = 'atlas_float_digits_test';
+const database = 'atlas_float_digits_icu_test';
 const schema = `fd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
 const admin = postgres(base.href, { max: 1, prepare: false, onnotice: () => {} });
 let sql: postgres.Sql<Record<string, never>>;
@@ -30,6 +30,9 @@ const viewRow = (i: number) => `view_row_${String(i).padStart(3, '0')}`;
 
 // Functions the app does not have: a page of a table, every row of it, and a page of a database view.
 const probe = {
+  tiedSearch: queryGeneric({
+    handler: async (ctx) => (await ctx.db.query('messages').withSearchIndex('search_body', (q) => q.search('body', 'tied')).take(2)).map((row) => row._id),
+  }),
   page: queryGeneric({
     handler: async (
       ctx: any,
@@ -41,6 +44,18 @@ const probe = {
         .order(a.order)
         .paginate({ numItems: a.numItems, cursor: a.cursor, ...(a.endCursor ? { endCursor: a.endCursor } : {}) });
       return { ids: page.page.map((d: any) => d._id), isDone: page.isDone, continueCursor: page.continueCursor };
+    },
+  }),
+  strings: queryGeneric({
+    handler: async (ctx: any, a: { project?: string; cursor?: string; endCursor?: string; order: 'asc' | 'desc' }) => {
+      const page = await ctx.db.query('historySessions')
+        .withIndex('by_userId_and_project_and_endedAt', (q: any) => {
+          const owner = q.eq('userId', 'test-user');
+          return a.project === undefined ? owner : owner.eq('project', a.project);
+        })
+        .order(a.order)
+        .paginate({ numItems: 1, cursor: a.cursor ?? null, endCursor: a.endCursor });
+      return { projects: page.page.map((d: any) => d.project), continueCursor: page.continueCursor };
     },
   }),
   all: queryGeneric({
@@ -67,7 +82,7 @@ let ids: string[] = [];
 beforeAll(async () => {
   const [found] = await admin.unsafe(`select 1 from pg_database where datname = $1`, [database]);
   if (!found)
-    await admin.unsafe(`create database ${database}`).catch((err: { code?: string }) => {
+    await admin.unsafe(`create database ${database} template template0 locale_provider icu icu_locale 'en-US'`).catch((err: { code?: string }) => {
       if (err.code !== '42P04') throw err; // another run made it first
     });
   await admin.unsafe(`alter database ${database} set extra_float_digits = 0`);
@@ -103,6 +118,7 @@ beforeAll(async () => {
     `insert into ${schema}.documents (id, tbl, creation_time, doc) select x.id, 'databaseRows', x.time, x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, time double precision, doc jsonb)`,
     [JSON.stringify(rows)],
   );
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ('tie_a', 'messages', 1, '{"body":"tied"}'), ('tie_z', 'messages', 1, '{"body":"tied"}')`);
 });
 afterAll(async () => {
   await sql.unsafe(`drop schema if exists ${schema} cascade`);
@@ -129,6 +145,10 @@ const asBefore = (at: number) => (cursor: string) => {
   keys[at] = JSON.stringify(cut(JSON.parse(keys[at])));
   return JSON.stringify(keys);
 };
+
+test('equal rank and creation time sort by descending document ID', async () => {
+  expect(await query('tiedSearch')).toEqual(['tie_z', 'tie_a']);
+});
 
 test('the database prints doubles with 15 digits, as production does, and the test rows need more', async () => {
   expect((await sql.unsafe('show extra_float_digits'))[0].extra_float_digits).toBe('0');
@@ -225,6 +245,22 @@ test('a cursor from before the fix whose row has been deleted since repeats rows
   }
 });
 
+test('an anchor outside the index range uses the same fallback as a missing anchor', async () => {
+  const foreign = 'cursor_outside_range';
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, 'githubDeliveries', $2, '{"at":2}')`, [foreign, TIMES.at(-1)! + 1000]);
+  const cursor = (id: string) => JSON.stringify(['1', String(cut(TIMES[50])), JSON.stringify(id)]);
+  for (const order of ['asc', 'desc'] as const) {
+    for (const bound of ['cursor', 'endCursor'] as const) {
+      const args = { byAt: true, order, numItems: ROWS, cursor: null };
+      const missing = await query('page', { ...args, [bound]: cursor('cursor_missing_range') });
+      const outside = await query('page', { ...args, [bound]: cursor(foreign) });
+      expect(missing.ids.length).toBeGreaterThan(0);
+      expect(missing.ids.length).toBeLessThan(ROWS);
+      expect(outside.ids).toEqual(missing.ids);
+    }
+  }
+});
+
 test('a database view pages by sort keys that need more than 15 digits, and returns exact creation times', async () => {
   const rows: string[] = [];
   const times: number[] = [];
@@ -247,4 +283,28 @@ test('every transaction the engine opens goes through transact(), which sets ext
     'Open transactions with transact(options, run) in runtime.ts, not sql.begin: it reads floats exactly (KOB-61).',
   ).toHaveLength(1);
   expect(source).toMatch(/set local extra_float_digits = 3/);
+});
+
+test('string index scans and both cursor bounds use UTF-8 byte order under an ICU locale', async () => {
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+    values ('project-a', 'historySessions', 1, '{"userId":"test-user","project":"a","endedAt":1}'),
+           ('project-Z', 'historySessions', 2, '{"userId":"test-user","project":"Z","endedAt":2}')`);
+  const first = await query('strings', { order: 'asc' });
+  expect(first.projects).toEqual(['Z']);
+  const bound = first.continueCursor;
+  expect((await query('strings', { project: 'a', order: 'asc', cursor: bound })).projects).toEqual(['a']);
+  expect((await query('strings', { project: 'a', order: 'desc', cursor: bound })).projects).toEqual([]);
+  expect((await query('strings', { project: 'a', order: 'desc', endCursor: bound })).projects).toEqual(['a']);
+  expect((await query('strings', { project: 'a', order: 'asc', endCursor: bound })).projects).toEqual([]);
+});
+
+test('an end cursor ignores keys beyond the index without relaxing JSONB validation', async () => {
+  const first = await query('page', { numItems: 1, order: 'asc', cursor: null, byAt: true });
+  const keys = JSON.parse(first.continueCursor) as string[];
+  const page = (endCursor: string) => query('page', { numItems: 1, order: 'asc', cursor: null, byAt: true, endCursor });
+  for (const unused of [JSON.stringify('unused\0'), 'unused is not JSON']) {
+    const end = JSON.stringify([...keys, unused]);
+    await expect(page(end)).resolves.toMatchObject({ ids: [ids[0]], continueCursor: end });
+  }
+  await expect(page(JSON.stringify([JSON.stringify({ 'bad\0': true }), ...keys.slice(1)]))).rejects.toThrow();
 });

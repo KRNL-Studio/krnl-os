@@ -5,6 +5,8 @@ use super::agent_api::args::js_number_json;
 use super::js::{js_len, truthy};
 use super::text_merge::merge_text;
 use krnl_core::{AppError, AppResult};
+use krnl_docs::js::JsValue;
+use krnl_docs::knowledge::rich_text_with_limit;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
@@ -33,7 +35,7 @@ pub const BOARD_OP_TYPES: &[&str] = &[
 ];
 
 // JSON objects cannot use serde_json's sorted map: their own key order survives replay.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Node {
     Undefined,
     Function,
@@ -42,9 +44,51 @@ pub enum Node {
     Object(Vec<(String, Node)>),
 }
 const NULL: Node = Node::Scalar(Value::Null);
-const UNDEFINED: Node = Node::Undefined;
-const FUNCTION: Node = Node::Function;
+static UNDEFINED: Node = Node::Undefined;
+static FUNCTION: Node = Node::Function;
 static PROTOTYPE: Node = Node::Object(Vec::new());
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        let mut out = Self::Undefined;
+        let mut pending = vec![(self, &mut out)];
+        while let Some((source, target)) = pending.pop() {
+            *target = match source {
+                Self::Undefined => Self::Undefined,
+                Self::Function => Self::Function,
+                Self::Scalar(value) => Self::Scalar(value.clone()),
+                Self::Array(items) => Self::Array(items.iter().map(|_| Self::Undefined).collect()),
+                Self::Object(fields) => {
+                    Self::Object(fields.iter().map(|(key, _)| (key.clone(), Self::Undefined)).collect())
+                }
+            };
+            match (source, target) {
+                (Self::Array(source), Self::Array(target)) => pending.extend(source.iter().zip(target)),
+                (Self::Object(source), Self::Object(target)) => {
+                    pending.extend(source.iter().zip(target).map(|((_, s), (_, t))| (s, t)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        // Legacy snapshots can outlive the write depth limit, including when an edit replaces a subtree.
+        fn drain(node: &mut Node, pending: &mut Vec<Node>) {
+            match node {
+                Node::Array(items) => pending.append(items),
+                Node::Object(fields) => pending.extend(fields.drain(..).map(|(_, value)| value)),
+                _ => {}
+            }
+        }
+        let mut pending = Vec::new();
+        drain(self, &mut pending);
+        while let Some(mut node) = pending.pop() {
+            drain(&mut node, &mut pending);
+        }
+    }
+}
 impl<'de> Deserialize<'de> for Node {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
@@ -89,31 +133,7 @@ impl<'de> Deserialize<'de> for Node {
         d.deserialize_any(V)
     }
 }
-/// How deep a board's or a change's JSON may nest before it is read. `JSON.parse` has no limit of its
-/// own, and today's checks then refuse anything past 200 levels (`safe_ids`) in JavaScript that
-/// recurses as this does. Here reading takes a stack frame a level, so text deeper than this is
-/// refused unread, as JSON that does not parse: the limit pages have (krnl-docs
-/// `MAX_STORED_JSON_DEPTH`), which fits a tokio worker's stack in a debug build too.
-/// krnl/DECISIONS.md, "board JSON past 512 levels is refused unread".
-pub(crate) const MAX_JSON_DEPTH: usize = krnl_docs::document::MAX_STORED_JSON_DEPTH;
-
-/// serde_json's error for text that nests past `MAX_JSON_DEPTH`.
-pub(crate) fn too_deep(s: &str) -> Option<serde_json::Error> {
-    (!krnl_docs::document::nests_within(s, MAX_JSON_DEPTH))
-        .then(|| <serde_json::Error as de::Error>::custom("JSON nests too deep to read"))
-}
-
 impl Node {
-    pub fn parse(s: &str) -> Result<Self, serde_json::Error> {
-        if let Some(refused) = too_deep(s) {
-            return Err(refused);
-        }
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.disable_recursion_limit();
-        let value = Self::deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
-    }
     pub(crate) fn object() -> Self {
         Self::Object(vec![])
     }
@@ -177,6 +197,12 @@ impl Node {
             _ => None,
         }
     }
+    pub(crate) fn scalar(&self) -> Option<&Value> {
+        match self {
+            Self::Scalar(value) => Some(value),
+            _ => None,
+        }
+    }
     pub(crate) fn yes(&self) -> bool {
         match self {
             Self::Undefined => false,
@@ -227,26 +253,59 @@ impl Node {
         }
     }
     pub fn json(&self) -> String {
-        match self {
-            Self::Undefined | Self::Function => "null".into(),
-            Self::Scalar(Value::Number(n)) => js_number_json(n.as_f64().unwrap()),
-            Self::Scalar(v) => v.to_string(),
-            Self::Array(a) => format!("[{}]", a.iter().map(Node::json).collect::<Vec<_>>().join(",")),
-            Self::Object(o) => {
-                let mut keys: Vec<_> =
-                    o.iter().filter(|(_, v)| !matches!(v, Self::Undefined | Self::Function)).collect();
-                keys.sort_by_key(|(k, _)| {
-                    k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == *k).map_or((1, 0), |n| (0, n))
-                });
-                format!(
-                    "{{{}}}",
-                    keys.iter()
-                        .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), v.json()))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
+        self.stringify(false)
+    }
+
+    // TS: hub/convex/lib/boardOps.ts:410 (stringifyBoard)
+    pub(crate) fn stringify(&self, keep_undefined: bool) -> String {
+        enum Entry<'a> {
+            Value(&'a Node),
+            Key(&'a str),
+            Delimiter(char),
+        }
+        let mut pending = vec![Entry::Value(self)];
+        let mut out = String::new();
+        while let Some(entry) = pending.pop() {
+            match entry {
+                Entry::Delimiter(c) => out.push(c),
+                Entry::Key(key) => {
+                    out.push_str(&serde_json::to_string(key).expect("JSON string"));
+                    out.push(':');
+                }
+                Entry::Value(Self::Undefined | Self::Function) => out.push_str("null"),
+                Entry::Value(Self::Scalar(Value::Number(n))) => out.push_str(&js_number_json(n.as_f64().unwrap())),
+                Entry::Value(Self::Scalar(v)) => out.push_str(&v.to_string()),
+                Entry::Value(Self::Array(items)) => {
+                    out.push('[');
+                    pending.push(Entry::Delimiter(']'));
+                    for (i, value) in items.iter().enumerate().rev() {
+                        pending.push(Entry::Value(value));
+                        if i > 0 {
+                            pending.push(Entry::Delimiter(','));
+                        }
+                    }
+                }
+                Entry::Value(Self::Object(fields)) => {
+                    out.push('{');
+                    pending.push(Entry::Delimiter('}'));
+                    let mut keys: Vec<_> = fields
+                        .iter()
+                        .filter(|(_, v)| {
+                            !matches!(v, Self::Function) && (keep_undefined || !matches!(v, Self::Undefined))
+                        })
+                        .collect();
+                    keys.sort_by_key(|(k, _)| Self::index_key(k));
+                    for (i, (key, value)) in keys.into_iter().enumerate().rev() {
+                        pending.push(Entry::Value(value));
+                        pending.push(Entry::Key(key));
+                        if i > 0 {
+                            pending.push(Entry::Delimiter(','));
+                        }
+                    }
+                }
             }
         }
+        out
     }
 }
 fn obj(fields: &[(&str, Node)]) -> Node {
@@ -341,7 +400,7 @@ pub struct Found {
     pub path: Vec<String>,
     pub parent: Option<Vec<String>>,
 }
-// TS: hub/convex/lib/boardOps.ts:41 (findCard)
+// TS: hub/convex/lib/boardOps.ts:39 (findCard)
 pub fn find_card(board: &Node, id: &Node) -> AppResult<Option<Found>> {
     fn walk(
         b: &Node,
@@ -379,7 +438,7 @@ fn card_of(board: &Node, id: &Node) -> AppResult<Option<Found>> {
         Ok(None)
     }
 }
-// TS: hub/convex/lib/boardOps.ts:62 (findPart)
+// TS: hub/convex/lib/boardOps.ts:59 (findPart)
 pub(crate) fn find_part(card: &Node, id: &Node) -> AppResult<Option<Vec<String>>> {
     fn walk(c: &Node, id: &Node, path: Vec<String>, depth: usize) -> AppResult<Option<Vec<String>>> {
         if depth > 100 {
@@ -729,67 +788,183 @@ pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
     }
 }
 // TS: hub/convex/lib/boardOps.ts:339 (safeIds)
-pub fn safe_ids(x: &mut Node, depth: usize) -> AppResult<()> {
-    if depth > 200 {
-        return Err(deep());
-    }
-    match x {
-        Node::Array(a) => {
-            for v in a {
-                safe_ids(v, depth + 1)?;
-            }
-        }
-        Node::Object(o) => {
-            for (k, v) in o {
-                if let Some(s) = v.str() {
-                    if (k == "id" || k.ends_with("Id"))
-                        && !((1..=64).contains(&s.len())
-                            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
-                    {
-                        let safe: String = s
-                            .encode_utf16()
-                            .map(|c| {
-                                if c < 128 && ((c as u8).is_ascii_alphanumeric() || c == 95 || c == 45) {
-                                    char::from_u32(c as u32).unwrap()
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .take(64)
-                            .collect();
-                        *v = Node::text(if safe.is_empty() { "_" } else { &safe });
+fn safe_ids(root: &mut Node) {
+    let mut pending = vec![root];
+    while let Some(x) = pending.pop() {
+        match x {
+            Node::Array(items) => pending.extend(items.iter_mut().filter(|v| v.obj() || v.array())),
+            Node::Object(fields) => {
+                for (k, v) in fields {
+                    if let Some(s) = v.str() {
+                        if (k == "id" || k.ends_with("Id"))
+                            && !((1..=64).contains(&s.len())
+                                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+                        {
+                            let safe: String = s
+                                .encode_utf16()
+                                .map(|c| {
+                                    if c < 128 && ((c as u8).is_ascii_alphanumeric() || c == 95 || c == 45) {
+                                        char::from_u32(c as u32).unwrap()
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .take(64)
+                                .collect();
+                            *v = Node::text(if safe.is_empty() { "_" } else { &safe });
+                        }
+                    } else if v.obj() || v.array() {
+                        pending.push(v);
                     }
-                } else if v.obj() || v.array() {
-                    safe_ids(v, depth + 1)?;
                 }
             }
+            _ => {}
         }
-        _ => {}
     }
-    Ok(())
 }
-// TS: hub/convex/lib/boardOps.ts:355 (replayBoard)
+// TS: hub/convex/lib/boardOps.ts:354 (replayBoard)
 pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     if js_len(snapshot) + operations.iter().map(|s| js_len(s)).sum::<usize>() > MAX_REPLAY_CHARS {
         return Err(bad("Board changes are too large to read; open the board in KRNL OS to save it first"));
     }
-    let mut b = Node::parse(snapshot).map_err(|_| bad("Invalid board snapshot"))?;
+    let mut b = parse_board_snapshot(snapshot, "Invalid board snapshot")?;
     if !b.obj() || (b.has("cards") && !b.get("cards").array()) {
         return Err(bad("Invalid board content"));
     }
     if !b.get("cards").array() {
         b.set("cards", Node::Array(vec![]));
     }
-    safe_ids(&mut b, 0)?;
+    safe_ids(&mut b);
     for encoded in operations {
-        let mut op = Node::parse(encoded).map_err(|_| bad("Invalid board change"))?;
+        let mut op: Node = parse_board_json(encoded, "Invalid board change")?;
         if !op.obj() {
             return Err(bad("Invalid board change"));
         }
-        safe_ids(&mut op, 0)?;
+        safe_ids(&mut op);
         apply_board_op(&mut b, &op)?;
     }
     Ok(b)
+}
+
+// TS: hub/convex/lib/knowledge.ts, boardText.
+pub(crate) fn board_text(snapshot: &str, operations: &[String]) -> AppResult<String> {
+    fn search_value(node: &Node, depth: usize) -> AppResult<JsValue> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(bad("Content nesting is too deep to search"));
+        }
+        Ok(match node {
+            Node::Undefined | Node::Function => JsValue::Null,
+            Node::Scalar(value) => serde_json::from_value(value.clone())?,
+            Node::Array(items) => {
+                JsValue::Array(items.iter().map(|child| search_value(child, depth + 1)).collect::<AppResult<_>>()?)
+            }
+            Node::Object(entries) => JsValue::Object(
+                entries
+                    .iter()
+                    .filter(|(_, child)| !matches!(child, Node::Undefined))
+                    .map(|(name, child)| Ok((name.clone(), search_value(child, depth + 1)?)))
+                    .collect::<AppResult<_>>()?,
+            ),
+        })
+    }
+    let board = replay_board(snapshot, operations)?;
+    rich_text_with_limit(&search_value(&board, 0)?, MAX_JSON_DEPTH)
+}
+
+// TS: hub/convex/lib/boardOps.ts:373-403 (nesting and parseBoardJson)
+const MAX_JSON_DEPTH: usize = 201;
+fn board_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0;
+    let mut quoted = false;
+    let mut bytes = text.bytes();
+    while let Some(c) = bytes.next() {
+        match c {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+pub(crate) fn assert_board_depth(text: &str, previous: Option<&str>, invalid: &str) -> AppResult<()> {
+    let depth = board_depth(text);
+    if depth <= MAX_JSON_DEPTH {
+        return Ok(());
+    }
+    let previous = previous.map_or(0, board_depth);
+    if depth <= previous {
+        return Ok(());
+    }
+    // Keep the native refusal for extremely deep new JSON. A legacy snapshot can keep
+    // its existing depth through the iterative reader, but a checkpoint cannot deepen it.
+    let native_limit = krnl_docs::document::MAX_STORED_JSON_DEPTH;
+    Err(if depth > native_limit && previous <= native_limit { bad(invalid) } else { deep() })
+}
+
+pub(crate) fn parse_board_json<'de, T: Deserialize<'de>>(text: &'de str, invalid: &str) -> AppResult<T> {
+    assert_board_depth(text, None, invalid)?;
+    decode_board_json(text, invalid)
+}
+
+fn decode_board_json<'de, T: Deserialize<'de>>(text: &'de str, invalid: &str) -> AppResult<T> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(|_| bad(invalid))?;
+    de.end().map_err(|_| bad(invalid))?;
+    Ok(value)
+}
+
+// TS: hub/convex/lib/boardOps.ts:405 (parseBoardSnapshot). serde_json's ignored-value walker validates
+// the whole grammar without recursion. Build deeper trees with explicit frames and decode scalars
+// with the same parser as ordinary snapshots.
+pub(crate) fn parse_board_snapshot(mut text: &str, invalid: &str) -> AppResult<Node> {
+    if board_depth(text) <= MAX_JSON_DEPTH {
+        return decode_board_json(text, invalid);
+    }
+    decode_board_json::<de::IgnoredAny>(text, invalid)?;
+    let mut frames: Vec<(Node, Option<String>)> = Vec::new();
+    loop {
+        text = text.trim_start_matches([' ', '\n', '\r', '\t']);
+        let value = match text.as_bytes().first().copied().ok_or_else(|| bad(invalid))? {
+            b'{' | b'[' => {
+                frames.push((if text.starts_with('{') { Node::object() } else { Node::Array(vec![]) }, None));
+                text = &text[1..];
+                continue;
+            }
+            b',' | b':' => {
+                text = &text[1..];
+                continue;
+            }
+            b'}' | b']' => {
+                text = &text[1..];
+                frames.pop().expect("validated container").0
+            }
+            _ => {
+                let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+                let value = stream.next().expect("validated scalar").map_err(|_| bad(invalid))?;
+                text = &text[stream.byte_offset()..];
+                if let Some((Node::Object(_), key @ None)) = frames.last_mut() {
+                    *key = Some(value.as_str().expect("validated object key").to_owned());
+                    continue;
+                }
+                Node::Scalar(value)
+            }
+        };
+        match frames.last_mut() {
+            Some((Node::Array(items), _)) => items.push(value),
+            Some((object, key)) => object.set(&key.take().expect("validated object key"), value),
+            None => return Ok(value),
+        }
+    }
 }
 
 #[cfg(test)]

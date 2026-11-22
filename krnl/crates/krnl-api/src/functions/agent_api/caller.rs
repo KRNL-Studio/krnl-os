@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::access::{
     assert_open, closing_at, deletion_day, device_for, key_agents, live_run, seal_to, unique, WORKSPACE_KEY_NO_DEVICE,
 };
+use crate::functions::doc_content::shared_workspace;
 use crate::functions::js::{js_number, js_slice, js_trim, truthy};
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::Ctx;
@@ -240,7 +241,12 @@ pub fn agent_for(ctx: &Ctx, w: &Write, token_hash: &str, name: &str, runner: boo
     let key = &caller.key;
     let last = key.get("lastUsedAt").and_then(Value::as_f64).filter(|t| *t != 0.0);
     if last.is_none_or(|t| now - t > KEY_TOUCH_MS) {
-        w.patch(Table::ApiKeys, id(key), fields(json!({ "lastUsedAt": js_number(now) })))?;
+        let touch = |w: &Write| w.patch(Table::ApiKeys, id(key), fields(json!({ "lastUsedAt": js_number(now) })));
+        if shared_workspace(w, str_of(key, "workspaceId"))? {
+            w.project_locally(touch)?;
+        } else {
+            touch(w)?;
+        }
     }
     if let Some(me) = caller.me.clone() {
         return Ok((caller, me));
@@ -343,7 +349,7 @@ pub fn set_status(w: &Write, me: &Doc, patch: &Status, alone: bool) -> AppResult
     }
     // Pre-enrolment status rows have no shared origin. Every enrolled agent path
     // uses the same local projection, including the dispatcher's pre-call heartbeat.
-    if super::super::doc_content::shared_workspace(w, str_of(me, "workspaceId"))? {
+    if shared_workspace(w, str_of(me, "workspaceId"))? {
         return w.project_locally(|w| Ok(write_status(w, me, patch, alone)?)).map_err(crate::rpc::app_error);
     }
     write_status(w, me, patch, alone)

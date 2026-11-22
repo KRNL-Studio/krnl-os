@@ -1,13 +1,19 @@
-//! Only the native shell installs an OS producer. Linux, Windows and headless API Apps keep the
-//! unavailable default. No launch, keychain lookup or hosted account sign-in counts as proof.
+//! Only the native shell installs an OS producer. Platforms without a verifier and headless API
+//! Apps keep the unavailable default.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", test))]
+mod polkit;
 
 pub(crate) fn install(app: &mut krnl_api::App) {
     #[cfg(target_os = "macos")]
     app.install_native_verifier(macos::LocalAuthentication);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    app.install_native_verifier(linux::Polkit);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = app;
 }
 

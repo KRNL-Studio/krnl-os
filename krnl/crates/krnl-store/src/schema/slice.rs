@@ -111,6 +111,10 @@ pub(super) static SCHEMA: Schema = Schema {
         "create index grants_by_memberId_and_projectId on grants (ix_memberId_t, ix_memberId_v, ix_projectId_t, ix_projectId_v, created, id)",
     ) },
         Migration {
+            name: "slice/004-redact-one-time-receipts",
+            sql: "update receipts set result = 'null' where path in ('devmode:connect', 'keys:create', 'keys:createWorkspaceKey', 'keys:startPairing', 'mcpOAuth:consent')",
+        },
+        Migration {
             name: "slice/004-sync-journal-v2",
             sql: "create table sync_journal_v2 (
                     seq integer primary key,

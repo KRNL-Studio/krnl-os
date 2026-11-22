@@ -85,7 +85,7 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
         1793927225003.5,
         json!({ "workspaceId": w.ws, "databaseId": db, "sequence": 2,
         "order": 2048, "archived": false, "values": { "company": [acme], "title": "Lead" }, "createdBy": w.me,
-        "editedBy": w.me, "editedAt": 1793927225003.0_f64 }),
+        "editedBy": w.me, "editedAt": 1793927225003.0_f64, "searchText": "Lead" }),
     );
     kept(
         &w,
@@ -159,6 +159,9 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     assert_eq!(row["relations"]["company"]["rows"][0]["title"], "Acme");
     let history = w.ok(&w.owner, "databases:history", json!({ "databaseId": db, "rowId": lead }));
     assert_eq!(history["page"][0]["propertyId"], "__created");
+    // TS: hub/convex/search.ts:73. After move-in it is found under the same id.
+    let hits = w.ok(&w.owner, "search:all", json!({"workspaceId":w.ws,"q":"lead"}));
+    assert!(hits.as_array().unwrap().iter().any(|hit| hit["kind"] == "row" && hit["id"] == lead));
 
     // A copy of a row that has moved in already (here, or on a device sync brought it from) goes,
     // and the row is left as it is.
@@ -768,4 +771,64 @@ fn only_a_kept_form_known_to_be_an_orphan_goes() {
         [&other_table, &not_an_id, &a_row].iter().map(|id| format!("databaseForms {id}")).collect();
     expected.sort();
     assert_eq!(still_kept(&w), expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_database_stays_hidden_while_health_answers_during_promotion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let w = World::new("database-move-in-startup");
+    let db = new_id(Table::Databases);
+    kept(&w, "databases", &db, 1.0, json!({"workspaceId":w.ws,"name":"Leads","properties":[]}));
+    let child = new_id(Table::DatabaseRows);
+    kept(&w, "databaseRows", &child, 2.0, json!({"workspaceId":w.ws,"databaseId":db,"values":{}}));
+
+    let (entered, pending) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let app = w.app.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        app.store
+            .write(|_| {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    pending.await.unwrap();
+    let listener = crate::bind(0).await.unwrap();
+    let app = w.app.clone();
+    let starting = tokio::task::spawn_blocking(move || crate::serve_on(app, listener));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), starting).await;
+    if result.is_err() {
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        panic!("server start waited on the migration's writer");
+    }
+    let (port, server) = result.unwrap().unwrap().unwrap();
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket
+        .write_all(
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let present = |table, id: &str| w.app.store.read(|r| Ok(r.get(table, id)?.is_some())).unwrap();
+    assert!(!present(Table::Databases, &db));
+    assert!(!present(Table::DatabaseRows, &child));
+
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !present(Table::Databases, &db) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(present(Table::DatabaseRows, &child));
+    server.abort();
 }

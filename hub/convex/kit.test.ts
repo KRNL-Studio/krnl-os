@@ -3,20 +3,21 @@
 import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
+import { namedRunnerAgents } from './lib/access';
 import { setup, signIn } from '../tests/setup';
 import { depsOf, pathOf, runQuery } from '../server/engine/runtime';
 
 type Role = 'owner' | 'admin' | 'member' | 'guest';
 
 async function device() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId, label: 'ROG' });
   const tokenHash = await sha256(key);
   const poll = (args: Record<string, unknown>) =>
-    t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@rog', action: 'runner_poll', args: { device: 'rog', agents: ['claude-code@rog', 'codex@rog'], ...args } }) as Promise<{ update: number | null }>;
-  const watch = () => t.query(api.agentLive.runnerWatch, { token: key, agent: 'claude-code@rog', device: 'rog' });
+    t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@rog', action: 'runner_poll', args: { device: 'rog', agents: ['claude-code@rog', 'codex@rog'], ...args } }) as Promise<{ update: number | null; runs: { id: string }[] }>;
+  const watch = (agents?: string[]) => t.query(api.agentLive.runnerWatch, { token: key, agent: 'claude-code@rog', device: 'rog', ...(agents ? { agents } : {}) });
   const statusOf = async (name: string) => (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === name)!;
   /** Someone else in the workspace, signed in, with a role. */
   const join = async (name: string, role: Role) => {
@@ -63,6 +64,58 @@ test('Update reaches the runner through runnerWatch and runner_poll', async () =
   // The press is on the device key; its agents' status rows carry a copy for the Agents page.
   expect((await t.run(async (ctx) => ctx.db.get('apiKeys', keyId)))?.updateRequestedAt).toBe(seen);
   expect((await statusOf('codex@rog')).status?.updateRequestedAt).toBe(seen);
+});
+
+test('runnerWatch and runner_poll find the same queued work on each configured host (KOB-473)', async () => {
+  const { t, workspaceId, keyId, poll, watch, statusOf } = await device();
+  await poll({ agents: ['claude-code@rog', 'codex@rog', 'cursor@rog'] });
+  const first = (await statusOf('claude-code@rog')).member._id;
+  const second = (await statusOf('codex@rog')).member._id;
+  const extra = (await statusOf('cursor@rog')).member._id;
+  const owner = (await statusOf('Rohit')).member._id;
+  const included = await t.run(async (ctx) => {
+    const named = (name: string, hostId: typeof first) => ctx.db.insert('members', {
+      workspaceId, kind: 'agent', name, role: 'member', agent: { runtime: 'local', hostId, keyId, createdBy: owner },
+    });
+    const queued = (agentId: typeof first) => ctx.db.insert('runs', {
+      workspaceId, agentId, requestedBy: owner, status: 'queued', prompt: 'Hello', expiresAt: Date.now() + 60_000,
+    });
+    const firstRun = await queued(await named('First on Claude', first));
+    for (let i = 1; i < 200; i++) await named(`Claude ${i}`, first);
+    await queued(await named('Past the per-host cap', first));
+    const secondRun = await queued(await named('First on Codex', second));
+    await queued(await named('First on an unconfigured host', extra));
+    return [firstRun, secondRun];
+  });
+  const agents = ['claude-code@rog', 'codex@rog'];
+  expect((await watch(agents)).queued.map((run) => run.id)).toEqual(included);
+  expect((await poll({ agents })).runs.map((run) => run.id)).toEqual(included);
+});
+
+test('named watch lookups use a range that pins both device key and host (KOB-473)', async () => {
+  const { t, keyId, poll, statusOf } = await device();
+  await poll({});
+  const host = (await statusOf('claude-code@rog')).member;
+  const indexes: string[] = [];
+  await t.run(async (ctx) => {
+    const key = (await ctx.db.get('apiKeys', keyId))!;
+    const db = new Proxy(ctx.db, {
+      get(target, property) {
+        if (property !== 'query') return Reflect.get(target, property);
+        return (table: 'members') => new Proxy(target.query(table), {
+          get(query, method) {
+            if (method !== 'withIndex') return Reflect.get(query, method);
+            return (...args: Parameters<typeof query.withIndex>) => {
+              indexes.push(args[0]);
+              return query.withIndex(...args);
+            };
+          },
+        });
+      },
+    });
+    expect(await namedRunnerAgents({ ...ctx, db }, key, host)).toEqual([]);
+  });
+  expect(indexes).toEqual(['by_workspaceId_and_agentKeyId_and_hostId']);
 });
 
 test("an idle runner's live subscription does not depend on agent status, so heartbeats leave it alone", async () => {

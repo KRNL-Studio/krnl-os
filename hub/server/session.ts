@@ -18,6 +18,7 @@
 // reuses the helpers exported below.
 import { createHash, randomBytes } from 'node:crypto';
 import { decodeJwt } from 'jose';
+import { githubSessionCookie, type SetupSession } from '../convex/lib/github';
 import { SSO_RESUME_PATH } from '../shared/sso';
 
 const API = 'https://api.workos.com';
@@ -199,6 +200,26 @@ export const workos = (cfg: Config, path: string, body: Record<string, unknown>,
 /** A read from WorkOS, with the same rules about what is said to whom. */
 export const workosGet = (cfg: Config, path: string) => call(cfg, 'GET', path, undefined, FAILED);
 
+/** WorkOS can end a browser's sign-in while it is away on GitHub. */
+export async function githubSessionActive(session: SetupSession) {
+  const cfg = config();
+  if (!cfg) return false;
+  try {
+    const base = `/user_management/users/${encodeURIComponent(session.user)}/sessions`;
+    let after = '';
+    do {
+      const path = `${base}?limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`;
+      const page = await workosGet(cfg, path);
+      if (Array.isArray(page.data) && page.data.some((row) => row?.id === session.sid && row.status === 'active')) return true;
+      const next = (page.list_metadata as { after?: unknown } | undefined)?.after;
+      after = typeof next === 'string' && next !== after ? next : '';
+    } while (after);
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function authenticate(
   cfg: Config,
   req: Request,
@@ -239,10 +260,16 @@ function sessionOf(accessToken: string) {
   }
 }
 
+function setGithubSession(headers: Headers, a?: Authenticated) {
+  if (process.env.GITHUB_WEBHOOK_SECRET)
+    headers.append('set-cookie', githubSessionCookie(a?.sid ? { user: a.user.id, sid: a.sid } : null, SESSION_AGE));
+}
+
 function signedIn(a: Authenticated) {
   const headers = new Headers();
   headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
   headers.append('set-cookie', hint(true));
+  setGithubSession(headers, a);
   return json({ user: a.user, accessToken: a.accessToken }, 200, headers);
 }
 
@@ -250,6 +277,7 @@ function signedOut(status = 200) {
   const headers = new Headers();
   headers.append('set-cookie', cookie(COOKIE, '', 0));
   headers.append('set-cookie', hint(false));
+  setGithubSession(headers);
   return json({ user: null }, status, headers);
 }
 
@@ -429,6 +457,7 @@ async function callback(cfg: Config, req: Request, started?: SessionStarted) {
     await noteStarted(started, a);
     headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
     headers.append('set-cookie', hint(true));
+    setGithubSession(headers, a);
     headers.set('location', returnTo);
     return new Response(null, { status: 302, headers });
   } catch (e) {

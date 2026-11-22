@@ -1,5 +1,5 @@
 import { fail } from './access';
-import { replayBoard } from './boardOps';
+import { MAX_JSON_DEPTH, replayBoard } from './boardOps';
 
 export { replayBoard };
 
@@ -101,6 +101,10 @@ export function searchTail(markdown: string): string | undefined {
 
 /** Read user-facing text from rich blocks/board JSON, omitting ids and layout/style fields. */
 export function richText(value: unknown): string {
+  return readRichText(value, 100);
+}
+
+function readRichText(value: unknown, maxDepth: number): string {
   const out: string[] = [];
   const keys = new Set([
     'text',
@@ -127,7 +131,7 @@ export function richText(value: unknown): string {
     return type === undefined || type === 'text' || type === 'link';
   };
   const visit = (node: unknown, depth: number, text = false) => {
-    if (depth > 100) fail('bad_request', 'Content nesting is too deep to search');
+    if (depth > maxDepth) fail('bad_request', 'Content nesting is too deep to search');
     if (typeof node === 'string') {
       if (text) run += node;
       return;
@@ -154,7 +158,7 @@ export function richText(value: unknown): string {
 
 /** The board's text, with the changes made since its last snapshot. */
 export function boardText(snapshot: string, operations: string[]) {
-  return richText(replayBoard(snapshot, operations));
+  return readRichText(replayBoard(snapshot, operations), MAX_JSON_DEPTH);
 }
 
 export function markdownText(markdown: string) {

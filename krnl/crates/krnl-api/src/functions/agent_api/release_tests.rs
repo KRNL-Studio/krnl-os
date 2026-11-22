@@ -83,7 +83,7 @@ fn an_owners_agent_reads_unlinked_status_as_editor_on_both_dispatch_paths() {
                 Ok(handle_read(
                     &ctx,
                     r,
-                    &Call { token_hash: &f.key, agent: BOT, action: "release_status", args: &a, session_id: None },
+                    &Call { token_hash: &f.key, agent: BOT, action: "release_status", args: &a, session: None },
                 ))
             })
             .unwrap()

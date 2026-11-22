@@ -16,6 +16,7 @@ import { handleSso, ssoBackend } from './sso';
 import { realtimePass } from './realtime';
 import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
+import { backupFromEnv, handleBackup } from './backup';
 import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
 import { clientAddress } from './clientAddress';
@@ -28,6 +29,7 @@ import { deployedCommit } from './version';
 import { callersOwn, handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { isDocsTool } from '../convex/lib/whatsTrue';
+import { githubSetupCookie } from '../convex/lib/github';
 import { appModules, moduleLoaders } from './modules';
 
 // `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
@@ -256,6 +258,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     const body = req.method === 'HEAD' ? null : 'Not found';
     return new Response(body, { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }
+  if (path === '/api/backup' || path.startsWith('/api/backup/')) {
+    return handleBackup(req, path, () => backupFromEnv(boot(), SCHEMA, process.env));
+  }
   // HEAD is answered only above (curl -I on a missing file, KOB-39). Anything else could act on a GET, such
   // as a sign-in link that is used up when it opens, so a link scanner's HEAD never reaches it.
   if (req.method === 'HEAD') {
@@ -407,7 +412,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
         done.map(async ({ root, r }, i) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, accessFor(calls[i])) } : r)),
       );
       // `receipts` tells the client it may resend a write with an opId after a lost response.
-      return json({ results, receipts: true });
+      const response = json({ results, receipts: true });
+      const setup = results.slice().reverse().find((r, i) => identity && calls[results.length - 1 - i]?.path === 'github:connectUrl' && r.status === 'success' && 'value' in r && typeof r.value === 'string');
+      if (setup && typeof identity?.sessionId === 'string' && identity.sessionId && 'value' in setup && typeof setup.value === 'string') {
+        const cookie = githubSetupCookie(setup.value, { user: identity.subject, sid: identity.sessionId }, url.protocol === 'https:');
+        if (cookie) response.headers.append('set-cookie', cookie);
+      }
+      return response;
     }
     if (path === '/api/client-error' && req.method === 'POST') return await handleClientError(req, { sql: db, schema: engineSchema(), ip: client.ip });
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
@@ -423,6 +434,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await runMutation(newRoot(null), { component: '', udfPath: 'deletions:sweep' }, {}).catch((error) =>
         console.error('purge recovery failed', error),
       );
+      await runMutation(newRoot(null), { component: '', udfPath: 'runs:repairLegacyQueue' }, {}).catch((error) =>
+        console.error('legacy run queue repair failed', error),
+      );
       // Changes on their way to what changed? whose try was lost with the server that ran it (convex/releaseFeeds.ts).
       await runMutation(newRoot(null), { component: '', udfPath: 'releaseFeeds:sweep' }, {}).catch((error) =>
         console.error('release feed sweep failed', error),
@@ -436,6 +450,8 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await runMutation(newRoot(null), { component: '', udfPath: 'issueAging:digest' }, {}).catch((error) =>
         console.error('stale digest failed', error),
       );
+      await Promise.resolve().then(() => backupFromEnv(db, SCHEMA, process.env)?.sweep())
+        .catch(() => console.error('Hosted backup sweep failed'));
       return json({ ran });
     }
     if (path === '/api/health') return await health(req);

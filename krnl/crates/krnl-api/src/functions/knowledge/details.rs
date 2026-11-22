@@ -17,7 +17,7 @@ use super::super::js::{js_number, truthy};
 use super::super::paging::{paginated, PageOpts};
 use super::super::prosemirror::{take_rows, unique_row};
 use super::super::str_of;
-use super::{doc_human, safe_integer, visible};
+use super::{doc_human, project_doc_successor, safe_integer, visible, visible_successor};
 use crate::access::{access, in_workspace, viewer_for, Access, Level};
 use crate::rpc::{Ctx, Reply};
 
@@ -40,7 +40,8 @@ pub(crate) fn relations(r: &Read, ac: &Access, me: &Doc, ids: &[&str]) -> AppRes
             continue;
         }
         seen.push(id);
-        if let Some(doc) = visible(r, ac, me, id)?.filter(|d| !truthy(d.get("archived"))) {
+        if let Some(mut doc) = visible(r, ac, me, id)?.filter(|d| !truthy(d.get("archived"))) {
+            project_doc_successor(r, ac, me, &mut doc)?;
             if let Some(doc) = check(&viewer, doc, &in_workspace) {
                 out.push(doc.map(|d| reference(&d)));
             }
@@ -59,7 +60,7 @@ fn by(r: &Read, table: Table, index: &str, field: &str, id: &str, n: usize) -> A
 /// TS: knowledge.ts:705 detailsFor
 pub(crate) fn details_for(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> AppResult<Option<Visible<Value>>> {
     let ac = access(ctx, r, me);
-    let Some(doc) = visible(r, &ac, me, doc_id)? else { return Ok(None) };
+    let Some(mut doc) = visible(r, &ac, me, doc_id)? else { return Ok(None) };
     let id = str_of(&doc, "_id").to_owned();
     let children = by(r, Table::Docs, "by_parentId", "parentId", &id, MAX_RELATIONS + 1)?;
     let forward = by(r, Table::DocLinks, "by_fromId", "fromId", &id, MAX_RELATIONS + 1)?;
@@ -103,6 +104,7 @@ pub(crate) fn details_for(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> AppRes
         .map(|m| m.map(Value::Object))
         .collect();
     let attachments_complete = media.len() <= MAX_LINKS;
+    project_doc_successor(r, &ac, me, &mut doc)?;
     let Some(shown) = check(&viewer, doc, &in_workspace) else { return Ok(None) };
     let rows = |v: Vec<Visible<Value>>| Visible::from_rows(v).flatten();
     let first = |v: Vec<Value>| v.into_iter().next().unwrap_or(Value::Null);
@@ -138,11 +140,9 @@ pub(crate) fn details_for(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> AppRes
 /// it. Unlike `relations`, an archived parent or successor is still shown.
 fn relations_of_one(r: &Read, ac: &Access, me: &Doc, id: &str) -> AppResult<Vec<Visible<Value>>> {
     let viewer = viewer_for(me);
-    Ok(visible(r, ac, me, id)?
-        .and_then(|d| check(&viewer, d, &in_workspace))
-        .map(|d| d.map(|d| reference(&d)))
-        .into_iter()
-        .collect())
+    let Some(mut doc) = visible_successor(r, ac, me, id)? else { return Ok(Vec::new()) };
+    project_doc_successor(r, ac, me, &mut doc)?;
+    Ok(check(&viewer, doc, &in_workspace).map(|d| d.map(|d| reference(&d))).into_iter().collect())
 }
 
 #[derive(Deserialize)]
@@ -206,12 +206,15 @@ fn summary(r: &Read, labels: &mut HashMap<String, String>, snapshot: &Doc) -> Ap
 }
 
 /// Where a revisions cursor points: None, "" and "_end_cursor" point nowhere, as in the engine.
-fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
+fn place(cursor: Option<&str>, end: Option<&Index>) -> AppResult<Option<Cursor>> {
     match cursor {
         None | Some("" | "_end_cursor") => Ok(None),
-        Some(c) => {
-            Cursor::decode(c).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))
+        Some(c) => match end {
+            Some(ix) => ix.decode_end(c),
+            None => Cursor::decode(c),
         }
+        .map(Some)
+        .ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
     }
 }
 
@@ -250,10 +253,14 @@ pub(crate) fn revisions_for(ctx: &Ctx, r: &Read, me: &Doc, a: &RevisionsArgs) ->
     if opts.cursor.as_deref() == Some("_end_cursor") {
         return Ok(Visible::empty().map(|_: Value| paginated(Vec::new(), true, "_end_cursor".into())));
     }
-    let after = place(opts.cursor.as_deref())?;
-    let end = place(opts.end_cursor.as_deref())?;
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", a.doc_id.as_str());
     let ix = range.index();
+    let after = place(opts.cursor.as_deref(), None)?;
+    let end = place(opts.end_cursor.as_deref(), Some(ix))?;
+    if let Some(end) = &end {
+        end.refuse_nul(ix)?;
+    }
+    let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     let (rows, done, cursor) = match &end {
         Some(end) => {

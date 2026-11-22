@@ -11,7 +11,7 @@ afterEach(() => vi.useRealTimers());
 
 /* Rohit owns the workspace and the MacBook, whose runner hosts claude-code and codex; Scout runs as claude-code. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Site' });

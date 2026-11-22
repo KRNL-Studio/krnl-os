@@ -14,7 +14,6 @@ use serde_json::{json, Value};
 use super::agent_api::shapes::plain;
 use super::chat::note_reply;
 use super::doc_content::shared_workspace;
-use super::folders::channel_within;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
 use super::notify::{notify, Notice};
@@ -200,7 +199,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     let workspace = str_of(agent, "workspaceId");
     let shared = shared_workspace(w, workspace)?;
     let event = if shared { mention_event(w, &a, by)? } else { None };
-    let live = conversation_runs(w, id(agent), workspace, &issue_ids, a.root_id, channel_id)?;
+    let live = conversation_runs(ctx, w, id(agent), by, &issue_ids, a.root_id, a.channel)?;
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
     // order.
     let newest = |status: &str| {
@@ -231,29 +230,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         };
         notify(w, &viewer_for(by), id(by), notice)
     };
-    if shared && a.batch.is_none() && !fresh {
-        let same_issue = |run: &&Doc| a.issue_id.is_none_or(|issue| text(run, "issueId") == Some(issue));
-        if let (Some(event), Some(target)) = (&event, queued.or_else(|| running.filter(same_issue))) {
-            let fragment = run_mentions::Mention {
-                source: event.clone(),
-                requester: id(by).to_owned(),
-                addition: format!("\n\n{by_name} added:\n\n{said}"),
-                prompt: prompt.clone(),
-            };
-            if run_mentions::append(w, target, &fragment)? {
-                heard(
-                    id(target),
-                    if queued.is_some() {
-                        "It was added to the run waiting to start."
-                    } else {
-                        "It will be picked up after the current run."
-                    },
-                )?;
-            }
-            return Ok(true);
-        }
-    }
-    if let Some(queued) = queued.filter(|_| !shared) {
+    let shared_target = event
+        .as_ref()
+        .and_then(|_| {
+            queued.or_else(|| running.filter(|run| a.issue_id.is_none_or(|issue| text(run, "issueId") == Some(issue))))
+        })
+        .filter(|_| a.batch.is_none() && !fresh);
+    let join = queued.filter(|_| !shared).and_then(|queued| {
         // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
         let was = str_of(queued, "prompt");
         let joined = if !said.is_empty() && !was.ends_with(said.as_str()) {
@@ -261,14 +244,8 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         } else {
             was.to_owned()
         };
-        if js_len(&joined) <= JOINED_MAX {
-            if joined != was {
-                w.patch(Table::Runs, id(queued), fields(json!({ "prompt": joined })))?;
-            }
-            heard(id(queued), "It was added to the run waiting to start.")?;
-            return Ok(true);
-        }
-    }
+        (js_len(&joined) <= JOINED_MAX).then_some((queued, joined))
+    });
     if prompt.is_empty() {
         return Ok(false);
     }
@@ -279,8 +256,10 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         by,
         &SummonArgs {
             agent_id: id(agent).to_owned(),
-            prompt,
-            project_id: project_id.clone(),
+            prompt: if shared_target.is_some() { prompt.clone() } else { std::mem::take(&mut prompt) },
+            project_id: project_id
+                .clone()
+                .filter(|_| a.issue_id.is_some() || crate::access::sealed_run(ctx, by).is_none()),
             issue_id: a.issue_id.map(str::to_owned),
             channel_id: channel_id.map(str::to_owned),
             thread_id: a.root_id.map(str::to_owned),
@@ -289,11 +268,37 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             session: a.session.map(str::to_owned),
             ..SummonArgs::default()
         },
+        shared_target
+            .map(|run| (run, str_of(run, "prompt")))
+            .or_else(|| join.as_ref().map(|(r, prompt)| (*r, prompt.as_str()))),
     )?;
     let refused = match result {
         Ok(run_id) => {
+            if let (Some(event), Some(target)) = (&event, shared_target.filter(|target| id(target) == run_id)) {
+                let fragment = run_mentions::Mention {
+                    source: event.clone(),
+                    requester: id(by).to_owned(),
+                    addition: format!("\n\n{by_name} added:\n\n{said}"),
+                    prompt,
+                };
+                if run_mentions::append(w, target, &fragment)? {
+                    heard(
+                        &run_id,
+                        if queued.is_some() {
+                            "It was added to the run waiting to start."
+                        } else {
+                            "It will be picked up after the current run."
+                        },
+                    )?;
+                }
+                return Ok(true);
+            }
             if let Some(event) = &event {
                 run_mentions::mark_source(w, &run_id, event)?;
+            }
+            if join.is_some_and(|(r, _)| id(r) == run_id) {
+                heard(&run_id, "It was added to the run waiting to start.")?;
+                return Ok(true);
             }
             if let Some(batch) = a.batch {
                 cover(w, &run_id, batch)?;
@@ -305,31 +310,17 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         }
         Err(refused) => refused,
     };
-    // Never wider than the issue it is about (see folders.ts, channelWithin).
+    // Only a visible chat mention gets an acknowledgement. TS: hub/convex/lib/agentHooks.ts:130
     let workspace_id = str_of(by, "workspaceId");
-    let channel_id = match channel_id {
-        Some(c) => Some(c.to_owned()),
-        None => {
-            let folder = issue.as_ref().and_then(|i| text(i, "folderId"));
-            channel_within(ctx, w, workspace_id, project_id.as_deref(), &[folder], None)?
-        }
-    };
-    // A trusted system reply needs no posting grant on the target agent. The person's original message has already
-    // passed the channel's access check.
+    let channel_id = channel_id.filter(|_| a.message_id.is_some() && a.root_id.is_some()).map(str::to_owned);
     let message_id = match &channel_id {
-        Some(channel_id) => {
-            let mut doc = fields(json!({
+        Some(channel_id) => Some(w.insert(
+            Table::Messages,
+            fields(json!({
                 "workspaceId": workspace_id, "authorId": id(agent), "mentions": [], "channelId": channel_id,
-                "kind": "system", "body": format!("Run not started: {}", refused.message),
-            }));
-            if let Some(root_id) = a.root_id {
-                doc.insert("parentId".into(), json!(root_id));
-            }
-            if let Some(issue_id) = a.issue_id {
-                doc.insert("issueId".into(), json!(issue_id));
-            }
-            Some(w.insert(Table::Messages, doc)?)
-        }
+                "parentId": a.root_id, "kind": "system", "body": RUN_REFUSAL_ACK,
+            })),
+        )?),
         None => None,
     };
     if let (Some(root_id), Some(_)) = (a.root_id, &message_id) {
@@ -416,35 +407,48 @@ fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
 /// batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed.
 // TS: hub/convex/lib/agentHooks.ts:159
 fn conversation_runs(
+    ctx: &Ctx,
     w: &Write,
     agent_id: &str,
-    workspace_id: &str,
+    by: &Doc,
     issue_ids: &[&str],
     root_id: Option<&str>,
-    channel_id: Option<&str>,
+    channel: Option<&Doc>,
 ) -> AppResult<Vec<Doc>> {
+    let ac = access(ctx, w, by);
     let viewer = anyone();
-    let all = |_: &Viewer, _: &Doc| true;
+    let failed = RefCell::new(None);
+    let keep = |_: &Viewer, r: &Doc| {
+        ac.run_visible(r).unwrap_or_else(|e| {
+            failed.borrow_mut().get_or_insert(e);
+            false
+        })
+    };
     let mut found: Vec<Doc> = Vec::new();
     let mut add = |r: Doc| {
         if !found.iter().any(|x| id(x) == id(&r)) {
             found.push(r);
         }
     };
+    let workspace_id = str_of(by, "workspaceId");
     let shared = shared_workspace(w, workspace_id)?;
-    let live = |r: &Doc| str_of(r, "agentId") == agent_id && matches!(str_of(r, "status"), "queued" | "running");
     for issue_id in issue_ids {
         for status in ["queued", "running"] {
             let runs = Index::get(Table::Runs, "by_issueId_and_agentId_and_status_and_order")?
                 .eq("issueId", *issue_id)
                 .eq("agentId", agent_id)
                 .eq("status", status);
-            for r in w.walk(&runs, Order::Desc, None)?.visible_take(&viewer, &all, 50) {
+            let walk = w.walk(&runs, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+            for r in take_visible(walk, &viewer, 50, &keep, Some(500)).0 {
                 add(r.into_inner());
             }
         }
         if shared {
-            for run in shared_live_links(w, workspace_id, agent_id, issue_id, None, 50)? {
+            for run in shared_live_links(w, workspace_id, agent_id, issue_id, None, 500)?
+                .into_iter()
+                .filter(|run| keep(&viewer, run))
+                .take(50)
+            {
                 add(run);
             }
             continue;
@@ -452,18 +456,15 @@ fn conversation_runs(
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
             .eq("issueId", *issue_id)
             .eq("agentId", agent_id);
-        let failed = RefCell::new(None);
-        let keep = |_: &Viewer, x: &Doc| match live_run_of(w, x) {
-            Ok(r) => r.is_some(),
+        let keep_related = |v: &Viewer, x: &Doc| match live_run_of(w, x) {
+            Ok(r) => r.as_ref().is_some_and(|r| keep(v, r)),
             Err(e) => {
                 failed.borrow_mut().get_or_insert(e);
                 false
             }
         };
-        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
-        if let Some(e) = failed.into_inner() {
-            return Err(e);
-        }
+        let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+        let (rows, _) = take_visible(walk, &viewer, 50, &keep_related, Some(500));
         for x in rows {
             if let Some(r) = w.get(Table::Runs, str_of(x.get(), "runId"))? {
                 add(r);
@@ -471,20 +472,53 @@ fn conversation_runs(
         }
     }
     if let Some(root_id) = root_id {
-        let range = Index::get(Table::Runs, "by_threadId")?.eq("threadId", root_id);
-        let keep = |_: &Viewer, r: &Doc| live(r);
-        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
-        rows.into_iter().for_each(|r| add(r.into_inner()));
-        // A run the summon tool started names its thread only in its prompt.
         for status in ["queued", "running"] {
-            let range = Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", agent_id).eq("status", status);
-            let named =
-                |_: &Viewer, r: &Doc| text(r, "channelId") == channel_id && str_of(r, "prompt").contains(root_id);
-            let (rows, _) = take_visible(w.walk(&range, Order::Asc, None)?, &viewer, 50, &named, Some(50));
+            let range = Index::get(Table::Runs, "by_threadId_and_agentId_and_status")?
+                .eq("threadId", root_id)
+                .eq("agentId", agent_id)
+                .eq("status", status);
+            let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+            let (rows, _) = take_visible(walk, &viewer, 50, &keep, Some(500));
             rows.into_iter().for_each(|r| add(r.into_inner()));
+            // A legacy summon can name a thread in its prompt without recording the channel or thread.
+            for channel_id in channel.map(id).map(Some).into_iter().chain([None]) {
+                let range = Index::get(Table::Runs, "by_channelId_and_agentId_and_status_and_threadId")?
+                    .eq("channelId", json!(channel_id))
+                    .eq("agentId", agent_id)
+                    .eq("status", status)
+                    .eq("threadId", Value::Null);
+                let named = |v: &Viewer, r: &Doc| {
+                    if !str_of(r, "prompt").contains(root_id) || !keep(v, r) {
+                        return false;
+                    }
+                    let Some(channel) = channel.filter(|_| channel_id.is_none()) else { return true };
+                    let visible = || -> AppResult<bool> {
+                        let workspace = str_of(channel, "workspaceId");
+                        if str_of(r, "workspaceId") != workspace
+                            || text(r, "projectId").is_some_and(|p| text(channel, "projectId") != Some(p))
+                        {
+                            return Ok(false);
+                        }
+                        let requester = w.get(Table::Members, str_of(r, "requestedBy"))?;
+                        match requester {
+                            Some(by) if !truthy(by.get("removed")) && str_of(&by, "workspaceId") == workspace => {
+                                access(ctx, w, &by).can(&Place::of(channel), Feature::Chat, Level::View)
+                            }
+                            _ => Ok(false),
+                        }
+                    };
+                    visible().unwrap_or_else(|e| {
+                        failed.borrow_mut().get_or_insert(e);
+                        false
+                    })
+                };
+                let walk = w.walk(&range, Order::Desc, None)?.take_while(|_| failed.borrow().is_none());
+                let (rows, _) = take_visible(walk, &viewer, 50, &named, None);
+                rows.into_iter().for_each(|r| add(r.into_inner()));
+            }
         }
     }
-    Ok(found)
+    failed.into_inner().map_or(Ok(found), Err)
 }
 
 // A run may arrive after its link from the Issues scope. Only confirmed endings remove the link.
@@ -788,6 +822,9 @@ fn mention_event(w: &Write, addressed: &Addressed<'_>, by: &Doc) -> AppResult<Op
         })
         .map(|event| id(&event).to_owned()))
 }
+
+// TS: hub/convex/lib/agentHooks.ts:311
+pub(crate) const RUN_REFUSAL_ACK: &str = "Run not started. The requester was notified.";
 
 #[cfg(test)]
 mod tests {

@@ -82,7 +82,11 @@ test('a missing /assets file is a 404 that is never cached, not the app shell', 
   expect(res.status).toBe(404);
   expect(res.headers.get('cache-control')).toBe('no-store');
   expect(res.headers.get('content-type')).toMatch(/^text\/plain/);
-  expect(await res.text()).not.toContain('<div id="root">');
+  expect(await res.text()).toBe('Not found');
+  const overlay = await handle(new Request('https://atlas.test/api/handler?__path=missing-asset', {
+    headers: { 'x-request-id': 'overlay-missing-1' },
+  }));
+  expect(overlay.headers.get('x-request-id')).toBe('overlay-missing-1');
 });
 
 test('HEAD for a missing file is the same uncached 404, and HEAD anywhere else is refused (KOB-39)', async () => {
@@ -162,7 +166,7 @@ test('/api/health?deep=1 needs the cron secret, and names each problem with the 
 
 // Last in the file: it points the engine at a database that is not there.
 test('/api/health checks the database, and says so when it cannot reach it', async () => {
-  const ok = await handle(new Request('https://atlas.test/api/health'));
+  const ok = await handle(new Request('https://atlas.test/api/health/'));
   expect(ok.status).toBe(200);
   expect(await ok.json()).toMatchObject({ ok: true, database: 'ok', commit: null });
   // The commit that is live can be read, in an outage too.

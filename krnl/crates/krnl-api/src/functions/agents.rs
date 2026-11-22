@@ -186,7 +186,7 @@ pub(super) fn reconcile_run_mentions(ctx: &Ctx, w: &Write, run: &Doc) -> AppResu
             after_run_id: Some(id(run).to_owned()),
             ..SummonArgs::default()
         };
-        match w.sync_atomic(|| Ok(summon(ctx, w, &requester, &args)?.map_err(|refusal| refusal.into_error())?)) {
+        match w.sync_atomic(|| Ok(summon(ctx, w, &requester, &args, None)?.map_err(|refusal| refusal.into_error())?)) {
             Ok(id) => Ok(Some(id)),
             Err(err) => match crate::rpc::app_error(err) {
                 AppError::App { .. } => Ok(None),

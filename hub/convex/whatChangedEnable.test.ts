@@ -38,7 +38,7 @@ const PEOPLE = {
  *  asha owns it, bea is an admin, eli can edit, vic can view, ben has no access to issues, nia is in no workspace. */
 async function world(options: { fetch?: Parameters<typeof routedFetch>[0]['before']; secrets?: string[] } = {}) {
   enableEnv();
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const workos = workosStub();
   for (const p of Object.values(PEOPLE)) workos.person(p.sub, { email: p.email, first_name: p.name.split(' ')[0], last_name: p.name.split(' ')[1] });
   const standin = whatChanged(options.secrets);

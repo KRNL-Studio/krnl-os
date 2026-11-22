@@ -4,7 +4,7 @@ import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/s
 import { sessionFor } from './lib/sessionRoute';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember, type Access } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
@@ -16,7 +16,7 @@ import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 import { assertNoBlockingFindings, reviewRulesOf } from './reviews';
-import { assertMayClose, assertParent, CHILDREN_MAX, childrenOf, isClosed, keyOf, recountChildren } from './lib/subIssues';
+import { assertMayClose, assertParent, CHILDREN_MAX, childrenOf, isClosed, keyOf, recountChildren, projectIssueFamily, visibleParent, visibleFamilyActivity } from './lib/subIssues';
 import { checklistOf, itemKey, plainItem } from '../shared/checklist';
 import { likeness, LIKELY, wordsOf } from './lib/duplicates';
 
@@ -143,7 +143,7 @@ export const list = query({
     const insideTriage = async (issue: Doc<'issues'>) => {
       if (!issue.parentId) return false;
       if (!triageParents.has(issue.parentId))
-        triageParents.set(issue.parentId, (await ctx.db.get('issues', issue.parentId))?.status === 'triage');
+        triageParents.set(issue.parentId, (await visibleParent(ctx, r.ac, issue))?.status === 'triage');
       return triageParents.get(issue.parentId)!;
     };
     let triage = 0;
@@ -178,7 +178,7 @@ export const list = query({
       for (const issue of found.rows) {
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
-        rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
+        rows.push({ issue: await projectIssueFamily(ctx, r.ac, issue), assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
       }
     }
     return {
@@ -215,10 +215,10 @@ export const mine = query({
         return !!projects.get(issue.projectId) && (await ac.can(issue, 'issues', 'view'));
       },
     );
-    return found.rows.map((issue) => {
+    return await Promise.all(found.rows.map(async (issue) => {
       const p = projects.get(issue.projectId)!;
-      return { issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
-    });
+      return { issue: await projectIssueFamily(ctx, ac, issue), key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
+    }));
   },
 });
 
@@ -248,13 +248,13 @@ export const get = query({
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
     if (!r || !(await r.ac.open(issue.folderId))) return null;
-    const parent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+    const parent = await visibleParent(ctx, r.ac, issue);
     const tickers: Record<string, string> = {};
     for (const by of new Set((issue.ticks ?? []).map((t) => t.by))) tickers[by] = (await ctx.db.get('members', by))?.name ?? 'Someone';
     return {
       tickers,
-      ...(parent && (await r.ac.open(parent.folderId)) ? { parent: { _id: parent._id, key: `${r.project.key}-${parent.number}`, title: parent.title, status: parent.status } } : {}),
-      issue,
+      ...(parent ? { parent: { _id: parent._id, key: `${r.project.key}-${parent.number}`, title: parent.title, status: parent.status } } : {}),
+      issue: await projectIssueFamily(ctx, r.ac, issue),
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
       creator: await personOf(ctx, issue.creatorId),
@@ -277,7 +277,7 @@ export const children = query({
     const { rows } = await takeVisible(
       ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', issueId)),
       CHILDREN_MAX,
-      (c) => r.ac.open(c.folderId),
+      (c) => c.workspaceId === issue.workspaceId && r.ac.can(c, 'issues', 'view'),
     );
     return await Promise.all(
       rows.map(async (c) => ({ _id: c._id, key: `${r.project.key}-${c.number}`, title: c.title, status: c.status, assignee: await personOf(ctx, c.assigneeId) })),
@@ -372,6 +372,17 @@ function lookups(ctx: QueryCtx) {
   };
 }
 
+/** Read an existing engine cursor. The row's current time also repairs older rounded cursors. */
+async function activityCursor(ctx: QueryCtx, issueId: Id<'issues'>, cursor: string | null | undefined, end = false) {
+  if (!cursor || cursor === '_end_cursor') return null;
+  const [scope, time, id] = (JSON.parse(cursor) as string[]).map((part) => JSON.parse(part) as unknown);
+  if (scope !== issueId || typeof time !== 'number' || typeof id !== 'string') fail('bad_request', 'Invalid activity cursor');
+  const entryId = ctx.db.normalizeId('issueActivity', id);
+  const entry = entryId ? await ctx.db.get('issueActivity', entryId) : null;
+  const step = 10 ** (Math.floor(Math.log10(Math.abs(time))) - 14);
+  return { time: entry?.issueId === issueId ? entry._creationTime : time + (end ? -step : step), id };
+}
+
 /** An issue's activity, newest first, a page at a time. The first page is what is current. */
 export const activity = query({
   args: { issueId: v.id('issues'), paginationOpts: paginationOptsValidator },
@@ -380,22 +391,40 @@ export const activity = query({
     const issue = await ctx.db.get('issues', issueId);
     const r = issue ? await readableProject(ctx, issue.projectId) : null;
     if (!issue || !r || !(await r.ac.open(issue.folderId))) return { page: [], isDone: true, continueCursor: '' };
-    const res = await ctx.db
-      .query('issueActivity')
-      .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
-      .order('desc')
-      .paginate(paginationOpts);
-    const cache = lookups(ctx);
+    const { cursor, endCursor, numItems } = paginationOpts;
+    if (numItems < 0) fail('bad_request', `numItems must be a positive number, not ${numItems}`);
     const page = [];
-    for (const entry of res.page) {
-      const names: Record<string, string> = {};
-      for (const id of mentionIds(entry.body)) {
-        const name = await cache.name(id);
-        if (name) names[id] = name;
+    let continueCursor = '_end_cursor';
+    if (cursor !== continueCursor) {
+      const first = await activityCursor(ctx, issueId, cursor);
+      const end = await activityCursor(ctx, issueId, endCursor, true);
+      const rows = ctx.db.query('issueActivity').withIndex('by_issueId', (q) => {
+        const issue = q.eq('issueId', issueId);
+        return first ? issue.lte('_creationTime', first.time) : issue;
+      }).order('desc');
+      const cache = lookups(ctx);
+      const limit = Math.min(1000, Math.max(1, Math.ceil(numItems)));
+      for await (const entry of rows) {
+        const time = entry._creationTime;
+        if (first && time === first.time && entry._id >= first.id) continue;
+        if (end && (time < end.time || (time === end.time && entry._id < end.id))) break;
+        if (!(await visibleFamilyActivity(ctx, r.ac, entry))) continue;
+        if (!end && page.length === limit) {
+          const last = page[page.length - 1].entry;
+          continueCursor = JSON.stringify([issueId, last._creationTime, last._id].map((value) => JSON.stringify(value)));
+          break;
+        }
+        const names: Record<string, string> = {};
+        for (const id of mentionIds(entry.body)) {
+          const name = await cache.name(id);
+          if (name) names[id] = name;
+        }
+        const { relatedIssueId: _relatedIssueId, ...shown } = entry;
+        page.push({ entry: shown, author: entry.authorId ? await cache.person(entry.authorId) : undefined, names });
       }
-      page.push({ entry, author: entry.authorId ? await cache.person(entry.authorId) : undefined, names });
+      if (end) continueCursor = endCursor!;
     }
-    return { ...res, page };
+    return { page, continueCursor, isDone: continueCursor === '_end_cursor', pageStatus: null, splitCursor: null };
   },
 });
 
@@ -608,7 +637,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   const issue = (await ctx.db.get('issues', id))!;
   if (parent) {
     await recountChildren(ctx, parent._id);
-    await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${project.key}-${number}` });
+    await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${project.key}-${number}`, relatedIssueId: id });
   }
   if (assignee) await tellAssignee(ctx, me, issue, `${project.key}-${number}`, assignee);
   return { id, key: `${project.key}-${number}` };
@@ -674,6 +703,7 @@ export type UpdateIssueArgs = {
   labels?: string[];
   /** The agent session making the change, so a claim another session holds is kept (KOB-14). */
   sessionId?: Id<'liveSessions'>;
+  runId?: Id<'runs'>;
   /** Makes it a sub-issue of this issue, or with null no one's (KOB-127). */
   parentId?: Id<'issues'> | null;
   /** Closes a parent whose sub-issues are still open. Without it, that is refused. */
@@ -698,7 +728,7 @@ export async function updateIssue(
   if (openQueueJob(issue) && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
     fail('conflict', 'Use Work queue to claim, review or cancel this issue');
   const moves = (a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId);
-  if (moves && issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, a.sessionId);
+  if (moves && issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, a.runId, a.sessionId);
   // Accepted work keeps the scope its reviewer signed off. Canceled work hands the issue back.
   if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
@@ -717,10 +747,9 @@ export async function updateIssue(
   if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, key);
   // The work queue closes what its review accepted, whatever the sub-issues say.
   if (a.status !== undefined && isClosed(a.status) && !isClosed(issue.status) && !fromQueue && !a.closeWithOpenChildren)
-    await assertMayClose(ctx, issue, key);
+    await assertMayClose(ctx, me, issue, key);
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
-
   if (a.title !== undefined) {
     const t = a.title.trim().slice(0, 300);
     if (!t) fail('bad_request', 'An issue needs a title');
@@ -777,11 +806,13 @@ export async function updateIssue(
     }
   }
   let parent: Doc<'issues'> | null = null;
+  let familyNote: { body: string; relatedIssueId?: Id<'issues'> } | undefined;
   const oldParent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
   if (a.parentId !== undefined && (a.parentId ?? undefined) !== issue.parentId) {
+    if (oldParent) await assertCanAt(ctx, me, oldParent, 'issues', 'edit', 'parent issue'); // leaving writes on it too (kob-515)
     parent = a.parentId ? await parentFor(ctx, me, a.parentId, issue, issue.projectId) : null;
     patch.parentId = parent?._id;
-    changes.push(parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`);
+    familyNote = { body: parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`, relatedIssueId: (parent ?? oldParent)?._id };
   }
   if (!Object.keys(patch).length) return;
   // Finishing it, handing it back or giving it to someone else ends the claim. Review keeps it.
@@ -789,9 +820,10 @@ export async function updateIssue(
   if (issue.claim && (handedOn || ('assigneeId' in patch && patch.assigneeId !== issue.claim.memberId))) patch.claim = undefined;
   await ctx.db.patch('issues', issueId, patch);
   for (const c of changes) await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', body: c });
-  if ('parentId' in patch) {
-    if (oldParent) await addActivity(ctx, oldParent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}` });
-    if (parent) await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${key}` });
+  if (familyNote) {
+    await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', ...familyNote });
+    if (oldParent) await addActivity(ctx, oldParent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}`, relatedIssueId: issueId });
+    if (parent) await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${key}`, relatedIssueId: issueId });
     await recountChildren(ctx, parent?._id);
   }
   if ('parentId' in patch || patch.status !== undefined) await recountChildren(ctx, issue.parentId);
@@ -1028,29 +1060,38 @@ export const triage = mutation({
   },
 });
 
-const COLUMN_MAX = 5000;
-
 /** A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile. */
-async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
+async function beside(ctx: QueryCtx, ac: Access, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
   if (id === issue._id) fail('bad_request', 'A card cannot be placed beside itself');
   const card = await ctx.db.get('issues', id);
-  if (!card || card.projectId !== issue.projectId || card.status !== status)
+  if (!card || card.projectId !== issue.projectId || card.status !== status || !(await ac.can(card, 'issues', 'view')))
     fail('conflict', 'That card has moved. Refresh the board and try again');
   return card;
 }
 
-/** Renumbers a column, in its order with `issue` put just below `above` (at the top when null), so there is room again between cards. */
+/** Spreads the cards immediately beside a drop until there is room. Their relative order stays the same. */
 async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
-  const order = await ctx.db
-    .query('issues')
-    .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
-    .filter((q) => q.neq(q.field('_id'), issue._id))
-    .take(COLUMN_MAX);
-  order.splice(above ? order.findIndex((c) => c._id === above._id) + 1 : 0, 0, issue);
-  for (const [i, c] of order.entries()) {
-    const rank = (i + 1) * 1024;
-    if (c.rank !== rank || c._id === issue._id) await ctx.db.patch('issues', c._id, { rank });
+  let pending = issue._id;
+  let upper = above?.rank;
+  const ranks: { id: Id<'issues'>; rank: number }[] = [];
+  const column = ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => {
+    const range = q.eq('projectId', issue.projectId).eq('status', status);
+    return above ? range.gt('rank', above.rank) : range;
+  });
+  for await (const card of column) {
+    if (card._id === issue._id) continue;
+    const rank = upper === undefined ? card.rank - 1024 : (upper + card.rank) / 2;
+    if ((upper === undefined || upper < rank) && rank < card.rank) {
+      ranks.push({ id: pending, rank });
+      break;
+    }
+    ranks.push({ id: pending, rank: card.rank });
+    pending = card._id;
+    upper = card.rank;
   }
+  if (ranks[ranks.length - 1]?.id !== pending)
+    ranks.push({ id: pending, rank: (upper ?? 0) + Math.max(1024, Math.abs(upper ?? 0) * Number.EPSILON) });
+  for (const { id, rank } of ranks) await ctx.db.patch('issues', id, { rank });
 }
 
 /** The card right next to `card` in its whole column, filtered or not: the next one down, or up. */
@@ -1095,8 +1136,22 @@ export async function moveIssueFor(
 ) {
   const issueId = issue._id;
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-  const above = before ? await beside(ctx, issue, before, status) : null;
-  const below = after ? await beside(ctx, issue, after, status) : null;
+  const ac = access(ctx, me);
+  const above = before ? await beside(ctx, ac, issue, before, status) : null;
+  const below = after ? await beside(ctx, ac, issue, after, status) : null;
+  // Dropping back beside the same visible card leaves the issue untouched, even with hidden cards in the gap.
+  const anchor = above ?? below;
+  if (anchor && status === issue.status && (above ? above.rank < issue.rank : issue.rank < anchor.rank)) {
+    const low = Math.min(anchor.rank, issue.rank);
+    const high = Math.max(anchor.rank, issue.rank);
+    const { rows } = await takeVisible(
+      ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) =>
+        q.eq('projectId', issue.projectId).eq('status', status).gt('rank', low).lt('rank', high)),
+      1,
+      (card) => ac.can(card, 'issues', 'view'),
+    );
+    if (!rows.length) return;
+  }
   if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
   // A filtered board shows only some cards, so the cards dropped between may have hidden ones
   // between them. The card goes right after the one above (or right before the one below), between
@@ -1107,10 +1162,8 @@ export async function moveIssueFor(
       ? [await neighbour(ctx, issue, below, false), below]
       : [null, null];
   if (!upper && !lower) return;
-  // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
-  if (status === issue.status && (!upper || upper.rank < issue.rank) && (!lower || issue.rank < lower.rank)) return;
   const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
-  // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+  // Halving runs out of floating-point room after about 40 drops into one gap. Then nearby ranks are spread out.
   if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
   else await reorder(ctx, issue, status, upper);
   await touchIssue(ctx, issueId);

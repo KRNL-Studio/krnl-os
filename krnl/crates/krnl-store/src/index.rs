@@ -1,10 +1,10 @@
 //! Walks along the Convex indexes in hub/convex/schema.ts, in Convex's order: rows whose leading
 //! fields equal the range's, ordered by the index's other fields, then creation time, then id. A
-//! walk resumes by key (`Cursor`), so a page never repeats or skips a row while rows change.
+//! walk resumes by key (`Cursor`). An old cursor whose anchor was deleted may repeat rows.
 //!
 //! Values order as Convex orders them: absent, null, numbers, booleans, strings, then arrays and
 //! objects (by their JSON text, an approximation; no index here holds one). Strings compare by their
-//! UTF-8 bytes (SQLite's binary collation), which is code point order: it differs from Convex's
+//! UTF-8 bytes (SQLite's binary collation and the hosted engine's explicit C collation). This differs from Convex's
 //! UTF-16 order only between characters above U+FFFF and those from U+E000 to U+FFFF.
 
 use std::cmp::Ordering;
@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use krnl_core::access::Walk;
 use krnl_core::Table;
 use rusqlite::types::Value as Sql;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::docs::{row_to_doc, Rows, Tracked, BATCH};
@@ -64,10 +65,25 @@ impl Index {
 
     /// The cursor at `doc` in this index: a walk from it starts just after `doc`.
     pub fn cursor(&self, doc: &Doc) -> Cursor {
-        let mut keys: Vec<Option<Value>> = self.fields.iter().map(|f| doc.get(*f).cloned()).collect();
+        let mut keys: Vec<Option<Value>> = self
+            .fields
+            .iter()
+            .map(|path| {
+                let mut segments = path.split('.');
+                let first = doc.get(segments.next()?)?;
+                segments.try_fold(first, |value, segment| value.as_object()?.get(segment)).cloned()
+            })
+            .collect();
         keys.push(doc.get("_creationTime").cloned());
         keys.push(doc.get("_id").cloned());
-        Cursor { keys }
+        Cursor { keys, from_wire: false }
+    }
+
+    /// TS: hub/server/engine/runtime.ts:902 queryPage. Only fields used in the end bound are decoded.
+    pub fn decode_end(&self, s: &str) -> Option<Cursor> {
+        let mut cursor = Cursor::decode_keys(s, self.fields.len() + 2)?;
+        cursor.keys.resize(self.fields.len() + 2, None);
+        Some(cursor)
     }
 
     /// Whether a walk in `order` comes to `doc` only after `end`: the stop for `Walk::visible_until`
@@ -88,6 +104,7 @@ impl Index {
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
 pub(crate) fn columns(field: &str) -> [String; 2] {
+    let field = field.replace('.', "_");
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
 
@@ -177,9 +194,16 @@ impl IndexRange {
 
 /// Where a walk of an index stopped: the row's index fields (None where it has none), then its
 /// creation time and id. Encoded as today's backend encodes its cursors (runtime.ts, encodeCursor).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Cursor {
     keys: Vec<Option<Value>>,
+    from_wire: bool,
+}
+
+impl PartialEq for Cursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
 }
 
 impl Cursor {
@@ -189,39 +213,93 @@ impl Cursor {
     }
 
     pub fn decode(s: &str) -> Option<Cursor> {
+        Self::decode_keys(s, usize::MAX)
+    }
+
+    /// Decode a full-precision cursor from a job, including when it has deleted the boundary row.
+    pub fn decode_exact(s: &str) -> Option<Cursor> {
+        let mut cursor = Self::decode(s)?;
+        cursor.from_wire = false;
+        Some(cursor)
+    }
+
+    fn decode_keys(s: &str, limit: usize) -> Option<Cursor> {
         let Value::Array(items) = serde_json::from_str(s).ok()? else { return None };
         let keys = items
             .into_iter()
+            .take(limit)
             .map(|k| match k {
                 Value::Null => Some(None),
                 Value::String(text) => serde_json::from_str(&text).ok().map(Some),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Cursor { keys })
+        Some(Cursor { keys, from_wire: true })
     }
 
-    /// The key columns' values to resume after, leaving out the first `eq` fields the range fixes.
-    fn resume(&self, index: &Index, eq: usize) -> Result<Vec<Sql>> {
+    /// TS: hub/server/engine/runtime.ts:946-963. Old cursors rounded this key to 15 digits.
+    fn correct_time(&mut self, scan: &IndexScan, index: &Index, earlier: bool) -> Result<()> {
+        if !self.from_wire || self.keys.len() != index.fields.len() + 2 {
+            return Ok(());
+        }
+        let place = index.fields.len();
+        let saved = self.keys[place].as_ref().and_then(Value::as_f64);
+        let id = self.keys[place + 1].as_ref().and_then(Value::as_str);
+        let (Some(saved), Some(id)) = (saved, id) else { return Ok(()) };
+        let created = scan.anchor_time(id)?;
+        let time = created.unwrap_or_else(|| {
+            let step = 10f64.powf(saved.abs().log10().floor() - 14.0);
+            saved + if earlier { -step } else { step }
+        });
+        self.keys[place] = Some(Value::from(time));
+        self.from_wire = false;
+        Ok(())
+    }
+
+    /// TS: hub/server/engine/sql.ts:207 compare. Index fields are sent as JSONB, creation time
+    /// as float8 and id as text. Only JSONB comparisons read nested keys and values.
+    pub fn refuse_nul(&self, index: &Index) -> Result<()> {
+        let fields = index.fields.len();
+        for raw in self.keys.iter().skip(fields).take(2).flatten() {
+            anyhow::ensure!(!raw.as_str().is_some_and(|s| s.contains('\0')), "U+0000 in a cursor column");
+        }
+        let mut pending: Vec<_> = self.keys.iter().take(fields).flatten().collect();
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) if text.contains('\0') => bail!("U+0000 in a JSON value"),
+                Value::Array(items) => pending.extend(items),
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        anyhow::ensure!(!key.contains('\0'), "U+0000 in a JSON object key");
+                        pending.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Where this cursor is relative to the range's fixed prefix, and the remaining key columns.
+    fn resume(&self, index: &Index, eq: &[Value]) -> Result<(Ordering, Vec<Sql>)> {
         let n = index.fields.len();
         let created = self.keys.get(n).and_then(Option::as_ref).and_then(Value::as_f64);
         let id = self.keys.get(n + 1).and_then(Option::as_ref).and_then(Value::as_str);
         let (Some(created), Some(id), true) = (created, id, self.keys.len() == n + 2) else {
             bail!("the cursor is not one of {}.{}", index.table.name(), index.name)
         };
-        // TS compares every decoded cursor key, including keys fixed by the range's equal prefix.
-        for value in self.keys.iter().flatten() {
-            crate::docs::refuse_nul(value, true)?;
-        }
-        let mut out = Vec::with_capacity(2 * (n - eq) + 2);
-        for k in &self.keys[eq..n] {
+        self.refuse_nul(index)?;
+        let prefix: Vec<_> = eq.iter().map(|v| (!v.is_null()).then(|| v.clone())).collect();
+        let order = cmp_keys(&self.keys[..eq.len()], &prefix);
+        let mut out = Vec::with_capacity(2 * (n - eq.len()) + 2);
+        for k in &self.keys[eq.len()..n] {
             let (t, v) = sort_key(k.as_ref());
             out.push(Sql::Integer(t));
             out.push(v);
         }
         out.push(Sql::Real(created));
         out.push(Sql::Text(id.to_owned()));
-        Ok(out)
+        Ok((order, out))
     }
 }
 
@@ -298,15 +376,34 @@ pub(crate) struct IndexScan<'r, 'c> {
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
     bounds: Vec<(String, Vec<Sql>)>,
+    // A creation-time bound used in the starting key also constrains the cursor anchor.
+    start_bound: Option<(String, Vec<Sql>)>,
     /// The key columns after the equal fields, then created and id: what the walk orders by.
     sort: Vec<String>,
     order: Order,
+    body: String,
     after: Option<Vec<Sql>>,
     batch: std::vec::IntoIter<Doc>,
     done: bool,
 }
 
 impl IndexScan<'_, '_> {
+    /// A cursor cannot use creation times from rows the range itself cannot reach.
+    fn anchor_time(&self, id: &str) -> Result<Option<f64>> {
+        let mut sql = format!("select created from {} where id = ?", self.table.name());
+        let mut params = vec![Sql::Text(id.to_owned())];
+        for (clause, values) in self.eq.iter().chain(&self.bounds).chain(&self.start_bound) {
+            sql += &format!(" and {clause}");
+            params.extend(values.iter().cloned());
+        }
+        Ok(self
+            .read
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params_from_iter(params), |row| row.get(0))
+            .optional()?)
+    }
+
     /// The query for the next batch. The cursor comes before the bounds, so SQLite seeks to it
     /// rather than to a bound it is already past.
     fn query(&self) -> (String, Vec<Sql>) {
@@ -319,7 +416,8 @@ impl IndexScan<'_, '_> {
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
         // Named, as SQLite may take a shorter index on the same fields once every field is equal.
         let mut sql = format!(
-            "select id, created, doc, {} from {t} indexed by {t}_{} where 1",
+            "select id, created, {}, {} from {t} indexed by {t}_{} where 1",
+            self.body,
             self.sort.join(", "),
             self.index,
             t = self.table.name()
@@ -372,6 +470,22 @@ impl Iterator for IndexScan<'_, '_> {
 }
 
 impl<'c> Read<'c> {
+    /// Correct an end cursor once, before using it with `Index::is_past`.
+    pub fn resolve_index_end(
+        &self,
+        range: &IndexRange,
+        order: Order,
+        mut end: Option<Cursor>,
+    ) -> Result<Option<Cursor>> {
+        if let Some(cursor) = &mut end {
+            let index = range.index();
+            let eq = index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect::<Vec<_>>();
+            let scan = self.index_scan(range, &eq, order, None)?;
+            cursor.correct_time(&scan, index, order == Order::Desc)?;
+        }
+        Ok(end)
+    }
+
     /// Rows in `range`, in the index's order (or its reverse), from just after `after`. Like
     /// `scan`, it is a `Walk` and notes a range read pinned on its equal fields.
     pub fn walk<'r>(
@@ -379,6 +493,26 @@ impl<'c> Read<'c> {
         range: &IndexRange,
         order: Order,
         after: Option<&Cursor>,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, "doc".into())
+    }
+
+    /// Walk a scoped range without transferring fields the caller does not read.
+    pub fn walk_projected<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, None, crate::docs::projection(fields))
+    }
+
+    fn walk_body<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+        body: String,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
@@ -391,7 +525,8 @@ impl<'c> Read<'c> {
         let eq: Vec<(String, Value)> =
             index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, index.table, &eq)?;
-        let scan = self.index_scan(range, &eq, order, after)?;
+        let mut scan = self.index_scan(range, &eq, order, after)?;
+        scan.body = body;
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
 
@@ -417,21 +552,23 @@ impl<'c> Read<'c> {
             .collect();
         let mut bounds = Vec::new();
         let mut start = None;
+        let mut start_bound = None;
         for (bound, lower, inclusive_op, op) in [(&range.lower, true, ">=", ">"), (&range.upper, false, "<=", "<")] {
             let Some((value, inclusive)) = bound else { continue };
             let op = if *inclusive { inclusive_op } else { op };
             let Some(f) = rest.first() else {
                 // A bound on _creationTime, checked to be a number in `bound`.
-                let at = Sql::Real(value.as_f64().unwrap_or(0.0));
+                let at = value.as_f64().unwrap_or(0.0);
                 if lower == (order == Order::Asc) {
                     // Where the walk starts, as a key to walk past like a cursor's: SQLite seeks to
                     // only one of the two, so the walk starts past the one further on. An id sorts
                     // above '' and below any blob: past (at, '') takes rows at `at` in, past (at, x'')
                     // leaves them out.
                     let id = if *inclusive == lower { Sql::Text(String::new()) } else { Sql::Blob(Vec::new()) };
-                    start = Some(vec![at, id]);
+                    start = Some(vec![Sql::Real(at), id]);
+                    start_bound = Some((format!("created {op} ?"), vec![Sql::Real(at)]));
                 } else {
-                    bounds.push((format!("created {op} ?"), vec![at]));
+                    bounds.push((format!("created {op} ?"), vec![Sql::Real(at)]));
                 }
                 continue;
             };
@@ -439,25 +576,45 @@ impl<'c> Read<'c> {
             let (kind, v) = arg_key(value);
             bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
         }
-        let mut after = after.map(|c| c.resume(index, eq.len())).transpose()?;
-        if let Some(start) = start {
-            after = Some(match after {
-                Some(cursor) if further(&cursor, &start, order) => cursor,
-                _ => start,
-            });
-        }
-        Ok(IndexScan {
+        let mut scan = IndexScan {
             read: self,
             table: index.table,
             index: index.name,
             eq: eq_terms,
             bounds,
+            start_bound,
             sort,
             order,
-            after,
+            body: "doc".into(),
+            after: None,
             batch: Vec::new().into_iter(),
             done: false,
-        })
+        };
+        let after = after
+            .map(|cursor| {
+                if cursor.from_wire {
+                    let mut cursor = cursor.clone();
+                    cursor.correct_time(&scan, index, order == Order::Asc)?;
+                    cursor.resume(index, &range.eq)
+                } else {
+                    cursor.resume(index, &range.eq)
+                }
+            })
+            .transpose()?;
+        match after {
+            Some((Ordering::Equal, keys)) => scan.after = Some(keys),
+            Some((prefix, _)) => {
+                scan.done = prefix == if order == Order::Asc { Ordering::Greater } else { Ordering::Less };
+            }
+            None => {}
+        }
+        if let Some(start) = start {
+            scan.after = Some(match scan.after {
+                Some(cursor) if further(&cursor, &start, order) => cursor,
+                _ => start,
+            });
+        }
+        Ok(scan)
     }
 }
 
@@ -526,11 +683,16 @@ mod tests {
                             }
                             let pairs: Vec<(String, Value)> =
                                 index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
-                            let mut doc = obj(json!({"_creationTime": 1, "_id": "i"}));
-                            for f in index.fields {
-                                doc.insert((*f).to_owned(), json!(3));
+                            let mut doc = json!({"_creationTime": 1, "_id": "i"});
+                            for (i, field) in index.fields.iter().enumerate() {
+                                let mut field_value = &mut doc;
+                                for segment in field.split('.') {
+                                    field_value = &mut field_value[segment];
+                                }
+                                *field_value = if i < eq { json!("x") } else { json!(3) };
                             }
-                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&index.cursor(&doc)))?.query();
+                            let cursor = index.cursor(doc.as_object().unwrap());
+                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&cursor))?.query();
                             let plan: Vec<String> = r
                                 .conn()
                                 .prepare(&format!("explain query plan {sql}"))?
@@ -553,6 +715,38 @@ mod tests {
                 assert!(!plan.contains("TEMP B-TREE"), "{plan}");
             }
         }
+    }
+
+    #[test]
+    fn a_retained_scope_cursor_resumes_at_the_next_matching_claim() {
+        let store = Store::open(&temp_db("retained-cursor"), &[10u8; 32]).unwrap();
+        let (first, second) = store
+            .write(|w| {
+                let fields =
+                    |project: &str| obj(json!({ "workspaceId": "w", "retainedPlace": { "projectId": project } }));
+                let first = krnl_core::new_id(Table::DocMedia);
+                let second = krnl_core::new_id(Table::DocMedia);
+                w.insert_moved(Table::DocMedia, &first, 1.0, fields("p"))?;
+                w.insert_moved(Table::DocMedia, &second, 3.0, fields("p"))?;
+                w.insert(Table::DocMedia, fields("different project"))?;
+                Ok((first, second))
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let index = Index::get(Table::DocMedia, "by_retained_project")?;
+                let range = index.eq("workspaceId", "w").eq("retainedPlace.projectId", "p");
+                let anchor = r.get(Table::DocMedia, &first)?.unwrap();
+                let rows = r.walk(&range, Order::Asc, Some(&index.cursor(&anchor)))?.visible_take(
+                    &anyone(),
+                    &|_: &Viewer, _: &Doc| true,
+                    2,
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get()["_id"], second);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Convex's order within a column: absent, null, numbers, booleans, strings, then creation order.
@@ -939,6 +1133,172 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revisions, vec![json!(5), json!(4)]);
+    }
+
+    // TS: hub/server/engine/floatDigits.test.ts:173-226.
+    #[test]
+    fn legacy_cursor_bounds_use_the_anchor_or_widen_when_it_is_gone() {
+        let store = Store::open(&temp_db("index-legacy-cursor"), &[16u8; 32]).unwrap();
+        let base = 1_793_892_337_704.0;
+        let entries = [(-0.1, "old"), (0.001, "a"), (0.003, "b"), (0.007, "c"), (0.009, "d"), (0.1, "new")];
+        let ids: Vec<String> = store
+            .write(|w| {
+                entries
+                    .into_iter()
+                    .map(|(offset, name)| {
+                        let id = krnl_core::new_id(Table::Channels);
+                        let doc = obj(json!({"workspaceId": "w", "projectId": "p", "name": name}));
+                        w.insert_moved(Table::Channels, &id, base + offset, doc)?;
+                        Ok(id)
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let index = Index::get(Table::Channels, "by_workspaceId_and_projectId").unwrap();
+        let range = index.eq("workspaceId", "w").eq("projectId", "p");
+        let legacy = |i: usize, saved: f64| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", saved.to_string(), json!(ids[i]).to_string()]).to_string())
+                .unwrap()
+        };
+        let early = legacy(2, base);
+        let late = legacy(3, base + 0.01);
+        let page = |order, after: Option<&Cursor>, end: Option<Cursor>| {
+            store
+                .read(|r| {
+                    let end = r.resolve_index_end(&range, order, end)?;
+                    let rows = r
+                        .walk(&range, order, after)?
+                        .take_while(|row| end.as_ref().is_none_or(|end| !index.is_past(row, end, order)))
+                        .visible_take(&anyone(), &all, usize::MAX);
+                    Ok(rows.into_iter().map(|row| row.get()["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(page(Order::Asc, Some(&late), None), ["d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early.clone())), ["old", "a", "b"]);
+        assert_eq!(page(Order::Desc, None, Some(late.clone())), ["new", "d", "c"]);
+
+        let outside = krnl_core::new_id(Table::Channels);
+        store
+            .write(|w| {
+                w.insert_moved(
+                    Table::Channels,
+                    &outside,
+                    base + 100.0,
+                    obj(json!({"workspaceId":"w","projectId":"another-project","name":"outside"})),
+                )
+            })
+            .unwrap();
+        let anchor = |id: &str| {
+            Cursor::decode(&json!(["\"w\"", "\"p\"", base.to_string(), json!(id).to_string()]).to_string()).unwrap()
+        };
+        let foreign = anchor(&outside);
+        let missing = anchor(&krnl_core::new_id(Table::Channels));
+        for order in [Order::Asc, Order::Desc] {
+            assert_eq!(page(order, Some(&foreign), None), page(order, Some(&missing), None));
+            assert_eq!(page(order, None, Some(foreign.clone())), page(order, None, Some(missing.clone())));
+        }
+
+        // With a creation-time seek, the starting bound still fences the cursor's anchor.
+        for (order, range, outside_id) in [
+            (Order::Asc, range.clone().gt(CREATED, base), &ids[0]),
+            (Order::Desc, range.clone().lt(CREATED, base + 0.1), &ids[5]),
+        ] {
+            store
+                .read(|r| {
+                    let eq = [("workspaceId".to_owned(), json!("w")), ("projectId".to_owned(), json!("p"))];
+                    let scan = r.index_scan(&range, &eq, order, None)?;
+                    assert_eq!(scan.anchor_time(outside_id)?, None);
+                    assert_eq!(scan.anchor_time(&ids[2])?, Some(base + 0.003));
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        store
+            .write(|w| {
+                w.delete(Table::Channels, &ids[2])?;
+                w.delete(Table::Channels, &ids[3])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(page(Order::Asc, Some(&late), None), ["a", "d", "new"]);
+        assert_eq!(page(Order::Desc, Some(&early), None), ["d", "a", "old"]);
+        assert_eq!(page(Order::Asc, None, Some(early)), ["old", "a", "d"]);
+        assert_eq!(page(Order::Desc, None, Some(late)), ["new", "d", "a"]);
+    }
+
+    #[test]
+    fn resuming_with_another_prefix_uses_the_whole_index_key() {
+        let store = Store::open(&temp_db("index-prefix"), &[16u8; 32]).unwrap();
+        store
+            .write(|w| {
+                for rev in [1, 3] {
+                    w.insert(
+                        Table::IssueDescriptions,
+                        obj(json!({"issueId":"b","revision":rev,"description":"text","authorId":"m"})),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let index = Index::get(Table::IssueDescriptions, "by_issueId_and_revision").unwrap();
+        let range = index.eq("issueId", "b");
+        let cursor = |issue| index.cursor(&obj(json!({"issueId":issue,"revision":2,"_creationTime":0,"_id":"id"})));
+        let revisions = |order, issue| {
+            store
+                .read(|r| {
+                    Ok(r.walk(&range, order, Some(&cursor(issue)))?
+                        .visible_take(&anyone(), &all, 10)
+                        .into_iter()
+                        .map(|d| d.get()["revision"].clone())
+                        .collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        assert_eq!(revisions(Order::Asc, "a"), [json!(1), json!(3)]);
+        assert!(revisions(Order::Asc, "c").is_empty());
+        assert_eq!(revisions(Order::Desc, "c"), [json!(3), json!(1)]);
+        assert!(revisions(Order::Desc, "a").is_empty());
+        assert_eq!(revisions(Order::Asc, "b"), [json!(3)]);
+    }
+
+    // TS: hub/server/engine/floatDigits.test.ts string index scans and both cursor bounds
+    #[test]
+    fn string_index_scans_and_cursor_bounds_use_utf8_byte_order() {
+        let store = Store::open(&temp_db("index-string-order"), &[16u8; 32]).unwrap();
+        let index = Index::get(Table::HistorySessions, "by_userId_and_project_and_endedAt").unwrap();
+        let owner = index.eq("userId", "test-user");
+        store
+            .write(|w| {
+                for project in ["a", "Z"] {
+                    w.insert(Table::HistorySessions, obj(json!({"userId":"test-user","project":project,"endedAt":1})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let first = r.walk(&owner, Order::Asc, None)?.visible_take(&anyone(), &all, 1);
+                let first = first[0].get();
+                assert_eq!(first["project"], "Z");
+                let boundary = index.cursor(first);
+                let project = owner.clone().eq("project", "a");
+                for (order, after, before) in [(Order::Asc, 1, 0), (Order::Desc, 0, 1)] {
+                    assert_eq!(
+                        r.walk(&project, order, Some(&boundary))?.visible_take(&anyone(), &all, 10).len(),
+                        after
+                    );
+                    let rows = r
+                        .walk(&project, order, None)?
+                        .visible_until(&anyone(), &all, 10, |doc| index.is_past(doc, &boundary, order))
+                        .0;
+                    assert_eq!(rows.len(), before);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.

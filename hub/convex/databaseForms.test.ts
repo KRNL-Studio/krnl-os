@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { validEmail } from './lib/databaseValues';
 import { formLimiter } from './databaseFormLimits';
+import { FORM_BODY_LIMIT } from '../shared/databaseFormHtml';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -51,6 +53,59 @@ async function fixture() {
   const count = async () => (await owner.query(api.databases.get, { databaseId })).database.rowCount;
   return { t, owner, workspaceId, databaseId, formId, form, publish, post, count };
 }
+test('legacy form submissions ignore extra answer keys and the rendered form makes room for its encoding', async () => {
+  const { t, owner, databaseId, formId, publish, post, count } = await fixture();
+  const ids = ['one', 'two'];
+  await owner.mutation(api.databases.properties, { databaseId, properties: [
+    { id: 'title', name: 'Name', type: 'title' }, ...ids.map((id) => ({ id, name: id, type: 'text' as const })),
+  ] });
+  await owner.mutation(api.databaseForms.save, { databaseId, formId, name: 'Lengths', fields: ['title', ...ids].map((id) => ({ propertyId: id, label: id, required: true, help: '' })), defaults: {}, thankYou: 'Thanks' });
+  const token = await publish();
+  const kind = 'application/x-www-form-urlencoded';
+  const legacy = new URLSearchParams({ title: 'Old', 'answer.title': 'Ignored', one: '€'.repeat(14_000), two: '€'.repeat(14_000) });
+  legacy.set('ignored', 'x'.repeat(FORM_BODY_LIMIT - legacy.toString().length - '&ignored='.length));
+  expect(legacy.toString().length).toBe(FORM_BODY_LIMIT);
+  expect((await post(token, legacy.toString(), '192.0.2.1', kind)).status).toBe(200);
+  const html = await (await t.fetch(`/api/forms/${token}`)).text();
+  const action = /action="\/api\/forms\/([^"]+)"/.exec(html)![1];
+  const encoded = new URLSearchParams([['answer.title', 'New'], ['answer.one', legacy.get('one')!], ['answer.two', legacy.get('two')!], ['ignored', legacy.get('ignored')! + 'x'.repeat(30)]]).toString();
+  expect(encoded.length).toBeGreaterThan(FORM_BODY_LIMIT);
+  expect((await post(action, encoded, '192.0.2.2', kind)).status).toBe(200);
+  expect(await count()).toBe(2);
+});
+
+// Refresh the Rust ingress fixture with vitest -u after changing the hosted form response.
+test('hosted public form responses match the member ingress fixtures', async () => {
+  vi.stubEnv('TURNSTILE_SITE_KEY', '');
+  vi.stubEnv('TURNSTILE_SECRET_KEY', '');
+  const { t, owner, databaseId, formId, form, publish, post, count } = await fixture();
+  const token = await publish();
+  const valid = { title: 'Acme', email: 'ok@example.com' };
+  const page = await t.withClient('192.0.2.1').fetch(`/api/forms/${token}`);
+  const submit = await post(token, valid);
+  const validation = await post(token, { title: 'Keep <this>', email: 'bad' });
+  const { name, fields, defaults, thankYou } = await form();
+  await owner.mutation(api.databaseForms.save, {
+    databaseId, formId, name, fields, defaults, thankYou, redirect: 'https://example.com/thanks',
+  });
+  const redirect = await post(token, valid);
+  const cases = { page, submit, validation, redirect };
+  const headers = [
+    'content-type', 'cache-control', 'content-security-policy', 'referrer-policy', 'x-content-type-options',
+    'permissions-policy', 'strict-transport-security', 'location',
+  ];
+  const actual = Object.fromEntries(await Promise.all(Object.entries(cases).map(async ([name, answer]) => [
+    name,
+    {
+      status: answer.status,
+      headers: Object.fromEntries(headers.map((header) => [header, answer.headers.get(header)])),
+      htmlSha256: createHash('sha256').update((await answer.text()).replaceAll(token, '{token}')).digest('hex'),
+    },
+  ])));
+  await expect(JSON.stringify(actual, null, 2) + '\n').toMatchFileSnapshot('./databaseForms.tunnel-fixture.json');
+  expect(await count()).toBe(2);
+});
+
 test('public forms start off, expose only questions, create attributed rows with templates and notify watchers', async () => {
   const { t, owner, databaseId, form, publish, post, count } = await fixture();
   expect((await form()).enabled).toBe(false);
@@ -822,4 +877,33 @@ test('the bot trap does not need the check, and a half-set pair of keys takes no
   expect(await reply.text()).toContain('cannot take responses right now');
   expect(calls).toHaveLength(0);
   expect(await count()).toBe(0);
+});
+
+test('a question named after the Turnstile response field saves its answer separately', async () => {
+  const { t, owner, databaseId, formId, form, publish, post } = await fixture();
+  const propertyId = 'cf-turnstile-response';
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...(await owner.query(api.databases.get, { databaseId })).database.properties,
+      { id: propertyId, name: 'Notes', type: 'text' }],
+  });
+  await owner.mutation(api.databaseForms.save, {
+    databaseId, formId, name: 'Contact us', defaults: {}, thankYou: 'Thanks',
+    fields: [...(await form()).fields, { propertyId, label: 'Notes', required: true, help: '' }],
+  });
+  const token = await publish();
+  const html = await (await t.fetch(`/api/forms/${token}`)).text();
+  const name = html.match(/<textarea[^>]* name="([^"]+)"/)?.[1];
+  const action = /action="\/api\/forms\/([^"]+)"/.exec(html)![1];
+  expect(name).toBeTruthy();
+  const body = new URLSearchParams({ title: 'Plain', email: 'ok@example.com', [name!]: 'Without proof' });
+  expect((await post(action, body.toString(), '192.0.2.1', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect(name).not.toBe(propertyId);
+  const calls = withTurnstile();
+  body.set(name!, 'With proof');
+  body.set(propertyId, 'proof-1');
+  expect((await post(action, body.toString(), '192.0.2.2', 'application/x-www-form-urlencoded')).status).toBe(200);
+  expect(calls.map((call) => call.body.get('response'))).toEqual(['proof-1']);
+  const { rows } = await owner.query(api.databases.view, { databaseId, request: {} });
+  expect(rows.map((row) => row.values[propertyId])).toEqual(['Without proof', 'With proof']);
 });

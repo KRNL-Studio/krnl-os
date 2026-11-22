@@ -69,6 +69,21 @@ function modern(method: string, params: Record<string, unknown> = {}, version = 
 }
 afterEach(() => vi.unstubAllEnvs());
 
+test.each(['$reserved', '__proto__'])('MCP refuses invalid field %s before calling the tool', async (field) => {
+  const deps = fixture();
+  const response = await handleMcp(post(legacy('tools/call', { name: 'doc_read', arguments: { nested: { [field]: true } } })), deps);
+  expect(await response!.json()).toMatchObject({ error: { code: -32602, message: 'Argument field names must use printable ASCII and contain at most 1,024 characters. They cannot start with $ or be __proto__.' } });
+  expect(deps.call).not.toHaveBeenCalled();
+});
+
+test('MCP refuses a lone surrogate as invalid JSON', async () => {
+  const deps = fixture();
+  const response = await handleMcp(post(legacy('tools/call', { name: 'doc_read', arguments: { ['\ud800']: 1 } })), deps);
+  expect(response!.status).toBe(400);
+  expect(await response!.json()).toMatchObject({ error: { code: -32700, message: 'Invalid JSON' } });
+  expect(deps.call).not.toHaveBeenCalled();
+});
+
 test('discovery uses the canonical issuer and protected resource metadata', async () => {
   const deps = fixture();
   const resource = await handleMcp(

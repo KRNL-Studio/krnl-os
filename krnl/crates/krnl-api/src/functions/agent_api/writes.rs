@@ -19,14 +19,14 @@ use super::caller::{set_status, Status};
 use super::names::{decide, issue_for, member_for, project_for};
 use super::shapes::{after_merge, issue_out, key_text};
 use super::{shown_to, Verified};
-use crate::access::{access, current_members, in_workspace, unique, Feature, Level, Place};
+use crate::access::{access, current_members, in_workspace, sealed_run, unique, Feature, Level, Place};
 use crate::functions::branch_name::branch_name;
 use crate::functions::chat::{post_message, Kind, PostArgs};
-use crate::functions::claims::{assert_may_move, CLAIM_LAPSE_MS};
+use crate::functions::claims::{assert_may_move, holds, CLAIM_LAPSE_MS};
 use crate::functions::doc_content::shared_workspace;
 use crate::functions::folders::channel_within;
 use crate::functions::github::merges_move;
-use crate::functions::inbox::{mark_many_done_for, reopen_many_for};
+use crate::functions::inbox::{mark_many_done_for, notice_visibility, reopen_many_for};
 use crate::functions::issues::{comment_on, move_issue_for, update_issue, valid_priority_of, UpdateIssueArgs};
 use crate::functions::js::{js_len, js_number, js_number_text, truthy};
 use crate::functions::reviews::{review_rules_of, review_rules_out};
@@ -203,8 +203,9 @@ pub(super) fn link_mentions(r: &Read, me: &Doc, text: &str) -> AppResult<String>
 
 /// Mark an inbox item handled, or with `done: false` put it back; with `ids`, several of the agent's
 /// own still-open items at once, as the app's "mark all done" does. TS: agentApi.ts:1454
-pub fn done(_: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+pub fn done(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let done = bool(a, "done")?.unwrap_or(true);
+    let session = verified.session.as_deref();
     if a.contains_key("ids") {
         if a.contains_key("id") {
             return Err(bad("Give id or ids, not both"));
@@ -221,14 +222,17 @@ pub fn done(_: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<V
             .collect::<AppResult<Vec<_>>>()?;
         // done: false puts several handled items back, as ticking them on the app's Done tab does (KOB-52).
         if !done {
-            return Ok(plain(json!({ "ok": true, "reopened": reopen_many_for(w, me, &ids)? })));
+            return Ok(plain(json!({ "ok": true, "reopened": reopen_many_for(ctx, w, me, &ids, session)? })));
         }
-        let (_, moved) = mark_many_done_for(w, me, &ids)?;
+        let (_, moved) = mark_many_done_for(ctx, w, me, &ids, session)?;
         return Ok(plain(json!({ "ok": true, "done": moved })));
     }
     let asked = need(a, "id")?;
     let n = if is_id_of(asked, Table::Notifications) { w.get(Table::Notifications, asked)? } else { None };
     let n = n.filter(|n| str_of(n, "recipientId") == id(me)).ok_or_else(|| fail("not_found", "No such inbox item"))?;
+    if !notice_visibility(ctx, w, me, session)(&n)? {
+        return Err(fail("not_found", "No such inbox item"));
+    }
     // done: false puts a handled item back in the inbox, as the app's Reopen does.
     let now = js_number(now_ms());
     let change =
@@ -336,7 +340,7 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
     )?;
     // A result is the end of the work, so its claim goes (KOB-14).
     if let Some(i) = &issue {
-        let held = i.get("claim").and_then(|c| c.get("memberId")).and_then(Value::as_str) == Some(id(me));
+        let held = i.get("claim").is_some_and(|c| holds(c, me, verified.run.as_deref(), verified.session.as_deref()));
         if kind == Kind::Result && held {
             w.patch(Table::Issues, id(i), fields(json!({ "claim": null })))?;
         }
@@ -445,13 +449,14 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
             // Checked here as well as in update_issue, which sees no change when another session of this
             // agent holds it.
             if let Some(held) = i.get("claim").filter(|c| truthy(Some(c))) {
-                assert_may_move(r, me, held, session_id.as_deref())?;
+                assert_may_move(r, me, held, verified.run.as_deref(), session_id.as_deref())?;
             }
             let take = UpdateIssueArgs {
                 issue_id: issue_id.clone(),
                 assignee_id: Some(Some(id(me).to_owned())),
                 status: Some("in_progress".into()),
                 session_id: session_id.clone(),
+                run_id: verified.run.clone(),
                 ..UpdateIssueArgs::default()
             };
             update_issue(ctx, w, me, &take, false, None)?;
@@ -504,6 +509,7 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
         parent_id,
         close_with_open_children: Some(close_with_open_children),
         session_id,
+        run_id: verified.run.clone(),
     };
     update_issue(ctx, w, me, &change, false, None)?;
     if let Some(beside) = after.as_ref().or(before.as_ref()) {
@@ -596,20 +602,47 @@ pub fn summon(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResu
         None => None,
     };
     let project = project_for(ctx, r, me, str(a, "project", TEXT_MAX)?)?;
-    let project_id = match (&project, &issue) {
-        (Some(p), _) => Some(id(p).to_owned()),
-        (None, Some(i)) => Some(str_of(i, "projectId").to_owned()),
-        (None, None) => None,
+    let prompt = need(a, "prompt")?;
+    let cwd = str(a, "cwd", 500)?;
+    let thread = optional_ref(a, "thread", 200)?;
+    let parent = sealed_run(ctx, me);
+    let (root, channel) = if let Some(thread) = thread {
+        let gone = || fail("not_found", "No such thread");
+        let message = if is_id_of(thread, Table::Messages) { w.get(Table::Messages, thread)? } else { None };
+        let message = message.ok_or_else(gone)?;
+        let root = match opt(&message, "parentId") {
+            Some(parent) => w.get(Table::Messages, parent)?.ok_or_else(gone)?,
+            None => message.clone(),
+        };
+        let channel = w.get(Table::Channels, str_of(&root, "channelId"))?.ok_or_else(gone)?;
+        if root.get("channelId") != message.get("channelId")
+            || channel.get("workspaceId") != me.get("workspaceId")
+            || parent.as_ref().is_some_and(|p| p.get("channelId") != channel.get("_id"))
+            || !access(ctx, r, me).can(&Place::of(&channel), Feature::Chat, Level::View)?
+        {
+            return Err(gone());
+        }
+        (Some(root), Some(channel))
+    } else {
+        (None, None)
     };
+    let project_id = project
+        .as_ref()
+        .map(id)
+        .or_else(|| issue.as_ref().and_then(|i| opt(i, "projectId")))
+        .or_else(|| channel.as_ref().and_then(|c| opt(c, "projectId")))
+        .map(str::to_owned);
     let asked = SummonArgs {
         agent_id: id(&agent).to_owned(),
-        prompt: need(a, "prompt")?.to_owned(),
+        prompt: prompt.to_owned(),
         issue_id: issue.as_ref().map(|i| id(i).to_owned()),
         project_id,
-        cwd: str(a, "cwd", 500)?.map(str::to_owned),
+        cwd: cwd.map(str::to_owned),
+        thread_id: root.as_ref().map(|m| id(m).to_owned()),
+        channel_id: channel.as_ref().filter(|_| parent.is_none()).map(|c| id(c).to_owned()),
         ..SummonArgs::default()
     };
-    Ok(plain(match runs::summon(ctx, w, me, &asked)? {
+    Ok(plain(match runs::summon(ctx, w, me, &asked, None)? {
         Ok(run) => json!({ "run": run }),
         Err(refused) => json!({ "error": { "code": refused.code, "message": refused.message } }),
     }))

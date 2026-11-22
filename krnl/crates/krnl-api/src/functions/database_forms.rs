@@ -2,8 +2,8 @@
 //!
 //! A form is made and changed by a member with edit access, and published by a person, which gives it a
 //! link's token. The public page that answers that link (hub/convex/databaseFormHttp.ts, `/api/forms/`) is
-//! mounted on the existing loopback router only. Outside links still need the later member-device
-//! tunnel. `public_form`, `trap`, `attempt` and `submit` are its internal helpers.
+//! mounted on loopback and, when configured, on the member device's public ingress.
+//! `public_form`, `trap`, `attempt` and `submit` are its internal helpers.
 //!
 //! A form's token leaves the core only in `databaseForms:list`, which answers each form's row as today's
 //! does. Its hash is the link's lookup key: no caller is ever given it.
@@ -113,16 +113,32 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DatabaseArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, r, &a.database_id, false)?;
+    let hidden =
+        super::database_relations::restricted_relations(ctx, r, &me, super::database_computed::properties(&database))?;
     // Today's answers each row whole. The token's hash is the link's lookup key, so it stays in the core.
-    let mut rows = list_forms_for(ctx, r, &me, &a.database_id)?;
-    for form in &mut rows {
-        form.remove("token");
-        form.remove("tokenHash");
-        if let Some(token) = local_token(r, form)? {
-            form.insert("token".into(), json!(token));
-        }
-        form.remove("publicationId");
-    }
+    #[cfg(unix)]
+    let profile = ctx.app.public_forms.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+    let rows: Vec<Doc> = list_forms_for(ctx, r, &me, &a.database_id)?
+        .into_iter()
+        .map(|mut f| {
+            f.remove("token");
+            f.remove("tokenHash");
+            if let Some(token) = local_token(r, &f)? {
+                f.insert("token".into(), json!(token));
+            }
+            f.remove("publicationId");
+            super::database_relations::redact_relation_values(&mut f, "defaults", &hidden);
+            #[cfg(unix)]
+            if let Some(url) = profile
+                .as_ref()
+                .filter(|_| f.get("publishedBy").is_some())
+                .and_then(|p| p.publication_url(str_of(&me, "workspaceId"), str_of(&f, "token")))
+            {
+                f.insert("publicationUrl".into(), json!(url));
+            }
+            Ok(f)
+        })
+        .collect::<AppResult<_>>()?;
     check(&viewer_for(&me), fields(database), &in_workspace)
         .map(|d| d.map(|_| json!(rows)))
         .ok_or_else(|| fail("not_found", "No such database"))
@@ -188,7 +204,7 @@ fn web_link(redirect: &str) -> bool {
 }
 
 /// Makes or changes a form. It starts unpublished: publishing it is a person's to do. Needs edit access, which
-/// the caller has checked. TS: databaseForms.ts:76 saveFormFor
+/// the caller has checked. TS: databaseForms.ts:80 saveFormFor
 pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: FormInput) -> AppResult<String> {
     let mut ids = std::collections::HashSet::new();
     if js_trim(&a.name).is_empty()
@@ -214,10 +230,15 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     if a.fields.iter().any(|f| has_own(&a.defaults, &f.property_id)) {
         return Err(fail("bad_request", "Defaults belong to hidden properties"));
     }
-    validate_values(&database["properties"], &a.defaults)?;
+    let hidden = super::database_relations::restricted_relations(ctx, w, me, properties)?;
+    let mut defaults = a.defaults;
+    if let Some(defaults) = defaults.as_object_mut() {
+        defaults.retain(|id, _| !hidden.contains(id));
+    }
+    validate_values(&database["properties"], &defaults)?;
     if properties.iter().any(|p| {
         field(p, "type") == "files"
-            && a.defaults
+            && defaults
                 .get(field(p, "id").as_str().unwrap_or_default())
                 .and_then(Value::as_array)
                 .is_some_and(|v| !v.is_empty())
@@ -244,13 +265,21 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     let forms = list_forms_for(ctx, w, me, database_id)?;
     if let Some(form_id) = &a.form_id {
         let form = forms.iter().find(|f| str_of(f, "_id") == form_id).ok_or_else(no_form)?;
+        // Restricted defaults are omitted by the editor. Keep them as they were saved.
+        if let (Some(defaults), Some(previous)) =
+            (defaults.as_object_mut(), form.get("defaults").and_then(Value::as_object))
+        {
+            defaults.extend(
+                previous.iter().filter(|(id, _)| hidden.contains(*id)).map(|(id, value)| (id.clone(), value.clone())),
+            );
+        }
         // Leaving the limit out keeps the one the form has; null takes a field away.
         let daily_limit = a.daily_limit.map(js_number).or_else(|| form.get("dailyLimit").cloned());
         w.patch(
             Table::DatabaseForms,
             form_id,
             fields(json!({
-                "name": name, "fields": fields_value, "defaults": a.defaults, "thankYou": thank_you,
+                "name": name, "fields": fields_value, "defaults": defaults, "thankYou": thank_you,
                 "redirect": redirect, "dailyLimit": daily_limit
             })),
         )?;
@@ -268,7 +297,7 @@ pub(crate) fn save_form_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
     )?;
     let mut form = fields(json!({
         "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "fields": fields_value,
-        "defaults": a.defaults, "thankYou": thank_you, "enabled": false, "actorId": actor_id
+        "defaults": defaults, "thankYou": thank_you, "enabled": false, "actorId": actor_id
     }));
     if let Some(r) = redirect {
         form.insert("redirect".into(), json!(r));
@@ -388,9 +417,20 @@ struct Active {
     publisher: Doc,
 }
 
+pub(crate) fn valid_form_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FormLink<'a> {
+    pub token: &'a str,
+    /// The tunnel can publish only its configured workspace. Loopback keeps its existing scope.
+    pub workspace: Option<&'a str>,
+}
+
 /// TS: databaseForms.ts:202 active
-fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
-    if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9')) {
+fn active(ctx: &Ctx, r: &Read, link: FormLink<'_>) -> AppResult<Option<Active>> {
+    if !valid_form_token(link.token) {
         return Ok(None);
     }
     let publication: Option<(String, String)> = r
@@ -398,7 +438,7 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
         .query_row(
             "select formId, publicationId from databaseFormPublications where tokenHash = ?1 and (token = ?2 or token is null)
              group by tokenHash having count(*) = 1",
-            params![sha256(token), token],
+            params![sha256(link.token), link.token],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -407,6 +447,9 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
     let Some(form) = r.get(Table::DatabaseForms, &form_id)?.filter(|row| publication_of(row) == publication_id) else {
         return Ok(None);
     };
+    if link.workspace.is_some_and(|workspace| str_of(&form, "workspaceId") != workspace) {
+        return Ok(None);
+    }
     let Some(published_by) = form.get("publishedBy").and_then(Value::as_str).filter(|_| truthy(form.get("enabled")))
     else {
         return Ok(None);
@@ -414,7 +457,8 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
     let database = r.get(Table::Databases, str_of(&form, "databaseId"))?;
     let publisher = r.get(Table::Members, published_by)?;
     let (Some(database), Some(publisher)) = (database, publisher) else { return Ok(None) };
-    if truthy(database.get("archived"))
+    if link.workspace.is_some_and(|workspace| str_of(&database, "workspaceId") != workspace)
+        || truthy(database.get("archived"))
         || truthy(publisher.get("removed"))
         || !same_workspace(publisher.get("workspaceId"), database.get("workspaceId"))
         || !access(ctx, r, &publisher).can(&Place::of(&database), Feature::Docs, Level::Edit)?
@@ -448,8 +492,8 @@ fn property_of<'p>(database: &'p Doc, f: &Value) -> Option<&'p Value> {
 }
 
 /// The form a public link shows, or null for a link that shows none. TS: databaseForms.ts:229 publicForm
-pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> {
-    let Some(current) = active(ctx, r, token)? else { return Ok(Value::Null) };
+pub(crate) fn public_form(ctx: &Ctx, r: &Read, link: FormLink<'_>) -> AppResult<Value> {
+    let Some(current) = active(ctx, r, link)? else { return Ok(Value::Null) };
     let questions: Vec<Value> = current
         .fields
         .iter()
@@ -480,8 +524,8 @@ pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> 
 
 /// A hit on the bot trap. It is counted for the form on its own and never touches the budgets people share.
 /// TS: databaseForms.ts:254 trap
-pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Value> {
-    if let Some(current) = active(ctx, w, token)? {
+pub(crate) fn trap(ctx: &Ctx, w: &Write, link: FormLink<'_>, now: f64) -> AppResult<Value> {
+    if let Some(current) = active(ctx, w, link)? {
         let _ = limit(w, &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
     }
     Ok(Value::Null)
@@ -489,8 +533,8 @@ pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Val
 
 /// Whether a response may be sent now: `ok`, `limited` or `unavailable`. `client_ip` is the address the
 /// transport reports. TS: databaseForms.ts:263 attempt
-pub(crate) fn attempt(ctx: &Ctx, w: &Write, client_ip: Option<&str>, token: &str, now: f64) -> AppResult<Value> {
-    let Some(current) = active(ctx, w, token)? else { return Ok(json!("unavailable")) };
+pub(crate) fn attempt(ctx: &Ctx, w: &Write, client_ip: Option<&str>, link: FormLink<'_>, now: f64) -> AppResult<Value> {
+    let Some(current) = active(ctx, w, link)? else { return Ok(json!("unavailable")) };
     // Keyed by the address the transport reports. A forwarded header the caller typed would let one sender
     // rotate through as many buckets as it likes.
     let ip = limit(w, &FORM_IP, &caller_key(client_ip), 1.0, now)?.is_ok();
@@ -515,9 +559,9 @@ fn answer_error(kind: &str) -> &'static str {
 /// Saves a response as a row of the form's database, made by the form's actor, and tells the database's
 /// watchers. Answers `{ invalid: true }`, `{ errors }`, `{ full: true }` or null when saved.
 /// TS: databaseForms.ts:276 submit
-pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f64) -> AppResult<Value> {
+pub(crate) fn submit(ctx: &Ctx, w: &Write, link: FormLink<'_>, answers: &Value, now: f64) -> AppResult<Value> {
     // A form disabled or unpublished since the page loaded must not report a saved response.
-    let Some(Active { form, fields: questions, defaults, database, publisher }) = active(ctx, w, token)? else {
+    let Some(Active { form, fields: questions, defaults, database, publisher }) = active(ctx, w, link)? else {
         return Err(fail("not_found", "This form is no longer available"));
     };
     let Some(answers) = answers.as_object().filter(|a| a.len() <= 100) else { return Ok(json!({ "invalid": true })) };
@@ -673,7 +717,7 @@ fn local_publication_survives_restart_but_shared_operations_do_not_serve_it() {
     let home_owner = home.owner.clone();
     let available = |app: &App, token: &str| {
         let ctx = Ctx::new(app, &home_owner);
-        app.store.read(|r| Ok(!public_form(&ctx, r, token)?.is_null())).unwrap()
+        app.store.read(|r| Ok(!public_form(&ctx, r, FormLink { token, workspace: None })?.is_null())).unwrap()
     };
     publish(&home, true, false);
     let original = form_token(&home);

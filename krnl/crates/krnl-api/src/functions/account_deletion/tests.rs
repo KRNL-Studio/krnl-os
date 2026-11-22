@@ -556,7 +556,7 @@ async fn due_keeps_shared_authorship_and_purges_solo_history_bindings_and_local_
         .unwrap();
 }
 
-// TS: hub/convex/accountDeletion.ts:134-141. More than 20 current memberships continue in another job.
+// TS: hub/convex/accountDeletion.ts:135-142. More than 20 current memberships continue in another job.
 #[test]
 fn due_settles_twenty_memberships_then_continues_and_ignores_missing_cancelled_and_early() {
     let w = World::new("account-due-batch");
@@ -626,4 +626,25 @@ fn lifecycle_validators_and_missing_users_refuse_before_any_scheduling_write() {
     }
     assert_eq!(w.ok(&w.owner, "users:me", json!({})), before);
     assert_eq!(w.app.store.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap(), 0);
+}
+
+// TS: hub/convex/workspaceDeletion.test.ts:187
+#[test]
+fn workspace_and_account_cancellation_expire_at_the_deletion_deadline() {
+    let w = World::new("cancellation-deadline");
+    let user = account(&w);
+    let at = super::now_ms();
+    for (table, id, module, args) in [
+        (Table::Workspaces, &w.ws, "workspaceDeletion", json!({ "workspaceId": w.ws })),
+        (Table::Users, &user, "accountDeletion", json!({ "userId": user })),
+    ] {
+        let job =
+            w.app.store.write(|tx| Ok(scheduler::run_at(tx, at, &format!("{module}:due"), args.clone())?)).unwrap();
+        let deletion = json!({ "at": at, "requestedAt": at - 1.0, "by": user, "job": job });
+        w.patch(table, id, json!({ "deletion": deletion }));
+        let cancel = if table == Table::Users { json!({}) } else { args };
+        assert_eq!(w.refused(&w.owner, &format!("{module}:cancel"), cancel), "The cancellation period has ended");
+        assert_eq!(get(&w, table, id).unwrap()["deletion"], deletion);
+        assert_eq!(get(&w, Table::ScheduledFunctions, &job).unwrap()["state"]["kind"], "pending");
+    }
 }

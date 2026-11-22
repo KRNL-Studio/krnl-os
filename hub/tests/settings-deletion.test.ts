@@ -1,6 +1,6 @@
 // The deletion dialogs in Settings, rendered for real with the backend, auth and workspace hooks mocked: the hosted
 // "Sign in again" path as on main, and the desktop app's system authentication followed by one retry.
-import { createElement, useSyncExternalStore } from 'react';
+import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexError } from 'convex/values';
@@ -27,7 +27,7 @@ const dom = await vi.hoisted(async () => {
 });
 
 const REAUTH = 'Sign in again to confirm. Deleting needs a sign-in from the last 10 minutes.';
-const AT = Date.UTC(2026, 11, 4);
+const AT = Date.now() + 86_400_000;
 
 const ui = vi.hoisted(() => {
   type Workspace = { name: string; _id: string; deletion?: { at: number } };
@@ -35,7 +35,7 @@ const ui = vi.hoisted(() => {
   let workspace: Workspace = { name: 'KRNL', _id: 'ws1' };
   return {
     calls: {} as Record<string, ReturnType<typeof vi.fn>>,
-    preview: null as unknown,
+    preview: { email: '', blockers: [], alone: [], deletion: null },
     reauthenticate: undefined as undefined | ReturnType<typeof vi.fn>,
     toast: vi.fn(),
     workspace: () => workspace,
@@ -97,6 +97,7 @@ let root: Root;
 let host: HTMLElement;
 
 beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   ui.calls = {};
   ui.preview = { email: '', blockers: [], alone: [], deletion: null };
   ui.reauthenticate = undefined;
@@ -106,12 +107,12 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(() => {
-  root.unmount();
+afterEach(async () => {
+  await act(() => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
 });
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const reauth = () => new ConvexError({ code: 'reauth', message: REAUTH });
 const dialog = () => document.querySelector('[role="dialog"]');
 /** A button in the open dialog, or on the page while none is open. */
@@ -122,29 +123,28 @@ const input = () => dialog()!.querySelector('input')!;
 const label = () => dialog()!.querySelector('label')!.textContent;
 
 async function show(component: () => unknown, open: string) {
-  root.render(createElement(component as never));
-  await settle();
-  button(open)!.click();
-  await settle();
+  await act(() => root.render(createElement(component as never)));
+  await press(open);
 }
 
 async function type(value: string) {
-  const field = input();
-  Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(field, value);
-  field.dispatchEvent(new dom.Event('input', { bubbles: true }));
-  await settle();
+  await act(() => {
+    const field = input();
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field.dispatchEvent(new dom.Event('input', { bubbles: true }));
+  });
 }
 
 async function enter() {
-  dialog()!
-    .querySelector('form')!
-    .dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }));
-  await settle();
+  await act(() => {
+    dialog()!
+      .querySelector('form')!
+      .dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }));
+  });
 }
 
 async function press(text: string) {
-  button(text)!.click();
-  await settle();
+  await act(() => button(text)!.click());
 }
 
 /** A system prompt the test finishes, and the signal the dialog gave it. */
@@ -163,14 +163,8 @@ function prompt() {
   return {
     fn,
     signal: () => fn.mock.calls.at(-1)![0]!,
-    finish: async () => {
-      finish();
-      await settle();
-    },
-    fail: async (e: unknown) => {
-      fail(e);
-      await settle();
-    },
+    finish: () => act(() => finish()),
+    fail: (e: unknown) => act(() => fail(e)),
   };
 }
 
@@ -276,6 +270,38 @@ test.each([workspace, account])('desktop $name: a refused prompt shows its words
   expect(dialog()).toBeNull();
 });
 
+test.each([
+  {
+    ...workspace,
+    code: 'linux_policy_missing',
+    message: 'The KRNL OS polkit policy is missing.',
+    guidance: 'Install the .deb, or ask an administrator to install the policy from your verified AppImage',
+  },
+  {
+    ...account,
+    code: 'linux_auth_session_unavailable',
+    message: 'System authentication is unavailable in this Linux session.',
+    guidance: 'Open KRNL OS in an active desktop session with a polkit authentication agent',
+  },
+])('desktop $name: $code shows Linux guidance and does not schedule deletion', async (c) => {
+  const os = prompt();
+  const schedule = vi.fn().mockRejectedValueOnce(reauth());
+  ui.calls[c.path] = schedule;
+  await show(c.component, c.open);
+  await type(c.value);
+  await press(c.submit);
+  await press('Use system authentication');
+  await os.fail(new ConvexError({ code: c.code, message: c.message }));
+  expect(alert()).toContain(c.guidance);
+  expect(button('Sign in again')).toBeUndefined();
+  expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
+  await enter();
+  expect(os.fn).toHaveBeenCalledTimes(2);
+  expect(schedule).toHaveBeenCalledTimes(1);
+  await press('Cancel');
+  expect(os.signal().aborted).toBe(true);
+});
+
 test('desktop: Enter sends the typed value first, and Enter while composing is held back', async () => {
   const os = prompt();
   const schedule = vi.fn().mockRejectedValueOnce(reauth());
@@ -288,10 +314,10 @@ test('desktop: Enter sends the typed value first, and Enter while composing is h
     bubbles: true,
     cancelable: true,
   });
-  input().dispatchEvent(composing);
+  await act(() => input().dispatchEvent(composing));
   expect(composing.defaultPrevented).toBe(true);
   const plain = new dom.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-  input().dispatchEvent(plain);
+  await act(() => input().dispatchEvent(plain));
   expect(plain.defaultPrevented).toBe(false);
   await enter();
   expect(schedule).toHaveBeenCalledExactlyOnceWith(workspace.args);
@@ -345,18 +371,27 @@ test.each([
 ])('%s: after a workspace is scheduled, cancelling its deletion does not open the dialog again', async (_, os) => {
   ui.reauthenticate = os;
   // The app's client renders the write before the mutation's promise settles (backend/client.ts).
-  ui.calls[workspace.path] = vi.fn(async () => {
+  let finish!: (result: { at: number }) => void;
+  const scheduled = new Promise<{ at: number }>((resolve) => { finish = resolve; });
+  ui.calls[workspace.path] = vi.fn(() => {
     ui.setWorkspace({ ...ui.workspace(), deletion: { at: AT } });
-    await settle();
-    return { at: AT };
+    return scheduled;
   });
   await show(workspace.component, workspace.open);
   await type('KRNL');
   await press('Delete workspace');
-  await settle();
   expect(dialog()).toBeNull();
+  expect(ui.toast).not.toHaveBeenCalled();
+  await act(() => finish({ at: AT }));
   expect(ui.toast).toHaveBeenCalledTimes(1);
   await press('Cancel deletion');
   expect(button('Delete workspace')).toBeDefined();
   expect(dialog()).toBeNull();
+});
+
+test('workspace settings hide cancellation once the deadline has passed', async () => {
+  ui.setWorkspace({ ...ui.workspace(), deletion: { at: Date.now() - 1 } });
+  await act(() => root.render(createElement(DeleteWorkspace)));
+  expect(button('Cancel deletion')).toBeUndefined();
+  expect(host.textContent).toContain('The cancellation period has ended.');
 });

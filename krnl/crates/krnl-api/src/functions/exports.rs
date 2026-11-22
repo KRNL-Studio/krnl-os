@@ -117,6 +117,7 @@ struct Source<'a> {
     scope: String,
     current: RefCell<Option<Exporter<'a>>>,
     personal: bool,
+    stage_messages: bool,
 }
 fn serve<'a>(
     ctx: &'a Ctx<'a>,
@@ -125,7 +126,8 @@ fn serve<'a>(
     cursor: Option<&str>,
     src: Source<'a>,
 ) -> AppResult<Value> {
-    let Source { hops, root, scope, current, personal } = src;
+    let Source { hops, root, scope, current, personal, stage_messages } = src;
+    let stage_threads = table == "messages" && stage_messages;
     let mut warnings = Vec::new();
     let page = export_walk::page_of(
         r,
@@ -152,7 +154,13 @@ fn serve<'a>(
             if !(if personal { x.mine(table, &step.row)? } else { x.sees(table, &step.row)? }) {
                 return Ok(None);
             }
-            let sent = without(x.shape(table, &step.row)?, export_map::never(table));
+            let mut sent = without(
+                if stage_threads { step.row.clone() } else { x.shape(table, &step.row)? },
+                export_map::never(table),
+            );
+            if stage_threads {
+                sent.remove("parentId");
+            }
             let chars = export_walk::chars(&sent)?;
             if chars > ROW_MAX {
                 warnings.push(format!(
@@ -167,7 +175,15 @@ fn serve<'a>(
     )?;
     let mut files: Vec<Value> = Vec::new();
     let mut attachments = Vec::new();
-    if !personal {
+    let mut message_staging = Vec::new();
+    if stage_threads && !page.rows.is_empty() {
+        let x = current.borrow();
+        let x = x.as_ref().ok_or_else(|| AppError::Internal(anyhow::anyhow!("Export has no current membership")))?;
+        for (step, _) in &page.rows {
+            message_staging.push(x.stage_message(&step.row, !personal)?);
+        }
+    }
+    if !personal && !stage_threads {
         let x = current.borrow();
         let x = x.as_ref().ok_or_else(|| AppError::Internal(anyhow::anyhow!("Export has no current membership")))?;
         for (step, _) in &page.rows {
@@ -188,9 +204,15 @@ fn serve<'a>(
             }
         }
     }
-    Ok(
-        json!({"rows":page.rows.into_iter().map(|(_,value)|value).collect::<Vec<_>>(),"files":files,"attachments":attachments,"warnings":warnings,"cursor":page.cursor.as_ref().map(|p|export_walk::encode(&scope,p))}),
-    )
+    let cursor = page.cursor.as_ref().map(|p| export_walk::encode(&scope, p));
+    let mut response = json!({
+        "rows": page.rows.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
+        "files": files, "attachments": attachments, "warnings": warnings, "cursor": cursor,
+    });
+    if stage_threads {
+        response["messageStaging"] = json!(message_staging);
+    }
+    Ok(response)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -214,10 +236,12 @@ struct PageArgs {
     table: String,
     #[serde(deserialize_with = "required")]
     cursor: Option<String>,
+    #[serde(default)]
+    stage_messages: bool,
 }
 // TS: hub/convex/exports.ts:173 page. Table check precedes workspace lookup, and root pages ignore cursors.
 fn page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let PageArgs { workspace_id, table, cursor } = args(a)?;
+    let PageArgs { workspace_id, table, cursor, stage_messages } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     let me = admin(ctx, r, &workspace_id)?;
     let table = table_in(false, &table)?;
@@ -240,6 +264,7 @@ fn page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             scope: format!("workspace:{workspace_id}:{}:{table}", str_of(&me, "_id")),
             current: RefCell::new(Some(x)),
             personal: false,
+            stage_messages,
         },
     )?;
     workspace_reply(me, value)
@@ -284,15 +309,17 @@ fn memberships(r: &Read, user: &Doc) -> AppResult<Vec<Doc>> {
     Ok(take(r.walk(&range, Order::Asc, None)?, 100, |m| !truthy(m.get("removed"))))
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersonalArgs {
     table: String,
     #[serde(deserialize_with = "required")]
     cursor: Option<String>,
+    #[serde(default)]
+    stage_messages: bool,
 }
 // TS: hub/convex/exports.ts:246 personalPage.
 fn personal_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let PersonalArgs { table, cursor } = args(a)?;
+    let PersonalArgs { table, cursor, stage_messages } = args(a)?;
     let user = require_user(ctx, r)?;
     let table = table_in(true, &table)?;
     if let Some(t) = export_map::native(table).filter(|t| history::HISTORY_EXPORT.contains(t)) {
@@ -337,7 +364,7 @@ fn personal_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         r,
         table,
         cursor.as_deref(),
-        Source { hops, root: user.clone(), scope, current: RefCell::new(None), personal: true },
+        Source { hops, root: user.clone(), scope, current: RefCell::new(None), personal: true, stage_messages },
     )?;
     personal_reply(user, value)
 }

@@ -8,6 +8,7 @@
 //! cannot be resolved (no device, no owner, a starter who is gone, more runs than can be read) is a
 //! party that reaches nothing (None).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use krnl_core::{AppResult, Table};
@@ -22,7 +23,6 @@ use crate::rpc::Ctx;
 
 pub const STALE_RUN_MS: f64 = 30.0 * 60_000.0;
 pub const RUNS_READ: usize = 50;
-pub const STALE_OWNER_RUN_MS: f64 = 6.0 * 60.0 * 60_000.0;
 
 /// History is its device owner's own, never workspace content: closed to a device's key while a run
 /// someone else started is held there (and to every run's token).
@@ -65,7 +65,27 @@ pub fn foreign_run(run: &Doc, key: &Doc) -> bool {
 pub fn held_run(run: &Doc) -> bool {
     text(run, "status") != Some("queued")
         && !truthy(run, "releasedAt")
-        && (truthy(run, "releaseHash") || !truthy(run, "endedAt"))
+        && (truthy(run, "releaseHash") || truthy(run, "retained") || !truthy(run, "endedAt"))
+}
+
+/// Every hold the signed-in owner can release. TS: hub/convex/lib/access.ts:158
+pub fn device_release_runs(r: &Read, key_id: &str, limit: usize) -> AppResult<Vec<Doc>> {
+    let marked = Index::get(Table::Runs, "by_heldOn")?.eq("heldOn", key_id);
+    let mut rows = take(r.walk(&marked, Order::Asc, None)?, limit, held_run);
+    for status in ["running", "cancelled"] {
+        let range =
+            Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
+        rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, held_run));
+    }
+    for status in ["done", "failed"] {
+        let range =
+            Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id).eq("status", status);
+        rows.extend(take(r.walk(&range, Order::Asc, None)?, limit, |run| truthy(run, "retained") && held_run(run)));
+    }
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(id(row).to_owned()));
+    rows.truncate(limit);
+    Ok(rows)
 }
 
 /// When the runner was last heard from about a run.

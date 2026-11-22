@@ -235,6 +235,24 @@ pub(crate) fn project_shared_placements(
     edit::replay_document_placements(w, location, scope, resolve_scope)
 }
 
+/// TS: hub/convex/knowledge.ts:1236 visibleSuccessor.
+fn visible_successor(r: &Read, ac: &Access, me: &Doc, id: &str) -> AppResult<Option<Doc>> {
+    let Some(doc) = r.get(Table::Docs, id)?.filter(|d| d.get("workspaceId") == me.get("workspaceId")) else {
+        return Ok(None);
+    };
+    Ok(if ac.can(&ac.list_place(&doc, None)?, Feature::Docs, Level::View)? { Some(doc) } else { None })
+}
+
+/// TS: hub/convex/knowledge.ts:1242 projectDocSuccessor.
+pub(crate) fn project_doc_successor(r: &Read, ac: &Access, me: &Doc, doc: &mut Doc) -> AppResult<()> {
+    if let Some(id) = doc.get("supersededBy").and_then(Value::as_str) {
+        if visible_successor(r, ac, me, id)?.is_none() {
+            doc.remove("supersededBy");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::functions::agent_api::tests::{Studio, World};
 use crate::functions::docs_node::{read_document, write_document};
-use crate::functions::{find, job};
+use crate::functions::{find, job, Run};
 
 struct RestoreWorld {
     w: World,
@@ -585,6 +585,109 @@ fn final_commit_rechecks_scope_versions_and_rolls_back_after_content_and_move() 
     });
     assert!(f.restore(a).unwrap_err().to_string().contains("Document changed"));
     assert_eq!(f.read(id)["markdown"], "Concurrent edit\n");
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts:271
+#[test]
+fn archive_replacement_rolls_back_when_metadata_changes_during_preparation() {
+    let f = RestoreWorld::new("restore-metadata");
+    let target = f.copy(json!({ "_id": "old", "title": "Live", "markdown": "Before" }));
+    let id = target["documentId"].as_str().unwrap().to_owned();
+    let before = f.read(&json!(id));
+    let request = json!({
+        "document": { "_id": id, "title": "Archive", "markdown": "Restored body", "tags": ["archive"] },
+        "mode": "update", "phase": "content", "expectedRevision": before["revision"],
+    });
+    let edited_id = id.clone();
+    BEFORE_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |ctx| {
+            ctx.write(|w| {
+                w.patch(Table::Docs, &edited_id, fields(json!({ "tags": ["live"], "metadataVersion": 1 })))?;
+                Ok(())
+            })
+            .unwrap();
+        }));
+    });
+    error(
+        f.restore(request.clone()),
+        "conflict",
+        "These details changed since you opened them; review the current details before saving",
+    );
+    let edited = f.read(&json!(id));
+    assert_eq!(edited["revision"], before["revision"]);
+    assert_eq!(edited["doc"]["tags"], json!(["live"]));
+    f.restore(request).unwrap();
+    let restored = f.read(&json!(id));
+    assert_eq!(restored["doc"]["metadataVersion"], 2);
+    assert_eq!(restored["doc"]["tags"], json!(["archive"]));
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts, concurrent page editor change.
+#[test]
+fn archive_replacement_preserves_a_concurrent_page_editor_change() {
+    let f = RestoreWorld::new("restore-editor-metadata");
+    for (field, value) in [("title", "Renamed"), ("icon", "★")] {
+        let target = f.copy(json!({"_id": format!("old-{field}"), "title": "Live", "markdown": "Before"}));
+        let id = target["documentId"].clone();
+        let before = f.read(&id);
+        let edited_id = id.clone();
+        BEFORE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |ctx| {
+                let mut args = json!({ "docId": edited_id });
+                args[field] = json!(value);
+                let Run::Mutation(update) = find("docs:update", "mutation").unwrap() else { panic!("not a mutation") };
+                let actor = Ctx::new(ctx.app, &ctx.app.identity);
+                ctx.write(|w| update(&actor, w, args)).unwrap();
+            }));
+        });
+        error(
+            f.restore(json!({
+                "document": { "_id": id, "title": "Archive", "icon": "○", "markdown": "Restored body" },
+                "mode": "update", "phase": "content", "expectedRevision": before["revision"],
+            })),
+            "conflict",
+            "These details changed since you opened them; review the current details before saving",
+        );
+        let edited = f.read(&id);
+        assert_eq!(edited["revision"], before["revision"]);
+        assert_eq!(edited["doc"][field], value);
+        assert_eq!(edited["doc"]["metadataVersion"], 1);
+    }
+}
+
+// TS: hub/convex/knowledgeRestore.test.ts, concurrent row page rename.
+#[test]
+fn archive_replacement_preserves_a_concurrent_row_page_rename() {
+    let f = RestoreWorld::new("restore-row-title");
+    let database = f.w.ui(
+        "databases:create",
+        json!({
+            "workspaceId": f.s.ws, "projectId": f.project, "folderId": f.folder, "name": "Rows",
+        }),
+    );
+    let rows = f.w.ui("databases:rowsAdd", json!({ "databaseId": database, "rows": [{ "title": "Before" }] }));
+    let id = f.w.ui("databases:ensurePage", json!({ "databaseId": database, "rowId": rows["ids"][0] }));
+    let revision = f.read(&id)["revision"].clone();
+    let edited_id = id.clone();
+    BEFORE_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |ctx| {
+            let Run::Mutation(update) = find("docs:update", "mutation").unwrap() else { panic!("not a mutation") };
+            let actor = Ctx::new(ctx.app, &ctx.app.identity);
+            ctx.write(|w| update(&actor, w, json!({ "docId": edited_id, "title": "Renamed row" }))).unwrap();
+        }));
+    });
+    error(
+        f.restore(json!({
+            "document": { "_id": id, "title": "Archive", "markdown": "Restored body" },
+            "mode": "update", "phase": "content", "expectedRevision": revision,
+        })),
+        "conflict",
+        "These details changed since you opened them; review the current details before saving",
+    );
+    let edited = f.read(&id);
+    assert_eq!(edited["revision"], revision);
+    assert_eq!(edited["doc"]["title"], "Renamed row");
+    assert_eq!(edited["doc"]["metadataVersion"], 1);
 }
 
 #[test]

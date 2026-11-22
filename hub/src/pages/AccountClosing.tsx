@@ -7,12 +7,14 @@ import { AuthFrame } from '@/shell/AuthFrame';
 import { Logo } from '@/shell/Logo';
 import { errorText } from '@/lib/errors';
 import { deletionDay } from '../../shared/deletion';
+import { useDeletionGrace } from '../lib/useDeletionGrace';
 
 /** What an account waiting to be deleted sees on signing in: when it goes, and the way back (KOB-17). */
 export function AccountClosing({ at }: { at: number }) {
   const { signOut, reauthenticate } = useAuth();
   const native = !!reauthenticate;
   const cancel = useMutation(api.accountDeletion.cancel);
+  const canCancel = useDeletionGrace(at);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
@@ -22,12 +24,13 @@ export function AccountClosing({ at }: { at: number }) {
         {native ? 'Your local profile is being deleted' : 'Your account is being deleted'}
       </h1>
       <p className="mt-2 text-base text-balance text-muted-foreground">
-        It goes on {deletionDay(at)}. Until then it is locked, and your devices&apos; agents are stopped. Keep it and
-        everything comes back as it was.
+        It goes on {deletionDay(at)}. {canCancel
+          ? 'Until then it is locked, and your devices’ agents are stopped. Keep it and everything comes back as it was.'
+          : 'The cancellation period has ended.'}
         {native && ' Your hosted account and sign-in remain separate.'}
       </p>
       <div className="mt-7 grid gap-2">
-        <Button
+        {canCancel && <Button
           size="lg"
           className="h-10 w-full"
           disabled={busy}
@@ -43,7 +46,7 @@ export function AccountClosing({ at }: { at: number }) {
           }}
         >
           {busy ? 'Keeping it…' : native ? 'Keep my local profile' : 'Keep my account'}
-        </Button>
+        </Button>}
         {!native && (
           <Button variant="ghost" size="lg" className="h-10 w-full" disabled={busy} onClick={() => void signOut()}>
             Sign out

@@ -22,12 +22,13 @@ import { compareValues, ConvexError, convexToJson, jsonToConvex, type JSONValue,
 import type { Sql, TransactionSql } from 'postgres';
 import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
-import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
+import { after, compare, indexedTextEquals, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { currentRequestId } from '../requestLog';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
+import type { Doc, Id, TableNames } from '../../convex/_generated/dataModel';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -117,7 +118,7 @@ export type Root = {
   /** Each scope's topic home (homesOf), looked up once per request. */
   topicHomes: Map<string, TopicHome | null>;
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
-   *  Errors, dropping Postgres's code, so the retry loop looks here. */
+   *  Errors, dropping Postgres's code, so write retries look here. */
   conflict: unknown;
   /** Opt-in diagnostics for local fixtures; never included in client notices. */
   profile?: (phase: string, ms: number) => void;
@@ -282,16 +283,60 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (silent(t)) return;
   if (t.key === 'boards' && quietBoardWrite(docs[0], docs[1])) return;
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
+  const [before, after] = docs;
+  const rankOnly = t.key === 'issues' && before && after && before.rank !== after.rank
+    && [...Object.keys(before), ...Object.keys(after)].every((k) => k === 'rank' || k === '_creationTime' || JSON.stringify(before[k]) === JSON.stringify(after[k]));
   for (const d of docs) {
     if (!d) continue;
-    if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
-    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
+    if (t.key === 'databases') {
+      addTo(e.writes, `id:${d._id}`, t.key);
+      if (docs.length === 1 || ['properties', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key])))
+        addTo(e.writes, `ws:${d.workspaceId}`, 'databaseAccess');
+    }
+    // A workspace topic can outlive the listener's access to a database. Refresh through the ACL-checked query.
+    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, 'databaseRows'); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     const scopes = await scopesOf(e, t, d);
     for (const s of scopes) addTo(e.writes, s, t.key);
     if (!scopes.length) addTo(e.writes, 'global', t.key);
+    // Rank maintenance keeps the same column order. Wake the board without naming the moved rows' other references.
+    if (rankOnly) {
+      if (pinnable(d.projectId)) addTo(e.writes, `id:${d.projectId}`, t.key);
+      continue;
+    }
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
+}
+
+/** Active board metadata for command-menu search. The caller checks workspace and folder access. */
+export async function* boardSearchRows(workspaceId: Id<'workspaces'>) {
+  const e = current();
+  if (e.component) throw new Error('Board search belongs to the app');
+  await noteRangeRead(e, tableFor('', 'boards'), new Map([['workspaceId', workspaceId]]), []);
+  type Row = Pick<Doc<'boards'>, '_id' | '_creationTime' | 'name' | 'projectId' | 'folderId'>;
+  let last: Row | undefined;
+  for (;;) {
+    const p = new Params();
+    const activeInWorkspace = [compare(p, 'workspaceId', '=', workspaceId), compare(p, 'archived', '=', false)].join(' and ');
+    const after = last ? `and (creation_time, id collate "C") > (${p.add(last._creationTime)}::float8, ${p.add(last._id)}::text)` : '';
+    const rows = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc->>'name' as name, doc->>'projectId' as "projectId", doc->>'folderId' as "folderId" from ${D()} where tbl = 'boards' and ${activeInWorkspace} ${after} order by ${orderBy(['_creationTime', '_id'], 'asc')} limit 64`, p.values as never[]) as unknown as Row[];
+    for (const row of rows) yield { ...row, projectId: row.projectId ?? undefined, folderId: row.folderId ?? undefined };
+    if (rows.length < 64) return;
+    last = rows[rows.length - 1];
+  }
+}
+
+// A relation must recheck access after a move or schema change without subscribing to a hidden target.
+export async function readDatabaseForAccess(workspaceId: Id<'workspaces'>, id: Id<'databases'>) {
+  const e = current();
+  addTo(e.root.reads, `ws:${workspaceId}`, 'databaseAccess');
+  const row = await readRow(e, id);
+  return row?.tbl === 'databases' ? toDoc(row) as Doc<'databases'> : null;
+}
+
+export async function readDatabaseRowForAccess(id: Id<'databaseRows'>) {
+  const row = await readRow(current(), id);
+  return row?.tbl === 'databaseRows' ? toDoc(row) as Doc<'databaseRows'> : null;
 }
 
 /** Called only after the database's Docs ACL has been checked by the app function. */
@@ -382,9 +427,10 @@ export async function homesOf(scopes: Iterable<string>, db: Sql | Tx = cfg().sql
 async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?: Map<string, TopicHome | null>) {
   const homes = await homesOf(scoped.keys(), db, cache);
   const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
-  for (const [scope, tables] of scoped) {
+  for (const scope of [...scoped.keys()].sort()) {
     const home = homes.get(scope);
-    if (home) out.push({ topic: topicFor(scope, home), tables: [...tables], home });
+    // Old write receipts may still carry the row-specific event key.
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...new Set([...scoped.get(scope)!].map((table) => table.startsWith('databaseRow:') ? 'databaseRows' : table))].sort(), home });
   }
   return out;
 }
@@ -543,8 +589,20 @@ export async function insertDocuments(table: string, documents: Record<string, a
     };
     // COPY keeps the same indexes, validation and serializable transaction while
     // avoiding an intermediate JSONB recordset for import rows and cell history.
-    const stream = await tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`).writable();
-    await pipeline(Readable.from(chunks()), stream);
+    const copy = tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`);
+    // The client (postgres 3.4) completes this stream only when the COPY succeeds. An error Postgres reports after
+    // the end of the data (a serialization failure, an id already taken) goes to the query, which has already
+    // resolved with the stream, and was dropped: the insert never answered. Hear it from the query instead.
+    const refused = new Promise<never>((_, reject) => {
+      const query = copy as unknown as { reject: (error: Error) => void };
+      const drop = query.reject;
+      query.reject = (error) => {
+        drop(error);
+        reject(error);
+      };
+    });
+    const stream = await copy.writable();
+    await Promise.race([pipeline(Readable.from(chunks()), stream), refused]);
   } else if (rows.length) {
     await tx.unsafe(
       `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,
@@ -594,21 +652,23 @@ export async function archiveCreatedRows(databaseId: string, batchId: string, un
   const mark = databaseProfiler('undoCreated');
   const now = Date.now();
   const automatic = Object.fromEntries(properties.filter((p) => ['edited_time', 'edited_by'].includes(p.type)).map((p) => [p.id, p.type === 'edited_time' ? now : memberId]));
-  // Scope estimates can be stale immediately after import. Fence the ID lookup
-  // before scope/parent checks, so it cannot become a repeated database scan.
+  // Scope estimates can be stale immediately after import. Fence the row
+  // lookup and the per-row checks so the planner keeps the full index seeks.
   const rows = await tx.unsafe(
     `with eligible as materialized (
       select c.id as change_id, r.id as row_id
       from ${D()} c join lateral (select id, creation_time, doc from ${D()} where id = c.doc->>'rowId' and tbl = 'databaseRows' limit 1) r on true
-      where c.tbl = 'databaseChanges' and c.doc->'undoDatabaseId' = to_jsonb($1::text) and c.doc->'batchId' = to_jsonb($2::text)
+      where c.tbl = 'databaseChanges'
+        and ${indexedTextEquals('undoDatabaseId', 'c', '$1::text')}
+        and ${indexedTextEquals('batchId', 'c', '$2::text')}
         and r.doc->'databaseId' = to_jsonb($1::text)
         and c.doc->>'kind' = 'created' and c.doc->>'propertyId' = '__created' and c.doc->'undoneBy' is null
         and coalesce(c.doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(c.doc->'derived', 'false'::jsonb) = 'false'::jsonb
         and r.doc->'archived' = 'false'::jsonb and r.doc->'pageId' is null and r.doc->'parentId' is null
-        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and child.doc->'databaseId' = to_jsonb($1::text) and child.doc->'parentId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and edge.doc->'targetId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} note where note.tbl = 'databaseComments' and note.doc->'rowId' = to_jsonb(r.id))
-        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and later.doc->'rowId' = c.doc->'rowId' and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text))
+        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and ${indexedTextEquals('databaseId', 'child', '$1::text')} and ${indexedTextEquals('parentId', 'child', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and ${indexedTextEquals('targetId', 'edge', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} note where note.tbl = 'databaseComments' and ${indexedTextEquals('rowId', 'note', 'r.id')} offset 0)
+        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and ${indexedTextEquals('rowId', 'later', "c.doc->>'rowId'")} and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text) offset 0)
     ), marked as (
       update ${D()} c set doc = c.doc || jsonb_build_object('undoneBy', $3::text) from eligible e where c.id = e.change_id returning c.id
     )
@@ -827,7 +887,7 @@ async function fillStream(e: Exec, s: Stream) {
     const tq = `to_tsquery('simple', ${p.add(q)})`;
     const lim = Math.min(s.filters.length ? 1024 : (s.limit ?? 1024), 1024);
     const rows = (await db.unsafe(
-      `select id, tbl, creation_time, doc from ${D()} where ${where} and ${tsvExpr(s.search.field)} @@ ${tq} order by ts_rank(${tsvExpr(s.search.field)}, ${tq}) desc, creation_time desc limit ${lim}`,
+      rankedSql('doc', where, s.search.field, tq, lim),
       p.values as never[],
     )) as unknown as Row[];
     s.buffer.push(...rows.map(toDoc));
@@ -843,6 +903,32 @@ async function fillStream(e: Exec, s: Stream) {
   const docs = rows.map(toDoc);
   if (docs.length) s.last = s.fields.map((f) => fieldValue(docs[docs.length - 1], f));
   s.buffer.push(...docs);
+}
+
+function rankedSql(doc: string, where: string, field: string, tq: string, limit: number) {
+  const vector = tsvExpr(field);
+  return `select id, tbl, creation_time, ${doc} as doc from ${D()} where ${where} and ${vector} @@ ${tq} order by ts_rank(${vector}, ${tq}) desc, creation_time desc, id collate "C" desc limit ${limit}`;
+}
+
+/** The command menu checks access on ranked metadata before loading a body. */
+export async function* projectedSearchRows<T extends TableNames, F extends keyof Doc<T> & string>(
+  table: T, index: string, text: string, workspaceId: Id<'workspaces'>, fields: readonly F[],
+) {
+  const e = current();
+  if (e.component) throw new Error('Workspace search belongs to the app');
+  const t = tableFor('', table);
+  const search = t.searchIndexes.find((s) => s.name === index && s.filterFields.includes('workspaceId'));
+  if (!search) throw new Error(`No workspace search index ${table}.${index}`);
+  await noteRangeRead(e, t, new Map([['workspaceId', workspaceId]]), []);
+  const query = tsQuery(text);
+  if (!query) return;
+  const p = new Params();
+  const where = `tbl = ${p.add(t.key)} and ${compare(p, 'workspaceId', '=', workspaceId)}`;
+  const tq = `to_tsquery('simple', ${p.add(query)})`;
+  const projected = fields.map((field) => { const key = `${p.add(field)}::text`; return `${key}, doc -> ${key}`; });
+  const cols = `jsonb_strip_nulls(jsonb_build_object(${projected.join(', ')}))`;
+  const rows = await dbOf(e).unsafe(rankedSql(cols, where, search.searchField, tq, 1024), p.values as never[]) as unknown as Row[];
+  for (const row of rows) yield toDoc(row) as Pick<Doc<T>, F | '_id' | '_creationTime'>;
 }
 
 async function streamNext(e: Exec, s: Stream): Promise<Record<string, any> | null> {
@@ -875,13 +961,13 @@ async function nextMatch(e: Exec, s: Stream): Promise<Record<string, any> | null
 function encodeCursor(keys: (Value | undefined)[]) {
   return JSON.stringify(keys.map((k) => (k === undefined ? null : JSON.stringify(convexToJson(k)))));
 }
-function decodeCursor(c: string): (Value | undefined)[] {
-  return (JSON.parse(c) as (string | null)[]).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
+function decodeCursor(c: string, limit?: number): (Value | undefined)[] {
+  return (JSON.parse(c) as (string | null)[]).slice(0, limit).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
 }
 
 /* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
    page skip the rows between it and the row; cut downwards, it makes the page repeat rows. The cursor's last key
-   is the row's id, so take the time from the row. If the row has been deleted since, only the cut time is left:
+   is the row's id, so take the time from a row in the same range. If no anchor is in range, only the cut time is left:
    move it one step of the 15th digit so that the page takes in more rows, not fewer. That can repeat a few
    rows and never skips one. `bound` says which end of the page the cursor is. */
 async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound: 'start' | 'end'): Promise<(Value | undefined)[]> {
@@ -889,7 +975,8 @@ async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound
   const id = keys[s.fields.indexOf('_id')];
   const saved = keys[place];
   if (place < 0 || typeof id !== 'string' || typeof saved !== 'number') return keys;
-  const [row] = (await db.unsafe(`select creation_time from ${D()} where id = $1 and tbl = $2`, [id, s.t.key])) as unknown as { creation_time: number }[];
+  const p = new Params(); const where = s.where(p);
+  const [row] = (await db.unsafe(`select creation_time from ${D()} where ${where} and id = ${p.add(id)}`, p.values as never[])) as unknown as { creation_time: number }[];
   const step = 10 ** (Math.floor(Math.log10(Math.abs(saved))) - 14);
   // Earlier times take in more of an ascending page's start and of a descending page's end.
   const earlier = (s.order === 'asc') === (bound === 'start');
@@ -897,7 +984,11 @@ async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound
   return keys.map((k, i) => (i === place ? time : k));
 }
 
-async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number }) {
+async function queryPage(
+  e: Exec,
+  a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number },
+  exact = false,
+) {
   if (++e.paginated > 1) throw new Error('Only a single paginated query (`.paginate()`) is allowed per function execution.');
   const s = openStream(e, a.query);
   if (s.search) throw new Error('Paginating a search is not supported');
@@ -906,7 +997,11 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   let continueCursor = '_end_cursor';
   let isDone = false;
   if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
-  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor), bound) : null);
+  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => {
+    if (!cursor || cursor === '_end_cursor') return null;
+    const keys = decodeCursor(cursor, bound === 'end' ? s.fields.length : undefined);
+    return exact ? keys : exactCursor(db, s, keys, bound);
+  };
   const [first, end] = await Promise.all([resume(a.cursor, 'start'), resume(a.endCursor, 'end')]);
   let lastKeys: (Value | undefined)[] | null = first;
   const scanned: Record<string, any>[] = [];
@@ -944,6 +1039,17 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   if (continueCursor === '_end_cursor') isDone = true;
   await noteRangeRead(e, s.t, s.eqs, page.length ? page : scanned);
   return { page, isDone, continueCursor, splitCursor: null, pageStatus: null };
+}
+
+/** Revision jobs write full-precision cursors. Thinning can delete the page's boundary row,
+ * so resuming at the exact saved key also avoids revisiting the snapshots the job has kept. */
+export async function revisionPage(docId: Id<'docs'>, cursor: string | null, cutoff?: number) {
+  const range: RangeExpr[] = [{ type: 'Eq', fieldPath: 'docId', value: docId }];
+  if (cutoff !== undefined) range.push({ type: 'Lt', fieldPath: 'createdAt', value: convexToJson(cutoff) });
+  const indexName = cutoff === undefined ? 'docRevisions.by_docId_and_revision' : 'docRevisions.by_docId_and_createdAt';
+  const query: Plan = { source: { type: 'IndexRange', indexName, range, order: 'desc' }, operators: [] };
+  const result = await queryPage(current(), { query, cursor, pageSize: 50 }, true);
+  return { ...result, page: result.page as Doc<'docRevisions'>[] };
 }
 
 /* ---------------------------------------------------------------- functions */
@@ -1040,6 +1146,7 @@ const isConflict = (err: unknown) => {
   const code = (err as { code?: string } | null)?.code;
   return !!code && SERIALIZATION.has(code);
 };
+const isWriteContention = (err: unknown) => isConflict(err) || (err as { code?: string } | null)?.code === '55P03';
 
 /* Every write the engine makes begins its transaction `read write`, never with the connection's
    default. A pooled connection can carry a session-level `default_transaction_read_only = on` that
@@ -1094,7 +1201,10 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
 /** A browser write's id: whose it is and the id the client gave it (write_receipts in sql.ts). */
 export type WriteReceipt = { owner: string; opId: string };
 type Receipt = WriteReceipt & { path: string };
+type JobClaim = { id: string; token: string };
 const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
+// These mutations return a credential once and otherwise keep only its hash.
+const ONE_TIME_RESULTS = new Set(['devmode:connect', 'keys:create', 'keys:createWorkspaceKey', 'keys:startPairing', 'mcpOAuth:consent']);
 /** How long a write's result is kept for a resend: far longer than any client retries. */
 export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
 
@@ -1110,13 +1220,16 @@ export async function runMutation(root: Root, path: FunctionPath, args: Record<s
 
 /** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
 export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
-  const rows = await transact(WRITE, (tx) =>
-    tx.unsafe(
+  const rows = await transact(WRITE, async (tx) => {
+    await tx.unsafe(
+      `update ${schema}.write_receipts set result = 'null'::jsonb where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where path = any($1::text[]) and result <> 'null'::jsonb order by created_at limit $2)`,
+      [[...ONE_TIME_RESULTS], batch],
+    );
+    return tx.unsafe(
       `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
       [RECEIPT_TTL_MS / 1000, batch],
-    ),
-    sql,
-  );
+    );
+  }, sql);
   return rows.length;
 }
 
@@ -1125,7 +1238,7 @@ export async function runInlineMutation(root: Root, handler: (ctx: any) => any):
   return await mutate(root, '', (ctx) => handler(ctx), {});
 }
 
-async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt): Promise<any> {
+async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt, claim?: JobClaim & { check: (value: unknown) => void }): Promise<any> {
   const invoke = async (e: Exec) => {
     const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
@@ -1162,6 +1275,14 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     const gate: Gate = { open: true, parent: null };
     try {
       const value = await transact(SERIALIZABLE_WRITE, async (tx) => {
+        if (claim) {
+          // Hold the claim while this mutation runs. Recovery and cancellation cannot settle it midway through.
+          const owned = await tx.unsafe(
+            `select 1 from ${D()} where id = $1 and doc->'state'->>'kind' = 'inProgress'
+             and doc->'state'->>'claim' = $2 for update`, [claim.id, claim.token],
+          );
+          if (!owned.length) return null;
+        }
         if (receipt) {
           const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
             path: string;
@@ -1170,6 +1291,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           }[];
           if (prior) {
             if (prior.path !== receipt.path) throw new ConvexError({ code: 'bad_request', message: 'This operation id was already used for a different change.' });
+            if (ONE_TIME_RESULTS.has(receipt.path)) throw new ConvexError({ code: 'conflict', message: 'This operation already issued its one-time credential. Start a new operation to get another.' });
             replayed = prior.writes;
             return jsonToConvex(prior.result);
           }
@@ -1179,6 +1301,10 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
+        if (claim) {
+          claim.check(v);
+          await setJob(tx, claim, { kind: 'success' });
+        }
         notices = await topicsOf(e.writes, tx, root.topicHomes);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
@@ -1186,7 +1312,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           // (40001, as the select above read the key), so the retry replays that copy's result.
           await tx.unsafe(
             `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
-            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
+            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(ONE_TIME_RESULTS.has(receipt.path) ? null : v)), JSON.stringify(writes)],
           );
         }
         committing = true;
@@ -1217,6 +1343,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
         }
         console.warn(`[engine] mutation in ${component || 'app'} still conflicting after ${attempt} attempts`);
         // As Convex does on a hot document: give up with an error that says so.
+        if (isConflict(err)) root.conflict = err;
         throw new ConvexError({ code: 'conflict', message: 'Busy: too many simultaneous changes to the same data. Try again.' });
       }
       throw err;
@@ -1235,14 +1362,6 @@ export async function runAction(root: Root, path: FunctionPath, args: Record<str
   const value = jsonToConvex(JSON.parse(raw));
   checkReturn(r.returns, value, path);
   return value;
-}
-
-/** Run any function by path, as the scheduler does. */
-async function runAny(root: Root, path: FunctionPath, args: Record<string, any>) {
-  const { func } = await resolve(path, 'any');
-  if (func.isQuery) return runQuery(root, path, args);
-  if (func.isMutation) return runMutation(root, path, args);
-  return runAction(root, path, args);
 }
 
 /** Run an HTTP action (a route's handler from convex/http.ts) for a request. */
@@ -1282,50 +1401,72 @@ const MAX_INTERRUPTIONS = 3;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
 
-async function setJob(id: string, state: Record<string, unknown>) {
-  const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
-  await transact(WRITE, (tx) =>
-    tx.unsafe(
-      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
-      done ? [id, storedJson(state), Date.now()] : [id, storedJson(state)],
-    ),
+async function setJob(tx: Tx, claim: JobClaim | string, state: Record<string, unknown>) {
+  const id = typeof claim === 'string' ? claim : claim.id;
+  const token = typeof claim === 'string' ? null : claim.token;
+  await tx.unsafe(
+    `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb) || jsonb_build_object('completedTime', $4::float8)
+     where id = $1 and ($2::text is null or (doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2))`,
+    [id, token, storedJson(state), Date.now()],
   );
 }
 
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
 export async function runJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
-  const job = rows[0]?.doc;
-  if (!job || job.state?.kind !== 'pending') return;
-  const wait = job.scheduledTime - Date.now();
+  const pending = rows[0]?.doc;
+  if (!pending || pending.state?.kind !== 'pending') return;
+  const wait = pending.scheduledTime - Date.now();
   if (wait > 0) {
     if (wait > 25_000) return; // left for the sweeper
     await new Promise((res) => setTimeout(res, wait));
   }
-  // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
-  // the lease run out and settles the job (recoverJobs).
-  const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
+  // Mutations lock their claim in the write transaction. Other jobs renew their lease while running.
+  // The sweep settles expired claims after an instance stops.
+  const claim = { id, token: randomUUID() };
+  const lease = () => JSON.stringify({ kind: 'inProgress', claim: claim.token, leaseUntil: Date.now() + JOB_LEASE_MS });
   const claimed = (await transact(WRITE, (tx) =>
-    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`, [id, lease()]),
-  )) as unknown as unknown[];
-  if (!claimed.length) return;
-  const heartbeat = setInterval(() => {
-    transact(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
-      .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
-  }, HEARTBEAT_MS);
-  heartbeat.unref?.();
+    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $3 returning doc`, [id, lease(), Date.now()]),
+  )) as unknown as { doc: any }[];
+  const job = claimed[0]?.doc;
+  if (!job) return;
   const root = newRoot(null);
   root.scheduledFunctionId = id;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
-    await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
-    await setJob(id, { kind: 'success' });
-  } catch (err) {
-    console.error(`Scheduled function ${job.name} failed`, err);
-    await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+    try {
+      const path = { component: job.component ?? '', udfPath: job.name };
+      const args = jsonToConvex(job.args[0]) as Record<string, any>;
+      const r = await resolve(path, 'any');
+      if (r.func.isMutation) {
+        checkArgs(r.args, args, path);
+        await mutate(root, path.component, r.handler, args, undefined, undefined, {
+          ...claim, check: (value) => checkReturn(r.returns, value, path),
+        });
+        return;
+      }
+      heartbeat = setInterval(() => {
+        transact(WRITE, (tx) => tx.unsafe(
+          `update ${D()} set doc = jsonb_set(doc, '{state}', $3::text::jsonb)
+           where id = $1 and doc->'state'->>'kind' = 'inProgress' and doc->'state'->>'claim' = $2`,
+          [id, claim.token, lease()],
+        )).catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
+      }, HEARTBEAT_MS);
+      heartbeat.unref?.();
+      if (r.func.isQuery) await runQuery(root, path, args);
+      else await runAction(root, path, args);
+    } catch (err) {
+      console.error(`Scheduled function ${job.name} failed`, err);
+      if (!(await retryDeletionJob(claim, job, root, err))) {
+        await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) }));
+      }
+      return;
+    }
+    await transact(WRITE, (tx) => setJob(tx, claim, { kind: 'success' }));
   } finally {
     clearInterval(heartbeat);
+    await Promise.allSettled(root.background);
   }
-  await Promise.allSettled(root.background);
 }
 
 /** Settle jobs whose instance died mid-run (their lease ran out). A query or mutation rolled back
@@ -1339,6 +1480,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
        and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $2) < $1 limit ${limit}`,
     [now, JOB_LEASE_MS],
   )) as unknown as { id: string; doc: any }[];
+  let settled = 0;
   for (const { id, doc } of rows) {
     const interrupted = (Number(doc.interrupted) || 0) + 1;
     let retry = interrupted < MAX_INTERRUPTIONS;
@@ -1350,29 +1492,34 @@ export async function recoverJobs(limit = 50): Promise<number> {
       }
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
-    console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
     const settle = (tx: Tx) =>
       tx.unsafe(
-        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-           where id = $1 and doc->'state'->>'kind' = 'inProgress'
-             and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $5) < $4`,
-        [id, JSON.stringify(state), interrupted, now, JOB_LEASE_MS],
+        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $5::float8`})
+           where id = (select id from ${D()} where id = $1 and doc->'state' = $4::text::jsonb for update skip locked)`,
+        retry ? [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state)]
+          : [id, JSON.stringify(state), interrupted, JSON.stringify(doc.state), now],
       );
     const importId = !retry && !doc.component && doc.name === 'databaseImports:work' ? doc.args?.[0]?.importId : undefined;
+    let changed = false;
     if (typeof importId === 'string') {
       const root = newRoot(null);
       root.scheduledFunctionId = id;
       await runInlineMutation(root, async () => {
         const e = current();
-        if ((await settle(dbOf(e))).count)
-          await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
+        const result = await settle(dbOf(e));
+        changed = result.count > 0;
+        if (changed) await runMutation(root, { component: '', udfPath: 'databaseImports:stop' }, {
             importId, message: 'The import stopped before it finished.',
           }, e);
       });
       await Promise.allSettled(root.background);
-    } else await transact(WRITE, settle);
+    } else changed = (await transact(WRITE, settle)).count > 0;
+    if (changed) {
+      settled++;
+      console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
+    }
   }
-  return rows.length;
+  return settled;
 }
 
 /** Delete finished jobs older than the retention, a batch at a time. */
@@ -1516,7 +1663,8 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       return out(await schedule(e, a));
     case '1.0/cancel_job':
     case '1.0/actions/cancel_job':
-      await setJob(a.id, { kind: 'canceled' });
+      if (e.tx && e.kind === 'mutation') await setJob(dbOf(e), a.id, { kind: 'canceled' });
+      else await transact(WRITE, (tx) => setJob(tx, a.id, { kind: 'canceled' }));
       return out({});
     case '1.0/createFunctionHandle': {
       const p = pathFromAddress(e, a);
@@ -1528,7 +1676,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/storageGetUrl': {
       const row = await readRow(e, a.storageId);
       const s = cfg().storage;
-      if (!row || row.tbl !== '_storage' || !s) return out(null);
+      if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true || !s) return out(null);
       return out(s.publicUrl(String((row.doc as any).path), a.storageId, {
         identity: e.root.identity,
         credential: e.root.credential,
@@ -1570,7 +1718,7 @@ async function asyncSyscallNoting(op: string, json: string): Promise<string> {
   try {
     return await asyncSyscall(op, json);
   } catch (err) {
-    if (isConflict(err)) {
+    if (isWriteContention(err)) {
       const e = als.getStore();
       if (e) e.root.conflict = err;
     }
@@ -1639,6 +1787,17 @@ export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx)
 
 export { makeFunctionReference };
 
+/** Remember that the file was inaccessible before one of its claims was removed. */
+export async function blockAmbiguousFile(storageId: string): Promise<void> {
+  await dbOf(current()).unsafe(`update ${D()} set doc = doc || '{"ambiguousClaims":true}'::jsonb where id = $1 and tbl = '_storage' and not doc @> '{"ambiguousClaims":true}'::jsonb`, [storageId]);
+}
+
+/** Move storage accounting for an already claimed file and discard the old upload authority. */
+export async function moveStoredFileWorkspace(storageId: string, workspaceId: string): Promise<void> {
+  const e = current();
+  await dbOf(e).unsafe(`update ${D()} set doc = jsonb_set(doc - 'owner' - 'grant', '{workspaceId}', to_jsonb($2::text)) where id = $1 and tbl = '_storage'`, [storageId, workspaceId]);
+}
+
 /** Bounded reverse-dependency lookup for computed refreshes after an authorized write. */
 export async function databaseDependents(rowIds: string[]) {
   const e = current();
@@ -1699,7 +1858,7 @@ export async function copyStoredFiles(storageIds: string[], target: { workspaceI
   const sources: StoredFile[] = [];
   for (const id of storageIds) {
     const row = await readRow(e, id);
-    if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+    if (!row || row.tbl !== '_storage' || row.doc.ambiguousClaims === true) throw new Error('No such template attachment');
     sources.push(storedFileOf({ ...(row.doc as Record<string, any>) }));
   }
   const s = cfg().storage;
@@ -1750,4 +1909,21 @@ export async function spendPairingAttempt(caller: string, now: number) {
       [newId(tableFor('rateLimiter', 'rateLimits').number), creationTime(), doc]);
   }
   return admitted;
+}
+
+// Retry these mutations after a confirmed rollback. A later sweep runs the same job id.
+const DELETION_RETRY_DELAYS = [60_000, 120_000, 240_000];
+
+async function retryDeletionJob(claim: JobClaim, job: { component?: string; name: string; deletionRetries?: number }, root: Root, error: unknown) {
+  if (job.component || (job.name !== 'workspaceDeletion:due' && job.name !== 'accountDeletion:due')) return false;
+  const retries = job.deletionRetries ?? 0;
+  const delay = DELETION_RETRY_DELAYS[retries];
+  if (!delay || !(isWriteContention(error) || isWriteContention(root.conflict))) return false;
+  await transact(WRITE, (tx) => tx.unsafe(
+    `update ${D()} set doc = doc || jsonb_build_object('state', jsonb_build_object('kind', 'pending'), 'deletionRetries', $2::int, 'scheduledTime', $3::float8)
+       where id = $1 and doc->'state'->>'kind' = 'inProgress' and coalesce((doc->>'deletionRetries')::int, 0) = $4
+       and doc->'state'->>'claim' = $5`,
+    [claim.id, retries + 1, Date.now() + delay, retries, claim.token],
+  ));
+  return true;
 }

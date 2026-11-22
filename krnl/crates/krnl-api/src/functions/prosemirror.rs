@@ -522,7 +522,7 @@ pub(crate) fn accept_steps(
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:347
     if options.kind != Some(RevisionKind::Restore) {
-        files_access::check_file_links(w, str_of(row, "_id"), &blocks, &previous)?;
+        files_access::check_file_links(ctx, w, str_of(row, "_id"), &blocks, &previous)?;
     }
     if let Some(content) = content {
         if accepted.to_json_string() != parse_document(content)?.to_json_string() {
@@ -671,7 +671,7 @@ pub(crate) fn initialize_document(
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:443
     if kind != RevisionKind::Restore {
-        files_access::check_file_links(w, doc_id, &blocks, &[])?;
+        files_access::check_file_links(ctx, w, doc_id, &blocks, &[])?;
     }
     doc_content::write_content(w, doc_id, str_of(&row, "workspaceId"), None, &accepted, 1)?;
     let revision = record_document(
@@ -828,7 +828,7 @@ fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: S
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
     check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
-    files_access::check_file_links(w, doc_id, &blocks, &previous)?;
+    files_access::check_file_links(ctx, w, doc_id, &blocks, &previous)?;
     let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
     let mut pending = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop();
     if pending.as_ref().is_some_and(|edit| edit.get("memberId") != me.get("_id")) {

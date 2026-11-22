@@ -5,7 +5,7 @@
    Then a page's life in the library: source imports and their refusals, export, details,
    metadata and review status, revisions and moves, in a project of their own made after every
    search above, so no earlier call lists those pages.
-   Boards are left out: the core has no boards table yet (T7). The agent API's knowledge actions
+   Board matches are also checked in boards.mjs. The agent API's knowledge actions
    (knowledge_search, knowledge_fetch, docs_page, docs, doc_read, doc_details, doc_revisions,
    doc_metadata, doc_move) are called in agentApi.mjs. */
 

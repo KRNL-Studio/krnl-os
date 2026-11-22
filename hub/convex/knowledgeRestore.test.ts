@@ -269,6 +269,64 @@ test('update requires a current guard and selected scope; final commits recheck 
   expect(await read(id)).toMatchObject({ revision: before.revision, blocks: before.blocks });
 });
 
+test('archive replacement rolls back when metadata changes during preparation', async () => {
+  const { t, owner, caller, create, read } = await world();
+  const docId = await create('Live');
+  const before = await read(docId);
+  const request = {
+    ...caller,
+    ...scope,
+    document: { _id: docId, title: 'Archive', markdown: 'Restored body', tags: ['archive'] },
+    mode: 'update' as const,
+    phase: 'content' as const,
+    expectedRevision: before.revision,
+  };
+  const expectedMetadataVersion = await t.mutation(internal.knowledgeRestore.authorize, request);
+  await owner.mutation(api.knowledge.updateMetadata, { docId, tags: ['live'] });
+  const prepared = await owner.action(internal.docsNode.prepareDocument, { markdown: request.document.markdown });
+  await expect(t.mutation(internal.knowledgeRestore.commit, {
+    ...request, content: prepared.content, expectedMetadataVersion: expectedMetadataVersion ?? undefined,
+  })).rejects.toThrow(/These details changed/);
+  expect(await read(docId)).toMatchObject({ revision: before.revision, doc: { title: 'Live', tags: ['live'], metadataVersion: 1 } });
+});
+
+test.each([{ title: 'Renamed' }, { icon: '★' }])('archive replacement preserves a concurrent page editor change %j', async (edit) => {
+  const { t, owner, caller, create, read } = await world();
+  const docId = await create('Live');
+  const before = await read(docId);
+  const request = {
+    ...caller, ...scope,
+    document: { _id: docId, title: 'Archive', icon: '○', markdown: 'Restored body' },
+    mode: 'update' as const, phase: 'content' as const, expectedRevision: before.revision,
+  };
+  const expectedMetadataVersion = await t.mutation(internal.knowledgeRestore.authorize, request);
+  await owner.mutation(api.docs.update, { docId, ...edit });
+  const prepared = await owner.action(internal.docsNode.prepareDocument, { markdown: request.document.markdown });
+  await expect(t.mutation(internal.knowledgeRestore.commit, {
+    ...request, content: prepared.content, expectedMetadataVersion: expectedMetadataVersion ?? undefined,
+  })).rejects.toThrow(/These details changed/);
+  expect(await read(docId)).toMatchObject({ revision: before.revision, doc: { ...edit, metadataVersion: 1 } });
+});
+
+test('archive replacement preserves a concurrent row page rename', async () => {
+  const { t, owner, caller, workspaceId, projectId, folderId, read } = await world();
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, projectId, folderId, name: 'Rows' });
+  const { ids: [rowId] } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Before' }] });
+  const docId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId });
+  const request = {
+    ...caller, ...scope,
+    document: { _id: docId, title: 'Archive', markdown: 'Restored body' },
+    mode: 'update' as const, phase: 'content' as const, expectedRevision: (await read(docId)).revision,
+  };
+  const expectedMetadataVersion = await t.mutation(internal.knowledgeRestore.authorize, request);
+  await owner.mutation(api.docs.update, { docId, title: 'Renamed row' });
+  const prepared = await owner.action(internal.docsNode.prepareDocument, { markdown: request.document.markdown });
+  await expect(t.mutation(internal.knowledgeRestore.commit, {
+    ...request, content: prepared.content, expectedMetadataVersion: expectedMetadataVersion ?? undefined,
+  })).rejects.toThrow(/These details changed/);
+  expect(await read(docId)).toMatchObject({ revision: request.expectedRevision, doc: { title: 'Renamed row', metadataVersion: 1 } });
+});
+
 test('guarded updates replace accepted live content and clear approval and import baselines', async () => {
   const { t, restore, read, create } = await world();
   const id = await create('Existing');
@@ -277,6 +335,7 @@ test('guarded updates replace accepted live content and clear approval and impor
       status: 'approved',
       reviewedAt: 1,
       sourceId: 'wiki:existing',
+      metadataVersion: 3,
       sourceHash: 'sourceHash',
       sourceRevision: 1,
       sourceBaseVersion: 1,
@@ -307,6 +366,7 @@ test('guarded updates replace accepted live content and clear approval and impor
     title: 'Restored title',
     status: 'draft',
     sourceId: 'wiki:existing',
+    metadataVersion: 4,
     createdBy: before.doc.createdBy,
   });
   expect(current.doc.reviewedAt).toBeUndefined();

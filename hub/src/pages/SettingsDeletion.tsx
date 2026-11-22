@@ -25,6 +25,7 @@ import { composing } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
+import { useDeletionGrace } from '../lib/useDeletionGrace';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -34,6 +35,20 @@ const LOCAL_CONFIRM = localProfile.trim();
 
 /** Signing in again comes back to Settings with this, and the dialog opens again. */
 const REOPEN = 'confirm';
+
+function systemAuthError(e: unknown): string {
+  if (e instanceof ConvexError) {
+    const code = (e.data as { code?: string })?.code;
+    if (code === 'linux_policy_missing') {
+      return 'Linux deletion needs the KRNL OS polkit policy. Install the .deb, or ask an administrator to install the policy from your verified AppImage in /usr/share/polkit-1/actions/.';
+    }
+    if (code === 'linux_auth_session_unavailable') {
+      return 'System authentication is unavailable in this Linux session. Open KRNL OS in an active desktop session with a polkit authentication agent, then try again.';
+    }
+    return errorText(e);
+  }
+  return e instanceof Error ? e.message : errorText(e);
+}
 
 function Section({ title, desc, children }: { title: string; desc: ReactNode; children: ReactNode }) {
   return (
@@ -64,14 +79,15 @@ export function DeleteWorkspace() {
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
   const { name, _id: workspaceId, deletion } = w.workspace;
+  const canCancel = useDeletionGrace(deletion?.at);
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
       <Section
         title="Delete workspace"
-        desc={`${name} will be deleted on ${deletionDay(deletion.at)}. Until then it is read-only, and any owner can cancel.`}
+        desc={`${name} will be deleted on ${deletionDay(deletion.at)}. ${canCancel ? 'Until then it is read-only, and any owner can cancel.' : 'The cancellation period has ended.'}`}
       >
-        <CancelWorkspaceDeletion />
+        {canCancel && <CancelWorkspaceDeletion />}
       </Section>
     );
   return (
@@ -239,7 +255,7 @@ function TypedConfirm({
         if (prompt.current !== controller) return;
         prompt.current = null;
         setPending(null);
-        setError({ text: e instanceof Error ? e.message : errorText(e), reauth: true });
+        setError({ text: systemAuthError(e), reauth: true });
         return;
       }
       if (prompt.current !== controller) return;

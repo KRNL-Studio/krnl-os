@@ -4,13 +4,13 @@ import { takeVisible } from './lib/scan';
 import type { Doc, Id } from './_generated/dataModel';
 import { databaseFor, ensurePageFor, references } from './databases';
 import { fail, requireMember } from './lib/access';
+import { patchDocTitle } from './docs';
 import { validateValues } from './lib/databaseValues';
 import { liveDocument, initializeDocument } from './prosemirror';
 import { blocksNode } from './lib/document';
 import { automatic, type Property, type Values } from '../shared/databases';
 import { copyStoredFile } from '../server/engine/runtime';
-import { fileId } from './knowledgeRestore';
-
+import { visitFileReferences } from './filesAccess';
 type Ctx = QueryCtx | MutationCtx;
 // A token is a whole word: it starts the text or follows a space, so sales@meta.com is an address, not a token.
 const TOKEN = /(^|\s)@(today|now|me)(?=$|[\s,;:!?)])/g;
@@ -99,7 +99,7 @@ export async function templateFor(ctx: Ctx, me: Doc<'members'>, database: Doc<'d
   return template?.databaseId === database._id ? template : null;
 }
 async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>, target: Id<'docs'>) {
-  const document = (await liveDocument(ctx, source)).doc;
+  const content: unknown = (await liveDocument(ctx, source)).doc.toJSON();
   const copied = new Map<string, string>();
   const { rows: files, truncated } = await takeVisible(
     ctx.db.query('docMedia').withIndex('by_docId', (q) => q.eq('docId', source)),
@@ -120,17 +120,12 @@ async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>
     });
     copied.set(file.storageId, storageId);
   }
-  // A download link becomes the copy's own link, without the source's path and token (KOB-443).
-  let content = JSON.stringify(document.toJSON(), (key: string, value: unknown) => {
-    if ((key !== 'url' && key !== 'href') || typeof value !== 'string') return value;
-    const id = fileId(value);
-    const copy = id && copied.get(id);
-    return copy ? `atlas://file/${copy}` : value;
+  // Signed download URLs are replaced by durable references to the copy.
+  visitFileReferences(content, id => {
+    const copy = copied.get(id);
+    if (copy) return `atlas://file/${copy}`;
   });
-  // Any other text that names a source file names the copy, so the page never shows a file it does not hold.
-  for (const [old, copy] of copied)
-    for (const prefix of ['atlas://file/', 'storageId=']) content = content.split(`${prefix}${old}`).join(`${prefix}${copy}`);
-  return { content, copied };
+  return { content: JSON.stringify(content), copied };
 }
 export function copyFileValues(properties: Property[], values: Values, copied: Map<string, string>): Values {
   const out = { ...values };
@@ -170,7 +165,12 @@ async function signed(ctx: Ctx, databaseId: Id<'databases'>, edit = false) {
 export const list = query({
   args: { databaseId: v.id('databases') },
   returns: v.any(),
-  handler: async (ctx, a) => listTemplatesFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const { restrictedRelations, visibleRelationValues } = await import('./lib/databaseRelations');
+    const hidden = await restrictedRelations(ctx, me, database.properties);
+    return (await listTemplatesFor(ctx, me, a.databaseId)).map((t) => ({ ...t, values: visibleRelationValues(t.values, hidden) }));
+  },
 });
 export const save = mutation({
   args: {
@@ -209,7 +209,7 @@ export async function saveTemplateFor(
   if (a.templateId) {
     const template = existing!;
     await ctx.db.patch('databaseTemplates', template._id, { name, values: a.values });
-    if (template.pageId) await ctx.db.patch('docs', template.pageId, { title: name });
+    if (template.pageId) await patchDocTitle(ctx, template.pageId, { title: name });
     return template._id;
   }
   if (rows.length >= 100) fail('bad_request', 'Use at most 100 templates');

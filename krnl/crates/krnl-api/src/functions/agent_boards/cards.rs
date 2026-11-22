@@ -478,7 +478,7 @@ impl BoardWriter {
         // A patch lists a field it adds in `unset` (board_ops.rs). Elsewhere a value that was missing, a
         // card's place before it was placed, is stored as null, which the canvas reads as missing: JSON
         // would drop it.
-        let inv = json_keeping_undefined(&inverse);
+        let inv = inverse.stringify(true);
         if js_len(&written) + js_len(&inv) > MAX_OP {
             return Err(fail("One change is too large; make the card smaller"));
         }
@@ -523,18 +523,18 @@ impl BoardWriter {
 }
 
 fn count_cards(board: &Node, test: &dyn Fn(&Node) -> bool) -> usize {
-    fn walk(cards: &Node, test: &dyn Fn(&Node) -> bool, n: &mut usize) {
+    let mut n = 0;
+    let mut pending = vec![board.get("cards")];
+    while let Some(cards) = pending.pop() {
         for c in cards.arr() {
             if c.obj() {
                 if test(c) {
-                    *n += 1;
+                    n += 1;
                 }
-                walk(c.get("children"), test, n);
+                pending.push(c.get("children"));
             }
         }
     }
-    let mut n = 0;
-    walk(board.get("cards"), test, &mut n);
     n
 }
 

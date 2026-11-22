@@ -68,8 +68,8 @@
  * the runner keeps to itself. While such a run is held, the hub cuts every call
  * from this device to that person's access, and only the release secret (or
  * the owner, on the Agents page) lets go. The runner sends it once everything
- * the run started is gone: what is left in its scope or group a few seconds
- * after the child exits is killed first. A run that sets out to escape can:
+ * the run started is gone. The runner stops known leftovers when it can
+ * still verify their ownership. A run that sets out to escape can:
  * `systemd-run --user`, cron or launchd leave a scope, and setsid or a double
  * fork leaves a process group (macOS, and Linux without systemd). This keeps
  * careless runs from outliving their release; it is no wall against a hostile
@@ -83,16 +83,17 @@
  *
  * Claims are retried safely: each claim carries a nonce, kept in claims.json beside the config until
  * the claim is answered. If the answer is lost (no response, a dropped connection, a server error),
- * the claim is sent again with the same nonce and the hub returns the same win with a fresh token and
- * release secret; the child launches once. A hub from before nonces ignores the nonce and answers as before.
+ * the claim is sent again with the same nonce and the hub returns the same win with the same token and
+ * release secret. Before spawning, the runner needs a one-time launch authorisation from the hub.
+ * If no authorisation comes back, the runner leaves the claim held and logs why.
  *
  * Conversations: a run the hub hands over with `resume` continues that CLI
  * session (claude --resume, codex exec resume) in the directory it was made
  * in, when the session is still on this device. An interactive session that
  * has ended (`resume.live`, KOB-15) is found by its id: its folder comes from
- * the CLI's own file, and one still open here is never resumed. Otherwise, or when the resume
- * fails at once without the run doing anything in Atlas (the hub says, on
- * run_update), the run starts fresh, and says so in its output. A fresh
+ * the CLI's own file, and one still open here is never resumed. When the
+ * decision is made before starting the CLI, the run can instead start fresh.
+ * Once the CLI has started, its exit is final for this run. A fresh
  * Claude Code run is given its session id (--session-id); a fresh Codex run's
  * is read from the session file Codex wrote for exactly this run (its working
  * directory and prompt), made since it started, naming a session no older
@@ -109,6 +110,7 @@
  */
 import fs from 'node:fs';
 import os from 'node:os';
+import { createServer } from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -446,10 +448,49 @@ const SCRATCH = path.join(path.dirname(CONFIG_PATH), 'runs');
 const SCRATCH_KEEP_MS = 7 * 86_400_000;
 const scratchName = (id) => String(id).replace(/[^A-Za-z0-9_-]/g, '_');
 
+const scratchFile = () => path.join(STATE_DIR, 'scratch.json');
+const ownScratchName = (name) => /^[A-Za-z0-9_-]+(?:\.stdin)?$/.test(name);
+
+function readScratch() {
+  try {
+    privateStateDir(STATE_DIR, false);
+    const saved = JSON.parse(fs.readFileSync(scratchFile(), 'utf8'));
+    const entries = Array.isArray(saved) ? saved.map((name) => [name, null]) : Object.entries(saved);
+    return new Map(entries.filter(([name, id]) => typeof name === 'string' && ownScratchName(name) &&
+      (id === null || (Array.isArray(id) && id.length === 2 && id.every(Number.isSafeInteger)))));
+  } catch {
+    return new Map();
+  }
+}
+
+function writeScratch(made) {
+  try {
+    privateStateDir(STATE_DIR, true);
+    writePrivateState(scratchFile(), Object.fromEntries(made));
+  } catch {
+    log('could not keep the list of run folders');
+  }
+}
+
 async function scratchFor(run) {
   await fs.promises.mkdir(SCRATCH, { recursive: true, mode: 0o700 });
-  const dir = path.join(SCRATCH, scratchName(run.id));
-  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const name = scratchName(run.id);
+  const dir = path.join(SCRATCH, name);
+  let created = false;
+  try {
+    await fs.promises.mkdir(dir, { mode: 0o700 });
+    created = true;
+  } catch (e) {
+    if (e.code !== 'EEXIST' || !(await fs.promises.stat(dir)).isDirectory()) throw e;
+  }
+  if (created) {
+    const st = await fs.promises.lstat(dir).catch(() => null);
+    if (st?.isDirectory() && Number.isSafeInteger(st.dev) && Number.isSafeInteger(st.ino)) {
+      const made = readScratch();
+      made.set(name, [st.dev, st.ino]);
+      writeScratch(made);
+    }
+  }
   return touch(await fs.promises.realpath(dir));
 }
 
@@ -460,24 +501,50 @@ async function touch(dir) {
   return dir;
 }
 
-/** Remove run folders not used for a week. One a run is using is left, however old. */
+async function touchScratch(dir) {
+  const root = await fs.promises.realpath(SCRATCH).catch(() => null);
+  if (root && dir !== root && inside(root, dir)) {
+    const top = path.join(root, path.relative(root, dir).split(path.sep)[0]);
+    if (top !== dir) await touch(top);
+    await touch(dir);
+  }
+  return dir;
+}
+
+/** Remove old scratch directories only if the recorded identity still matches. */
 function sweepScratch() {
-  let names;
+  if (starting.size) return;
+  let root;
   try {
-    names = fs.readdirSync(SCRATCH);
+    root = fs.realpathSync(SCRATCH);
   } catch {
     return;
   }
-  const busy = new Set([...active.keys()].map(scratchName));
-  for (const name of names) {
-    if (busy.has(name)) continue;
-    const dir = path.join(SCRATCH, name);
+  const busy = new Set();
+  for (const [id, entry] of active) {
+    busy.add(scratchName(id));
+    if (entry.cwd !== root && inside(root, entry.cwd)) busy.add(path.relative(root, entry.cwd).split(path.sep)[0]);
+  }
+  const made = readScratch();
+  const before = made.size;
+  for (const [name, identity] of made) {
+    if (busy.has(name) || name.endsWith('.stdin')) continue;
+    const dir = path.join(root, name);
     try {
-      if (Date.now() - fs.lstatSync(dir).mtimeMs > SCRATCH_KEEP_MS) fs.rmSync(dir, { recursive: true, force: true });
+      const st = fs.lstatSync(dir);
+      if (!identity) continue; // A name from a legacy ledger does not identify its current entry.
+      if (st.dev !== identity[0] || st.ino !== identity[1]) made.delete(name);
+      else if (Date.now() - st.mtimeMs > SCRATCH_KEEP_MS) {
+        if (st.isDirectory()) fs.rmSync(dir, { recursive: true });
+        else fs.unlinkSync(dir);
+        made.delete(name);
+      }
     } catch (e) {
-      log(`could not remove ${dir}: ${e.message}`);
+      if (e.code === 'ENOENT') made.delete(name);
+      else log(`could not remove ${dir}: ${e.message}`);
     }
   }
+  if (made.size !== before) writeScratch(made);
 }
 
 /** Where a run works. A chat run, and an edit run with no projects folder that fits, works in a folder of its own. */
@@ -506,7 +573,7 @@ async function resumeCwd(raw, level) {
   try {
     const real = await fs.promises.realpath(path.resolve(expandHome(String(raw))));
     const scratch = await fs.promises.realpath(SCRATCH).catch(() => null);
-    if (scratch && real !== scratch && inside(scratch, real)) return touch(real);
+    if (scratch && real !== scratch && inside(scratch, real)) return touchScratch(real);
     if (level === 'edit' && (await rootsOf(projectDirs())).some((r) => inside(r.real, real))) return real;
   } catch {
     /* gone */
@@ -516,15 +583,10 @@ async function resumeCwd(raw, level) {
 
 // ------------------------------------------------------------ agent sessions
 
-// A resumed run that fails this soon after it started, having done nothing in Atlas, is a resume that did
-// not take: it is started again, fresh (resumeFailed).
-const RESUME_FAIL_MS = Number(process.env.ATLAS_RUNNER_RESUME_FAIL_MS) || 30_000;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const CODEX_FILE = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 // rollout-YYYY-MM-DDThh-mm-ss-<id>.jsonl, in local time, as Codex names them.
 const CODEX_TIME = /^rollout-(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)-/;
-// What the CLIs print when the session to resume cannot be found or opened.
-const RESUME_REFUSED = /no conversation found|session[^\n]{0,40}not found|no (?:such )?(?:session|conversation|thread)|could not (?:find|load|resume)[^\n]{0,40}(?:session|conversation|thread|rollout)/i;
 const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 
@@ -667,19 +729,6 @@ async function codexSessionOf(cwd, since, prompt, taken) {
   return id;
 }
 
-/** Whether a resumed run that failed at once failed to resume, so it may start again, fresh. The one
- *  thing a second start must never do is post twice, so the hub decides: run_update says whether the
- *  run's token has changed anything in Atlas (`acted`). A CLI that could not open the session never
- *  got as far as a tool call, and a run that did call one is not started again, whatever its exit
- *  code. A hub from before `acted` says nothing; then only the CLI's own words for a session it cannot
- *  find count, which a run that did real work does not print. */
-async function resumeFailed(run, entry) {
-  const hub = await api('run_update', { id: run.id }).catch(() => null);
-  if (hub && hub.status !== 'running') return false;
-  if (typeof hub?.acted === 'boolean') return !hub.acted;
-  return RESUME_REFUSED.test(entry.ring);
-}
-
 /** `codex exec … {prompt}` as `codex exec resume … <id> {prompt}`. The sandbox goes as config:
  *  `exec resume` takes no --sandbox. */
 function codexResume(cmd, id) {
@@ -696,14 +745,14 @@ function codexResume(cmd, id) {
 /** How a run starts its agent: its command line, where, and the CLI session it continues or starts.
  *  It resumes the hub's `resume` only when that session is still here and the run may work where it
  *  was made; otherwise it starts fresh, with a note saying why. */
-async function sessionFor(agent, run, attempt, level) {
+async function sessionFor(agent, run, level) {
   const cmd = (level === 'edit' ? cfg.agents : cfg.chat)[agent];
   if (!cmd) throw new Error(`this run may use the KRNL OS tools only, and ${agent} has a command line of its own in ${CONFIG_PATH}, which cannot be held to that. Only the claude and codex presets take chat-only runs.`);
   const preset = cfg.presets[agent];
   const cwd = await resolveCwd(run, level);
   if (!preset) return { cmd, cwd, session: { resumed: false } };
-  let note = attempt.note;
-  const want = !attempt.fresh && run.resume;
+  let note;
+  const want = run.resume;
   if (want) {
     const id = typeof want.sessionId === 'string' && SESSION_ID.test(want.sessionId) ? want.sessionId : null;
     // An interactive session that has ended (KOB-15) names no folder: the CLI's own file says where it was made.
@@ -777,43 +826,127 @@ function scopesWork() {
   return scopes;
 }
 
+// systemd-run's spawn event only confirms the wrapper. The helper reports the target's
+// own spawn event and leaves its three streams attached to the runner.
+const SCOPED_EXEC = String.raw`
+  const { createConnection } = require('node:net');
+  const { spawn } = require('node:child_process');
+  const [socket, file, ...args] = process.argv.slice(1);
+  const hello = createConnection(socket);
+  hello.on('error', () => { process.exitCode ||= 127; });
+  hello.once('connect', () => {
+    const refused = (error) => {
+      hello.end('0' + error.message);
+      process.exitCode = 127;
+    };
+    let target;
+    try { target = spawn(file, args, { stdio: 'inherit' }); }
+    catch (error) { return refused(error); }
+    target.once('error', refused);
+    target.once('spawn', () => hello.end('1'));
+    target.once('exit', (code, signal) => {
+      if (signal) process.kill(process.pid, signal);
+      else process.exitCode = code;
+    });
+  });
+`;
+
+async function execProof() {
+  const dir = fs.mkdtempSync('/tmp/atlas-exec-');
+  const file = path.join(dir, 'ready');
+  let client;
+  const server = createServer();
+  const reply = new Promise((resolve) => {
+    server.on('connection', (connection) => {
+      client = connection;
+      let data = '';
+      client.setEncoding('utf8');
+      client.on('data', (chunk) => {
+        data += chunk;
+        if (data.length > 4096) client.destroy();
+      });
+      client.on('error', () => {});
+      client.on('end', () => {
+        if (data === '1') resolve({ started: true });
+        else if (data.startsWith('0')) resolve({ error: new Error(data.slice(1)) });
+      });
+    });
+  });
+  const close = () => {
+    client?.destroy();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
+    return { file, reply, close };
+  } catch (e) {
+    close();
+    throw e;
+  }
+}
+
+const scopeStatus = async (unit) => (await quietly('systemctl', ['--user', 'is-active', unit])).out;
+
+async function cleanupGone(scope, container) {
+  // Older records can identify a scope by name. A bare group, including a PTY session's
+  // leading group, cannot prove that everything the run started is gone.
+  if (!scope || (container && container !== 'scope')) return false;
+  const state = await scopeStatus(scope);
+  if (state !== 'active') return state === 'inactive';
+  await quietly('systemctl', ['--user', 'stop', scope]);
+  return (await scopeStatus(scope)) === 'inactive';
+}
+
 /** How a run's processes are started, signalled and found again. `alive()` is true while anything the
  *  run started may still be going, and true when that cannot be told (so the run is not let go of). */
-function boxFor(run, p, suffix = '') {
+function boxFor(run, p) {
   if (scopesWork()) {
-    const unit = `atlas-run-${String(run.id).replace(/[^A-Za-z0-9_-]/g, '_')}${suffix}.scope`;
+    const unit = `atlas-run-${scratchName(run.id)}.scope`;
     return {
       file: 'systemd-run',
       args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`, '--', p.file, ...p.args],
       opts: {},
+      unit,
       what: unit,
-      alive: async () => !['inactive', 'failed'].includes((await quietly('systemctl', ['--user', 'is-active', unit])).out),
-      signal: (sig) => void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]),
+      alive: async () => (await scopeStatus(unit)) !== 'inactive',
+      signal: (sig) => {
+        void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]);
+        return true;
+      },
     };
   }
-  if (WIN) return { file: p.file, args: p.args, opts: {}, what: 'its process', alive: async () => false, signal: () => {} };
+  if (WIN) return { file: p.file, args: p.args, opts: {}, what: 'its process', alive: async () => false, signal: () => false };
   // detached: the child leads a new process group (and session), and the whole group is signalled.
   const box = {
     file: p.file,
     args: p.args,
     opts: { detached: true },
     what: 'its process group',
-    pgid: 0,
+    child: null,
+    gone: false,
     alive: async () => {
+      if (box.gone) return false;
+      if (!box.child?.pid) return true;
       try {
-        process.kill(-box.pgid, 0);
+        process.kill(-box.child.pid, 0);
         return true;
       } catch (e) {
-        return e.code !== 'ESRCH';
+        if (e.code === 'ESRCH') box.gone = true;
+        return !box.gone;
       }
     },
-    signal: (sig) => {
+    // libuv can reap several children before it delivers their exit callbacks. Check once
+    // it has returned to the loop, then signal synchronously while the leader still owns its id.
+    signal: (sig) => new Promise((resolve) => setImmediate(() => {
+      const leader = box.child;
+      if (box.gone || !leader?.pid || leader.exitCode !== null || leader.signalCode !== null) return resolve(false);
       try {
-        process.kill(-box.pgid, sig);
+        resolve(process.kill(-leader.pid, sig));
       } catch {
-        /* gone */
+        resolve(false);
       }
-    },
+    })),
   };
   return box;
 }
@@ -823,8 +956,11 @@ async function reap(box) {
   for (const [wait, sig] of [[LEFT_GRACE_MS, 'SIGTERM'], [KILL_GRACE_MS, 'SIGKILL'], [5000, null]]) {
     for (const until = Date.now() + wait; Date.now() < until; await sleep(200)) if (!(await box.alive())) return true;
     if (!sig) break;
+    if (!(await box.signal(sig))) {
+      say(`ownership of ${box.what} could not be verified`);
+      break;
+    }
     say(`stopping what is left in ${box.what} (${sig})`);
-    box.signal(sig);
   }
   return !(await box.alive());
 }
@@ -842,19 +978,256 @@ const tailOf = (ring, secrets = []) => {
 };
 
 const active = new Map(); // runId -> entry
-let starting = 0; // runs being claimed or started that are not in `active` yet
+const starting = new Map(); // run id -> cancellation while claiming or starting
 let reporting = 0; // how runs ended, still being sent
 let stopping = false;
 
-async function report(runId, args) {
+// A launch record belongs to one configuration and one claim. It is durable before the command
+// can start. Only a known scope can be inspected after restart; a bare PID is never proof.
+const STATE_DIR = path.join(path.dirname(CONFIG_PATH), `.${path.basename(CONFIG_PATH)}.krnld`);
+const LAUNCHES = path.join(STATE_DIR, 'launches');
+const REPORTS = path.join(STATE_DIR, 'reports');
+const launchName = (id, nonce) => `${scratchName(id)}.${scratchName(nonce)}.json`;
+
+function syncDir(dir) {
+  if (WIN) return;
+  const fd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function privateStateDir(folder, make) {
+  for (const dir of folder === STATE_DIR ? [STATE_DIR] : [STATE_DIR, folder]) {
+    if (make) {
+      try {
+        fs.mkdirSync(dir, { mode: 0o700 });
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    }
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || (!WIN && (st.uid !== process.geteuid() || st.mode & 0o077))) throw new Error('runner state needs a private directory');
+    if (make) syncDir(path.dirname(dir));
+  }
+  return folder;
+}
+
+function writePrivateState(file, value) {
+  const text = JSON.stringify(value);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    syncDir(path.dirname(file));
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return text;
+}
+
+function linuxProcessIdentity(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return ticks && boot ? `linux:${boot}:${ticks}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function ownProcessIdentity() {
+  if (process.platform === 'linux') return linuxProcessIdentity(process.pid);
+  if (process.platform === 'darwin') {
+    const result = spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000 });
+    if (result.status === 0 && result.stdout.trim()) return `darwin:${result.stdout.trim()}`;
+  }
+  return null;
+}
+
+let ownerIdentity;
+async function runnerStillOwns(owner, identity) {
+  try {
+    process.kill(owner, 0);
+  } catch (e) {
+    return e.code !== 'ESRCH';
+  }
+  if (!identity) return true; // Older records cannot distinguish an owner from a reused PID.
+  let actual = null;
+  if (process.platform === 'linux') actual = linuxProcessIdentity(owner);
+  if (process.platform === 'darwin') {
+    const { code, out } = await quietly('/bin/ps', ['-p', String(owner), '-o', 'lstart='], 1000);
+    if (code === 0 && out) actual = `darwin:${out}`;
+  }
+  return !actual || actual === identity;
+}
+
+function rememberLaunch(id, nonce, scope, cleanup) {
+  const file = path.join(privateStateDir(LAUNCHES, true), launchName(id, nonce));
+  writePrivateState(file, { id, nonce, scope: scope ?? null, container: scope ? 'scope' : WIN ? 'process' : 'group', owner: process.pid, ownerIdentity: ownerIdentity ??= ownProcessIdentity(), url: cfg.url, device: cfg.device, cleanup });
+  return file;
+}
+
+function forgetLaunch(file) {
+  if (!file) return;
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    say('could not remove a completed launch record');
+  }
+}
+
+const RECOVERY_BATCH = 8;
+let launchEntries = null;
+let recovering = null;
+
+function recoverAfterPoll() {
+  if (recovering || stopping) return;
+  recovering = recoverLaunches()
+    .catch(() => say('could not read launch records; unresolved runs remain held'))
+    .finally(() => { recovering = null; });
+}
+
+async function recoverLaunches() {
+  if (!launchEntries) {
+    try {
+      launchEntries = fs.opendirSync(privateStateDir(LAUNCHES, false));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      return;
+    }
+  }
+  for (let examined = 0; examined < RECOVERY_BATCH && !stopping; examined++) {
+    const entry = launchEntries.readSync();
+    if (!entry) {
+      launchEntries.closeSync();
+      launchEntries = null;
+      break;
+    }
+    if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
+    const file = path.join(LAUNCHES, entry.name);
+    try {
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { id, nonce, owner, scope } = record;
+      if (record.url !== cfg.url || record.device !== cfg.device || typeof id !== 'string' || typeof nonce !== 'string' ||
+        launchName(id, nonce) !== entry.name || !Number.isSafeInteger(owner) || owner <= 0 ||
+        (scope !== null && scope !== `atlas-run-${scratchName(id)}.scope`)) continue;
+      if (await runnerStillOwns(owner, record.ownerIdentity)) continue;
+      const { status, exit, tail, session, release } = record.cleanup?.report ?? {};
+      if (['done', 'failed', 'cancelled'].includes(status) && typeof release === 'string' && release &&
+        await cleanupGone(scope, record.container)) {
+        const reply = await api('run_update', { id, nonce, status, exit, tail, session, release });
+        if (typeof reply?.status === 'string') forgetLaunch(file);
+        continue;
+      }
+      const liveScope = scope && await scopeStatus(scope) === 'active';
+      const reason = liveScope ? 'runner restarted while its scope is still active' : 'runner restarted; its processes could not be accounted for';
+      const result = await api('run_update', { id, nonce, recover: true, tail: `[atlas-runner] ${reason}. The run is held.` });
+      if (result?.held === false) forgetLaunch(file);
+      else say(`run ${id}: ${reason}. The run is held.`);
+    } catch (e) {
+      if (e.status === 404) forgetLaunch(file);
+      else say('a launch record could not be reconciled; the run stays held');
+    }
+  }
+}
+
+function keepReport(id, reportArgs) {
+  try {
+    const file = path.join(privateStateDir(REPORTS, true), `${scratchName(id)}.json`);
+    const text = writePrivateState(file, { url: cfg.url, device: cfg.device, id, report: reportArgs });
+    return { file, text };
+  } catch {
+    say(`could not keep the report of run ${id} until it is sent`);
+    return null;
+  }
+}
+
+function forgetReport(kept) {
+  if (!kept) return;
+  try {
+    if (fs.readFileSync(kept.file, 'utf8') === kept.text) fs.unlinkSync(kept.file);
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('could not remove a sent report');
+  }
+}
+
+let reportEntries = null;
+let replayingReports = null;
+
+function replayAfterPoll() {
+  if (replayingReports || stopping) return;
+  replayingReports = resendReports()
+    .catch(() => say('could not read unsent reports'))
+    .finally(() => { replayingReports = null; });
+}
+
+async function resendReports() {
+  if (!reportEntries) {
+    try {
+      reportEntries = fs.opendirSync(privateStateDir(REPORTS, false));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      return;
+    }
+  }
+  for (let examined = 0; examined < RECOVERY_BATCH && !stopping; examined++) {
+    const entry = reportEntries.readSync();
+    if (!entry) {
+      reportEntries.closeSync();
+      reportEntries = null;
+      break;
+    }
+    if (!entry.isFile() || !/^[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
+    const file = path.join(REPORTS, entry.name);
+    let text, kept;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+      kept = JSON.parse(text);
+    } catch {
+      say('could not read a saved run report');
+      continue;
+    }
+    if (kept?.url !== cfg.url || kept.device !== cfg.device ||
+      typeof kept.id !== 'string' || `${scratchName(kept.id)}.json` !== entry.name ||
+      typeof kept.report?.nonce !== 'string' || !kept.report.nonce) continue;
+    if (active.has(kept.id) || starting.has(kept.id)) continue;
+    try {
+      await api('run_update', { ...kept.report, id: kept.id });
+      forgetReport({ file, text });
+    } catch (e) {
+      if (e.status === 401) return;
+      if (e.status && e.status < 500 && e.status !== 429) {
+        say(`could not replay the last report of run ${kept.id}: ${e.message}`);
+        forgetReport({ file, text });
+      }
+    }
+  }
+}
+
+async function report(runId, args, kept) {
   reporting++;
   try {
     for (let delay = 2000; ; delay = Math.min(delay * 2, 60_000)) {
       try {
-        return await api('run_update', { id: runId, ...args });
+        const answer = await api('run_update', { ...args, id: runId });
+        forgetReport(kept);
+        return answer;
       } catch (e) {
         // A lost report is a run stuck "running" forever; keep trying unless the hub says no.
-        if (e.status && e.status < 500 && e.status !== 429) return say(`could not report run ${runId}: ${e.message}`);
+        if (e.status && e.status < 500 && e.status !== 429) {
+          if (e.status !== 401) forgetReport(kept);
+          return say(`could not report run ${runId}: ${e.message}`);
+        }
         log(`report failed (${e.message}); retrying in ${delay / 1000}s`);
         await new Promise((r) => setTimeout(r, delay));
       }
@@ -867,12 +1240,17 @@ async function report(runId, args) {
 
 /** Start a claimed run. `started` is called once it is in `active` (or refused). `claim` is what
  *  run_claim returned: the run's own token for the child and, for a held run (someone else's), the
- *  release secret for the last report; a hub that does not issue them returns neither. `attempt`
- *  is for starting it again, fresh, after its conversation could not be resumed. */
-async function launch(run, started = () => {}, claim = {}, attempt = {}) {
+ *  release secret for the last report; a hub that does not issue them returns neither. */
+async function launch(run, started, claim, pending) {
   // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
   const held = !!claim.release;
-  const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && held ? { release: claim.release } : {}) });
+  let launchFile;
+  const finalReport = async (args, letGo = true) => {
+    const reportArgs = { ...args, nonce: claim.nonce, ...(letGo && held ? { release: claim.release } : {}) };
+    const answer = await report(run.id, reportArgs, keepReport(run.id, reportArgs));
+    if (answer && letGo) forgetLaunch(launchFile);
+    return answer;
+  };
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   // How far it reaches: a claim that does not say edit (a hub from before levels) is chat.
@@ -880,7 +1258,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
   let cwd, p, session;
   try {
     let cmd;
-    ({ cmd, cwd, session } = await sessionFor(agent, run, attempt, level));
+    ({ cmd, cwd, session } = await sessionFor(agent, run, level));
     p = plan(cmd, run.prompt, run.agent);
   } catch (e) {
     started();
@@ -893,21 +1271,67 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     env.ATLAS_RUN_TOKEN = claim.token;
     delete env.ATLAS_KEY;
   } else env.ATLAS_KEY = cfg.key;
-  // A second start gets a scope of its own: the first one's may not be gone from systemd yet.
-  const box = boxFor(run, p, attempt.fresh ? '-fresh' : '');
-  let child;
+  const box = boxFor(run, p);
   try {
-    child = spawn(box.file, box.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
+    launchFile = rememberLaunch(run.id, claim.nonce, box.unit);
+  } catch {
+    started();
+    return finalReport({ status: 'failed', tail: '[atlas-runner] could not keep its launch record' });
+  }
+  // Only this reply lets this claim execute. A missing reply can mean the hub committed the
+  // authorisation. Another request could already have won it, so leave the claim held.
+  const permit = await api('run_update', { id: run.id, nonce: claim.nonce, launch: true }).catch(() => null);
+  if (permit?.cancelled === true) {
+    forgetLaunch(launchFile);
+    started();
+    say(`run ${run.id}: cancelled before its runner started it`);
+    void kitWhenIdle();
+    return;
+  }
+  if (permit?.launched !== true) {
+    started();
+    say(`run ${run.id} held: launch authorisation was not confirmed`);
+    return;
+  }
+  if (pending.cancelled || stopping) {
+    started();
+    return finalReport(pending.cancelled
+      ? { status: 'cancelled', tail: '[atlas-runner] cancelled' }
+      : { status: 'failed', tail: '[atlas-runner] runner stopped' });
+  }
+  let child, proof;
+  try {
+    if (box.unit) proof = await execProof();
+    if (pending.cancelled || stopping) {
+      proof?.close();
+      started();
+      return finalReport(pending.cancelled
+        ? { status: 'cancelled', tail: '[atlas-runner] cancelled' }
+        : { status: 'failed', tail: '[atlas-runner] runner stopped' });
+    }
+    const args = proof
+      ? [...box.args.slice(0, -(p.args.length + 1)), process.execPath, '-e', SCOPED_EXEC, '--', proof.file, p.file, ...p.args]
+      : box.args;
+    child = spawn(box.file, args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
   } catch (e) {
+    proof?.close();
     started();
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
-  box.pgid = child.pid;
-  const entry = { run, child, box, held, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
+  box.child = child;
+  const entry = { run, child, box, held, cwd, session, secrets: [claim.token, cfg.key], ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
-  say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
-
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve([code, signal])));
+  const spawned = new Promise((resolve) => child.once('spawn', () => resolve({ started: true })));
+  const failed = new Promise((resolve) => child.on('error', (error) => {
+    if (child.pid === undefined) resolve({ error });
+    else log(`run ${run.id}: ${error.message}`);
+  }));
+  const unknown = { error: new Error('target startup could not be confirmed'), uncertain: true };
+  const deadline = AbortSignal.timeout(10_000);
+  const expired = new Promise((resolve) => deadline.addEventListener('abort', () => resolve(unknown), { once: true }));
   const soak = (b) => {
     entry.ring = (entry.ring + b.toString('utf8')).slice(-RING_BYTES);
     if (VERBOSE) process.stderr.write(b);
@@ -918,51 +1342,29 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
   if (p.stdin !== null) child.stdin.end(p.stdin, 'utf8');
   else child.stdin.end();
 
-  // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
-  entry.tailTimer = setInterval(() => {
-    const tail = tailOf(entry.ring, entry.secrets);
-    const fresh = tail && tail !== entry.lastTail;
-    if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
-    if (fresh) entry.lastTail = tail;
-    entry.lastSent = Date.now();
-    api('run_update', fresh ? { id: run.id, tail } : { id: run.id })
-      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
-      // the cycle's list of cancellations missed it.
-      .then((reply) => {
-        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
-      })
-      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
-  }, Math.min(TAIL_MS, RUN_BEAT_MS));
-  entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
+  const outcome = await Promise.race(proof
+    ? [proof.reply, failed, exited.then(async () => Promise.race([proof.reply, sleep(250).then(() => unknown)])), expired]
+    : [spawned, failed, expired]);
+  proof?.close();
+  if (outcome.started) say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
 
-  const closed = new Promise((r) => child.on('close', r));
-  const end = async (code, signal, err) => {
+  // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
+  const end = async (code, signal, err, uncertain) => {
     if (entry.done) return;
     entry.done = true;
     clearInterval(entry.tailTimer);
     clearTimeout(entry.timeout);
     // Output still in the pipes; something the child left going may hold them open, so not for long.
     if (!err) await Promise.race([closed, sleep(1000)]);
-    // A resume that failed at once (the session gone, or the CLI refusing it) is not the run failing:
-    // it starts again, fresh, once nothing of the first try is left, unless it did anything in Atlas
-    // (resumeFailed). Its process is the run until then.
-    if (session.resumed && !err && !entry.killed && !stopping && code !== 0 && Date.now() - entry.started < RESUME_FAIL_MS && (await resumeFailed(run, entry)) && (!(await box.alive()) || (await reap(box)))) {
-      const why = `could not resume its conversation (${typeof code === 'number' ? `exit ${code}` : `killed by ${signal}`}); started a fresh one`;
-      say(`run ${run.id} ${why}`);
-      try {
-        return await launch(run, () => {}, claim, { fresh: true, note: why });
-      } finally {
-        clearTimeout(entry.killTimer);
-        if (active.get(run.id) === entry) active.delete(run.id);
-      }
-    }
+    // An exit after resuming ends this run. The CLI's output and a hub reply about recorded
+    // writes cannot establish whether the command already did work.
     // The session it used, for the next run in its conversation: a fresh Codex run's is found now.
     if (!err && session.preset === 'codex' && !session.id) {
       const taken = new Set([...active.values()].filter((e) => e !== entry).map((e) => e.session?.id));
       session.id = await codexSessionOf(cwd, entry.started - 1000, run.prompt, taken);
     }
     const kept = !err && session.id && (session.resumed || (await hasSession(session.preset, session.id))) ? { session: { id: session.id, cwd } } : {};
-    if (inside(SCRATCH, cwd)) await touch(cwd);
+    await touchScratch(cwd);
     const tail = tailOf(entry.ring, entry.secrets);
     const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
     let status, exit, out;
@@ -975,7 +1377,18 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
     try {
       const ended = { status, exit, tail: out, ...kept };
-      if (err || !(await box.alive())) return await finalReport(ended);
+      if (uncertain) return await finalReport({ ...ended, retain: true, tail: note("target startup could not be confirmed. The run is held.") }, false);
+      if (err) return await finalReport(ended);
+      const unverified = async () => {
+        const message = 'could not verify that every process stopped. The run is held.';
+        say(`run ${run.id}: ${message}`);
+        await finalReport({ ...ended, retain: true, tail: out ? `${out}\n[atlas-runner] ${message}` : note(message) }, false);
+      };
+      if (!box.unit && (held || entry.killed)) {
+        await Promise.all([unverified(), reap(box)]);
+        return;
+      }
+      if (!(await box.alive())) return await finalReport(ended);
       // The owner's own run (or one from a hub that holds none) ends now, and what it started keeps going
       // (a dev server the owner asked for), unless the run was stopped: cancelled, timed out or the runner stopping.
       if (!held && !entry.killed) {
@@ -983,12 +1396,21 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
         return await finalReport(ended);
       }
       if (!held) {
-        await Promise.all([finalReport(ended), reap(box)]);
+        if (await reap(box)) await finalReport(ended);
+        else await unverified();
         return;
       }
       // The child is gone but something it started is not. The run ends now (its token stops working);
       // the device stays held to it until all of that is gone too.
       say(`run ${run.id} left processes going in ${box.what}; letting go of it once they end`);
+      try {
+        rememberLaunch(run.id, claim.nonce, box.unit, {
+          report: { ...ended, release: claim.release },
+        });
+      } catch {
+        say(`run ${run.id}: could not keep its pending release; the run stays held`);
+        return await finalReport({ ...ended, tail: note('could not keep its pending release; the run stays held') }, false);
+      }
       const first = finalReport(ended, false);
       const gone = await reap(box);
       await first;
@@ -997,11 +1419,31 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     } finally {
       clearTimeout(entry.killTimer);
       if (active.get(run.id) === entry) active.delete(run.id);
+      void kitWhenIdle();
     }
   };
-  // An error after it started (a signal that could not be sent) is not the end of the run.
-  child.on('error', (e) => (child.pid === undefined ? void end(null, null, e) : log(`run ${run.id}: ${e.message}`)));
-  child.on('exit', (code, signal) => void end(code, signal));
+  if (outcome.error) {
+    if (outcome.uncertain) terminate(entry, 'stopped');
+    await end(null, null, outcome.error, outcome.uncertain);
+    return;
+  }
+  entry.tailTimer = setInterval(() => {
+    const tail = tailOf(entry.ring, entry.secrets);
+    const fresh = tail && tail !== entry.lastTail;
+    if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
+    if (fresh) entry.lastTail = tail;
+    entry.lastSent = Date.now();
+    api('run_update', { id: run.id, nonce: claim.nonce, ...(fresh ? { tail } : {}) })
+      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
+      // the cycle's list of cancellations missed it.
+      .then((reply) => {
+        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
+      })
+      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
+  }, Math.min(TAIL_MS, RUN_BEAT_MS));
+  entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
+  const [code, signal] = await exited;
+  await end(code, signal);
 }
 
 /** Stop a run: everything it started, not just the child. Once an unheld run's child has exited the
@@ -1011,8 +1453,8 @@ function terminate(entry, why) {
   entry.killed = why;
   const kill = (sig) => {
     try {
-      entry.box.signal(sig);
-      if (!entry.done) entry.child.kill(sig);
+      void entry.box.signal(sig);
+      if (!entry.box.opts.detached && !entry.done) entry.child.kill(sig);
     } catch {
       /* gone */
     }
@@ -1021,28 +1463,40 @@ function terminate(entry, why) {
   entry.killTimer = setTimeout(() => kill('SIGKILL'), KILL_GRACE_MS);
 }
 
+function cancelRuns(ids) {
+  let found = false;
+  for (const id of ids) {
+    const pending = starting.get(id);
+    if (pending) pending.cancelled = true;
+    const entry = active.get(id);
+    if (entry) terminate(entry, 'cancelled');
+    if (pending || entry) found = true;
+  }
+  return found;
+}
+
 async function cycle() {
   // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's. levels: it keeps a
   // chat run to the KRNL OS tools, so it may be handed one. projects: whether edit runs have a projects folder here.
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, projects });
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
-  for (const id of r.cancelled) {
-    const e = active.get(id);
-    if (e) terminate(e, 'cancelled');
-  }
+  recoverAfterPoll();
+  replayAfterPoll();
+  cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
-    if (stopping || applying || pendingKit?.pressed || active.size + starting >= cfg.maxConcurrent) break;
-    if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
-    starting++;
+    if (stopping || applying || pendingKit?.pressed || active.size + starting.size >= cfg.maxConcurrent) break;
+    if (active.has(run.id) || starting.has(run.id) || !MINE[run.via || run.agent]) continue;
+    const pending = { cancelled: false };
+    starting.set(run.id, pending);
     let claim = {};
     try {
       claim = await claimRun(run.id);
     } finally {
-      if (!claim.won) starting--;
+      if (!claim.won) starting.delete(run.id);
     }
-    if (claim.won) void launch(run, () => starting--, claim);
+    if (claim.won) void launch(run, () => starting.delete(run.id), claim, pending);
   }
 }
 
@@ -1050,7 +1504,7 @@ async function cycle() {
 
 // A claim's answer can be lost after the hub has won the run for us. So each claim is sent with a nonce that is
 // written to CLAIMS_PATH first, and when the answer is lost the same nonce is sent again: the hub returns the same
-// win with a fresh token, and the child launches once, from the answer that arrives. Only one claim is in flight
+// win with the same token, and the child launches once, from the answer that arrives. Only one claim is in flight
 // at a time, so the file holds at most one. A runner that dies in between leaves the run to the hub's sweep
 // (releaseUnstarted in convex/agentApi.ts): nothing had started, so nothing is lost by that.
 const CLAIMS_PATH = path.join(path.dirname(CONFIG_PATH), 'claims.json');
@@ -1058,15 +1512,7 @@ const CLAIM_TRIES = 4;
 const CLAIM_RETRY_MS = Number(process.env.ATLAS_RUNNER_RETRY_MS) || 1000;
 
 function rememberClaim(id, nonce) {
-  const tmp = `${CLAIMS_PATH}.tmp`;
-  const fd = fs.openSync(tmp, 'w', 0o600);
-  try {
-    fs.writeSync(fd, JSON.stringify({ id, nonce, at: Date.now() }));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, CLAIMS_PATH);
+  writePrivateState(CLAIMS_PATH, { id, nonce, at: Date.now() });
 }
 const forgetClaim = () => fs.rmSync(CLAIMS_PATH, { force: true });
 
@@ -1085,7 +1531,8 @@ async function claimRun(id) {
     for (let tries = 1; ; tries++) {
       try {
         // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
-        return await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, levels: true, nonce });
+        const claim = await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, levels: true, nonce, authorize: true });
+        return { ...claim, nonce };
       } catch (e) {
         const refused = e.status && e.status < 500 && e.status !== 429;
         if (refused || tries >= CLAIM_TRIES) throw e;
@@ -1106,14 +1553,15 @@ const KIT_ON = !!kit && !ONCE && kit.selfUpdating();
 const KIT_EVERY_MS = 6 * 3_600_000;
 const KIT_RETRY_MS = 5 * 60_000; // after a failed update (often a newer deploy landing mid-download)
 const KIT_RETRIES = 3;
-// The newest Update press this device has handled, kept on disk so a press made while the runner
-// was down is still acted on after it starts, and no press is acted on twice across a restart.
+// A negative timestamp marks a pending press. Positive timestamps are handled, including markers
+// already written by older kits. A restart resumes a pending press even if the hub is unreachable.
 const REQUEST_FILE = kit ? path.join(kit.KIT_DIR, 'kit-request') : null;
-let handledRequest = 0;
+let savedRequest = 0;
 try {
-  handledRequest = Number(fs.readFileSync(REQUEST_FILE, 'utf8')) || 0;
+  const at = Number(fs.readFileSync(REQUEST_FILE, 'utf8'));
+  if (Number.isFinite(at)) savedRequest = at;
 } catch {
-  /* none handled yet: any press waiting is checked once (a no-op if the kit is current) */
+  /* no request on disk yet */
 }
 let pendingKit = null; // { manifest, pressed }: a verified kit waiting for the runs to end
 let applying = false;
@@ -1121,45 +1569,52 @@ let checking = false;
 let checkAgain = null; // a check asked for while one was running
 let retries = 0;
 let retryTimer = null;
+let unsavedRequest = 0;
+let requestSaveTimer = null;
 
 /** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
  *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
 async function checkKit(why, mode) {
-  if (!KIT_ON || stopping) return;
+  if (!KIT_ON || stopping || (mode !== 'pressed' && savedRequest < 0)) return;
   if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
+  const request = mode === 'pressed' && savedRequest < 0 ? -savedRequest : 0;
   const apply = mode !== 'scheduled' || cfg.autoUpdate;
   try {
     const r = await kit.checkForUpdate(cfg);
     if (!r.available) {
       retries = 0;
       pendingKit = null;
+      acknowledgeRequest(request);
       return log(`kit ${r.current} is current (${why})`);
     }
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
-    const busy = active.size + starting + reporting;
+    const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
-    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed };
-    await kitWhenIdle();
+    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
   } catch (e) {
     say(`kit update check failed (${e.message}); the current kit stays`);
-    if (apply) retryKit(mode);
+    if (request > 0 && savedRequest === -request) pendingKit = null;
+    if (apply) retryKit(mode, undefined, request);
   } finally {
     checking = false;
     if (checkAgain !== null) {
       const again = checkAgain;
       checkAgain = null;
       void checkKit('asked again', again);
+    } else {
+      void kitWhenIdle();
     }
   }
 }
 
 /** Try a failed update again in a few minutes, a few times, before leaving it to the 6-hourly check. */
-function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode === 'pressed' ? 'pressed' : 'retry')) {
+function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode === 'pressed' ? 'pressed' : 'retry'), request) {
   clearTimeout(retryTimer);
   if (retries >= KIT_RETRIES) {
     retries = 0;
     pendingKit = null; // and new runs are claimed again
+    acknowledgeRequest(request);
     return say('kit update: giving up until the next scheduled check');
   }
   retries++;
@@ -1169,7 +1624,8 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
-  if (!pendingKit || applying || stopping || active.size || starting || reporting) return;
+  if (!pendingKit || checking || applying || stopping || active.size || starting.size || reporting) return;
+  if (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest)) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;
@@ -1181,10 +1637,11 @@ async function kitWhenIdle() {
     // A swap that stopped part way is finished from its journal, with no download, so keep the kit.
     if (e.partial) {
       pendingKit = waiting;
-      return retryKit('retry', () => void kitWhenIdle());
+      return retryKit('retry', () => void kitWhenIdle(), waiting.request);
     }
-    return retryKit(waiting.pressed ? 'pressed' : 'retry');
+    return retryKit(waiting.pressed ? 'pressed' : 'retry', undefined, waiting.request);
   }
+  acknowledgeRequest(waiting.request);
   stopping = true;
   say(`kit updated to ${waiting.manifest.version}; restarting on the new code`);
   restartOnNewCode();
@@ -1210,15 +1667,33 @@ function restartOnNewCode() {
 /** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever
  *  autoUpdate says. `at` is when, from the device key; each press is acted on once. */
 function updateRequested(at) {
-  if (!KIT_ON || !at || at <= handledRequest) return;
-  handledRequest = at;
+  if (!KIT_ON || stopping || !Number.isFinite(at) || at <= Math.abs(savedRequest) || at < unsavedRequest) return;
+  unsavedRequest = at;
   try {
-    fs.writeFileSync(REQUEST_FILE, String(at));
+    writePrivateState(REQUEST_FILE, -at);
   } catch {
-    /* acted on all the same */
+    requestSaveTimer ??= setTimeout(() => {
+      requestSaveTimer = null;
+      updateRequested(unsavedRequest);
+    }, 1000);
+    return log('could not save the Update press');
   }
+  clearTimeout(requestSaveTimer);
+  requestSaveTimer = null;
+  unsavedRequest = 0;
+  savedRequest = -at;
   retries = 0;
   void checkKit('Update pressed in KRNL OS', 'pressed');
+}
+
+function acknowledgeRequest(at) {
+  if (!(at > 0) || savedRequest !== -at) return;
+  try {
+    writePrivateState(REQUEST_FILE, at);
+    savedRequest = at;
+  } catch {
+    log('could not acknowledge the Update press');
+  }
 }
 
 /** An older kit put its tools into this person's Claude Code and Codex as `atlas`; they are `krnl-os`
@@ -1254,12 +1729,18 @@ async function loop() {
       await cycle();
       backoff = 0;
     } catch (e) {
-      if (e.status === 401) die('the key was rejected; make a new one in Settings → Agents');
+      if (e.status === 401) {
+        say('the key was rejected. Make a new one in Settings → Agents');
+        return shutdown('Key rejected', 1);
+      }
       backoff = Math.min(backoff ? backoff * 2 : 5000, 60_000);
       say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
     }
     if (ONCE) {
-      while (active.size) await new Promise((r) => setTimeout(r, 500));
+      await Promise.all([recovering, replayingReports]);
+      launchEntries?.closeSync();
+      reportEntries?.closeSync();
+      while (starting.size || active.size || reporting) await new Promise((r) => setTimeout(r, 500));
       return;
     }
     // After the first successful cycle (which makes sure this device's agent exists), go live.
@@ -1268,10 +1749,11 @@ async function loop() {
       if (link) {
         link.watch(
           'agentLive:runnerWatch',
-          { token: cfg.key, agent: SPEAKER, device: cfg.device },
+          { token: cfg.key, agent: SPEAKER, device: cfg.device, agents: Object.keys(MINE) },
           (r) => {
             const now = Date.now();
-            if (r.queued.some((q) => q.expiresAt > now && !active.has(q.id)) || r.cancelled.some((id) => active.has(id))) wake?.();
+            const cancelled = cancelRuns(r.cancelled);
+            if (cancelled || r.queued.some((q) => q.expiresAt > now && !active.has(q.id) && !starting.has(q.id))) wake?.();
             updateRequested(r.update);
           },
           (e) => say(`live connection: ${e.message}`),
@@ -1279,7 +1761,7 @@ async function loop() {
         say('live: waiting for runs over a subscription (no polling)');
       }
     }
-    const wait = backoff || (link ? HEARTBEAT_MS : active.size ? POLL_MS : IDLE_POLL_MS);
+    const wait = backoff || (link ? HEARTBEAT_MS : (active.size || starting.size) ? POLL_MS : IDLE_POLL_MS);
     await new Promise((r) => {
       const t = setTimeout(r, wait);
       wake = () => {
@@ -1291,14 +1773,14 @@ async function loop() {
   }
 }
 
-async function shutdown(signal) {
+async function shutdown(signal, exit = 0) {
   if (stopping) return;
   stopping = true;
   say(`${signal}: stopping ${active.size} run(s)`);
   for (const e of active.values()) terminate(e, 'stopped');
   const deadline = Date.now() + 2 * KILL_GRACE_MS + 5000;
-  while ((active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
-  process.exit(0);
+  while ((starting.size || active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  process.exit(exit);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
@@ -1341,4 +1823,5 @@ sweepScratch();
 if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
+if (KIT_ON && savedRequest < 0) void checkKit('resuming Update pressed in KRNL OS', 'pressed');
 await loop();

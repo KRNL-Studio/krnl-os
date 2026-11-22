@@ -49,7 +49,7 @@ mod database_formula;
 mod database_formulas;
 mod database_imports;
 mod database_linked;
-mod database_move_in;
+pub(crate) mod database_move_in;
 mod database_pages;
 mod database_query;
 mod database_relations;
@@ -82,6 +82,7 @@ mod folders;
 mod form_turnstile;
 mod github;
 mod github_actions;
+pub(crate) mod github_device;
 pub(crate) mod github_http;
 mod github_ingest;
 mod github_issue_links;
@@ -134,7 +135,13 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+#[cfg(unix)]
+pub(crate) use database_form_html::FORM_BODY_LIMIT;
 pub(crate) use database_form_http::router as form_router;
+#[cfg(unix)]
+pub(crate) use database_form_http::serve_public_form;
+#[cfg(unix)]
+pub(crate) use database_forms::valid_form_token;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
 mod inbox;
@@ -188,6 +195,18 @@ pub enum Run {
     Query(Query),
     Mutation(Mutation),
     Action(Action),
+}
+
+/// Structural validation for the mutations whose operation receipts store only a marker.
+pub(crate) fn one_time_args(path: &str) -> Option<fn(Value) -> AppResult<()>> {
+    match path {
+        "devmode:connect" => Some(|v| devmode::ConnectArgs::checked(v).map(drop)),
+        "keys:create" => Some(|v| keys::CreateArgs::checked(v).map(drop)),
+        "keys:createWorkspaceKey" => Some(|v| keys::CreateWorkspaceKeyArgs::checked(v).map(drop)),
+        "keys:startPairing" => Some(|v| keys::StartPairingArgs::checked(v).map(drop)),
+        "mcpOAuth:consent" => Some(|v| mcp_oauth::ConsentArgs::checked(v).map(drop)),
+        _ => None,
+    }
 }
 
 /// A function only the app runs, which the scheduler runs by its path.
@@ -315,6 +334,7 @@ const MODULE_JOBS: &[Jobs] = &[
 ///   (work_queue_move_in.rs).
 pub const PERIODIC: &[&str] = &[
     "files:sweep",
+    "runs:repairLegacyQueue",
     "releaseFeeds:sweep",
     "clientErrors:digest",
     "issueAging:digest",

@@ -86,6 +86,11 @@ fn export_for_caller(ctx: &ActionCtx, doc_id: &str, caller: &KnowledgeCaller) ->
     }
     let metadata = ctx.query(|c, r| export_metadata(c, r, doc_id, caller))?;
     let mut doc = live["doc"].clone();
+    if let Some(successor) = metadata["doc"].get("supersededBy") {
+        doc["supersededBy"] = successor.clone();
+    } else if let Some(doc) = doc.as_object_mut() {
+        doc.remove("supersededBy");
+    }
     doc["markdown"] = live["markdown"].clone();
     doc["blocks"] = live["blocks"].clone();
     let mut relationships = json!({

@@ -36,6 +36,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { rebaseRetainedFiles } from './filesAccess';
 import { assertFoldersSettled } from './lib/moves';
 import { deciderFor } from './deleteForever';
 import { shownStatus } from '../shared/knowledgeStatus';
@@ -261,6 +262,7 @@ export const removeRest = internalMutation({
 
 async function removeBatch(ctx: MutationCtx, f: Doc<'folders'>, all: Map<Id<'folders'>, Doc<'folders'>>): Promise<{ moved: number }> {
   const up = f.parentId;
+  await rebaseRetainedFiles(ctx, f, all);
   let moved = 0;
   let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
   for (const c of siblings(all, f.projectId, f._id)) {
@@ -327,6 +329,8 @@ export async function channelWithin(
 
 /** Where a run reports when it ends: where it was asked, if that is no wider than its issue. */
 export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
+  // A channel alone cannot prove who may see every source of a hand-off. Its output stays on the run and in the asker's inbox.
+  if (run.parentRunId) return undefined;
   const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
   const asked = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
   const projectId = asked ? asked.projectId : (issue?.projectId ?? run.projectId);

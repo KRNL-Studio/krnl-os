@@ -555,3 +555,26 @@ test('items ticked on the Done tab go back to open together, and only the caller
     owner.mutation(api.inbox.reopenMany, { workspaceId: ws, ids: Array.from({ length: 201 }, () => mine[0]) }),
   ).rejects.toThrow(/At most 200/);
 });
+
+test('done and undo leave notices about an inaccessible source alone', async () => {
+  const w = await world();
+  const projectId = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Project' });
+  const issue = await w.owner.mutation(api.issues.create, { projectId, title: 'Source' });
+  const at = Date.now();
+  const [hidden, open, visible] = await w.t.run(async (ctx) => {
+    const notice = { workspaceId: w.ws, recipientId: w.me, kind: 'mention' as const, title: 'Notice' };
+    const hidden = await ctx.db.insert('notifications', { ...notice, issueId: issue.id, doneAt: at, readAt: at });
+    const open = await ctx.db.insert('notifications', { ...notice, issueId: issue.id });
+    for (let i = 0; i < 200; i++)
+      await ctx.db.insert('notifications', { ...notice, issueId: issue.id, doneAt: at, readAt: at });
+    const visible = await ctx.db.insert('notifications', { ...notice, doneAt: at, readAt: at });
+    await ctx.db.delete('issues', issue.id);
+    return [hidden, open, visible];
+  });
+
+  await expect(w.owner.mutation(api.inbox.setDone, { id: open, done: true })).rejects.toThrow(/Already gone/);
+  await expect(w.owner.mutation(api.inbox.setDone, { id: hidden, done: false })).rejects.toThrow(/Already gone/);
+  expect(await w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at })).toBe(false);
+  const rows = await w.t.run(async (ctx) => Promise.all([hidden, open, visible].map((id) => ctx.db.get('notifications', id))));
+  expect(rows.map((row) => row?.doneAt)).toEqual([at, undefined, undefined]);
+});

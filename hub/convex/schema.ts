@@ -310,7 +310,7 @@ export default defineSchema({
     undoneBy: v.optional(v.string()),
     // Set on the record an undo writes, so later undos do not count it as a later edit.
     undo: v.optional(v.boolean()),
-    pending: v.optional(v.boolean()),
+    pending: v.optional(v.boolean()), relationDatabaseId: v.optional(v.string()),
   })
     .index('by_rowId', ['rowId'])
     .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
@@ -497,8 +497,8 @@ export default defineSchema({
     // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
     .index('by_workspaceId_and_role_and_kind_and_removed', ['workspaceId', 'role', 'kind', 'removed'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
-    // The agents that run on one device key (its own agents and the named agents they host).
-    .index('by_agentKeyId', ['agent.keyId'])
+    .index('by_agentKeyId', ['agent.keyId']) // Both device agents and their named agents.
+    .index('by_workspaceId_and_agentKeyId_and_hostId', ['workspaceId', 'agent.keyId', 'agent.hostId'])
     .index('by_userId_and_workspaceId', ['userId', 'workspaceId']),
 
   /* What a member can reach. One row per room: projectId absent means the whole
@@ -722,7 +722,7 @@ export default defineSchema({
     github: v.optional(v.object({ login: v.optional(v.string()), url: v.string() })),
     source: v.optional(v.object({ name: v.string(), url: v.string() })),
     kind: v.union(v.literal('comment'), v.literal('change')),
-    body: v.string(),
+    body: v.string(), relatedIssueId: v.optional(v.id('issues')),
   }).index('by_issueId', ['issueId']),
 
   /* Dev mode (docs/devmode.md). A site is an app, website or tool a project builds. Its origins are
@@ -1237,10 +1237,14 @@ export default defineSchema({
     size: v.number(),
     // Taken off the page, but an older revision still shows it, so it stays readable (detachFile).
     removedAt: v.optional(v.number()),
+    // A transferred claim still reads through the purged page's access scope.
+    retainedPlace: v.optional(v.object({ projectId: v.optional(v.id('projects')), folderId: v.optional(v.union(v.id('folders'), v.literal('unresolved'))), restrictedTo: v.optional(v.array(v.id('members'))) })),
   })
     .index('by_docId', ['docId'])
     .index('by_storageId', ['storageId'])
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_retained_project', ['workspaceId', 'retainedPlace.projectId'])
+    .index('by_retained_folder', ['workspaceId', 'retainedPlace.folderId']),
 
   /* A board is a snapshot plus the operations since. Every edit is an op (the
      canvas engine's own: createCard, patchComponent, …), appended here and
@@ -1263,7 +1267,7 @@ export default defineSchema({
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived'])
-    .index('by_folderId', ['folderId']),
+    .index('by_folderId', ['folderId']).index('by_workspaceId_and_archived', ['workspaceId', 'archived']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),
@@ -1332,6 +1336,7 @@ export default defineSchema({
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
     deviceKeyId: v.optional(v.id('apiKeys')),
+    requeuedAt: v.optional(v.number()), // identifies the queue check for a claim that was never started
     prompt: v.string(), // the request: what was asked, and where; handed to the agent fenced as data (runs.ts promptFor)
     // The fixed words in front of the request: who the agent is, who asked, how to report. Absent on runs queued
     // before requests were fenced, whose prompt starts with them.
@@ -1349,6 +1354,7 @@ export default defineSchema({
     parentRunId: v.optional(v.id('runs')),
     depth: v.optional(v.number()),
     threadId: v.optional(v.id('messages')),
+    threadQuotaId: v.optional(v.id('messages')), // the inherited quota when a hand-off reports elsewhere
     // The run a person (or a long-lived agent session) started the chain with: this run's own id
     // when it started one. Absent on runs from before chains were counted.
     chainRootId: v.optional(v.id('runs')),
@@ -1361,9 +1367,7 @@ export default defineSchema({
     // The CLI session it continues: a conversation's (lib/sessions.ts), with the folder it was made in, or an
     // interactive session that has ended (KOB-15), whose folder the runner reads from the CLI's own files.
     resume: v.optional(v.object({ sessionId: v.string(), cwd: v.optional(v.string()), live: v.optional(v.id('liveSessions')) })),
-    // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
-    // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
-    actedAt: v.optional(v.number()),
+    actedAt: v.optional(v.number()), // when the run's token first changed something in Atlas
     // How far the run reaches on its device, fixed when it is claimed (lib/runPolicy.ts runLevelOf).
     level: v.optional(runLevel),
     status: runStatus,
@@ -1374,7 +1378,10 @@ export default defineSchema({
     tokenHash: v.optional(v.string()), // sha-256 of the run's own token, handed to its process instead of the device key
     releaseHash: v.optional(v.string()), // sha-256 of the secret only the runner holds: its last report lets go of the run
     claimNonceHash: v.optional(v.string()), // sha-256 of the nonce the runner sent with its claim: the same nonce, sent again, gets the same win back (agentApi.ts run_claim)
-    unstarted: v.optional(v.boolean()), // claimed, and the runner has not reported on it yet; released to queued (or ended, if cancelled) once STALE_RUN_MS passes with none (agentApi.ts releaseUnstarted)
+    unstarted: v.optional(v.boolean()), // the claim nonce can still recover a lost answer
+    // A missing value is a legacy claim whose process may have started. Only pending claims can be swept.
+    launchState: v.optional(v.union(v.literal('pending'), v.literal('authorized'))),
+    retained: v.optional(v.boolean()), // the runner could not verify cleanup; only the owner can release it
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
     heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
     foreignHold: v.optional(v.boolean()), // stored at claim: indexes every new foreign hold, even if its quota starter owns the target
@@ -1408,6 +1415,9 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
+    .index('by_threadQuotaId', ['threadQuotaId'])
+    .index('by_threadId_and_agentId_and_status', ['threadId', 'agentId', 'status'])
+    .index('by_channelId_and_agentId_and_status_and_threadId', ['channelId', 'agentId', 'status', 'threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
     // The runs of one channel and of one project, for deleting them (lib/purge.ts).
@@ -1591,6 +1601,7 @@ export default defineSchema({
     returnedAt: v.optional(v.number()),
   })
     .index('by_recipientId_and_doneAt', ['recipientId', 'doneAt'])
+    .index('by_recipientId_and_sessionId_and_doneAt', ['recipientId', 'sessionId', 'doneAt'])
     // One index for each thing an item points at, so deleting it finds the items about it (lib/purge.ts).
     .index('by_messageId', ['messageId'])
     .index('by_issueId', ['issueId'])
@@ -1706,9 +1717,12 @@ export default defineSchema({
     rows: v.number(),
     files: v.number(),
     bytes: v.number(),
+    // An active row's verified page scope, captured before its archive step.
+    rowPlace: v.optional(v.object({ docId: v.id('docs'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), restrictedTo: v.optional(v.array(v.id('members'))) })),
     // The job removing the next batch, while one is due.
     next: v.optional(v.id('_scheduled_functions')),
     retryAt: v.optional(v.number()), supersededBy: v.optional(v.id('deletions')),
   }).index('by_workspaceId', ['workspaceId']).index('by_rootId_and_finishedAt', ['rootId', 'finishedAt'])
-    .index('by_finishedAt_and_retryAt', ['finishedAt', 'retryAt']),
+    .index('by_finishedAt_and_retryAt', ['finishedAt', 'retryAt'])
+    .index('by_kind_and_rootId', ['kind', 'rootId']),
 });

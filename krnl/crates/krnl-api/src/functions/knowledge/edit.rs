@@ -145,15 +145,22 @@ fn update_metadata_inner(
         }
         patch.insert("sourceUrl".into(), url.as_ref().map(|u| json!(u)).unwrap_or(Value::Null));
     }
-    let successor_id: Option<String> = match &a.superseded_by {
+    let mut successor_id: Option<String> = match &a.superseded_by {
         None => doc.get("supersededBy").and_then(Value::as_str).map(str::to_owned),
         Some(s) => s.clone(),
     }
     .filter(|s| !s.is_empty());
+    let validate_successor = a.superseded_by.is_some() || a.status == Some(Status::Superseded);
+    let successor = match successor_id.as_deref().filter(|_| validate_successor) {
+        Some(id) => super::visible_successor(w, &access(ctx, w, me), me, id)?,
+        None => None,
+    };
+    if a.superseded_by.is_none() && a.status == Some(Status::Superseded) && successor.is_none() {
+        successor_id = None;
+    }
     if let Some(successor_id) = &successor_id {
-        if a.superseded_by.is_some() || a.status == Some(Status::Superseded) {
+        if validate_successor {
             let ac = access(ctx, w, me);
-            let successor = visible(w, &ac, me, successor_id)?;
             let successor = match successor {
                 Some(s) if successor_id != str_of(&doc, "_id") && !truthy(s.get("archived")) => s,
                 _ => return Err(bad("Invalid successor document")),

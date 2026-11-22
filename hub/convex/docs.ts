@@ -12,6 +12,7 @@ import { takeVisible } from './lib/scan';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
 import { withoutDerivedLinkProps } from './lib/document';
+import { projectDocSuccessor } from './knowledge';
 
 // Storage may omit derived Markdown; the public revision API still guarantees it.
 const revisionSnapshot = v.object({ ...schema.doc('docRevisions').fields, markdown: v.string() });
@@ -137,7 +138,7 @@ export const get = query({
     if (!atLeast(p.docs, 'view')) return null;
     // Linked database names are per reader and never stored, but a page written before that may hold them.
     const stored = doc.blocks ? { ...doc, blocks: withoutDerivedLinkProps(doc.blocks as unknown[]) } : doc;
-    return { doc: stored, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
+    return { doc: await projectDocSuccessor(ctx, me, stored, ac), canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
   },
 });
 
@@ -319,6 +320,9 @@ export async function updateDoc(
   }
   // Presentation only: no revision, and review status stands.
   if (font !== undefined) patch.font = font === 'default' ? undefined : font;
+  if ((patch.title !== undefined && patch.title !== doc.title) || (icon !== undefined && patch.icon !== doc.icon)) {
+    patch.metadataVersion = (doc.metadataVersion ?? 0) + 1;
+  }
   await ctx.db.patch('docs', docId, patch);
 }
 
@@ -393,3 +397,12 @@ export const restore = action({
     });
   },
 });
+
+/** Keep the restore guard in step when a database or template renames its page. */
+export async function patchDocTitle(
+  ctx: MutationCtx, id: Id<'docs'>, patch: Partial<Pick<Doc<'docs'>, 'title' | 'archived'>>,
+) {
+  const doc = patch.title === undefined ? null : await ctx.db.get('docs', id);
+  const metadataVersion = doc && doc.title !== patch.title ? (doc.metadataVersion ?? 0) + 1 : undefined;
+  await ctx.db.patch('docs', id, { ...patch, ...(metadataVersion === undefined ? {} : { metadataVersion }) });
+}
