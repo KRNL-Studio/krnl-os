@@ -254,11 +254,11 @@ def exactly_one_start(run):
     run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
               mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),
-              mode=MODE, source="krnl-api/src/sync_host/release_feeds.rs")
+              mode=MODE, source="krnl-api/src/sync_host/release_feeds.rs", owner="m-fixe")
     run.check("accepted external release send with a lost reply", lambda: lost_external_send(run),
-              mode=MODE, source="krnl-api/src/functions/release_feeds.rs")
+              mode=MODE, source="krnl-api/src/functions/release_feeds.rs", owner="m-fixe")
     run.check("simultaneous unlink preserves the other linked product", lambda: concurrent_product_unlink(run),
-              mode=MODE, source="krnl-api/src/functions/what_changed/links.rs")
+              mode=MODE, source="krnl-api/src/functions/what_changed/links.rs", owner="m-fixe")
     run.check("duplicate GitHub imports and lost HTTP reply", lambda: github_import_race(run),
               mode=MODE, source="krnl-api/src/sync_host/github_import.rs")
 

@@ -317,22 +317,26 @@ class Run:
             harness.profile_state = ProfileState(self.args.profile_probe, {}) if self.args.profile_probe else None
             yield harness
 
-    def record(self, name, state, detail=None, *, mode="production controls", source=None):
+    def record(self, name, state, detail=None, *, mode="production controls", source=None, owner=None):
         result = {"check": name, "status": state, "mode": mode}
         if detail:
             detail = " ".join(detail.splitlines())
             result["detail"] = detail
         if source:
             result["source"] = source
+        if owner:
+            result["owner"] = owner
         result["logs"] = [str(path) for path in sorted(self.root.glob("krnl-sync-harness-*/*/serve-*.stderr.log"))]
         self.checks.append(result)
         if source and state == "fail" and self.args.findings:
             with self.args.findings.open("a", encoding="utf-8") as output:
                 build = getattr(self.args, "build_head", None)
                 prefix = f"{build[:8]} | " if build else ""
-                output.write(f"{prefix}{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
+                assigned = f" | owner {owner}" if owner else ""
+                output.write(f"{prefix}{self.name}/{name} | {detail}{assigned} | suspect {source} "
+                             f"| logs {', '.join(result['logs'])}\n")
 
-    def check(self, name, operation, *, mode="production controls", source=None):
+    def check(self, name, operation, *, mode="production controls", source=None, owner=None):
         first = len(self.authority_refusals)
         result, detail = "pass", None
         try:
@@ -352,7 +356,7 @@ class Run:
             if result == "pass":
                 result = "fail"
             source = "krnl-sync/src/net/framing.rs"
-        self.record(name, result, detail, mode=mode, source=source)
+        self.record(name, result, detail, mode=mode, source=source, owner=owner)
 
     @staticmethod
     def describe(error):
