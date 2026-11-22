@@ -174,7 +174,13 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     // A misspelt field is refused before anything is done, never ignored (KOB-69).
     if let Some(tool) = tool_of(action) {
         if d.args.is_object() {
-            let unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
+            let mut unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
+            if action == "issue_update"
+                && unknown == ["revision"]
+                && crate::sync_host::accept_shared_queue_revision(app, d.args)
+            {
+                unknown.clear();
+            }
             if !unknown.is_empty() {
                 return Ok(refused("bad_request", krnl_mcp::unknown_arguments_error(tool, &unknown), 400));
             }
@@ -349,7 +355,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
 
 /// Dispatch on a blocking thread.
 async fn dispatch_off(app: Arc<App>, d: Owned) -> Reply {
-    if let Some(reply) = crate::sync_host::forward_runner(&app, d.as_dispatch()).await {
+    if let Some(reply) = crate::sync_host::forward_agent(&app, d.as_dispatch()).await {
         return reply;
     }
     tokio::task::spawn_blocking(move || dispatch(&app, &d.as_dispatch())).await.unwrap_or_else(|e| {

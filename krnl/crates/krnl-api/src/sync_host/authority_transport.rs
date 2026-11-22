@@ -40,7 +40,7 @@ pub(super) struct Request {
 pub(super) enum Command {
     Repository { operation: AuthorityCommand },
     Import { args: Value },
-    Runner { runner: super::runner_forward::Runner },
+    Agent { call: super::runner_forward::AgentCall },
     Release { args: Value, all: bool },
     Move { args: Value, plan: super::knowledge_moves::MovePlan },
     Queue { args: Value, intent: crate::functions::QueueIntent },
@@ -114,7 +114,7 @@ impl SyncHost {
         let result = match request.command {
             Command::Repository { operation } => self.authority_rpc(peer, request.id, request.epoch, operation),
             Command::Import { args } => self.import_at_authority(peer, request.epoch, args),
-            Command::Runner { runner } => self.run_on_authority(peer, request.epoch, runner),
+            Command::Agent { call } => self.agent_on_authority(peer, request.epoch, call),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
             Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
