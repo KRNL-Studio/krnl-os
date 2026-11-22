@@ -71,7 +71,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Domain, Hash32, KemPub, Sig, SignPub, SignSecret};
@@ -83,6 +83,8 @@ use crate::user::{UserId, UserKeys};
 pub const FORMAT: u16 = 1;
 /// Signed native controls use a required format so a v1 reader blocks instead of ignoring them.
 pub const CONTROL_FORMAT: u16 = 2;
+/// A permission change publishes all of its scope changes in one signed record.
+const ACCESS_FORMAT: u16 = 4;
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
 /// few even in a large team. Someone who signs more entries at once than this leaves more heads,
@@ -273,14 +275,73 @@ pub struct ScopeCut {
     pub head: Hash32,
 }
 
+/// Uncombined app grants, preserving project grants masked by wider access.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct MemberGrants {
+    /// None preserves the implicit workspace rights from old admissions.
+    pub workspace: Option<GrantLevels>,
+    pub projects: BTreeMap<String, GrantLevels>,
+    /// Restricted folders the person could reach before an admin promotion.
+    pub folders: Option<BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct GrantLevels {
+    pub chat: Option<ScopeRight>,
+    pub issues: Option<ScopeRight>,
+    pub docs: Option<ScopeRight>,
+    pub boards: Option<ScopeRight>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PolicyUpdate {
+    pub policy: ScopePolicy,
+    pub cuts: Vec<ScopeCut>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Control {
     Bootstrap(Bootstrap),
-    BindPrincipal { user: UserId, user_row: String },
-    SetPolicy { policy: ScopePolicy, cuts: Vec<ScopeCut> },
+    BindPrincipal {
+        user: UserId,
+        user_row: String,
+    },
+    SetPolicy {
+        policy: ScopePolicy,
+        cuts: Vec<ScopeCut>,
+    },
     AdvanceAuthority(AuthorityEpoch),
     ResolveStream(ScopeCut),
     PinBaselineBatch(Hash32),
+    SetMemberAccess {
+        user: UserId,
+        role: Option<Role>,
+        grants: MemberGrants,
+        policies: Vec<PolicyUpdate>,
+        operation: Option<Hash32>,
+    },
+    RetireAgent {
+        member: String,
+    },
+}
+
+impl Control {
+    pub fn policies(&self) -> impl Iterator<Item = &ScopePolicy> {
+        let (one, many) = match self {
+            Self::SetPolicy { policy, .. } => (Some(policy), &[][..]),
+            Self::SetMemberAccess { policies, .. } => (None, policies.as_slice()),
+            _ => (None, &[][..]),
+        };
+        one.into_iter().chain(many.iter().map(|update| &update.policy))
+    }
+
+    fn format(&self) -> u16 {
+        if matches!(self, Self::SetMemberAccess { .. } | Self::RetireAgent { .. }) {
+            ACCESS_FORMAT
+        } else {
+            CONTROL_FORMAT
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -297,6 +358,9 @@ pub struct Controls {
     pub authority: Option<AuthorityEpoch>,
     pub bindings: BTreeMap<UserId, String>,
     pub policies: BTreeMap<PolicyAddress, ScopePolicy>,
+    pub member_grants: BTreeMap<UserId, (Hash32, MemberGrants)>,
+    pub access_operations: BTreeSet<Hash32>,
+    pub retired_agents: BTreeMap<String, Hash32>,
     grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
     edit_admissions: BTreeMap<(PolicyAddress, u64), BTreeMap<UserId, Hash32>>,
     pub cuts: BTreeMap<CutStream, ScopeCut>,
@@ -330,29 +394,28 @@ impl Controls {
                 ensure!(!self.bindings.values().any(|row| row == user_row), "app user row already bound");
             }
             Control::SetPolicy { policy, cuts } => {
-                policy.address.validate()?;
-                ensure!(policy.grants.keys().all(|user| self.bindings.contains_key(user)), "unbound policy principal");
-                if let Some(previous) = self.policies.get(&policy.address) {
-                    let reduced = previous.grants.iter().any(|(user, right)| policy.grants.get(user) < Some(right));
-                    ensure!(
-                        (!reduced && policy.epoch == previous.epoch)
-                            || previous.epoch.checked_add(1) == Some(policy.epoch),
-                        "invalid scope epoch transition"
-                    );
-                    let mut streams = BTreeSet::new();
-                    for cut in cuts {
-                        ensure!(
-                            cut.stream.address == policy.address
-                                && cut.stream.epoch <= previous.epoch
-                                && policy.epoch != previous.epoch,
-                            "policy cut must name a retiring scope epoch"
-                        );
-                        ensure!(streams.insert(&cut.stream), "duplicate stream cut");
-                        self.check_cut(cut)?;
-                    }
-                } else {
-                    ensure!(policy.epoch == 1 && cuts.is_empty(), "first scope policy must start at epoch one");
+                self.validate_policy(policy, cuts)?;
+            }
+            Control::SetMemberAccess { user, grants, policies, operation, .. } => {
+                ensure!(self.bindings.contains_key(user), "unbound app grant principal");
+                if let Some(operation) = operation {
+                    ensure!(!self.access_operations.contains(operation), "access operation already applied");
                 }
+                for project in grants.projects.keys() {
+                    check_app_id(project, 10012)?;
+                }
+                for folder in grants.folders.iter().flatten() {
+                    check_app_id(folder, 10100)?;
+                }
+                let mut addresses = BTreeSet::new();
+                for PolicyUpdate { policy, cuts } in policies {
+                    ensure!(addresses.insert(&policy.address), "duplicate scope policy");
+                    self.validate_policy(policy, cuts)?;
+                }
+            }
+            Control::RetireAgent { member } => {
+                check_app_id(member, 10009)?;
+                ensure!(!self.retired_agents.contains_key(member), "agent already retired");
             }
             Control::AdvanceAuthority(next) => {
                 let previous = self.authority.expect("checked above");
@@ -368,6 +431,32 @@ impl Controls {
                     "invalid baseline batch pin"
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn validate_policy(&self, policy: &ScopePolicy, cuts: &[ScopeCut]) -> Result<()> {
+        policy.address.validate()?;
+        ensure!(policy.grants.keys().all(|user| self.bindings.contains_key(user)), "unbound policy principal");
+        if let Some(previous) = self.policies.get(&policy.address) {
+            let reduced = previous.grants.iter().any(|(user, right)| policy.grants.get(user) < Some(right));
+            ensure!(
+                (!reduced && policy.epoch == previous.epoch) || previous.epoch.checked_add(1) == Some(policy.epoch),
+                "invalid scope epoch transition"
+            );
+            let mut streams = BTreeSet::new();
+            for cut in cuts {
+                ensure!(
+                    cut.stream.address == policy.address
+                        && cut.stream.epoch <= previous.epoch
+                        && policy.epoch != previous.epoch,
+                    "policy cut must name a retiring scope epoch"
+                );
+                ensure!(streams.insert(&cut.stream), "duplicate stream cut");
+                self.check_cut(cut)?;
+            }
+        } else {
+            ensure!(policy.epoch == 1 && cuts.is_empty(), "first scope policy must start at epoch one");
         }
         Ok(())
     }
@@ -442,14 +531,18 @@ impl Controls {
                 self.bindings.insert(*user, user_row.clone());
             }
             Control::SetPolicy { policy, cuts } => {
-                self.policies.insert(policy.address.clone(), policy.clone());
-                self.edit_admissions.entry((policy.address.clone(), policy.epoch)).or_default().extend(
-                    admissions.iter().filter_map(|(user, admission)| {
-                        (policy.grants[user] == ScopeRight::Edit).then_some((*user, *admission))
-                    }),
-                );
-                self.grant_admissions.insert(policy.address.clone(), admissions);
-                self.cuts.extend(cuts.iter().map(|cut| (cut.stream.clone(), cut.clone())));
+                self.apply_policy(policy, cuts, admissions);
+            }
+            Control::SetMemberAccess { user, grants, policies, operation, .. } => {
+                self.access_operations.extend(*operation);
+                self.member_grants.insert(*user, (admissions[user], grants.clone()));
+                for PolicyUpdate { policy, cuts } in policies {
+                    let scope_admissions = policy.grants.keys().map(|user| (*user, admissions[user])).collect();
+                    self.apply_policy(policy, cuts, scope_admissions);
+                }
+            }
+            Control::RetireAgent { member } => {
+                self.retired_agents.insert(member.clone(), hash);
             }
             Control::AdvanceAuthority(next) => self.authority = Some(*next),
             Control::PinBaselineBatch(batch) => {
@@ -459,6 +552,17 @@ impl Controls {
                 self.cuts.insert(cut.stream.clone(), cut.clone());
             }
         }
+    }
+
+    fn apply_policy(&mut self, policy: &ScopePolicy, cuts: &[ScopeCut], admissions: BTreeMap<UserId, Hash32>) {
+        self.policies.insert(policy.address.clone(), policy.clone());
+        self.edit_admissions.entry((policy.address.clone(), policy.epoch)).or_default().extend(
+            admissions.iter().filter_map(|(user, admission)| {
+                (policy.grants[user] == ScopeRight::Edit).then_some((*user, *admission))
+            }),
+        );
+        self.grant_admissions.insert(policy.address.clone(), admissions);
+        self.cuts.extend(cuts.iter().map(|cut| (cut.stream.clone(), cut.clone())));
     }
 }
 
@@ -697,7 +801,7 @@ impl SignedEntry {
     ) -> SignedEntry {
         Self::sign_wire(
             Wire {
-                format: CONTROL_FORMAT,
+                format: control.change.format(),
                 workspace: Some(workspace),
                 parents,
                 signer: key.signer(),
@@ -731,7 +835,7 @@ impl SignedEntry {
     fn verified(&self) -> Result<Wire> {
         let wire: Wire = postcard::from_bytes(&self.bytes)?;
         wire.signer.key().verify(Domain::LogEntry, &self.bytes, &self.sig)?;
-        if wire.format == CONTROL_FORMAT {
+        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT) {
             ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
         }
         Ok(wire)
@@ -746,10 +850,17 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT => {
+            CONTROL_FORMAT | ACCESS_FORMAT => {
                 let control: ControlRecord = postcard::from_bytes(&wire.body)?;
+                ensure!(control.change.format() == wire.format, "control is in the wrong format");
                 ensure!(postcard::to_stdvec(&control)? == wire.body, "noncanonical control body");
-                (Body::Merge, Some(control))
+                let body = match &control.change {
+                    Control::SetMemberAccess { user, role: Some(role), .. } => {
+                        Body::SetRole { user: *user, role: *role }
+                    }
+                    _ => Body::Merge,
+                };
+                (body, Some(control))
             }
             0..=FORMAT => (postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false }), None),
             _ => (Body::Unknown { must_update: true }, None),
@@ -1090,9 +1201,50 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
     {
         return Err(anyhow!("the first entry is malformed"));
     }
-    let mut graph = Graph::new(workspace, opened);
-    let (last, voided) = settle_membership(&mut graph);
-    Ok(last.into_state(&graph, voided))
+    let replay = |opened: &BTreeMap<Hash32, Entry>| {
+        let mut graph = Graph::new(workspace, opened);
+        let (last, voided) = settle_membership(&mut graph);
+        last.into_state(&graph, voided)
+    };
+    let mut state = replay(opened);
+    if !opened.values().any(is_access_role) {
+        return Ok(state);
+    }
+    // A role from a combined record must never take effect by itself. Membership replay
+    // may provisionally use it to resolve authority at a descendant; remove effects of
+    // refused combined records and replay so those descendants cannot rely on them.
+    let mut filtered = None;
+    let mut refused = BTreeMap::new();
+    let mut forks = BTreeSet::new();
+    loop {
+        forks.extend(state.controls.fork.iter().copied());
+        let rejected: Vec<_> = state
+            .refused
+            .iter()
+            .filter(|(hash, _)| !refused.contains_key(hash) && opened.get(hash).is_some_and(is_access_role))
+            .cloned()
+            .collect();
+        if rejected.is_empty() {
+            state.refused.extend(refused);
+            state.controls.fork = forks.into_iter().collect();
+            return Ok(state);
+        }
+        let filtered = filtered.get_or_insert_with(|| opened.clone());
+        for (hash, reason) in rejected {
+            let entry = filtered.get_mut(&hash).expect("rejected combined entry is known");
+            entry.body = Body::Merge;
+            entry.control = None;
+            refused.insert(hash, reason);
+        }
+        state = replay(filtered);
+    }
+}
+
+fn is_access_role(entry: &Entry) -> bool {
+    matches!(
+        entry.control.as_ref().map(|control| &control.change),
+        Some(Control::SetMemberAccess { role: Some(_), .. })
+    )
 }
 
 fn settle_membership(graph: &mut Graph<'_>) -> (Run, BTreeMap<Hash32, String>) {
@@ -1902,22 +2054,42 @@ fn control_admissions(
             ensure!(state.member(user).is_some(), "binding does not follow a live admission");
         }
         Control::SetPolicy { policy, cuts } => {
-            for user in policy.grants.keys() {
-                let member =
-                    state.member(user).ok_or_else(|| anyhow!("policy grant does not follow a live admission"))?;
-                admissions.insert(*user, member.admitted_by);
+            admissions = policy_admissions(state, controls, policy, cuts)?;
+        }
+        Control::SetMemberAccess { user, policies, .. } => {
+            let member = state.member(user).context("app grant does not follow a live admission")?;
+            admissions.insert(*user, member.admitted_by);
+            for PolicyUpdate { policy, cuts } in policies {
+                admissions.extend(policy_admissions(state, controls, policy, cuts)?);
             }
-            for cut in cuts {
-                check_cut(cut)?;
-            }
-            controls.validate_policy_retirements(state, policy, cuts, &admissions)?;
         }
         Control::AdvanceAuthority(next) => {
             ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
         }
         Control::ResolveStream(cut) => check_cut(cut)?,
-        Control::PinBaselineBatch(_) => {}
+        Control::PinBaselineBatch(_) | Control::RetireAgent { .. } => {}
     }
+    Ok(admissions)
+}
+
+fn policy_admissions(
+    state: &State,
+    controls: &Controls,
+    policy: &ScopePolicy,
+    cuts: &[ScopeCut],
+) -> Result<BTreeMap<UserId, Hash32>> {
+    let admissions = policy
+        .grants
+        .keys()
+        .map(|user| {
+            let member = state.member(user).context("policy grant does not follow a live admission")?;
+            Ok((*user, member.admitted_by))
+        })
+        .collect::<Result<_>>()?;
+    for cut in cuts {
+        ensure!(state.devices.contains_key(&cut.stream.device), "cut does not follow the device's enrolment");
+    }
+    controls.validate_policy_retirements(state, policy, cuts, &admissions)?;
     Ok(admissions)
 }
 
