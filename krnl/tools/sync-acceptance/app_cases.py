@@ -1,8 +1,9 @@
 """Application acceptance cases driven through ordinary RPCs."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import http.client
+from io import StringIO
 import json
 import subprocess
 from urllib.parse import urlsplit
@@ -11,8 +12,8 @@ from faults import heal, partition
 from live import subscription
 from profile_state import caught_up
 from support import (
-    Blocked, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
-    provision, require, status, user_is, wait_issue,
+    Blocked, HOST, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
+    provision, provision_seam, require, status, user_is, wait_issue,
 )
 
 
@@ -159,8 +160,20 @@ def editors_and_imports(run):
                 require(shown["values"]["left"] == 3 and shown["values"]["right"] == 4,
                         f"{core.name} did not merge the two offline cells")
 
+    def authority_import_retry():
+        replica_import = HOST.get("replica_source_import")
+        if replica_import is None:
+            raise Blocked("H2 signed knowledge import forwarding has not landed")
+        with run.seam() as harness:
+            workspace, project = provision_seam(harness)
+            with redirect_stdout(StringIO()):
+                replica_import(harness, workspace, project)
+        return "one authority page served two replica attempts and one direct source retry"
+
     run.check("independent editor updates and local draft rebase", independent_edits)
     run.check("independent cells through ordinary row RPCs", cells)
+    run.check("knowledge source import authority and retry", authority_import_retry, mode="through the test seam",
+              source="krnl-api/src/sync_host/authority_transport.rs")
     run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
                "H3 create only admits supported native baselines and has no imported-profile baseline transfer")
     run.record("same-export move-in and restored attachment placeholders", "blocked",
