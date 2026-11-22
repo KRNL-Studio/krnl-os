@@ -20,8 +20,8 @@ from support import (
 
 
 @contextmanager
-def paired_workspace(run):
-    with run.native() as harness:
+def paired_workspace(run, **native_options):
+    with run.native(**native_options) as harness:
         a, b = harness.a, harness.b
         owner, workspace, project, person, _ = provision(harness)
         attach_pair(harness, a, b, owner, person)

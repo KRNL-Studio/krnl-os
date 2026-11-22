@@ -47,6 +47,8 @@ cp krnl/target/debug/krnl-serve "$scratch/bin/krnl-serve"
 krnl/tools/sync-acceptance/build-profile-probe.sh "$PWD/krnl/target" "$scratch/profile-probe"
 (cd krnl && cargo +1.93.1 build -p krnl-api --bin krnl-serve --features test-identities --locked)
 cp krnl/target/debug/krnl-serve "$scratch/bin/krnl-serve-seam"
+python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
+  "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
@@ -59,7 +61,33 @@ The probe links the bundled SQLCipher and OpenSSL archives from that build. The 
 
 ## G5 and G6
 
-G5 needs two real, independently built cores, one on the Mac and one on the ROG. Run the native pairing and bidirectional edit sequence on both a verified direct path and a forced relay path. Record the chosen transport, both commits, accepted heads, replay after a peer restart and empty outboxes. The current `krnl-serve` entry point only selects default networking or `--sync-loopback`. It has no forced-relay flag or path evidence endpoint. The legacy example's `--relay-only` is transport smoke evidence, so G5 stays blocked on a hosted control and a verified physical run.
+G5 needs two real, independently built cores, one on the Mac and one on the ROG. Use fresh fixture profiles and the native lifecycle controls in [Sync controls](../../docs/sync-controls.md). Launch each host with ordinary networking and the framing log enabled. Set `relay_only=0` for the ordinary run and `relay_only=1` for the forced-relay run. Retain each host's stderr under the shared run label. Use separate profile and log folders for the two runs.
+
+```sh
+# In the fixture shell on each host, keep these values private and reuse them at restart.
+umask 077
+fixture_dir="$scratch/g5-${run_label:?set direct or forced-relay}"
+mkdir -p "$fixture_dir"
+key_hex=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+device_root_hex=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
+# Omit --sync-loopback. Set relay_only before launching.
+KRNL_SYNC_ROLLOUT=1 KRNL_SYNC_RELAY_ONLY="${relay_only:?set 0 or 1}" \
+  RUST_LOG=krnl_sync::net::framing=debug "$scratch/bin/krnl-serve" \
+  --db "$fixture_dir/krnl.db" --key-hex "$key_hex" --device-root-hex "$device_root_hex" \
+  > "$fixture_dir/launch.json" 2> "$fixture_dir/framing.log"
+```
+
+Opt in and restart both processes using their original fixture keys. Pair the two physical hosts, exchange their current address hints with the `peer` control, and create distinct markers on both devices. Verify each marker arrived on the other host, then restart one peer and repeat. Record the tested commit and host alongside matched accepted heads and empty outboxes. Keep only the framing log for path evidence. The app's launch file is private.
+
+Run the release check with the collected logs. A valid direct trace has a positive `committed` count on a direct pull. The forced-relay trace needs a positive count on a relay pull and zero direct pulls with commits. Supply a flag once per file if retaining separate host logs.
+
+```sh
+python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
+  --profile-probe "$scratch/profile-probe" --scratch "$scratch" \
+  --out "$scratch/path-evidence.json" --case release-evidence \
+  --direct-path-log "$scratch/physical-direct.log" --relay-path-log "$scratch/physical-forced-relay.log"
+```
 
 For the local leg of G6, run the production gate with the optional soak. Each cycle stops transport, commits while apart, restarts B while still paused, then heals and checks both checkpoints. Run it on a dedicated test host and retain the JSON and stderr logs. Cross-network soak evidence must additionally record real network interruptions through the direct and relay paths.
 
