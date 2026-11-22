@@ -230,8 +230,10 @@ def store_and_forward(run):
                 connect(c, peer, harness.timeout)
                 connect(peer, c, harness.timeout)
             user_is(c, owner, person, harness.timeout)
-            warmup = "C received the Issues key before A stopped"
-            wait_issue(c, issue(a, project, warmup), warmup, harness.timeout)
+            warmup = "B and C received the Issues key before A stopped"
+            warmup_id = issue(a, project, warmup)
+            for replica in (b, c):
+                wait_issue(replica, warmup_id, warmup, harness.timeout)
 
             # Establish C's recipient key while A is live, then hold C offline
             # across the marker write and A's shutdown.
