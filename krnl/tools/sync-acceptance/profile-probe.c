@@ -1,0 +1,86 @@
+/* Read only fixture diagnostics with the same SQLCipher build as krnl-serve. */
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *app_query =
+    "select coalesce((select max(seq) from sync_outbox_v2), 0), "
+    "(select count(*) from sync_dirty_v2), "
+    "(select count(*) from _scheduled_functions "
+    "where doc ->> '$.state.kind' = 'inProgress' or "
+    "(doc ->> '$.state.kind' = 'pending' and doc ->> '$.scheduledTime' <= "
+    "(julianday('now') - 2440587.5) * 86400000.0)), "
+    "(select count(*) from sync_receipts_v2)";
+
+/* Read counts from already admitted operations; do not return any values. */
+static const char *secrets_query =
+    "select count(case when o.tbl = 10131 then 1 end), "
+    "count(case when (o.tbl = 10131 and o.field in ('token', 'tokenHash')) "
+    "or (o.tbl = 10016 and o.field in ('tokenIdentifier', 'previousTokenIdentifier')) "
+    "or (o.tbl = 10360 and o.field in ('credential', 'tokenId')) then 1 end), "
+    "(select count(*) from databaseFormPublications) "
+    "from sync_batch_ops_v2 b join sync_journal_v2 j on b.op_id = j.op_id "
+    "join ops o on o.seq = j.seq";
+
+static const char *message_query =
+    "select count(distinct j.op_id) from sync_batch_ops_v2 b "
+    "join sync_journal_v2 j on b.op_id = j.op_id join ops o on j.seq = o.seq "
+    "where o.tbl = 10010 and o.id = ?1 and o.field = 'body'";
+
+static const char *sync_query =
+    "select 0, position, 0, '', '' from v2_outbound_cursor "
+    "union all select 1, bytes, 0, '', '' from v2_stage_total "
+    "union all select 2, seq, coalesce(fork, 0), hex(route), hex(hash) "
+    "from v2_streams where seq > 0 or fork is not null "
+    "order by 1, 4";
+
+int main(int argc, char **argv) {
+    char key[65] = {0};
+    char pragma[100];
+    sqlite3 *db = NULL;
+    sqlite3_stmt *statement = NULL;
+    int result = SQLITE_ERROR;
+    const char *query;
+
+    int message = argc == 4 && !strcmp(argv[1], "message");
+    if (!message && (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets")))) {
+        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key or profile-probe message PATH ID < hex-key\n", stderr);
+        return 2;
+    }
+    if (fread(key, 1, 64, stdin) != 64 || strspn(key, "0123456789abcdef") != 64) {
+        fputs("missing or malformed fixture key\n", stderr);
+        return 2;
+    }
+    query = sync_query;
+    if (!strcmp(argv[1], "app")) query = app_query;
+    if (!strcmp(argv[1], "secrets")) query = secrets_query;
+    if (message) query = message_query;
+    snprintf(pragma, sizeof(pragma), "pragma key = \"x'%s'\"", key);
+    result = sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL);
+    if (result != SQLITE_OK) goto done;
+    sqlite3_busy_timeout(db, 500);
+    result = sqlite3_exec(db, pragma, NULL, NULL, NULL);
+    if (result != SQLITE_OK) goto done;
+    result = sqlite3_prepare_v2(db, query, -1, &statement, NULL);
+    if (result != SQLITE_OK) goto done;
+    if (message) {
+        result = sqlite3_bind_text(statement, 1, argv[3], -1, SQLITE_STATIC);
+        if (result != SQLITE_OK) goto done;
+    }
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        const char *separator = "";
+        for (int column = 0; column < sqlite3_column_count(statement); column++) {
+            printf("%s%s", separator, sqlite3_column_text(statement, column));
+            separator = "\t";
+        }
+        putchar('\n');
+    }
+done:
+    sqlite3_finalize(statement);
+    sqlite3_close(db);
+    if (result != SQLITE_DONE) {
+        fprintf(stderr, "profile probe failed with SQLite code %d\n", result);
+        return 1;
+    }
+    return 0;
+}

@@ -245,9 +245,9 @@ pub(crate) fn check_outbox(state: &State, local: DeviceId, groups: &BTreeMap<V2S
     let author = V2Author::at(state, local, bootstrap)?;
     let mut total = 0;
     for (scope, mutations) in groups {
-        for mutation in mutations {
-            author.validate_mutation(scope, mutation)?;
-        }
+        // Captured imports are still local here. Sealing signs the exact envelope pin
+        // before exposing it to another replica.
+        author.validate_batch(scope, mutations, author.authority.is_some_and(|authority| authority.device == local))?;
         let wire = V2_HEADER_BYTES + serde_json::to_vec(mutations)?.len() + GCM_TAG_BYTES;
         if wire > V2_BATCH_BYTES {
             return Err(AppError::app("bad_request", "shared write exceeds the sync batch size limit").into());
@@ -260,6 +260,8 @@ pub(crate) fn check_outbox(state: &State, local: DeviceId, groups: &BTreeMap<V2S
     }
     Ok(())
 }
+pub(crate) const SEED_PAYLOAD_BUDGET: usize = V2_BATCH_BYTES - V2_HEADER_BYTES - GCM_TAG_BYTES;
+
 const GCM_TAG_BYTES: usize = 16;
 
 /// Scoped key material. Including the full scope in the ID prevents a valid key from being
@@ -315,6 +317,10 @@ pub struct V2Batch {
 }
 
 impl V2Batch {
+    pub fn hash(&self) -> Hash32 {
+        Hash32::of(&signed_v2_bytes(&self.header, &self.ciphertext))
+    }
+
     pub fn seal(
         mut header: V2BatchHeader,
         mutations: &[RowMutation],
@@ -384,7 +390,12 @@ impl V2Batch {
             return Err(V2Refusal::Rejected("author had no edit grant at the signed frontier".into()));
         }
         let author = V2Author::at(&past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
-        Ok(AuthenticatedV2Batch { batch: self, header, link, author })
+        let pinned_baseline = current
+            .controls
+            .baseline_batches
+            .get(&link.hash)
+            .is_some_and(|pin| Some(*pin) == author.authority && pin.device == header.author);
+        Ok(AuthenticatedV2Batch { batch: self, header, link, author, pinned_baseline })
     }
 }
 
@@ -418,6 +429,7 @@ pub struct AuthenticatedV2Batch<'a> {
     header: V2BatchHeader,
     link: V2Link,
     author: V2Author,
+    pinned_baseline: bool,
 }
 
 pub struct OpenedV2Batch {
@@ -484,12 +496,7 @@ impl AuthenticatedV2Batch<'_> {
         let aad = &self.batch.header;
         let payload = open_once(&batch_key_v2(&key, aad), aad, &self.batch.ciphertext).map_err(V2Refusal::rejected)?;
         let mutations: Vec<RowMutation> = serde_json::from_slice(&payload).map_err(V2Refusal::rejected)?;
-        if mutations.is_empty() {
-            return Err(V2Refusal::Rejected("empty v2 batch".into()));
-        }
-        for mutation in &mutations {
-            self.author.validate_mutation(&stream.scope, mutation).map_err(V2Refusal::rejected)?;
-        }
+        self.author.validate_batch(&stream.scope, &mutations, self.pinned_baseline).map_err(V2Refusal::rejected)?;
         Ok(OpenedV2Batch {
             provenance: BatchProvenance {
                 scope: stream.scope,
@@ -503,33 +510,177 @@ impl AuthenticatedV2Batch<'_> {
     }
 }
 
+/// Keep the target ID inside a separately encrypted operation value. A reader of the
+/// enclosing batch sees a placeholder unless it can also open the target scope.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedReference {
+    target: V2Scope,
+    key: KeyId,
+    salt: [u8; 32],
+    encrypted: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ReferencePlan {
+    pub row: krnl_core::sync_types::TypedRowId,
+    pub field: String,
+    pub target: V2Scope,
+}
+
+pub(crate) type ResolvedReferences = BTreeMap<(krnl_core::sync_types::TypedRowId, String), V2Scope>;
+
+fn reference_context(
+    source: &V2Scope,
+    row: &krnl_core::sync_types::TypedRowId,
+    transaction: krnl_core::sync_types::TransactionId,
+    field: &Field,
+    clock: krnl_core::Hlc,
+    reference: &ProtectedReference,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        source,
+        row,
+        transaction,
+        field,
+        clock.encode(),
+        &reference.target,
+        reference.key,
+        reference.salt,
+    ))?)
+}
+
+const REF_LABEL: &str = "krnl protected sync reference v2";
+
+pub(crate) fn protect_references(
+    source: &V2Scope,
+    mutations: &mut [RowMutation],
+    plan: &[ReferencePlan],
+    mut key_for: impl FnMut(&V2Scope) -> Result<V2BatchKey>,
+) -> Result<()> {
+    for mutation in mutations {
+        for item in plan.iter().filter(|item| item.row == mutation.row) {
+            let op = mutation
+                .operations
+                .iter_mut()
+                .find(|op| {
+                    matches!(&op.change,
+                        Change::Set { field: Field::Column(field), .. } if field == &item.field
+                    )
+                })
+                .context("protected reference has no captured operation")?;
+            let Change::Set { field, value } = &mut op.change else { unreachable!() };
+            let key = key_for(&item.target)?;
+            let mut reference = ProtectedReference {
+                target: item.target.clone(),
+                key: key.id(),
+                salt: *krnl_identity::crypto::random32(),
+                encrypted: Vec::new(),
+            };
+            let aad = reference_context(source, &mutation.row, mutation.transaction, field, op.hlc, &reference)?;
+            let subkey = derive_for(key.secret_bytes(), &Hash32::of(&aad).0, REF_LABEL);
+            reference.encrypted = seal_once(&subkey, &aad, &Zeroizing::new(serde_json::to_vec(value)?))?;
+            *value = serde_json::to_value(reference)?;
+        }
+    }
+    Ok(())
+}
+
+impl OpenedV2Batch {
+    pub(crate) fn resolve_references(
+        &mut self,
+        mut can_read: impl FnMut(&V2Scope) -> bool,
+        mut key_for: impl FnMut(&V2Scope, KeyId) -> Result<Option<V2BatchKey>>,
+    ) -> std::result::Result<ResolvedReferences, V2Refusal> {
+        let mut resolved = BTreeMap::new();
+        for mutation in &mut self.mutations {
+            let relations = krnl_core::parents::sync_relations(mutation.row.table());
+            for op in &mut mutation.operations {
+                let Change::Set { field, value } = &mut op.change else { continue };
+                let Field::Column(name) = field else { continue };
+                let name = name.clone();
+                let Some(relation) = relations.iter().find(|relation| relation.field == name) else { continue };
+                if !value.is_object() {
+                    continue;
+                }
+                let reference: ProtectedReference =
+                    serde_json::from_value(value.clone()).map_err(V2Refusal::rejected)?;
+                if reference.target.workspace != self.header.scope.workspace || reference.target == self.header.scope {
+                    return Err(V2Refusal::Rejected("invalid protected reference scope".into()));
+                }
+                if !can_read(&reference.target) {
+                    if relation.dependency == krnl_core::parents::SyncDependency::Required {
+                        return Err(V2Refusal::WaitingKey);
+                    }
+                    op.change = Change::Clear { field: field.clone() };
+                    continue;
+                }
+                let key = key_for(&reference.target, reference.key)
+                    .map_err(V2Refusal::rejected)?
+                    .ok_or(V2Refusal::WaitingKey)?;
+                if key.scope() != &reference.target || key.id() != reference.key {
+                    return Err(V2Refusal::Rejected("reference and target key disagree".into()));
+                }
+                let aad = reference_context(
+                    &self.header.scope,
+                    &mutation.row,
+                    mutation.transaction,
+                    field,
+                    op.hlc,
+                    &reference,
+                )
+                .map_err(V2Refusal::rejected)?;
+                let subkey = derive_for(key.secret_bytes(), &Hash32::of(&aad).0, REF_LABEL);
+                let plaintext = open_once(&subkey, &aad, &reference.encrypted).map_err(V2Refusal::rejected)?;
+                let id: String = serde_json::from_slice(&plaintext).map_err(V2Refusal::rejected)?;
+                krnl_core::sync_types::TypedRowId::new(relation.table, id.clone()).map_err(V2Refusal::rejected)?;
+                resolved.insert((mutation.row.clone(), name), reference.target);
+                *value = serde_json::Value::String(id);
+            }
+        }
+        Ok(resolved)
+    }
+}
+
 struct V2Author {
     device: DeviceId,
     clock: u64,
-    is_authority: bool,
+    authority: Option<krnl_identity::AuthorityEpoch>,
+    role: krnl_identity::Role,
     principal: String,
     bootstrap: Bootstrap,
 }
 
 impl V2Author {
     fn at(state: &State, device: DeviceId, bootstrap: &Bootstrap) -> Result<Self> {
-        let (card, _) = state.live_device(&device).context("batch author is not enrolled")?;
+        let (card, member) = state.live_device(&device).context("batch author is not enrolled")?;
         let (_, principal) = state.shared_principal(&device).context("batch author is not bound")?;
         Ok(Self {
             device,
             clock: card.card.clock,
-            is_authority: state.controls.authority.is_some_and(|authority| authority.device == device),
+            authority: state.controls.authority,
+            role: member.role,
             principal: principal.into(),
             bootstrap: bootstrap.clone(),
         })
     }
 
-    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation) -> Result<()> {
+    fn validate_batch(&self, scope: &V2Scope, mutations: &[RowMutation], pinned_baseline: bool) -> Result<()> {
+        ensure!(!mutations.is_empty(), "empty v2 batch");
+        let mut rows = BTreeSet::new();
+        for mutation in mutations {
+            ensure!(rows.insert(&mutation.row), "v2 batch repeats a typed row ID");
+            self.validate_mutation(scope, mutation, pinned_baseline)?;
+        }
+        Ok(())
+    }
+
+    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation, pinned_baseline: bool) -> Result<()> {
         let table = mutation.row.table();
         let routing = v2_table(table).context("device-local table in a v2 batch")?;
         if table == Table::Users && mutation.row.id() != self.principal {
             ensure!(
-                self.is_authority
+                self.authority.is_some_and(|authority| authority.device == self.device)
                     && (mutation.placement.before.is_none()
                         || mutation.operations.iter().all(|op| op.kind == WriteKind::Baseline)),
                 "an author cannot publish another principal's app user data"
@@ -560,7 +711,7 @@ impl V2Author {
                     "invalid v2 user clock"
                 ),
                 WriteKind::Baseline => {
-                    ensure!(op.hlc == Operation::BASELINE_CLOCK && self.is_authority, "unauthorized baseline");
+                    ensure!(op.hlc == Operation::BASELINE_CLOCK && pinned_baseline, "baseline batch has no signed pin");
                     let matches_pin = match &mutation.origin {
                         RowOrigin::Imported(origin) => self.bootstrap.origin.as_ref().is_some_and(|pin| {
                             pin.archive_sha256 == origin.archive_sha256 && pin.importer_plan == origin.importer_plan
@@ -576,6 +727,9 @@ impl V2Author {
                 Change::Clear { field } => (field, None),
                 Change::Delete => {
                     ensure!(mutation.operations.len() == 1, "a deletion must be the only operation");
+                    if table == Table::Workspaces {
+                        ensure!(self.role == krnl_identity::Role::Owner, "only an owner can delete the workspace");
+                    }
                     deletion = true;
                     continue;
                 }
@@ -601,6 +755,17 @@ impl V2Author {
                 }
                 Field::Column(key) => {
                     ensure!(!key.starts_with('_'), "reserved column in a v2 batch");
+                    if table == Table::Workspaces && op.kind == WriteKind::User {
+                        // TS: hub/convex/workspaces.ts (updateWorkspace, setAgentTriage)
+                        match key.as_str() {
+                            "agentTriage" => ensure!(self.role.can_admin(), "only an owner or admin can change Triage"),
+                            "name" | "color" => {
+                                ensure!(self.role.can_admin(), "only an owner or admin can change workspace settings");
+                            }
+                            "createdBy" => anyhow::bail!("workspace creator is immutable"),
+                            _ => {}
+                        }
+                    }
                     key
                 }
             };
@@ -613,6 +778,12 @@ impl V2Author {
             creation == placement.before.is_none() && deletion == placement.after.is_none(),
             "mutation kind disagrees with its placement"
         );
+        if table == Table::Workspaces && creation {
+            ensure!(
+                mutation.operations.iter().all(|op| op.kind == WriteKind::Baseline),
+                "the pinned workspace creation must come from its baseline"
+            );
+        }
         Ok(())
     }
 }

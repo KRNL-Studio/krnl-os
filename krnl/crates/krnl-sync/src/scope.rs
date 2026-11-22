@@ -278,9 +278,12 @@ pub fn v2_stream(scope: &V2Scope) -> Vec<u8> {
 /// Both accepted membership removals and accepted v2 controls can pin a stream. Distinct
 /// pins apply together, so a later fork resolution cannot expand an earlier removal's cut.
 pub fn v2_signed_cuts(state: &State, scope: &V2Scope, author: DeviceId) -> Vec<(u64, Hash32)> {
-    let mut cuts = Vec::new();
-    if let Some(cut) = state.cuts.get(&(author, v2_stream(scope))) {
-        cuts.push((cut.seq, cut.head));
+    let mut cuts: Vec<_> =
+        state.membership_cuts(author, v2_stream(scope)).iter().map(|cut| (cut.seq, cut.head)).collect();
+    if cuts.is_empty() && state.devices.get(&author).is_some_and(|device| device.removed) {
+        // Removal is permanent for this device. A signed removal that observed no prefix
+        // does not authorize any contribution from that stream.
+        cuts.push((0, Hash32([0; 32])));
     }
     if let Some(cut) = state.shared_controls().and_then(|controls| {
         controls.cuts.get(&CutStream { address: v2_address(scope), epoch: scope.epoch, device: author })
@@ -373,9 +376,17 @@ pub fn v2_export_operation(table: Table, operation: &Operation) -> Option<Operat
 
 fn v2_local_column(table: Table, field: &str) -> bool {
     match table {
+        // TS: hub/convex/members.ts only exposes account email to admins. The
+        // workspace stream's key is also available to non-admin readers.
         Table::Users => matches!(
             field,
-            "tokenIdentifier" | "previousTokenIdentifier" | "historyWatch" | "lastWorkspaceId" | "deletion" | "terms"
+            "email"
+                | "tokenIdentifier"
+                | "previousTokenIdentifier"
+                | "historyWatch"
+                | "lastWorkspaceId"
+                | "deletion"
+                | "terms"
         ),
         Table::Workspaces => field == "deletion",
         Table::Projects => matches!(
@@ -584,7 +595,7 @@ mod v2_tests {
         for (table, keys) in [
             (Table::DatabaseForms, &["token", "tokenHash"][..]),
             (Table::WhatsTrueLinks, &["credential", "tokenId", "remoteWorkspaceId"][..]),
-            (Table::Users, &["tokenIdentifier", "previousTokenIdentifier"][..]),
+            (Table::Users, &["email", "tokenIdentifier", "previousTokenIdentifier"][..]),
             (Table::Databases, &["timeRefreshAt", "computedLeases"][..]),
             (Table::DatabaseRows, &["computedErrors", "values"][..]),
         ] {

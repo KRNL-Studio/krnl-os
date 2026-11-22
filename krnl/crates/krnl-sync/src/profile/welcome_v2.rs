@@ -2,7 +2,7 @@
 //! activates capture and the local sign-in together after admitted history is materialized.
 
 use anyhow::{ensure, Context, Result};
-use krnl_core::sync_types::{ImportOrigin, TypedRowId, FORMAT};
+use krnl_core::sync_types::{Change, Field, ImportOrigin, Operation, TypedRowId, FORMAT};
 use krnl_core::Table;
 use krnl_identity::{
     crypto::SignSecret, log::replay, Asking, DeviceId, DeviceKeys, Hash32, Join, PairApproval, SignedEntry, State,
@@ -12,14 +12,139 @@ use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::sync_rebuild::SyncRowStateV2;
 use krnl_store::sync_seed::{
-    BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineProgressV2, BaselineSha256, BaselineTargetV2,
+    BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineProgressV2, BaselineRowV2, BaselineSha256,
+    BaselineTargetV2,
 };
 use krnl_store::Write;
 use krnl_store::{Read, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::invite::InviteLink;
+use crate::scope::v2_export_operation;
 use crate::store::SyncDb;
+
+/// The shared welcome carries the workspace descriptor, bound public user profiles and native owner projection.
+pub fn common_baseline_row(
+    read: &Read<'_>,
+    row: TypedRowId,
+    origin: BaselineOriginV2,
+) -> Result<Option<BaselineRowV2>> {
+    if !(matches!(row.table(), Table::Workspaces | Table::Users)
+        || row.table() == Table::Members && origin == BaselineOriginV2::Legacy)
+    {
+        return Ok(None);
+    }
+    let Some(mut row) = read.baseline_row_v2(row, origin, |_| true)? else { return Ok(None) };
+    row.operations.retain(|op| common_field(row.row.table(), op));
+    Ok(Some(row))
+}
+
+fn common_field(table: Table, op: &Operation) -> bool {
+    if table == Table::Members {
+        return match &op.change {
+            Change::Set { field: Field::Column(field), value } => match field.as_str() {
+                "_creationTime" => value.as_f64().is_some_and(|time| time >= 0.0),
+                "workspaceId" | "userId" | "kind" | "role" | "name" => value.is_string(),
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+    v2_export_operation(table, op).as_ref() == Some(op)
+        && match &op.change {
+            Change::Set { field: Field::Column(field), value } => match (table, field.as_str()) {
+                (Table::Workspaces | Table::Users, "_creationTime") => value.as_f64().is_some_and(|time| time >= 0.0),
+                (Table::Workspaces | Table::Users, "name")
+                | (Table::Workspaces, "color" | "createdBy")
+                | (Table::Users, "avatarUrl") => value.is_string(),
+                (Table::Workspaces, "agentTriage") => value.is_boolean(),
+                _ => false,
+            },
+            _ => false,
+        }
+}
+
+pub(super) fn validate_common_baseline(
+    read: &Read<'_>,
+    state: &State,
+    pin: &WelcomeV2,
+    page: &BaselinePageV2,
+) -> Result<()> {
+    let portable = |row: &BaselineRowV2, column: &str| {
+        row.operations.iter().any(|op| {
+            matches!(&op.change,
+            Change::Set { field: Field::Column(field), .. } if field == column)
+        })
+    };
+    let mut saw_member = false;
+    for row in &page.rows {
+        let common = match row.row.table() {
+            Table::Workspaces => row.row == pin.workspace_row,
+            Table::Users => state.controls.bindings.values().any(|bound| bound == row.row.id()),
+            Table::Members => {
+                ensure!(!saw_member, "common baseline repeats the native owner projection");
+                saw_member = true;
+                check_native_owner_projection(read, state, pin, row)?;
+                true
+            }
+            _ => false,
+        };
+        ensure!(common, "row is outside the common onboarding scope");
+        ensure!(
+            !row.operations.is_empty() && row.operations.iter().all(|op| common_field(row.row.table(), op)),
+            "baseline row contains a nonportable onboarding field"
+        );
+        if row.row.table() != Table::Workspaces {
+            continue;
+        }
+        for op in &row.operations {
+            let Change::Set { field: Field::Column(field), value } = &op.change else { continue };
+            if field == "createdBy" {
+                let id =
+                    TypedRowId::new(Table::Users, value.as_str().context("invalid typed baseline parent")?.into())?;
+                let on_page =
+                    page.rows.iter().any(|candidate| candidate.row == id && portable(candidate, "_creationTime"));
+                ensure!(
+                    on_page || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_)),
+                    "baseline workspace creator has no admitted live user row"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Projects and data use encrypted scope seeds. The original owner's Members ID must travel
+// with the common descriptor: existing issue authors and assignees already reference it.
+fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
+    ensure!(pin.origin.is_none() && row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
+    let owner = state
+        .members
+        .values()
+        .find(|member| member.admitted_by == state.workspace.0)
+        .context("common baseline has no signed genesis owner")?;
+    let user = state.controls.bindings.get(&owner.card.user).context("genesis owner has no signed binding")?;
+    let field = |name: &str| {
+        row.operations.iter().find_map(|op| match &op.change {
+            Change::Set { field: Field::Column(field), value } if field == name => value.as_str(),
+            _ => None,
+        })
+    };
+    ensure!(
+        field("workspaceId") == Some(pin.workspace_row.id())
+            && field("userId") == Some(user.as_str())
+            && field("kind") == Some("human")
+            && field("role") == Some("owner")
+            && field("name").is_some(),
+        "common owner projection differs from the signed workspace or owner"
+    );
+    let local = read.first(
+        Table::Members,
+        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
+    )?;
+    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
+    Ok(())
+}
 
 const JOURNAL: &str = "onboarding/2";
 
@@ -281,13 +406,15 @@ impl<'a> WelcomeOnboarding<'a> {
     pub fn install_baseline_page(&self, page: &BaselinePageV2, sha256: BaselineSha256) -> Result<BaselineProgressV2> {
         let journal = self.baseline_journal()?;
         page.digest(sha256)?;
+        let state = replay(&journal.pin.workspace, &self.db.entries()?)?;
         self.store.write(|tx| {
+            validate_common_baseline(tx, &state, &journal.pin, page)?;
             if journal.verified_import && tx.baseline_progress_v2()?.is_some_and(|p| p.next_page == page.index) {
                 // Adopt a matching imported row through the replica reducer. Temporarily
                 // remove only its materialized copy, inside the same app transaction as
                 // the hash-checked replacement. The legacy journal and tombstones remain.
                 for signed in &page.rows {
-                    let Some(local) = tx.baseline_row_v2(signed.row.clone(), signed.origin, |_| true)? else {
+                    let Some(local) = common_baseline_row(tx, signed.row.clone(), signed.origin)? else {
                         continue;
                     };
                     ensure!(
@@ -302,6 +429,10 @@ impl<'a> WelcomeOnboarding<'a> {
             }
             tx.install_baseline_page_v2(journal.pin.baseline.0, page, sha256)
         })
+    }
+
+    pub(super) fn verified_import(&self) -> Result<bool> {
+        Ok(self.v2_journal()?.is_some_and(|journal| journal.log_complete && journal.verified_import))
     }
 
     fn baseline_journal(&self) -> Result<Journal> {

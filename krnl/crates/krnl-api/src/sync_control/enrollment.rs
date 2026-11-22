@@ -1,4 +1,6 @@
 //! Signed profile bootstrap and explicit, device-bound enrollment handoffs.
+use crate::sync_host::admission::AdmissionError;
+
 use super::{read_meta, write_meta, Control as ProfileControl, Settings, SyncState, SETTINGS};
 use anyhow::{bail, ensure, Context, Result};
 use axum::http::StatusCode;
@@ -13,9 +15,9 @@ use krnl_identity::{
     WorkspaceId,
 };
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
-use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeV2};
+use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
-use krnl_sync::scope::{v2_address, v2_export_operation};
+use krnl_sync::scope::v2_address;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -73,6 +75,7 @@ pub(super) enum Action {
         request: Option<String>,
         welcome: Option<String>,
     },
+    ReadPendingWords,
     AcknowledgeWords,
     Pause {
         paused: bool,
@@ -131,17 +134,6 @@ struct RecoveryInfo {
     entries: Vec<SignedEntry>,
 }
 
-#[derive(Debug)]
-struct PrincipalUnavailable;
-
-impl std::fmt::Display for PrincipalUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("new signed app user creation is unavailable")
-    }
-}
-
-impl std::error::Error for PrincipalUnavailable {}
-
 #[derive(Serialize, Deserialize)]
 struct RecoveryRequest {
     workspace: WorkspaceId,
@@ -163,6 +155,7 @@ impl ProfileControl {
         let _requests = if matches!(
             action,
             Action::Create { .. }
+                | Action::Accept { request: Some(_), .. }
                 | Action::Accept { welcome: Some(_), .. }
                 | Action::PairAccept { .. }
                 | Action::Recover { welcome: Some(_), .. }
@@ -194,6 +187,24 @@ impl ProfileControl {
             return Err(CONFLICT);
         }
         match action {
+            Action::ReadPendingWords | Action::AcknowledgeWords => {
+                let read = matches!(action, Action::ReadPendingWords);
+                let job = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let profile = job.host()?.profile();
+                    if read {
+                        let words = profile.pending_words()?;
+                        job.set_words_pending(words.is_some());
+                        return Ok(json!({"recoveryWords": words.map(|words| words.phrase().to_string())}));
+                    }
+                    profile.words_shown()?;
+                    job.set_words_pending(false);
+                    Ok::<_, anyhow::Error>(json!({}))
+                })
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .map_err(|_| UNAVAILABLE)
+            }
             Action::Pause { paused } => {
                 session.settings.paused = paused;
                 write_meta(&self.app.store, SETTINGS, &session.settings).map_err(|_| UNAVAILABLE)?;
@@ -209,6 +220,7 @@ impl ProfileControl {
                 session.settings.left = true;
                 write_meta(&self.app.store, SETTINGS, &session.settings).map_err(|_| UNAVAILABLE)?;
                 // Withdraw app and ingress access before stopping the endpoint.
+                self.set_words_pending(false);
                 self.stopped(SyncState::Removed, false);
                 self.stop(&mut session).await.map_err(|_| UNAVAILABLE)?;
                 self.stopped(SyncState::Removed, false);
@@ -245,15 +257,22 @@ impl ProfileControl {
                 let mut settings = session.settings.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let result = job.enrollment_action(action, &mut settings, &mut exchange);
-                    (result, settings, exchange)
+                    let refreshed = job.refresh_pending_words();
+                    (result.and_then(|value| refreshed.map(|()| value)), settings, exchange)
                 })
                 .await
                 .map_err(|_| UNAVAILABLE)?;
                 drop(work);
                 (session.settings, session.exchange) = (outcome.1, outcome.2);
                 let result = outcome.0.map_err(|error| {
-                    if error.is::<PrincipalUnavailable>() {
-                        (StatusCode::SERVICE_UNAVAILABLE, "principal_unavailable")
+                    if let Some(error) = error.downcast_ref::<AdmissionError>() {
+                        let status = match error {
+                            AdmissionError::Invalid => StatusCode::BAD_REQUEST,
+                            AdmissionError::Authority | AdmissionError::Role => StatusCode::FORBIDDEN,
+                            AdmissionError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                            _ => StatusCode::CONFLICT,
+                        };
+                        (status, error.code())
                     } else {
                         CONFLICT
                     }
@@ -262,6 +281,16 @@ impl ProfileControl {
                 Ok(result)
             }
         }
+    }
+
+    pub(super) fn refresh_pending_words(&self) -> Result<()> {
+        let pending = self.host()?.profile().pending_words()?.is_some();
+        self.set_words_pending(pending);
+        Ok(())
+    }
+
+    fn set_words_pending(&self, pending: bool) {
+        self.status.send_modify(|status| status.recovery_words_pending = pending);
     }
 
     pub(super) fn resume(&self, settings: &mut Settings) -> Result<()> {
@@ -292,14 +321,9 @@ impl ProfileControl {
                 self.create(&source, settings)?;
                 Ok(json!({"recoveryWords": profile.pending_words()?.map(|words| words.phrase().to_string())}))
             }
-            Action::AcknowledgeWords => {
-                profile.words_shown()?;
-                Ok(json!({}))
-            }
             Action::Invite => {
                 let state = self.active_graph(settings)?;
-                let (_, member) = state.live_device(&profile.device.id()).context("inviting device left")?;
-                ensure!(member.role.can_admin(), "only workspace administrators can invite");
+                self.host()?.check_invite_authority(&state)?;
                 let link = krnl_sync::invite::InviteLink::new(
                     state.workspace,
                     &state.name,
@@ -357,25 +381,24 @@ impl ProfileControl {
                 request: Some(request),
                 welcome: None,
             } => {
-                let request: krnl_identity::Join = decode(&request)?;
+                let request: krnl_identity::Join = decode(&request).map_err(|_| AdmissionError::Invalid)?;
                 let state = self.active_graph(settings)?;
-                request.check(&state.workspace)?;
-                let expected = state.invites.get(&request.invite).context("unknown invitation")?;
-                ensure!(
-                    expected.device == profile.device.id() && expected.expires_ms >= now_ms(),
-                    "invitation expired or belongs to another device"
-                );
-                // The app user must have an admitted creation tied to this binding before a welcome
-                // can be issued. The current hosted store cannot allocate and create that row under
-                // the new binding. A retry for a previously bound request can finish normally.
-                let recipient = request.device.card.device;
-                ensure!(expected.used_by.is_none_or(|used| used == request.user.user), "invitation already used");
-                if state.shared_principal(&recipient).is_none_or(|(user, _)| user != request.user.user) {
-                    return Err(PrincipalUnavailable.into());
-                }
-                ensure!(expected.used_by == Some(request.user.user), "invitation did not admit this user");
-                let welcome = self.welcome(&state, recipient)?;
-                Ok(json!({"welcome": seal(recipient, &state, &welcome)?}))
+                let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
+                let welcome = self
+                    .host()?
+                    .admit_person(state.workspace, &request, &baseline.scopes, |next, entries, recipient| {
+                        let welcome = self.welcome_from_entries(next, recipient, entries)?;
+                        seal(recipient, next, &welcome)
+                    })
+                    .map_err(|error| {
+                        if error.is::<AdmissionError>() {
+                            error
+                        } else {
+                            tracing::warn!("shared admission remains unavailable: {error:#}");
+                            AdmissionError::Unavailable.into()
+                        }
+                    })?;
+                Ok(json!({"welcome": welcome}))
             }
             Action::PairOffer => {
                 let state = self.active_graph(settings)?;
@@ -583,13 +606,9 @@ impl ProfileControl {
                 if table == Table::Projects {
                     places.push(Place::Project(row.clone()));
                 }
-                let baseline_row =
-                    r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.context("missing baseline row")?;
-                let mut baseline_row = baseline_row;
-                if !matches!(table, Table::Members | Table::Grants) {
-                    baseline_row.operations.retain(|op| v2_export_operation(table, op).as_ref() == Some(op));
+                if let Some(common) = common_baseline_row(r, row, BaselineOriginV2::Legacy)? {
+                    rows.push(common);
                 }
-                rows.push(baseline_row);
             }
             let pages = rows
                 .chunks(64)
@@ -702,10 +721,13 @@ impl ProfileControl {
     }
 
     fn welcome(&self, state: &State, device: DeviceId) -> Result<Welcome> {
-        let profile = self.host()?.profile();
+        self.welcome_from_entries(state, device, self.host()?.profile().entries()?)
+    }
+
+    fn welcome_from_entries(&self, state: &State, device: DeviceId, entries: Vec<SignedEntry>) -> Result<Welcome> {
         Ok(Welcome {
             pin: WelcomeV2::from_state(state, device)?,
-            entries: profile.entries()?,
+            entries,
             address: {
                 let address = self.status().address.context("sync endpoint is stopped")?;
                 if self.loopback {
@@ -854,3 +876,6 @@ fn replay_workspace(info: &RecoveryInfo) -> Result<State> {
     ensure!(state.waiting.is_empty() && state.shared_controls().is_some(), "recovery log is not current");
     Ok(state)
 }
+
+#[cfg(test)]
+mod admission_tests;
