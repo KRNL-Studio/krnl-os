@@ -3,7 +3,7 @@
 //! The frame's own routes (`/api/devmode/frame`, `/api/devmode/call`, `/.well-known/devmode-jwks.json`)
 //! run on the existing private loopback listener. Their helpers remain internal, as in the TS.
 pub(super) mod lib;
-pub(super) mod pass;
+pub(crate) mod pass;
 #[cfg(test)]
 mod tests;
 
@@ -299,10 +299,10 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Err(fail("forbidden", "You need edit access to issues where this site files them"));
     }
-    Ok(json!(connect_member(w, &site, &me, &origin, "krnl_dev_")?))
+    Ok(json!(connect_member(w, &site, &me, &origin, None)?))
 }
 
-pub(crate) fn connect_member(w: &Write, site: &Doc, me: &Doc, origin: &str, prefix: &str) -> AppResult<String> {
+pub(crate) fn connect_member(w: &Write, site: &Doc, me: &Doc, origin: &str, issuer: Option<&str>) -> AppResult<String> {
     let sid = id(site);
     if limit(w, &DEVMODE_CONNECT, id(me), 1.0, now_ms())?.is_err() {
         return Err(fail("rate_limited", "Too many connections. Wait a minute and try again."));
@@ -320,9 +320,34 @@ pub(crate) fn connect_member(w: &Write, site: &Doc, me: &Doc, origin: &str, pref
     for old in live.iter().take(live.len().saturating_sub(CONNECTIONS_PER_SITE - 1)) {
         w.patch(Table::SiteConnections, id(old), fields(json!({"revokedAt":js_number(now_ms())})))?;
     }
-    let token = new_secret(prefix);
-    w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(me),"origin":origin,"tokenHash":sha256(&token),"expiresAt":js_number(now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0)})))?;
+    let token = new_secret(if issuer.is_some() { "krnl_dev_member_" } else { "krnl_dev_" });
+    let token_hash = connection_hash(&token, issuer);
+    w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(me),"origin":origin,"tokenHash":token_hash,"expiresAt":js_number(now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0)})))?;
     Ok(token)
+}
+
+pub(crate) fn connection_hash(token: &str, issuer: Option<&str>) -> String {
+    match issuer {
+        Some(issuer) => sha256(&format!("{issuer}:{token}")),
+        None => sha256(token),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn member_frame_site(r: &Read, workspace: &str, site_id: &str) -> AppResult<Value> {
+    let Some(site) = r.get(Table::Sites, site_id)?.filter(|s| live(s) && str_of(s, "workspaceId") == workspace) else {
+        return Ok(Value::Null);
+    };
+    let origins = items(&site["origins"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|origin| clean_origin(origin).as_deref() == Some(*origin))
+        .collect::<Vec<_>>();
+    Ok(if origins.is_empty() {
+        Value::Null
+    } else {
+        json!({"id":id(&site),"name":site["name"],"origins":origins,"member":true})
+    })
 }
 
 #[cfg(unix)]
@@ -346,7 +371,7 @@ pub(crate) fn member_approval(
     let Some(site) = member_site(r, workspace, site, origin)? else { return Ok(None) };
     let Some(me) = member_of(ctx, r, workspace)? else { return Ok(None) };
     let Some(project) = live_project(r, str_of(&site, "projectId"))?
-        .filter(|p| str_of(p, "workspaceId") == workspace && !truthy(p.get("archived")))
+        .filter(|p| str_of(p, "workspaceId") == workspace && str_of(p, "status") != "archived")
     else {
         return Ok(None);
     };
@@ -392,6 +417,23 @@ fn caller(ctx: &Ctx, r: &Read, hash: &str, origin: &str, need: Level) -> AppResu
     }
     Ok(Some((c, site, me)))
 }
+#[cfg(unix)]
+pub(crate) fn member_connection(
+    ctx: &Ctx,
+    r: &Read,
+    workspace: &str,
+    hash: &str,
+    origin: &str,
+    need: Level,
+) -> AppResult<Option<(Doc, Doc, Doc)>> {
+    let Some((connection, site, me)) = caller(ctx, r, hash, origin, need)? else { return Ok(None) };
+    let Some(current) = member_of(ctx, r, workspace)? else { return Ok(None) };
+    Ok((str_of(&connection, "workspaceId") == workspace
+        && str_of(&site, "workspaceId") == workspace
+        && id(&current) == id(&me))
+    .then_some((connection, site, me)))
+}
+
 // TS: hub/convex/devmode.ts:334 (frameRead)
 pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
     let Some((_, site, me)) = caller(ctx, r, hash, origin, Level::View)? else { return Ok(signed_out()) };

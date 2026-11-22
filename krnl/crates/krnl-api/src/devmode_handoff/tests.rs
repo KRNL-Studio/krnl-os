@@ -21,7 +21,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let world = World::new("member-devmode");
+        let mut world = World::new("member-devmode");
+        let root = krnl_identity::DeviceRoot::generate();
+        Arc::get_mut(&mut world.app).unwrap().devmode_signing = Some(devmode::pass::device_keys(&root.to_bytes()));
         let project = world.ok(&world.owner, "projects:create", json!({"workspaceId":world.ws,"name":"Launch"}));
         let site = world.ok(
             &world.owner,
@@ -35,25 +37,45 @@ impl Fixture {
     }
 
     async fn public(&self, path: &str, body: Value, proof: Option<&str>, origin: Option<&str>) -> (u16, Value) {
-        let stream = UnixStream::connect(self.ingress.socket_path()).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
-        let task = tokio::spawn(connection);
-        let mut req = HttpRequest::post(path)
-            .header(header::HOST, HOST)
-            .header("cf-connecting-ip", "192.0.2.1")
-            .header(header::CONTENT_TYPE, "application/json");
+        let mut req = HttpRequest::post(path).header(header::CONTENT_TYPE, "application/json");
         if let Some(origin) = origin {
             req = req.header(header::ORIGIN, origin);
         }
         if let Some(proof) = proof {
             req = req.header(header::AUTHORIZATION, format!("Bearer {proof}"));
         }
-        let reply = sender.send_request(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
-        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
-        let status = reply.status().as_u16();
-        let bytes = to_bytes(Body::new(reply.into_body()), 65_536).await.unwrap();
-        task.await.unwrap().unwrap();
+        let (status, _, bytes) = self.exchange(req, Body::from(body.to_string())).await;
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn exchange(&self, req: axum::http::request::Builder, body: Body) -> (u16, HeaderMap, bytes::Bytes) {
+        let stream = UnixStream::connect(self.ingress.socket_path()).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+        let task = tokio::spawn(connection);
+        let req = req.header(header::HOST, HOST).header("cf-connecting-ip", "192.0.2.1").body(body).unwrap();
+        let reply = sender.send_request(req).await.unwrap();
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let (parts, body) = reply.into_parts();
+        let bytes = to_bytes(Body::new(body), 65_536).await.unwrap();
+        drop(sender);
+        task.await.unwrap().unwrap();
+        (parts.status.as_u16(), parts.headers, bytes)
+    }
+
+    async fn connect(&self) -> String {
+        let handoff = self.start().await;
+        assert_eq!(self.answer(&handoff, true).await.0, 200);
+        self.poll(&handoff, false).await.1["token"].as_str().unwrap().into()
+    }
+
+    async fn call(&self, token: &str, origin: &str, action: &str, args: Value) -> (u16, Value) {
+        self.public(
+            "/api/devmode/call",
+            json!({"origin":origin, "action":action, "args":args}),
+            Some(token),
+            Some(HOME),
+        )
+        .await
     }
 
     async fn start(&self) -> Value {
@@ -182,4 +204,62 @@ async fn expired_requests_and_window_limits_clear_the_grant_path() {
     let last = f.start().await;
     assert_eq!(f.public(START, target, None, Some(HOME)).await.0, 429);
     assert_eq!(f.poll(&last, true).await.0, 200);
+}
+
+#[tokio::test]
+async fn frame_and_public_pass_use_the_configured_issuer_and_exact_parent() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+    let f = Fixture::new();
+    let frame = HttpRequest::get(format!("/api/devmode/frame?site={}", f.site));
+    let (status, headers, html) = f.exchange(frame, Body::empty()).await;
+    assert_eq!(status, 200);
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains(&format!("frame-ancestors {PARENT}")));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(std::str::from_utf8(&html).unwrap().contains("\"member\":true"));
+    assert_eq!(f.exchange(HttpRequest::get("/api/devmode/frame?site=evil&site=other"), Body::empty()).await.0, 400);
+    assert_eq!(f.exchange(HttpRequest::get("/devmode-frame.js"), Body::empty()).await.0, 503);
+
+    let token = f.connect().await;
+    assert_eq!(f.call(&token, "https://wrong.example.test", "hello", json!({})).await.0, 401);
+    let private = f.world.ok(&f.world.owner, "devmode:connect", json!({"siteId":f.site,"origin":PARENT}));
+    assert_eq!(f.call(private.as_str().unwrap(), PARENT, "hello", json!({})).await.0, 401);
+    assert_eq!(f.call(&token, PARENT, "hello", json!({})).await.1["result"]["site"]["name"], "Launch preview");
+    let (_, headers, bytes) = f.exchange(HttpRequest::get("/.well-known/devmode-jwks.json"), Body::empty()).await;
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    let jwks: Value = serde_json::from_slice(&bytes).unwrap();
+    let key = &jwks["keys"][0];
+    assert!(key.get("d").is_none());
+    let decode = |s: &str| URL_SAFE_NO_PAD.decode(s).unwrap();
+    let mut point = vec![4];
+    point.extend(decode(key["x"].as_str().unwrap()));
+    point.extend(decode(key["y"].as_str().unwrap()));
+    let verify = VerifyingKey::from_sec1_bytes(&point).unwrap();
+    let (status, response) = f.call(&token, PARENT, "pass", json!({})).await;
+    assert_eq!(status, 200);
+    let jwt = response["result"]["token"].as_str().unwrap();
+    let (input, signature) = jwt.rsplit_once('.').unwrap();
+    verify.verify(input.as_bytes(), &Signature::from_slice(&decode(signature)).unwrap()).unwrap();
+    let (header, claims) = input.split_once('.').unwrap();
+    let header: Value = serde_json::from_slice(&decode(header)).unwrap();
+    let claims: Value = serde_json::from_slice(&decode(claims)).unwrap();
+    assert_eq!(header["alg"], "ES256");
+    assert_eq!(header["kid"], key["kid"]);
+    assert_eq!(claims["iss"], HOME);
+    assert_eq!(claims["aud"], PARENT);
+    assert_eq!(claims["site"], f.site);
+    assert_eq!(claims["sub"], f.world.me);
+    assert_eq!(claims["scope"], "devmode");
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 300);
+}
+
+#[tokio::test]
+async fn chunked_call_json_is_capped_before_dispatch() {
+    let f = Fixture::new();
+    let request = HttpRequest::post("/api/devmode/call").header(header::CONTENT_TYPE, "application/json");
+    let chunks = [bytes::Bytes::from(vec![b' '; 64 * 1024]), bytes::Bytes::from_static(b" ")];
+    let body = Body::from_stream(futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)));
+    assert_eq!(f.exchange(request, body).await.0, 413);
 }

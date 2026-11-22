@@ -173,7 +173,7 @@ pub(crate) fn is_secret(value: &str) -> bool {
     value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     one_header(headers, header::CONTENT_TYPE)
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
@@ -259,7 +259,7 @@ fn poll_request(app: &App, context: &RequestContext, proof: &str, poll: Poll) ->
             Decision::Refused => ok(json!({"state":"refused"})),
             Decision::Approved(member) => match devmode::member_approval(&ctx, w, context.workspace(), site, origin)? {
                 Some((site, me, _)) if str_of(&me, "_id") == member && !request.expired() => {
-                    let token = devmode::connect_member(w, &site, &me, origin, CONNECTION_PREFIX)?;
+                    let token = devmode::connect_member(w, &site, &me, origin, Some(&context.profile().origin()))?;
                     if request.expired() {
                         return Err(krnl_core::AppError::app("gone", "This request has expired").into());
                     }
@@ -303,7 +303,9 @@ async fn configuration(State(app): State<Arc<App>>, headers: HeaderMap) -> Respo
     match local_profile(&app, &headers) {
         Ok(profile) => {
             let Some(_active) = profile.enter() else { return gone() };
-            ok(json!({"origin":profile.origin(),"workspace":profile.workspace()}))
+            ok(
+                json!({"origin":profile.origin(),"workspace":profile.workspace(),"signing":app.devmode_signing.is_some()}),
+            )
         }
         Err(response) => *response,
     }

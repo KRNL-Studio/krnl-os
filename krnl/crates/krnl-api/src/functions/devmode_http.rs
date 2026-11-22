@@ -77,6 +77,17 @@ fn status(code: &str) -> u16 {
         _ => 400,
     }
 }
+fn refusal(result: &Value) -> Option<Response> {
+    let e = result.get("error")?;
+    let mut response = reply(status(e.get("code").and_then(Value::as_str).unwrap_or_default()), json!({"error":e}));
+    if let Some(retry) = result.get("retryAfter").and_then(Value::as_f64).filter(|n| *n != 0.0) {
+        if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    Some(response)
+}
+
 fn reply(status: u16, body: Value) -> Response {
     (
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -141,23 +152,44 @@ async fn frame(app: Arc<App>, request: Request, now: Arc<Clock>) -> Response {
         let denied = "default-src 'none'; frame-ancestors 'none'";
         if let Err(retry) = turn {
             let mut response = page(429, "Too many requests. Wait a minute and try again.".into(), denied.into());
-            response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain; charset=utf-8"));
-            if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() { response.headers_mut().insert(header::RETRY_AFTER, value); }
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain; charset=utf-8"));
+            if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
             return Ok(response);
         }
-        let site = url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "site").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        let site = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "site")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
         let site = app.store.read(|r| Ok(devmode::frame_site(r, &site)?)).map_err(crate::rpc::app_error)?;
-        if site.is_null() { return Ok(page(404, "Dev mode is not set up for this site.".into(), denied.into())); }
-        let data = krnl_mcp::js_text(&site).replace('<', "\\u003c");
-        let html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex\"><title>KRNL OS dev mode</title></head><body><script type=\"application/json\" id=\"krnl-site\">{data}</script><script src=\"/devmode-frame.js\"></script></body></html>");
-        let origins = site.get("origins").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
-        let policy = format!("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}");
-        Ok(page(200, html, policy))
-    }).await;
+        if site.is_null() {
+            return Ok(page(404, "Dev mode is not set up for this site.".into(), denied.into()));
+        }
+        Ok(frame_page(&site))
+    })
+    .await;
     match ran {
         Ok(Ok(response)) => response,
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "Server Error").into_response(),
     }
+}
+
+fn frame_page(site: &Value) -> Response {
+    let data = krnl_mcp::js_text(site).replace('<', "\\u003c");
+    let html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex\"><title>KRNL OS dev mode</title></head><body><script type=\"application/json\" id=\"krnl-site\">{data}</script><script src=\"/devmode-frame.js\"></script></body></html>");
+    let origins = site
+        .get("origins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let policy = format!("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}");
+    page(200, html, policy)
 }
 
 // TS: http.ts:328 POST /api/devmode/call. Check the bearer grammar before even reading the body.
@@ -202,14 +234,7 @@ async fn call(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock>) -
             }
             _ => mutate(&app, |ctx, w| devmode::frame_write(ctx, w, &hash, &origin, &action, &args))?,
         };
-        if let Some(e) = result.get("error") {
-            let mut response =
-                reply(status(e.get("code").and_then(Value::as_str).unwrap_or_default()), json!({"error":e}));
-            if let Some(retry) = result.get("retryAfter").and_then(Value::as_f64).filter(|n| *n != 0.0) {
-                if let Ok(value) = format!("{:.0}", (retry / 1000.0).ceil()).parse() {
-                    response.headers_mut().insert(header::RETRY_AFTER, value);
-                }
-            }
+        if let Some(response) = refusal(&result) {
             return Ok(response);
         }
         if action != "pass" {
@@ -256,6 +281,10 @@ fn jwks(env: &Env) -> Response {
         }
     }
 }
+
+#[cfg(unix)]
+#[path = "devmode_http/member.rs"]
+pub(crate) mod member;
 
 #[cfg(test)]
 mod tests;

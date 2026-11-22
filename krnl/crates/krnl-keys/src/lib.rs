@@ -191,6 +191,28 @@ trait Record {
     fn name(&self) -> String;
 }
 
+/// Derive a Dev mode signing candidate from the random, device-local root.
+pub fn devmode_signing_seed(root: &[u8; 32], attempt: u32) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"krnl-os device devmode ES256 v1\0");
+    hash.update(attempt.to_be_bytes());
+    hash.update(root);
+    hash.finalize().into()
+}
+
+#[test]
+fn devmode_seed_is_device_local_and_separated_from_the_root() {
+    let mut first = [0; 32];
+    let mut second = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut first);
+    rand::rngs::OsRng.fill_bytes(&mut second);
+    let seed = devmode_signing_seed(&first, 0);
+    assert_eq!(devmode_signing_seed(&first, 0), seed);
+    assert_ne!(devmode_signing_seed(&second, 0), seed);
+    assert_ne!(devmode_signing_seed(&first, 1), seed);
+    assert_ne!(first, seed);
+}
+
 /// Names a root without revealing it: the root is 32 random bytes, so its hash gives nothing back.
 /// The marker on the disk can then say which root the keychain holds.
 fn fingerprint(root: &[u8; 32]) -> [u8; 32] {

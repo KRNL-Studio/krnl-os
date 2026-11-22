@@ -4,6 +4,18 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: member Dev mode uses the home device's ingress
+
+The T3 member tunnel plan adds an approval hand-off to an attached native profile. The remote
+iframe holds a polling proof. The local app's launch credential permits reviewing and answering
+the short code. Only a poll with the proof can create and collect the connection after access is
+rechecked. This transport is opt-in and has no hosted counterpart.
+
+The public call cap is 64 KiB. Member passes keep the hosted claims and budgets, use the configured
+HTTPS publication origin as issuer, and are signed under a separate purpose derived from the
+device root. JWKS publishes only the public P-256 coordinates. The ordinary app listener still
+uses its existing Dev mode routes and pass configuration.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names

@@ -27,7 +27,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 
 use crate::devmode_handoff::{self, Handoff};
-use crate::functions::{serve_public_form, valid_form_token, FORM_BODY_LIMIT};
+use crate::functions::{devmode_http::member, serve_public_form, valid_form_token, FORM_BODY_LIMIT};
 use crate::App;
 
 const CLIENT_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
@@ -139,8 +139,10 @@ impl PublicIngress {
         Self::bind_with(directory, hostname, workspace, |app, request| async move {
             if request.uri().path().starts_with(FORM_PREFIX) {
                 serve_public_form(app, request).await
-            } else {
+            } else if matches!(request.uri().path(), devmode_handoff::START | devmode_handoff::POLL) {
                 devmode_handoff::public(app, request).await
+            } else {
+                member::serve(app, request).await
             }
         })
     }
@@ -357,7 +359,6 @@ impl Ingress {
         let path = uri.path();
         if uri.scheme().is_some()
             || uri.authority().is_some()
-            || uri.query().is_some()
             || !path.starts_with('/')
             || path.starts_with("//")
             || path.bytes().any(|b| matches!(b, b'%' | b'\\') || !b.is_ascii())
@@ -367,7 +368,13 @@ impl Ingress {
         }
         let handoff =
             request.method() == Method::POST && matches!(path, devmode_handoff::START | devmode_handoff::POLL);
-        let cap = if handoff {
+        let member = member::body_limit(request.method(), uri);
+        if uri.query().is_some() && member.is_none() {
+            return reply(StatusCode::BAD_REQUEST, None);
+        }
+        let cap = if let Some(cap) = member {
+            cap
+        } else if handoff {
             devmode_handoff::BODY_LIMIT
         } else if path.strip_prefix(FORM_PREFIX).is_some_and(valid_form_token) {
             match *request.method() {
@@ -415,7 +422,7 @@ impl Ingress {
         // Origin and bearer headers, and their spelling and uniqueness are checked there.
         let mut forwarded = HeaderMap::new();
         for name in [header::CONTENT_TYPE, header::ORIGIN, header::AUTHORIZATION] {
-            if handoff || name == header::CONTENT_TYPE {
+            if member.is_some() || handoff || name == header::CONTENT_TYPE {
                 for value in request.headers().get_all(&name) {
                     forwarded.append(name.clone(), value.clone());
                 }
