@@ -51,6 +51,26 @@ impl Keychain for Arc<Memory> {
     }
 }
 
+pub(crate) fn install_mock_github_authorization(app: &mut App, user: &str) {
+    let client_id = "Iv23TestClient";
+    let device = Device::new(client_id, Arc::new(Memory::default()), open_browser).unwrap();
+    device
+        .save(&Record {
+            owner: Owner { device: app.store.device().to_owned(), user: user.to_owned() },
+            client_id: client_id.to_owned(),
+            account: Account { id: 1, login: "test-account".into() },
+            pair: Some(Pair {
+                access: "mock-access".into(),
+                access_until: now() + 3600,
+                refresh: "mock-refresh".into(),
+                refresh_until: now() + 7200,
+            }),
+        })
+        .unwrap();
+    app.github_desktop = true;
+    app.github_device = Some(device);
+}
+
 struct Fixture {
     app: Option<Arc<App>>,
     dir: PathBuf,

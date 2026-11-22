@@ -1,4 +1,5 @@
 mod cross_audience;
+mod github_import;
 mod queue;
 
 use super::*;
@@ -105,6 +106,10 @@ struct Enrolled {
 impl Enrolled {
     async fn new() -> Self {
         let (a, workspace, project) = source(true).await;
+        Self::from_source(a, workspace, project).await
+    }
+
+    async fn from_source(a: Arc<App>, workspace: String, project: String) -> Self {
         let b = app(true);
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();

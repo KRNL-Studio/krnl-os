@@ -663,7 +663,7 @@ pub(crate) fn merged_from_github(w: &Write, issue: &Doc, cause: &GitHubCause) ->
 /* ------------------------------------------------------------------ import */
 
 /// An open GitHub issue to copy into the project. TS: github.ts:709-717 (imported)
-#[derive(serde::Serialize, Deserialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Imported {
     pub(crate) number: f64,
@@ -916,7 +916,13 @@ pub(crate) mod authority {
             match self {
                 Self::Preflight => preflight(w, workspace, verified)?,
                 Self::Install { installation, account, account_type } => {
-                    let me = require_member(ctx, w, workspace)?;
+                    let me = match member {
+                        Some(member) if str_of(member, "workspaceId") == workspace && is_admin(member) => {
+                            member.clone()
+                        }
+                        Some(_) => return Err(AppError::forbidden()),
+                        None => require_member(ctx, w, workspace)?,
+                    };
                     save_installation_in(
                         w,
                         &Installed {

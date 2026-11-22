@@ -19,7 +19,7 @@ use super::github_management::managed;
 use super::github_store::{connected_repo, installations, project_repos, repo_name};
 use super::js::{date_parse, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::{now_ms, str_of, Functions, Run};
-use crate::rpc::ActionCtx;
+use crate::rpc::{ActionCtx, Ctx};
 
 mod native;
 
@@ -158,10 +158,10 @@ fn available_for(ctx: &ActionCtx, project_id: &str, by: Option<&Caller>) -> AppR
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LinkArgs {
-    project_id: String,
-    installation_id: f64,
-    repo_id: f64,
+pub(crate) struct LinkArgs {
+    pub(crate) project_id: String,
+    pub(crate) installation_id: f64,
+    pub(crate) repo_id: f64,
 }
 
 /// Connects a repository to a project, after asking GitHub that the installation can see it. TS: github.ts:289-294
@@ -174,6 +174,34 @@ fn link_repo(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         None => link_repo_for(ctx, &project_id, installation_id, repo_id, None)?,
     };
     Ok(json!(id))
+}
+
+pub(crate) struct NativeLinkProof<'a> {
+    pub(crate) installed: super::github::Installed<'a>,
+    pub(crate) repository: RepoToSave<'a>,
+    pub(crate) proposals: &'a [MergedPull],
+    pub(crate) verified: &'a [super::github_store::VerifiedRepository],
+}
+
+pub(crate) fn link_with_authority(
+    ctx: &ActionCtx,
+    args: &LinkArgs,
+    commit: impl Fn(NativeLinkProof<'_>, &ImportCommitCheck<'_>) -> AppResult<String>,
+) -> AppResult<Value> {
+    id_arg(&args.project_id, Table::Projects, "projectId")?;
+    let device =
+        ctx.app.github_device.as_ref().ok_or_else(|| {
+            fail("github_reconnect", "Connect GitHub on the workspace authority device before linking")
+        })?;
+    Ok(json!(native::link_with_commit(
+        ctx,
+        device,
+        &args.project_id,
+        args.installation_id,
+        args.repo_id,
+        true,
+        commit,
+    )?))
 }
 
 // TS: github.ts:296-326 (linkRepoFor)
@@ -288,6 +316,21 @@ fn import_issues(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         Some(device) => native::import(ctx, device, &id),
         None => import_issues_for(ctx, &id, None),
     }
+}
+
+pub(crate) type ImportCommitCheck<'a> = dyn Fn(&Ctx, &krnl_store::Read) -> AppResult<()> + 'a;
+
+pub(crate) fn import_with_authority(
+    ctx: &ActionCtx,
+    id: &str,
+    commit: impl Fn(&krnl_store::Doc, &[Imported], &ImportCommitCheck<'_>) -> AppResult<(usize, usize)>,
+) -> AppResult<Value> {
+    id_arg(id, Table::GithubRepos, "id")?;
+    let device =
+        ctx.app.github_device.as_ref().ok_or_else(|| {
+            fail("github_reconnect", "Connect GitHub on the workspace authority device before importing")
+        })?;
+    native::import_with_commit(ctx, device, id, commit)
 }
 
 // TS: github.ts:728-773 (importIssuesFor), with importTarget (:700-707)

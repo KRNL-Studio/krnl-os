@@ -44,6 +44,8 @@ pub(super) enum Command {
     Release { args: Value, all: bool },
     Move { args: Value, plan: super::knowledge_moves::MovePlan },
     Queue { args: Value, intent: crate::functions::QueueIntent },
+    GithubImport { args: Value },
+    GithubLink { args: Value },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -116,6 +118,8 @@ impl SyncHost {
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
             Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
+            Command::GithubImport { args } => self.import_github_on_authority(peer, request.id, request.epoch, args),
+            Command::GithubLink { args } => self.link_github_on_authority(peer, request.id, request.epoch, args),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
