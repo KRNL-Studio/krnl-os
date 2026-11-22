@@ -370,7 +370,7 @@ impl Control {
                         tracing::warn!(%error, "could not start the sync endpoint");
                         self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
                         failures += 1;
-                        if wait(&mut stopped, backoff(failures)).await {
+                        if wait(&mut stopped, retry_delay(failures, rand::random())).await {
                             break;
                         }
                         continue;
@@ -394,7 +394,7 @@ impl Control {
                     }
                     self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
                     failures = failures.saturating_add(1);
-                    if wait(&mut stopped, backoff(failures)).await {
+                    if wait(&mut stopped, retry_delay(failures, rand::random())).await {
                         break;
                     }
                 }
@@ -519,6 +519,16 @@ fn seal_round(host: &SyncHost) -> Result<bool> {
 
 fn backoff(failures: u32) -> Duration {
     IDLE.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(MAX_BACKOFF)
+}
+
+// Both sides can try to acquire the same peer lease at once. Vary the bounded retry delay
+// so two profiles in that state do not repeatedly dial on the same schedule.
+fn retry_delay(failures: u32, entropy: u64) -> Duration {
+    let base = backoff(failures);
+    let first = base.min(MAX_BACKOFF / 2);
+    let last = base.saturating_mul(2).min(MAX_BACKOFF);
+    let range_ms = (last - first).as_millis() as u64;
+    first + Duration::from_millis(entropy % (range_ms + 1))
 }
 
 async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
@@ -699,6 +709,16 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[test]
+    fn sync_retry_jitter_separates_peers_even_at_the_retry_cap() {
+        assert_eq!(retry_delay(1, 0), Duration::from_millis(500));
+        assert_eq!(retry_delay(1, 500), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 1_000), Duration::from_secs(2));
+        assert_eq!(retry_delay(u32::MAX, 0), Duration::from_secs(15));
+        assert_eq!(retry_delay(u32::MAX, 15_000), MAX_BACKOFF);
     }
 
     #[test]
