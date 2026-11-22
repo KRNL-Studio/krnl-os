@@ -107,7 +107,7 @@ class Peer:
             print(f"stopped {process.pid} {process.returncode}", file=record)
         return {"pid": process.pid, "exit_code": process.returncode}
 
-    def request(self, method, path, body=None, headers=None, timeout=20):
+    def request(self, method, path, body=None, headers=None, timeout=20, request_id=False):
         if not self.port or self.process.poll() is not None:
             raise FixtureError("fixture core is down")
         authorization = {"Authorization": f"Bearer {self.token}", **(headers or {})}
@@ -118,28 +118,40 @@ class Peer:
         try:
             connection.request(method, path, body, authorization)
             with connection.getresponse() as response:
-                return response.status, response.read()
+                result = (response.status, response.read())
+                return (*result, response.getheader("X-Request-Id")) if request_id else result
         finally:
             connection.close()
 
     def upload(self, doc, size, marker, timeout):
         deadline = time.monotonic() + timeout
 
-        def send(method, path, body=None, headers=None):
+        def send(method, path, body=None, headers=None, *, request_id=False):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise FixtureError(f"local attachment upload exceeded {timeout:g}s")
-            return self.request(method, path, body, headers, timeout=left)
+            return self.request(method, path, body, headers, timeout=left, request_id=request_id)
 
         # Generate independent deterministic bytes at the source, without a fixture file or SSH transfer.
         payload = hashlib.shake_256(marker.encode()).digest(size)
         digest = hashlib.sha256(payload).hexdigest()
-        code, raw = send("POST", "/api/attachments/start", {
+        code, raw, request_id = send("POST", "/api/attachments/start", {
             "docId": doc, "name": f"{marker}.bin", "contentType": "application/octet-stream",
             "size": size, "sha256": digest,
-        })
+        }, request_id=True)
         if code != 200:
-            raise FixtureError(f"attachment start HTTP {code}")
+            try:
+                response = json.loads(raw)
+                error = response.get("error", "unclassified")
+            except (ValueError, AttributeError):
+                error = "unparseable response"
+            try:
+                _, state = self.request("POST", "/api/sync", {"action": "status"}, timeout=2)
+                active = json.loads(state).get("status", {}).get("state")
+            except (OSError, http.client.HTTPException, ValueError, FixtureError):
+                active = "unavailable"
+            raise FixtureError(f"attachment start HTTP {code}, error {error!r}, request {request_id or 'unknown'}, "
+                               f"sync state {active!r}")
         started = json.loads(raw)
         prefix = f"/api/attachments/{started['uploadId']}"
         headers = {"X-Atlas-Upload-Key": started["uploadKey"], "Content-Type": "application/octet-stream"}

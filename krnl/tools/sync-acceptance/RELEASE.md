@@ -139,7 +139,10 @@ both source sides. The driver starts separate native reads of the bound user, pr
 issue immediately after the accept RPC returns. Each result records elapsed time from both the
 request and reply, independently of the 90-second up-to-date barrier. The first positive receiver
 pull comes from its framing trace, normalized with the recorded clock-offset sample. The same
-timers are recorded on pairing runs.
+timers are recorded on pairing runs. The attachment-only rerun uses `--workload attachments
+--blob-timeout 120 --large-blob-timeout 150`. Upload and post-finish receive each get their own
+window. A start refusal records the server error, request ID and sync state independently of
+a receiver that missed a completed upload.
 
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 

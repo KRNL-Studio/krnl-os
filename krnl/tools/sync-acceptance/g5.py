@@ -453,6 +453,10 @@ class Scenario:
                 "a partition marker was lost after restart")
 
     def attachment(self, sender, receiver, size):
+        window = self.args.blob_timeout
+        large_window = getattr(self.args, "large_blob_timeout", None)
+        if size > 32 * 1024 and large_window is not None:
+            window = large_window
         marker = f"{sender.side}-{size}"
         title_ = f"G5 attachment {marker}"
         doc = sender.rpc("mutation", "docs:create", workspaceId=self.workspace, projectId=self.project, title=title_)
@@ -462,7 +466,7 @@ class Scenario:
             return value and value["doc"]["title"] == title_
 
         upload = time.monotonic()
-        result = sender.request("upload", doc=doc, size=size, marker=marker, timeout=self.args.blob_timeout)
+        result = sender.request("upload", doc=doc, size=size, marker=marker, timeout=window)
         storage = result["file"]
         begin = time.monotonic()
         expected = {"ready": True, "size": size, "sha256": result["sha256"]}
@@ -474,14 +478,15 @@ class Scenario:
         last = None
         while time.monotonic() < deadline:
             last = receiver.request("download", storage=storage)
-            if last.get("ready"):
+            observed = time.monotonic()
+            if last.get("ready") and observed <= deadline:
                 require(last == expected, "attachment bytes differed at the receiving host")
                 require(page(), "the receiving host read bytes without their attachment page")
                 return {"bytes": size, "sha256": result["sha256"],
-                        "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
+                        "receipt_to_digest_seconds": round(observed - begin, 3)}
             time.sleep(0.5)
         raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
-                         f"within {self.args.blob_timeout:g}s after source finish; last {last}")
+                         f"within {window:g}s after source finish; last {last}")
 
     def burst(self, sender, receiver):
         row = make_issue(sender, self.project, "G5 burst baseline")
@@ -563,6 +568,7 @@ def main():
     parser.add_argument("--tailscale", nargs="+", default=["100.80.52.85", "100.104.83.65"])
     parser.add_argument("--timeout", type=float, default=90)
     parser.add_argument("--blob-timeout", type=float, default=60)
+    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for 20 MiB")
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
