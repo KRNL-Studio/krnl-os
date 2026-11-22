@@ -1662,16 +1662,14 @@ mod v2 {
             Ok(streams)
         }
 
-        fn save_key(&self, key: &V2BatchKey) -> Result<()> {
-            let scope = route_key("scope-key/2", key.scope())?;
-            if let Some(existing) = self.db().kv_get(&scope)? {
-                ensure!(existing.as_slice() == key.id().0, "competing scoped epoch keys");
-            }
-            let secret = format!("batch-key/2/{}", hex::encode(key.id().0));
-            self.db().kv_set_all(&[(&scope, &key.id().0), (&secret, key.secret_bytes())])
+        pub(super) fn key_conflicted(&self, scope: &Scope) -> Result<bool> {
+            Ok(self.db().kv_get(&route_key("scope-key-conflict/2", scope)?)?.is_some())
         }
 
-        fn batch_key(&self, scope: &Scope, id: KeyId) -> Result<Option<V2BatchKey>> {
+        pub(super) fn batch_key(&self, scope: &Scope, id: KeyId) -> Result<Option<V2BatchKey>> {
+            if self.key_conflicted(scope)? {
+                return Ok(None);
+            }
             let secret = format!("batch-key/2/{}", hex::encode(id.0));
             self.db()
                 .kv_get(&secret)?
@@ -1683,12 +1681,27 @@ mod v2 {
                 .transpose()
         }
 
+        fn keep_scoped_key(
+            &self,
+            key: &V2BatchKey,
+            recipient: DeviceId,
+            wrap: &SignedScopedWrap,
+            bytes: &[u8],
+        ) -> Result<()> {
+            let scope = key.scope();
+            let slot = route_key("scope-key/2", scope)?;
+            let conflict = route_key("scope-key-conflict/2", scope)?;
+            let secret = format!("batch-key/2/{}", hex::encode(key.id().0));
+            self.db().keep_v2_scoped_key(&slot, &conflict, &secret, key, recipient, wrap.hash(), bytes)
+        }
+
         /// The authority creates and wraps the exact signed current epoch key. Retries do not
         /// add a second wrap for the same eligible recipient in an epoch.
         pub fn publish_keys(&self, scope: &Scope) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             let (state, log) = self.graph()?;
             ensure!(self.is_active(&state)?, "v2 profile is not active");
+            ensure!(!self.key_conflicted(scope)?, "scope epoch has competing keys; rotate to a new epoch");
             let key = match make_v2_epoch_key(&state, &log, scope, &self.profile.device) {
                 Ok(key) => key,
                 Err(error) => {
@@ -1714,13 +1727,14 @@ mod v2 {
                     )?
                 }
             };
-            self.save_key(key.batch_key())?;
             let mut after = None;
             loop {
                 let page = wrap_v2_page(&state, &log, &key, &self.profile.device, after, 64)?;
                 for (recipient, wrap) in page.records {
                     let route = V2HistoryRoute::Key(scope.clone(), recipient);
-                    if !self.db().v2_has_history(&route, Default::default())? {
+                    if recipient == self.profile.device.id() {
+                        self.keep_scoped_key(key.batch_key(), recipient, &wrap, &postcard::to_stdvec(&wrap)?)?;
+                    } else if !self.db().v2_has_history(&route, Default::default())? {
                         self.db().keep_v2_history(&route, wrap.hash(), &postcard::to_stdvec(&wrap)?, None)?;
                     }
                 }
@@ -1752,12 +1766,19 @@ mod v2 {
                 Ok(Some((u64::try_from(next)?, plan)))
             })?;
             let Some((next, plan)) = next else { return Ok(None) };
+            let written_at =
+                replay_at(&state.workspace, &log, &plan.frontier)?.context("missing captured write frontier")?;
             let mut sealed = Vec::new();
             for (scope, mutations) in plan.groups {
                 let stream = V2Stream { scope, author: local };
                 if !cut_heads(&state, &stream)?.is_empty() {
                     let id = Hash32::of(&serde_json::to_vec(&("fenced-outbox/2", next, &stream))?);
                     self.db().refuse(&id, "a signed cut excluded an unsealed local transaction group")?;
+                    continue;
+                }
+                if v2_scope_needs_rotation(&written_at, &log, &stream.scope)? {
+                    let id = Hash32::of(&serde_json::to_vec(&("rotation-outbox/2", next, &stream))?);
+                    self.db().refuse(&id, "unsealed write used an epoch already pending rotation at capture")?;
                     continue;
                 }
                 if uncapped_stream(&state, &stream) == Some(stream.scope.epoch) {
@@ -1912,9 +1933,10 @@ mod v2 {
                 }
                 let mut after = before;
                 let mut link = before.hash;
+                let conflicted = self.key_conflicted(&stream.scope)?;
                 while let Some(hash) = link {
                     let node = self.db().v2_branch_link(stream, hash)?.context("accepted head has no retained link")?;
-                    if eligibility(self.db(), &state, stream, node)? == Eligibility::Eligible {
+                    if !conflicted && eligibility(self.db(), &state, stream, node)? == Eligibility::Eligible {
                         break;
                     }
                     repair.insert(hash.0, BatchEligibilityV2::Excluded);
@@ -1931,7 +1953,8 @@ mod v2 {
                 }
             }
             let exclude_intent = if let Some((stream, link)) = &intent {
-                if eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible
+                if self.key_conflicted(&stream.scope)?
+                    || eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible
                     || !v2_key_reader(&state, &stream.scope, self.profile.device.id())
                 {
                     repair.insert(link.hash.0, BatchEligibilityV2::Excluded);
@@ -2211,6 +2234,7 @@ mod v2 {
                 }
             }
             let scope = admitted.context("local mutation has no authorized, single-audience route")?;
+            ensure!(!v2_scope_needs_rotation(state, log, &scope)?, "scope needs rotation before capturing writes");
             groups.entry(scope).or_default().push(mutation);
         }
         seal::check_outbox(state, local, &groups)?;
@@ -2443,6 +2467,9 @@ mod v2 {
                 _ => bail!("unsupported profile route"),
             };
             ensure!(self.can_exchange(state, peer, scope), "peer or local device cannot read the signed scope");
+            if direction == Direction::Send {
+                ensure!(!self.key_conflicted(scope)?, "scope epoch has competing keys");
+            }
             Ok(())
         }
     }
@@ -2517,13 +2544,7 @@ mod v2 {
                     verified.serve(&state, &log, peer, *recipient)?;
                     let key = verified.open(&state, &log, &self.profile.device)?;
                     ensure!(key.batch_key().scope() == scope, "wrap belongs to a different scope");
-                    self.save_key(key.batch_key())?;
-                    self.db().keep_v2_history(
-                        &V2HistoryRoute::Key(scope.clone(), *recipient),
-                        chunk.hash,
-                        &bytes,
-                        None,
-                    )?;
+                    self.keep_scoped_key(key.batch_key(), *recipient, &wrap, &bytes)?;
                 }
                 Target::History(V2HistoryRoute::Batch(stream)) | Target::Proof { stream, .. } => {
                     self.keep_batch(&state, &log, stream, chunk.hash, &bytes)?;
@@ -3067,6 +3088,108 @@ mod v2_tests {
                 restarted.profile.store.read(|r| r.get(Table::Issues, &first)).unwrap().unwrap()["title"],
                 "within cut"
             );
+        }
+    }
+
+    #[test]
+    fn v2_profile_known_removal_blocks_capture_until_a_fresh_key_can_seal() {
+        let f = Fixture::new(true);
+        let (before, log) = f.a.graph().unwrap();
+        let old = crate::keys::make_v2_epoch_key(&before, &log, &f.issues, &f.a_profile.device).unwrap();
+        let retired = f.stream(&f.b_profile);
+        f.a.retain_controls(&[f.removal(&f.b_profile, &retired, Default::default())]).unwrap();
+        let write = |title| {
+            f.a_profile.store.write(|w| {
+                w.insert(
+                    Table::Issues,
+                    doc(json!({
+                        "title":title, "projectId":f.project.id(), "workspaceId":f.issues.workspace.id()
+                    })),
+                )
+            })
+        };
+        assert!(write("private during rotation").is_err());
+        assert_eq!(f.a_profile.store.read(|r| r.count(Table::Issues, &[])).unwrap(), 0);
+        assert_eq!(f.a.seal_outbox().unwrap(), None);
+
+        let scope = Scope { epoch: 2, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let author = f.a_profile.device.id();
+        let user = before.live_device(&author).unwrap().0.card.user;
+        f.a.author_control(
+            Control::SetPolicy {
+                policy: ScopePolicy { address, epoch: 2, grants: BTreeMap::from([(user, ScopeRight::Edit)]) },
+                cuts: vec![],
+            },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        let id = write("private after removal").unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        let stream = V2Stream { scope: scope.clone(), author };
+        let route = V2HistoryRoute::Batch(stream.clone());
+        let chunk = f.a.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES).unwrap().unwrap();
+        let batch: crate::seal::V2Batch = postcard::from_bytes(&chunk.bytes).unwrap();
+        let (now, log) = f.a.graph().unwrap();
+        let auth = || batch.authenticate(&now, &log).unwrap();
+        let old_key = crate::seal::V2BatchKey::new(scope.clone(), old.batch_key().secret_bytes()).unwrap();
+        assert!(auth().open(&now, &log, f.a.db(), |_, _| Some(old_key)).is_err());
+        let opened = auth().open(&now, &log, f.a.db(), |scope, id| f.a.batch_key(scope, id).unwrap()).unwrap();
+        assert_eq!(opened.mutations[0].row.id(), id);
+    }
+
+    #[test]
+    fn v2_profile_retains_competing_verified_wraps_and_blocks_either_key_after_restart() {
+        for reverse in [false, true] {
+            let f = Fixture::new(false);
+            assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+            let (state, log) = f.a.graph().unwrap();
+            let first = crate::keys::make_v2_epoch_key(&state, &log, &f.issues, &f.a_profile.device).unwrap();
+            let second = first.competing_key();
+            let reader = f.b_profile.device.id();
+            let route = V2HistoryRoute::Key(f.issues.clone(), reader);
+            let wraps = [&first, &second].map(|key| {
+                crate::keys::wrap_v2_page(&state, &log, key, &f.a_profile.device, None, 16)
+                    .unwrap()
+                    .records
+                    .into_iter()
+                    .find(|(to, _)| *to == reader)
+                    .unwrap()
+                    .1
+            });
+            let order = if reverse { [1, 0] } else { [0, 1] };
+            for i in order {
+                let wrap = &wraps[i];
+                let bytes = postcard::to_stdvec(wrap).unwrap();
+                let chunk =
+                    crate::store::V2Chunk { position: 1, hash: wrap.hash(), offset: 0, total: bytes.len(), bytes };
+                let peer = f.a_profile.device.id();
+                f.b.db().stage_v2_chunk(peer, &chunk).unwrap();
+                f.b.commit(
+                    peer,
+                    &crate::net::framing::Target::History(route.clone()),
+                    &PageItem::Chunk(chunk),
+                    f.b.db(),
+                )
+                .unwrap();
+            }
+            for key in [&first, &second] {
+                assert!(f.b.batch_key(&f.issues, key.batch_key().id()).unwrap().is_none());
+            }
+            assert!(f.b.key_conflicted(&f.issues).unwrap());
+            drop(f.b);
+            drop(f.b_profile);
+            let reopened = f.b_disk.reopen(f.b_pub.clone());
+            reopened.recover().unwrap();
+            for key in [&first, &second] {
+                assert!(reopened.batch_key(&f.issues, key.batch_key().id()).unwrap().is_none());
+            }
+            let one =
+                reopened.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES).unwrap().unwrap();
+            let two =
+                reopened.db().v2_chunk(&route, one.continuation(), crate::store::V2_FRAME_BYTES).unwrap().unwrap();
+            assert_ne!(one.hash, two.hash);
         }
     }
 

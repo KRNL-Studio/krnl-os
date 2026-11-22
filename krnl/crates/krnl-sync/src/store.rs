@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::keys::{ScopeKey, SignedKeyRecord};
 use crate::scope::Scope;
-use crate::seal::{Batch, BatchHeader};
+use crate::seal::{Batch, BatchHeader, V2BatchKey};
 
 pub const V2_FRAME_BYTES: usize = 256 * 1024;
 pub const V2_ROUND_BYTES: usize = 8 * 1024 * 1024;
@@ -532,6 +532,50 @@ impl SyncDb {
         let inserted = Self::put_v2_history(&tx, route, hash, body, link)?;
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Keep the signed evidence and update key availability in one database transaction.
+    /// Two distinct wraps suffice to fence the epoch indefinitely, including after restart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep_v2_scoped_key(
+        &self,
+        slot: &str,
+        conflict: &str,
+        secret: &str,
+        key: &V2BatchKey,
+        recipient: DeviceId,
+        hash: Hash32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Vec<u8>> =
+            tx.query_row("select v from kv where k = ?1", [slot], |r| r.get(0)).optional()?;
+        let blocked: bool = tx.query_row("select exists(select 1 from kv where k = ?1)", [conflict], |r| r.get(0))?;
+        if blocked {
+            return Ok(());
+        }
+        if existing.as_deref() != Some(&key.id().0)
+            || !tx.query_row(
+                "select exists(select 1 from v2_history where route = ?1)",
+                [V2HistoryRoute::Key(key.scope().clone(), recipient).encoded()?],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            Self::put_v2_history(&tx, &V2HistoryRoute::Key(key.scope().clone(), recipient), hash, bytes, None)?;
+        }
+        if let Some(previous) = existing.filter(|previous| previous.as_slice() != key.id().0) {
+            let mut ids = [previous, key.id().0.to_vec()];
+            ids.sort_unstable();
+            tx.execute("insert into kv (k, v) values (?1, ?2)", (conflict, ids.concat()))?;
+        } else {
+            tx.execute(
+                "insert or ignore into kv (k, v) values (?1, ?2), (?3, ?4)",
+                (slot, key.id().0, secret, key.secret_bytes()),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn v2_outbound_cursor(&self) -> Result<u64> {

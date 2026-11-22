@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: sync capture and scoped keys fail closed across rotation
+
+Capture rolls back shared writes while their signed scope requires rotation. Sealing
+checks the persisted capture frontier as well, including plans created by older
+builds. The encrypted sync database commits a conflict marker and the competing
+verified wraps together. A conflicted epoch has no usable key or materialized
+batch prefix. A signed rotation makes the new epoch independently eligible.
+
 ## 22 Nov 2026: retiring sync write streams preserves their cuts
 
 A policy that takes Edit away must advance the epoch and explicitly cut each affected
