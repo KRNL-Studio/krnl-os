@@ -6,8 +6,8 @@ import subprocess
 from faults import CATCH_UP_RESTARTS, REMOVAL_ORDERS, restart_after_checkpoint
 from profile_state import caught_up
 from support import (
-    H1, attach_pair, connect, eventually, issue, issue_row, opted_in,
-    paired, provision, provision_seam, require, user_is, wait_issue,
+    H1, attach_pair, connect, control, eventually, issue, issue_row, opted_in,
+    paired, provision, provision_seam, require, status, user_is, wait_issue,
 )
 
 
@@ -170,9 +170,10 @@ def store_and_forward(run):
             opted_in(harness, c)
             paired(a, c)
 
-            # Neither B nor C has a direct hint for the other yet. The marker is
-            # signed after C's admission. Waiting for B's accepted head also waits
-            # for the signed ancestors B needs to serve subsequent pulls from C.
+            # The welcome includes A's endpoint. Hold C offline before A
+            # authors the marker, then resume C only after A is stopped.
+            control(c, "pause", paused=True)
+            require(status(c)["address"] is None, "C still serves sync while paused")
             title = "Authored by A, retained by B, read by C"
             marker = issue(a, project, title)
             wait_issue(b, marker, title, harness.timeout)
@@ -190,6 +191,7 @@ def store_and_forward(run):
                 eventually("B to retain A's accepted marker head", retained, harness.timeout)
             harness.stop(a)
             connect(c, b, harness.timeout)
+            control(c, "pause", paused=False)
             user_is(c, owner, person, harness.timeout)
             wait_issue(c, marker, title, harness.timeout)
             require(issue_row(b, marker) == issue_row(c, marker), "B and C materialized the relayed issue differently")
