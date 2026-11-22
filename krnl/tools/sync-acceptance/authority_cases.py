@@ -69,15 +69,15 @@ def native_launch_fence(run):
         } for _ in range(2)]
         answers = race(lambda args: send("run_claim", args), claims, harness.timeout)
         winners = []
-        for claim, (status, body) in zip(claims, answers):
+        for claim, (http_status, body) in zip(claims, answers):
             result = body.get("result", {})
-            if status == 200 and result.get("won") is True:
+            if http_status == 200 and result.get("won") is True:
                 require("fence" in result and "token" not in result, "the shared reservation leaked its launch token")
                 winners.append((claim, result["fence"]))
             else:
-                require((status == 200 and result.get("won") is False)
-                        or (status == 409 and body.get("error", {}).get("code") == "conflict"),
-                        f"the competing claim returned HTTP {status} ({body.get('error', {}).get('code')})")
+                require((http_status == 200 and result.get("won") is False)
+                        or (http_status == 409 and body.get("error", {}).get("code") == "conflict"),
+                        f"the competing claim returned HTTP {http_status} ({body.get('error', {}).get('code')})")
         require(len(winners) == 1, f"expected one authority reservation, got {len(winners)}")
         (winner, fence), = winners
         redemption = {
