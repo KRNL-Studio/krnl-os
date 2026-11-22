@@ -2,6 +2,7 @@
 """Rehearse production G5 across the Mac and ROG. SSH only carries local control."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
@@ -32,6 +33,7 @@ SOURCES = {
     "pause and restart": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
     "small attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "20 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "attachment backlog": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
     "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
 }
@@ -394,7 +396,7 @@ class Scenario:
         workloads = self.result["workloads"]
         if not self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed):
             extra = getattr(self.args, "late_seed_timeout", 0)
-            if "burst" not in workloads or not extra:
+            if not extra or not set(workloads).intersection(("burst", "attachments", "large", "attachment-backlog")):
                 return
             self.result["admission_timing"]["late_seed_extra_seconds"] = extra
             self.admission_samples(timeout + extra)
@@ -411,6 +413,8 @@ class Scenario:
                 self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
         if "attachments" in workloads or "large" in workloads:
             self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
+        if "attachment-backlog" in workloads:
+            self.check(f"attachment backlog/{a.side}-to-{b.side}", lambda: self.attachment_backlog(a, b))
         if "restart" in workloads:
             self.check("pause and restart", self.pause_and_restart)
         if "burst" in workloads:
@@ -507,6 +511,77 @@ class Scenario:
         raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
                          f"within {window:g}s after source finish; last {last}")
 
+    def attachment_backlog(self, sender, receiver):
+        name = f"G5 attachment backlog {sender.side}"
+        doc = sender.rpc("mutation", "docs:create", workspaceId=self.workspace, projectId=self.project, title=name)
+        database = sender.rpc("mutation", "databases:create", workspaceId=self.workspace, projectId=self.project,
+                              name=name, properties=[{"id": "title", "name": "Name", "type": "title"}])
+        row = sender.rpc("mutation", "databases:rowsAdd", databaseId=database, rows=[{"title": name}])["ids"][0]
+
+        def title_here():
+            try:
+                projected = receiver.rpc("query", "databases:row", databaseId=database, rowId=row)
+            except CheckError as error:
+                if str(error).endswith(": not_found"):
+                    return None
+                raise
+            return projected and projected["values"]["title"]
+
+        poll("backlog row baseline", self.args.timeout, lambda: title_here() == name)
+        sizes_kib = (100, 256, 512, 1024, 2048, 5120)
+        manifest_path = self.logs / f"{sender.side}-attachment-backlog.json"
+        upload_timeout = self.args.large_blob_timeout or self.args.blob_timeout
+        files = []
+        receiver.control("pause", paused=True)
+        queued = time.monotonic()
+        try:
+            require(receiver.status()["address"] is None, "backlog receiver advertised a paused endpoint")
+            for index in range(300):
+                size = sizes_kib[index % len(sizes_kib)] * 1024
+                receipt = sender.request("upload", doc=doc, size=size, marker=f"{sender.side}-backlog-{index:03}",
+                                         timeout=upload_timeout)
+                files.append(receipt)
+            require(len({receipt["file"] for receipt in files}) == len(files), "duplicate backlog storage IDs")
+            require(not receiver.request("download", storage=files[-1]["file"]).get("ready"),
+                    "the paused peer read the final file before the backlog started")
+            queue_seconds = time.monotonic() - queued
+        finally:
+            manifest_path.write_text(json.dumps(files, indent=2) + "\n")
+            receiver.control("pause", paused=False)
+
+        marker = name + " concurrent row edit"
+        sender.rpc("mutation", "databases:rowsUpdate", databaseId=database, batchId=doc,
+                   edits=[{"rowId": row, "values": {"title": marker}}])
+        started = time.monotonic()
+        deadline = started + self.args.backlog_timeout
+        pending = deque(files)
+        row_receipt = None
+        while pending and time.monotonic() < deadline:
+            if row_receipt is None and title_here() == marker:
+                row_receipt = {"row_seconds": round(time.monotonic() - started, 3),
+                               "files_pending_at_row": len(pending)}
+            for _ in range(min(16, len(pending))):
+                if time.monotonic() >= deadline:
+                    break
+                expected = pending.popleft()
+                digest = receiver.request("download", storage=expected["file"])
+                if digest.get("ready") and time.monotonic() <= deadline:
+                    require(digest == {"ready": True, "size": expected["size"], "sha256": expected["sha256"]},
+                            f"backlog file {expected['file']} did not match its exact source bytes")
+                else:
+                    pending.append(expected)
+            if pending:
+                time.sleep(0.05)
+        evidence = {"files": len(files), "bytes": sum(receipt["size"] for receipt in files),
+                    "verified_files": len(files) - len(pending), "queue_seconds": round(queue_seconds, 3),
+                    "receive_seconds": round(time.monotonic() - started, 3), "manifest": str(manifest_path),
+                    **(row_receipt or {})}
+        self.result["attachment_backlog"] = evidence
+        require(not pending, f"{len(pending)} attachments remained after {self.args.backlog_timeout:g}s")
+        require(row_receipt and row_receipt["row_seconds"] <= self.args.timeout,
+                f"the concurrent row missed its {self.args.timeout:g}s window before the attachment backlog drained")
+        return evidence
+
     def burst(self, sender, receiver):
         row = make_issue(sender, self.project, "G5 burst baseline")
         poll("burst baseline on receiver", self.args.timeout, lambda: title(receiver, row) == "G5 burst baseline")
@@ -596,18 +671,20 @@ def main():
                         help="Run a separate 500-edit burst from each device of the same pair")
     parser.add_argument("--blob-timeout", type=float, default=60)
     parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for 20 MiB")
+    parser.add_argument("--backlog-timeout", type=float, default=1800, help="Receive window for the 300-file backlog")
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
-    parser.add_argument("--workload", action="append", choices=("onboarding", "app", "attachments", "large", "restart", "burst"),
+    parser.add_argument("--workload", action="append",
+                        choices=("onboarding", "app", "attachments", "large", "attachment-backlog", "restart", "burst"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
                                  for admission in ("pair", "invite")])
     args = parser.parse_args()
-    deadlines = (args.timeout, args.blob_timeout, args.startup_timeout)
+    deadlines = (args.timeout, args.blob_timeout, args.startup_timeout, args.backlog_timeout)
     if args.large_blob_timeout is not None:
         deadlines += (args.large_blob_timeout,)
     if any(not 0 < limit < float("inf") for limit in deadlines) or not 0 <= args.late_seed_timeout < float("inf"):
@@ -661,6 +738,11 @@ def main():
                     "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
                 }, indent=2) + "\n")
                 temp.replace(results)
+                if logs:
+                    profile = args.scratch / label / "mac" / "profile"
+                    for database in (profile / "krnl.db", profile / "krnl.db.sync" / "sync.db"):
+                        for suffix in ("", "-wal", "-shm"):
+                            database.with_name(database.name + suffix).unlink(missing_ok=True)
     if all(paths.values()):
         try:
             gate = supplied_path_logs(SimpleNamespace(args=SimpleNamespace(
