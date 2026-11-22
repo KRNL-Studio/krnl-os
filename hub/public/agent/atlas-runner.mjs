@@ -826,28 +826,27 @@ function scopesWork() {
   return scopes;
 }
 
-// systemd-run's spawn event only confirms the wrapper. The helper reports the target's
-// own spawn event and leaves its three streams attached to the runner.
+// The helper reports both the target's own spawn and its outcome. The target keeps
+// its streams attached to the runner, and the outcome never depends on the helper's signal handlers.
 const SCOPED_EXEC = String.raw`
   const { createConnection } = require('node:net');
   const { spawn } = require('node:child_process');
   const [socket, file, ...args] = process.argv.slice(1);
+  // The wrapper has to survive signals the target may choose to handle.
+  for (const signal of ['SIGINT', 'SIGQUIT', 'SIGTERM']) process.on(signal, () => {});
   const hello = createConnection(socket);
   hello.on('error', () => { process.exitCode ||= 127; });
   hello.once('connect', () => {
     const refused = (error) => {
-      hello.end('0' + error.message);
+      hello.end('0' + JSON.stringify(error.message) + '\n');
       process.exitCode = 127;
     };
     let target;
     try { target = spawn(file, args, { stdio: 'inherit' }); }
     catch (error) { return refused(error); }
     target.once('error', refused);
-    target.once('spawn', () => hello.end('1'));
-    target.once('exit', (code, signal) => {
-      if (signal) process.kill(process.pid, signal);
-      else process.exitCode = code;
-    });
+    target.once('spawn', () => hello.write('1\n'));
+    target.once('exit', (code, signal) => hello.end('E' + JSON.stringify([code, signal]) + '\n'));
   });
 `;
 
@@ -856,21 +855,35 @@ async function execProof() {
   const file = path.join(dir, 'ready');
   let client;
   const server = createServer();
-  const reply = new Promise((resolve) => {
-    server.on('connection', (connection) => {
-      client = connection;
-      let data = '';
-      client.setEncoding('utf8');
-      client.on('data', (chunk) => {
-        data += chunk;
-        if (data.length > 4096) client.destroy();
-      });
-      client.on('error', () => {});
-      client.on('end', () => {
-        if (data === '1') resolve({ started: true });
-        else if (data.startsWith('0')) resolve({ error: new Error(data.slice(1)) });
-      });
+  let started, ended;
+  const reply = new Promise((resolve) => { started = resolve; });
+  const exited = new Promise((resolve) => { ended = resolve; });
+  server.once('connection', (connection) => {
+    client = connection;
+    let buffer = '';
+    connection.setEncoding('utf8');
+    connection.on('data', (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 4096) return connection.destroy();
+      let lf;
+      while ((lf = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, lf);
+        buffer = buffer.slice(lf + 1);
+        try {
+          if (line === '1') started({ started: true });
+          else if (line.startsWith('0')) started({ error: new Error(JSON.parse(line.slice(1))) });
+          else if (line.startsWith('E')) {
+            const [code, signal] = JSON.parse(line.slice(1));
+            if ((Number.isInteger(code) && signal === null) || (code === null && typeof signal === 'string')) ended([code, signal]);
+          }
+        } catch {
+          connection.destroy();
+          break;
+        }
+      }
     });
+    connection.on('error', () => {});
+    connection.on('close', () => ended(null));
   });
   const close = () => {
     client?.destroy();
@@ -879,7 +892,7 @@ async function execProof() {
   };
   try {
     await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
-    return { file, reply, close };
+    return { file, reply, exited, close };
   } catch (e) {
     close();
     throw e;
@@ -1345,11 +1358,10 @@ async function launch(run, started, claim, pending) {
   const outcome = await Promise.race(proof
     ? [proof.reply, failed, exited.then(async () => Promise.race([proof.reply, sleep(250).then(() => unknown)])), expired]
     : [spawned, failed, expired]);
-  proof?.close();
   if (outcome.started) say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
 
   // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
-  const end = async (code, signal, err, uncertain) => {
+  const end = async (code, signal, err, uncertainty) => {
     if (entry.done) return;
     entry.done = true;
     clearInterval(entry.tailTimer);
@@ -1377,7 +1389,7 @@ async function launch(run, started, claim, pending) {
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
     try {
       const ended = { status, exit, tail: out, ...kept };
-      if (uncertain) return await finalReport({ ...ended, retain: true, tail: note("target startup could not be confirmed. The run is held.") }, false);
+      if (uncertainty) return await finalReport({ ...ended, retain: true, tail: note(uncertainty) }, false);
       if (err) return await finalReport(ended);
       const unverified = async () => {
         const message = 'could not verify that every process stopped. The run is held.';
@@ -1423,8 +1435,9 @@ async function launch(run, started, claim, pending) {
     }
   };
   if (outcome.error) {
+    proof?.close();
     if (outcome.uncertain) terminate(entry, 'stopped');
-    await end(null, null, outcome.error, outcome.uncertain);
+    await end(null, null, outcome.error, outcome.uncertain && 'target startup could not be confirmed. The run is held.');
     return;
   }
   entry.tailTimer = setInterval(() => {
@@ -1442,7 +1455,15 @@ async function launch(run, started, claim, pending) {
       .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
   }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
-  const [code, signal] = await exited;
+  const result = proof
+    ? await Promise.race([proof.exited, exited.then(() => Promise.race([proof.exited, sleep(250).then(() => null)]))])
+    : await exited;
+  proof?.close();
+  if (!result && !entry.killed) {
+    terminate(entry, 'stopped');
+    return end(null, null, null, 'target exit could not be confirmed. The run is held.');
+  }
+  const [code, signal] = result ?? [null, null];
   await end(code, signal);
 }
 

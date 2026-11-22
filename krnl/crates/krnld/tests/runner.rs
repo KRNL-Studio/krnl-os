@@ -763,7 +763,6 @@ async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
     assert!(kept.exists());
 }
 
-
 // TS: hub/tests/atlas-runner.test.ts, saved report replay retries while polling fails (KOB-480).
 #[tokio::test]
 async fn saved_report_replay_retries_during_poll_backoff() {

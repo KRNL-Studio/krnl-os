@@ -833,6 +833,37 @@ test("the MCP server in a run speaks with the run's token, never the key on disk
 
 const reports = (calls: Call[]) => calls.filter((c) => c.action === 'run_update' && c.args.status);
 
+async function scopedSigpipe(standIn: boolean) {
+  const hub = await fakeHub({ owner: true });
+  const copy = kitCopy(hub.url, () => '');
+  const config = JSON.parse(fs.readFileSync(copy.config, 'utf8'));
+  config.agents.fake.cmd = ['/bin/sh', '-c', 'kill -PIPE $$'];
+  fs.writeFileSync(copy.config, JSON.stringify(config));
+  let env: Record<string, string> = { ATLAS_RUNNER_SCOPE: '1' };
+  if (standIn) {
+    const probe = path.join(copy.dir, 'platform.cjs');
+    fs.writeFileSync(probe, "Object.defineProperty(process, 'platform', { value: 'linux' });");
+    fs.writeFileSync(path.join(copy.dir, 'systemd-run'), [
+      '#!/bin/sh', 'while [ "$1" != "--" ]; do shift; done', 'shift', 'exec "$@"', '',
+    ].join('\n'), { mode: 0o700 });
+    fs.writeFileSync(path.join(copy.dir, 'systemctl'), '#!/bin/sh\nprintf inactive\n', { mode: 0o700 });
+    env = { ...env, PATH: `${copy.dir}:${process.env.PATH}`, NODE_OPTIONS: `--require "${probe}"` };
+  }
+  const runner = startKit(copy, env, true);
+  try {
+    expect(await runner.closed, runner.log).toBe(0);
+    expect(reports(hub.calls)).toHaveLength(1);
+    expect(reports(hub.calls)[0].args).toMatchObject({ status: 'failed', tail: expect.stringContaining('killed by SIGPIPE') });
+    expect(reports(hub.calls)[0].args).not.toHaveProperty('exit');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+}
+
+test.skipIf(process.platform === 'win32')('a scoped SIGPIPE uses the target result through a scope stand-in (KOB-396)', () => scopedSigpipe(true));
+test.skipIf(!scopes)('a systemd-scoped target killed by SIGPIPE is reported failed (KOB-396)', () => scopedSigpipe(false));
+
 test.skipIf(!scopes)("[systemd] a held run is not let go of while a process it left going lives, even in a new session", async () => {
   const id = `test-${randomUUID()}`;
   const hub = await fakeHub({ id });

@@ -540,13 +540,46 @@ async fn a_held_run_cannot_signal_its_group_after_the_leader_was_reaped() {
     assert!(pid_alive(pid));
 }
 
+// KOB-396: the terminal observes the target's actual PID, lifetime and exit status.
+#[tokio::test]
+async fn an_unscoped_owner_target_survives_a_terminal_interrupt() {
+    let r = Rig::new(
+        "trap 'echo interrupted > interrupt' INT; echo $$ > left.pid; \
+         while [ ! -e go ]; do sleep .05; done; exit 23",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    let marker = r.code.join("left.pid");
+    eventually(|| marker.exists()).await;
+    let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
+    assert_eq!(terminal.view().pid, Some(pid as u32));
+    terminal.signal(Signal::Interrupt).unwrap();
+    eventually(|| r.code.join("interrupt").exists()).await;
+    assert_eq!(terminal.view().state, State::Running);
+    assert!(r.reports().is_empty());
+    assert!(pid_alive(pid));
+
+    std::fs::write(r.code.join("go"), "").unwrap();
+    ended(started).await;
+    assert_eq!(terminal.view().exit.unwrap().code, Some(23));
+    assert_eq!(r.reports()[0]["status"], "failed");
+    assert_eq!(r.reports()[0]["exit"], 23);
+    assert!(!pid_alive(pid));
+    std::fs::remove_file(marker).unwrap();
+}
+
 #[tokio::test]
 async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_terminal_runs() {
     // `set -m` is job control, as in an interactive shell: the job gets a process group of its
     // own, outside the group the run's process leads, but still in the run's terminal session.
     let r = Rig::new(
         "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
-         ps -o pgid= -p $! > job.group; echo $$ > run.group; printf child-done",
+         ps -o pgid= -p $! > job.group; ps -o pgid= -p $$ > run.group; printf child-done",
         true,
         Options::default(),
         answer,
@@ -574,7 +607,7 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
 async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_the_hold() {
     let r = Rig::new(
         "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
-         ps -o pgid= -p $! > job.group; echo $$ > run.group; exec sleep 60",
+         ps -o pgid= -p $! > job.group; ps -o pgid= -p $$ > run.group; exec sleep 60",
         true,
         Options::default(),
         answer,
