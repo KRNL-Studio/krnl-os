@@ -1049,6 +1049,111 @@ mod tests {
         }
     }
 
+    #[test]
+    fn backup_wire_and_journal_encodings_match_reference_vectors() -> Result<()> {
+        let recovery_vector = format!("{}art", "abandon ".repeat(23));
+        let words = krnl_identity::RecoveryWords::parse(&recovery_vector)?;
+        let owner = UserKeys::from_words(&words);
+        let workspace = WorkspaceId(Hash32([0x11; 32]));
+        let client = Client::new(
+            Loopback { port: 0, lose_commit: AtomicBool::new(false) },
+            Locator(Zeroizing::new([0x22; 32])),
+            workspace,
+            owner.id().0,
+        );
+        let id = Hex([0x33; 16]);
+        let data = json!({
+            "workspace": Hex(workspace.0.0), "ownerKey": Hex(owner.id().0.0), "authorityKey": Hex([0x44; 32]),
+            "receiptKey": Hex([0x55; 32]), "predecessor": Hex([0x66; 32]), "successor": Hex([0x77; 32]),
+        });
+        let (signature, proof) = client.signature("activate", id, &data, SigningKey::Owner(&owner), None)?;
+        let envelope = Envelope { request_id: id, data, signature, proof };
+        assert_eq!(
+            hex::encode(sha256(&canonical(&envelope)?)),
+            "791c692574410cb65c8e4f7f57d46123439943545aaab1582fd7ea899419751f"
+        );
+
+        let mut receipt = ControlReceipt {
+            kind: ReceiptKind::Recover,
+            workspace,
+            backup_id: Hash32(client.target().backup_id.0),
+            predecessor: Hash32([0x66; 32]),
+            successor: Hash32([0x77; 32]),
+            generation: 2,
+            authority: Some(SignPub([0x44; 32])),
+            checkpoint: Some(CheckpointRef { generation: 4, digest: Hash32([0x88; 32]) }),
+            at_ms: 1234,
+            request_id: id.0,
+            signature: Sig([0; 64]),
+        };
+        receipt.signature = owner.sign(Domain::BackupControlReceipt, &receipt.signing_bytes());
+        assert_eq!(
+            hex::encode(sha256(&receipt.signing_bytes())),
+            "98495f158655cff023fb5f0259387656217e23d96fe7b4e0d7d13ca6610eab47"
+        );
+        let record = SignedEntry::from_backup_receipt(owner.id().0, receipt.clone())?;
+        assert_eq!(
+            hex::encode(sha256(&postcard::to_stdvec(&record)?)),
+            "577708560065d04bb2c93b836f27e8b5facda42e4f224096d615c90b62a943b9"
+        );
+
+        let transition = SignedEntry::sign_witnessed_control(
+            workspace,
+            vec![receipt.predecessor],
+            1234,
+            &ControlRecord { predecessor: receipt.predecessor, change: Control::Backup(Box::new(Change::Disable)) },
+            &owner,
+        );
+        let proposal = Proposal { entries: vec![transition], request_id: id.0 };
+        assert_eq!(
+            hex::encode(sha256(&postcard::to_stdvec(&proposal)?)),
+            "fc6d8039dcf23b2d7c7746e380dece1eb475b41186925baca6963f640ec637fb"
+        );
+
+        let chunk = vec![9u8];
+        let upload = Upload {
+            base: None,
+            ciphertext: Ciphertext {
+                manifest: Manifest {
+                    version: 1,
+                    upload_id: id,
+                    generation: 1,
+                    control_generation: 2,
+                    head: Hex([0x44; 32]),
+                    parts: vec![format::Part::from_bytes(&chunk)],
+                },
+                parts: vec![chunk],
+            },
+            part_ids: vec![Hex([0x55; 16])],
+            commit_id: Hex([0x66; 16]),
+        };
+        assert_eq!(
+            hex::encode(sha256(&postcard::to_stdvec(&upload)?)),
+            "076f934897c85851b862b752ca6d9f5afb1622aa8cbfeae11bb5e4adae1f1c85"
+        );
+        let checkpoint = CheckpointReceipt {
+            workspace: Hex(workspace.0.0),
+            backup_id: client.target().backup_id,
+            predecessor: None,
+            checkpoint: upload.ciphertext.manifest.reference()?.into(),
+            head: Hex([0x44; 32]),
+            control_generation: 2,
+            at_ms: 1234,
+            request_id: upload.commit_id,
+            signature: Hex(parse_hex("2f929bb641e072f25dc16bcdbe7806ef7df2e8f4f419b2ab1cbb84812adf825f4525cc9a43ae4aeca374148e1cdf2fd896da944d065d7412957be7937f59fc05")?),
+        };
+        upload.verify_receipt(client.target(), owner.id().0, &checkpoint)?;
+        let challenge = Challenge {
+            nonce: Hex([0x99; 32]),
+            expires_at: 1234,
+            state_hash: Hex(parse_hex("65a02ce0e763bd4168da36e8defa4c300cfe597ea82db5d87fa6031e245c9c9b")?),
+            signature: Hex(parse_hex("99f674c314f003e545548ba7230e47ffabed41b3a51610786904738f9bc17245713fa5c421b1e5fcfb653fd68ee8a5067d6f8072c36be512f044fe32153e660f")?),
+        };
+        client.verify_challenge(id, &challenge, 1233)?;
+        assert!(client.verify_challenge(id, &challenge, 1234).unwrap_err().to_string().contains("expired"));
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires local Postgres and the checkout's hub test dependencies"]
     async fn backup_transport_matches_hosted_receipts_uploads_leases_and_cas() -> Result<()> {

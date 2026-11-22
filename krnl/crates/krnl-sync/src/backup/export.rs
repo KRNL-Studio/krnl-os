@@ -370,3 +370,48 @@ impl Snapshot {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krnl_identity::WorkspaceId;
+
+    #[test]
+    fn backup_private_manifest_and_payload_match_binary_vectors() -> Result<()> {
+        let head = Hash32([0x44; 32]);
+        let manifest = PrivateManifest {
+            format: 1,
+            replay_format: 2,
+            frontier: Frontier {
+                workspace: WorkspaceId(Hash32([0x11; 32])),
+                workspace_row: TypedRowId::new(Table::Workspaces, "m5700000000000000000000000001vwg".into())?,
+                owner_row: TypedRowId::new(Table::Users, "m1700000000000000000000000001vky".into())?,
+                control_head: head,
+                control_generation: 7,
+                log_heads: vec![head],
+                outbox_head: 23,
+                baseline: Hash32([0x55; 32]),
+                streams: vec![],
+                cuts: vec![],
+            },
+            payload_size: 3,
+            payload_digest: format::sha256(b"abc"),
+            payload_parts: vec![format::Part::from_bytes(b"abc")],
+            attachments: vec![],
+        };
+        assert_eq!(
+            hex::encode(format::sha256(&postcard::to_stdvec(&manifest)?)),
+            "9e07c8d20ebcc5a8fa5e235f46d0c18a3bcb4e7e713823232b20f42062595e84",
+        );
+        let payload = ReplayPayload {
+            entries: vec![],
+            baseline_json: b"[]".to_vec(),
+            history: vec![],
+            keys: vec![],
+            attachments: vec![],
+            fences: vec![],
+        };
+        assert_eq!(postcard::to_stdvec(&payload)?, b"\x00\x02[]\x00\x00\x00\x00");
+        Ok(())
+    }
+}
