@@ -35,6 +35,20 @@ const STAGE_RESERVATIONS: usize = V2_CORE_STAGING_BYTES / V2_PEER_STAGING_BYTES;
 // before starting another and use full SQL parts except at the end of the item.
 pub const MAX_LOGICAL_ITEM: usize = V2_PEER_STAGING_BYTES - 64 * 1024;
 
+/// An authenticated peer sent a frame with the wrong checksum for the requested range.
+#[derive(Debug)]
+pub struct BadBlobPart {
+    pub manifest: Hash32,
+}
+
+impl std::fmt::Display for BadBlobPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("attachment part differs from its exact request")
+    }
+}
+
+impl std::error::Error for BadBlobPart {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     History(V2HistoryRoute),
@@ -428,9 +442,12 @@ impl Transport {
         let PageItem::Chunk(chunk) = item else {
             return self.host.commit(peer, target, item, &self.db);
         };
-        if matches!(target, Target::BlobPart { .. }) {
-            // The app owns the durable byte offset. Its staging can be reclaimed
-            // independently of protocol receipts; an old receipt must not skip a part.
+        if let Target::BlobPart { manifest, offset, .. } = target {
+            // The app owns the durable offset. Historical transport receipts can
+            // outlive app staging and must not skip a newly requested range.
+            if part_hash(*manifest, *offset, &chunk.bytes) != chunk.hash {
+                return Err(BadBlobPart { manifest: *manifest }.into());
+            }
             return self.host.commit(peer, target, item, &self.db);
         }
         let _gate = self.staging_gate.lock().unwrap();
@@ -1186,6 +1203,51 @@ mod tests {
             .is_err());
         receive_progress(&mut partial, 0, &PageItem::Chunk(last)).unwrap();
         assert!(partial.is_none());
+    }
+
+    #[test]
+    fn a_damaged_attachment_frame_is_rejected_before_the_host_commit() {
+        use krnl_core::{
+            sync_types::{Feature, Place, TypedRowId},
+            Table,
+        };
+
+        let path = std::env::temp_dir()
+            .join(format!("krnl-bad-attachment-{}", hex::encode(*krnl_identity::crypto::random32())));
+        std::fs::create_dir(&path).unwrap();
+        let transport = Transport {
+            db: Arc::new(SyncDb::open(&path.join("sync.db"), &[9; 32]).unwrap()),
+            host: Arc::new(Host),
+            local: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+            slots: Arc::default(),
+            staging_gate: Mutex::new(()),
+        };
+        let manifest = Hash32([4; 32]);
+        let target = Target::BlobPart {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Workspace,
+                epoch: 1,
+            },
+            manifest,
+            offset: 0,
+        };
+        let hash = part_hash(manifest, 0, b"right");
+        let peer = SecretKey::from_bytes(&[8; 32]).public();
+        let mut chunk = V2Chunk { position: 1, hash, offset: 0, total: 5, bytes: b"wrong".to_vec() };
+        let error = transport.receive(peer, &target, &PageItem::Chunk(chunk.clone())).unwrap_err();
+        assert!(error.to_string().contains("exact request"), "{error:#}");
+        chunk.bytes.copy_from_slice(b"right");
+        transport.receive(peer, &target, &PageItem::Chunk(chunk)).unwrap();
+        drop(transport);
+        for suffix in ["", "-wal", "-shm", ".krnl-lock"] {
+            let file = path.join(format!("sync.db{suffix}"));
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]
