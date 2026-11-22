@@ -85,6 +85,7 @@ pub const FORMAT: u16 = 1;
 /// Signed native controls use a required format so a v1 reader blocks instead of ignoring them.
 pub const CONTROL_FORMAT: u16 = 2;
 pub const BACKUP_FORMAT: u16 = 3;
+const BACKUP_UPGRADE_BODY: &[u8] = b"KRNL backup upgrade v1\0";
 const RECEIPT_PREFIX: &[u8] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xffKRNL receipt v1\0";
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
@@ -768,7 +769,7 @@ impl SignedEntry {
                 parents,
                 signer: key.signer(),
                 at_ms,
-                body: vec![],
+                body: BACKUP_UPGRADE_BODY.to_vec(),
             },
             key,
         )
@@ -845,7 +846,10 @@ impl SignedEntry {
     fn verified(&self) -> Result<Wire> {
         let wire: Wire = postcard::from_bytes(&self.bytes)?;
         wire.signer.key().verify(Domain::LogEntry, &self.bytes, &self.sig)?;
-        if matches!(wire.format, CONTROL_FORMAT | BACKUP_FORMAT) {
+        let recognized_backup = wire.format == BACKUP_FORMAT
+            && (wire.body == BACKUP_UPGRADE_BODY
+                || matches!(postcard::take_from_bytes::<WitnessedControlRecord>(&wire.body), Ok((_, []))));
+        if wire.format == CONTROL_FORMAT || recognized_backup {
             ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
         }
         Ok(wire)
@@ -868,7 +872,9 @@ impl SignedEntry {
                 );
                 (Body::Merge, Some(control))
             }
-            BACKUP_FORMAT if wire.body.is_empty() && matches!(wire.signer, Signer::Device(_)) => (Body::Merge, None),
+            BACKUP_FORMAT if wire.body == BACKUP_UPGRADE_BODY && matches!(wire.signer, Signer::Device(_)) => {
+                (Body::Merge, None)
+            }
             BACKUP_FORMAT => match postcard::take_from_bytes::<WitnessedControlRecord>(&wire.body) {
                 Ok((control, [])) if postcard::to_stdvec(&control)? == wire.body => (Body::Merge, Some(control.into())),
                 _ => (Body::Unknown { must_update: true }, None),
