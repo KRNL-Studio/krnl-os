@@ -18,13 +18,26 @@ export const ARTIFACTS = {
   recoveryWords: 'these are sample words for layout checks only keep your actual recovery words somewhere private and out of shared messages or public places',
 };
 
+export const ADMISSION_ERRORS = {
+  invalid_join_request: 400,
+  admission_authority_required: 403,
+  invitation_role_forbidden: 403,
+  wrong_workspace: 409,
+  invitation_wrong_device: 409,
+  invitation_expired: 409,
+  invitation_revoked: 409,
+  invitation_spent: 409,
+  join_device_replay: 409,
+  admission_scope_unavailable: 409,
+} as const;
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
   rollout_disabled: 403,
   profile_conflict: 409,
   unavailable: 503,
-  principal_unavailable: 503,
+  ...ADMISSION_ERRORS,
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
@@ -32,10 +45,11 @@ type Answer = { status: number; body: SyncReply | { error: ErrorCode } };
 
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
-    state: 'off', optedIn: false, rolloutEnabled: true, paused: false, restartRequired: false, address: null, ...overrides,
+    state: 'off', optedIn: false, rolloutEnabled: true, paused: false, restartRequired: false,
+    recoveryWordsPending: false, address: null, ...overrides,
   };
   const calls: SyncRequest[] = [];
-  let failure: ErrorCode | undefined;
+  let failure: { code: ErrorCode; action?: SyncRequest['action'] } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
   const refuse = (error: ErrorCode): Answer => ({ status: HTTP_ERRORS[error], body: { error } });
@@ -47,12 +61,13 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
   return {
     status,
     calls,
-    failNext: (code: ErrorCode) => { failure = code; },
+    user: { _id: 'provisional-user', name: 'Local person' },
+    failNext: (code: ErrorCode, action?: SyncRequest['action']) => { failure = { code, action }; },
     reply(body: SyncRequest, authorization = `Bearer ${TEST_TOKEN}`): Answer {
       calls.push(body);
       if (authorization !== `Bearer ${TEST_TOKEN}`) return refuse('unauthorized');
-      if (failure) {
-        const answer = refuse(failure);
+      if (failure && (!failure.action || failure.action === body.action)) {
+        const answer = refuse(failure.code);
         failure = undefined;
         return answer;
       }
@@ -67,15 +82,21 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
       switch (body.action) {
         case 'create':
           if (body.workspaceId !== workspaceId || !body.deviceName) return refuse('profile_conflict');
+          if (status.workspaceId) return ok({ recoveryWords: status.recoveryWordsPending ? ARTIFACTS.recoveryWords : null });
           complete();
+          status.recoveryWordsPending = true;
           return ok({ recoveryWords: ARTIFACTS.recoveryWords });
         case 'invite':
           return ok({ invitation: ARTIFACTS.invitation });
         case 'accept':
           if ('invitation' in body && body.invitation === ARTIFACTS.invitation && body.personName && body.deviceName) {
+            status.recoveryWordsPending = true;
             return ok({ request: ARTIFACTS.request, recoveryWords: ARTIFACTS.recoveryWords });
           }
-          if ('request' in body && body.request === ARTIFACTS.request) return ok({ welcome: ARTIFACTS.welcome });
+          if ('request' in body) {
+            // The same signed request returns the same welcome on every successful submission.
+            return body.request === ARTIFACTS.request ? ok({ welcome: ARTIFACTS.welcome }) : refuse('invalid_join_request');
+          }
           if ('welcome' in body && body.welcome === ARTIFACTS.welcome) return complete();
           return refuse('profile_conflict');
         case 'pair_offer':
@@ -105,7 +126,10 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
           if ('request' in body && body.request === ARTIFACTS.recoveryRequest) return ok({ welcome: ARTIFACTS.welcome });
           if ('welcome' in body && body.welcome === ARTIFACTS.welcome) return complete();
           return refuse('profile_conflict');
+        case 'read_pending_words':
+          return ok({ recoveryWords: status.recoveryWordsPending ? ARTIFACTS.recoveryWords : null });
         case 'acknowledge_words':
+          status.recoveryWordsPending = false;
           return ok();
         case 'pause':
           status.paused = body.paused;
@@ -114,6 +138,7 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
         case 'leave':
           status.state = 'removed';
           status.address = null;
+          status.recoveryWordsPending = false;
           return ok();
         case 'peer':
           return ok();

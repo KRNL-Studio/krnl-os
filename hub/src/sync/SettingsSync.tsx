@@ -1,12 +1,14 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useLocation } from 'react-router';
+import { useConvex } from 'convex/react';
+import { api } from '../../convex/_generated/api';
 import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { SettingsSection } from '@/pages/SettingsSection';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
-import { syncControl, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
+import { syncArtifact, syncControl, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
 import { type Step, type StepName } from './flows';
 import { SyncFlow } from './SyncFlow';
 
@@ -57,6 +59,32 @@ export function SettingsSync({ workspace }: { workspace?: Workspace }) {
 
 type StatusRead = { status?: SyncStatus; error?: string };
 
+function useSignedAccount(userId?: string | null) {
+  const client = useConvex();
+  const [account, setAccount] = useState<{ id: string; name: string }>();
+  useEffect(() => {
+    if (!userId) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const verify = async () => {
+      // Fetch directly: the Welcome screen may have cached the provisional local account.
+      const user = await client.query(api.users.me, {}).catch(() => null);
+      if (stopped) return;
+      if (user?._id === userId) {
+        setAccount({ id: userId, name: user.name });
+      } else {
+        timer = setTimeout(() => void verify(), 2500);
+      }
+    };
+    void verify();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [client, userId]);
+  return account;
+}
+
 function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; workspace?: Workspace; back: string }) {
   const workspaceId = workspace?.id ?? '';
   const [draft] = useState(() => draftFor(getToken, workspaceId));
@@ -80,6 +108,10 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
           // A status request that overlaps a command cannot replace that command's newer status.
           if (draft.get() === before) {
             setRead({ status });
+            const step = before.step;
+            if (step?.words && !status.recoveryWordsPending) {
+              draft.set({ step: step.name === 'saveWords' ? null : { ...step, words: undefined } });
+            }
             if (!enabled) return;
           }
         } catch (err) {
@@ -101,6 +133,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   }, [draft, getToken]);
 
   const status = read?.status;
+  const account = useSignedAccount(!workspace && status?.rolloutEnabled && status.state === 'up_to_date' ? status.userId : null);
   if (!status?.rolloutEnabled) {
     return !workspace && read ? <Navigate to={back} replace /> : null;
   }
@@ -109,7 +142,12 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   const wrongWorkspace = !!(workspaceId && status.workspaceId && workspaceId !== status.workspaceId);
   const enrolled = !!status.workspaceId || status.paused || status.state !== 'off';
   const canExchange = !status.paused && ['up_to_date', 'offline_retrying'].includes(status.state);
-  const [summary, detail] = syncStatusText(status);
+  const signedIn = !workspace && account && account.id === status.userId ? account : undefined;
+  const awaitingSignIn = !workspace && !signedIn && !stopped && !status.paused && (status.workspaceId || status.state === 'up_to_date');
+  const [summary, detail] = awaitingSignIn
+    ? ['Catching up', 'This device is receiving workspace changes and setting up your account.']
+    : syncStatusText(status);
+  const showPending = status.recoveryWordsPending && !wrongWorkspace && !status.restartRequired && status.state !== 'removed';
 
   const change = (next: Step | null) => {
     setError('');
@@ -155,20 +193,31 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
           <div role="status" className="space-y-1">
             <p className="text-md font-medium">{summary}</p>
             <p className="text-muted-foreground">{detail}</p>
+            {signedIn && status.state === 'up_to_date' && <p className="wrap-break-word">Signed in as {signedIn.name}.</p>}
           </div>
           {read?.error && <p role="alert" className="text-destructive">{read.error}</p>}
           {wrongWorkspace && <p>This profile syncs a different workspace. Open that workspace’s Settings to manage sync.</p>}
           {status.restartRequired && !wrongWorkspace && (
             <p>Quit and reopen KRNL OS with this same profile. Then return to Settings to continue.</p>
           )}
+          {showPending && !step?.words && (
+            <div className="space-y-2 border-t border-border pt-4">
+              <h3 className="text-md font-semibold">Recovery words still need to be saved</h3>
+              <p className="text-muted-foreground">Show the words when you’re ready to write them down or copy them somewhere private.</p>
+              <Button disabled={saved.busy} onClick={() => void run({ action: 'read_pending_words' }, (reply) => {
+                if (reply.recoveryWords === null) return;
+                change({ ...(step ?? { name: 'saveWords' }), words: syncArtifact(reply, 'recoveryWords') });
+              })}>Show recovery words</Button>
+            </div>
+          )}
           {step && !wrongWorkspace && !status.restartRequired && (!stopped || step.words) && (
             <SyncFlow key={step.name + (step.words ? '-words' : '')} step={step} workspaceId={workspaceId} busy={saved.busy} change={change} run={run} />
           )}
           {!step && !wrongWorkspace && !status.restartRequired && !stopped && (
             <div className="flex flex-wrap items-start gap-2">
-              {!enrolled && workspace?.owner && <Button disabled={saved.busy} onClick={() => choose('create', true)}>Turn on device sync</Button>}
+              {!enrolled && !showPending && workspace?.owner && <Button disabled={saved.busy} onClick={() => choose('create', true)}>Turn on device sync</Button>}
               {!enrolled && workspace && !workspace.owner && <p>A workspace owner can turn on device sync.</p>}
-              {!enrolled && !workspace && (
+              {!enrolled && !showPending && !workspace && (
                 <>
                   <Button disabled={saved.busy} onClick={() => choose('join', true)}>Join with an invitation</Button>
                   <Button disabled={saved.busy} variant="outline" onClick={() => choose('pairStart', true)}>Pair this device</Button>
@@ -192,7 +241,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
                   <Button disabled={saved.busy} variant="ghost" aria-haspopup="dialog" className="text-destructive" onClick={() => setLeaving(true)}>Leave device sync</Button>
                 </>
               )}
-              {!workspace && status.state === 'up_to_date' && (
+              {signedIn && status.state === 'up_to_date' && (
                 <Button render={<Link to={status.workspaceId ? `/w/${status.workspaceId}/inbox` : '/'} reloadDocument />}>
                   Open workspace
                 </Button>
@@ -207,7 +256,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
         onOpenChange={setLeaving}
         contentClassName="max-md:translate-x-0 max-md:translate-y-0"
         title="Leave device sync?"
-        description="This profile will permanently stop sending and receiving workspace changes. The workspace data already on this device stays here. A workspace administrator can remove this device from the workspace separately."
+        description="This profile will permanently stop sending and receiving workspace changes. The workspace data already on this device stays here."
         confirmLabel="Leave device sync"
         destructive
         onConfirm={() => run({ action: 'leave' })}

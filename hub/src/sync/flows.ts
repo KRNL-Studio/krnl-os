@@ -23,10 +23,11 @@ export type Step = {
   output?: Output;
   words?: string;
   code?: string;
+  signedRequest?: string;
 };
 export type StepName =
   | 'create' | 'saveWords'
-  | 'invite' | 'inviteRequest' | 'sendWelcome' | 'join' | 'joinWelcome'
+  | 'invite' | 'inviteRequest' | 'inviteWelcome' | 'sendWelcome' | 'join' | 'joinWelcome'
   | 'pairOffer' | 'pairChallenge' | 'pairCompare' | 'pairApprove' | 'pairSendApproval'
   | 'pairStart' | 'pairAnswer' | 'pairAccept'
   | 'recoveryInfo' | 'recoveryRequest' | 'recover' | 'recoverWelcome';
@@ -35,7 +36,7 @@ type Form = {
   fields: readonly Field[];
   submit: string;
   request: (values: Values, workspaceId: string, code: string) => SyncRequest;
-  advance?: (reply: SyncReply) => Step;
+  advance?: (reply: SyncReply) => Step | null;
 };
 
 type Guide = {
@@ -57,7 +58,7 @@ export const STEPS: Record<StepName, Guide> = {
       fields: ['deviceName'],
       submit: 'Turn on sync',
       request: ({ deviceName }, workspaceId) => ({ action: 'create', workspaceId, deviceName }),
-      advance: (r) => ({ name: 'saveWords', words: syncArtifact(r, 'recoveryWords') }),
+      advance: (r) => r.recoveryWords === null ? null : { name: 'saveWords', words: syncArtifact(r, 'recoveryWords') },
     },
   },
   saveWords: {
@@ -66,7 +67,7 @@ export const STEPS: Record<StepName, Guide> = {
   },
   invite: {
     title: 'Invite a person',
-    instruction: 'Make a single-use invitation and give it privately to the person you want to invite.',
+    instruction: 'Use the device that manages invitations for this workspace, usually the device where sync was turned on. Make a single-use invitation here and send it privately.',
     form: {
       fields: [],
       submit: 'Make invitation',
@@ -77,13 +78,17 @@ export const STEPS: Record<StepName, Guide> = {
   },
   inviteRequest: {
     title: 'Send the invitation',
-    instruction: 'Ask the other person to open Settings from the KRNL OS menu on their device and choose Join with an invitation. Paste the join request they send back here.',
+    instruction: 'Ask the other person to open Settings from the KRNL OS menu and choose Join with an invitation. Paste the join request here, on the same device that made the invitation.',
     form: {
       fields: ['request'],
       submit: 'Make welcome message',
       request: ({ request }) => ({ action: 'accept', request }),
-      advance: (r) => output('sendWelcome', 'Welcome message', syncArtifact(r, 'welcome')),
+      advance: (r) => output('inviteWelcome', 'Welcome message', syncArtifact(r, 'welcome')),
     },
+  },
+  inviteWelcome: {
+    title: 'Send the welcome message',
+    instruction: 'Send this message privately. Ask the person to paste it into Settings on their device. Keep their original join request until they’ve joined.',
   },
   sendWelcome: {
     title: 'Send the welcome message',

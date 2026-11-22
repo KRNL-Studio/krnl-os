@@ -8,7 +8,9 @@ import { SYNC_ERRORS } from '../src/sync/controls';
 import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => '' }));
+const client = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock('../src/auth/index', () => ({ useAuth: () => auth }));
+vi.mock('../src/backend/react', () => ({ useConvex: () => client }));
 
 let root: Root;
 let host: HTMLElement;
@@ -18,6 +20,7 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   auth.deviceSync = true;
   auth.getAccessToken = async () => TEST_TOKEN;
+  client.query.mockReset();
   copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
@@ -32,10 +35,11 @@ afterEach(async () => {
 });
 
 const owner = { id: WORKSPACE, owner: true, admin: true };
-const live = { state: 'up_to_date', optedIn: true, workspaceId: WORKSPACE } as const;
+const live = { state: 'up_to_date', optedIn: true, workspaceId: WORKSPACE, userId: 'signed-user' } as const;
 
 function useFake(fake: ReturnType<typeof fakeSync>) {
   vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  client.query.mockImplementation(async () => fake.user);
   return fake;
 }
 
@@ -173,8 +177,88 @@ test('the inviter copies the invitation, reopens Settings, receives a request an
   expect(fake.calls.at(-1)).toEqual({ action: 'accept', request: ARTIFACTS.request });
   await press('Copy welcome message');
   expect(copy).toHaveBeenLastCalledWith(ARTIFACTS.welcome);
+  await close();
+  await show();
+  await press('Get the same welcome message');
+  expect(fake.calls.at(-1)).toEqual({ action: 'accept', request: ARTIFACTS.request });
+  await press('Copy welcome message');
+  expect(copy).toHaveBeenLastCalledWith(ARTIFACTS.welcome);
   await press('Done');
   expect(button('Invite a person')).toBeDefined();
+});
+
+test('a lost welcome response leaves the exact submitted request available after reopening Settings', async () => {
+  const fake = useFake(fakeSync(live));
+  await show();
+  await press('Invite a person');
+  await press('I have their join request');
+  await type('Join request', ARTIFACTS.request);
+  fake.failNext('unavailable');
+  await submit();
+  expect(alerts()).toEqual([SYNC_ERRORS.unavailable]);
+  await close();
+  await show();
+  expect(field('Join request').value).toBe(ARTIFACTS.request);
+  await submit();
+  expect(fake.calls.filter((call) => call.action === 'accept')).toEqual([
+    { action: 'accept', request: ARTIFACTS.request },
+    { action: 'accept', request: ARTIFACTS.request },
+  ]);
+  expect(field('Welcome message').value).toBe(ARTIFACTS.welcome);
+  expect(localStorage.length).toBe(0);
+  expect(sessionStorage.length).toBe(0);
+});
+
+test.each([false, true])('pending words after a relaunch stay hidden until requested (paused %s)', async (paused) => {
+  const fake = useFake(fakeSync({ ...live, paused, state: paused ? 'off' : 'up_to_date', recoveryWordsPending: true }));
+  await show();
+  expect(text()).toContain('Recovery words still need to be saved');
+  expect(text()).not.toContain(ARTIFACTS.recoveryWords);
+  expect(fake.calls).toEqual([{ action: 'status' }]);
+  await press('Show recovery words');
+  expect(fake.calls.at(-1)).toEqual({ action: 'read_pending_words' });
+  expect(text()).toContain(ARTIFACTS.recoveryWords);
+  await press('I’ve saved my recovery words');
+  expect(fake.calls.at(-1)).toEqual({ action: 'acknowledge_words' });
+  expect(fake.status.recoveryWordsPending).toBe(false);
+  expect(text()).not.toContain(ARTIFACTS.recoveryWords);
+  await close();
+  auth.getAccessToken = async () => TEST_TOKEN;
+  await show();
+  expect(button('Show recovery words')).toBeUndefined();
+  expect(localStorage.length).toBe(0);
+  expect(sessionStorage.length).toBe(0);
+});
+
+test('null pending words means another window has already acknowledged them', async () => {
+  const fake = useFake(fakeSync({ ...live, recoveryWordsPending: true }));
+  await show();
+  fake.status.recoveryWordsPending = false;
+  await press('Show recovery words');
+  expect(fake.calls.at(-1)).toEqual({ action: 'read_pending_words' });
+  expect(alerts()).toEqual([]);
+  expect(button('I’ve saved my recovery words')).toBeUndefined();
+  expect(button('Show recovery words')).toBeUndefined();
+});
+
+test('join remains in catch-up until the queried account matches the signed user', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({ ...live, state: 'catching_up' }));
+  await show(Empty);
+  expect(text()).toContain('Catching up');
+  expect(client.query).not.toHaveBeenCalled();
+  fake.status.state = 'up_to_date';
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(client.query).toHaveBeenCalledOnce();
+  expect(text()).toContain('Catching up');
+  expect(text()).not.toContain('Up to date');
+  expect(text()).not.toContain(fake.user.name);
+  expect(host.querySelector('a[href$="/inbox"]')).toBeNull();
+  fake.user = { _id: 'signed-user', name: 'New member' };
+  await act(() => vi.advanceTimersByTimeAsync(2600));
+  expect(text()).toContain('Up to date');
+  expect(text()).toContain('Signed in as New member.');
+  expect(host.querySelector('a[href$="/inbox"]')?.textContent).toBe('Open workspace');
 });
 
 test('an empty profile enters an invitation, saves its recovery words, sends its request and joins', async () => {
@@ -286,6 +370,7 @@ test('recovery requires the words on the new device and clears them after the re
 
 test('pause and resume update the status and leaving requires a confirmation', async () => {
   const fake = useFake(fakeSync(live));
+  fake.user = { _id: 'signed-user', name: 'Workspace owner' };
   await show();
   await press('Pause sync');
   expect(fake.calls.at(-1)).toEqual({ action: 'pause', paused: true });

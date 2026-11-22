@@ -7,7 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { composing } from '@/lib/keys';
 import { FIELD_LABELS, STEPS, type Field, type Step, type StepName } from './flows';
-import type { SyncReply, SyncRequest } from './controls';
+import { syncArtifact, type SyncReply, type SyncRequest } from './controls';
 
 type Props = {
   step: Step;
@@ -90,7 +90,7 @@ function alternate(step: StepName, field: Field) {
 }
 
 export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
-  const [values, setValues] = useState<Partial<Record<Field, string>>>({});
+  const [values, setValues] = useState<Partial<Record<Field, string>>>(() => ({ request: step.signedRequest }));
   const [matched, setMatched] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const checkId = useId();
@@ -98,6 +98,7 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
   const form = guide.form;
   const other = guide.alternative;
   const approval = step.name === 'pairApprove';
+  const inviteRequest = step.name === 'inviteWelcome' ? step.signedRequest : undefined;
   const pairStart = workspaceId ? 'pairOffer' : 'pairStart';
   const restartPair = step.name.startsWith('pair') && step.name !== pairStart;
 
@@ -143,8 +144,13 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
             e.preventDefault();
             if (!ready) return;
             const filled = Object.fromEntries(form.fields.map((field) => [field, values[field]?.trim()]));
-            void run(form.request(filled as Record<Field, string>, workspaceId, step.code ?? ''), (reply) => {
-              change(form.advance?.(reply) ?? null);
+            const request = form.request(filled as Record<Field, string>, workspaceId, step.code ?? '');
+            // Keep the exact signed request even if the response is lost or Settings closes mid-call.
+            const signedRequest = step.name === 'inviteRequest' ? filled.request : undefined;
+            if (signedRequest) change({ ...step, signedRequest });
+            void run(request, (reply) => {
+              const next = form.advance?.(reply);
+              change(next ? { ...next, signedRequest } : null);
             });
           }}
         >
@@ -170,7 +176,18 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
       {other && (
         <Button variant="outline" disabled={busy} onClick={() => change({ name: other.step })}>{other.label}</Button>
       )}
-      {!form && <Button variant="outline" disabled={busy} onClick={() => change(null)}>Done</Button>}
+      {!form && (
+        <div className="flex flex-wrap gap-2">
+          {inviteRequest && (
+            <Button variant="outline" disabled={busy} onClick={() => {
+              void run({ action: 'accept', request: inviteRequest }, (reply) => {
+                change({ ...step, output: { label: 'Welcome message', text: syncArtifact(reply, 'welcome') } });
+              });
+            }}>Get the same welcome message</Button>
+          )}
+          <Button variant="outline" disabled={busy} onClick={() => change(null)}>Done</Button>
+        </div>
+      )}
     </div>
   );
 }

@@ -14,8 +14,17 @@ export const SYNC_ERRORS = {
   invalid_request: 'KRNL OS could not read this request. Check what you pasted and try again.',
   rollout_disabled: 'Device sync is not available for this launch of KRNL OS.',
   profile_conflict: 'This profile cannot complete that step. Check that you are on the right device. If you pasted text, check that it is from the current exchange.',
-  principal_unavailable: 'This workspace cannot add a new person with device sync yet.',
   unavailable: 'Device sync could not finish that step. Try again in a moment.',
+  invalid_join_request: 'This join request could not be verified. Ask the person to copy their full join request and paste it here again.',
+  admission_authority_required: 'Open Device sync in Settings on the device that manages invitations for this workspace. Make a new invitation there and use that same device to accept the join request.',
+  invitation_role_forbidden: 'Your workspace role cannot give this access. Ask a workspace administrator to make a new invitation on the device that manages invitations.',
+  wrong_workspace: 'This join request is for a different workspace. Open that workspace’s Settings on the device that made the invitation.',
+  invitation_wrong_device: 'Paste this join request into Device sync on the device that made the invitation.',
+  invitation_expired: 'This invitation has expired. Make a new invitation and ask the person for a new join request.',
+  invitation_revoked: 'This invitation or one of its devices was removed from the workspace. Ask a workspace administrator for a new invitation.',
+  invitation_spent: 'Someone else already used this invitation. Make a new invitation for this person.',
+  join_device_replay: 'The workspace already has a request or an admission for this person or device. Retry with the original join request. For another device of the same person, use Add another device.',
+  admission_scope_unavailable: 'The workspace’s sharing settings prevent this person from receiving the data needed to join. Ask a workspace administrator to review their access.',
 } as const;
 
 export type SyncStatus = {
@@ -24,6 +33,7 @@ export type SyncStatus = {
   rolloutEnabled: boolean;
   paused: boolean;
   restartRequired: boolean;
+  recoveryWordsPending: boolean;
   address: unknown;
   workspaceId?: string | null;
   personId?: string | null;
@@ -31,7 +41,7 @@ export type SyncStatus = {
 };
 
 export type SyncRequest =
-  | { action: 'status' | 'opt_in' | 'invite' | 'pair_offer' | 'recovery_info' | 'acknowledge_words' | 'leave' }
+  | { action: 'status' | 'opt_in' | 'invite' | 'pair_offer' | 'recovery_info' | 'read_pending_words' | 'acknowledge_words' | 'leave' }
   | { action: 'create'; workspaceId: string; deviceName: string }
   | { action: 'accept'; invitation: string; personName: string; deviceName: string }
   | { action: 'accept' | 'recover' | 'pair_challenge'; request: string }
@@ -58,7 +68,7 @@ export class SyncControlError extends Error {
 function validStatus(status: unknown): status is SyncStatus {
   if (!status || typeof status !== 'object' || !('state' in status) || typeof status.state !== 'string') return false;
   return Object.prototype.hasOwnProperty.call(SYNC_STATES, status.state) &&
-    ['optedIn', 'rolloutEnabled', 'paused', 'restartRequired'].every((key) =>
+    ['optedIn', 'rolloutEnabled', 'paused', 'restartRequired', 'recoveryWordsPending'].every((key) =>
       typeof (status as Record<string, unknown>)[key] === 'boolean',
     );
 }
