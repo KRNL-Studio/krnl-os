@@ -42,6 +42,7 @@ import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 import { Card } from '@/components/ui/card';
 import { SettingsSection as Section } from '@/pages/SettingsSection';
 import { WalkProfileAccount } from '@/pages/WalkProfileAccount';
+import { SettingsSync } from '@/sync/SettingsSync';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -142,6 +143,7 @@ function General() {
         </Section>
       )}
       {isAdmin(w) && <AgentTriage />}
+      <SettingsSync workspace={{ id: w.workspace._id, owner: w.me.role === 'owner', admin: isAdmin(w) }} />
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />
