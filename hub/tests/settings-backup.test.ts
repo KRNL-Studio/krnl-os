@@ -159,3 +159,24 @@ test.each([true, false])('reviews a signed checkpoint before allowing a total-lo
     expect(host.textContent).toContain('cannot open for writing');
   }
 });
+
+test('restored owner can record what to do with a checkpoint work item', async () => {
+  const status = { ...off, state: 'restored', canEnable: false, canReviewWork: true };
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'recovery_work' || request.action === 'record_recovery_work') {
+      return Response.json({ status, recoveryWork: {
+        epoch: 2, items: [{ index: 0, kind: 'Runner work', decision: request.action === 'record_recovery_work' ? request.decision : null }],
+      } });
+    }
+    return Response.json({ status });
+  });
+  await show();
+  await press('Review work from lost devices');
+  expect(host.textContent).toContain('may have run on the lost device');
+  expect(host.textContent).toContain('Automatic execution is still paused');
+  await press('Do not retry');
+  expect(host.textContent).toContain('Marked to skip any retry.');
+  expect(requests.at(-1)).toEqual({ action: 'record_recovery_work', epoch: 2, index: 0, decision: 'do_not_retry' });
+});

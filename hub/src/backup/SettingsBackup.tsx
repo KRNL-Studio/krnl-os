@@ -9,6 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { SettingsSection } from '@/pages/SettingsSection';
 import type { GetSyncToken } from '@/sync/controls';
 import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus, type RecoveryPreview } from './controls';
+import { RecoveredWorkReview, type RecoveredWork } from './RecoveredWorkReview';
 import { RecoveryConfirmation } from './RecoveryConfirmation';
 
 type Workspace = { id: string; owner: boolean };
@@ -36,6 +37,7 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const [deviceName, setDeviceName] = useState('');
   const [preview, setPreview] = useState<RecoveryPreview>();
   const [confirmed, setConfirmed] = useState(false);
+  const [work, setWork] = useState<RecoveredWork | null>();
   const [kit, setKit] = useState('');
   const [error, setError] = useState('');
   const [operation, setOperation] = useState<BackupRequest['action']>();
@@ -191,6 +193,14 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
               </div>
             </form>
           )}
+          {!kit && !form && status.canReviewWork && work && (
+            <RecoveredWorkReview work={work} busy={busy} onNote={(index, decision) => {
+              void run({ action: 'record_recovery_work', epoch: work.epoch, index, decision }, (reply) => setWork(reply.recoveryWork));
+            }} />
+          )}
+          {!kit && !form && status.canReviewWork && work === null && (
+            <p>Earlier work has been reconciled.</p>
+          )}
           {!kit && !form && (
             <div className="flex flex-wrap items-center gap-2">
               {canManage && status.canEnable && <Button onClick={() => choose('enable')}>Turn on backup</Button>}
@@ -200,6 +210,11 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
               )}
               {canManage && on && <Button disabled={busy} variant="outline" onClick={() => choose('disable')}>Turn off backup</Button>}
               {waitingForRestore && !status.restartRequired && <Button variant="outline" onClick={() => choose('restore')}>{status.state === 'restoring' ? 'Resume restore' : 'Restore from a kit'}</Button>}
+              {status.canReviewWork && work === undefined && (
+                <Button disabled={busy} variant="outline" onClick={() => void run({ action: 'recovery_work' }, (reply) => setWork(reply.recoveryWork))}>
+                  Review work from lost devices
+                </Button>
+              )}
               {openingRestoredWorkspace && status.workspaceId && (
                 <Button render={<Link to={`/w/${status.workspaceId}/inbox`} reloadDocument />}>Open workspace</Button>
               )}

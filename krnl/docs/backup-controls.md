@@ -58,3 +58,24 @@ retired devices are outside the accepted cuts, and fresh scope keys protect
 new content. If the service has witnessed new controls missing from the
 checkpoint, the protocol cannot verify the current native graph from receipt
 hashes alone. This copy stays closed, even with the kit and confirmation.
+
+### Work recorded in the checkpoint
+
+On the recovered owner device, **Review work from lost devices** shows the
+unfinished authority reservations captured by the checkpoint. **Mark as done**
+records that the owner considers the work done. **Do not retry** records the
+owner's decision to leave it alone. Both are local notes. They cannot confirm an
+external outcome or stop a process running elsewhere.
+
+| Effect | Checkpoint evidence | Recovery rule |
+| --- | --- | --- |
+| Runner launch | Captured runner reservation or start | Mark as done after checking the outcome, or record do not retry. Automatic launches remain paused. |
+| Release delivery | Captured release reservation or start | Check the delivery destination before marking done. Do not retry if the destination cannot confirm the outcome. |
+| Work queue claim | Captured claim reservation or start | Mark done after checking the worker's result, or record do not retry. The review does not acknowledge a queue message. |
+| Scheduled job | The scheduler's local jobs and due times are excluded | There is no per-job review entry. The recovered scheduler remains paused. |
+| Other authority operations | Captured reservation or start | Record a note after identifying the operation. Recovery cannot infer the outcome from a reservation. |
+
+Work recorded only on the lost devices after the checkpoint is outside the
+review. A complete signed retirement ledger is still required to resume native
+singleton execution. A total-loss declaration alone cannot establish which
+earlier effects reached their destinations.

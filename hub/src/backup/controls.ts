@@ -1,5 +1,6 @@
 // The local POST /api/backup contract in krnl/docs/backup-controls.md.
 import type { GetSyncToken } from '@/sync/controls';
+import type { RecoveredWork, WorkDecision } from './RecoveredWorkReview';
 
 export const BACKUP_ERRORS = {
   unauthorized: 'Reopen KRNL OS to sign in to this profile again.',
@@ -13,6 +14,7 @@ export const BACKUP_ERRORS = {
   missing_attachment: 'An attachment is unavailable on this device. The previous checkpoint is still saved.',
   damaged_backup: 'A backup file could not be verified. The restore stopped before opening the workspace.',
   keychain_unavailable: 'Unlock the device’s keychain and try again.',
+  review_unavailable: 'This work can only be reviewed by the owner on the restored device.',
   profile_conflict: 'Restore requires an empty profile. Open a separate profile to use this kit.',
 } as const;
 
@@ -23,6 +25,7 @@ export type BackupStatus = {
   configured: boolean;
   canEnable: boolean;
   canRestore: boolean;
+  canReviewWork?: boolean;
   kitPending: boolean;
   restartRequired: boolean;
   workspaceId: string | null;
@@ -39,10 +42,12 @@ export type RecoveryPreview = {
 export type BackupRequest =
   | { action: 'status' | 'acknowledge_kit' | 'checkpoint' }
   | { action: 'enable' | 'show_kit' | 'disable'; recoveryWords: string }
+  | { action: 'recovery_work' }
+  | { action: 'record_recovery_work'; epoch: number; index: number; decision: WorkDecision }
   | { action: 'preview_restore'; kit: string }
   | { action: 'declare_total_loss'; kit: string; deviceName: string; checkpoint: CheckpointReference };
 
-export type BackupReply = { status: BackupStatus; kit?: string; recoveryPreview?: RecoveryPreview };
+export type BackupReply = { status: BackupStatus; kit?: string; recoveryPreview?: RecoveryPreview; recoveryWork?: RecoveredWork | null };
 
 class BackupError extends Error {}
 
@@ -51,6 +56,7 @@ function validStatus(value: unknown): value is BackupStatus {
   const status = value as Record<string, unknown>;
   return states.some((state) => state === status.state)
     && ['configured', 'canEnable', 'canRestore', 'kitPending', 'restartRequired'].every((key) => typeof status[key] === 'boolean')
+    && (status.canReviewWork === undefined || typeof status.canReviewWork === 'boolean')
     && (status.workspaceId === null || typeof status.workspaceId === 'string')
     && (status.checkpointAt === null || (typeof status.checkpointAt === 'number' && Number.isFinite(status.checkpointAt)));
 }
@@ -66,11 +72,20 @@ function validPreview(value: unknown): value is RecoveryPreview {
     && preview.checkpoint.generation > 0 && /^[a-f0-9]{64}$/.test(preview.checkpoint.digest);
 }
 
+function validRecoveryWork(value: unknown): value is RecoveredWork | null {
+  if (value === null) return true;
+  if (!value || typeof value !== 'object') return false;
+  const work = value as Partial<RecoveredWork>;
+  return Number.isSafeInteger(work.epoch) && (work.epoch ?? 0) > 1 && Array.isArray(work.items)
+    && work.items.every((item) => item && Number.isSafeInteger(item.index) && item.index >= 0
+      && typeof item.kind === 'string' && [null, 'mark_done', 'do_not_retry'].includes(item.decision));
+}
+
 export async function backupControl(getToken: GetSyncToken, request: BackupRequest, signal?: AbortSignal): Promise<BackupReply> {
   const token = await getToken();
   if (!token) throw new BackupError(BACKUP_ERRORS.unauthorized);
   let response: Response;
-  let body: { status?: unknown; kit?: unknown; recoveryPreview?: unknown; error?: unknown } | null;
+  let body: { status?: unknown; kit?: unknown; recoveryPreview?: unknown; recoveryWork?: unknown; error?: unknown } | null;
   try {
     response = await fetch('/api/backup', {
       method: 'POST',
@@ -97,10 +112,14 @@ export async function backupControl(getToken: GetSyncToken, request: BackupReque
   if (body.recoveryPreview !== undefined && !validPreview(body.recoveryPreview)) {
     throw new BackupError(BACKUP_ERRORS.unavailable);
   }
+  if (body.recoveryWork !== undefined && !validRecoveryWork(body.recoveryWork)) {
+    throw new BackupError(BACKUP_ERRORS.unavailable);
+  }
   return {
     status: body.status,
     kit: typeof body.kit === 'string' ? body.kit : undefined,
     recoveryPreview: body.recoveryPreview,
+    recoveryWork: body.recoveryWork,
   };
 }
 
