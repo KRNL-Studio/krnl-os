@@ -238,16 +238,16 @@ fn poll_request(app: &App, context: &RequestContext, proof: &str, poll: Poll) ->
         else {
             return Ok(gone());
         };
+        if poll.cancel {
+            requests.pending.swap_remove(index);
+            return Ok(ok(json!({"state":"cancelled"})));
+        }
         let request = &mut requests.pending[index];
         request.polls.retain(|at| at.elapsed() < MINUTE);
         if request.polls.len() >= POLLS_PER_REQUEST {
             return Ok(limited());
         }
         request.polls.push_back(Instant::now());
-        if poll.cancel {
-            requests.pending.swap_remove(index);
-            return Ok(ok(json!({"state":"cancelled"})));
-        }
         let Site { site, origin } = &request.target;
         let response = match &request.decision {
             Decision::Waiting => {

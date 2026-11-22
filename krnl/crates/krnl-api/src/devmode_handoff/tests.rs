@@ -58,7 +58,11 @@ impl Fixture {
         let (parts, body) = reply.into_parts();
         let bytes = to_bytes(Body::new(body), 65_536).await.unwrap();
         drop(sender);
-        task.await.unwrap().unwrap();
+        let closed = task.await.unwrap();
+        // The ingress can close while the client still writes an oversized body.
+        if parts.status != StatusCode::PAYLOAD_TOO_LARGE {
+            closed.unwrap();
+        }
         (parts.status.as_u16(), parts.headers, bytes)
     }
 
@@ -203,6 +207,10 @@ async fn expired_requests_and_window_limits_clear_the_grant_path() {
     assert_eq!(f.answer(&first, true).await.0, 404);
     let last = f.start().await;
     assert_eq!(f.public(START, target, None, Some(HOME)).await.0, 429);
+    for _ in 0..POLLS_PER_REQUEST {
+        assert_eq!(f.poll(&last, false).await.0, 200);
+    }
+    assert_eq!(f.poll(&last, false).await.0, 429);
     assert_eq!(f.poll(&last, true).await.0, 200);
 }
 
@@ -318,7 +326,10 @@ async fn chunked_screenshot_cannot_exceed_eight_mebibytes() {
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(SHOT_PROOF, proof);
     let chunk = bytes::Bytes::from(vec![0; 1024 * 1024]);
-    let body =
-        Body::from_stream(futures_util::stream::iter(std::iter::repeat_n(chunk, 9).map(Ok::<_, std::io::Error>)));
+    let body = Body::from_stream(futures_util::stream::iter(
+        std::iter::repeat_n(chunk, 8)
+            .chain(std::iter::once(bytes::Bytes::from_static(b"x")))
+            .map(Ok::<_, std::io::Error>),
+    ));
     assert_eq!(f.exchange(request, body).await.0, 413);
 }
