@@ -1,10 +1,14 @@
 # Local sync controls
 
 Sync supports one workspace per profile. The launch must set `KRNL_SYNC_ROLLOUT=1`
-to opt in. The default is off. Enrollment and pause survive a restart. Desktop
+to opt in. The default is off. Enrollment and pause survive a restart. An enrolled
+profile also stops its endpoint when launched without the rollout switch. Desktop
 uses a device root from `krnl-keys` under its launch profile. For isolated
 processes, `krnl-serve --device-root-hex HEX --sync-loopback` supplies a
 32-byte test root and limits sync to loopback.
+
+After opting in, restart once to open the device root. No sync endpoint
+opens until the profile is enrolled and its baseline is installed.
 
 Send JSON to `POST /api/sync` on the core's loopback origin with the launch
 `Authorization: Bearer <token>` header. The signed-in native profile is
@@ -24,9 +28,9 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | --- | --- |
 | `status` | Returns the current status. |
 | `opt_in` | Records opt-in. Relaunch the same profile if `restartRequired` is true. |
-| `create` | `workspaceId`, `deviceName`. Enables an existing workspace as its signed-in owner. Returns `recoveryWords`. |
+| `create` | `workspaceId`, `deviceName`. Enables a native single-owner workspace with a supported baseline. Returns `recoveryWords` until the owner acknowledges them. |
 | `invite` | Returns `invitation`, an opaque, expiring, single-use member invitation. |
-| `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` returns `welcome`. On the receiving profile, `welcome` installs the admission and starts catch-up. |
+| `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` returns `welcome` for an already admitted request. Admission of a new person returns `principal_unavailable` on this base. On the receiving profile, `welcome` installs the admission and starts catch-up. |
 | `pair_offer` | On an enrolled device. Returns an expiring `offer`. |
 | `pair_request` | On the receiving profile, `offer`, `deviceName` returns `request`. |
 | `pair_challenge` | On the enrolled device, `request` returns `challenge`. |
@@ -37,9 +41,27 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `recovery_info` | On a live member, returns `recovery`, signed workspace information. |
 | `recover` | On an empty profile, `recovery`, `recoveryWords`, `deviceName` returns `request`. On a live member, `request` returns `welcome`. On the recovering device, `welcome` installs the admission. Recovery words stay on the recovering device. |
 | `acknowledge_words` | Confirms the user saved the words so the core can clear its pending copy. |
-| `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue while paused after activation. |
+| `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue when pausing an already active launch. A paused restart needs resume before writes. |
 | `leave` | Stops this profile permanently and preserves its database. Workspace administrators manage remote revocation separately. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
+
+The current baseline path supports a native workspace with its owner,
+projects, unrestricted channels and issue rows. Imported profiles, restricted
+audiences and larger baselines require a scoped baseline transfer. Welcome
+and approval payloads are encrypted to the recipient's enrolled device. The
+receiving profile verifies the membership graph, principal and baseline hashes
+before activation. Retry an unfinished artifact exchange from its first step.
+
+On Unix, `krnld member-sync --db PATH --keychain PROFILE` runs the same
+profile without a window. Run it against a profile that is already enrolled.
+Tests can supply `--key-hex HEX --device-root-hex HEX --sync-loopback`.
+Add `--port 0 --local-session /absolute/path` to request a loopback console
+and a private launch credential file. The service removes its file on clean exit.
+Add `--tunnel-config PATH` to enable public forms for the enrolled workspace.
+The JSON file supplies `directory`, `hostname`, `workspace`, `executable`,
+`tunnel` (UUID) and `credentials_file`. A configured connector can stay
+running while its profile is withdrawn and will serve a temporary-unavailable
+response. Remove the configuration and restart to disable the connector.
 
 Status contains `state`, `optedIn`, `rolloutEnabled`, `paused`,
 `restartRequired` and `address` (null until sync is running). It can also
