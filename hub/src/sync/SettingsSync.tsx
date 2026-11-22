@@ -61,6 +61,15 @@ export function SettingsSync({ workspace }: { workspace?: Workspace }) {
 
 type StatusRead = { status?: SyncStatus; error?: string };
 
+const fileSize = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+function bytesRemaining(bytes: number) {
+  if (bytes >= 1024 ** 3) return `${fileSize.format(bytes / 1024 ** 3)} GB`;
+  if (bytes >= 1024 ** 2) return `${fileSize.format(bytes / 1024 ** 2)} MB`;
+  if (bytes >= 1024) return `${fileSize.format(bytes / 1024)} KB`;
+  return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
+}
+
 function useSignedAccount(userId?: string | null) {
   const client = useConvex();
   const [account, setAccount] = useState<{ id: string; name: string }>();
@@ -144,6 +153,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   const wrongWorkspace = !!(workspaceId && status.workspaceId && workspaceId !== status.workspaceId);
   const enrollmentNote = status.state === 'removed' ? SYNC_ERRORS.profile_left
     : wrongWorkspace ? SYNC_ERRORS.workspace_already_enrolled : undefined;
+  const attachments = !wrongWorkspace && !stopped ? status.attachments : undefined;
   const enrolled = !!status.workspaceId || status.paused || status.state !== 'off';
   const canExchange = !status.paused && ['up_to_date', 'offline_retrying'].includes(status.state);
   const signedIn = !workspace && account && account.id === status.userId ? account : undefined;
@@ -206,6 +216,19 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
             <p className="text-md font-medium">{summary}</p>
             <p className="text-muted-foreground">{detail}</p>
             {signedIn && status.state === 'up_to_date' && <p className="wrap-break-word">Signed in as {signedIn.name}.</p>}
+            {attachments && attachments.pendingFiles > 0 && (
+              <>
+                <p className="text-muted-foreground">
+                  {attachments.pendingFiles} {attachments.pendingFiles === 1 ? 'file' : 'files'} still to arrive.{' '}
+                  {attachments.pendingBytes > 0
+                    ? `${bytesRemaining(attachments.pendingBytes)} left to receive.`
+                    : 'Checking and saving files.'}
+                </p>
+                {attachments.blockedReason === 'disk_full' && (
+                  <p className="text-destructive">Free up space on this device to finish receiving files.</p>
+                )}
+              </>
+            )}
           </div>
           {read?.error && <p role="alert" className="text-destructive">{read.error}</p>}
           {enrollmentNote && <p>{enrollmentNote}</p>}

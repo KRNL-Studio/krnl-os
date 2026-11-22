@@ -106,6 +106,46 @@ test.each([
   expect(host.querySelector('[role="status"] p')?.textContent).toBe(message);
 });
 
+test.each([
+  ['catching_up', false, 'Catching up', 3, 2 * 1024 ** 2, null, '3 files still to arrive. 2 MB left to receive.'],
+  ['catching_up', false, 'Catching up', 1, 0, null, '1 file still to arrive. Checking and saving files.'],
+  ['offline_retrying', false, 'Offline, trying again', 1, 1024, 'disk_full', '1 file still to arrive. 1 KB left to receive.'],
+  ['off', true, 'Paused', 1, 1, null, '1 file still to arrive. 1 byte left to receive.'],
+] as const)('shows file progress while %s (paused %s)', async (state, paused, label, pendingFiles, pendingBytes, blockedReason, message) => {
+  useFake(fakeSync({ ...live, state, paused, attachments: { pendingFiles, pendingBytes, blockedReason } }));
+  await show();
+  expect(host.querySelector('[role="status"] p')?.textContent).toBe(label);
+  expect(text()).toContain(message);
+  if (blockedReason) expect(text()).toContain('Free up space on this device to finish receiving files.');
+});
+
+test('clears attachment progress after a poll completes the files', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({
+    ...live, state: 'catching_up', attachments: { pendingFiles: 1, pendingBytes: 0, blockedReason: 'disk_full' },
+  }));
+  await show();
+  expect(text()).toContain('Free up space');
+  Object.assign(fake.status, {
+    state: 'up_to_date', attachments: { pendingFiles: 0, pendingBytes: 0, blockedReason: null },
+  });
+  await act(() => vi.advanceTimersByTimeAsync(2600));
+  expect(text()).toContain('Up to date');
+  expect(text()).not.toContain('still to arrive');
+  expect(text()).not.toContain('Free up space');
+});
+
+test.each([
+  { state: 'removed', workspaceId: WORKSPACE },
+  { state: 'upgrade_required', workspaceId: WORKSPACE },
+  { state: 'catching_up', workspaceId: 'another-workspace' },
+] as const)('hides file progress for terminal and other-workspace states %j', async (status) => {
+  useFake(fakeSync({ ...live, ...status, attachments: { pendingFiles: 2, pendingBytes: 10, blockedReason: 'disk_full' } }));
+  await show();
+  expect(text()).not.toContain('still to arrive');
+  expect(text()).not.toContain('Free up space');
+});
+
 test('an enabled Settings polls status and stops reading when closed', async () => {
   vi.useFakeTimers();
   const fake = useFake(fakeSync({ ...live, state: 'catching_up' }));

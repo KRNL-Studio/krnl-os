@@ -145,9 +145,14 @@ function codeOf(value) {
   return typeof value === 'string' && /^[a-z_]{1,64}$/.test(value) ? value : 'no_remote_error_code';
 }
 
-function publicStatus({ address, state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId }) {
+function publicStatus({ address, state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId, attachments }) {
   return { state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId,
-    address: address ? '[redacted]' : null };
+    address: address ? '[redacted]' : null,
+    attachments: attachments && {
+      pendingFiles: Number.isSafeInteger(attachments.pendingFiles) ? attachments.pendingFiles : null,
+      pendingBytes: Number.isSafeInteger(attachments.pendingBytes) ? attachments.pendingBytes : null,
+      blockedReason: attachments.blockedReason === 'disk_full' ? 'disk_full' : null,
+    } };
 }
 
 async function rpc(core, kind, method, args) {
@@ -463,6 +468,29 @@ async function checkImportRepair(page, fake, take) {
   }
 }
 
+async function checkAttachmentProgress(page, fake, take) {
+  for (const [state, paused, label, pendingFiles, pendingBytes, blockedReason, message, name] of [
+    ['catching_up', false, 'Catching up', 3, 2 * 1024 ** 2, null, '3 files still to arrive. 2 MB left to receive.', 'attachments-receiving'],
+    ['catching_up', false, 'Catching up', 1, 0, null, '1 file still to arrive. Checking and saving files.', 'attachments-verifying'],
+    ['offline_retrying', false, 'Offline, trying again', 1, 1024, 'disk_full', '1 file still to arrive. 1 KB left to receive.', 'attachments-disk-full'],
+    ['off', true, 'Paused', 1, 1, null, '1 file still to arrive. 1 byte left to receive.', 'attachments-paused'],
+  ]) {
+    Object.assign(fake.status, { state, paused, attachments: { pendingFiles, pendingBytes, blockedReason } });
+    await page.reload();
+    await status(page, label);
+    await expect(page.getByText(message, { exact: true })).toBeVisible();
+    await expect(page.getByText('Free up space on this device to finish receiving files.', { exact: true }))
+      .toHaveCount(blockedReason ? 1 : 0);
+    await take(page, name);
+  }
+  Object.assign(fake.status, {
+    state: 'up_to_date', paused: false, attachments: { pendingFiles: 0, pendingBytes: 0, blockedReason: null },
+  });
+  await page.reload();
+  await status(page, 'Up to date');
+  await expect(page.getByText(/still to arrive/)).toHaveCount(0);
+}
+
 async function screenshots(browser, aCore, bCore, workspaceId) {
   const ownerUrl = aCore.url + `/w/${workspaceId}/settings`;
   for (const width of [1280, 390]) {
@@ -543,6 +571,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await a.reload();
       await status(a, 'Up to date');
 
+      await checkAttachmentProgress(a, left, take);
       await checkBackupSection(a, aCore, workspaceId, width);
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');

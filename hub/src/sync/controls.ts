@@ -36,6 +36,12 @@ export const SYNC_ERRORS = {
   import_repair_owner_required: 'Only the workspace owner can verify this export.',
 } as const;
 
+export type SyncAttachments = {
+  pendingFiles: number;
+  pendingBytes: number;
+  blockedReason: 'disk_full' | null;
+};
+
 export type SyncStatus = {
   state: keyof typeof SYNC_STATES;
   optedIn: boolean;
@@ -43,6 +49,7 @@ export type SyncStatus = {
   paused: boolean;
   restartRequired: boolean;
   recoveryWordsPending: boolean;
+  attachments?: SyncAttachments;
   address: unknown;
   workspaceId?: string | null;
   personId?: string | null;
@@ -92,7 +99,15 @@ function validStatus(status: unknown): status is SyncStatus {
   return Object.prototype.hasOwnProperty.call(SYNC_STATES, status.state) &&
     ['optedIn', 'rolloutEnabled', 'paused', 'restartRequired', 'recoveryWordsPending'].every((key) =>
       typeof (status as Record<string, unknown>)[key] === 'boolean',
-    );
+    ) && (!('attachments' in status) || validAttachments(status.attachments));
+}
+
+function validAttachments(value: unknown): value is SyncAttachments {
+  if (!value || typeof value !== 'object') return false;
+  const { pendingFiles, pendingBytes, blockedReason } = value as Partial<SyncAttachments>;
+  return [pendingFiles, pendingBytes].every((count) =>
+    typeof count === 'number' && Number.isSafeInteger(count) && count >= 0,
+  ) && (blockedReason === null || blockedReason === 'disk_full');
 }
 
 export async function syncControl(getToken: GetSyncToken, request: SyncRequest, signal?: AbortSignal): Promise<SyncReply> {

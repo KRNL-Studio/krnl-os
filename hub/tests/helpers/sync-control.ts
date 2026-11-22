@@ -70,7 +70,9 @@ type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & Partia
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
     state: 'off', optedIn: false, rolloutEnabled: true, paused: false, restartRequired: false,
-    recoveryWordsPending: false, address: null, ...overrides,
+    recoveryWordsPending: false, address: null,
+    attachments: { pendingFiles: 0, pendingBytes: 0, blockedReason: null },
+    ...overrides,
   };
   const calls: SyncRequest[] = [];
   let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RowRefusal } | undefined;

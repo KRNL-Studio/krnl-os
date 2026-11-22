@@ -42,6 +42,30 @@ test.each([
   await expect(syncControl(token, { action: 'status' })).rejects.toThrow(SYNC_ERRORS.unavailable);
 });
 
+test('accepts attachment progress while bytes are staged and when only verification remains', async () => {
+  const fake = fakeSync({
+    state: 'catching_up',
+    attachments: { pendingFiles: 2, pendingBytes: 0, blockedReason: null },
+  });
+  vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  await expect(syncControl(token, { action: 'status' })).resolves.toMatchObject({
+    status: { state: 'catching_up', attachments: { pendingFiles: 2, pendingBytes: 0, blockedReason: null } },
+  });
+  const { attachments, ...olderStatus } = fake.status;
+  expect(attachments?.pendingFiles).toBe(2);
+  vi.stubGlobal('fetch', async () => Response.json({ status: olderStatus }));
+  await expect(syncControl(token, { action: 'status' })).resolves.toEqual({ status: olderStatus });
+});
+
+test.each([
+  { pendingFiles: -1, pendingBytes: 0, blockedReason: null },
+  { pendingFiles: 1, pendingBytes: 0.5, blockedReason: null },
+  { pendingFiles: 1, pendingBytes: 0, blockedReason: 'unknown' },
+])('refuses malformed attachment progress %j', async (attachments) => {
+  vi.stubGlobal('fetch', async () => Response.json({ status: { ...fakeSync().status, attachments } }));
+  await expect(syncControl(token, { action: 'status' })).rejects.toThrow(SYNC_ERRORS.unavailable);
+});
+
 test('requires a non-empty text artifact', () => {
   const reply: SyncReply = { status: fakeSync().status, invitation: 'opaque', recoveryWords: [] };
   expect(syncArtifact(reply, 'invitation')).toBe('opaque');
