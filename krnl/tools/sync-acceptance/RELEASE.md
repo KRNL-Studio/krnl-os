@@ -134,6 +134,13 @@ python3 krnl/tools/sync-acceptance/g5.py \
 
 The command runs separate fresh profiles for paired and invited identities in both creator directions. It uses normal networking and then launches both cores with `KRNL_SYNC_RELAY_ONLY=1`. The run records opt-in, the join-to-ready time, ordinary edits, comments and database rows, partition writes, restarts, attachment integrity and timing, and the 500-edit burst. One burst and one 20 MiB file originate from the creator in each case. The reverse creator cases cover the other source. To isolate a case, use `--mode direct|relay`, `--source mac|rog`, and `--admission pair|invite` with one value per flag. To continue an interrupted rehearsal, supply `--skip-case` once per previously completed case and keep both runs' logs. Add `--workload attachments` or `--workload restart` to recheck just that workload after native enrollment.
 
+For an admission timing recheck, use `--workload onboarding --admission invite` with both modes and
+both source sides. The driver starts separate native reads of the bound user, project and seeded
+issue immediately after the accept RPC returns. Each result records elapsed time from both the
+request and reply, independently of the 90-second up-to-date barrier. The first positive receiver
+pull comes from its framing trace, normalized with the recorded clock-offset sample. The same
+timers are recorded on pairing runs.
+
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 
 ```sh

@@ -5,6 +5,7 @@ The stdio channel carries control requests only. Application data between
 hosts must use the native sync endpoint.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -173,6 +174,38 @@ class Peer:
             return {"http": code}
         return {"ready": True, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
 
+    def admission_sample(self, timeout, workspace=None, issue=None):
+        probes = {"status": ("/api/sync", {"action": "status"})}
+        if workspace:
+            for name, path, args in (
+                ("user", "users:me", {}),
+                ("project", "workspaces:get", {"workspaceId": workspace}),
+                ("issue", "issues:get", {"issueId": issue}),
+            ):
+                probes[name] = ("/api/rpc", {"calls": [{"kind": "query", "path": path, "args": args}]})
+
+        def read(probe):
+            path, body = probe
+            try:
+                code, raw = self.request("POST", path, body, timeout=timeout)
+                observed = time.time_ns()
+                payload = json.loads(raw)
+                if code != 200:
+                    return {"error": payload.get("error", f"HTTP {code}")}
+                if path == "/api/rpc":
+                    reply, = payload["results"]
+                    if reply["status"] != "success":
+                        return {"error": reply.get("errorData", {}).get("code", "RPC error")}
+                    payload = reply.get("value")
+                else:
+                    payload = payload["status"]
+                return {"at_unix_ns": observed, "value": payload}
+            except (OSError, http.client.HTTPException, ValueError, KeyError, FixtureError) as error:
+                return {"error": type(error).__name__}
+
+        with ThreadPoolExecutor(max_workers=len(probes)) as pool:
+            return dict(zip(probes, pool.map(read, probes.values())))
+
     def dispatch(self, command, args):
         if command == "http":
             status, body = self.request(**args)
@@ -188,6 +221,8 @@ class Peer:
             return self.upload(**args)
         if command == "download":
             return self.download(**args)
+        if command == "admission_sample":
+            return self.admission_sample(**args)
         if command == "clock":
             return time.time_ns()
         if command == "evidence":
