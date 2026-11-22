@@ -1966,7 +1966,7 @@ fn complete_sample() -> Sample {
     for table in tables.keys().filter(|t| !s.lines.iter().any(|l| l["table"] == t.as_str())) {
         let doc = match table.as_str() {
             "boards" => {
-                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
+                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board \\u0000", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
             }
             "boardOps" => {
                 json!({ "boardId": id("boards"), "hid": "h", "by": me, "label": "Op", "op": "unparsed", "inv": "also unparsed" })
@@ -2005,7 +2005,7 @@ fn complete_sample() -> Sample {
                 doc
             }
             "docs" => {
-                json!({ "workspaceId": s.ws, "title": "Page", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
+                json!({ "workspaceId": s.ws, "title": "Page \\u0000", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
             }
             "docRevisions" => {
                 json!({ "workspaceId": s.ws, "docId": id("docs"), "revision": 1, "createdBy": me, "createdAt": 0 })

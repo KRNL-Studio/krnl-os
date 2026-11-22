@@ -219,31 +219,21 @@ fn an_event_must_be_signed_with_a_shared_secret_and_recent() {
 
 // TS: hub/convex/whatsTrue.test.ts:118-122. Sealed to one project: a copy moved to another does not open.
 #[test]
-fn a_token_is_sealed_to_its_project_and_only_with_a_key() {
-    let token = format!("wt_{}", hex::encode(rand::random::<[u8; 32]>()));
-    let no_key = said("not_configured", "what's true? encryption is not configured on this KRNL OS");
-    assert!(!can_seal("ws"));
-    assert_eq!(data(seal("ws", &token, "project").unwrap_err()), no_key);
-    assert_eq!(data(unseal("ws", "a.b.c", "project").unwrap_err()), no_key);
-    let key = TestKey::set();
-    assert!(can_seal("ws"));
-    let sealed = seal("ws", &token, "project").unwrap();
+fn a_token_is_sealed_to_its_project_and_key() {
+    let token = format!("wt_{}", "a".repeat(64));
+    let key = [17; 32];
+    let sealed = seal_with(key, &token, "project").unwrap();
     assert!(!sealed.contains(&token[3..20]));
-    let parts: Vec<_> = sealed.split('.').map(|p| STANDARD.decode(p).unwrap()).collect();
-    assert_eq!((parts.len(), parts[0].len(), parts[1].len(), parts[2].len()), (3, 12, 16, token.len()));
-    assert_ne!(seal("ws", &token, "project").unwrap(), sealed);
-    assert_eq!(unseal("ws", &sealed, "project").unwrap(), token);
-    assert_eq!(open("ws", Some(&sealed), "project").unwrap(), token);
-    for (value, project) in [(sealed.as_str(), "another"), ("a.b", "project"), ("!!.b.c", "project"), ("", "project")] {
-        assert!(matches!(unseal("ws", value, project), Err(AppError::Internal(_))), "{value}");
+    let parts: Vec<_> = sealed.split('.').map(|part| STANDARD.decode(part).unwrap()).collect();
+    assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [12, 16, token.len()]);
+    assert_ne!(seal_with(key, &token, "project").unwrap(), sealed);
+    assert_eq!(unseal_with(key, &sealed, "project").unwrap(), token);
+    for (value, binding) in [(sealed.as_str(), "another"), ("a.b", "project"), ("!!.b.c", "project"), ("", "project")] {
+        assert!(matches!(unseal_with(key, value, binding), Err(AppError::Internal(_))));
     }
-    // A link an import brought has no credential (D6).
-    assert_eq!(data(open("ws", None, "project").unwrap_err()), no_key);
-    drop(key);
-    assert_eq!(data(unseal("ws", &sealed, "project").unwrap_err()), no_key);
+    assert!(unseal_with([18; 32], &sealed, "project").is_err());
 }
 
-// TS: hub/convex/lib/whatsTrue.ts:168-173. Only the first three segments are used, each read as Node Base64.
 #[test]
 fn unseal_accepts_node_base64_and_ignores_extra_segments() {
     let _key = TestKey;
@@ -258,7 +248,10 @@ fn unseal_accepts_node_base64_and_ignores_extra_segments() {
         format!("{iv}.OuIMgJQWa08X1qXGeQTOaB==.{body}"),
         format!("ī///+///+///+///.{tag}.{body}"),
     ] {
-        assert_eq!(unseal("ws", &credential, "project").unwrap(), "test token");
+        assert_eq!(
+            unseal_with(TEST_KEY.with(std::cell::Cell::get).unwrap(), &credential, "project").unwrap(),
+            "test token"
+        );
     }
 }
 

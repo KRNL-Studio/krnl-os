@@ -1329,6 +1329,54 @@ fn computed_reads_and_view_predicates_do_not_reveal_restricted_related_inputs() 
 }
 
 #[test]
+fn computed_filters_wait_for_their_related_database_only() {
+    let w = World::new("dirty-computed-dependencies");
+    let target = amounts_db(&w, "Inputs");
+    let unrelated = amounts_db(&w, "Unrelated");
+    let db = create(
+        &w,
+        "Output",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"rel","name":"Inputs","type":"relation","settings":{"relation":{"databaseId":target}}},
+            {"id":"total","name":"Total","type":"rollup","settings":{"rollup":{
+                "relationId":"rel","propertyId":"amount","operation":"sum"}}}
+        ]),
+    );
+    at(
+        &w,
+        &db,
+        "databases:saveView",
+        json!({
+            "name":"Sorted","type":"table","config":{"sorts":[{"propertyId":"total","direction":"asc"}]}
+        }),
+    );
+    w.app
+        .store
+        .write(|tx| {
+            tx.enable_sync_capture_v2([9; 32])?;
+            tx.conn().execute(
+                "insert into sync_dirty_v2 (tbl,id) values (?1,?2)",
+                (Table::Databases.number(), &unrelated),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let query = json!({"databaseId":db,"request":{"filters":{"propertyId":"total","op":"gt","value":0}}});
+    w.ok(&w.owner, "databases:view", query.clone());
+
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute("update sync_dirty_v2 set id=?1 where id=?2", (&target, &unrelated))?;
+            Ok(())
+        })
+        .unwrap();
+    let error = w.call(&w.owner, "databases:view", query).unwrap_err();
+    assert_eq!(error.to_result()["errorData"]["code"], "conflict");
+}
+
+#[test]
 fn formula_bindings_survive_local_and_related_renames() {
     let w = World::new("formula-renames");
     let target = amounts_db(&w, "Inputs");

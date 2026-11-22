@@ -1456,3 +1456,166 @@ fn a_merged_queue_does_not_start_another_try_during_its_send_hold() {
     assert!(f.rows(Table::ReleaseFeedQueue).is_empty());
     assert!(f.sends().is_empty());
 }
+
+#[test]
+fn authority_delivery_queues_only_feeds_in_its_pinned_workspace() {
+    use crate::functions::delete_forever::test_activate_release_authority;
+
+    let f = Feeds::new("authority-feed-delivery-scope");
+    let workspace = f.w.put(Table::Workspaces, json!({"name":"Other workspace"}));
+    let project = f.w.put(
+        Table::Projects,
+        json!({"workspaceId":workspace,"name":"Other","key":"OTHER","status":"active","order":0}),
+    );
+    let repo = f.w.put(
+        Table::GithubRepos,
+        json!({"workspaceId":workspace,"projectId":project,"installationId":INSTALLATION,"repoId":REPO}),
+    );
+    f.w.put(
+        Table::ReleaseFeeds,
+        json!({"workspaceId":workspace,"projectId":project,"githubRepoId":repo,
+            "repoId":REPO,"productId":PRODUCT,"mode":"pulls"}),
+    );
+    f.write(|w| Ok(test_activate_release_authority(w, &f.w.ws, true)?));
+    f.choose("pulls").unwrap();
+
+    let delivery = merged();
+    f.write(|w| {
+        let error = super::forward_authoritative(w, &workspace, &delivery).unwrap_err();
+        assert_eq!(error.to_result()["errorData"]["code"], "unavailable");
+        super::forward_authoritative(w, &f.w.ws, &delivery)?;
+        Ok(())
+    });
+    let queue = f.queue();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["workspaceId"], f.w.ws);
+    assert_eq!(queue[0]["projectId"], f.project);
+    f.w.app
+        .store
+        .read(|r| {
+            let writes = r.sync_outbox_v2(0, 10)?;
+            assert!(writes
+                .iter()
+                .flat_map(|(_, writes)| writes)
+                .all(|write| { write.mutation.row.table() != Table::ReleaseFeedQueue }));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn synced_duplicate_feed_creation_returns_one_semantic_row() {
+    use crate::functions::delete_forever::test_activate_release_authority;
+    let f = Feeds::new("authority-feed-singleton");
+    f.w.app.store.write(|w| test_activate_release_authority(w, &f.w.ws, true)).unwrap();
+    // Two independent attempts use the same authority and semantic key.
+    f.choose("pulls").unwrap();
+    let opened = f.rows(Table::ReleaseFeeds);
+    f.choose("pulls").unwrap();
+    assert_eq!(f.rows(Table::ReleaseFeeds), opened);
+    assert_eq!(opened.len(), 1);
+    let row = f.w.put(
+        Table::ReleaseFeedQueue,
+        json!({
+            "workspaceId":f.w.ws,"projectId":f.project,"feedId":opened[0]["_id"],
+            "state":"stopped","due":1,"tries":3,
+        }),
+    );
+    let args = json!({"projectId":f.project,"productId":PRODUCT,"githubRepoId":f.repo});
+    assert_eq!(f.w.ok(&f.w.owner, "releaseFeeds:retry", args.clone()), json!(1));
+    assert_eq!(f.w.ok(&f.w.owner, "releaseFeeds:retry", args), json!(0));
+    assert_eq!(f.row(&row).unwrap()["state"], "waiting");
+}
+
+#[test]
+fn timed_out_authority_send_survives_restart_without_retry() {
+    use crate::functions::delete_forever::test_activate_release_authority;
+    use crate::functions::fields;
+    use krnl_store::Store;
+
+    let f = Feeds::new("authority-send-timeout");
+    f.w.app.store.write(|w| test_activate_release_authority(w, &f.w.ws, true)).unwrap();
+    f.choose("pulls").unwrap();
+    let feed = f.rows(Table::ReleaseFeeds)[0]["_id"].clone();
+    let queue = f.w.put(
+        Table::ReleaseFeedQueue,
+        json!({
+            "workspaceId":f.w.ws,"projectId":f.project,"feedId":feed,"state":"waiting",
+            "capture":{"repo":"krnl/tool"},"due":1,"tries":0
+        }),
+    );
+    let routes = f.w.app.outbound.route(Routes::new().on(&format!("POST {ORIGIN}"), |_| Err(Failure::Timeout)));
+    let send = |app: &crate::App| forward(&ActionCtx::new(app, None), json!({"queueId":queue}));
+    send(&f.w.app).unwrap();
+    assert_eq!(f.row(&queue).unwrap()["state"], "stopped");
+    assert_eq!(routes.seen().len(), 1);
+    let path = f.w.app.store.path().to_owned();
+    let identity = f.w.owner.clone();
+    let workspace = f.w.ws.clone();
+    let project = f.project.clone();
+    drop(f);
+
+    let restarted = crate::App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None);
+    let sealing = STANDARD.encode([8u8; 32]);
+    restarted.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", ORIGIN), ("WHAT_CHANGED_ENCRYPTION_KEY", &sealing)]);
+    let restarted_routes =
+        restarted.outbound.route(Routes::new().on(&format!("POST {ORIGIN}"), |_| Err(Failure::Timeout)));
+    send(&restarted).unwrap();
+    assert!(restarted_routes.seen().is_empty());
+    restarted
+        .store
+        .write(|w| {
+            let pin = super::release_authority(w, &workspace)?.unwrap();
+            assert!(super::release_project_idle(w, pin, &project).is_err());
+            assert_eq!(sweep(&restarted, w, json!({}))?, json!(0));
+            let row = w.get(Table::ReleaseFeedQueue, &queue)?.unwrap();
+            assert!(row["sendId"].is_string());
+            assert_eq!(row["state"], "stopped");
+            // A stale deadline cannot clear the project's hold.
+            w.project_locally(|w| {
+                w.patch(Table::ReleaseSends, row["sendId"].as_str().unwrap(), fields(json!({"until":1})))
+            })?;
+            assert!(super::release_project_idle(w, pin, &project).is_err());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn remote_retry_names_its_authority_without_touching_the_local_queue() {
+    use crate::functions::delete_forever::test_activate_release_authority;
+    let f = Feeds::new("authority-remote-retry");
+    f.choose("pulls").unwrap();
+    let feed = f.rows(Table::ReleaseFeeds)[0]["_id"].clone();
+    f.w.put(
+        Table::ReleaseFeedQueue,
+        json!({
+            "workspaceId":f.w.ws,"projectId":f.project,"feedId":feed,"state":"stopped",
+            "capture":{"repo":"krnl/tool"},"due":1,"tries":3
+        }),
+    );
+    f.w.app
+        .store
+        .write(|w| {
+            test_activate_release_authority(w, &f.w.ws, false)?;
+            super::remember_release_authority_label(w, &f.w.ws, "Studio Mac")?;
+            Ok(())
+        })
+        .unwrap();
+    let before = f.queue();
+    let reply = f.feeds(&f.w.owner, PRODUCT);
+    assert_eq!(reply["authorityDevice"], "Studio Mac");
+    assert_eq!(reply["canRetryHere"], false);
+    let error =
+        f.w.call(
+            &f.w.owner,
+            "releaseFeeds:retry",
+            json!({
+                "projectId":f.project,"productId":PRODUCT,"githubRepoId":f.repo
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_result()["errorData"]["code"], "retry_on_device");
+    assert_eq!(error.to_string(), "Retry on Studio Mac");
+    assert_eq!(f.queue(), before);
+}

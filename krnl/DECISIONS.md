@@ -298,6 +298,81 @@ Feeds for the same product keep the canonical feed's mode and the most recent re
 and send IDs remain stable. Pending tries honour recorded send holds and older queue leases
 during the merge. The merge and the authority receipt commit together.
 
+## 21 Nov 2026: shared release sends require a committed start receipt
+
+Decided for m-releases-device-races, m-sync-feed-queue-local and m-sync-one-row-tables.
+The workspace authority creates or updates the feed by repository row and product ID.
+The local queue commits the project fence and send receipt before outbound I/O.
+A definitive response settles that fence once. A timed-out, interrupted or otherwise
+indeterminate send keeps its reservation and needs reconciliation. The old lease
+deadline does not authorise a second outbound call.
+
+The authority's local queue retains D9's capacity and retry behavior for settled
+failures. The signed-policy host records the authority's display name under
+`releaseFeeds:authority:<workspace ID>`. Replicas display that name and leave the
+queue untouched when asked to retry. H2 supplies the authenticated delivery adapter
+and must reconcile queued work before an authority handoff.
+
+## 21 Nov 2026: shared release link changes and purges use the project reservation
+
+Decided for m-releases-device-races. The enrolled profile uses the verified baseline
+workspace row and current authority ledger. A link change reserves
+`release-project/2/<project ID>` and keeps its local lease under
+`whatChanged:lease:<project ID>` in encrypted metadata. The reservation is cleared
+after the link write. D4 leaves shared unlink as a local mutation and manual linking
+uses a read-only product check.
+
+Project and workspace purge inspect the same reservation and legacy pending sends in
+their admission transaction. A send with an unknown outcome continues to hold deletion
+after its old timer expires. Shared link writers put sealed credentials in the existing
+local product table and publish link metadata. Configured single-device flows retain
+their existing behavior.
+
+## 21 Nov 2026: native database projection work records its dependency and cursor
+
+Decided for KOB-424. The encrypted `databaseProjectionSchemaLocal` table records the
+last processed schema and saved-view configuration. An incoming row edit can dirty
+its database through a parent link. The fingerprint lets that marker use the row
+refresh path once the schema is current.
+
+The `databaseProjectionCursorLocal` table records the affected database and the last
+processed row. Schema refreshes cover relation dependencies even when every relation
+cell is empty. The host can advance the dirty generation across transactions and only
+acknowledges it after all affected rows are current. Computed filters and sorts check
+their own database dependencies.
+
+## 21 Nov 2026: native clock continuations use creation time and row ID
+
+Decided for KOB-425. The encrypted `databaseRefreshCursorLocal` table records the last
+row ID for its marker's generation. The marker's timestamp and this ID identify the
+last processed row. An upgraded timestamp-only continuation replays the full boundary
+timestamp once. Recovery schedules a missing continuation from the committed marker
+and cursor when the scheduler starts or performs its periodic check.
+
+## 21 Nov 2026: kept database relation indexes rebuild in pages
+
+Decided for KOB-423 and KOB-509. The encrypted `databases.timeRefresh` note carries
+the last relation-backfill row's creation time and ID. A verified database with
+relation properties advances that cursor in batches of 200 rows. The note records
+`edgeRowsDone` if verified duplicate archive copies need another cleanup page.
+Each cleanup page consumes up to 200 copies. Clock work starts after cleanup.
+
+A confirmed target tombstone removes the stale source cell entry and reverse edge.
+A full accepted relation cell establishes the available slots for reciprocal replay.
+An unresolved typed target keeps its reverse index entry so arrival can wake the source.
+
+## 21 Nov 2026: verified import plan 2 recognizes the archive's link namespace
+
+Decided for KOB-398, KOB-399 and KOB-510. Native treats supersession and archive-group
+links as historical references. The archive must still contain structural parents.
+Version 1 workspace archives carry no source URL, so absolute app routes belong to
+`os.krnl.studio`. The importer also checks local routes and explicit `atlas:` links.
+Literal code and ordinary external links retain their original text. The same
+destination filter applies to the kept editor payloads.
+
+The import plan version is 2. Both devices must attest the same plan before accepting
+a shared import. Local profiles can continue to use their previously imported rows.
+
 ## 21 Nov 2026: native run links follow the current parent and mentions keep their sources
 
 Decided for KOB-387 and KOB-497. Shared run links stay in admitted history. Local
@@ -362,6 +437,18 @@ managed links require reference remapping before they can move across audiences.
 The writer refuses those moves before committing a change. Placement replay reads
 at most 2,048 pages per project.
 
+## 21 Nov 2026: native formula clocks use a device-local generation
+
+Decided for KOB-425. The local `databaseRefreshLocal` row keeps the generation, due
+time and page cursor. The migration upgrades one pending legacy job per database
+and cancels duplicates. It retains the furthest valid page of the round the legacy
+row selected, or the newest local round when there is no matching job. Queued jobs
+run only for their current local generation and cursor. A deleted database keeps
+its last generation so an old job cannot match a later restoration. The native
+row's `timeRefreshAt` remains a local compatibility field. The migration removes
+legacy journal entries for that field. Formula refreshes and their next jobs
+create no outbound operations.
+
 ## 21 Nov 2026: native issue number claims and aliases survive offline overlap
 
 Decided for KOB-187 and the issue numbering design in Architecture §4. Shared projects
@@ -380,6 +467,15 @@ winning issue. The native, agent and GitHub readers use the shared resolver duri
 H2 owns scheduling
 with an authority that can read the affected Issues scopes and admission of the existing
 project counter and new claim writes.
+
+## 21 Nov 2026: native computed cells are rebuilt locally
+
+Decided for KOB-424. Stored computed cells and errors remain visible through the
+normal row indexes. Native writes them as local tracked projections. View selection
+and transient leases are local, and `databaseComputedLeasesLocal` retains leases
+across accepted row materialization. The sync host can replay dirty keys after receive,
+repair or restart. Dirty generations are acknowledged in the same transaction as the
+refresh. Computed filters and sorts wait while the relevant projections are pending.
 
 ## 21 Nov 2026: native protocol and baseline use the same values marker and pin
 
@@ -408,6 +504,35 @@ that provenance and applies the digest in its signed workspace. Local poll deliv
 carry the workspace ID. Shared pull and push release capture uses the R6 producer. H2 wires
 the verified callers to these handlers. Shared calls through a legacy mutation entry point
 return `unavailable`.
+
+## 21 Nov 2026: native database relation edges are local projections
+
+Decided for KOB-423 and KOB-509. Native edges have a unique
+`(sourceId, propertyId, targetId)` tuple. The upgrade collapses duplicate tuples and
+removes legacy edge operations. New projections reconstruct the index from merged
+relation cells with tracked, local writes. The accepted relation edit retains its paired
+cell operations. A missing target's typed ID can still identify rows that need repair
+when the target arrives.
+
+Verified kept rows promote with their archive origin and the fixed baseline clock.
+The local index replaces their retained edge set. Standalone databases with older kept
+rows can still use the original move-in path.
+
+## 21 Nov 2026: verified native imports record archive and row origins
+
+Decided for KOB-398, KOB-399, KOB-435, KOB-509 and KOB-510. A native import records the
+SHA-256 of the exact compressed export bytes and importer plan 1 in
+`sync_import_archives_v2`. The per-row inventory records which import created each
+preserved ID in `sync_import_rows_v2`, even while a row is kept. Reused people keep
+their existing provenance. The same transaction validates the archive inventory and
+preserves the original kept content when unavailable attachments are rewritten. Raw document
+payloads await the final inventory in an encrypted staging table that is dropped before
+commit.
+
+The legacy log retains its tagged clock namespace for standalone import. The v2 seed
+and promotion use the full verified origin and the fixed foundation baseline clock.
+Older imports without this record require a verified reseed before they can assert an
+import origin.
 
 ## 21 Nov 2026: native v2 profiles recover app receipts before announcing accepted heads
 
@@ -507,6 +632,13 @@ inactive reservation. The receiver enforces contiguous full-sized nonfinal fragm
 Admission reserves space for the final frame. Pairing allows the same ten-minute confirmation
 window and three thirty-second transport windows as the existing native pairing server.
 
+## 21 Nov 2026: restore normalizes managed destinations before mapping
+
+Decided for KOB-437 after review. Both restore implementations normalize route names
+and dot segments before writing placeholders or resolving claims. The Links walk keeps
+document order. A mapped archived target can be resolved with ordinary Docs access when
+its recorded provenance names the archive page and workspace being mapped.
+
 ## 21 Nov 2026: verified onboarding can resume enrollment and adopt an exact import
 
 Decided for KOB-446 and KOB-510. The encrypted onboarding journal retains the verified signed
@@ -532,6 +664,22 @@ A replay matches the workspace, request ID, authenticated claimant and intent di
 commits the original resource scope and action. The host authorizes that scope under current
 rights even when the effect deleted the target. The active epoch is required for new execution.
 A recovered start reply never grants another launch permit.
+
+## 21 Nov 2026: credential migration follows the local reader
+
+Decided for m-sync-link-credential after review. A readable legacy Docs credential is
+resealed with the device key on its first authenticated use. Native accepts the same
+base64 key encodings as the hosted writer. Link creation checks its original link again
+before saving, so a peer's arriving link remains intact. Releases keeps its legacy
+reader and row shape until R5 can switch the reader and remove the inline fields in one
+migration.
+
+## 21 Nov 2026: legacy form URLs may have only a lookup hash
+
+Decided for m-sync-form-token after review. The encrypted local publication accepts an
+absent token when the old row retained a valid hash. Public requests still prove the token
+by hashing it. The list can show a token only when this profile knows it. An explicit
+regenerate creates a replacement local link even while the form is disabled.
 
 ## 21 Nov 2026: the baseline source publishes the imported document seed
 
@@ -592,6 +740,34 @@ removing exactly one group. Forks, unknown predecessors and paths outside retain
 return the merged snapshot. Native submissions compare the token in the write transaction.
 A retry with the original 128-bit request ID and payload returns its accepted base token
 while its update remains admitted. Standalone editor calls keep their numeric contract.
+
+## 21 Nov 2026: archive restore revisions hold placeholders
+
+Decided in the v0.2 sync plan (KOB-437). Content commits inert `#attachment-unavailable`
+and `#document-unavailable` destinations in Markdown and blocks. Links receives the original
+archive again and resolves those destinations against the live target and its exclusive
+attachment claim. Managed IDs are decoded once before lookup. This also covers URLs with
+line terminators in their query or fragment.
+
+Both cores check the committed upload metadata and digest. Native also hashes the
+destination's stored chunks in the Links transaction. The hosted mutation interface
+exposes the upload's verified digest and metadata. Direct verification of the hosted
+backing object needs a storage engine hook.
+
+## 21 Nov 2026: product credentials belong to the device that holds them
+
+Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypted profile
+holds a random sealing key and the `productCredentials` table. A Docs credential is sealed
+to the link, project, product and origin. Native links carry a non-secret `credentialMode`
+that lets a replica configure the same product locally. Older imported links retain their
+unlink flow. The Docs actions and tools report when this device needs a token.
+Hosted provisioning remains governed by D4.
+
+On upgrade the migration moves live credentials and token IDs out of shared rows and
+removes those fields from legacy outbound operations. A readable legacy credential stays
+available locally. A sealed credential needs its original key. Old prototype batches
+follow the v2 reseed requirement. The Releases library can open device-sealed credentials.
+The release-link writers and callers switch to the local table in R5.
 
 ## 21 Nov 2026: scoped key wraps bind readers and policy epochs
 
@@ -682,6 +858,19 @@ An uncut stream freezes at the first competing sequence. Incomplete proofs keep 
 blocked. If both membership and scope controls pin a stream, their common verified prefix
 bounds replay. The repair transaction publishes the replacement accepted head after it has
 rebuilt the affected app rows and dependencies.
+
+## 21 Nov 2026: a form's public link belongs to its publishing device
+
+Decided in the v0.2 sync plan (m-sync-form-token). Native stores the token and its hash in
+`databaseFormPublications` in the encrypted profile database. The form row carries its definition,
+publisher and enabled state. An authorized list adds the local token, and the public endpoint uses the
+local hash index. Publication and its local secret commit together. Disabling keeps the local token
+for re-enabling, and deleting the form removes it. A non-secret publication ID makes the previous
+link stop serving once it sees that another device has republished the form.
+
+The migration moves existing token pairs and removes their fields from both rows and the outbound
+operation log. A profile without a usable pair can publish again to create a local link. Already
+sealed prototype batches follow the v2 reseed requirement.
 
 ## 21 Nov 2026: native sync history has indexed, durable pages
 
@@ -878,6 +1067,44 @@ The desktop listener is bound to loopback, so GitHub cannot deliver webhooks to 
 (`krnl/crates/krnl-desktop/src/main.rs:229-242`, `krnl/crates/krnl-api/src/lib.rs:536-540`).
 Device Flow would supply a user sign-in and polling would bring changes to the desktop.
 
+## 20 Nov 2026: the core has no key to seal what changed? tokens yet
+
+Decided in the KOB-187 port plan (D5).
+
+On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
+bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
+`iv.tag.body` in base64, but takes the key from one seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
+open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
+configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
+token, enable stops there before it takes the project's lease, and a command or capture through a link
+saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
+scope key, so that every member's device can open a link, and the seam is where that goes. The core's
+tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
+
+## 20 Nov 2026: outbound redirects use HTTPS only
+
+Recorded in the KOB-187 GitHub port review.
+
+On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
+(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
+The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
+time and fail the outbound request if a redirect points to HTTP. When that failure reaches
+the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
+`server_error`, and the setup callback redirects with `github=failed`.
+
+## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
+
+The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
+shared database before deleting. On the desktop, file metadata and its claims can arrive in different
+sync batches. Deleting the metadata writes a tombstone that removes it on every device.
+
+The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
+leave it alone, and the change log carries only the document fields. The desktop sweep requires local
+file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
+transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
+for a file that arrived by sync, each kept claim stays until a live row claims the same file.
+
 ## 20 Nov 2026: write receipts go when the next one is kept
 
 Decided by the KOB-187 port lane L5 (S4), under the brief's rule: the code stays unless an answer
@@ -907,21 +1134,6 @@ file whose `store` is `postgres`, and deletes them in the same write as their me
 (`storage.rs` `delete`). It never writes a `file_blobs` note, so `files:sweep`
 (`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
 other two.
-
-## 20 Nov 2026: the core has no key to seal what changed? tokens yet
-
-Decided in the KOB-187 port plan (D5).
-
-On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
-bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
-`iv.tag.body` in base64, but takes the key from one seam, `key` in
-`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
-open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
-configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
-token, enable stops there before it takes the project's lease, and a command or capture through a link
-saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
-scope key, so that every member's device can open a link, and the seam is where that goes. The core's
-tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
 
 ## 20 Nov 2026: outbound answers have a default size limit
 
@@ -984,29 +1196,6 @@ had stopped would never be sent or shown again, so `releaseFeeds:sweep` also for
 changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
 need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
 cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
-
-## 20 Nov 2026: outbound redirects use HTTPS only
-
-Recorded in the KOB-187 GitHub port review.
-
-On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
-(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
-The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
-time and fail the outbound request if a redirect points to HTTP. When that failure reaches
-the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
-`server_error`, and the setup callback redirects with `github=failed`.
-
-## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
-
-The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
-shared database before deleting. On the desktop, file metadata and its claims can arrive in different
-sync batches. Deleting the metadata writes a tombstone that removes it on every device.
-
-The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
-leave it alone, and the change log carries only the document fields. The desktop sweep requires local
-file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
-transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
-for a file that arrived by sync, each kept claim stays until a live row claims the same file.
 
 ## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
 

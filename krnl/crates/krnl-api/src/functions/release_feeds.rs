@@ -13,11 +13,16 @@ use std::collections::HashMap;
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::sync_authority_store::{Action, AuthorityPin, Fence, Phase};
 use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, no_args};
+use super::database_relations::random_uuid;
+use super::delete_forever::{
+    drop_release_feed_at_authority, release_authority, release_authority_step, release_project_idle, release_resource,
+};
 use super::github_ingest::stored;
 use super::github_lib::split_prefix;
 use super::github_store::{drop_feed, project_repos, queued, FEEDS_PER_REPO, QUEUE_MAX, SENDING_MS};
@@ -193,7 +198,36 @@ pub(crate) fn feeds_for(
         row["stopped"] = json!(count("stopped")?);
         out.push(row);
     }
-    Ok(Some(rights.member.map(|_| json!({ "canManage": rights.can_manage, "repos": out }))))
+    let mut reply = json!({ "canManage": rights.can_manage, "repos": out });
+    let workspace = str_of(&rights.project, "workspaceId");
+    if r.sync_capture_device_v2()?.is_some() {
+        let local = release_authority(r, workspace).is_ok();
+        reply["authorityDevice"] = json!(authority_label(r, workspace)?);
+        reply["canRetryHere"] = json!(local);
+    }
+    Ok(Some(rights.member.map(|_| reply)))
+}
+
+fn authority_label(r: &Read, workspace: &str) -> AppResult<String> {
+    let key = format!("releaseFeeds:authority:{workspace}");
+    let label = r
+        .conn()
+        .query_row("select value from meta where key = ?1", [key], |row| row.get::<_, String>(0))
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    Ok(label.filter(|label| !label.is_empty()).unwrap_or_else(|| "the workspace authority device".to_owned()))
+}
+
+/// H2 calls this after accepting the currently signed pin and device label.
+#[allow(dead_code, reason = "used by the H2 signed-policy host")]
+pub(crate) fn remember_release_authority_label(w: &Write, workspace: &str, label: &str) -> AppResult<()> {
+    w.conn()
+        .execute(
+            "insert into meta (key,value) values (?1,?2) on conflict(key) do update set value = excluded.value",
+            (format!("releaseFeeds:authority:{workspace}"), label),
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(())
 }
 
 /// The feed a call names: a project, one of its products and one of its repositories. TS: releaseFeeds.ts:110
@@ -234,11 +268,35 @@ pub(crate) fn set_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, mode: Mode, as_me
         Some(repo) if str_of(&repo, "projectId") == a.project_id => repo,
         _ => return Err(fail("not_found", "That repository is not connected to this project")),
     };
-    let had = feed_of(w, str_of(&repo, "_id"), a.product_id)?;
+    let workspace = str_of(&r.project, "workspaceId");
+    if let Some(pin) = release_authority(w, workspace)? {
+        release_project_idle(w, pin, a.project_id)?;
+        release_authority_step(w, pin, &release_resource(a.project_id), &random_uuid(), Action::Control, |w, _| {
+            write_feed(w, &r, a, mode, &repo, true)?;
+            Ok(Value::Null)
+        })?;
+        return Ok(());
+    }
+    write_feed(w, &r, a, mode, &repo, false)
+}
+
+fn write_feed(
+    w: &Write,
+    r: &super::what_changed::Rights,
+    a: &FeedArgs,
+    mode: Mode,
+    repo: &Doc,
+    shared: bool,
+) -> AppResult<()> {
+    let had = feed_of(w, str_of(repo, "_id"), a.product_id)?;
     match (mode, had) {
         (Mode::Off, had) => {
             if let Some(had) = had {
-                drop_feed(w, &had)?;
+                if shared {
+                    drop_release_feed_at_authority(w, &had)?;
+                } else {
+                    drop_feed(w, &had)?;
+                }
             }
         }
         (mode, Some(had)) => {
@@ -261,7 +319,7 @@ pub(crate) fn set_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, mode: Mode, as_me
                     "bad_request",
                     format!(
                         "{} already sends to {FEEDS_PER_REPO} products. Turn one off first.",
-                        str_of(&repo, "fullName")
+                        str_of(repo, "fullName")
                     ),
                 ));
             }
@@ -412,6 +470,21 @@ fn cut(message: &Value, max: usize) -> Value {
 // digest, lib/github.ts `Digest`): queues the change for each product that asked for this kind of change from this
 // repository.
 pub(crate) fn forward_to_releases(w: &Write, d: &Value) -> AppResult<()> {
+    if w.sync_capture_device_v2()?.is_some() {
+        return Err(fail("unavailable", "Release capture needs the workspace authority"));
+    }
+    forward_in(w, None, d)
+}
+
+/// Called by the signed workspace authority in the delivery receipt transaction.
+#[allow(dead_code, reason = "used by the H2 signed delivery adapter")]
+pub(crate) fn forward_authoritative(w: &Write, workspace: &str, d: &Value) -> AppResult<()> {
+    release_authority(w, workspace)?
+        .ok_or_else(|| fail("unavailable", "Release capture needs the workspace authority"))?;
+    forward_in(w, Some(workspace), d)
+}
+
+fn forward_in(w: &Write, workspace: Option<&str>, d: &Value) -> AppResult<()> {
     let repo = d.get("repo");
     let repo_id = repo.and_then(|r| r.get("id")).cloned().unwrap_or(Value::Null);
     let installation = d.get("installationId");
@@ -424,22 +497,33 @@ pub(crate) fn forward_to_releases(w: &Write, d: &Value) -> AppResult<()> {
         // current.
         let saved = Index::get(Table::GithubRepos, "by_repoId")?.eq("repoId", repo_id.clone());
         let (rows, _) = take_kept(w, &saved, 1, |r| {
-            Ok(same(r.get("installationId"), installation) && live_project(w, str_of(r, "projectId"))?.is_some())
+            Ok(workspace.is_none_or(|ws| str_of(r, "workspaceId") == ws)
+                && same(r.get("installationId"), installation)
+                && live_project(w, str_of(r, "projectId"))?.is_some())
         })?;
         branch = rows.first().and_then(|r| r.get("defaultBranch")).cloned();
     }
     if let Some(capture) = capture_of(d, branch.as_ref()) {
-        queue_feeds(w, installation, &repo_id, if push { "pushes" } else { "pulls" }, capture)?;
+        queue_feeds(w, workspace, installation, &repo_id, if push { "pushes" } else { "pulls" }, capture)?;
     }
     Ok(())
 }
 
 // TS: releaseFeeds.ts:249-286 queueFeeds: queues `capture` for each feed of the repository that wants it, at most
 // FEEDS_PER_REPO, which `set` keeps to.
-fn queue_feeds(w: &Write, installation: Option<&Value>, repo_id: &Value, want: &str, capture: Value) -> AppResult<()> {
+fn queue_feeds(
+    w: &Write,
+    workspace: Option<&str>,
+    installation: Option<&Value>,
+    repo_id: &Value,
+    want: &str,
+    capture: Value,
+) -> AppResult<()> {
     let feeds = Index::get(Table::ReleaseFeeds, "by_repoId")?.eq("repoId", repo_id.clone());
     let (rows, truncated) = take_kept(w, &feeds, FEEDS_PER_REPO, |feed| {
-        if feed.get("mode").and_then(Value::as_str) != Some(want) {
+        if workspace.is_some_and(|ws| str_of(feed, "workspaceId") != ws)
+            || feed.get("mode").and_then(Value::as_str) != Some(want)
+        {
             return Ok(false);
         }
         // A project being deleted for good takes nothing more (KOB-35).
@@ -467,18 +551,20 @@ fn queue_feeds(w: &Write, installation: Option<&Value>, repo_id: &Value, want: &
             note(w, feed_id, now, false, &message)?;
             continue;
         }
-        let queue_id = w.insert(
-            Table::ReleaseFeedQueue,
-            stored(fields(json!({
-                "workspaceId": feed.get("workspaceId"),
-                "projectId": feed.get("projectId"),
-                "feedId": feed_id,
-                "capture": capture,
-                "state": "waiting",
-                "tries": 0,
-                "due": js_number(now + LEASE),
-            })))?,
-        )?;
+        let data = stored(fields(json!({
+            "workspaceId": feed.get("workspaceId"),
+            "projectId": feed.get("projectId"),
+            "feedId": feed_id,
+            "capture": capture,
+            "state": "waiting",
+            "tries": 0,
+            "due": js_number(now + LEASE),
+        })))?;
+        let queue_id = if workspace.is_some() {
+            w.project_locally(|w| w.insert(Table::ReleaseFeedQueue, data))?
+        } else {
+            w.insert(Table::ReleaseFeedQueue, data)?
+        };
         crate::scheduler::run_after(w, 0.0, "releaseFeeds:forward", json!({ "queueId": queue_id }))?;
     }
     Ok(())
@@ -503,6 +589,7 @@ enum Begun {
         link: Link,
         capture: Value,
         send_id: String,
+        shared: Option<Box<(AuthorityPin, Fence)>>,
     },
 }
 
@@ -528,30 +615,93 @@ fn begin(w: &Write, queue_id: &str) -> AppResult<Begun> {
         _ => None,
     };
     let (Some(feed), Some(project), Some(link)) = (feed, project, link) else { return Ok(Begun::Gone) };
-    let now = now_ms();
-    let send_id = w.insert(
-        Table::ReleaseSends,
-        fields(json!({
-            "workspaceId": row.get("workspaceId"),
-            "projectId": feed.get("projectId"),
-            "until": js_number(now + SENDING_MS),
-        })),
-    )?;
-    w.patch(Table::ReleaseFeedQueue, queue_id, fields(json!({ "due": js_number(now + LEASE), "sendId": send_id })))?;
+    let workspace = str_of(&project, "workspaceId");
+    let project_id = str_of(&feed, "projectId");
+    let pin = release_authority(w, workspace)?;
+    let mut credential = text(&link, "credential").to_owned();
+    let (send_id, shared) = if let Some(pin) = pin {
+        if row.get("sendId").and_then(Value::as_str).is_some()
+            || w.get(Table::Workspaces, workspace)?.is_none_or(|ws| truthy(ws.get("deletion")))
+        {
+            return Ok(Begun::Nothing);
+        }
+        let resource = release_resource(project_id);
+        if w.authority_reservation(pin.workspace, &resource)?.is_some_and(|r| r.phase != Phase::Finished) {
+            return Ok(Begun::Nothing);
+        }
+        if credential.is_empty() {
+            credential = local_feed_credential(w, project_id, &link)?.unwrap_or_default();
+        }
+        let generation = w.authority_reservation(pin.workspace, &resource)?.map_or(0, |r| r.fence.generation);
+        let nonce = format!("{queue_id}:{}", generation + 1);
+        let reserve = release_authority_step(
+            w,
+            pin,
+            &resource,
+            &nonce,
+            Action::Reserve { expected_generation: generation },
+            |_, _| Ok(Value::Null),
+        )?;
+        let fence = reserve.reply.reservation.expect("release send reservation").fence;
+        let started = release_authority_step(w, pin, &resource, &nonce, Action::Start(fence), |w, _| {
+            Ok(json!(mark_sending(w, &row, project_id, Some(fence))?))
+        })?;
+        if started.replayed {
+            return Ok(Begun::Nothing);
+        }
+        let id = started.reply.result.as_str().expect("release send ID").to_owned();
+        (id, Some(Box::new((pin, fence))))
+    } else {
+        (mark_sending(w, &row, project_id, None)?, None)
+    };
     let link = Link {
-        workspace_id: str_of(&project, "workspaceId").to_owned(),
-        project_id: str_of(&feed, "projectId").to_owned(),
+        workspace_id: workspace.to_owned(),
+        project_id: project_id.to_owned(),
         product_id: str_of(&feed, "productId").to_owned(),
         origin: text(&link, "origin").to_owned(),
-        credential: text(&link, "credential").to_owned(),
+        credential,
     };
-    Ok(Begun::Go { link, capture: row.get("capture").cloned().unwrap_or(Value::Null), send_id })
+    Ok(Begun::Go { link, capture: row.get("capture").cloned().unwrap_or(Value::Null), send_id, shared })
+}
+
+fn local_feed_credential(r: &Read, project: &str, link: &Value) -> AppResult<Option<String>> {
+    Ok(r.conn()
+        .query_row(
+            "select credential from productCredentials where integration = 'releases'
+         and ownerId = ?1 and productId = ?2 and origin = ?3",
+            (project, text(link, "productId"), text(link, "origin")),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?)
+}
+
+fn mark_sending(w: &Write, row: &Doc, project_id: &str, fence: Option<Fence>) -> AppResult<String> {
+    let now = now_ms();
+    let mut send = json!({
+        "workspaceId": row.get("workspaceId"),
+        "projectId": project_id,
+        "until": js_number(now + SENDING_MS),
+    });
+    if let Some(fence) = fence {
+        send["authorityEpoch"] = json!(fence.epoch);
+    }
+    let send_id = w.insert(Table::ReleaseSends, fields(send))?;
+    update_queue(
+        w,
+        str_of(row, "_id"),
+        fields(json!({
+            "due": js_number(now + LEASE), "sendId": send_id,
+        })),
+    )?;
+    Ok(send_id)
 }
 
 /// What what changed? said (TS `Said`).
 enum Said {
     Ok(Option<Value>),
     No { again: bool, message: String },
+    Unknown { again: bool, message: String },
 }
 
 // TS: releaseFeeds.ts:325-334 opened: the product's token, or why it cannot be read: the encryption key is missing
@@ -594,9 +744,9 @@ fn call(app: &App, t: &Link, token: &str, command: &str, mut args: Map<String, V
             Ok(Said::No { again, message })
         }
         Err(AppError::App { code, message } | AppError::AppWithData { code, message, .. }) => {
-            Ok(Said::No { again: AGAIN.contains(&code), message })
+            Ok(Said::Unknown { again: AGAIN.contains(&code), message })
         }
-        Err(_) => Ok(Said::No { again: false, message: "what changed? could not be reached.".into() }),
+        Err(_) => Ok(Said::Unknown { again: false, message: "what changed? could not be reached.".into() }),
     }
 }
 
@@ -610,13 +760,13 @@ struct QueueArgs {
 fn forward(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: QueueArgs = args(a)?;
     id_arg(&a.queue_id, Table::ReleaseFeedQueue, "queueId")?;
-    let (link, capture, send_id) = match ctx.write(|w| begin(w, &a.queue_id))? {
+    let (link, capture, send_id, shared) = match ctx.write(|w| begin(w, &a.queue_id))? {
         Begun::Nothing => return Ok(Value::Null),
         Begun::Gone => {
             ctx.write(|w| forget(w, &a.queue_id))?;
             return Ok(Value::Null);
         }
-        Begun::Go { link, capture, send_id } => (link, capture, send_id),
+        Begun::Go { link, capture, send_id, shared } => (link, capture, send_id, shared),
     };
     // A token that cannot be read is not sent, and nothing left waiting would read it any better.
     let open = opened(ctx.app, &link.workspace_id, &link.credential, &link.project_id);
@@ -629,20 +779,42 @@ fn forward(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         Ok(token) => destination(&link.origin, token),
         Err(_) => String::new(),
     };
-    let (ok, message, again) = match said {
-        Said::Ok(data) => (true, delivered(data.as_ref()), false),
-        Said::No { again, message } => (false, message, again),
+    let (ok, message, again, uncertain) = match said {
+        Said::Ok(data) => (true, delivered(data.as_ref()), false, false),
+        Said::No { again, message } => (false, message, again, again),
+        Said::Unknown { again, message } => (false, message, again, true),
     };
     let answer =
         Answer { queue_id: &a.queue_id, send_id: &send_id, used: &used, at: now_ms(), ok, message: &message, again };
-    ctx.write(|w| answered(ctx.app, w, &answer))?;
+    ctx.write(|w| match shared {
+        Some(fence) => settle_authoritative(ctx.app, w, &link.project_id, *fence, &answer, uncertain),
+        None => answered(ctx.app, w, &answer),
+    })?;
     Ok(Value::Null)
+}
+
+fn update_queue(w: &Write, id: &str, change: Doc) -> AppResult<()> {
+    if w.sync_capture_device_v2()?.is_some() {
+        w.project_locally(|w| w.patch(Table::ReleaseFeedQueue, id, change))?;
+    } else {
+        w.patch(Table::ReleaseFeedQueue, id, change)?;
+    }
+    Ok(())
+}
+
+fn delete_queue(w: &Write, id: &str) -> AppResult<()> {
+    if w.sync_capture_device_v2()?.is_some() {
+        w.project_locally(|w| w.delete(Table::ReleaseFeedQueue, id))?;
+    } else {
+        w.delete(Table::ReleaseFeedQueue, id)?;
+    }
+    Ok(())
 }
 
 // TS: releaseFeeds.ts:395-402 forget
 fn forget(w: &Write, queue_id: &str) -> AppResult<()> {
     if w.get(Table::ReleaseFeedQueue, queue_id)?.is_some() {
-        w.delete(Table::ReleaseFeedQueue, queue_id)?;
+        delete_queue(w, queue_id)?;
     }
     Ok(())
 }
@@ -658,6 +830,42 @@ struct Answer<'a> {
     again: bool,
 }
 
+fn settle_authoritative(
+    app: &App,
+    w: &Write,
+    project: &str,
+    (pin, fence): (AuthorityPin, Fence),
+    answer: &Answer<'_>,
+    uncertain: bool,
+) -> AppResult<()> {
+    let resource = release_resource(project);
+    let action = if uncertain { Action::Report(fence) } else { Action::FinishConfirmed(fence) };
+    release_authority_step(w, pin, &resource, answer.send_id, action, |w, _| {
+        if uncertain {
+            if let Some(row) = w.get(Table::ReleaseFeedQueue, answer.queue_id)? {
+                update_queue(w, answer.queue_id, fields(json!({"state":"stopped"})))?;
+                note(
+                    w,
+                    str_of(&row, "feedId"),
+                    answer.at,
+                    false,
+                    "The send outcome is unknown. Reconcile it before retrying.",
+                )?;
+            }
+        } else {
+            answered(app, w, answer)?;
+            if w.get(Table::ReleaseSends, answer.send_id)?.is_some() {
+                w.delete(Table::ReleaseSends, answer.send_id)?;
+            }
+            if w.get(Table::ReleaseFeedQueue, answer.queue_id)?.is_some() {
+                update_queue(w, answer.queue_id, fields(json!({"sendId":null})))?;
+            }
+        }
+        Ok(Value::Null)
+    })?;
+    Ok(())
+}
+
 // TS: releaseFeeds.ts:404-461 answered: what what changed? said about one change: sent, tried again later, or
 // stopped.
 fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
@@ -670,7 +878,7 @@ fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
     let feed_id = str_of(&row, "feedId");
     // A change that got there is done with, whichever try took it, even after a newer try's refusal stopped it.
     if a.ok {
-        w.delete(Table::ReleaseFeedQueue, a.queue_id)?;
+        delete_queue(w, a.queue_id)?;
         return note(w, feed_id, a.at, true, a.message);
     }
     if row.get("state").and_then(Value::as_str) != Some("waiting") {
@@ -692,19 +900,15 @@ fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
         Some(c) if relinked_for == Some(c.change.as_str()) => {
             // Another try refused during a change to the link it already goes again for, such as a late job begun
             // after the sweep's: that change counts once, and it still goes again once the change is done.
-            w.patch(
-                Table::ReleaseFeedQueue,
-                a.queue_id,
-                fields(json!({ "due": js_number(now_ms() + c.wait + LEASE) })),
-            )?;
+            update_queue(w, a.queue_id, fields(json!({ "due": js_number(now_ms() + c.wait + LEASE) })))?;
             message = format!("{} {LINK_CHANGING}", a.message);
         }
         Some(c) if relinks < RELINKS => {
             // Refused while its product's token was being replaced, or with a token since replaced: re-enabling a
             // product revokes its old token before saving the new one. It goes again with the new one and counts as
             // no try.
-            w.patch(
-                Table::ReleaseFeedQueue,
+            update_queue(
+                w,
                 a.queue_id,
                 fields(json!({ "due": js_number(now_ms() + c.wait + LEASE), "relinks": js_number(relinks + 1.0),
                     "relinkedFor": c.change })),
@@ -714,8 +918,8 @@ fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
         }
         _ if a.again && tries < RETRIES.len() as f64 => {
             let i = tries as usize;
-            w.patch(
-                Table::ReleaseFeedQueue,
+            update_queue(
+                w,
                 a.queue_id,
                 fields(json!({ "tries": js_number(tries + 1.0), "due": js_number(now_ms() + RETRIES[i] + LEASE) })),
             )?;
@@ -723,7 +927,7 @@ fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
             message = format!("{} Trying again {}.", a.message, RETRY_WORDS[i]);
         }
         _ => {
-            w.patch(Table::ReleaseFeedQueue, a.queue_id, fields(json!({ "state": "stopped" })))?;
+            update_queue(w, a.queue_id, fields(json!({ "state": "stopped" })))?;
         }
     }
     note(w, feed_id, a.at, false, &message)
@@ -791,22 +995,37 @@ fn retry(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 pub(crate) fn retry_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, as_member: Option<&Doc>) -> AppResult<usize> {
     let r = rights(ctx, w, a.project_id, as_member)?;
     must_manage(ctx, w, &r, "Only an owner or admin can send changes again")?;
+    let workspace = str_of(&r.project, "workspaceId");
+    let shared = w.sync_capture_device_v2()?.is_some();
+    if shared && release_authority(w, workspace).is_err() {
+        let device = authority_label(w, workspace)?;
+        return Err(AppError::AppWithData {
+            code: "retry_on_device",
+            message: format!("Retry on {device}"),
+            data: vec![("device", json!(device))],
+        });
+    }
     let feed = match feed_of(w, a.github_repo_id, a.product_id)? {
         Some(feed) if str_of(&feed, "projectId") == a.project_id => feed,
         _ => return Err(fail("not_found", "That repository sends nothing to this product")),
     };
     let rows = queued(w, str_of(&feed, "_id"), "stopped")?;
+    let mut changed = 0;
     for row in &rows {
+        if shared && row.get("sendId").and_then(Value::as_str).is_some() {
+            continue;
+        }
+        changed += 1;
         let id = str_of(row, "_id");
-        w.patch(
-            Table::ReleaseFeedQueue,
+        update_queue(
+            w,
             id,
             fields(json!({ "state": "waiting", "tries": 0, "relinks": 0, "relinkedFor": null,
                 "due": js_number(now_ms() + LEASE) })),
         )?;
         crate::scheduler::run_after(w, 0.0, "releaseFeeds:forward", json!({ "queueId": id }))?;
     }
-    Ok(rows.len())
+    Ok(changed)
 }
 
 // TS: releaseFeeds.ts:520-542 sweep: sends again the changes whose try was lost (its job failed with the server
@@ -817,17 +1036,28 @@ fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let now = now_ms();
     let lost =
         Index::get(Table::ReleaseFeedQueue, "by_state_and_due")?.eq("state", "waiting").lt("due", js_number(now));
-    let lost = first(w, &lost, SWEPT)?;
+    let shared = w.sync_capture_device_v2()?.is_some();
+    let lost = if shared {
+        take_kept(w, &lost, SWEPT, |row| {
+            Ok(row.get("sendId").and_then(Value::as_str).is_none()
+                && release_authority(w, str_of(row, "workspaceId")).is_ok())
+        })?
+        .0
+    } else {
+        first(w, &lost, SWEPT)?
+    };
     for row in &lost {
         let id = str_of(row, "_id");
-        w.patch(Table::ReleaseFeedQueue, id, fields(json!({ "due": js_number(now + LEASE) })))?;
+        update_queue(w, id, fields(json!({ "due": js_number(now + LEASE) })))?;
         crate::scheduler::run_after(w, 0.0, "releaseFeeds:forward", json!({ "queueId": id }))?;
     }
-    let done = Index::get(Table::ReleaseSends, "by_until")?.all().lt("until", js_number(now));
-    for send in first(w, &done, SENDS_SWEPT)? {
-        w.delete(Table::ReleaseSends, str_of(&send, "_id"))?;
+    if !shared {
+        let done = Index::get(Table::ReleaseSends, "by_until")?.all().lt("until", js_number(now));
+        for send in first(w, &done, SENDS_SWEPT)? {
+            w.delete(Table::ReleaseSends, str_of(&send, "_id"))?;
+        }
+        forget_orphans(w)?;
     }
-    forget_orphans(w)?;
     Ok(json!(lost.len()))
 }
 
@@ -865,7 +1095,7 @@ fn forget_orphans(w: &Write) -> anyhow::Result<()> {
             }
         };
         if feed_gone {
-            w.delete(Table::ReleaseFeedQueue, str_of(&row, "_id"))?;
+            delete_queue(w, str_of(&row, "_id"))?;
         }
     }
     Ok(())

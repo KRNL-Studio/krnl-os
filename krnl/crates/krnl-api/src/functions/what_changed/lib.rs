@@ -131,11 +131,8 @@ pub(crate) fn bound_args(args: &Map<String, Value>, product_id: &str) -> AppResu
     Ok(bound)
 }
 
-/// D5 (krnl/DECISIONS.md): the key a workspace's what changed? tokens are sealed with, where TS reads
-/// WHAT_CHANGED_ENCRYPTION_KEY. A project's links sync to every member device, so a key from one
-/// device's configuration would seal a token no other device can open. It stays unset until it can
-/// come from what every member device has, so sealing answers as TS does unconfigured. A test stands
-/// in a key as the TS tests do, through WHAT_CHANGED_ENCRYPTION_KEY.
+/// The legacy writer uses the hosted-format seal in tests. R5 owns changing the release-link
+/// writer to commit into productCredentials and may then enable manual linking on native.
 pub(crate) fn key(app: &App, workspace_id: &str) -> Option<[u8; 32]> {
     let _ = workspace_id;
     #[cfg(test)]
@@ -157,12 +154,22 @@ fn encryption_key(app: &App, workspace_id: &str) -> AppResult<aes_gcm::Aes256Gcm
     Ok(aes_gcm::Aes256Gcm::new((&key).into()))
 }
 
+fn device_cipher(app: &App) -> AppResult<aes_gcm::Aes256Gcm> {
+    let key: [u8; 32] = app.store.read(|r| {
+        Ok(r.conn().query_row("select secret from productSealingKey where singleton = 1", [], |row| row.get(0))?)
+    })?;
+    Ok(aes_gcm::Aes256Gcm::new((&key).into()))
+}
+
 // TS: lib/whatChanged.ts:138-144 seal: AES-256-GCM with the project id as associated data, written
 // `iv.tag.body` in base64.
 pub(crate) fn seal(app: &App, workspace_id: &str, token: &str, project_id: &str) -> AppResult<String> {
+    seal_with(&encryption_key(app, workspace_id)?, token, project_id)
+}
+
+fn seal_with(cipher: &aes_gcm::Aes256Gcm, token: &str, project_id: &str) -> AppResult<String> {
     let mut iv = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut iv);
-    let cipher = encryption_key(app, workspace_id)?;
     let sealed = cipher
         .encrypt((&iv).into(), Payload { msg: token.as_bytes(), aad: project_id.as_bytes() })
         .map_err(|_| AppError::Internal(anyhow::anyhow!("sealing a what changed? token failed")))?;
@@ -175,8 +182,12 @@ pub(crate) fn seal(app: &App, workspace_id: &str, token: &str, project_id: &str)
 // error, not a refusal.
 pub(crate) fn unseal(app: &App, workspace_id: &str, value: &str, project_id: &str) -> AppResult<String> {
     let broken = || AppError::Internal(anyhow::anyhow!("a what changed? credential does not open"));
+    let (cipher, value) = if let Some(local) = value.strip_prefix("local:") {
+        (device_cipher(app)?, local)
+    } else {
+        (encryption_key(app, workspace_id)?, value)
+    };
     let parts: Vec<&str> = value.split('.').collect();
-    let cipher = encryption_key(app, workspace_id)?;
     let part = |i: usize| parts.get(i).and_then(|p| STANDARD.decode(p).ok()).ok_or_else(broken);
     let (iv, tag, body) = (part(0)?, part(1)?, part(2)?);
     let iv: [u8; 12] = iv.try_into().map_err(|_| broken())?;
@@ -211,4 +222,87 @@ pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppR
         Some(result) if result.get("ok").is_some_and(Value::is_boolean) => Ok(result),
         _ => Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_device_sealed_release_credential_is_unreadable_on_a_peer() {
+    use crate::functions::world::World;
+
+    let home = World::new("release-credential-device-key");
+    let peer = World::new("release-credential-peer");
+    let credential =
+        format!("local:{}", seal_with(&device_cipher(&home.app).unwrap(), "release-test-fixture", "project").unwrap());
+    assert_eq!(unseal(&home.app, &home.ws, &credential, "project").unwrap(), "release-test-fixture");
+    assert!(unseal(&peer.app, &home.ws, &credential, "project").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn upgraded_release_link_can_run_a_command_and_be_unlinked() {
+    use crate::functions::world::World;
+    use crate::outbound::Routes;
+    use krnl_core::Table;
+    use krnl_store::Store;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut world = World::new("release-credential-upgrade");
+    let project = world.ok(&world.owner, "projects:create", json!({"workspaceId":world.ws,"name":"Project"}));
+    let id = project.as_str().unwrap();
+    let legacy_key = STANDARD.encode([53; 32]);
+    world.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", &legacy_key)]);
+    let seal = seal(&world.app, &world.ws, "release-test-fixture", id).unwrap();
+    world.patch(
+        Table::Projects,
+        id,
+        json!({"whatChanged":[
+            {"origin":DEFAULT_WHAT_CHANGED_ORIGIN,"productId":"legacy","credential":seal,"name":"Legacy"}
+        ]}),
+    );
+    // Recreate the profile as it existed before the product migration.
+    world
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute_batch(
+                "drop trigger productCredentials_deletedDocsLink;
+             drop trigger productCredentials_deletedProject;
+             drop table productCredentials;
+             drop table productSealingKey;
+             delete from migrations where name in (
+                'whats_true/002-local-product-credentials', 'whats_true/003-keep-legacy-release-reader'
+             );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let path = world.app.store.path().to_owned();
+    let owner = world.owner.clone();
+    drop(world.app);
+    world.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner, None));
+    world.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", &legacy_key)]);
+    let calls = world.app.outbound.route(Routes::new().on(
+        &format!("POST {DEFAULT_WHAT_CHANGED_ORIGIN}/api/integration/krnl"),
+        |request| {
+            assert_eq!(request.header_value("Authorization"), Some("Bearer release-test-fixture"));
+            Ok(crate::outbound::Response::of_json(200, &json!({"ok":true})))
+        },
+    ));
+    assert_eq!(
+        world.ok(
+            &world.owner,
+            "whatChanged:command",
+            json!({
+                "projectId":id,"productId":"legacy","command":"workspace.get","args":{}
+            })
+        )["ok"],
+        true
+    );
+    assert_eq!(calls.seen().len(), 1);
+    assert_eq!(
+        world.ok(&world.owner, "whatChanged:unlink", json!({"projectId":id,"productId":"legacy"}))["revoked"],
+        false
+    );
+    assert!(world.app.store.read(|r| Ok(r.get(Table::Projects, id)?.unwrap().get("whatChanged").is_none())).unwrap());
 }

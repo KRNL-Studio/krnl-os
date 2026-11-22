@@ -169,6 +169,54 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     assert_eq!(still_kept(&w), [format!("databaseRows {stray}"), format!("databaseTemplates {template}")]);
 }
 
+#[test]
+fn verified_duplicate_edges_are_consumed_in_pages_after_a_live_database_is_rebuilt() {
+    let w = World::new("verified-duplicate-edge-cleanup");
+    let db = w.put(Table::Databases, json!({"workspaceId":w.ws}));
+    let target = w.put(Table::DatabaseRows, json!({"workspaceId":w.ws,"databaseId":db,"values":{}}));
+    let source = w.put(Table::DatabaseRows, json!({"workspaceId":w.ws,"databaseId":db,"values":{"rel":[target]}}));
+    let edge = json!({"sourceId":source,"targetId":target,"propertyId":"rel","databaseId":db});
+    let edge_table = Table::DatabaseRelationEdges.name();
+    w.app
+        .store
+        .write(|tx| {
+            tx.patch(
+                Table::Databases,
+                &db,
+                crate::functions::fields(json!({"properties":[{"id":"rel","type":"relation",
+                "settings":{"relation":{"databaseId":db}}}]})),
+            )?;
+            tx.conn().execute_batch(
+                "create table sync_import_archives_v2 (workspace text primary key, digest blob, plan integer);
+             create table sync_import_rows_v2 (tbl text, id text, workspace text, primary key (tbl, id));",
+            )?;
+            tx.conn().execute("insert into sync_import_archives_v2 values (?1, ?2, 2)", params![w.ws, [8u8; 32]])?;
+            tx.conn().execute("insert into sync_import_rows_v2 values ('databases', ?1, ?2)", params![db, w.ws])?;
+            for _ in 0..=super::BATCH {
+                let id = new_id(Table::DatabaseRelationEdges);
+                tx.conn().execute(
+                    "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,?2,1,?3,?4)",
+                    params![id, edge_table, edge.to_string(), w.ws],
+                )?;
+                tx.conn()
+                    .execute("insert into sync_import_rows_v2 values (?1,?2,?3)", params![edge_table, id, w.ws])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    kept(&w, super::TIME_REFRESH, &db, 1.0, json!({}));
+    let unverified = new_id(Table::DatabaseRelationEdges);
+    kept(&w, edge_table, &unverified, 1.0, edge);
+
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w).len(), 3);
+    assert_eq!(follow_ups(&w).len(), 1);
+    assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRelationEdges, &[])).unwrap(), 1);
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), [format!("{edge_table} {unverified}")]);
+    assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRelationEdges, &[])).unwrap(), 1);
+}
+
 /// A database moves in whole, whatever the batch; a run that has moved a batch of rows hands on to the
 /// next after the database it ended with.
 #[test]

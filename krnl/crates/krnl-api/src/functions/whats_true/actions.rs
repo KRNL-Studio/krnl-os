@@ -2,9 +2,7 @@
 //! change at a time under a lease on the project, Enable docs, linking with a token, unlinking, and the
 //! overview read with the project's token.
 //!
-//! The desktop enables nothing and holds no token yet (D4 and D5, krnl/DECISIONS.md): `products` and
-//! `enable` stop where today's backend does when provisioning is not set up, `link` where it does with
-//! no sealing key, and `unlink` never revokes the token, as no session to what's true? opens.
+//! The desktop stores manually configured credentials locally. Provisioning stays off (D4).
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::js::is_js_space;
@@ -77,6 +75,7 @@ fn lease_of(project: &Doc) -> Option<(&str, f64)> {
 /// never opens (D4); it is checked as the returns validator checks it. A link an import brought has no
 /// credential (D6), which that validator would refuse.
 pub(super) struct Held {
+    id: String,
     product_id: String,
 }
 
@@ -90,7 +89,10 @@ fn held(link: &Doc) -> AppResult<Held> {
     {
         return Err(invalid());
     }
-    Ok(Held { product_id: link.get("productId").and_then(Value::as_str).ok_or_else(invalid)?.to_owned() })
+    Ok(Held {
+        id: str_of(link, "_id").to_owned(),
+        product_id: link.get("productId").and_then(Value::as_str).ok_or_else(invalid)?.to_owned(),
+    })
 }
 
 // TS: whatsTrue.ts:95-107 claim.
@@ -152,7 +154,14 @@ fn leased<T>(
 /// TS: whatsTrue.ts:142-178 save. Puts the project's link in place of the one it had (`put`, the new link's
 /// own fields), or takes it away, for the change holding `lease`. `changed_there`: what's true? has already
 /// made or revoked a token for this save, so the person's rights are not checked again.
-fn save(ctx: &Ctx, w: &Write, project_id: &str, lease: &str, changed_there: bool, put: Option<Doc>) -> AppResult<()> {
+fn save(
+    ctx: &Ctx,
+    w: &Write,
+    project_id: &str,
+    lease: &str,
+    changed_there: bool,
+    put: Option<(Doc, &str)>,
+) -> AppResult<()> {
     let r = if changed_there { None } else { Some(rights(ctx, w, project_id)?) };
     if r.as_ref().is_some_and(|r| !r.can_manage) {
         return Err(fail("forbidden", MANAGE));
@@ -177,7 +186,7 @@ fn save(ctx: &Ctx, w: &Write, project_id: &str, lease: &str, changed_there: bool
             w.delete(Table::WhatsTrueLinks, id)?;
         }
     }
-    if let Some(mut put) = put {
+    if let Some((mut put, token)) = put {
         let me = match r {
             Some(r) => r.member,
             None => require_member(ctx, w, workspace)?,
@@ -185,7 +194,9 @@ fn save(ctx: &Ctx, w: &Write, project_id: &str, lease: &str, changed_there: bool
         put.insert("workspaceId".into(), json!(workspace));
         put.insert("projectId".into(), json!(project_id));
         put.insert("enabledBy".into(), json!(str_of(&me, "_id")));
-        w.insert(Table::WhatsTrueLinks, put)?;
+        let id = w.insert(Table::WhatsTrueLinks, put.clone())?;
+        put.insert("_id".into(), json!(id));
+        lib::save_local(w, &put, token, None)?;
     }
     Ok(())
 }
@@ -278,8 +289,6 @@ pub(super) fn enable(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     if a.name.as_deref().map(|n| fit(n, 100)).as_deref() == Some("") {
         return Err(fail("bad_request", "Name the product"));
     }
-    // A token that cannot be stored must not be made.
-    lib::seal(str_of(&r.project, "workspaceId"), "check", &a.project_id)?;
     leased(ctx, &a.project_id, |held, _| {
         // Enabling again for the linked product replaces its token. Another product means unlinking this
         // one first, so its token is revoked by someone who can see it go.
@@ -315,11 +324,14 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     }
     let approved = lib::approved_origins(ctx.app.outbound.env("WHATS_TRUE_ORIGINS").as_deref());
     let origin = lib::service_origin(js_trim(&a.origin), &approved)?;
-    let workspace = str_of(&r.project, "workspaceId");
-    lib::seal(workspace, "check", &a.project_id)?;
     leased(ctx, &a.project_id, |held, lease| {
-        if held.is_some() {
-            return Err(fail("conflict", LINKED));
+        if let Some(link) = &r.link {
+            if str_of(link, "credentialMode") != "device"
+                || origin != str_of(link, "origin")
+                || ctx.query(|c, r| lib::is_configured(c.app, r, link))?
+            {
+                return Err(fail("conflict", LINKED));
+            }
         }
         let data = match lib::remote(ctx.app, &origin, token, "workspace.get", Map::new())? {
             Answer::Ok(data) => data,
@@ -343,9 +355,42 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         }
         let name = Some(fit(name, 100)).filter(|n| !n.is_empty()).unwrap_or_else(|| slug.to_owned());
         // Nothing was changed in what's true?, so the person's rights are checked again in the write.
-        let put = fields(json!({ "origin": origin, "productId": js_slice(id, 200), "credential":
-            lib::seal(workspace, token, &a.project_id)?, "name": name, "slug": slug }));
-        ctx.mutation(|c, w| save(c, w, &a.project_id, lease, false, Some(put)))?;
+        let product_id = js_slice(id, 200);
+        ctx.mutation(|c, w| {
+            let current = rights(c, w, &a.project_id)?;
+            if let Some(held) = &held {
+                let Some(link) = current.link.filter(|link| str_of(link, "_id") == held.id) else {
+                    return Err(fail("conflict", BUSY));
+                };
+                if !current.can_manage
+                    || lease_of(&current.project).is_none_or(|(held, until)| held != lease || until <= now_ms())
+                {
+                    return Err(fail("conflict", BUSY));
+                }
+                if product_id != held.product_id
+                    || product_id != str_of(&link, "productId")
+                    || origin != str_of(&link, "origin")
+                    || str_of(&link, "credentialMode") != "device"
+                    || lib::is_configured(c.app, w, &link)?
+                {
+                    return Err(fail("conflict", LINKED));
+                }
+                return lib::save_local(w, &link, token, None);
+            }
+            if !current.can_manage {
+                return Err(fail("forbidden", MANAGE));
+            }
+            if lease_of(&current.project).is_none_or(|(held, until)| held != lease || until <= now_ms()) {
+                return Err(fail("conflict", BUSY));
+            }
+            if current.link.is_some() {
+                return Err(fail("conflict", LINKED));
+            }
+            let put = fields(json!({
+                "origin": origin, "productId": product_id, "name": name, "slug": slug, "credentialMode": "device"
+            }));
+            save(c, w, &a.project_id, lease, false, Some((put, token)))
+        })?;
         Ok(json!({ "name": name, "appUrl": app_url(&origin, slug) }))
     })
 }
@@ -374,20 +419,18 @@ pub(super) fn unlink(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
 
 /// TS: whatsTrue.ts:401-408 credential, with the project's workspace, whose key opens the seal (D5).
 struct Credential {
-    workspace: String,
     origin: String,
-    credential: Option<String>,
+    token: String,
     name: String,
     slug: String,
 }
 
-fn credential(ctx: &Ctx, r: &Read, project_id: &str) -> AppResult<Credential> {
-    let r = rights(ctx, r, project_id)?;
-    let Some(link) = r.link else { return Err(fail("not_found", "Docs are not linked to this project")) };
+fn credential(ctx: &Ctx, r: &Write, project_id: &str) -> AppResult<Credential> {
+    let rights = rights(ctx, r, project_id)?;
+    let Some(link) = rights.link else { return Err(fail("not_found", "Docs are not linked to this project")) };
     Ok(Credential {
-        workspace: str_of(&r.project, "workspaceId").to_owned(),
         origin: link_text(&link, "origin")?.to_owned(),
-        credential: link.get("credential").and_then(Value::as_str).map(str::to_owned),
+        token: lib::open_and_upgrade(ctx.app, r, &link)?,
         name: link_text(&link, "name")?.to_owned(),
         slug: link_text(&link, "slug")?.to_owned(),
     })
@@ -522,13 +565,12 @@ fn shaped(stale: &[Value], due: &[Value]) -> bool {
 pub(super) fn overview(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: ProjectArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
-    let c = ctx.query(|ctx, r| credential(ctx, r, &a.project_id))?;
-    let token = lib::open(&c.workspace, c.credential.as_deref(), &a.project_id)?;
+    let c = ctx.mutation(|ctx, w| credential(ctx, w, &a.project_id))?;
     let stale_args = fields(json!({ "status": "active", "limit": 100 }));
     let answers = all(
         ctx.app,
         &c.origin,
-        &token,
+        &c.token,
         [("workspace.get", Map::new()), ("docs.list", Map::new()), ("stale.list", stale_args)],
     )?;
     let mut data = Vec::with_capacity(3);
