@@ -29,6 +29,7 @@ use crate::{scheduler, sync_authority, App, Identity};
 pub(crate) mod admission;
 mod membership_projection;
 mod removal;
+mod scope_reduction;
 
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
@@ -221,24 +222,27 @@ impl SyncHost {
                 return Ok(Value::Null);
             }
         }
-        let change = self
-            .sync
-            .with_active_policy(|state| {
-                let local = self.profile.device.id();
-                let (pin, workspace) = authority(state)?;
-                let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
-                ensure!(
-                    pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
-                    authority_unavailable()
-                );
-                let ctx = Ctx::new(&app, identity);
-                match path {
-                    ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
-                    ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
-                    _ => unreachable!("registered member change"),
-                }
-            })
-            .map_err(crate::rpc::app_error)?;
+        let ctx = Ctx::new(&app, identity);
+        let change = if path == ACCESS_PATH && self.reduce_project_grant(&ctx, args.clone())? {
+            MemberChange::default()
+        } else {
+            self.sync
+                .with_active_policy(|state| {
+                    let local = self.profile.device.id();
+                    let (pin, workspace) = authority(state)?;
+                    let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
+                    ensure!(
+                        pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
+                        authority_unavailable()
+                    );
+                    match path {
+                        ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
+                        ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
+                        _ => unreachable!("registered member change"),
+                    }
+                })
+                .map_err(crate::rpc::app_error)?
+        };
         app.store.write(|w| {
             if let Some(op) = op {
                 if member_receipt(w, owner, op, path)? {
