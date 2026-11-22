@@ -2,6 +2,9 @@ use super::*;
 
 #[tokio::test]
 async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue() {
+    use crate::functions::github::tests::{pr, MERGED};
+    use crate::functions::github_http::tests::{delivery, webhook, SECRET};
+
     let f = Enrolled::new().await;
     f.ah.stop().await.unwrap();
     f.bh.stop().await.unwrap();
@@ -21,6 +24,12 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
                     })
                 });
                 w.patch(Table::Projects, &f.project, fields(json!({"whatChanged":links})))?;
+                w.insert(
+                    Table::GithubInstallations,
+                    fields(json!({
+                        "workspaceId":f.workspace,"installationId":59,"account":"example","accountType":"Organization"
+                    })),
+                )?;
                 w.insert(
                     Table::GithubRepos,
                     fields(json!({
@@ -48,6 +57,7 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
     assert_eq!(first["results"][0]["status"], "success", "{first}");
     assert_eq!(second["results"][0]["status"], "success", "{second}");
     assert_eq!(set(&f.b, "second", "configure-release-feed-b").await, second);
+    assert_eq!(set(&f.b, "first", "configure-existing-feed-b").await, first);
     for product in ["first", "second"] {
         assert_eq!(
             f.a.store
@@ -56,6 +66,18 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
             1
         );
     }
+    let a = f.a.clone();
+    a.outbound.set_env(&[("GITHUB_WEBHOOK_SECRET", SECRET)]);
+    tokio::task::spawn_blocking(move || {
+        let repo = json!({"id":571,"full_name":"example/repository","default_branch":"main","private":false});
+        let body = delivery(59, &repo, &pr(MERGED));
+        for _ in 0..2 {
+            assert_eq!(webhook(&a, "pull_request", "one-merge-two-feeds", SECRET, &body).status, 200);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.a.store.read(|r| r.count(Table::ReleaseFeedQueue, &[])).unwrap(), 2);
     seal(&f.ah);
     pull(&f.bh, &address).await;
     let list = call(&f.b, "query", "releaseFeeds:list", json!({"projectId":f.project,"productId":"second"})).await;
