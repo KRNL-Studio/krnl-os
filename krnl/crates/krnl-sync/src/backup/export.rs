@@ -292,6 +292,7 @@ impl Snapshot {
             "backup baseline does not match signed pins"
         );
         let mut rows = BTreeSet::new();
+        let mut native_owner = false;
         for (index, (page, digest)) in pages.iter().zip(&baseline.pages).enumerate() {
             ensure!(
                 page.index as usize == index && page.digest(format::sha256)? == *digest,
@@ -299,6 +300,20 @@ impl Snapshot {
             );
             for row in &page.rows {
                 ensure!(rows.insert(&row.row), "duplicate backup baseline row");
+                // Current native baselines preserve the original owner's member ID.
+                // The public name and human kind are safe only on that signed projection.
+                if row.row.table() == Table::Members
+                    && row.operations.iter().any(|op| {
+                        matches!(&op.change, Change::Set { field: Field::Column(name), .. }
+                        if matches!(name.as_str(), "kind" | "name"))
+                    })
+                {
+                    ensure!(!native_owner, "backup repeats the native owner projection");
+                    crate::profile::welcome_v2::check_native_owner_fields(&state, &frontier.workspace_row, row)?;
+                    native_owner = true;
+                    continue;
+                }
+
                 ensure!(
                     row.operations.iter().all(|op| match row.row.table() {
                         Table::Storage => match &op.change {

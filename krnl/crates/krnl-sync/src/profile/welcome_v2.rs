@@ -117,7 +117,27 @@ pub(super) fn validate_common_baseline(
 // Projects and data use encrypted scope seeds. The original owner's Members ID must travel
 // with the common descriptor: existing issue authors and assignees already reference it.
 fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
-    ensure!(pin.origin.is_none() && row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
+    let user = check_native_owner_fields(state, &pin.workspace_row, row)?;
+    let local = read.first(
+        Table::Members,
+        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
+    )?;
+    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
+    Ok(())
+}
+
+/// Check the native founder projection carried by the signed common baseline.
+pub(crate) fn check_native_owner_fields<'a>(
+    state: &'a State,
+    workspace: &TypedRowId,
+    row: &BaselineRowV2,
+) -> Result<&'a str> {
+    ensure!(
+        state.controls.bootstrap.as_ref().is_some_and(|bootstrap| bootstrap.origin.is_none())
+            && row.origin == BaselineOriginV2::Legacy
+            && row.row.table() == Table::Members,
+        "owner projection must be native"
+    );
     let owner = state
         .members
         .values()
@@ -131,19 +151,15 @@ fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2
         })
     };
     ensure!(
-        field("workspaceId") == Some(pin.workspace_row.id())
+        field("workspaceId") == Some(workspace.id())
             && field("userId") == Some(user.as_str())
             && field("kind") == Some("human")
             && field("role") == Some("owner")
             && field("name").is_some(),
         "common owner projection differs from the signed workspace or owner"
     );
-    let local = read.first(
-        Table::Members,
-        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
-    )?;
-    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
-    Ok(())
+    ensure!(row.operations.iter().all(|op| common_field(Table::Members, op)), "owner projection has a private field");
+    Ok(user)
 }
 
 const JOURNAL: &str = "onboarding/2";

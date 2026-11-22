@@ -151,7 +151,7 @@ fn source(host: &SyncHost) -> Result<Source> {
             })),
         )?;
         write.conn().execute("insert into fileChunks (id, n, bytes) values (?1, 0, ?2)", (&path, &data[..]))?;
-        let ids = [(Table::Workspaces, &workspace), (Table::Users, &user)]
+        let ids = [(Table::Workspaces, &workspace), (Table::Users, &user), (Table::Members, &member)]
             .into_iter()
             .map(|(table, id)| TypedRowId::new(table, id.to_owned()))
             .collect::<Result<Vec<_>, _>>()?;
@@ -165,7 +165,8 @@ fn source(host: &SyncHost) -> Result<Source> {
         let mut rows = Vec::new();
         for row in ids {
             rows.push(
-                read.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.context("fixture row disappeared")?,
+                krnl_sync::profile::welcome_v2::common_baseline_row(read, row, BaselineOriginV2::Legacy)?
+                    .context("fixture row disappeared")?,
             );
         }
         Ok((read.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
@@ -227,14 +228,6 @@ async fn query(app: &Arc<App>, path: &str, args: serde_json::Value) -> Result<se
     Ok(result["value"].clone())
 }
 
-async fn board_read(app: &Arc<App>, board: &str) -> Result<serde_json::Value> {
-    let value = query(app, "boards:load", json!({"boardId": board})).await?;
-    let mut board = value.as_object().context("the normal board query did not return a board")?.clone();
-    // The app creates a local membership handle for the same restored principal.
-    ensure!(board.remove("me").is_some(), "the normal board query did not identify the owner");
-    Ok(serde_json::Value::Object(board))
-}
-
 #[tokio::test]
 async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let service = Hosted::start()?;
@@ -274,7 +267,9 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
         .is_err());
     let keys = BackupKeys::generate(&source.words, source.workspace);
     app.store.write(|write| write.patch(Table::Boards, &source.board, fields(json!({"name":"Checkpoint name"}))))?;
-    let expected = board_read(&app, &source.board).await?;
+    let board_args = json!({"boardId": source.board});
+    let expected = query(&app, "boards:load", board_args.clone()).await?;
+    assert!(expected["me"].is_string());
     let me = query(&app, "users:me", json!({})).await?;
     assert!(me["_id"].is_string());
     *transport.lose_reply.lock().unwrap() = Some("/checkpoint/commit");
@@ -286,7 +281,8 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
             Ok(())
         })
     }));
-    assert!(client.checkpoint(&keys).await.is_err());
+    let lost_checkpoint = client.checkpoint(&keys).await.err().context("checkpoint response was not interrupted")?;
+    assert_eq!(lost_checkpoint.to_string(), "hosted backup transport unavailable");
     assert!(transport.before_commit.lock().unwrap().is_none());
     assert!(host.enrollment().pending_backup_upload()?.is_some());
     drop(client);
@@ -334,7 +330,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let board =
         stage_app.store.read(|read| read.get(Table::Boards, &source.board))?.context("restored board missing")?;
     assert_eq!(board["name"], json!("Checkpoint name"));
-    assert_eq!(board_read(&stage_app, &source.board).await?, expected);
+    assert_eq!(query(&stage_app, "boards:load", board_args).await?, expected);
     let restored_me = query(&stage_app, "users:me", json!({})).await?;
     assert_eq!(restored_me["_id"], me["_id"]);
     assert_eq!(restored_me["name"], me["name"]);

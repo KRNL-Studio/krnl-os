@@ -8,6 +8,7 @@ use serde_json::json;
 use super::{BackupHost, Transport};
 use crate::functions::fields;
 use crate::storage;
+use crate::sync_host::membership_projection;
 
 impl<T: Transport> BackupHost<'_, T> {
     /// Use a separate, unopened profile owned by the desktop's staging lifecycle.
@@ -41,35 +42,23 @@ fn project_restored_owner(write: &Write<'_>, state: &State) -> Result<()> {
         .context("restored owner is missing")?;
     let user = controls.bindings.get(&owner).context("restored owner binding is missing")?;
     write.project_locally(|write| {
-        let filters = [("workspaceId", json!(workspace)), ("userId", json!(user))];
-        let member = if let Some(existing) = crate::access::unique(write, Table::Members, &filters)? {
-            ensure!(
-                (existing.get("kind").is_none() || existing["kind"] == "human")
-                    && existing["role"] == "owner"
-                    && existing.get("removed").and_then(serde_json::Value::as_bool) != Some(true),
-                "restored membership does not match the signed owner"
-            );
-            let id = existing["_id"].as_str().context("restored membership ID is missing")?;
-            if existing.get("kind").is_none() || existing.get("name").is_none() {
-                write.patch(Table::Members, id, fields(json!({"kind": "human", "name": signed.card.name})))?;
-            }
-            id.to_owned()
-        } else {
-            // Replace this owner-only fallback with the shared membership projection
-            // when the admission branch lands.
-            write.insert(
-                Table::Members,
-                fields(json!({
-                    "workspaceId": workspace, "kind": "human", "userId": user,
-                    "name": signed.card.name, "role": "owner",
-                })),
-            )?
-        };
+        let member = membership_projection::find_or_create(write, workspace, user, Some(signed))?
+            .context("restored membership is unavailable")?;
+        ensure!(
+            (member.get("kind").is_none() || member["kind"] == "human")
+                && member["role"] == "owner"
+                && member.get("removed").and_then(serde_json::Value::as_bool) != Some(true),
+            "restored membership does not match the signed owner"
+        );
+        let id = member["_id"].as_str().context("restored membership ID is missing")?;
+        if member.get("kind").is_none() || member.get("name").is_none() {
+            write.patch(Table::Members, id, fields(json!({"kind": "human", "name": signed.card.name})))?;
+        }
         write.conn().execute(
             "update _storage set doc = json_set(doc, '$.owner', ?2)
                  where doc ->> '$.workspaceId' = ?1 and doc ->> '$.syncBlobManifest' is not null
                    and doc ->> '$.owner' is null",
-            (workspace, member),
+            (workspace, id),
         )?;
         Ok(())
     })
