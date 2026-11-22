@@ -1136,13 +1136,14 @@ mod v2 {
     use crate::seal::{
         AuthenticatedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal,
     };
-    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_OUTBOUND_INTENT};
+    use crate::store::{
+        V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
+    };
 
     const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
     const SOURCE_INTENT: &str = "source-intent/2";
     const SCOPED_SEED_CURSOR: &str = "scoped-seed-cursor/2";
-    const APPLY_INTENT: &str = "apply-intent/2";
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
@@ -2487,7 +2488,7 @@ mod v2 {
             }
             let mut repair = BTreeMap::new();
             let intent: Option<(V2Stream, V2Link)> =
-                self.db().kv_get(APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+                self.db().kv_get(V2_APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             let mut heads = Vec::new();
             for stream in &streams {
                 let cuts = cut_heads(&state, stream)?;
@@ -2553,7 +2554,7 @@ mod v2 {
                     ensure!(self.db().replace_v2_head(stream, before, after)?, "accepted head changed during repair");
                 }
                 if exclude_intent {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 }
                 writes.merge(affected);
             }
@@ -2565,7 +2566,7 @@ mod v2 {
                 if head.hash == Some(link.hash)
                     || self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_none()
                 {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 } else if let Some(affected) = self.apply_next(&state, &log, &stream)? {
                     writes.merge(affected);
                 } else {
@@ -2751,16 +2752,18 @@ mod v2 {
                 self.boundary(Boundary::AfterApply)?;
                 writes
             };
-            let next = V2Head::checked(link.sequence, Some(link.hash))?;
-            ensure!(self.db().replace_v2_head(stream, head, next)?, "accepted head changed during apply");
-            if stream.author != self.profile.device.id() {
-                self.db().kv_delete(APPLY_INTENT)?;
-            }
+            let updated = if stream.author == self.profile.device.id() {
+                let next = V2Head::checked(link.sequence, Some(link.hash))?;
+                self.db().replace_v2_head(stream, head, next)?
+            } else {
+                self.db().finish_v2_apply(stream, head, link)?
+            };
+            ensure!(updated, "accepted head changed during apply");
             Ok(Some(writes))
         }
 
         fn record_apply_intent(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
-            self.db().kv_set(APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            self.db().kv_set(V2_APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
             self.boundary(Boundary::BeforeApply)
         }
 
