@@ -1,6 +1,7 @@
 mod authority_handoff;
 mod cross_audience;
 mod folder_access;
+mod formula_cut;
 mod github_import;
 mod github_webhook;
 mod knowledge_import;
