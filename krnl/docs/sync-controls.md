@@ -93,6 +93,19 @@ or `profile_conflict`. A row refusal also returns `row` with `table` and
 request. A profile without its original file can continue to work locally.
 An export made later cannot prove which rows the original import supplied.
 
+### People shared by two archives
+
+A selected workspace can use an existing person introduced by another
+verified local import. Baseline manifest version 3 adds a signed mapping from
+that public user row to its original archive digest and plan. The signed
+bootstrap authenticates the entire manifest. Secondary pins apply to those
+user rows. Workspace data and files stay under the selected archive and its
+signed scopes. Older devices refuse the version 3 welcome before enrollment.
+
+One workspace can be active for sync in a profile. Other verified imported
+workspaces remain local. Selecting either as the initial source keeps the
+other's rows and keys out of the shared workspace.
+
 Admission can return these additional errors.
 
 | HTTP status | Code | Meaning |
