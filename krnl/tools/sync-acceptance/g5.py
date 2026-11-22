@@ -30,8 +30,8 @@ SOURCES = {
     "peer hint": ("m-syncs4", "krnl-api/src/sync_control/enrollment.rs:237"),
     "bidirectional work": ("m-h2c", "krnl-api/src/sync_host.rs"),
     "pause and restart": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
-    "small attachment": ("m-h2c", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
-    "20 MiB attachment": ("m-h2c", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "small attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "20 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
     "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
 }
