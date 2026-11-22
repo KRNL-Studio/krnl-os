@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=45, help="Deadline for an individual barrier")
     parser.add_argument("--soak-seconds", type=float, default=0, help="Run the local release soak for this many seconds")
     parser.add_argument("--soak-interval", type=float, default=120, help="Seconds between completed soak cycles")
+    parser.add_argument("--direct-path-log", type=Path, action="append", help="Native framing trace from a physical direct run")
+    parser.add_argument("--relay-path-log", type=Path, action="append", help="Native framing trace from a physical forced-relay run")
     parser.add_argument("--case", choices=CASES, action="append", help="Run only the named case (repeatable)")
     args = parser.parse_args()
     if not 0 < args.timeout < float("inf"):

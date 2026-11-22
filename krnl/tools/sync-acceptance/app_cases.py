@@ -20,8 +20,8 @@ from support import (
 
 
 @contextmanager
-def paired_workspace(run):
-    with run.native() as harness:
+def paired_workspace(run, **native_options):
+    with run.native(**native_options) as harness:
         a, b = harness.a, harness.b
         owner, workspace, project, person, _ = provision(harness)
         attach_pair(harness, a, b, owner, person)
@@ -193,9 +193,9 @@ def editors_and_imports(run):
     run.check("knowledge source import authority and retry", authority_import_retry,
               source="krnl-api/src/sync_host/authority_transport.rs")
     run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
-               "m-admit: native bootstrap cannot admit an imported source baseline with its importer plan")
+               "m-impsync: native bootstrap cannot admit an imported source baseline with its importer plan")
     run.record("same-export move-in and restored attachment placeholders", "blocked",
-               "m-admit: imported-source enrollment is needed to exercise same-export move-in and placeholders")
+               "m-impsync: imported-source enrollment is needed to exercise same-export move-in and placeholders")
 
 
 def files_and_secrets(run):

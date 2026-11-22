@@ -171,7 +171,7 @@ def permissions_and_removal(run):
     run.record("folder audience and read/write reductions", "blocked",
                "m-h2: changing a signed scope's permissions does not issue a reduction with exact stream cuts")
     for order in REMOVAL_ORDERS:
-        run.record(order, "blocked", "m-admit: native member removal does not yet issue signed stream cuts")
+        run.record(order, "blocked", "m-remove: native member removal does not yet issue signed stream cuts")
     run.check("withheld signed control ancestor", lambda: control_and_key_restarts(run, withhold=True), mode=MODE,
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("competing signed batch branch", lambda: competing_branch(run), mode=MODE,

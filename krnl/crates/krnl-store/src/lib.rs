@@ -16,6 +16,7 @@
 //! `search`).
 
 mod docs;
+pub mod import_provenance;
 mod index;
 mod numbers;
 mod ops;

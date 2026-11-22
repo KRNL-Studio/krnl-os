@@ -2,94 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use krnl_core::managed_refs::{ArchiveTarget, Inventory};
-use krnl_core::sync_types::{ImportOrigin, TypedRowId};
 use krnl_core::Table;
-use krnl_store::rusqlite::{params, OptionalExtension};
-use krnl_store::{Doc, Read, Write};
+use krnl_store::Doc;
 use serde_json::Value;
+
+pub(super) use krnl_store::import_provenance::{record_archive, record_row};
+pub use krnl_store::import_provenance::{require_matching_origin, row_origin, workspace_origin};
 
 /// Increment when the importer's baseline classification or normalization changes.
 pub const IMPORTER_PLAN: u32 = 2;
-
-/// A profile imported before provenance was recorded answers None.
-pub fn workspace_origin(r: &Read, workspace_id: &str) -> Result<Option<ImportOrigin>> {
-    if !has_provenance(r)? {
-        return Ok(None);
-    }
-    Ok(r.conn()
-        .query_row("select digest, plan from sync_import_archives_v2 where workspace = ?1", [workspace_id], read_origin)
-        .optional()?)
-}
-
-/// Use this provenance when selecting a row for the signed baseline. Existing people
-/// reused from another workspace do not acquire a second creation origin.
-pub fn row_origin(r: &Read, row: &TypedRowId) -> Result<Option<ImportOrigin>> {
-    if !has_provenance(r)? {
-        return Ok(None);
-    }
-    Ok(r.conn()
-        .query_row(
-            "select a.digest, a.plan from sync_import_rows_v2 i
-             join sync_import_archives_v2 a on a.workspace = i.workspace
-             where i.tbl = ?1 and i.id = ?2",
-            (row.table().name(), row.id()),
-            read_origin,
-        )
-        .optional()?)
-}
-
-/// Called after comparing the signed control record to the profile's selected archive.
-pub fn require_matching_origin(local: Option<&ImportOrigin>, signed: Option<&ImportOrigin>) -> Result<()> {
-    ensure!(local == signed, "workspace import archive or importer plan does not match");
-    Ok(())
-}
-
-fn has_provenance(r: &Read) -> Result<bool> {
-    Ok(r.conn().query_row(
-        "select exists(select 1 from sqlite_schema where type = 'table' and name = 'sync_import_archives_v2')",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn read_origin(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<ImportOrigin> {
-    Ok(ImportOrigin { archive_sha256: row.get(0)?, importer_plan: row.get(1)? })
-}
-
-pub(super) fn record_archive(w: &Write, workspace: &str, origin: &ImportOrigin) -> Result<()> {
-    // These tables appear with the first verified import and commit with its app rows.
-    w.conn().execute_batch(
-        "create table if not exists sync_import_archives_v2 (
-             workspace text primary key, digest blob not null check(length(digest) = 32), plan integer not null
-         ) without rowid;
-         create table if not exists sync_import_rows_v2 (
-             tbl text not null, id text not null, workspace text not null, kept integer not null,
-             original text, primary key (tbl, id)
-         ) without rowid;",
-    )?;
-    w.conn().execute(
-        "insert into sync_import_archives_v2 values (?1, ?2, ?3)",
-        params![workspace, origin.archive_sha256.as_slice(), origin.importer_plan],
-    )?;
-    Ok(())
-}
-
-pub(super) fn record_row(
-    w: &Write,
-    workspace: &str,
-    table: &str,
-    id: &str,
-    kept: bool,
-    original: Option<String>,
-) -> Result<()> {
-    w.conn().execute(
-        "insert into sync_import_rows_v2 values (?1, ?2, ?3, ?4, ?5)",
-        params![table, id, workspace, kept, original],
-    )?;
-    Ok(())
-}
 
 pub(super) fn managed_payload(table: &str) -> bool {
     matches!(table, "docs" | "docRevisions" | "prosemirrorSync/snapshots" | "prosemirrorSync/deltas")
@@ -283,6 +206,7 @@ fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use krnl_core::sync_types::{ImportOrigin, TypedRowId};
     use std::io::Write as _;
 
     use krnl_core::new_id;
