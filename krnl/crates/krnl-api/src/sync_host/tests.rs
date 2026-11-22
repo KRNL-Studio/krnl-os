@@ -237,7 +237,8 @@ async fn replica_runner_uses_authority_claim_redemption_and_signed_release() {
                 w.insert(
                     Table::ApiKeys,
                     crate::functions::fields(json!({
-                        "workspaceId":f.workspace, "createdBy":member, "label":"Runner relay", "tokenHash":hash
+                        "workspaceId":f.workspace, "createdBy":member, "label":"Runner relay", "tokenHash":hash,
+                        "perms":crate::access::Perms::ALL_EDIT
                     })),
                 )
             })
