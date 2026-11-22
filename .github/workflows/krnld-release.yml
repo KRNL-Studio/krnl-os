@@ -153,12 +153,12 @@ jobs:
     needs: [build, check]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install the signer
         run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: krnld-*
           path: archives
@@ -184,7 +184,7 @@ jobs:
       # Only the signatures, each in its target's folder (krnld-<target>/<archive>.sig): the archives
       # published are the ones the build uploaded and the runs below checked. Named apart from the
       # archives' krnld-*, so a re-run takes only archives.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signatures
           path: archives/*/*.sig
