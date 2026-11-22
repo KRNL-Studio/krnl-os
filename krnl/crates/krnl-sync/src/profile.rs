@@ -2204,6 +2204,9 @@ mod v2 {
     }
 
     fn staged_bytes(db: &SyncDb, peer: DeviceId, chunk: &crate::store::V2Chunk) -> Result<Vec<u8>> {
+        if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
+            return Ok(chunk.bytes.clone());
+        }
         let mut bytes = Vec::with_capacity(chunk.total);
         while bytes.len() < chunk.total {
             let part = db.v2_staged_chunk(peer, chunk.hash, bytes.len())?.context("missing durable fragment")?;
