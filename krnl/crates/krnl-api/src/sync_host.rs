@@ -26,6 +26,7 @@ use crate::functions::{database_computed, database_shared, doc_content, doc_move
 use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
+pub(crate) mod admission;
 mod membership_projection;
 
 const DIRTY_PAGE: u32 = 128;

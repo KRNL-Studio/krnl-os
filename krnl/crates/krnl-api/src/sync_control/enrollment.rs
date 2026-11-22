@@ -1,4 +1,6 @@
 //! Signed profile bootstrap and explicit, device-bound enrollment handoffs.
+use crate::sync_host::admission::AdmissionError;
+
 use super::{read_meta, write_meta, Control as ProfileControl, Settings, SyncState, SETTINGS};
 use anyhow::{bail, ensure, Context, Result};
 use axum::http::StatusCode;
@@ -132,17 +134,6 @@ struct RecoveryInfo {
     entries: Vec<SignedEntry>,
 }
 
-#[derive(Debug)]
-struct PrincipalUnavailable;
-
-impl std::fmt::Display for PrincipalUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("new signed app user creation is unavailable")
-    }
-}
-
-impl std::error::Error for PrincipalUnavailable {}
-
 #[derive(Serialize, Deserialize)]
 struct RecoveryRequest {
     workspace: WorkspaceId,
@@ -164,6 +155,7 @@ impl ProfileControl {
         let _requests = if matches!(
             action,
             Action::Create { .. }
+                | Action::Accept { request: Some(_), .. }
                 | Action::Accept { welcome: Some(_), .. }
                 | Action::PairAccept { .. }
                 | Action::Recover { welcome: Some(_), .. }
@@ -273,8 +265,14 @@ impl ProfileControl {
                 drop(work);
                 (session.settings, session.exchange) = (outcome.1, outcome.2);
                 let result = outcome.0.map_err(|error| {
-                    if error.is::<PrincipalUnavailable>() {
-                        (StatusCode::SERVICE_UNAVAILABLE, "principal_unavailable")
+                    if let Some(error) = error.downcast_ref::<AdmissionError>() {
+                        let status = match error {
+                            AdmissionError::Invalid => StatusCode::BAD_REQUEST,
+                            AdmissionError::Authority | AdmissionError::Role => StatusCode::FORBIDDEN,
+                            AdmissionError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                            _ => StatusCode::CONFLICT,
+                        };
+                        (status, error.code())
                     } else {
                         CONFLICT
                     }
@@ -325,8 +323,7 @@ impl ProfileControl {
             }
             Action::Invite => {
                 let state = self.active_graph(settings)?;
-                let (_, member) = state.live_device(&profile.device.id()).context("inviting device left")?;
-                ensure!(member.role.can_admin(), "only workspace administrators can invite");
+                self.host()?.check_invite_authority(&state)?;
                 let link = krnl_sync::invite::InviteLink::new(
                     state.workspace,
                     &state.name,
@@ -384,25 +381,24 @@ impl ProfileControl {
                 request: Some(request),
                 welcome: None,
             } => {
-                let request: krnl_identity::Join = decode(&request)?;
+                let request: krnl_identity::Join = decode(&request).map_err(|_| AdmissionError::Invalid)?;
                 let state = self.active_graph(settings)?;
-                request.check(&state.workspace)?;
-                let expected = state.invites.get(&request.invite).context("unknown invitation")?;
-                ensure!(
-                    expected.device == profile.device.id() && expected.expires_ms >= now_ms(),
-                    "invitation expired or belongs to another device"
-                );
-                // The app user must have an admitted creation tied to this binding before a welcome
-                // can be issued. The current hosted store cannot allocate and create that row under
-                // the new binding. A retry for a previously bound request can finish normally.
-                let recipient = request.device.card.device;
-                ensure!(expected.used_by.is_none_or(|used| used == request.user.user), "invitation already used");
-                if state.shared_principal(&recipient).is_none_or(|(user, _)| user != request.user.user) {
-                    return Err(PrincipalUnavailable.into());
-                }
-                ensure!(expected.used_by == Some(request.user.user), "invitation did not admit this user");
-                let welcome = self.welcome(&state, recipient)?;
-                Ok(json!({"welcome": seal(recipient, &state, &welcome)?}))
+                let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
+                let welcome = self
+                    .host()?
+                    .admit_person(state.workspace, &request, &baseline.scopes, |next, entries, recipient| {
+                        let welcome = self.welcome_from_entries(next, recipient, entries)?;
+                        seal(recipient, next, &welcome)
+                    })
+                    .map_err(|error| {
+                        if error.is::<AdmissionError>() {
+                            error
+                        } else {
+                            tracing::warn!("shared admission remains unavailable: {error:#}");
+                            AdmissionError::Unavailable.into()
+                        }
+                    })?;
+                Ok(json!({"welcome": welcome}))
             }
             Action::PairOffer => {
                 let state = self.active_graph(settings)?;
@@ -725,10 +721,13 @@ impl ProfileControl {
     }
 
     fn welcome(&self, state: &State, device: DeviceId) -> Result<Welcome> {
-        let profile = self.host()?.profile();
+        self.welcome_from_entries(state, device, self.host()?.profile().entries()?)
+    }
+
+    fn welcome_from_entries(&self, state: &State, device: DeviceId, entries: Vec<SignedEntry>) -> Result<Welcome> {
         Ok(Welcome {
             pin: WelcomeV2::from_state(state, device)?,
-            entries: profile.entries()?,
+            entries,
             address: {
                 let address = self.status().address.context("sync endpoint is stopped")?;
                 if self.loopback {
@@ -877,3 +876,6 @@ fn replay_workspace(info: &RecoveryInfo) -> Result<State> {
     ensure!(state.waiting.is_empty() && state.shared_controls().is_some(), "recovery log is not current");
     Ok(state)
 }
+
+#[cfg(test)]
+mod admission_tests;
