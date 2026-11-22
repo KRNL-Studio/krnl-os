@@ -1,10 +1,5 @@
 mod common;
 
-#[path = "../src/profile/welcome_v2.rs"]
-mod welcome_v2;
-
-use krnl_sync::{invite, store};
-
 use common::{binding, obj, owner, token, user_of, Device};
 use krnl_core::sync_types::{ImportOrigin, TypedRowId, FORMAT};
 use krnl_core::{new_id, Table};
@@ -13,13 +8,13 @@ use krnl_identity::{
     Asking, Bootstrap, Control, ControlRecord, Hash32, Pairing, Role, SignedEntry, UserKeys, WorkspaceId,
 };
 use krnl_store::sign_in::{bind, Binding, Via};
-use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use krnl_sync::invite::InviteLink;
+use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeOnboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
 use krnl_sync::store::SyncDb;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use welcome_v2::{LocalWorkspace, Onboarding, WelcomeOnboarding, WelcomeV2};
 
 fn with_onboarding<T>(device: &Device, run: impl FnOnce(WelcomeOnboarding<'_>) -> T) -> T {
     let db = SyncDb::open(&device.dir.join("sync.db"), &device.device.sync_database_key()).unwrap();
@@ -49,7 +44,14 @@ impl Seed {
             .store
             .read(|r| {
                 rows.into_iter()
-                    .map(|row| Ok(r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.unwrap()))
+                    .map(|row| {
+                        let kind = if row == workspace && origin.is_some() {
+                            BaselineOriginV2::Imported
+                        } else {
+                            BaselineOriginV2::Legacy
+                        };
+                        Ok(r.baseline_row_v2(row, kind, |_| true)?.unwrap())
+                    })
                     .collect()
             })
             .unwrap();
@@ -59,15 +61,11 @@ impl Seed {
         Self { manifest, page, hash }
     }
 
-    fn install(&self, device: &Profile) {
-        device
-            .store
-            .write(|w| {
-                w.begin_baseline_v2(self.hash.0, &self.manifest, BaselineTargetV2::Replica, sha)?;
-                w.install_baseline_page_v2(self.hash.0, &self.page, sha)?;
-                Ok(())
-            })
-            .unwrap();
+    fn install(&self, device: &Device) {
+        with_onboarding(device, |onboarding| {
+            onboarding.begin_baseline(&self.manifest, sha).unwrap();
+            onboarding.install_baseline_page(&self.page, sha).unwrap();
+        });
     }
 }
 
@@ -181,7 +179,13 @@ fn a_verified_local_import_requires_both_the_digest_and_the_plan() {
     let origin = ImportOrigin { archive_sha256: [4; 32], importer_plan: 7 };
     let fixture = JoinFixture::new(&new, Some(origin.clone()));
     let workspace = &fixture.welcome.workspace_row;
-    new.store.write(|w| w.insert_moved(Table::Workspaces, workspace.id(), 100.0, obj(json!({})))).unwrap();
+    let created = fixture.authority.store.read(|r| r.get(Table::Workspaces, workspace.id())).unwrap().unwrap()
+        ["_creationTime"]
+        .as_f64()
+        .unwrap();
+    new.store
+        .write(|w| w.insert_moved(Table::Workspaces, workspace.id(), created, obj(json!({"name":"KRNL"}))))
+        .unwrap();
     let different = ImportOrigin { importer_plan: 8, ..origin.clone() };
     let accept = |origin| {
         with_onboarding(&new, |o| {
@@ -197,6 +201,66 @@ fn a_verified_local_import_requires_both_the_digest_and_the_plan() {
     assert!(accept(&different).is_err());
     assert_eq!(with_onboarding(&new, |o| o.resume_onboarding_v2()).unwrap(), Onboarding::NotStarted);
     assert_eq!(accept(&origin).unwrap(), Onboarding::CatchingUp);
+    let mut divergent = fixture.seed.page.clone();
+    let user = divergent.rows.iter_mut().find(|row| row.row.table() == Table::Users).unwrap();
+    user.operations.pop();
+    with_onboarding(&new, |onboarding| {
+        onboarding.begin_baseline(&fixture.seed.manifest, sha).unwrap();
+        assert!(onboarding.install_baseline_page(&divergent, sha).is_err());
+    });
+    assert_eq!(new.store.read(|r| r.get(Table::Workspaces, workspace.id())).unwrap().unwrap()["name"], "KRNL");
+    fixture.seed.install(&new);
+    assert_eq!(with_onboarding(&new, |o| o.resume_onboarding_v2()).unwrap(), Onboarding::Active);
+    assert_eq!(binding(&new), Binding::Bound { user_id: fixture.welcome.user_row.id().into(), via: Via::Sync });
+}
+
+#[test]
+fn a_manifest_with_a_different_import_origin_fails_before_installation() {
+    let new = Device::new("v2-welcome-manifest-origin");
+    let mut fixture = JoinFixture::new(&new, Some(ImportOrigin { archive_sha256: [4; 32], importer_plan: 7 }));
+    // Resign the same digest with an internally inconsistent full origin.
+    fixture.log.truncate(fixture.log.len() - 2);
+    let mut inconsistent = fixture.seed.manifest.clone();
+    inconsistent.import.as_mut().unwrap().importer_plan += 1;
+    let row = fixture.welcome.user_row.clone();
+    bootstrap(
+        &fixture.authority,
+        &mut fixture.log,
+        &Seed { manifest: inconsistent, page: fixture.seed.page.clone(), hash: fixture.seed.hash },
+        fixture.join.user.user,
+        &row,
+    );
+    fixture.welcome =
+        WelcomeV2::from_state(&replay(&fixture.link.workspace, &fixture.log).unwrap(), new.device.id()).unwrap();
+    fixture.accept(&new).unwrap();
+    with_onboarding(&new, |o| assert!(o.begin_baseline(&fixture.seed.manifest, sha).is_err()));
+    assert!(new.store.read(|r| r.baseline_progress_v2()).unwrap().is_none());
+}
+
+#[test]
+fn a_verified_enrollment_resumes_without_the_join_or_pairing_session() {
+    let mut new = Device::new("v2-welcome-resume-journal");
+    let fixture = JoinFixture::new(&new, None);
+    for persisted in [1, fixture.log.len()] {
+        let db = SyncDb::open(&new.dir.join("sync.db"), &new.device.sync_database_key()).unwrap();
+        db.kv_set(
+            "onboarding/2",
+            &serde_json::to_vec(&json!({
+                "pin": fixture.welcome,
+                "log_complete": false,
+                "enrollment": fixture.log,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for signed in &fixture.log[..persisted] {
+            db.add_entry(signed).unwrap();
+        }
+        drop(db);
+        new.close();
+        new.reopen();
+        assert_eq!(with_onboarding(&new, |o| o.resume_onboarding_v2()).unwrap(), Onboarding::CatchingUp);
+    }
 }
 
 #[test]

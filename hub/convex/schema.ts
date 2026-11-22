@@ -968,6 +968,7 @@ export default defineSchema({
     repo: v.string(), // owner/name when linked
     kind: v.union(v.literal('pull'), v.literal('commit'), v.literal('issue')),
     number: v.optional(v.number()), // pull requests and issues
+    importSource: v.optional(v.string()), // opaque source project of an imported issue
     sha: v.optional(v.string()), // commits
     title: v.string(),
     url: v.string(),
@@ -987,7 +988,6 @@ export default defineSchema({
     .index('by_repoId_and_kind_and_number', ['repoId', 'kind', 'number'])
     .index('by_repoId_and_sha', ['repoId', 'sha'])
     .index('by_projectId_and_repoId_and_mergedAt', ['projectId', 'repoId', 'mergedAt']),
-
   // Webhook deliveries already handled, so a redelivery does nothing. Kept a week.
   /* what's true? (docs/whats-true.md). The product a project's docs are kept true in: at most one per project, in its
      own table so a project sent to a browser never carries its token. */

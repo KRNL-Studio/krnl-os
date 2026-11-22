@@ -55,8 +55,12 @@ impl V2Host for Host {
         Ok(())
     }
 
-    fn committed(&self, _: DeviceId, _: &Target, hash: Hash32) -> Result<bool> {
-        Ok(self.receipts.kv_get(&hex::encode(hash.0))?.is_some())
+    fn committed(&self, _: DeviceId, target: &Target, hash: Hash32) -> Result<bool> {
+        let key = match target {
+            Target::Proof { .. } => format!("proof/{}", hex::encode(hash.0)),
+            _ => hex::encode(hash.0),
+        };
+        Ok(self.receipts.kv_get(&key)?.is_some())
     }
 
     fn commit(&self, peer: DeviceId, target: &Target, item: &PageItem, staging: &SyncDb) -> Result<()> {
@@ -70,9 +74,11 @@ impl V2Host for Host {
                     chunk.total == complete.len() && Hash32::of(&complete) == chunk.hash,
                     "unverified test payload"
                 );
-                self.receipts.kv_set(&hex::encode(chunk.hash.0), b"accepted")?;
                 if let Target::Proof { .. } = target {
                     self.receipts.kv_set("proof", &chunk.hash.0)?;
+                    self.receipts.kv_set(&format!("proof/{}", hex::encode(chunk.hash.0)), b"accepted")?;
+                } else {
+                    self.receipts.kv_set(&hex::encode(chunk.hash.0), b"accepted")?;
                 }
                 ensure!(!self.interrupt_after_commit.swap(false, Ordering::SeqCst), "simulated lost commit ACK");
             }
@@ -98,8 +104,12 @@ impl V2Admission for Admission {
         Box::pin(async move {
             let data = channel.read().await?;
             self.entered.notify_one();
-            if kind == AdmissionKind::Pair && data == b"blocked" {
-                channel.read().await?;
+            if kind == AdmissionKind::Pair {
+                if data == b"blocked" {
+                    channel.read().await?;
+                } else if data == b"delayed" {
+                    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+                }
             }
             channel.write(data).await
         })
@@ -258,6 +268,38 @@ async fn proof_and_history_resume_from_encrypted_progress_after_lost_ack() {
 }
 
 #[tokio::test]
+async fn a_completed_proof_does_not_strand_an_acknowledged_history_prefix() {
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let stream = V2Stream {
+        scope: Scope {
+            workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Issues,
+            epoch: 1,
+        },
+        author: pair.a.device.id(),
+    };
+    let route = V2HistoryRoute::Batch(stream.clone());
+    let body = vec![85; V2_ROUND_BYTES + 17];
+    let hash = Hash32::of(&body);
+    pair.a_store.keep_v2_history(&route, hash, &body, Some(V2Link { sequence: 1, hash, previous: None })).unwrap();
+    let history = || PageRequest { targets: vec![Target::History(route.clone())], start_at: 0 };
+    let proof =
+        || PageRequest { targets: vec![Target::Proof { stream: stream.clone(), hash, offset: 0 }], start_at: 0 };
+    assert!(b.pull(a.addr(), history()).await.unwrap().more);
+    assert!(pair.a_store.v2_peer_cursor(pair.b.device.id(), &route).unwrap().offset > 0);
+    assert!(b.pull(a.addr(), proof()).await.unwrap().more);
+    assert!(!b.pull(a.addr(), proof()).await.unwrap().more);
+    assert!(pair.b_store.kv_get(&hex::encode(hash.0)).unwrap().is_none());
+    assert!(b.pull(a.addr(), history()).await.unwrap().more);
+    assert!(!b.pull(a.addr(), history()).await.unwrap().more);
+    assert!(pair.b_store.kv_get(&hex::encode(hash.0)).unwrap().is_some());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn authorized_routes_share_the_round_and_a_denied_route_never_reaches_commit() {
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
@@ -354,4 +396,22 @@ async fn overlength_frame_is_refused_and_cancelled_pairing_releases_its_round_sl
     .unwrap_err();
     a.shutdown().await.unwrap();
     Arc::try_unwrap(b).ok().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pairing_confirmation_can_outlast_a_sync_round() {
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let confirmed = b
+        .admit(a.addr(), AdmissionKind::Pair, |channel| {
+            Box::pin(async move {
+                channel.write(b"delayed".to_vec()).await?;
+                channel.read().await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(confirmed, b"delayed");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }

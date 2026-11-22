@@ -4,6 +4,239 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: workspace owners can purge retained native file orphans
+
+Decided for m-sweep-sync-claim. `filesAccess:listRetainedOrphans` lists unclaimed metadata
+in the enrolled workspace for its human owner. `filesAccess:purgeRetainedOrphan` checks
+the owner, workspace and all live and kept claims again in the same transaction as deleting
+the metadata and bytes. Quota follows the metadata removal. Automatic sweep retains shared
+orphans.
+
+## 21 Nov 2026: v2 bootstrap and controls extend the signed membership graph
+
+Decided for KOB-445, KOB-446, KOB-450 and KOB-510. Existing membership entries keep their
+v1 postcard bytes, signatures and genesis hash. Native controls use format 2 with a separate
+postcard body inside the existing envelope. The founding device pins the app workspace, full import
+origin, baseline hash and protocol floor. Each subsequent control names the exact preceding
+control and is signed by its pinned authority. Valid competing successors block shared actions
+at their common predecessor.
+
+Principal bindings are unique in both directions. Grants attach to the membership admission
+that authorized them. A loss of scope rights advances the scope epoch. Each signed cut pins
+the exact retained sequence and hash, with zero/zero denoting an empty prefix. Authority
+starts at epoch one, and each handoff must be signed by the retiring device and name an
+enrolled successor at the next epoch. The authority ledger enforces its local drain and
+retirement before signing. The reader blocks activation on an unsupported required format.
+
+## 21 Nov 2026: the native title bar follows the app's appearance setting
+
+Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
+page colours. System clears the native override so the operating system can drive both.
+Only the desktop windows on the launched loopback origin may call the appearance command.
+Open desktop windows on that origin also follow each other's saved appearance changes.
+
+## 21 Nov 2026: the macOS application menu opens workspace settings
+
+Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
+the current workspace's Settings in the focused window. The Help menu opens the existing
+command menu. The native menu sends these actions to the same React shell that the hosted app uses.
+Settings opens only when the current window has no open modal.
+
+## 21 Nov 2026: the core runs scheduled jobs in process
+
+TypeScript's cron-protected `/api/jobs` runs housekeeping, due jobs, the release feed sweep and the
+digests (`hub/server/handler.ts:415-436`). The core starts its scheduler when the local server starts
+(`krnl/crates/krnl-api/src/lib.rs:543-550`). The scheduler runs due jobs and its own five-minute pass
+for upload cleanup, the file sweep, job cleanup, the release feed sweep, digests and move-in
+(`krnl/crates/krnl-api/src/scheduler.rs:154-165,425-453`,
+`krnl/crates/krnl-api/src/functions/mod.rs:311-320`). This keeps local jobs running from the desktop
+process without a hosted cron request. The hosted pass also purges RPC rate-limit rows and write
+receipts.
+
+## 21 Nov 2026: outside calls are not limited to public addresses
+
+Decided by the orchestrator after the security review of the KOB-187 ports.
+
+The security review asked whether the core's outbound client
+(`krnl/crates/krnl-api/src/outbound.rs`) should refuse a host that resolves to a private or loopback
+address, as link previews do (`functions/link_preview.rs`, `public_address`). It does not, and that is
+the same as `main`, whose `fetch` has no such check. Every host the client calls is either fixed in the
+code (`api.github.com`, `github.com`, `docs.google.com` and the `googleusercontent.com` hosts a sheet
+redirects to) or on a list the deployment sets (`WHATS_TRUE_ORIGINS`, `WHAT_CHANGED_ORIGINS`), checked
+at every send. Nobody can type a URL into it. A self-hosted what's true? or what changed? on a private
+network is a setup the lists exist for, and a check for public addresses would refuse it. Link previews,
+the one place that fetches an address someone typed, keep their own check and their own client.
+
+## 21 Nov 2026: native v2 transport acknowledges durable framed progress
+
+Decided for KOB-462. Native v2 uses separate `krnl/sync/2`, `krnl/join/2`, and
+`krnl/pair/2` ALPNs. Each frame uses a four-byte big-endian length, a checked format byte,
+and a postcard record. A pull is one direction. It interleaves authorized history, inventory
+and exact-hash proof requests and ends with an explicit continuation. The sender advances
+its history cursor after the receiver acknowledges encrypted staging or a durable commit.
+Exact commit receipts cover a final ACK lost after application. Exact-hash proof fragments
+also keep their next byte offset in an encrypted `proof-stage/2` setting after staging.
+
+Frame and bidirectional round ceilings are 256 KiB and 8 MiB. A round carries up to 512
+data records. One endpoint lease per peer and four per core also cover admission connections.
+An in-flight blocking commit keeps its lease through cancellation. Staging uses the sync
+database's 64 MiB per-peer and 256 MiB per-core limits. A logical item is capped at 64 MiB
+less 64 KiB to leave space for fragment overhead. A larger item receives an explicit refusal
+that can be acknowledged. A partial item finishes before the turn advances, which bounds
+staged work across routes. The attachment route has a handler seam for A13.
+
+## 21 Nov 2026: native v2 repair replays eligible creation and field history
+
+Decided for KOB-398, KOB-435, KOB-449 and KOB-509 after review. This supersedes the first
+v2 field-reducer decision below. Admitted edits and tombstones wait in the encrypted journal
+until their origin has a creation marker. A verified baseline can also establish an origin
+with a tombstone. Competing creations or inconsistent creation times for one origin hide
+the row and retain all contributions for repair.
+
+The reducer reconstructs the shared body from eligible fields and cells. Device-local
+projections are rebuilt from dirty rows. The comparison uses canonical body bytes and the
+SQLite creation column, preserving a winning signed zero and keeping a losing edit silent.
+The journal transaction advances a persisted v2 HLC watermark that the store reads on open.
+
+## 21 Nov 2026: native v2 repair records effective batch eligibility
+
+Decided for KOB-398 and KOB-447. The sync host submits the verdict for each exact batch
+hash after verifying the signed cut or fork proof. The app store can record an exclusion
+before the batch arrives. Restoring eligibility removes the active exclusion and preserves
+both decisions in the local, monotonic repair audit.
+
+A repair transaction commits the eligibility changes, audit, affected rows and dirty keys
+together. It reuses the receive reducer and keeps local, baseline and surviving batch
+contributions. SQLite updates the existing row and search indexes. Old and new typed parent
+links identify dependency work, including when an absent row changes between a wait,
+tombstone and quarantine. Repeat verdicts return without generating new audit or dirty work.
+The sync host uses the effective row state and pending dirty keys to recheck dependencies
+and publish invalidations after commit.
+
+## 21 Nov 2026: native v2 decoders check record versions and JSON keys
+
+Decided for KOB-445, KOB-449 and KOB-510 after review. Each native scope, import or row
+origin, placement, operation, row mutation, batch provenance and apply receipt encodes as
+`[2, data]`. Every decoder checks the tag, including for embedded records. The operation ID
+tuple retains its numeric format tag and includes the versioned row origin. The vectors pin
+the corrected format before v2 networking is enabled.
+
+A wire set value must have unique object keys at every depth. Placement requires both
+`before` and `after` keys, with JSON null representing a side without a scope.
+
+## 21 Nov 2026: native v2 capture and apply commit with the app rows
+
+Decided for KOB-398, KOB-447 and KOB-509. Capture starts when a profile binds an enrolled
+device explicitly. Each SQLCipher outbox transaction has a random 128-bit ID and monotonic
+local sequence. Its versioned row records retain ordered operations, the first before image,
+and the last after image. The images stay local. The sender uses them to resolve scope and
+select permitted fields. Kept promotions use verified import origins and fixed baseline
+clocks. Explicit projection writes track app rows and indexes silently in both change logs.
+
+An admitted batch commits its receipt, operation links, row updates and dirty keys together.
+Every signed batch hash keeps its own links, including when another contribution has the same
+operation ID. Local and authorized baseline contributions have independent provenance.
+Eligibility keeps each operation with at least one surviving contribution. The store indexes
+batch exclusions and typed parent links for repair. Dirty keys have monotonic generations so
+an earlier acknowledgement cannot clear later work. The named migration runs on first v2 use.
+
+## 21 Nov 2026: native v2 baseline pages resume against one signed manifest
+
+Decided for KOB-435, KOB-509 and KOB-510. The signed baseline pin covers the canonical JSON
+manifest, its typed workspace, the full import digest and plan when present, and the ordered
+SHA-256 page commitments. The sync host supplies SHA-256 and verifies the signed pin. Each
+versioned page has up to 512 rows in typed-row order. An imported row carries the pinned
+import origin. A legacy row carries the manifest digest as its creation origin.
+
+The source reads normalized live columns and cells, including explicit null, and carries
+known deletions as baseline tombstones. The caller supplies the allowed fields and verified
+import provenance. The source records its legacy-log head in the same snapshot and checks
+it before applying pages or enabling capture. A changed source requires a fresh verified
+seed. Applying a page commits its contributions, materialized rows and next-page cursor
+together. The replica requires the complete manifest and its live workspace before activation.
+Original history remains available for native audit and sign-in adoption.
+
+## 21 Nov 2026: native onboarding binds sign-in after the baseline and user row arrive
+
+Decided for KOB-446 and KOB-510. Native join, pairing and recovery share a version-2
+welcome carrying workspace genesis and row, signed person and row, the baseline commitment,
+and explicit null or the full import digest and plan. The welcome is checked against the
+combined retained and incoming signed graph. A local import must prove the same digest and
+plan. A retained removal, conflicting signed policy or explicit local sign-in conflict blocks
+activation.
+
+The SQLCipher sync setting `onboarding/2` pins these fields before retaining the log. A
+second phase records that the onboarding log is complete. The complete baseline and
+eligible live workspace and user rows are prerequisites for activating capture and binding
+the local sign-in in a single app-store transaction. A restart can retry either stage. The
+host holds the profile lock for journal and log changes and gates shared writes on active
+onboarding.
+
+## 21 Nov 2026: native kept promotion follows eligible history
+
+Decided for KOB-398, KOB-447 and KOB-509. A cut can remove the only creation that made
+a kept row visible. Its origin remains as audit evidence, and the verified kept copy can
+be promoted again. Eligible creations, conflicts and tombstones still block promotion,
+including a tombstone with verified provenance whose creation was cut separately.
+
+## 21 Nov 2026: native authority commands commit fences and receipts together
+
+Decided for KOB-385, KOB-386, KOB-448 and the shared integration races. The opt-in
+`sync/004-authority-ledger-v2` migration stores authority epochs by signed workspace
+genesis, resource generations by semantic key, and committed receipts by 128-bit request ID.
+The request binds the current epoch, authenticated claimant and canonical SHA-256 intent.
+The authority commits the fence transition, app rows and reply in one SQLCipher transaction.
+
+Redeeming a reservation grants a launch only on the first committed start. A retry returns
+the receipt for recovery. A started reservation stays fenced until the host has confirmed a
+stop or a definitive outcome. Drain refuses new claims and short controlled writes, and lets
+existing reservations settle. Retirement fixes one successor and requires every held resource
+to finish. The host signs the enrolled successor only after this transaction commits. The
+signed-principal and normal API authorization checks run through the host in the same app
+snapshot, and standalone mutations keep their existing entry points.
+
+## 21 Nov 2026: marks on inline nodes and null attributes are kept in the Yjs encoding
+
+Decided by the orchestrator for KOB-365.
+
+In y-prosemirror 1.3.7 (`src/plugins/sync-plugin.js`), `createTypeFromElementNode` writes an
+element's non-null attributes and omits its marks. `updateYFragment` removes attributes set to
+null. The TypeScript backend stores ProseMirror JSON, which keeps both values.
+
+The core stores each element mark as a Y.XmlElement attribute named `_mark_` plus the key from
+`marks_to_attributes`, including any `--hash` suffix, with the same value used for a text mark.
+The reader decodes those attributes as marks and checks them against the schema. The writer sets
+and removes them in place. A node attribute set to null is stored as an explicit Yjs null when
+its schema default differs from null. A null value with a null default is omitted as before.
+Pages without either feature are stored exactly as before.
+
+## 21 Nov 2026: legacy sync changes with U+0000 keys
+
+Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade
+and sync replay, drop each legacy object entry whose key contains U+0000, at any depth, and apply
+the rest of the value at the original change's clock. A change whose field name contains U+0000
+cannot address a field and is excluded from the merge. Warnings identify the table, row and
+field. The original log and signed batches retain their original values. Tombstones always
+delete their row, regardless of any value they carry.
+
+## 21 Nov 2026: document metadata replay preserves the last valid common value
+
+Decided for KOB-465. Concurrent resolutions can have a common frontier that still contains
+a conflict. The native reducer walks back through that frontier to its last agreed value.
+A superseded status and its successor are validated together. If concurrent intents make
+the pair invalid, the reducer retains both candidates and publishes the last valid common
+pair until an explicit resolution. The v1 intent format is unchanged.
+
+## 21 Nov 2026: Google Sheets redirects return from their headers
+
+On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
+successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
+headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
+success-only body buffering with the 20 MB cap
+(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
+`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
+without waiting for the response body.
+
 ## 21 Nov 2026: shared work queue attempts reserve their working revision
 
 Decided for KOB-448. Shared work queue mutations run at the workspace authority.
@@ -43,6 +276,28 @@ the signed pin and forwards other devices' authorized commands in H2. R3
 uses the redemption permit before spawning. Standalone runner calls retain
 their current contract.
 
+## 21 Nov 2026: native issue assignments and former numbers survive settlement
+
+Decided for KOB-187. Settlement retains the original issued assignment and records former
+numbers in the indexed move history. A later winning claim can restore its original number.
+An unambiguous former bare key redirects, and a competing bare key resolves to its winner.
+Qualified aliases keep reaching their issue through the usual visibility check.
+
+Native agent reads, GitHub ingestion and the key query share the same bare-key resolver.
+A shared issue move allocates from a destination block and records the destination claim.
+Standalone moves keep using the project counter.
+
+## 21 Nov 2026: native GitHub preflight preserves release work and live installations
+
+Decided for KOB-187. Preflight keeps the oldest repository row ID. A duplicate repository
+under different installations requires evidence from the connecting person's authenticated
+installation listing. The authority updates the canonical row to that installation and uses
+the verified repository metadata, so an uninstall of the previous installation leaves it live.
+
+Feeds for the same product keep the canonical feed's mode and the most recent result. Queue
+and send IDs remain stable. Pending tries honour recorded send holds and older queue leases
+during the merge. The merge and the authority receipt commit together.
+
 ## 21 Nov 2026: native run links follow the current parent and mentions keep their sources
 
 Decided for KOB-387 and KOB-497. Shared run links stay in admitted history. Local
@@ -56,6 +311,25 @@ sorts the source IDs and keeps the existing 40,000 UTF-16 unit limit. The author
 freezes the included IDs. Overflow and late fragments each get a follow-up, with a
 per-source receipt on the original run. The authority writes the follow-up and
 its receipt together. Standalone runs use the existing prompt and link behavior.
+
+## 21 Nov 2026: native source activation and shared outbox recovery
+
+Decided for KOB-445. The encrypted sync database journals the source bootstrap before
+the app-store transaction and publishes it only after the signed baseline and capture
+commit. A restart discards an uncommitted bootstrap so the source can take a fresh
+snapshot. An outbound intent binds the retained envelopes to their exact local app
+operations before publishing heads. Signed cuts retract those operations on the author
+and on receiving devices. A rotation with unchanged edit grants keeps historical streams
+eligible, subject to signed cuts and fork proofs.
+
+Shared app commits validate their scoped wire mutations in the app transaction and retain
+that plan for the sealer. Writes over the encoded batch or staging budget fail atomically
+on a native shared profile. A reciprocal row page and its holder must both pass admission
+in the same scope before either materializes. Changing a database view's visibility in a
+shared profile replaces the view ID. Publication creates a shared row and withdrawal
+deletes the shared row while creating a personal row for the member making the change.
+Saved document links resolve previous IDs through opaque aliases after the usual database
+and view checks.
 
 ## 21 Nov 2026: native attachment manifests bind the admitted claim and digest
 
@@ -88,6 +362,25 @@ managed links require reference remapping before they can move across audiences.
 The writer refuses those moves before committing a change. Placement replay reads
 at most 2,048 pages per project.
 
+## 21 Nov 2026: native issue number claims and aliases survive offline overlap
+
+Decided for KOB-187 and the issue numbering design in Architecture §4. Shared projects
+carry one `issueNumberBlockV2:<device hex>:<HLC>` field per claim. The value is the first of
+64 numbers. Claims contain no issue or folder IDs and use the existing project metadata
+scope. Distinct fields preserve both offline claims. The `number_blocks` cursor uses a
+device-local `v2:<project ID>` key. Issues store `issueNumberClaimV2` with the project,
+number, block field and issued project key. Bare lookups wait if their claim is missing.
+
+The oldest eligible non-overlapping claim wins by HLC, with the field name breaking a tie.
+The authority settles up to 64 replacements per receipt in fresh blocks and keeps the same
+issue IDs. Each old issued spelling remains on the losing issue as an
+`issueNumberAliasV2:<KEY-N>` field. The native `keys:resolveIssue` query accepts
+`KEY-N~<issue ID>` with the current issue visibility checks. A bare old key keeps the
+winning issue. The native, agent and GitHub readers use the shared resolver during an unsettled overlap.
+H2 owns scheduling
+with an authority that can read the affected Issues scopes and admission of the existing
+project counter and new claim writes.
+
 ## 21 Nov 2026: native protocol and baseline use the same values marker and pin
 
 Decided for KOB-435 and KOB-510. V2 export, batch verification and row admission accept
@@ -95,13 +388,47 @@ Decided for KOB-435 and KOB-510. V2 export, batch verification and row admission
 affect routing. Onboarding checks the installed baseline's workspace and full import origin
 against signed controls before it activates capture and binds sign-in.
 
-## 21 Nov 2026: workspace owners can purge retained native file orphans
+## 21 Nov 2026: shared GitHub writes run at the workspace authority
 
-Decided for m-sweep-sync-claim. `filesAccess:listRetainedOrphans` lists unclaimed metadata
-in the enrolled workspace for its human owner. `filesAccess:purgeRetainedOrphan` checks
-the owner, workspace and all live and kept claims again in the same transaction as deleting
-the metadata and bytes. Quota follows the metadata removal. Automatic sweep retains shared
-orphans.
+Decided for KOB-187. A native shared workspace keys GitHub installations by workspace and
+upstream installation ID, repositories and strays by project and upstream repository ID, and
+imported issues by project, upstream repository ID and issue number. R1 commits each bounded
+import page and its request receipt together. Its resource key is the JSON tuple
+`["github/2", workspace, namespace, project, upstreamId]`, with null for absent components.
+A command for an existing connection also names the row incarnation, so a delayed unlink
+cannot disconnect its replacement.
+
+Preflight retains the oldest installation, repository and stray IDs. It preserves suspension
+and dismissal flags and reparents release feeds with their IDs and queue entries intact.
+Feeds for one product are reconciled in the same transaction. The GitHub indexes are non-unique because standalone profiles retain their existing semantics and
+shared duplicates can already exist on disk.
+
+Only the device holding the connecting person's token may poll. The authority host verifies
+that provenance and applies the digest in its signed workspace. Local poll delivery receipts
+carry the workspace ID. Shared pull and push release capture uses the R6 producer. H2 wires
+the verified callers to these handlers. Shared calls through a legacy mutation entry point
+return `unavailable`.
+
+## 21 Nov 2026: native v2 profiles recover app receipts before announcing accepted heads
+
+Decided for KOB-445, KOB-447, KOB-450 and KOB-462. A source publishes its signed workspace
+pin in the encrypted sync setting `workspace/2` after activating the signed baseline. Replica onboarding
+supplies the equivalent pin. Normal v2 networking requires the signed policy and complete baseline.
+A replica with a signed binding and a missing user row can receive catch-up. It serves shared data
+and accepts shared writes after the user row and local sign-in are active. A pinned v2 profile
+uses the v2 protocol. The app host owns baseline disclosure and serves snapshots only when the
+admitted audience can read every included row.
+
+A pull services control first, then keys, exact proofs and scoped data. The encrypted per-peer
+`pull-page/2` checkpoint retains the current route and schedules another inventory pass after
+progress. A send commits the captured transaction cursor and all signed envelopes in one
+sync-database transaction. Its shared row mutation carries each field's final committed operation.
+Intervening writes stay in the local audit journal. Receive retains the authenticated envelope
+and an `apply-intent/2` setting before the app-store transaction that commits the receipt and dirty
+rows. The profile repairs against current signed cuts and fork evidence before publishing accepted
+heads and tracked scopes. Restart uses the app receipt to publish the head or retract an interrupted
+apply that became ineligible. App projections and retry of lost publication use the store's durable
+dirty generations. Compaction remains disabled.
 
 ## 21 Nov 2026: the shared native editor saves drafts in the encrypted profile
 
@@ -126,13 +453,6 @@ A failed page retains its kept rows for repair and the batch progresses to the n
 A source that promoted content before enrollment can carry its original snapshot in the
 signed baseline. A replica accepts the existing ID only when its eligible import origin
 matches the page and decoding that initial Yjs update reproduces the kept body and version.
-
-## 21 Nov 2026: native kept promotion follows eligible history
-
-Decided for KOB-398, KOB-447 and KOB-509. A cut can remove the only creation that made
-a kept row visible. Its origin remains as audit evidence, and the verified kept copy can
-be promoted again. Eligible creations, conflicts and tombstones still block promotion,
-including a tombstone with verified provenance whose creation was cut separately.
 
 ## 21 Nov 2026: native document commits check exact bases and report missing dependencies
 
@@ -162,14 +482,6 @@ records whether the `values` container exists, and cells keep their independent 
 IDs. Older v2 histories without the marker retain their existing empty-object fallback.
 The core golden vector pins the new wire value and operation identity.
 
-## 21 Nov 2026: document metadata replay preserves the last valid common value
-
-Decided for KOB-465. Concurrent resolutions can have a common frontier that still contains
-a conflict. The native reducer walks back through that frontier to its last agreed value.
-A superseded status and its successor are validated together. If concurrent intents make
-the pair invalid, the reducer retains both candidates and publishes the last valid common
-pair until an explicit resolution. The v1 intent format is unchanged.
-
 ## 21 Nov 2026: native capture keeps row writes and dependency changes atomic
 
 Decided for KOB-398 and KOB-447. A captured row write has a savepoint for the SQL row,
@@ -182,39 +494,44 @@ Projected fields preserve their underlying shared values in the local
 `sync/004-projection-fields-v2` migration. Ordinary replacements compare shared images
 for both logs. An inbound shared change drops stale projection values and queues repair.
 
-## 21 Nov 2026: native v2 transport acknowledges durable framed progress
+## 21 Nov 2026: v2 pulls resume only from receiver-confirmed staging
 
-Decided for KOB-462. Native v2 uses separate `krnl/sync/2`, `krnl/join/2`, and
-`krnl/pair/2` ALPNs. Each frame uses a four-byte big-endian length, a checked format byte,
-and a postcard record. A pull is one direction. It interleaves authorized history, inventory
-and exact-hash proof requests and ends with an explicit continuation. The sender advances
-its history cursor after the receiver acknowledges encrypted staging or a durable commit.
-Exact commit receipts cover a final ACK lost after application. Exact-hash proof fragments
-also keep their next byte offset in an encrypted `proof-stage/2` setting after staging.
+Decided for KOB-462. The v2 open frame carries the receiver's exact partial history route or
+proof identity, item hash, position and next offset. A sender can restart an uncommitted item
+from zero after reclamation and still use its monotonic durable ACK cursor for committed items.
+The pre-release open frame with a bare page request is superseded.
 
-Frame and bidirectional round ceilings are 256 KiB and 8 MiB. A round carries up to 512
-data records. One endpoint lease per peer and four per core also cover admission connections.
-An in-flight blocking commit keeps its lease through cancellation. Staging uses the sync
-database's 64 MiB per-peer and 256 MiB per-core limits. A logical item is capped at 64 MiB
-less 64 KiB to leave space for fragment overhead. A larger item receives an explicit refusal
-that can be acknowledged. A partial item finishes before the turn advances, which bounds
-staged work across routes. The attachment route has a handler seam for A13.
+The encrypted transport stage index reserves one full logical item per peer and four in total.
+A different transfer replaces the peer's prior reservation. A fifth peer reclaims the oldest
+inactive reservation. The receiver enforces contiguous full-sized nonfinal fragments within a round.
+Admission reserves space for the final frame. Pairing allows the same ten-minute confirmation
+window and three thirty-second transport windows as the existing native pairing server.
 
-## 21 Nov 2026: native onboarding binds sign-in after the baseline and user row arrive
+## 21 Nov 2026: verified onboarding can resume enrollment and adopt an exact import
 
-Decided for KOB-446 and KOB-510. Native join, pairing and recovery share a version-2
-welcome carrying workspace genesis and row, signed person and row, the baseline commitment,
-and explicit null or the full import digest and plan. The welcome is checked against the
-combined retained and incoming signed graph. A local import must prove the same digest and
-plan. A retained removal, conflicting signed policy or explicit local sign-in conflict blocks
-activation.
+Decided for KOB-446 and KOB-510. The encrypted onboarding journal retains the verified signed
+enrollment entries until the complete graph is durable. Restart can finish it without the
+original join, pairing or recovery session. The baseline manifest must match the signed
+workspace row, full import origin and manifest digest before pages are installed.
 
-The SQLCipher sync setting `onboarding/2` pins these fields before retaining the log. A
-second phase records that the onboarding log is complete. The complete baseline and
-eligible live workspace and user rows are prerequisites for activating capture and binding
-the local sign-in in a single app-store transaction. A restart can retry either stage. The
-host holds the profile lock for journal and log changes and gates shared writes on active
-onboarding.
+A verified local import may adopt signed imported rows whose full normalized local snapshot
+matches. The onboarding transaction replaces the matching materialized copy through the
+baseline reducer and installs signed rows that are absent locally, retaining legacy audit
+history. Divergence refuses the page and preserves the local app rows.
+
+## 21 Nov 2026: retired authorities transfer receipts before successor activation
+
+Decided for KOB-385. The first authority may activate from its signed pin. Every later
+authority imports the complete version-2 ledger snapshot of its durably retired predecessor
+before accepting commands. The host authenticates the exact snapshot bytes from that predecessor
+and binds them to the accepted authority transition. The encrypted transfer is for the named
+successor only. The snapshot includes all committed receipts, retired epochs and finished resource
+generations. The predecessor can reconstruct the snapshot after a restart.
+
+A replay matches the workspace, request ID, authenticated claimant and intent digest. The digest
+commits the original resource scope and action. The host authorizes that scope under current
+rights even when the effect deleted the target. The active epoch is required for new execution.
+A recovered start reply never grants another launch permit.
 
 ## 21 Nov 2026: the baseline source publishes the imported document seed
 
@@ -243,22 +560,6 @@ needed by other pages or revision history. An enrolled device excludes the pinne
 workspace's storage from orphan sweep, including in the final delete transaction. Rows
 whose workspace is ambiguous are retained on an enrolled device. The upload nonce cleanup,
 standalone arrival grace and existing explicitly authorised purge use their existing rules.
-
-## 21 Nov 2026: native authority commands commit fences and receipts together
-
-Decided for KOB-385, KOB-386, KOB-448 and the shared integration races. The opt-in
-`sync/004-authority-ledger-v2` migration stores authority epochs by signed workspace
-genesis, resource generations by semantic key, and committed receipts by 128-bit request ID.
-The request binds the current epoch, authenticated claimant and canonical SHA-256 intent.
-The authority commits the fence transition, app rows and reply in one SQLCipher transaction.
-
-Redeeming a reservation grants a launch only on the first committed start. A retry returns
-the receipt for recovery. A started reservation stays fenced until the host has confirmed a
-stop or a definitive outcome. Drain refuses new claims and short controlled writes, and lets
-existing reservations settle. Retirement fixes one successor and requires every held resource
-to finish. The host signs the enrolled successor only after this transaction commits. The
-signed-principal and normal API authorization checks run through the host in the same app
-snapshot, and standalone mutations keep their existing entry points.
 
 ## 21 Nov 2026: shared document intents carry causal checkpoint heads
 
@@ -305,21 +606,6 @@ signed policy and full scope, so concurrent retries agree. A successor may rewra
 history. It advances the epoch to publish a new key under its own device root. Competing
 retained key IDs block key selection until the epoch advances.
 
-## 21 Nov 2026: native v2 repair records effective batch eligibility
-
-Decided for KOB-398 and KOB-447. The sync host submits the verdict for each exact batch
-hash after verifying the signed cut or fork proof. The app store can record an exclusion
-before the batch arrives. Restoring eligibility removes the active exclusion and preserves
-both decisions in the local, monotonic repair audit.
-
-A repair transaction commits the eligibility changes, audit, affected rows and dirty keys
-together. It reuses the receive reducer and keeps local, baseline and surviving batch
-contributions. SQLite updates the existing row and search indexes. Old and new typed parent
-links identify dependency work, including when an absent row changes between a wait,
-tombstone and quarantine. Repeat verdicts return without generating new audit or dirty work.
-The sync host uses the effective row state and pending dirty keys to recheck dependencies
-and publish invalidations after commit.
-
 ## 21 Nov 2026: v2 batches authenticate the frontier before decryption
 
 Decided for KOB-435, KOB-445, KOB-449 and KOB-450. V2 batches use canonical JSON headers and
@@ -342,46 +628,6 @@ When the core's claim check reaches its cleanup budget, an indexed lookup checks
 run in the same transaction. A retained link alone cannot hold the claim, and older unresolved
 links cannot hide a run that would block it. The core can grant the claim on that check when the
 hosted walk would wait for another cleanup batch.
-
-## 21 Nov 2026: native v2 baseline pages resume against one signed manifest
-
-Decided for KOB-435, KOB-509 and KOB-510. The signed baseline pin covers the canonical JSON
-manifest, its typed workspace, the full import digest and plan when present, and the ordered
-SHA-256 page commitments. The sync host supplies SHA-256 and verifies the signed pin. Each
-versioned page has up to 512 rows in typed-row order. An imported row carries the pinned
-import origin. A legacy row carries the manifest digest as its creation origin.
-
-The source reads normalized live columns and cells, including explicit null, and carries
-known deletions as baseline tombstones. The caller supplies the allowed fields and verified
-import provenance. The source records its legacy-log head in the same snapshot and checks
-it before applying pages or enabling capture. A changed source requires a fresh verified
-seed. Applying a page commits its contributions, materialized rows and next-page cursor
-together. The replica requires the complete manifest and its live workspace before activation.
-Original history remains available for native audit and sign-in adoption.
-
-## 21 Nov 2026: marks on inline nodes and null attributes are kept in the Yjs encoding
-
-Decided by the orchestrator for KOB-365.
-
-In y-prosemirror 1.3.7 (`src/plugins/sync-plugin.js`), `createTypeFromElementNode` writes an
-element's non-null attributes and omits its marks. `updateYFragment` removes attributes set to
-null. The TypeScript backend stores ProseMirror JSON, which keeps both values.
-
-The core stores each element mark as a Y.XmlElement attribute named `_mark_` plus the key from
-`marks_to_attributes`, including any `--hash` suffix, with the same value used for a text mark.
-The reader decodes those attributes as marks and checks them against the schema. The writer sets
-and removes them in place. A node attribute set to null is stored as an explicit Yjs null when
-its schema default differs from null. A null value with a null default is omitted as before.
-Pages without either feature are stored exactly as before.
-
-## 21 Nov 2026: legacy sync changes with U+0000 keys
-
-Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade
-and sync replay, drop each legacy object entry whose key contains U+0000, at any depth, and apply
-the rest of the value at the original change's clock. A change whose field name contains U+0000
-cannot address a field and is excluded from the merge. Warnings identify the table, row and
-field. The original log and signed batches retain their original values. Tombstones always
-delete their row, regardless of any value they carry.
 
 ## 21 Nov 2026: an MCP connection is reviewed in the app, not the browser
 
@@ -425,16 +671,6 @@ without CORS permission. Responses are served with `no-store`. The hosted consen
 the signed-in browser directly to the OAuth client. In the desktop app, a consent link pasted
 directly into the window tells the person to start from their MCP client and use the browser hand-off.
 
-## 21 Nov 2026: Google Sheets redirects return from their headers
-
-On `main`, Google Sheets checks the status from the headers and reads up to 20 MB only for a
-successful response (`hub/server/googleSheets.ts:83-110`). In the core a redirect returns from its
-headers with an empty body (`krnl/crates/krnl-api/src/outbound.rs:524-535`). Sheets also selects
-success-only body buffering with the 20 MB cap
-(`krnl/crates/krnl-api/src/functions/google_sheets.rs:234-255`,
-`krnl/crates/krnl-api/src/outbound.rs:537-545`). Both can act on the status and redirect location
-without waiting for the response body.
-
 ## 21 Nov 2026: revocation cuts prove the retained branch backward
 
 Decided for KOB-447 and KOB-462. A signed cut names the exact retained head. Proof progress
@@ -446,22 +682,6 @@ An uncut stream freezes at the first competing sequence. Incomplete proofs keep 
 blocked. If both membership and scope controls pin a stream, their common verified prefix
 bounds replay. The repair transaction publishes the replacement accepted head after it has
 rebuilt the affected app rows and dependencies.
-
-## 21 Nov 2026: native v2 capture and apply commit with the app rows
-
-Decided for KOB-398, KOB-447 and KOB-509. Capture starts when a profile binds an enrolled
-device explicitly. Each SQLCipher outbox transaction has a random 128-bit ID and monotonic
-local sequence. Its versioned row records retain ordered operations, the first before image,
-and the last after image. The images stay local. The sender uses them to resolve scope and
-select permitted fields. Kept promotions use verified import origins and fixed baseline
-clocks. Explicit projection writes track app rows and indexes silently in both change logs.
-
-An admitted batch commits its receipt, operation links, row updates and dirty keys together.
-Every signed batch hash keeps its own links, including when another contribution has the same
-operation ID. Local and authorized baseline contributions have independent provenance.
-Eligibility keeps each operation with at least one surviving contribution. The store indexes
-batch exclusions and typed parent links for repair. Dirty keys have monotonic generations so
-an earlier acknowledgement cannot clear later work. The named migration runs on first v2 use.
 
 ## 21 Nov 2026: native sync history has indexed, durable pages
 
@@ -491,52 +711,12 @@ grants and folder audiences come from signed controls. The data stream filters l
 projections, ephemeral state, sign-in, form tokens and product credentials. Storage metadata
 uses the separately authorized attachment manifest path. Legacy sync keeps its v1 table map.
 
-## 21 Nov 2026: native v2 decoders check record versions and JSON keys
-
-Decided for KOB-445, KOB-449 and KOB-510 after review. Each native scope, import or row
-origin, placement, operation, row mutation, batch provenance and apply receipt encodes as
-`[2, data]`. Every decoder checks the tag, including for embedded records. The operation ID
-tuple retains its numeric format tag and includes the versioned row origin. The vectors pin
-the corrected format before v2 networking is enabled.
-
-A wire set value must have unique object keys at every depth. Placement requires both
-`before` and `after` keys, with JSON null representing a side without a scope.
-
-## 21 Nov 2026: native v2 repair replays eligible creation and field history
-
-Decided for KOB-398, KOB-435, KOB-449 and KOB-509 after review. This supersedes the first
-v2 field-reducer decision below. Admitted edits and tombstones wait in the encrypted journal
-until their origin has a creation marker. A verified baseline can also establish an origin
-with a tombstone. Competing creations or inconsistent creation times for one origin hide
-the row and retain all contributions for repair.
-
-The reducer reconstructs the shared body from eligible fields and cells. Device-local
-projections are rebuilt from dirty rows. The comparison uses canonical body bytes and the
-SQLite creation column, preserving a winning signed zero and keeping a losing edit silent.
-The journal transaction advances a persisted v2 HLC watermark that the store reads on open.
-
 ## 21 Nov 2026: pairing requires a verified local sign-in selection
 
 Decided for KOB-391 after review. The existing device reads its local binding before approving
 pairing. A binding marked `legacy_unverified` requires local reselection before the device
 writes any enrolment entries or names an app user in the welcome. Standalone sign-in can
 continue using the local binding. An unbound device may pair without naming an app user.
-
-## 21 Nov 2026: v2 bootstrap and controls extend the signed membership graph
-
-Decided for KOB-445, KOB-446, KOB-450 and KOB-510. Existing membership entries keep their
-v1 postcard bytes, signatures and genesis hash. Native controls use format 2 with a separate
-postcard body inside the existing envelope. The founding device pins the app workspace, full import
-origin, baseline hash and protocol floor. Each subsequent control names the exact preceding
-control and is signed by its pinned authority. Valid competing successors block shared actions
-at their common predecessor.
-
-Principal bindings are unique in both directions. Grants attach to the membership admission
-that authorized them. A loss of scope rights advances the scope epoch. Each signed cut pins
-the exact retained sequence and hash, with zero/zero denoting an empty prefix. Authority
-starts at epoch one, and each handoff must be signed by the retiring device and name an
-enrolled successor at the next epoch. The authority ledger enforces its local drain and
-retirement before signing. The reader blocks activation on an unsupported required format.
 
 ## 21 Nov 2026: v2 sync reduces fields within one row creation
 
@@ -551,13 +731,6 @@ tables and keep both candidate histories in the encrypted journal. Attaching a v
 existing legacy row requires the verified baseline path. Materialization preserves local fields
 outside the accepted operation set. These rules apply to the v2 path.
 
-## 21 Nov 2026: the native title bar follows the app's appearance setting
-
-Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
-page colours. System clears the native override so the operating system can drive both.
-Only the desktop windows on the launched loopback origin may call the appearance command.
-Open desktop windows on that origin also follow each other's saved appearance changes.
-
 ## 21 Nov 2026: v2 sync journal migration retains the native change log
 
 Decided for KOB-435 and KOB-449. The encrypted app store gains an independent v2 journal,
@@ -569,13 +742,6 @@ The legacy journal view gives each original record a byte key from the JSON tupl
 Legacy U+0000 field exclusions are carried across by this key. A legacy row's earliest creation
 clock is retained as an audit hint. V2 creation origins must come from the verified baseline.
 The migration leaves materialized cells and original operations available to the native reader.
-
-## 21 Nov 2026: the macOS application menu opens workspace settings
-
-Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
-the current workspace's Settings in the focused window. The Help menu opens the existing
-command menu. The native menu sends these actions to the same React shell that the hosted app uses.
-Settings opens only when the current window has no open modal.
 
 ## 21 Nov 2026: local sign-in adoption follows the last assignment
 
@@ -661,20 +827,6 @@ on `main` after the worker went away. A kept job is dropped instead when its iss
 here since, or was deleted for good. One whose issue this device never had, or that is stamped with
 another workspace, stays kept. `main` has no move-in: an export there is never read back in.
 
-## 21 Nov 2026: outside calls are not limited to public addresses
-
-Decided by the orchestrator after the security review of the KOB-187 ports.
-
-The security review asked whether the core's outbound client
-(`krnl/crates/krnl-api/src/outbound.rs`) should refuse a host that resolves to a private or loopback
-address, as link previews do (`functions/link_preview.rs`, `public_address`). It does not, and that is
-the same as `main`, whose `fetch` has no such check. Every host the client calls is either fixed in the
-code (`api.github.com`, `github.com`, `docs.google.com` and the `googleusercontent.com` hosts a sheet
-redirects to) or on a list the deployment sets (`WHATS_TRUE_ORIGINS`, `WHAT_CHANGED_ORIGINS`), checked
-at every send. Nobody can type a URL into it. A self-hosted what's true? or what changed? on a private
-network is a setup the lists exist for, and a check for public addresses would refuse it. Link previews,
-the one place that fetches an address someone typed, keep their own check and their own client.
-
 ## 21 Nov 2026: a what's true? link's origin is checked at every send
 
 Decided by the orchestrator after the security review of the KOB-187 ports.
@@ -691,17 +843,6 @@ The difference shows only for a link whose origin is no longer on the list (take
 `WHATS_TRUE_ORIGINS` after linking, or never on this device's list): `main` would still call it, and the
 core answers `origin_not_approved` "Use an approved what's true? HTTPS origin. This address is not on the
 list this KRNL OS allows."
-
-## 21 Nov 2026: the core runs scheduled jobs in process
-
-TypeScript's cron-protected `/api/jobs` runs housekeeping, due jobs, the release feed sweep and the
-digests (`hub/server/handler.ts:415-436`). The core starts its scheduler when the local server starts
-(`krnl/crates/krnl-api/src/lib.rs:543-550`). The scheduler runs due jobs and its own five-minute pass
-for upload cleanup, the file sweep, job cleanup, the release feed sweep, digests and move-in
-(`krnl/crates/krnl-api/src/scheduler.rs:154-165,425-453`,
-`krnl/crates/krnl-api/src/functions/mod.rs:311-320`). This keeps local jobs running from the desktop
-process without a hosted cron request. The hosted pass also purges RPC rate-limit rows and write
-receipts.
 
 ## 21 Nov 2026: hosted sign-in stays on the hosted server
 
@@ -767,16 +908,20 @@ file whose `store` is `postgres`, and deletes them in the same write as their me
 (`krnl/crates/krnl-api/src/functions/file_sweep.rs`) ports steps 1 and 4 only and counts 0 for the
 other two.
 
-## 20 Nov 2026: outbound redirects use HTTPS only
+## 20 Nov 2026: the core has no key to seal what changed? tokens yet
 
-Recorded in the KOB-187 GitHub port review.
+Decided in the KOB-187 port plan (D5).
 
-On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
-(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
-The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
-time and fail the outbound request if a redirect points to HTTP. When that failure reaches
-the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
-`server_error`, and the setup callback redirects with `github=failed`.
+On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
+bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
+`iv.tag.body` in base64, but takes the key from one seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
+open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
+configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
+token, enable stops there before it takes the project's lease, and a command or capture through a link
+saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
+scope key, so that every member's device can open a link, and the seam is where that goes. The core's
+tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
 
 ## 20 Nov 2026: outbound answers have a default size limit
 
@@ -811,18 +956,6 @@ U+FFFD, and a tab whose name escapes half a pair (`\ud800`) does not parse, so i
 one of the page's links names it, where `main` lists it either way. Google writes whole characters,
 so only a page made to do this meets it.
 
-## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
-
-The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
-shared database before deleting. On the desktop, file metadata and its claims can arrive in different
-sync batches. Deleting the metadata writes a tombstone that removes it on every device.
-
-The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
-leave it alone, and the change log carries only the document fields. The desktop sweep requires local
-file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
-transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
-for a file that arrived by sync, each kept claim stays until a live row claims the same file.
-
 ## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
 
 Decided in the port plan of 20 Nov 2026 (T1), with D9 for the sync scopes.
@@ -851,6 +984,29 @@ had stopped would never be sent or shown again, so `releaseFeeds:sweep` also for
 changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
 need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`). A device-local
 cursor resumes the scan after a full page, survives restarts, and resets when the scan reaches the end.
+
+## 20 Nov 2026: outbound redirects use HTTPS only
+
+Recorded in the KOB-187 GitHub port review.
+
+On `main`, GitHub's REST and OAuth helpers use Node's `fetch`
+(`hub/convex/lib/github.ts:148,180`), which can follow a redirect to an HTTP destination.
+The core's shared client sends only HTTPS. The GitHub helpers follow redirects one hop at a
+time and fail the outbound request if a redirect points to HTTP. When that failure reaches
+the caller, an RPC action answers `Server Error`, the agent API returns HTTP 500
+`server_error`, and the setup callback redirects with `github=failed`.
+
+## 20 Nov 2026: file sweep grace starts when metadata arrives on this device
+
+The hosted sweep (`hub/server/files.ts:234`) ages files by creation time and rechecks claims in its
+shared database before deleting. On the desktop, file metadata and its claims can arrive in different
+sync batches. Deleting the metadata writes a tombstone that removes it on every device.
+
+The store records `_storage.local_arrival` on the first insert, including an insert by sync. Updates
+leave it alone, and the change log carries only the document fields. The desktop sweep requires local
+file chunks and a full day since that arrival, then checks live and kept claims again in the deletion
+transaction. Existing rows whose local arrival is unknown remain ineligible. If move-in copies bytes
+for a file that arrived by sync, each kept claim stays until a live row claims the same file.
 
 ## 20 Nov 2026: the core caps GitHub webhook bodies at 4.5 MB
 
@@ -900,21 +1056,6 @@ check still gets 503 from an unconfigured core.
 `POST /api/pair` uses the configured MCP origin for the `mcp` and `api` URLs. With missing or invalid MCP
 configuration, it uses `http://127.0.0.1:<bound port>`. Both addresses come from the core under D7. On
 `main`, pairing uses the request URL's parsed origin (`hub/convex/http.ts:198`).
-
-## 20 Nov 2026: the core has no key to seal what changed? tokens yet
-
-Decided in the KOB-187 port plan (D5).
-
-On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
-bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
-`iv.tag.body` in base64, but takes the key from one seam, `key` in
-`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
-open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
-configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
-token, enable stops there before it takes the project's lease, and a command or capture through a link
-saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
-scope key, so that every member's device can open a link, and the seam is where that goes. The core's
-tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
 
 ## 20 Nov 2026: Enable releases is off in the core
 

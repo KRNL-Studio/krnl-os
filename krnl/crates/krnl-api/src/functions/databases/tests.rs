@@ -1963,3 +1963,57 @@ fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_w
     }
     assert!(side_rows.values().any(|(t, _)| *t == Table::DatabaseRows), "the other workspace has rows to keep");
 }
+
+#[test]
+fn shared_profile_changes_view_visibility_through_separate_row_incarnations() {
+    let w = World::new("view-publication");
+    w.app.store.write(|tx| tx.enable_sync_capture_v2([9; 32])).unwrap();
+    let db = create(&w, "Leads", leads());
+    let f = Db { w, db };
+    let save = |id: Option<&Value>, visibility| {
+        let mut args = json!({"name":"My leads","type":"table","config":{},"visibility":visibility});
+        if let Some(id) = id {
+            args["viewId"] = id.clone();
+        }
+        f.call("databases:saveView", args)
+    };
+    let personal = save(None, "personal");
+    let shared = save(Some(&personal), "shared");
+    let me = f.me();
+    f.w.app
+        .store
+        .read(|r| {
+            let old = referenced_view(r, &f.db, personal.as_str().unwrap(), &me)?.unwrap();
+            assert_eq!(old["_id"], shared);
+            assert!(old.get(VIEW_ALIASES).is_none());
+            Ok(())
+        })
+        .unwrap();
+    let (editor, editor_id) = f.w.join("editor");
+    let withdrawn = f.w.ok(
+        &editor,
+        "databases:saveView",
+        json!({
+            "databaseId":f.db, "viewId":shared, "name":"My leads", "type":"table", "config":{}, "visibility":"personal"
+        }),
+    );
+    assert_ne!(personal, shared);
+    assert_ne!(shared, withdrawn);
+    f.w.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::DatabaseViews, personal.as_str().unwrap())?.is_none());
+            assert!(r.get(Table::DatabaseViews, shared.as_str().unwrap())?.is_none());
+            let row = r.get(Table::DatabaseViews, withdrawn.as_str().unwrap())?.unwrap();
+            assert_eq!(row["name"], "My leads");
+            assert_eq!(row["visibility"], "personal");
+            assert_eq!(row["createdBy"], editor_id);
+            let editor = r.get(Table::Members, &editor_id)?.unwrap();
+            for old in [&personal, &shared] {
+                assert_eq!(referenced_view(r, &f.db, old.as_str().unwrap(), &editor)?.unwrap()["_id"], withdrawn);
+                assert!(referenced_view(r, &f.db, old.as_str().unwrap(), &me)?.is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
+}

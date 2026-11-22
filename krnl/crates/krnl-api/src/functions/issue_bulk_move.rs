@@ -172,7 +172,12 @@ fn move_issue(
 ) -> AppResult<String> {
     let project = w.get(Table::Projects, project_id)?.expect("the project a move goes to is there");
     let from = w.get(Table::Projects, str_of(issue, "projectId"))?.expect("the project an issue is in is there");
-    let number = project.get("nextIssueNumber").and_then(Value::as_f64).unwrap_or(0.0);
+    let (number, mut assignment) = if w.sync_capture_device_v2()?.is_some() {
+        let (number, assignment) = w.allocate_issue_number(id(&project))?;
+        (number as f64, assignment)
+    } else {
+        (project.get("nextIssueNumber").and_then(Value::as_f64).unwrap_or(0.0), Doc::new())
+    };
     w.patch(Table::Projects, id(&project), fields(json!({ "nextIssueNumber": js_number(number + 1.0) })))?;
     let mut assignee_id = issue.get("assigneeId").and_then(Value::as_str).map(str::to_owned);
     let mut unassigned = None;
@@ -186,31 +191,32 @@ fn move_issue(
     }
     let old_number = issue.get("number").cloned().unwrap_or(Value::Null);
     let old_number_text = number_text(&old_number);
-    w.insert(
-        Table::IssueMoves,
-        fields(json!({
-            "workspaceId": str_of(issue, "workspaceId"),
-            "projectId": id(&from),
-            "number": old_number,
-            "issueId": id(issue),
-            "key": format!("{}-{old_number_text}", str_of(&from, "key").to_uppercase()),
-        })),
-    )?;
+    let mut moved = fields(json!({
+        "workspaceId": str_of(issue, "workspaceId"),
+        "projectId": id(&from),
+        "number": old_number,
+        "issueId": id(issue),
+        "key": format!("{}-{old_number_text}", str_of(&from, "key").to_uppercase()),
+    }));
+    if let Some(previous) = issue.get(krnl_store::ISSUE_NUMBER_ASSIGNMENT).filter(|_| !assignment.is_empty()) {
+        moved.insert(krnl_store::ISSUE_NUMBER_ASSIGNMENT.into(), previous.clone());
+    }
+    w.insert(Table::IssueMoves, moved)?;
     // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
     leave_family(w, issue, id(me), &format!("moved to {}", str_of(&project, "name")))?;
     let key = format!("{}-{}", str_of(&project, "key"), number_text(&js_number(number)));
     let rank = next_rank(w, id(&project), str_of(issue, "status"))?;
-    w.patch(
-        Table::Issues,
-        id(issue),
-        fields(json!({
-            "projectId": id(&project),
-            "number": js_number(number),
-            "folderId": folder_id,
-            "rank": js_number(rank),
-            "assigneeId": assignee_id,
-        })),
-    )?;
+    if !assignment.is_empty() {
+        assignment.insert(krnl_store::ISSUE_NUMBER_ISSUED.into(), Value::Null);
+    }
+    assignment.extend(fields(json!({
+        "projectId": id(&project),
+        "number": js_number(number),
+        "folderId": folder_id,
+        "rank": js_number(rank),
+        "assigneeId": assignee_id,
+    })));
+    w.patch(Table::Issues, id(issue), assignment)?;
     // A pull request's link goes with it where the new project is connected to that repository (`repo_ids`), so its
     // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
     // (github.ts). `move_many_for` has counted them.

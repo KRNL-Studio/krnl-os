@@ -43,7 +43,7 @@ pub(crate) const MIGRATION: Migration = Migration {
           ) without rowid;",
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityPin {
     /// Genesis hash of the signed membership graph.
     pub workspace: [u8; 32],
@@ -174,6 +174,67 @@ struct Epoch {
     successor: Option<[u8; 32]>,
 }
 
+/// Full ledger snapshot of a durably retired authority. Before installation the host
+/// authenticates these exact bytes from the predecessor named by the signed control log.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityTransfer {
+    format: u16,
+    from: AuthorityPin,
+    to: AuthorityPin,
+    epochs: Vec<RetiredEpoch>,
+    resources: Vec<FinishedResource>,
+    receipts: Vec<SavedReceipt>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RetiredEpoch {
+    epoch: u64,
+    device: [u8; 32],
+    successor: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct FinishedResource {
+    resource: Vec<u8>,
+    epoch: u64,
+    generation: u64,
+    claimant: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedReceipt {
+    request: [u8; 16],
+    epoch: u64,
+    claimant: [u8; 32],
+    intent: [u8; 32],
+    reply: Vec<u8>,
+}
+
+impl Read<'_> {
+    /// The digest commits the command's resource, so a match authenticates the exact
+    /// original scope even if the target row was deleted by the command.
+    pub fn authority_receipt(&self, workspace: [u8; 32], command: &Command<'_>) -> Result<Option<AuthorityReceipt>> {
+        if !self.has_v2_migration(&MIGRATION)? {
+            return Ok(None);
+        }
+        self.conn()
+            .prepare_cached(
+                "select claimant, intent, reply from sync_authority_requests_v2
+                 where workspace = ?1 and request = ?2",
+            )?
+            .query_row((workspace, command.request), |r| {
+                Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, [u8; 32]>(1)?, r.get::<_, Vec<u8>>(2)?))
+            })
+            .optional()?
+            .map(|(claimant, intent, reply)| {
+                ensure!((claimant, intent) == (command.claimant, command.intent), Refusal::RequestConflict);
+                Ok(AuthorityReceipt { reply: serde_json::from_slice(&reply)?, replayed: true })
+            })
+            .transpose()
+    }
+}
+
 impl Write<'_> {
     fn latest_authority_epoch(&self, workspace: [u8; 32]) -> Result<Option<Epoch>> {
         Ok(self
@@ -198,7 +259,43 @@ impl Write<'_> {
     /// Install the currently verified signed pin on its own device. Handoff may return to
     /// this device after intervening epochs. A local old epoch must already be retired.
     pub fn activate_authority(&self, pin: AuthorityPin, local_device: [u8; 32]) -> Result<()> {
-        ensure!(pin.device == local_device && (1..=i64::MAX as u64).contains(&pin.epoch), Refusal::Unavailable);
+        ensure!(pin.epoch == 1 && pin.device == local_device, Refusal::Unavailable);
+        self.install_authority(pin, None)
+    }
+
+    /// Install only after verifying the predecessor's signature over the transfer bytes and
+    /// matching both pins to the accepted authority transition. A missing transfer stalls
+    /// successor activation, including when the predecessor is unreachable.
+    pub fn accept_authority_transfer(
+        &self,
+        predecessor: AuthorityPin,
+        pin: AuthorityPin,
+        local_device: [u8; 32],
+        transfer: &AuthorityTransfer,
+    ) -> Result<()> {
+        ensure!(
+            transfer.format == krnl_core::sync_types::FORMAT
+                && pin.device == local_device
+                && transfer.from == predecessor
+                && transfer.to == pin
+                && predecessor.workspace == pin.workspace
+                && predecessor.epoch.checked_add(1) == Some(pin.epoch)
+                && pin.epoch <= i64::MAX as u64,
+            Refusal::Unavailable
+        );
+        ensure!(
+            transfer.epochs.len() as u64 == predecessor.epoch
+                && transfer.epochs.iter().enumerate().all(|(index, epoch)| {
+                    epoch.epoch == index as u64 + 1
+                        && epoch.successor == transfer.epochs.get(index + 1).map_or(pin.device, |next| next.device)
+                })
+                && transfer.epochs.last().is_some_and(|epoch| epoch.device == predecessor.device),
+            Refusal::Unavailable
+        );
+        self.install_authority(pin, Some(transfer))
+    }
+
+    fn install_authority(&self, pin: AuthorityPin, transfer: Option<&AuthorityTransfer>) -> Result<()> {
         self.sync_atomic(|| {
             self.install_v2_migration(&MIGRATION)?;
             if let Some(epoch) = self.latest_authority_epoch(pin.workspace)? {
@@ -207,12 +304,92 @@ impl Write<'_> {
                 }
                 ensure!(epoch.state == "retired" && epoch.number < pin.epoch, Refusal::Unavailable);
             }
+            if let Some(transfer) = transfer {
+                for table in ["requests", "resources", "epochs"] {
+                    self.conn().execute(
+                        &format!("delete from sync_authority_{table}_v2 where workspace = ?1"),
+                        [pin.workspace],
+                    )?;
+                }
+                for r in &transfer.epochs {
+                    self.conn().execute(
+                        "insert into sync_authority_epochs_v2 values (?1, ?2, ?3, 'retired', ?4)",
+                        (pin.workspace, r.epoch, r.device, r.successor),
+                    )?;
+                }
+                for r in &transfer.resources {
+                    self.conn().execute(
+                        "insert into sync_authority_resources_v2 values (?1, ?2, ?3, ?4, ?5, 'finished')",
+                        (pin.workspace, &r.resource, r.epoch, r.generation, r.claimant),
+                    )?;
+                }
+                for r in &transfer.receipts {
+                    self.conn().execute(
+                        "insert into sync_authority_requests_v2 values (?1, ?2, ?3, ?4, ?5, ?6)",
+                        (pin.workspace, r.request, r.epoch, r.claimant, r.intent, &r.reply),
+                    )?;
+                }
+            }
             self.conn().execute(
                 "insert into sync_authority_epochs_v2 values (?1, ?2, ?3, 'active', null)",
                 (pin.workspace, pin.epoch, pin.device),
             )?;
             Ok(())
         })
+    }
+
+    /// Export only a durably retired epoch. The host can reconstruct and sign this same
+    /// transfer after a crash and must send it only to its named successor.
+    pub fn authority_transfer(&self, from: AuthorityPin, to: AuthorityPin) -> Result<AuthorityTransfer> {
+        let epoch = self.current_authority_epoch(from)?;
+        ensure!(
+            epoch.state == "retired"
+                && epoch.successor == Some(to.device)
+                && from.workspace == to.workspace
+                && from.epoch.checked_add(1) == Some(to.epoch),
+            Refusal::Unavailable
+        );
+        let epochs = self
+            .conn()
+            .prepare_cached(
+                "select epoch, device, successor from sync_authority_epochs_v2 where workspace = ?1 order by epoch",
+            )?
+            .query_map([from.workspace], |r| {
+                Ok(RetiredEpoch { epoch: r.get(0)?, device: r.get(1)?, successor: r.get(2)? })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let resources = self
+            .conn()
+            .prepare_cached(
+                "select resource, epoch, generation, claimant from sync_authority_resources_v2
+             where workspace = ?1 and phase = 'finished' order by resource",
+            )?
+            .query_map([from.workspace], |r| {
+                Ok(FinishedResource {
+                    resource: r.get(0)?,
+                    epoch: r.get(1)?,
+                    generation: r.get(2)?,
+                    claimant: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let receipts = self
+            .conn()
+            .prepare_cached(
+                "select request, epoch, claimant, intent, reply from sync_authority_requests_v2
+             where workspace = ?1 order by request",
+            )?
+            .query_map([from.workspace], |r| {
+                Ok(SavedReceipt {
+                    request: r.get(0)?,
+                    epoch: r.get(1)?,
+                    claimant: r.get(2)?,
+                    intent: r.get(3)?,
+                    reply: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(AuthorityTransfer { format: krnl_core::sync_types::FORMAT, from, to, epochs, resources, receipts })
     }
 
     /// Reserve or move a fence, apply any associated app rows, and retain the exact reply.
@@ -224,31 +401,12 @@ impl Write<'_> {
         effect: impl FnOnce(&Write, Option<Reservation>) -> Result<serde_json::Value>,
     ) -> Result<AuthorityReceipt> {
         ensure!((1..=1024).contains(&command.resource.len()), "invalid authority resource key");
+        if let Some(receipt) = self.authority_receipt(pin.workspace, command)? {
+            return Ok(receipt);
+        }
         let epoch = self.current_authority_epoch(pin)?;
         ensure!(epoch.state != "retired", Refusal::Unavailable);
         self.sync_atomic(|| {
-            let previous = self
-                .conn()
-                .prepare_cached(
-                    "select epoch, claimant, intent, reply from sync_authority_requests_v2
-                 where workspace = ?1 and request = ?2",
-                )?
-                .query_row((pin.workspace, command.request), |r| {
-                    Ok((
-                        r.get::<_, u64>(0)?,
-                        r.get::<_, [u8; 32]>(1)?,
-                        r.get::<_, [u8; 32]>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                    ))
-                })
-                .optional()?;
-            if let Some((epoch, claimant, intent, reply)) = previous {
-                ensure!(
-                    (epoch, claimant, intent) == (pin.epoch, command.claimant, command.intent),
-                    Refusal::RequestConflict
-                );
-                return Ok(AuthorityReceipt { reply: serde_json::from_slice(&reply)?, replayed: true });
-            }
             let reservation = self.advance_authority_resource(pin, command, epoch.state == "draining")?;
             let reply = AuthorityReply { reservation, result: effect(self, reservation)? };
             self.conn().execute(
@@ -480,17 +638,22 @@ mod tests {
             Refusal::Unavailable,
         );
         refuses(store.write(|tx| tx.activate_authority(PIN, PIN.device)), Refusal::Unavailable);
-        refuses(perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }), Refusal::Unavailable);
+        assert!(perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }).unwrap().replayed);
+        refuses(perform(&store, PIN, 40, 4, Action::Control), Refusal::Unavailable);
 
         let next = Store::open(&temp_db("authority-successor"), &KEY).unwrap();
-        next.write(|tx| tx.activate_authority(successor, successor.device)).unwrap();
+        refuses(next.write(|tx| tx.activate_authority(successor, successor.device)), Refusal::Unavailable);
+        let transfer = store.write(|tx| tx.authority_transfer(PIN, successor)).unwrap();
+        next.write(|tx| tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)).unwrap();
+        assert!(perform(&next, successor, 2, 4, Action::Start(fence)).unwrap().replayed);
+        refuses(perform(&next, successor, 2, 8, Action::Start(fence)), Refusal::RequestConflict);
         refuses(perform(&next, successor, 5, 4, Action::Start(fence)), Refusal::StaleFence);
-        let next_fence = perform(&next, successor, 6, 4, Action::Reserve { expected_generation: 0 })
+        let next_fence = perform(&next, successor, 6, 4, Action::Reserve { expected_generation: 1 })
             .unwrap()
             .reply
             .reservation
             .unwrap()
             .fence;
-        assert_eq!((next_fence.epoch, next_fence.generation), (2, 1));
+        assert_eq!((next_fence.epoch, next_fence.generation), (2, 2));
     }
 }

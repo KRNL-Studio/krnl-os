@@ -514,6 +514,9 @@ fn begin(w: &Write, queue_id: &str) -> AppResult<Begun> {
     if row.get("state").and_then(Value::as_str) != Some("waiting") {
         return Ok(Begun::Nothing);
     }
+    if row.get("mergeHoldUntil").and_then(Value::as_f64).is_some_and(|until| until > now_ms()) {
+        return Ok(Begun::Nothing);
+    }
     let feed = w.get(Table::ReleaseFeeds, str_of(&row, "feedId"))?;
     // A project being deleted sends nothing more: its changes are forgotten with it (KOB-35).
     let project = match &feed {

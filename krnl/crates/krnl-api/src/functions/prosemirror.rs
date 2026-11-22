@@ -482,13 +482,11 @@ pub(crate) fn check_linked_blocks(
         };
         let view_id = js_string(prop("viewId"));
         let view = if krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
-            w.get(Table::DatabaseViews, &view_id)?
+            super::databases::referenced_view(w, &id, &view_id, me)?
         } else {
             None
         };
-        if view
-            .is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&Value::Object(view), me))
-        {
+        if view.is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&view, me)) {
             return Err(AppError::app("not_found", "No such view"));
         }
         let text = match prop("config") {

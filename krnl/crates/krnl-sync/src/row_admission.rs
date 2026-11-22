@@ -354,7 +354,11 @@ fn relations(
 
 /// Apply only placement-affecting column operations to the candidate. The caller supplies the
 /// accepted before image for this origin. The field reducer owns app materialization.
-fn candidate_row(view: &impl AdmissionView, mutation: &RowMutation, before: Option<&Doc>) -> Decision<Option<Doc>> {
+pub(crate) fn candidate_row(
+    view: &impl AdmissionView,
+    mutation: &RowMutation,
+    before: Option<&Doc>,
+) -> Decision<Option<Doc>> {
     let mut candidate = before.cloned().unwrap_or_default();
     let mut created = false;
     let mut deleted = false;
@@ -409,6 +413,31 @@ fn candidate_row(view: &impl AdmissionView, mutation: &RowMutation, before: Opti
         }
     }
     Ok((!deleted).then_some(candidate))
+}
+
+pub(crate) fn page_pair_target(row: &TypedRowId, doc: &Doc) -> Decision<Option<TypedRowId>> {
+    match row.table() {
+        Table::Docs => Ok(link(doc, "databaseRowId", Table::DatabaseRows)?.or(link(
+            doc,
+            "databaseTemplateId",
+            Table::DatabaseTemplates,
+        )?)),
+        Table::DatabaseRows | Table::DatabaseTemplates => link(doc, "pageId", Table::Docs),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn reciprocal_page(left: (&TypedRowId, &Doc), right: (&TypedRowId, &Doc)) -> bool {
+    let ((page, page_doc), (holder, holder_doc)) =
+        if left.0.table() == Table::Docs { (left, right) } else { (right, left) };
+    let backlink = match holder.table() {
+        Table::DatabaseRows => "databaseRowId",
+        Table::DatabaseTemplates => "databaseTemplateId",
+        _ => return false,
+    };
+    page.table() == Table::Docs
+        && link(page_doc, backlink, holder.table()).ok().flatten().as_ref() == Some(holder)
+        && link(holder_doc, "pageId", Table::Docs).ok().flatten().as_ref() == Some(page)
 }
 
 /// Compare both independently resolved images to the claims and envelope. A cross-audience

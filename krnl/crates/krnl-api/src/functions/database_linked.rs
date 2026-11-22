@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg};
 use super::database_computed::{assert_computed_visible, computed_references, properties};
 use super::database_values::{clean_config, validate_config};
-use super::databases::{query_for, request_for_view, views_of, visible_view};
+use super::databases::{query_for, referenced_view, request_for_view, views_of, visible_view};
 use super::js::{to_iso_string, truthy};
 use super::prosemirror::{document_access, DocumentCaller};
 use super::scan::take_visible;
@@ -103,11 +103,9 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if !ac.can(&Place::of(&database), Feature::Docs, Level::View)? {
         return shown(json!({ "status": "no_access" }));
     }
-    let view = r.get(Table::DatabaseViews, &a.view_id)?;
-    let Some(view) = view.filter(|v| v.get("databaseId") == database.get("_id")) else {
+    let Some(mut view) = referenced_view(r, &a.database_id, &a.view_id, &me)? else {
         return shown(json!({ "status": "missing_view" }));
     };
-    let mut view = Value::Object(view);
     if !visible_view(&view, &me) {
         return shown(json!({ "status": "no_access" }));
     }

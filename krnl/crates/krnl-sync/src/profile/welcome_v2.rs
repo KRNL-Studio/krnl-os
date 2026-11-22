@@ -11,6 +11,10 @@ use krnl_identity::{
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::sync_rebuild::SyncRowStateV2;
+use krnl_store::sync_seed::{
+    BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineProgressV2, BaselineSha256, BaselineTargetV2,
+};
+use krnl_store::Write;
 use krnl_store::{Read, Store};
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +87,10 @@ pub enum Onboarding {
 struct Journal {
     pin: WelcomeV2,
     log_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment: Option<Vec<SignedEntry>>,
+    #[serde(default)]
+    verified_import: bool,
 }
 
 /// The host holds its profile gate for calls on this adapter and for changes to the
@@ -199,26 +207,108 @@ impl<'a> WelcomeOnboarding<'a> {
             Ok(())
         })?;
 
-        if previous.is_none() {
-            self.save_v2_journal(welcome, false)?;
-        }
-        for signed in entries {
-            if signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0) {
-                self.db.add_entry(signed)?;
-            }
-        }
-        self.save_v2_journal(welcome, true)?;
-        self.activate_welcome_v2(welcome)
+        let mut journal = previous.unwrap_or(Journal {
+            pin: welcome.clone(),
+            log_complete: false,
+            enrollment: None,
+            verified_import: matches!(local, LocalWorkspace::VerifiedImport { .. }),
+        });
+        journal.log_complete = false;
+        journal.enrollment = Some(
+            entries
+                .iter()
+                .filter(|signed| {
+                    signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0)
+                })
+                .cloned()
+                .collect(),
+        );
+        self.save_v2_journal(&journal)?;
+        self.complete_enrollment(journal)
     }
 
     /// Retry after catch-up or a restart. Once the signed log is complete, a normal receive
     /// can call this after applying a baseline page or the bound user row.
     pub fn resume_onboarding_v2(&self) -> Result<Onboarding> {
         let Some(journal) = self.v2_journal()? else { return Ok(Onboarding::NotStarted) };
-        if !journal.log_complete {
-            return Ok(Onboarding::AwaitingLog);
+        if journal.log_complete {
+            return self.activate_welcome_v2(&journal.pin);
         }
+        self.complete_enrollment(journal)
+    }
+
+    fn complete_enrollment(&self, mut journal: Journal) -> Result<Onboarding> {
+        if let Some(verified) = journal.enrollment.take() {
+            for signed in &verified {
+                self.db.add_entry(signed)?;
+            }
+        } else {
+            // Earlier v2 journals persisted the verified pin before the entries and may
+            // already have the complete graph. An incomplete graph still needs admission.
+            let state = replay(&journal.pin.workspace, &self.db.entries()?)?;
+            if self.verify_welcome_v2(&journal.pin, &state).is_err() {
+                return Ok(Onboarding::AwaitingLog);
+            }
+        }
+        let state = replay(&journal.pin.workspace, &self.db.entries()?)?;
+        self.verify_welcome_v2(&journal.pin, &state)?;
+        journal.log_complete = true;
+        self.save_v2_journal(&journal)?;
         self.activate_welcome_v2(&journal.pin)
+    }
+
+    pub fn begin_baseline(&self, manifest: &BaselineManifestV2, sha256: BaselineSha256) -> Result<BaselineProgressV2> {
+        let journal = self.baseline_journal()?;
+        self.store
+            .write(|tx| Self::begin_pinned_baseline(tx, &journal.pin, manifest, BaselineTargetV2::Replica, sha256))
+    }
+
+    /// Source and replica use the same pin check before either can materialize a page.
+    pub fn begin_pinned_baseline(
+        tx: &Write<'_>,
+        pin: &WelcomeV2,
+        manifest: &BaselineManifestV2,
+        target: BaselineTargetV2,
+        sha256: BaselineSha256,
+    ) -> Result<BaselineProgressV2> {
+        ensure!(
+            manifest.workspace == pin.workspace_row && manifest.import == pin.origin,
+            "baseline workspace or import origin differs from the signed pin"
+        );
+        tx.begin_baseline_v2(pin.baseline.0, manifest, target, sha256)
+    }
+
+    pub fn install_baseline_page(&self, page: &BaselinePageV2, sha256: BaselineSha256) -> Result<BaselineProgressV2> {
+        let journal = self.baseline_journal()?;
+        page.digest(sha256)?;
+        self.store.write(|tx| {
+            if journal.verified_import && tx.baseline_progress_v2()?.is_some_and(|p| p.next_page == page.index) {
+                // Adopt a matching imported row through the replica reducer. Temporarily
+                // remove only its materialized copy, inside the same app transaction as
+                // the hash-checked replacement. The legacy journal and tombstones remain.
+                for signed in &page.rows {
+                    let Some(local) = tx.baseline_row_v2(signed.row.clone(), signed.origin, |_| true)? else {
+                        continue;
+                    };
+                    ensure!(
+                        signed.origin == BaselineOriginV2::Imported && local == *signed,
+                        "baseline import row differs from the verified local snapshot"
+                    );
+                    tx.conn().execute(
+                        &format!("delete from {} where id = ?1", signed.row.table().name()),
+                        [signed.row.id()],
+                    )?;
+                }
+            }
+            tx.install_baseline_page_v2(journal.pin.baseline.0, page, sha256)
+        })
+    }
+
+    fn baseline_journal(&self) -> Result<Journal> {
+        let journal = self.v2_journal()?.context("no onboarding pin")?;
+        ensure!(journal.log_complete, "onboarding log is incomplete");
+        self.verify_welcome_v2(&journal.pin, &replay(&journal.pin.workspace, &self.db.entries()?)?)?;
+        Ok(journal)
     }
 
     /// The persisted routing hint for fetching the remaining log or baseline after restart.
@@ -227,12 +317,16 @@ impl<'a> WelcomeOnboarding<'a> {
         Ok(self.v2_journal()?.map(|journal| journal.pin))
     }
 
+    pub(super) fn pending_workspace(db: &SyncDb) -> Result<Option<WorkspaceId>> {
+        db.kv_get(JOURNAL)?.map(|bytes| Ok(serde_json::from_slice::<Journal>(&bytes)?.pin.workspace)).transpose()
+    }
+
     fn v2_journal(&self) -> Result<Option<Journal>> {
         self.db.kv_get(JOURNAL)?.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
     }
 
-    fn save_v2_journal(&self, pin: &WelcomeV2, log_complete: bool) -> Result<()> {
-        self.db.kv_set(JOURNAL, &serde_json::to_vec(&Journal { pin: pin.clone(), log_complete })?)
+    fn save_v2_journal(&self, journal: &Journal) -> Result<()> {
+        self.db.kv_set(JOURNAL, &serde_json::to_vec(journal)?)
     }
 
     fn verify_welcome_v2(&self, welcome: &WelcomeV2, current: &State) -> Result<()> {
