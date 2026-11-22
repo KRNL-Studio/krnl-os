@@ -43,7 +43,10 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `read_pending_words` | No request fields. On a profile with its device root open, returns `recoveryWords` as a space-separated string or `null` if there is no pending copy. Works after relaunch and while paused. |
 | `acknowledge_words` | Confirms the user saved the words. Clears the pending copy and returns status with `recoveryWordsPending: false`. |
 | `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue when pausing an already active launch. A paused restart needs resume before writes. |
-| `leave` | Stops this profile permanently and preserves its database. Owner-initiated remote removal is unavailable through these controls. |
+| `leave` | Stops this profile permanently and preserves its database. |
+| `devices` | On the pinned owner's device, returns live signed `devices` with `deviceId`, `personId`, `name`, and `local`. |
+| `remove_member` | On the pinned owner's device, `memberId` is the app member ID. Removes the signed person and all their enrolled devices. The shared `members:remove` mutation performs the same operation. |
+| `revoke_device` | On the pinned owner's device, `deviceId` is the signed ID from `devices`. Revokes that device and returns the signed `removal` hash. The person and their other devices keep their membership. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
 
 The current baseline path supports a native workspace with its owner,
@@ -60,6 +63,14 @@ loopback profiles, refresh the peer address after the issuing core restarts.
 For pairing and recovery, restart an unfinished exchange from its first step.
 A member's invitation can grant project metadata editing where it grants issue
 editing, since issue number claims are project metadata.
+
+Removing a member or device takes a signed cut at the owner's exact accepted
+stream heads and advances the affected scope keys. Work beyond the signed cut is
+withdrawn when remaining devices receive the removal. A former device can still
+receive its own signed removal and the missing signed entries needed to verify
+it. Once that arrives, its profile reports `removed` and stops accepting app
+requests. Send device revocation to the pinned owner; revoking that device itself
+requires an authority handoff first.
 
 Admission can return these additional errors.
 

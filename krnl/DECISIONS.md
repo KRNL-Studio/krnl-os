@@ -4,6 +4,15 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: shared member removal uses signed stream cuts
+
+The pinned owner authorizes `members:remove` and local sync device revocation.
+The profile signs the accepted batch heads, advances the affected policy epochs
+and commits the removal with replacement wraps for remaining readers. A former
+endpoint can pull its own effective removal and the signed ancestors needed to
+verify it. Each remaining core withdraws contributions outside the signed cut.
+Standalone membership calls retain their existing results.
+
 ## 22 Nov 2026: attachment metadata and parts travel under verified scope
 
 The Blob history route carries signed manifests. A manifest can prove the exact
