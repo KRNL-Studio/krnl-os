@@ -61,6 +61,8 @@ struct Status {
     state: &'static str,
     configured: bool,
     can_enable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<Vec<acknowledgements::BackupDevice>>,
     can_approve_backup: bool,
     can_restore: bool,
     can_review_work: bool,
@@ -101,6 +103,7 @@ impl Control {
             state: if settings.backup_restoring { "restoring" } else { "off" },
             configured,
             can_enable: false,
+            devices: None,
             can_approve_backup: false,
             can_restore: false,
             can_review_work: false,
@@ -121,10 +124,12 @@ impl Control {
         let workspace = controls.bootstrap.as_ref().context("backup workspace is unavailable")?;
         status.workspace_id = Some(workspace.workspace_row.clone());
         let local = host.profile().device.id();
-        if signed.devices.get(&local).is_some_and(|device| device.removed_by.is_some())
-            && removed_by_backup_recovery(&signed, local, &host.profile().entries()?)
-        {
-            status.state = "superseded";
+        if signed.devices.get(&local).is_some_and(|device| device.removed_by.is_some()) {
+            status.state = if removed_by_backup_recovery(&signed, local, &host.profile().entries()?) {
+                "superseded"
+            } else {
+                "removed"
+            };
             return Ok(status);
         }
         let local_owner = controls.authority.is_some_and(|a| a.device == local)
@@ -132,6 +137,9 @@ impl Control {
         let Some(witness) = controls.backup.as_ref().filter(|w| w.enabled()) else {
             let single_person = signed.members.values().filter(|member| !member.removed).count() == 1;
             status.can_enable = self.status().active && local_owner && single_person;
+            if status.can_enable {
+                status.devices = Some(acknowledgements::devices(&signed, local, &Default::default()));
+            }
             status.can_approve_backup = self.status().active
                 && single_person
                 && controls.authority.is_some_and(|a| a.device != local)

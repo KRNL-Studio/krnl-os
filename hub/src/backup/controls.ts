@@ -1,5 +1,6 @@
 // The local POST /api/backup contract in krnl/docs/backup-controls.md.
 import type { GetSyncToken } from '@/sync/controls';
+import type { BackupDevice } from './BackupDevices';
 import type { ApprovalDraft } from './BackupApprovals';
 import type { RecoveredWork, WorkDecision } from './RecoveredWorkReview';
 
@@ -21,12 +22,13 @@ export const BACKUP_ERRORS = {
   profile_conflict: 'Restore requires an empty profile. Open a separate profile to use this kit.',
 } as const;
 
-const states = ['off', 'ready', 'uploading', 'retrying', 'restoring', 'restored', 'disabled', 'superseded'] as const;
+const states = ['off', 'ready', 'uploading', 'retrying', 'restoring', 'restored', 'disabled', 'superseded', 'removed'] as const;
 
 export type BackupStatus = {
   state: (typeof states)[number];
   configured: boolean;
   canEnable: boolean;
+  devices?: BackupDevice[];
   canApproveBackup?: boolean;
   canRestore: boolean;
   canReviewWork?: boolean;
@@ -69,6 +71,7 @@ function validStatus(value: unknown): value is BackupStatus {
   const status = value as Record<string, unknown>;
   return states.some((state) => state === status.state)
     && ['configured', 'canEnable', 'canRestore', 'kitPending', 'restartRequired'].every((key) => typeof status[key] === 'boolean')
+    && (status.devices === undefined || validDevices(status.devices))
     && (status.canApproveBackup === undefined || typeof status.canApproveBackup === 'boolean')
     && (status.canReviewWork === undefined || typeof status.canReviewWork === 'boolean')
     && (status.workspaceId === null || typeof status.workspaceId === 'string')
@@ -95,12 +98,19 @@ function validRecoveryWork(value: unknown): value is RecoveredWork | null {
       && typeof item.kind === 'string' && [null, 'mark_done', 'do_not_retry'].includes(item.decision));
 }
 
+function validDevices(value: unknown): value is BackupDevice[] {
+  return Array.isArray(value) && value.every((device) => device && typeof device === 'object'
+    && typeof device.name === 'string' && /^[a-f0-9]{64}$/.test(device.deviceId)
+    && ['local', 'approved', 'waiting', 'retired'].includes(device.state));
+}
+
 function validApprovalDraft(value: unknown): value is ApprovalDraft {
   if (!value || typeof value !== 'object') return false;
   const draft = value as Partial<ApprovalDraft>;
   return typeof draft.request === 'string' && draft.request.length > 0
     && Array.isArray(draft.waitingDevices) && draft.waitingDevices.length > 0
-    && draft.waitingDevices.every((name) => typeof name === 'string');
+    && draft.waitingDevices.every((name) => typeof name === 'string')
+    && (draft.devices === undefined || validDevices(draft.devices));
 }
 
 export async function backupControl(getToken: GetSyncToken, request: BackupRequest, signal?: AbortSignal): Promise<BackupReply> {

@@ -521,3 +521,56 @@ async fn backup_total_loss_cannot_replace_controls_missing_from_the_checkpoint()
     assert!(app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn backup_hosted_can_enable_after_lost_owner_device_removal() -> Result<()> {
+    let service = Hosted::start()?;
+    let transport = LocalTransport {
+        port: service.port,
+        lose_reply: Mutex::new(None),
+        before_commit: Mutex::new(None),
+        truncate_download: Mutex::new(false),
+    };
+    let disk = Disk::new()?;
+    let (app, host) = disk.open()?;
+    let source = source(&host, None)?;
+    let peer_root = DeviceRoot::generate();
+    let peer = krnl_identity::DeviceKeys::from_root(peer_root);
+    let state = host.profile().state()?;
+    let following = state.follow_all(&host.profile().device, now_ms());
+    let mut log = following.merges;
+    log.push(SignedEntry::sign(
+        Some(source.workspace),
+        following.parents,
+        now_ms(),
+        &krnl_identity::Body::EnrolDevice {
+            device: krnl_identity::SignedCard::new(&peer, UserKeys::from_words(&source.words).id(), "Lost device"),
+        },
+        &host.profile().device,
+    ));
+    host.enrollment().retain_controls(&log)?;
+    assert!(host.profile().state()?.live_device(&peer.id()).is_some());
+
+    let locator = Locator::generate();
+    let copy = locator.kit_value();
+    let client = BackupHost::new(&host, &transport, locator, source.workspace, service.pin);
+    assert!(client.activate(&source.words, vec![]).await.is_err());
+    host.revoke_shared_device(&app.identity, peer.id())?;
+    assert!(host.profile().state()?.live_device(&peer.id()).is_none());
+    let activation = client.activate(&source.words, vec![]).await?;
+    let keys = BackupKeys::generate(&source.words, source.workspace);
+    let point = client.checkpoint(&keys).await?.context("backup checkpoint is missing")?;
+    let staging = Disk::new()?;
+    let (restored, staging_host) = staging.open()?;
+    let recovery = BackupHost::new(&staging_host, &transport, Locator::from_kit(&copy)?, source.workspace, service.pin);
+    let preview = recovery.preview_restore(activation.successor, &source.words).await?;
+    assert_eq!(preview.checkpoint, point.checkpoint);
+    recovery.restore_checkpoint(activation.successor, &source.words, "Replacement", preview.checkpoint).await?;
+    let board_args = json!({"boardId": source.board});
+    assert_eq!(
+        query(&restored, "boards:load", board_args.clone()).await?,
+        query(&app, "boards:load", board_args).await?
+    );
+    assert!(staging_host.profile().state()?.live_device(&peer.id()).is_none());
+    Ok(())
+}

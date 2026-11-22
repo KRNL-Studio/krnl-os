@@ -3,7 +3,9 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 
-export type ApprovalDraft = { request: string; waitingDevices: string[] };
+import type { BackupDevice } from './BackupDevices';
+
+export type ApprovalDraft = { request: string; waitingDevices: string[]; devices?: BackupDevice[] };
 
 function CopyApproval({ text, label, onError }: { text: string; label: string; onError: (message: string) => void }) {
   return (
@@ -23,9 +25,11 @@ export function CollectBackupApprovals({ draft, approvals, onChange, onError }: 
   return (
     <div className="space-y-3">
       <p>Waiting for approval from these devices</p>
-      <ul className="list-disc break-words pl-5">
-        {draft.waitingDevices.map((name, index) => <li key={index}>{name}</li>)}
-      </ul>
+      {!draft.devices && (
+        <ul className="list-disc break-words pl-5">
+          {draft.waitingDevices.map((name, index) => <li key={index}>{name}</li>)}
+        </ul>
+      )}
       <p>Open Settings → Backup on each device and paste this request into Approve backup on this device. Copy each reply back here.</p>
       <Textarea aria-label="Backup approval request to share" value={draft.request} readOnly rows={3} />
       <CopyApproval text={draft.request} label="Copy approval request" onError={onError} />

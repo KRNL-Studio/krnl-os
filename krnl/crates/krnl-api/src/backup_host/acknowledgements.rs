@@ -57,6 +57,37 @@ struct Approval {
 pub(crate) struct ApprovalDraft {
     request: String,
     waiting_devices: Vec<String>,
+    devices: Vec<BackupDevice>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupDevice {
+    device_id: String,
+    name: String,
+    state: &'static str,
+}
+
+pub(crate) fn devices(state: &State, local: DeviceId, approved: &BTreeSet<DeviceId>) -> Vec<BackupDevice> {
+    let Some((local_device, _)) = state.live_device(&local) else { return Vec::new() };
+    state
+        .devices
+        .iter()
+        .filter(|(_, device)| device.card.user == local_device.card.user)
+        .map(|(id, device)| BackupDevice {
+            device_id: id.0.hex(),
+            name: device.card.name.clone(),
+            state: if *id == local {
+                "local"
+            } else if state.live_device(id).is_none() {
+                "retired"
+            } else if approved.contains(id) {
+                "approved"
+            } else {
+                "waiting"
+            },
+        })
+        .collect()
 }
 
 pub(super) fn prepare(
@@ -64,6 +95,7 @@ pub(super) fn prepare(
     state: &State,
     backup_id: Hash32,
     expected_pin: SignPub,
+    approved: &BTreeSet<DeviceId>,
 ) -> Result<ApprovalDraft> {
     let signer = &host.profile().device;
     let predecessor = state.controls.head.context("backup workspace controls are unavailable")?;
@@ -77,12 +109,10 @@ pub(super) fn prepare(
     };
     request.signature = signer.sign(Domain::BackupAcknowledgement, &request.bytes());
     request.verify(state, expected_pin)?;
-    let waiting_devices = state
-        .sealing_to()
-        .filter(|(id, _)| **id != signer.id())
-        .filter_map(|(id, _)| state.live_device(id).map(|(device, _)| device.card.name.clone()))
-        .collect();
-    Ok(ApprovalDraft { request: serde_json::to_string(&request)?, waiting_devices })
+    let devices = devices(state, signer.id(), approved);
+    let waiting_devices =
+        devices.iter().filter(|device| device.state == "waiting").map(|device| device.name.clone()).collect();
+    Ok(ApprovalDraft { request: serde_json::to_string(&request)?, waiting_devices, devices })
 }
 
 pub(crate) fn approve(host: &SyncHost, input: &str, expected_pin: SignPub) -> Result<String> {
@@ -121,7 +151,7 @@ pub(super) fn check_approvals(
     backup_id: Hash32,
     receipt_key: SignPub,
     approvals: &[(DeviceId, Sig)],
-) -> Result<()> {
+) -> Result<BTreeSet<DeviceId>> {
     let predecessor = state.controls.head.context("backup workspace controls are unavailable")?;
     let opt_in = OptIn { backup_id, receipt_key, acknowledgements: vec![] };
     let bytes = opt_in.acknowledgement_bytes(state.workspace, predecessor);
@@ -137,8 +167,7 @@ pub(super) fn check_approvals(
             .verify(Domain::BackupAcknowledgement, &bytes, signature)
             .context("backup device approvals no longer match this backup request")?;
     }
-    ensure!(waiting == acknowledged, "backup device approvals are missing");
-    Ok(())
+    Ok(acknowledged)
 }
 
 #[cfg(test)]
@@ -212,8 +241,37 @@ mod tests {
         assert!(sign_approval(&state, &stranger, &request, receipt_key).is_err());
         let response = sign_approval(&state, &secondary, &request, receipt_key)?;
         let approvals = decode_approvals(&response)?;
-        check_approvals(&state, primary.id(), backup_id, receipt_key, &approvals)?;
-        assert!(check_approvals(&state, primary.id(), backup_id, receipt_key, &[]).is_err());
+        let confirmed = check_approvals(&state, primary.id(), backup_id, receipt_key, &approvals)?;
+        assert_eq!(confirmed, BTreeSet::from([secondary.id()]));
+        let waiting = check_approvals(&state, primary.id(), backup_id, receipt_key, &[])?;
+        assert!(waiting.is_empty());
+        assert_eq!(
+            devices(&state, primary.id(), &waiting)
+                .iter()
+                .find(|d| d.device_id == secondary.id().0.hex())
+                .unwrap()
+                .state,
+            "waiting"
+        );
+        assert_eq!(
+            devices(&state, primary.id(), &confirmed)
+                .iter()
+                .find(|d| d.device_id == secondary.id().0.hex())
+                .unwrap()
+                .state,
+            "approved"
+        );
+        let mut removed = state.clone();
+        removed.devices.get_mut(&secondary.id()).unwrap().removed = true;
+        assert_eq!(
+            devices(&removed, primary.id(), &confirmed)
+                .iter()
+                .find(|d| d.device_id == secondary.id().0.hex())
+                .unwrap()
+                .state,
+            "retired"
+        );
+        assert!(check_approvals(&removed, primary.id(), backup_id, receipt_key, &approvals).is_err());
         assert!(check_approvals(&state, primary.id(), Hash32([3; 32]), receipt_key, &approvals).is_err());
         assert!(check_approvals(&state, primary.id(), backup_id, receipt_key, &[approvals[0]; 2]).is_err());
         request.predecessor = workspace.0;
