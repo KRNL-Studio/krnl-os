@@ -119,6 +119,7 @@ mod what_changed;
 pub(crate) mod whats_true;
 mod whats_true_move_in;
 mod work_queue;
+pub(crate) use work_queue::QueueIntent;
 mod work_queue_move_in;
 mod work_queue_state;
 mod working_rules;
