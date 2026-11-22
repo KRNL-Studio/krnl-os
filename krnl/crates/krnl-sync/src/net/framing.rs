@@ -13,6 +13,7 @@ use iroh::EndpointId;
 use krnl_core::sync_types::Scope;
 use krnl_identity::{DeviceId, Hash32};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 
 use super::{CONFIRM, NOT_TAKEN, ROUND, TAKEN};
@@ -668,6 +669,8 @@ fn progress(target: &mut Target, item: &PageItem) -> Progress {
 #[derive(Default)]
 pub struct RoundSlots {
     active: Mutex<BTreeSet<EndpointId>>,
+    released: Notify,
+    incoming_waiter: AsyncMutex<()>,
 }
 
 pub(super) struct RoundLease {
@@ -681,15 +684,36 @@ impl RoundSlots {
         ensure!(active.len() < 4 && active.insert(peer), "v2 round capacity exceeded");
         Ok(Arc::new(RoundLease { slots: self.clone(), peer }))
     }
+
+    async fn start_incoming(self: &Arc<Self>, local: EndpointId, peer: EndpointId) -> Result<Arc<RoundLease>> {
+        match self.start(peer) {
+            Ok(lease) => return Ok(lease),
+            // On a crossed dial, the smaller endpoint keeps its outgoing round. Its peer
+            // waits for the rejected outgoing round to release the slot and then serves it.
+            Err(error) if local <= peer || !self.active.lock().unwrap().contains(&peer) => return Err(error),
+            Err(_) => {}
+        }
+        // The connection's round deadline includes this wait. Permit only one waiter per core.
+        let _waiter = self.incoming_waiter.try_lock().context("v2 round capacity exceeded")?;
+        loop {
+            let released = self.released.notified();
+            if let Ok(lease) = self.start(peer) {
+                return Ok(lease);
+            }
+            released.await;
+        }
+    }
 }
 
 impl Drop for RoundLease {
     fn drop(&mut self) {
         self.slots.active.lock().unwrap().remove(&self.peer);
+        self.slots.released.notify_waiters();
     }
 }
 
 pub(super) struct Handler {
+    pub(super) local_endpoint: EndpointId,
     pub(super) transport: Arc<Transport>,
     pub(super) admission: Option<(AdmissionKind, Arc<dyn V2Admission>)>,
 }
@@ -697,8 +721,8 @@ pub(super) struct Handler {
 impl Handler {
     async fn serve(&self, conn: &Connection) -> Result<()> {
         let peer = conn.remote_id();
-        let lease = self.transport.slots.start(peer)?;
         if let Some((kind, hook)) = &self.admission {
+            let lease = self.transport.slots.start(peer)?;
             self.transport.blocking(Some(&lease), |t| t.host.ready()).await?;
             let (send, recv) = conn.accept_bi().await?;
             let mut channel = AdmissionChannel(Channel::new(send, recv));
@@ -707,6 +731,7 @@ impl Handler {
             ensure!(matches!(channel.0.read().await?, Packet::Done), "v2 admission did not finish");
             Ok(())
         } else {
+            let lease = self.transport.slots.start_incoming(self.local_endpoint, peer).await?;
             self.transport.serve(conn, &lease).await
         }
     }
@@ -777,6 +802,31 @@ mod tests {
         assert!(slots.start(peers[4]).is_err());
         drop(unfinished);
         assert!(slots.start(peers[4]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn crossed_dials_yield_one_outgoing_round_without_opening_a_second_peer_slot() {
+        let mut endpoints =
+            std::array::from_fn::<_, 2, _>(|_| SecretKey::from_bytes(&krnl_identity::crypto::random32()).public());
+        endpoints.sort();
+        let [first, second] = endpoints;
+        let first_slots = Arc::new(RoundSlots::default());
+        let second_slots = Arc::new(RoundSlots::default());
+        let _first_outgoing = first_slots.start(second).unwrap();
+        let second_outgoing = second_slots.start(first).unwrap();
+
+        assert!(first_slots.start_incoming(first, second).await.is_err());
+        let mut incoming = Box::pin(second_slots.start_incoming(second, first));
+        tokio::select! {
+            biased;
+            _ = &mut incoming => panic!("incoming must wait for the existing peer lease"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(second_slots.start_incoming(second, first).await.is_err());
+
+        drop(second_outgoing);
+        let _incoming = timeout(std::time::Duration::from_secs(1), incoming).await.unwrap().unwrap();
+        assert!(second_slots.start(first).is_err());
     }
 
     #[test]
