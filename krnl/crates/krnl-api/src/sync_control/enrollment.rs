@@ -616,7 +616,10 @@ impl ProfileControl {
             let mut people = Vec::new();
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
-                let doc = r.get(table, row.id())?.context("baseline contains deleted data")?;
+                let Some(doc) = r.baseline_source_document_v2(&row)? else {
+                    ensure!(table != Table::Users, "a live member refers to a deleted sign-in");
+                    continue;
+                };
                 ensure!(
                     origin.is_some() || allowed_baseline_row(table, &doc, &user),
                     "workspace contains data that needs scoped baseline transfer"
@@ -830,6 +833,11 @@ impl ProfileControl {
 fn allowed_baseline_row(table: Table, doc: &krnl_store::Doc, owner: &krnl_store::Doc) -> bool {
     match table {
         Table::Workspaces
+        | Table::Databases
+        | Table::DatabaseRows
+        | Table::DatabaseChanges
+        | Table::DatabaseComments
+        | Table::DatabaseViews
         | Table::Folders
         | Table::Docs
         | Table::DocUpdates

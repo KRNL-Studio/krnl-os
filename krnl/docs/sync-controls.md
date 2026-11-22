@@ -49,8 +49,8 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
 
 The current baseline path supports a native workspace with its owner,
-projects, unrestricted channels, folders, pages and issue rows. The welcome
-carries the workspace descriptor, the owner's public profile and their
+projects, unrestricted channels, folders, pages, issues and database rows.
+The welcome carries the workspace descriptor, the owner's public profile and their
 original member ID. Projects, pages and issues use encrypted scope seeds.
 Restricted folders and their rows travel in their own signed scopes. An
 ordinary invitation grants no restricted folder access. An owner can create
@@ -65,6 +65,18 @@ A replica accepts imported attachment bytes under an authorized media claim
 and retains the archive digest, plan and signed manifest ID with the storage
 receipt. Import into a separate profile when a profile already uses device
 sync. The importer exits with that instruction before applying any rows.
+
+### Deletions before opt-in
+
+The source keeps completed deletion records locally and sends the live baseline to the new,
+empty profile. A deleted row has no current scope, so its ID and previous
+contents stay on the source. A deletion made after enrollment follows the
+ordinary signed scope to replicas that already have the row. If a live
+member still points at a deleted sign-in, resolve that membership before
+enabling sync or keep the workspace local. If a deletion changes the
+workspace while it is being enrolled, let it finish and retry.
+
+### Enrollment and recovery
 
 Welcome and approval payloads are encrypted to the recipient's enrolled device. The
 receiving profile verifies the membership graph, principal and baseline hashes
