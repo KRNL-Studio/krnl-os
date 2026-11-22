@@ -21,7 +21,7 @@ RETRY = (H1["HarnessError"],)
 
 
 def load(run, label):
-    return json.loads((run.args.fixtures / f"{label}.json").read_text())
+    return json.loads((run.args.import_fixture / f"{label}.json").read_text())
 
 
 def import_archives(harness, core, importer, *archives, fresh_legacy=False):
@@ -57,10 +57,10 @@ def caught_up(cores, timeout):
 def legacy(run):
     fixture = load(run, "first")
     workspace = fixture["workspaceId"]
-    archive = run.args.fixtures / "legacy.jsonl.gz"
+    archive = run.args.import_fixture / "legacy.jsonl.gz"
     with run.native() as harness:
         a, b = harness.a, harness.b
-        import_archives(harness, a, run.args.legacy_importer, (archive, fixture), fresh_legacy=True)
+        import_archives(harness, a, run.args.legacy_import_tool, (archive, fixture), fresh_legacy=True)
         owner = a.rpc("query", "users:me")["_id"]
         a.rpc("mutation", "issues:update", {"issueId": fixture["issue"], "title": "Edited after the legacy import"})
         local = a.rpc("mutation", "issues:create", {
@@ -71,9 +71,9 @@ def legacy(run):
         opted_in(harness, a)
         refused(a, "create", 409, "import_provenance_required", workspaceId=workspace, deviceName="Legacy owner")
         for path, error in (
-            (run.args.fixtures / "absent.jsonl.gz", "import_archive_unavailable"),
-            (run.args.fixtures / "first.jsonl.gz", "import_archive_mismatch"),
-            (run.args.fixtures / "second.jsonl.gz", "import_archive_wrong_workspace"),
+            (run.args.import_fixture / "absent.jsonl.gz", "import_archive_unavailable"),
+            (run.args.import_fixture / "first.jsonl.gz", "import_archive_mismatch"),
+            (run.args.import_fixture / "second.jsonl.gz", "import_archive_wrong_workspace"),
         ):
             refused(a, "repair_import", 409, error, workspaceId=workspace, archivePath=str(path))
         repair = control(a, "repair_import", workspaceId=workspace, archivePath=str(archive))["repair"]
@@ -91,8 +91,11 @@ def legacy(run):
             read = lambda core: core.rpc("query", "docs:get", {"docId": page})
             expected = read(a)
             require(expected and expected["doc"]["markdown"], "source is missing the imported page text")
-            eventually("the owner replica to read the imported page", lambda _: read(b)
-                       and read(b)["doc"]["markdown"] == expected["doc"]["markdown"], harness.timeout, RETRY)
+            def read_matches(_):
+                current = read(b)
+                return current and current["doc"].get("markdown") == expected["doc"]["markdown"]
+
+            eventually("the owner replica to read the imported page", read_matches, harness.timeout, RETRY)
         eventually("the owner replica to read original attachment bytes", lambda _: fetch_attachment(b, fixture["boardId"]),
                    harness.timeout, RETRY)
         c = harness.add_core("c")
@@ -180,10 +183,10 @@ def two_archives(run, selected):
     require(first["ownerEmail"] == second["ownerEmail"], "the hosted fixture did not reuse the archive owner")
     with run.native() as harness:
         a, b = harness.a, harness.b
-        both = [(run.args.fixtures / name, fixture) for name, fixture in (
+        both = [(run.args.import_fixture / name, fixture) for name, fixture in (
             ("first.jsonl.gz", first), ("second.jsonl.gz", second),
         )]
-        import_archives(harness, a, run.args.importer, *both)
+        import_archives(harness, a, run.args.import_tool, *both)
         owner = a.rpc("query", "users:me")["_id"]
         require(owner == second["ownerId"], "the second import replaced the shared person")
         source_issue = title(a, active["issue"])
@@ -216,8 +219,8 @@ def older_device(run):
         launcher.chmod(0o700)
         b._binary = launcher
         harness.restart(b)
-        import_archives(harness, a, run.args.importer, *(
-            (run.args.fixtures / f"{name}.jsonl.gz", fixture) for name, fixture in (("first", first), ("second", second))
+        import_archives(harness, a, run.args.import_tool, *(
+            (run.args.import_fixture / f"{name}.jsonl.gz", fixture) for name, fixture in (("first", first), ("second", second))
         ))
         opted_in(harness, a)
         control(a, "create", workspaceId=second["workspaceId"], deviceName="New manifest source")
@@ -236,8 +239,9 @@ def older_device(run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("core", "importer", "legacy-importer", "fixtures", "scratch"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
+    for flag, dest in (("core", "core"), ("importer", "import_tool"), ("legacy-importer", "legacy_import_tool"),
+                       ("fixtures", "import_fixture"), ("scratch", "scratch")):
+        parser.add_argument(f"--{flag}", dest=dest, type=Path, required=True)
     parser.add_argument("--profile-probe", type=Path)
     parser.add_argument("--older-core", type=Path)
     parser.add_argument("--timeout", type=float, default=180)

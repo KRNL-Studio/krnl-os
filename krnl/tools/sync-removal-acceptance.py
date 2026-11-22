@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import runpy
 import secrets
@@ -290,7 +291,10 @@ def main():
     tempfile.tempdir = str(args.scratch)
     launch_dir = Path(tempfile.mkdtemp(prefix="krnl-removal-launch-"))
     launcher = launch_dir / "launch-core"
-    launcher.write_text(f'#!/bin/sh\nKRNL_SYNC_ROLLOUT=1 exec {shlex.quote(str(args.core.resolve(strict=True)))} "$@"\n')
+    trace = shlex.quote(os.environ.get("RUST_LOG", "warn"))
+    launcher.write_text(
+        f'#!/bin/sh\nRUST_LOG={trace} KRNL_SYNC_ROLLOUT=1 exec {shlex.quote(str(args.core.resolve(strict=True)))} "$@"\n'
+    )
     launcher.chmod(0o700)
     roots = {}
 

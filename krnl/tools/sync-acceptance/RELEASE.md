@@ -35,10 +35,11 @@ python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
+  --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \
   --scratch "$scratch" --out "$logs/latest.json" --findings "$logs/findings.txt" --timeout 90
 ```
 
-For the archive case, copy the hosted export fixture `workspace.jsonl.gz` and its matching `fixture.json` to `$import_fixture`. Preserve the original archive bytes. Use the same fixture on both platforms.
+For editors and imports, stage `workspace.jsonl.gz` and `fixture.json` from the hosted export, and `first.jsonl.gz`, `second.jsonl.gz`, `legacy.jsonl.gz`, `first.json` and `second.json` from the hosted fixtures used by `tools/impsync2-acceptance.py`. Copy the platform's independently built historical importer at `ce718ac1` to `$scratch/bin/krnl-import-ce718ac1`. Preserve the archive bytes. Supply `--older-core` with a v2-only production binary to exercise refusal before installation of a v3 welcome.
 
 Add `--case offline-convergence` to run that case alone. Supply a full side-by-side comparison from the same head with `--parity-json "$logs/side-by-side.json"`. Run the unchanged side-by-side gate with the checked-in `krnl/tools/side-by-side/gate/known.json`.
 
@@ -63,6 +64,7 @@ python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
+  --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \
   --scratch "$scratch" --out "$scratch/latest.json" --timeout 90
 (cd krnl && cargo +1.93.1 test -p krnl-sync --lib --locked \
   profile::v2_tests::v2_profile_two_profiles_smoke -- --exact --nocapture)
@@ -72,7 +74,7 @@ The probe links the bundled SQLCipher and OpenSSL archives from that build. The 
 
 ## G5 and G6
 
-G5 needs two independently built production cores from a clean checkout of the same source. The Mac drives the loopback control API on each machine through a private fixture helper. The only traffic over SSH is the control exchange, small fixture commands and evidence collection. The product itself uses its native sync sockets for data. These commands target the Mac and the assigned ROG lane.
+G5 needs two independently built production cores from a clean checkout of the same commit. A manifest-v2 core refuses a manifest-v3 welcome before installing rows. Use matching builds on both physical hosts. The Mac drives the loopback control API on each machine through a private fixture helper. The only traffic over SSH is the control exchange, small fixture commands and evidence collection. The product itself uses its native sync sockets for data. These commands target the Mac and the assigned ROG lane.
 
 ```sh
 handoff=/Users/rohitgoyal/Coding/atlas/handoff

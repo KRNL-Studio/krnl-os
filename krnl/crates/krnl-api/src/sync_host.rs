@@ -128,7 +128,9 @@ impl SyncHost {
             hosted_backup_allowed,
         });
         *slot = Arc::downgrade(&host);
+        drop(slot);
         backup_authority::install(&host);
+        membership_projection::recover_terminal(&host)?;
         Ok(host)
     }
 

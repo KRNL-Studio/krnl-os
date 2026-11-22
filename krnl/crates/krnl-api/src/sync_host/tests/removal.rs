@@ -172,7 +172,7 @@ async fn sync_bulk_removal_replays_its_result_and_projects_credential_teardown_o
                 assert_eq!(mcp["revokedAt"], r.get(Table::SiteConnections, &site)?.unwrap()["revokedAt"]);
                 let run = r.get(Table::Runs, &run)?.unwrap();
                 assert_eq!(run["status"], "failed");
-                assert!(run["tokenHash"].is_null());
+                assert!(run.get("tokenHash").is_none_or(Value::is_null));
                 assert_eq!(run["endedAt"], mcp["revokedAt"]);
                 Ok(())
             })

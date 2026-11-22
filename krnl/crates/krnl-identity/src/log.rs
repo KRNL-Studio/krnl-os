@@ -1364,19 +1364,19 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
     {
         return Err(anyhow!("the first entry is malformed"));
     }
-    let mut state = replay_with_backup(workspace, opened);
+    let (mut state, mut ancestors) = replay_with_backup(workspace, opened);
     if !opened.values().any(is_access_role) {
         return Ok(state);
     }
     // A role from a combined record must never take effect by itself. Membership replay
-    // may provisionally use it to resolve authority at a descendant; remove effects of
-    // refused combined records and replay so those descendants cannot rely on them.
+    // may provisionally use it to resolve authority at a descendant. Recheck those descendants
+    // after masking the refused ancestor before deciding whether they too must be masked.
     let mut filtered = None;
     let mut refused = BTreeMap::new();
     let mut forks = BTreeSet::new();
     loop {
         forks.extend(state.controls.fork.iter().copied());
-        let rejected: Vec<_> = state
+        let rejected: BTreeMap<_, _> = state
             .refused
             .iter()
             .filter(|(hash, _)| !refused.contains_key(hash) && opened.get(hash).is_some_and(is_access_role))
@@ -1388,13 +1388,16 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
             return Ok(state);
         }
         let filtered = filtered.get_or_insert_with(|| opened.clone());
-        for (hash, reason) in rejected {
-            let entry = filtered.get_mut(&hash).expect("rejected combined entry is known");
+        for (hash, reason) in &rejected {
+            if ancestors[hash].iter().any(|parent| rejected.contains_key(parent)) {
+                continue;
+            }
+            let entry = filtered.get_mut(hash).expect("rejected combined entry is known");
             entry.body = Body::Merge;
             entry.control = None;
-            refused.insert(hash, reason);
+            refused.insert(*hash, reason.clone());
         }
-        state = replay_with_backup(workspace, filtered);
+        (state, ancestors) = replay_with_backup(workspace, filtered);
     }
 }
 
@@ -1405,7 +1408,10 @@ fn is_access_role(entry: &Entry) -> bool {
     )
 }
 
-fn replay_with_backup(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) -> State {
+fn replay_with_backup(
+    workspace: &WorkspaceId,
+    opened: &BTreeMap<Hash32, Entry>,
+) -> (State, BTreeMap<Hash32, BTreeSet<Hash32>>) {
     let mut graph = Graph::new(workspace, opened);
     loop {
         graph.activation = graph.verified_activation();
@@ -1413,7 +1419,7 @@ fn replay_with_backup(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>)
         let terminal = state.controls.backup.as_ref().filter(|w| !w.enabled()).map(|w| w.receipt.successor);
         let Some(terminal) = terminal.filter(|hash| Some(*hash) == state.controls.head && graph.after_terminal(hash))
         else {
-            return state;
+            return (state, graph.ancestors);
         };
         // An accepted terminal freezes the old epoch. Its descendants are replayed
         // from this membership, including devices changed by witnessed controls.

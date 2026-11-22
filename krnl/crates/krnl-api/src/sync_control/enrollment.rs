@@ -740,18 +740,20 @@ impl ProfileControl {
         let state = krnl_identity::replay(&workspace, &proposed)?;
         ensure!(state.waiting.is_empty() && state.shared_principal(&device).is_some(), "device was refused");
         let baseline = self.baseline_for(&state, device)?;
-        let sync = self.host()?.enrollment();
-        sync.retain_controls(entries)?;
-        for scope in &baseline.scopes {
-            if state.scope_right(&profile.device.id(), &v2_address(scope), scope.epoch).is_some() {
-                sync.publish_keys(scope)?;
-            }
-        }
+        let host = self.host()?;
+        host.enrollment().retain_controls(entries)?;
+        let readable = baseline
+            .scopes
+            .into_iter()
+            .filter(|scope| state.scope_right(&profile.device.id(), &v2_address(scope), scope.epoch).is_some())
+            .collect::<Vec<_>>();
+        host.publish_admission_keys(&readable)?;
         Ok(state)
     }
 
     fn baseline_for(&self, state: &State, device: DeviceId) -> Result<Baseline> {
         let mut baseline: Baseline = read_meta(&self.app.store, BASELINE)?.context("baseline is not on this device")?;
+        baseline.scopes = crate::sync_host::admission::current_baseline_scopes(state, &baseline.scopes)?;
         // The manifest covers the common rows. Restricted rows and keys are pulled separately
         // under their signed scopes, so an ordinary invitation need not grant those audiences.
         baseline.scopes.retain(|scope| {
