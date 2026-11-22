@@ -389,7 +389,19 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
             .read(|read| read.get(Table::Members, historical_member))?
             .context("restored historical member missing")?;
         assert_eq!(member["name"], "Historical Person");
-        assert_eq!(stage_host.profile().state()?.members.len(), 1);
+        let state = stage_host.profile().state()?;
+        assert_eq!(state.members.len(), 1);
+        let expect = state.controls.bootstrap.and_then(|pin| pin.origin).context("restored archive pin missing")?;
+        let receipt: storage::BlobImportReceipt = stage_app.store.read(|read| {
+            let saved: String = read.conn().query_row(
+                "select receipt from sync_blob_import_receipts_v1 where storage = ?1",
+                [&source.storage],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&saved)?)
+        })?;
+        assert_eq!(receipt.origin.archive_sha256, expect.archive_sha256);
+        assert_eq!(receipt.origin.importer_plan, expect.importer_plan);
     }
     assert_eq!(
         stage_app.store.read(|read| storage::read_sync_blob_part(read, &source.storage, 0, 32))?,

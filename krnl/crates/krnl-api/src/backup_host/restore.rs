@@ -86,7 +86,13 @@ fn publish_attachment(write: &Write<'_>, workspace: &str, member: Option<&str>, 
     let id = body.storage.id();
     let digest = hex::encode(body.sha256);
     let existing = write.get(Table::Storage, id)?;
-    let manifest_id = hex::encode(file.manifest.id()?.0);
+    let manifest = file.manifest.id()?.0;
+    let manifest_id = hex::encode(manifest);
+    let receipt = file
+        .manifest
+        .import_origin()
+        .map(|origin| storage::BlobImportReceipt { claim: body.claim.id().to_owned(), origin: origin.clone() });
+    let remember_import = || storage::remember_blob_import(write, id, workspace, &manifest, receipt.as_ref());
     if let Some(row) = &existing {
         ensure!(
             row.get("workspaceId").is_none_or(|value| value.as_str() == Some(workspace))
@@ -103,7 +109,7 @@ fn publish_attachment(write: &Write<'_>, workspace: &str, member: Option<&str>, 
                 "restored attachment ID is already in use"
             );
             ensure!(storage::describe_sync_blob(write, id)? == (body.size, body.sha256), "restored file is incomplete");
-            return Ok(());
+            return remember_import();
         }
     }
     let key = storage::new_path();
@@ -137,5 +143,5 @@ fn publish_attachment(write: &Write<'_>, workspace: &str, member: Option<&str>, 
          on conflict (id) do update set doc = excluded.doc",
         (id, created, serde_json::to_string(&row)?),
     )?;
-    Ok(())
+    remember_import()
 }
