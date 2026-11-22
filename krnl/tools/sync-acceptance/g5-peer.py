@@ -140,18 +140,23 @@ class Peer:
             "size": size, "sha256": digest,
         }, request_id=True)
         if code != 200:
+            observed = time.time_ns()
+            receipt = {
+                "body": raw.decode("utf-8", errors="replace"), "http": code,
+                "request_id": request_id, "observed_unix_ns": observed, "bytes": size,
+            }
             try:
-                response = json.loads(raw)
-                error = response.get("error", "unclassified")
-            except (ValueError, AttributeError):
-                error = "unparseable response"
-            try:
-                _, state = self.request("POST", "/api/sync", {"action": "status"}, timeout=2)
-                active = json.loads(state).get("status", {}).get("state")
-            except (OSError, http.client.HTTPException, ValueError, FixtureError):
-                active = "unavailable"
-            raise FixtureError(f"attachment start HTTP {code}, error {error!r}, request {request_id or 'unknown'}, "
-                               f"sync state {active!r}")
+                status_http, state = self.request("POST", "/api/sync", {"action": "status"}, timeout=2)
+                status = json.loads(state)
+                status.pop("recoveryWords", None)
+                receipt.update(sync_status_http=status_http, sync_status=status, sync_status_unix_ns=time.time_ns())
+            except (OSError, http.client.HTTPException, ValueError, AttributeError, FixtureError) as error:
+                receipt.update(sync_status_error=type(error).__name__, sync_status_unix_ns=time.time_ns())
+            name = f"attachment-start-{observed}.json"
+            (self.scratch / name).write_text(json.dumps(receipt, indent=2) + "\n")
+            active = (receipt.get("sync_status", {}).get("status") or {}).get("state")
+            raise FixtureError(f"attachment start HTTP {code}, request {request_id or 'unknown'}, "
+                               f"sync state {active!r}, receipt {self.side}-{name}")
         started = json.loads(raw)
         prefix = f"/api/attachments/{started['uploadId']}"
         headers = {"X-Atlas-Upload-Key": started["uploadKey"], "Content-Type": "application/octet-stream"}
@@ -238,7 +243,7 @@ class Peer:
         if command == "clock":
             return time.time_ns()
         if command == "evidence":
-            logs = list(self.scratch.glob("serve-*.stderr.log"))
+            logs = list(self.scratch.glob("serve-*.stderr.log")) + list(self.scratch.glob("attachment-start-*.json"))
             pid_file = self.scratch / "core.pids"
             if pid_file.is_file():
                 logs.append(pid_file)
