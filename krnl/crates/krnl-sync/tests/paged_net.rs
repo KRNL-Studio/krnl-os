@@ -66,10 +66,19 @@ impl V2Host for Host {
     fn commit(&self, peer: DeviceId, target: &Target, item: &PageItem, staging: &SyncDb) -> Result<()> {
         match item {
             PageItem::Chunk(chunk) => {
-                let mut complete = Vec::new();
-                while let Some(part) = staging.v2_staged_chunk(peer, chunk.hash, complete.len())? {
-                    complete.extend_from_slice(&part.bytes);
-                }
+                let complete = if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
+                    ensure!(
+                        staging.v2_staged_chunk(peer, chunk.hash, 0)?.is_none(),
+                        "a complete frame does not need encrypted staging"
+                    );
+                    chunk.bytes.clone()
+                } else {
+                    let mut complete = Vec::new();
+                    while let Some(part) = staging.v2_staged_chunk(peer, chunk.hash, complete.len())? {
+                        complete.extend_from_slice(&part.bytes);
+                    }
+                    complete
+                };
                 ensure!(
                     chunk.total == complete.len() && Hash32::of(&complete) == chunk.hash,
                     "unverified test payload"
@@ -187,6 +196,21 @@ async fn simultaneous_pulls_commit_in_both_directions() {
     assert_eq!(received_b.unwrap().committed, 1);
     assert!(pair.a_store.kv_get(&hex::encode(from_b.0)).unwrap().is_some());
     assert!(pair.b_store.kv_get(&hex::encode(from_a.0)).unwrap().is_some());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_single_frame_replays_after_a_lost_ack_without_encrypted_staging() {
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let hash = keep_control(&pair.a_store, b"one frame");
+    pair.b_host.interrupt_after_commit.store(true, Ordering::SeqCst);
+    assert!(b.pull(a.addr(), control_request()).await.is_err());
+    assert!(pair.b_store.kv_get(&hex::encode(hash.0)).unwrap().is_some());
+    assert!(pair.b_store.v2_staged_chunk(pair.a.device.id(), hash, 0).unwrap().is_none());
+    assert_eq!(b.pull(a.addr(), control_request()).await.unwrap().committed, 1);
+    assert_eq!(b.pull(a.addr(), control_request()).await.unwrap().committed, 0);
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
