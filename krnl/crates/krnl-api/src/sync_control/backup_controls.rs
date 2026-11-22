@@ -8,6 +8,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use krnl_identity::RecoveryWords;
+use krnl_store::sync_authority_store::BackupWorkDecision;
 use krnl_sync::backup::client::{Locator, ServiceError};
 use krnl_sync::backup::format::Reference;
 use krnl_sync::backup::kit::{LocalBackupKeys, RecoveryKit};
@@ -26,6 +27,8 @@ enum Action {
     ShowKit { recovery_words: String },
     AcknowledgeKit,
     Checkpoint,
+    RecoveryWork,
+    RecordRecoveryWork { epoch: u64, index: usize, decision: BackupWorkDecision },
     Disable { recovery_words: String },
     PreviewRestore { kit: String },
     DeclareTotalLoss { kit: String, device_name: String, checkpoint: Reference },
@@ -38,6 +41,7 @@ struct Status {
     configured: bool,
     can_enable: bool,
     can_restore: bool,
+    can_review_work: bool,
     kit_pending: bool,
     restart_required: bool,
     workspace_id: Option<String>,
@@ -76,6 +80,7 @@ impl Control {
             configured,
             can_enable: false,
             can_restore: false,
+            can_review_work: false,
             kit_pending: false,
             restart_required: settings.backup_restoring && self.host.is_none(),
             workspace_id: None,
@@ -102,6 +107,7 @@ impl Control {
             }
             return Ok(status);
         };
+        status.can_review_work = settings.backup_restored && local_owner && witness.recovered;
         status.kit_pending = local_owner && host.enrollment().backup_kit_pending(witness.activation)?;
         status.checkpoint_at = host.enrollment().backup_checkpoint_progress()?.1;
         status.state = match *self.backup.progress.borrow() {
@@ -155,6 +161,11 @@ impl Control {
                 Action::Disable { recovery_words } => {
                     keys::disable(self.host()?, entry, &parse_words(&recovery_words)?).await?;
                     json!({})
+                }
+                Action::RecoveryWork => json!({"recoveryWork": self.recovery_review()?}),
+                Action::RecordRecoveryWork { epoch, index, decision } => {
+                    self.record_recovery_review(epoch, index, decision)?;
+                    json!({"recoveryWork": self.recovery_review()?})
                 }
                 Action::PreviewRestore { kit } => self.restore_backup(kit, None, entry).await?,
                 Action::DeclareTotalLoss { kit, device_name, checkpoint } => {
@@ -257,6 +268,8 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "wrong_words"
     } else if why.contains("empty profile") || why.contains("staging profile") {
         "profile_conflict"
+    } else if why.contains("requires the restored owner") || why.contains("work item is no longer available") {
+        "review_unavailable"
     } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
     } else if why.contains("required backup attachment") {

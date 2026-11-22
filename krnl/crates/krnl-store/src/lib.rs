@@ -758,6 +758,8 @@ const SYNC_MIGRATIONS: &[&schema::Migration] = &[
     &SYNC_PROJECTION_MIGRATION,
     &sync_authority_store::MIGRATION,
     &docs::OUTBOX_PLAN_MIGRATION,
+    &sync_authority_store::BACKUP_RECOVERY,
+    &sync_authority_store::BACKUP_WORK_REVIEW,
 ];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.

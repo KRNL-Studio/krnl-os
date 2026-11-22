@@ -1,5 +1,7 @@
 //! Adopt recovery evidence in the native ledger while the restored app is closed.
 
+pub(super) mod review;
+
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
@@ -11,7 +13,7 @@ use crate::{Read, Write};
 
 use super::{AuthorityPin, AuthorityTransfer, Refusal};
 
-const RECOVERY: Migration = Migration {
+pub(in crate::sync_authority_store) const RECOVERY: Migration = Migration {
     name: "sync/006-recovered-authority-v2",
     sql: "create table sync_authority_recovery_v2 (
         workspace blob not null check (length(workspace) = 32),

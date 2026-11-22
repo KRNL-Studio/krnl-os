@@ -9,6 +9,9 @@ use crate::schema::Migration;
 use crate::{Read, Write};
 
 mod backup;
+pub(crate) const BACKUP_RECOVERY: Migration = backup::RECOVERY;
+pub(crate) const BACKUP_WORK_REVIEW: Migration = backup::review::REVIEW;
+pub use backup::review::{BackupWorkDecision, BackupWorkItem};
 
 pub(crate) const MIGRATION: Migration = Migration {
     name: "sync/004-authority-ledger-v2",
