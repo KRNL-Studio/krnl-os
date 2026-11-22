@@ -15,7 +15,7 @@ use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sync_authority_store::{Action, AuthorityPin};
 use krnl_store::{Doc, Read, Scopes, Store, Write};
 use krnl_sync::net::framing::V2Admission;
-use krnl_sync::net::{Net, V2Node};
+use krnl_sync::net::{framing::CommandDialler, Net, V2Node};
 use krnl_sync::profile::welcome_v2::Onboarding;
 use krnl_sync::profile::{now_ms, Profile, ProfilePolicy, PullProgress, V2Profile};
 use krnl_sync::scope::v2_address;
@@ -91,6 +91,7 @@ pub struct SyncHost {
     sync: Arc<V2Profile>,
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
+    command_dialler: Mutex<Option<CommandDialler>>,
     membership: Mutex<()>,
     sealing: Mutex<()>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
@@ -116,6 +117,7 @@ impl SyncHost {
             sync,
             policy,
             node: Default::default(),
+            command_dialler: Default::default(),
             membership: Default::default(),
             sealing: Default::default(),
             command_peers: Default::default(),
@@ -160,6 +162,7 @@ impl SyncHost {
         .await??;
         let started = self.sync.start(net, admission).await?;
         let address = started.addr();
+        *self.command_dialler.lock().unwrap() = Some(started.command_dialler());
         *node = Some(started);
         Ok(address)
     }
@@ -167,6 +170,7 @@ impl SyncHost {
     /// Complete shutdown of the hosted transport. The profile remains available for local recovery.
     pub async fn stop(&self) -> Result<()> {
         let mut node = self.node.lock().await;
+        *self.command_dialler.lock().unwrap() = None;
         if let Some(node) = node.take() {
             node.shutdown().await?;
         }

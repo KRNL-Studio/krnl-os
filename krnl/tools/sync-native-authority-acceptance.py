@@ -113,17 +113,19 @@ def transfer_runner_authority(run):
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
 
         def runner(action, args):
+            retry = run.args.retry_authority and action in ("runner_poll", "run_claim")
+
             def send(left):
                 code, body = runner_call(b, left, key, agent, action, args)
                 error = body.get("error", {})
-                if action in ("runner_poll", "run_claim") and error.get("code") == "unavailable" and (
+                if retry and error.get("code") == "unavailable" and (
                     error.get("message") == "The shared workspace authority is unavailable"
                 ):
                     return None
                 require(code == 200, f"{action} returned HTTP {code} ({error.get('code')}): {error.get('message', '')}")
                 return body["result"]
 
-            if action in ("runner_poll", "run_claim"):
+            if retry:
                 # Check-in is idempotent and a claim reuses its nonce. Preserve the first redeem result.
                 return eventually(f"{action} to reach the signed authority", send, harness.timeout)
             return send(harness.timeout)
@@ -159,12 +161,15 @@ def transfer_runner_authority(run):
             try:
                 b.rpc("mutation", "runs:release", {"runId": first}, op_id=release_op, timeout=left)
             except H1["RpcError"] as error:
-                if error.data.get("code") == "unavailable":
+                if run.args.retry_authority and error.data.get("code") == "unavailable":
                     return False
                 raise
             return True
 
-        eventually("release to reach the signed authority", release, harness.timeout)
+        if run.args.retry_authority:
+            eventually("release to reach the signed authority", release, harness.timeout)
+        else:
+            release(harness.timeout)
         api_barrier(harness, project, "released runner")
         ticket = control(a, "handoff_authority", **route)["transfer"]
         require(control(a, "handoff_authority", **route)["transfer"] == ticket,
@@ -221,6 +226,8 @@ def main():
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=90)
     parser.add_argument("--case", choices=("native-release", "native-claim", "runner-authority-handoff"))
+    parser.add_argument("--retry-authority", action="store_true",
+                        help="retry unavailable check-in, claim and release calls in the runner handoff fixture")
     args = parser.parse_args()
     args.core = args.core.resolve(strict=True)
     args.scratch.mkdir(parents=True, exist_ok=True)
