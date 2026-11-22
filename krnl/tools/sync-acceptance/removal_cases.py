@@ -187,6 +187,9 @@ def long_cut(run, *, checkpoints=False):
         rights = next(row["perms"] for row in member["grants"] if row["projectId"] == project)
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
+        eventually("author to receive the reader's signed admission", lambda left: any(
+            device["name"] == c.name for device in control(b, "devices", timeout=left)["devices"]
+        ), harness.timeout)
         connect(b, c, harness.timeout)
         connect(c, b, harness.timeout)
         anchor = issue(a, project, "Long cut receives an initial project write")
