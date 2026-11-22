@@ -162,7 +162,8 @@ impl SyncHost {
             };
             let target =
                 AdmissionTarget { request, user_row, historical: historical_member.is_some() || rejoining.is_some() };
-            let (receipt, change) = self.draft_admission(state, entries, join, baseline_scopes, target, welcome)?;
+            let scopes = current_baseline_scopes(state, baseline_scopes)?;
+            let (receipt, change) = self.draft_admission(state, entries, join, &scopes, target, welcome)?;
             app.store.write(|w| {
                 receipt.save(w, &key)?;
                 w.conn().execute(
@@ -184,7 +185,7 @@ impl SyncHost {
                 AdmissionError::Revoked
             );
             ensure!(
-                baseline_scopes
+                current_baseline_scopes(state, baseline_scopes)?
                     .iter()
                     .all(|scope| { state.scope_right(&recipient, &v2_address(scope), scope.epoch).is_some() }),
                 AdmissionError::Scope
@@ -203,13 +204,21 @@ impl SyncHost {
         self.policy.publish(writes)?;
         checkpoint(Stage::UserCommitted)?;
         if let Some(pending) = receipt.pending.take() {
-            for scope in &pending.scopes {
-                self.sync.publish_keys(scope)?;
-            }
+            self.publish_admission_keys(&pending.scopes)?;
             checkpoint(Stage::KeysPublished)?;
             app.store.write(|w| receipt.save(w, &key))?;
         }
         Ok(receipt.welcome)
+    }
+
+    /// An admitted reader may need the original snapshot as well as the current epoch.
+    pub(crate) fn publish_admission_keys(&self, scopes: &[Scope]) -> Result<()> {
+        for scope in scopes {
+            for epoch in 1..=scope.epoch {
+                self.sync.publish_keys(&Scope { epoch, ..scope.clone() })?;
+            }
+        }
+        Ok(())
     }
 
     fn draft_admission(
@@ -315,6 +324,18 @@ pub(crate) enum Stage {
     ControlsRetained,
     UserCommitted,
     KeysPublished,
+}
+
+/// The immutable baseline records scope addresses at creation. A later admission
+/// uses the current policy for those addresses after any signed rotation.
+pub(crate) fn current_baseline_scopes(state: &State, scopes: &[Scope]) -> Result<Vec<Scope>> {
+    scopes
+        .iter()
+        .map(|scope| {
+            let policy = state.controls.policies.get(&v2_address(scope)).ok_or(AdmissionError::Scope)?;
+            Ok(Scope { epoch: policy.epoch, ..scope.clone() })
+        })
+        .collect()
 }
 
 fn can_invite(state: &State, local: DeviceId) -> Result<()> {

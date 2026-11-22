@@ -1199,21 +1199,21 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
     let replay = |opened: &BTreeMap<Hash32, Entry>| {
         let mut graph = Graph::new(workspace, opened);
         let (last, voided) = settle_membership(&mut graph);
-        last.into_state(&graph, voided)
+        (last.into_state(&graph, voided), graph.ancestors)
     };
-    let mut state = replay(opened);
+    let (mut state, mut ancestors) = replay(opened);
     if !opened.values().any(is_access_role) {
         return Ok(state);
     }
     // A role from a combined record must never take effect by itself. Membership replay
-    // may provisionally use it to resolve authority at a descendant; remove effects of
-    // refused combined records and replay so those descendants cannot rely on them.
+    // may provisionally use it to resolve authority at a descendant. Recheck those descendants
+    // after masking the refused ancestor before deciding whether they too must be masked.
     let mut filtered = None;
     let mut refused = BTreeMap::new();
     let mut forks = BTreeSet::new();
     loop {
         forks.extend(state.controls.fork.iter().copied());
-        let rejected: Vec<_> = state
+        let rejected: BTreeMap<_, _> = state
             .refused
             .iter()
             .filter(|(hash, _)| !refused.contains_key(hash) && opened.get(hash).is_some_and(is_access_role))
@@ -1225,13 +1225,16 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
             return Ok(state);
         }
         let filtered = filtered.get_or_insert_with(|| opened.clone());
-        for (hash, reason) in rejected {
-            let entry = filtered.get_mut(&hash).expect("rejected combined entry is known");
+        for (hash, reason) in &rejected {
+            if ancestors[hash].iter().any(|parent| rejected.contains_key(parent)) {
+                continue;
+            }
+            let entry = filtered.get_mut(hash).expect("rejected combined entry is known");
             entry.body = Body::Merge;
             entry.control = None;
-            refused.insert(hash, reason);
+            refused.insert(*hash, reason.clone());
         }
-        state = replay(filtered);
+        (state, ancestors) = replay(filtered);
     }
 }
 

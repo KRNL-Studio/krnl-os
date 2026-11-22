@@ -267,7 +267,7 @@ fn signed_role_lowering_recovers_one_combined_change_and_refuses_a_second_writer
             if stage == Stage::Prepared {
                 *prepared.borrow_mut() = f.a.db().pending_v2_removal()?.map(|intent| intent.entries);
             }
-            ensure!(stage != interrupted, "interrupted access change");
+            anyhow::ensure!(stage != interrupted, "interrupted access change");
             Ok(())
         });
         assert!(stopped.unwrap_err().to_string().contains("interrupted access change"));
