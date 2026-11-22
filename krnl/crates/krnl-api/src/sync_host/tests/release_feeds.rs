@@ -77,6 +77,7 @@ async fn replica_release_links_use_the_authority_lease_and_keep_credentials_loca
 async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue() {
     use crate::functions::github::tests::{pr, MERGED};
     use crate::functions::github_http::tests::{delivery, webhook, SECRET};
+    use crate::functions::Job;
 
     let f = Enrolled::new().await;
     f.ah.stop().await.unwrap();
@@ -155,6 +156,67 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
     pull(&f.bh, &address).await;
     let list = call(&f.b, "query", "releaseFeeds:list", json!({"projectId":f.project,"productId":"second"})).await;
     assert_eq!(list["value"]["authorityDevice"], "A");
+    assert_eq!(f.b.store.read(|r| r.count(Table::ReleaseFeedQueue, &[])).unwrap(), 0);
+
+    let feed =
+        f.a.store
+            .read(|r| {
+                Ok(crate::access::unique(
+                    r,
+                    Table::ReleaseFeeds,
+                    &[("githubRepoId", json!(repo)), ("productId", json!("second"))],
+                )?
+                .unwrap())
+            })
+            .unwrap();
+    let feed_id = feed["_id"].as_str().unwrap();
+    let queued = || {
+        f.a.store
+            .read(|r| {
+                let rows =
+                    r.scan(Table::ReleaseFeedQueue, &[("feedId", json!(feed_id))], krnl_store::Order::Asc, None)?;
+                Ok(crate::access::take(rows, 10, |_| true))
+            })
+            .unwrap()
+    };
+    let before = queued();
+    assert_eq!(before.len(), 1);
+    let mode = |mode, op| {
+        json!({"calls":[{
+            "kind":"mutation","path":"releaseFeeds:set","opId":op,
+            "args":{"projectId":f.project,"githubRepoId":repo,"productId":"second","mode":mode}
+        }]})
+    };
+    let off = mode("off", "release-feed-pause-b");
+    let result = dispatch_rpc(f.b.clone(), f.b.identity.clone(), off).await;
+    assert_eq!(result["results"][0]["status"], "success", "{result}");
+    seal(&f.ah);
+    pull(&f.bh, &address).await;
+    let paused = call(&f.b, "query", "releaseFeeds:list", json!({"projectId":f.project,"productId":"second"})).await;
+    assert_eq!(paused["value"]["repos"][0]["mode"], "off");
+    assert_eq!(paused["value"]["repos"][0]["waiting"], 0);
+    assert_eq!(queued(), before, "turning off delivery must keep its queued row");
+    let feed_is_reenabled = mode("pulls", "release-feed-reenable-b");
+    let Job::Action(forward) = crate::functions::job("releaseFeeds:forward").unwrap() else {
+        panic!("release delivery is an action");
+    };
+    let app = f.a.clone();
+    let queue_id = before[0]["_id"].clone();
+    tokio::task::spawn_blocking(move || {
+        forward(&crate::rpc::ActionCtx::new(&app, None), json!({"queueId":queue_id})).unwrap();
+    })
+    .await
+    .unwrap();
+    let result = dispatch_rpc(f.b.clone(), f.b.identity.clone(), feed_is_reenabled.clone()).await;
+    assert_eq!(result["results"][0]["status"], "success", "{result}");
+    assert_eq!(dispatch_rpc(f.b.clone(), f.b.identity.clone(), feed_is_reenabled).await, result);
+    assert_eq!(queued(), before, "recreating the same feed must preserve its queued change and IDs");
+    let restored = f.a.store.read(|r| r.get(Table::ReleaseFeeds, feed_id)).unwrap().unwrap();
+    assert_eq!(restored["mode"], "pulls");
+    assert_eq!(restored["githubRepoId"], repo);
+    assert_eq!(restored["productId"], "second");
+    seal(&f.ah);
+    pull(&f.bh, &address).await;
     assert_eq!(f.b.store.read(|r| r.count(Table::ReleaseFeedQueue, &[])).unwrap(), 0);
     f.stop().await;
 }

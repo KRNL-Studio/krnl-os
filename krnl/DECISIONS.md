@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026: turning off a shared release feed holds its queue
+
+An authority stores `off` on the existing shared feed. It stops admitting
+and sending changes for that feed while retaining its ID and device-local
+queue. Turning it on again reuses the row and schedules its waiting changes.
+An explicit product unlink and the standalone Off action remove the feed
+and its queued changes, as before.
+
 ## 23 Nov 2026: the enrolled runner follows the signed device authority
 
 An enrolled replica validates its locally issued runner credential and presents
