@@ -4,9 +4,10 @@ import json
 import runpy
 import subprocess
 
-from faults import REMOVAL_ORDERS, restart_after_checkpoint
+from faults import restart_after_checkpoint
 from hosted import MODE, competing_branch, control_and_key_restarts
 from profile_state import caught_up, sync_key
+from removal_cases import cut_before_data, data_before_cut, long_cut
 from support import (
     Blocked, H1, TOOLS, active_user, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue,
     issue_row, opted_in, paired, provision, provision_seam, require, status, user_is, wait_issue,
@@ -110,37 +111,33 @@ def permissions_and_removal(run):
                 require(probe.admitted_message(b, message, harness.timeout) > 0,
                         "B read the message without materialized signed batch provenance")
 
-            try:
-                a.rpc("mutation", "members:setAccess", {
-                    "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
-                })
-            except H1["RpcError"] as error:
-                require(error.data.get("code") == "unavailable" and "signed stream cut" in error.data.get("message", ""),
-                        "the unsupported reduction did not return the signed-cut requirement")
-            else:
-                raise AssertionError("production accepted a permission reduction without a signed-cut fixture")
-            require(membership(a) == initial, "a refused reduction changed the source's projected grants")
             reply = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat write"})
             eventually("invited member's Chat write on A",
                        lambda left: reply in json.dumps(messages(a, left)), harness.timeout)
+            a.rpc("mutation", "members:setAccess", {
+                "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
+            }, op_id="h4-signed-chat-reduction")
+            grant = next(row["perms"] for row in membership(a)["grants"] if row["projectId"] == project)
+            require(grant["chat"] == "view", "A did not project the signed edit-to-view reduction")
+            newest = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Chat after the signed cut"})
+            eventually("view-only B to receive the rotated Chat epoch",
+                       lambda left: newest in json.dumps(messages(b, left)), harness.timeout)
+            require(reply in json.dumps(messages(b)), "the accepted pre-cut Chat write was withdrawn")
+            try:
+                b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Refused Chat write after reduction"})
+            except H1["RpcError"] as error:
+                require(error.data.get("code") in ("forbidden", "not_found"),
+                        f"view-only Chat write did not receive an access refusal: {error.data}")
+            else:
+                require(False, "the retired Chat editor wrote after its signed cut")
             a.rpc("mutation", "members:setRole", {"memberId": member_id, "role": "admin"})
             eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
                        harness.timeout)
             require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
-            try:
-                a.rpc("mutation", "members:remove", {"memberId": member_id})
-            except H1["RpcError"] as error:
-                require(error.data.get("code") == "unavailable"
-                        and error.data.get("message") == "Changing shared access requires a signed control",
-                        f"remote removal did not return the signed-control refusal: {error.data}")
-            else:
-                require(False, "production removed the app member without issuing signed stream cuts")
-            require(membership(a)["member"] == membership(b)["member"] and membership(b)["member"]["role"] == "admin",
-                    "refused removal changed the replicated member")
-            return "invited member read and wrote Chat; promotion replicated; cutless reduction and removal were refused"
+            return "invited Chat editor kept accepted history and read the new epoch as a viewer, then received the signed role"
 
-    run.check("invited member Chat grant, refused reduction and signed promotion", invited_member,
-              source="krnl-api/src/sync_host.rs:draft_grant")
+    run.check("invited member Chat grant, signed reduction and promotion", invited_member,
+              source="krnl-api/src/sync_host/scope_reduction.rs")
 
     def permissions():
         with run.seam() as harness:
@@ -224,10 +221,12 @@ def permissions_and_removal(run):
     if not run.args.profile_probe:
         run.record("decrypted admission by feature grant", "blocked",
                    "H3 has no admitted-operation diagnostics; run with --profile-probe")
-    run.record("folder audience and read/write reductions", "blocked",
-               "m-h2: changing a signed scope's permissions does not issue a reduction with exact stream cuts")
-    for order in REMOVAL_ORDERS:
-        run.record(order, "blocked", "m-remove: native member removal does not yet issue signed stream cuts")
+    run.record("restricted folder audience reduction", "blocked",
+               "m-h2: narrowing a restricted folder audience does not yet cut its streams or rotate its keys")
+    run.check("data-before-cut", lambda: data_before_cut(run), source="krnl-api/src/sync_host/removal.rs")
+    run.check("cut-before-data", lambda: cut_before_data(run), source="krnl-sync/src/net/removed.rs")
+    run.check("paired device revocation", lambda: data_before_cut(run, device_only=True),
+              source="krnl-api/src/sync_control/removal.rs")
     run.check("withheld signed control ancestor", lambda: control_and_key_restarts(run, withhold=True), mode=MODE,
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("competing signed batch branch", lambda: competing_branch(run), mode=MODE,
@@ -322,7 +321,7 @@ def bounded_catch_up(run):
     run.check("restart after each retained control and recipient wrap", lambda: control_and_key_restarts(run), mode=MODE,
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
-    run.record("long cut proof", "blocked", "m-h2: no hosted access reduction with a signed stream cut and key rotation")
+    run.check("long signed cut proof", lambda: long_cut(run), source="krnl-sync/src/profile/v2/removal/reduction.rs")
     run.record("memory, concurrent rounds and encrypted staging caps", "blocked",
                "m-syncs3: transport does not expose active-round and encrypted staging telemetry for this workload")
 

@@ -28,6 +28,8 @@ use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
 pub(crate) mod membership_projection;
+mod removal;
+mod scope_reduction;
 
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
@@ -227,25 +229,28 @@ impl SyncHost {
                 return Ok(Value::Null);
             }
         }
-        let change = self
-            .sync
-            .with_active_policy(|state| {
-                let local = self.profile.device.id();
-                let (pin, workspace) = authority(state)?;
-                let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
-                ensure!(
-                    pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
-                    authority_unavailable()
-                );
-                let ctx = Ctx::new(&app, identity);
-                match path {
-                    ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
-                    ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
-                    folder_access::PATH => self.draft_folder_access(state, &ctx, workspace, actor_row, args),
-                    _ => unreachable!("registered member change"),
-                }
-            })
-            .map_err(crate::rpc::app_error)?;
+        let ctx = Ctx::new(&app, identity);
+        let change = if path == ACCESS_PATH && self.reduce_project_grant(&ctx, args.clone())? {
+            MemberChange::default()
+        } else {
+            self.sync
+                .with_active_policy(|state| {
+                    let local = self.profile.device.id();
+                    let (pin, workspace) = authority(state)?;
+                    let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
+                    ensure!(
+                        pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
+                        authority_unavailable()
+                    );
+                    match path {
+                        ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
+                        ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
+                        folder_access::PATH => self.draft_folder_access(state, &ctx, workspace, actor_row, args),
+                        _ => unreachable!("registered member change"),
+                    }
+                })
+                .map_err(crate::rpc::app_error)?
+        };
         app.store.write(|w| {
             if let Some(op) = op {
                 if member_receipt(w, owner, op, path)? {
@@ -569,6 +574,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                     ROLE_PATH
                         | ACCESS_PATH
                         | folder_access::PATH
+                        | removal::PATH
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
@@ -668,12 +674,19 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
             continue;
         }
-        results[index] =
-            match tokio::task::spawn_blocking(move || host.change_member(&caller, &path, args, op.as_deref())).await {
-                Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
-                Ok(Err(error)) => error.to_result(),
-                Err(error) => AppError::Internal(error.into()).to_result(),
-            };
+        results[index] = match tokio::task::spawn_blocking(move || {
+            if path == removal::PATH {
+                host.remove_shared_member(&caller, args, op.as_deref())
+            } else {
+                host.change_member(&caller, &path, args, op.as_deref())
+            }
+        })
+        .await
+        {
+            Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
+            Ok(Err(error)) => error.to_result(),
+            Err(error) => AppError::Internal(error.into()).to_result(),
+        };
     }
     json!({"results": results, "receipts": true})
 }
@@ -777,6 +790,8 @@ fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> 
             }
             if role.is_some() {
                 project_grants(w, state, workspace, id, *user)?;
+            } else {
+                crate::access::clear_grants(w, id)?;
             }
         }
         Ok(())

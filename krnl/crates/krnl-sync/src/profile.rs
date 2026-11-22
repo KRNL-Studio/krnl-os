@@ -39,7 +39,7 @@ use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
 pub mod welcome_v2;
-pub use v2::{ProfilePolicy, PullProgress, V2Profile};
+pub use v2::{ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
     pub store: Store,
@@ -1048,6 +1048,9 @@ mod v2 {
     mod backup_replay;
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
+    pub(super) mod removal;
+
+    pub use removal::RemovalTarget;
 
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -1192,6 +1195,7 @@ mod v2 {
                 }
                 let profile = weak.upgrade().context("v2 profile was closed")?;
                 let db = &profile.db;
+                ensure!(!db.has_pending_v2_removal()?, "signed removal is awaiting publication");
                 let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
                     (postcard::from_bytes(&bytes)?, Vec::new())
                 } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
@@ -1245,6 +1249,7 @@ mod v2 {
         }
 
         pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
+            self.resume_removal()?;
             let log = self.profile.opened()?;
             Ok((replay_opened(&self.workspace()?, &log)?, log))
         }
@@ -1648,6 +1653,7 @@ mod v2 {
         /// receive. Pause shared app publication if the new graph requires upgrade or cut proofs.
         pub fn retain_controls(&self, entries: &[SignedEntry]) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.resume_removal()?;
             let workspace = self.workspace()?;
             for signed in entries {
                 self.keep_control(workspace, signed)?;
@@ -3410,6 +3416,10 @@ mod v2 {
             Ok(device.card.device)
         }
 
+        fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+            self.removal_for_endpoint(endpoint)
+        }
+
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             self.check_route(&self.graph()?.0, peer, direction, target)
@@ -3517,6 +3527,10 @@ mod v2 {
 
 #[cfg(test)]
 mod v2_tests {
+    mod removal_tests {
+        include!("profile/v2/removal/tests.rs");
+    }
+
     use std::future::Future;
     use std::path::PathBuf;
     use std::pin::Pin;
