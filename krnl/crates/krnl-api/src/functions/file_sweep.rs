@@ -9,11 +9,7 @@ use krnl_store::{kept_field, rusqlite::params, Read};
 use serde_json::{json, Value};
 
 use super::files_access::MEDIA_TABLES;
-#[cfg(feature = "test-identities")]
-use super::h4_clock::now_ms;
-#[cfg(not(feature = "test-identities"))]
-use super::now_ms;
-use super::{Job, Jobs};
+use super::{now_ms, Job, Jobs};
 use crate::rpc::ActionCtx;
 use crate::storage::{self, ORPHAN_AFTER_MS};
 
