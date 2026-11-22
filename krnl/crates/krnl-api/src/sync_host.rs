@@ -1124,6 +1124,7 @@ mod github_import;
 mod github_link;
 mod github_webhook;
 pub(crate) use github_webhook::ingest_verified_github;
+mod knowledge_import;
 mod knowledge_moves;
 mod policy_commands;
 mod release_feeds;

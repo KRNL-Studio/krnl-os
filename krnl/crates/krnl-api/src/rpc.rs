@@ -77,16 +77,22 @@ pub struct ActionCtx<'a> {
     pub app: &'a App,
     identity: Option<&'a Identity>,
     signed_release: Option<&'a crate::sync_host::SignedReleaseAction<'a>>,
+    transaction: Option<&'a Write<'a>>,
     writes: RefCell<Scopes>,
 }
 
 impl<'a> ActionCtx<'a> {
     pub(crate) fn new(app: &'a App, identity: Option<&'a Identity>) -> ActionCtx<'a> {
-        ActionCtx { app, identity, signed_release: None, writes: RefCell::default() }
+        ActionCtx { app, identity, signed_release: None, transaction: None, writes: RefCell::default() }
     }
 
     pub(crate) fn new_signed_release(app: &'a App, signed: &'a crate::sync_host::SignedReleaseAction<'a>) -> Self {
         ActionCtx { signed_release: Some(signed), ..Self::new(app, None) }
+    }
+
+    /// An authority effect owns the transaction, its receipt and after-commit invalidations.
+    pub(crate) fn in_transaction(app: &'a App, identity: &'a Identity, transaction: &'a Write<'a>) -> Self {
+        Self { transaction: Some(transaction), ..Self::new(app, Some(identity)) }
     }
 
     /// `ctx.runQuery` as the caller. An action with no caller has no one to run it as.
@@ -101,6 +107,9 @@ impl<'a> ActionCtx<'a> {
             });
         }
         let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
+        if let Some(transaction) = self.transaction {
+            return f(&ctx, transaction);
+        }
         self.app.store.read(|r| Ok(f(&ctx, r)))?
     }
 
@@ -122,6 +131,9 @@ impl<'a> ActionCtx<'a> {
     /// `ctx.runMutation` of an internal mutation, which runs as no one. Open windows hear of what
     /// it wrote as soon as it commits, as with any mutation, whatever the action does next.
     pub fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> AppResult<T> {
+        if let Some(transaction) = self.transaction {
+            return transaction.sync_atomic(|| Ok(f(transaction)?)).map_err(app_error);
+        }
         let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
         crate::scheduler::announce(self.app, &writes);
         self.writes.borrow_mut().merge(writes);

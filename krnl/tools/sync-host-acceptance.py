@@ -206,11 +206,11 @@ def replica_source_import(harness, workspace, project):
     page = first["docId"]
     assert a.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
     assert b.rpc("query", "docs:get", {"docId": page}) is None
-    assert b.rpc("action", "knowledge:importDocument", args, op_id=op)["docId"] == page
+    assert b.rpc("action", "knowledge:importDocument", args, op_id=op) == first
     assert a.rpc("action", "knowledge:importDocument", args)["docId"] == page
     harness.flush()
     assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
-    print("PASS: a signed replica import and its retry used the same authority source page")
+    print("PASS: a signed replica import replayed its complete authority receipt")
 
 
 def replica_queue_race_and_partition(harness, workspace, project, a_user, b_user):
