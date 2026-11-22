@@ -40,7 +40,7 @@ pub(super) fn check(w: &Read<'_>, spec: &SyncBlobSpec) -> Result<()> {
 }
 
 pub(super) fn keep(w: &Write<'_>, spec: &SyncBlobSpec) -> Result<()> {
-    let Some(receipt) = &spec.import else { return Ok(()) };
+    let Some(receipt) = &spec.import else { return check(w, spec) };
     ensure!(
         [Table::DocMedia, Table::IssueMedia, Table::BoardMedia].iter().any(|table| is_id_of(&receipt.claim, *table)),
         "invalid imported attachment claim"
@@ -52,8 +52,8 @@ pub(super) fn keep(w: &Write<'_>, spec: &SyncBlobSpec) -> Result<()> {
          ) without rowid",
     )?;
     w.conn().execute(
-        "insert into sync_blob_import_receipts_v1 values (?1, ?2, ?3, ?4)",
+        "insert into sync_blob_import_receipts_v1 values (?1, ?2, ?3, ?4) on conflict(storage) do nothing",
         (&spec.storage_id, &spec.workspace_id, spec.manifest.as_slice(), serde_json::to_string(receipt)?),
     )?;
-    Ok(())
+    check(w, spec)
 }
