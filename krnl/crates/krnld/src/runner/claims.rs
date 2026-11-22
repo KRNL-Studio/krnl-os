@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::api::Fence;
 use super::{random_uuid, write_private, Claim, Runner};
 
 const CLAIM_TRIES: u32 = 4;
@@ -90,7 +91,12 @@ impl Runner {
             levels: bool,
             nonce: &'a str,
             authorize: bool,
+            #[serde(rename = "authorityEpoch", skip_serializing_if = "Option::is_none")]
+            authority_epoch: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            generation: Option<u64>,
         }
+        let version = self.hub.claim_version(id);
         let nonce = random_uuid();
         self.remember_claim(id, &nonce)?;
         let args = Args {
@@ -101,6 +107,8 @@ impl Runner {
             levels: true,
             nonce: &nonce,
             authorize: true,
+            authority_epoch: version.map(|v| v.authority_epoch),
+            generation: version.map(|v| v.generation),
         };
         let mut tries = 1;
         let answer = loop {
@@ -116,7 +124,19 @@ impl Runner {
         };
         // TS: `finally { forgetClaim() }`, whose own failure is the one thrown.
         forget_claim(&self.claims_path)?;
-        let mut claim: Claim = serde_json::from_value(answer?)?;
+        let answer = match answer {
+            Err(e) if version.is_some() && e.status == Some(409) => return Ok(Claim::default()),
+            other => other?,
+        };
+        let mut claim: Claim = serde_json::from_value(answer.clone())?;
+        if let Some(version) = version.filter(|_| claim.won) {
+            let fence: Fence = serde_json::from_value(answer["fence"].clone())?;
+            anyhow::ensure!(
+                fence.epoch == version.authority_epoch && fence.generation.checked_sub(1) == Some(version.generation),
+                "shared claim returned an unexpected fence"
+            );
+            self.hub.keep_fence(nonce.clone(), fence);
+        }
         claim.nonce = Some(nonce);
         Ok(claim)
     }

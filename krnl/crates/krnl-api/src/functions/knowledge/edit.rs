@@ -4,17 +4,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use krnl_core::access::{check, Viewer};
+use krnl_core::id::is_id_of;
+use krnl_core::managed_refs::{parse_url, ManagedUrl};
 use krnl_core::sync_types::{
     Change, Feature as SyncFeature, Field, Place as SyncPlace, RowOrigin, Scope, TransactionId, TypedRowId,
 };
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::knowledge::{review_date, tags, MAX_DOCUMENT_DEPTH};
 use krnl_docs::revisions::RevisionKind;
+use krnl_store::sync_authority_store::Action;
 use krnl_store::sync_rebuild::SyncRowStateV2;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::super::agents::{authority_command, authority_digest, authority_unavailable, local_authority};
 use super::super::args::{args, id_arg, nullable, optional, required};
 use super::super::doc_content::{self, active_sync_manifest, shared_workspace};
 use super::super::doc_move_in::doc_projection;
@@ -879,6 +883,15 @@ fn has_managed_reference(text: &str) -> bool {
         .any(|prefix| decoded.contains(prefix))
 }
 
+fn managed_source_url(value: &str) -> bool {
+    match parse_url(value.trim()) {
+        Ok(Some(ManagedUrl::Document { id, atlas, .. })) => atlas || is_id_of(&id, Table::Docs),
+        Ok(Some(ManagedUrl::Attachment { id })) => is_id_of(&id, Table::Storage),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 fn copy_across_scopes(
     ctx: &Ctx,
     w: &Write,
@@ -887,38 +900,47 @@ fn copy_across_scopes(
     destination: &Place,
     parent_id: Option<&str>,
 ) -> AppResult<Value> {
+    let pages = subtree.iter().map(|id| editable(ctx, w, me, id)).collect::<AppResult<Vec<_>>>()?;
     let mut copies = BTreeMap::<String, String>::new();
-    Ok(w.sync_atomic(|| {
-        for original in subtree {
-            let row = editable(ctx, w, me, original)?;
-            let claims = Index::get(Table::DocMedia, "by_docId")?.eq("docId", original.as_str());
+    let mut copy = || {
+        for row in &pages {
+            let original = str_of(row, "_id");
+            if truthy(row.get("databaseRowId")) || truthy(row.get("databaseTemplateId")) {
+                return Err(bad("A database page stays in its database"));
+            }
+            if row.keys().any(|key| key.starts_with(METADATA_INTENT)) {
+                let metadata = MetadataHistory::read(w, row)?.replay()?;
+                if !metadata.conflicts.is_empty() || !metadata.waiting.is_empty() {
+                    return Err(AppError::app("conflict", "Resolve pending metadata changes before moving this page"));
+                }
+            }
+            let claims = Index::get(Table::DocMedia, "by_docId")?.eq("docId", original);
             if !take_rows(w.walk(&claims, Order::Asc, None)?, 1).is_empty() {
                 return Err(AppError::app(
                     "conflict",
                     "Remove attachments before moving this page to another audience",
-                )
-                .into());
+                ));
             }
             let live = doc_content::live_content(w, original)?;
             let content = live.as_ref().map(|live| live.doc.to_json());
-            let markdown = str_of(&row, "markdown");
+            let markdown = str_of(row, "markdown");
             if content.as_ref().is_some_and(|value| has_managed_reference(&value.to_string()))
                 || has_managed_reference(markdown)
+                || managed_source_url(str_of(row, "sourceUrl"))
                 || row.get("blocks").is_some_and(|value| has_managed_reference(&value.to_string()))
             {
                 return Err(AppError::app(
                     "conflict",
                     "Remove managed links before moving this page to another audience",
-                )
-                .into());
+                ));
             }
             if live.is_none() && (!markdown.is_empty() || row.get("blocks").is_some()) {
-                return Err(AppError::app("unavailable", "Document content is still being initialized").into());
+                return Err(AppError::app("unavailable", "Document content is still being initialized"));
             }
             let new_parent = if copies.is_empty() {
                 parent_id.map(str::to_owned)
             } else {
-                let old_parent = str_of(&row, "parentId");
+                let old_parent = str_of(row, "parentId");
                 Some(copies.get(old_parent).ok_or_else(|| bad("Invalid document hierarchy"))?.clone())
             };
             let id = create_doc(
@@ -936,23 +958,65 @@ fn copy_across_scopes(
                 live.is_none(),
             )?;
             if let Some(live) = live {
-                doc_content::write_content(w, &id, str_of(&row, "workspaceId"), None, &live.doc, 1)?;
+                doc_content::write_content(w, &id, str_of(row, "workspaceId"), None, &live.doc, 1)?;
                 doc_projection::project(w, &id, &live.doc)?;
             }
-            copies.insert(original.clone(), id);
+            let mut metadata = Doc::new();
+            for name in ["docType", "tags", "reviewDueAt", "sourceUrl", "sourceId", "sourceHash", "font"] {
+                if let Some(value) = row.get(name) {
+                    metadata.insert(name.into(), value.clone());
+                }
+            }
+            if let Some(status) = row.get("status").and_then(Value::as_str) {
+                metadata.insert("status".into(), json!(if status == "in_review" { status } else { "draft" }));
+            }
+            if !metadata.is_empty() {
+                w.patch(Table::Docs, &id, metadata)?;
+            }
+            copies.insert(original.to_owned(), id);
+        }
+        for row in &pages {
+            // With fresh IDs, only links between destination copies can carry their relationship.
+            if let Some(successor) = copies.get(str_of(row, "supersededBy")) {
+                let mut patch = fields(json!({"supersededBy": successor}));
+                if str_of(row, "status") == "superseded" {
+                    patch.insert("status".into(), json!("superseded"));
+                }
+                w.patch(Table::Docs, &copies[str_of(row, "_id")], patch)?;
+            }
         }
         for original in subtree.iter().rev() {
             w.delete(Table::Docs, original)?;
         }
         Ok(json!({"docId":copies[&subtree[0]]}))
-    })?)
+    };
+    // Transfer a bound source on the same authority that serializes imports, so the source key
+    // cannot be reassigned to a different page while a peer's move is still in transit.
+    if pages.iter().any(|page| page.get("sourceId").is_some_and(Value::is_string)) {
+        let pin = local_authority(w, str_of(me, "workspaceId"))?.ok_or_else(authority_unavailable)?;
+        let resource = format!("knowledge-source-move:{}", subtree[0]);
+        let claimant = authority_digest(("knowledge-source-move-member", str_of(me, "_id")))?;
+        let receipt = authority_command(
+            w,
+            pin,
+            (rand::random(), claimant),
+            resource.as_bytes(),
+            Action::Control,
+            (subtree, parent_id, &destination.folder_id),
+            |_| copy(),
+        )?;
+        return Ok(receipt.reply.result);
+    }
+    w.sync_atomic(|| Ok(copy()?)).map_err(crate::rpc::app_error)
 }
 
 #[cfg(test)]
 mod sync_writer_tests {
+    use super::super::tests::{apply_docs, pair, AUTHORITY_DEVICE};
     use super::*;
     use crate::functions::doc_content::tests::activate_shared_baseline;
     use crate::functions::world::World;
+    use krnl_store::sync_authority_store::AuthorityPin;
 
     fn page(world: &World, project: Option<&str>, title: &str) -> String {
         let mut row = fields(json!({"workspaceId":world.ws,"title":title,"createdBy":world.me,"archived":false}));
@@ -1034,9 +1098,45 @@ mod sync_writer_tests {
         let project = project.as_str().unwrap();
         let restricted = world.ok(&world.owner, "folders:create", json!({"projectId":project,"name":"Private"}));
         let restricted = restricted.as_str().unwrap();
-        let a = page(&world, Some(project), "Move me");
+        world.patch(Table::Folders, restricted, json!({"restrictedTo":[world.me]}));
+        let a = world.ok(
+            &world.owner,
+            "knowledge:importDocument",
+            json!({
+                "workspaceId":world.ws, "projectId":project, "title":"Move me", "markdown":"A live manual",
+                "docType":"procedure", "tags":["field notes"], "reviewDueAt":2_000_000_000_000_i64,
+                "sourceUrl":"https://example.com/manual", "sourceId":"wiki:manual", "sourceHash":"v1",
+            }),
+        )["docId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let child = page(&world, Some(project), "Keep this child");
+        world.patch(
+            Table::Docs,
+            &a,
+            json!({
+                "icon":"🧭","font":"serif","status":"approved","reviewedBy":world.me,"reviewedAt":1,
+                "supersededBy":child,"metadataVersion":4,
+            }),
+        );
         let b = page(&world, Some(project), "Parent");
-        enable(&world);
+        world.patch(
+            Table::Docs,
+            &child,
+            json!({
+                "parentId": a, "status":"in_review", "tags":["child"], "supersededBy":b,
+            }),
+        );
+        let peer = pair(&world);
+        world
+            .app
+            .store
+            .write(|w| {
+                let pin = AuthorityPin { workspace: [31; 32], device: AUTHORITY_DEVICE, epoch: 1 };
+                w.activate_authority(pin, pin.device)
+            })
+            .unwrap();
         let scope_for = |place: &Place| {
             Ok(Scope {
                 workspace: typed(Table::Workspaces, &world.ws)?,
@@ -1048,9 +1148,9 @@ mod sync_writer_tests {
                 epoch: 1,
             })
         };
-        let move_page = |parent: Option<String>, folder: Option<String>| {
-            world.app.store.write(|w| {
-                let ctx = Ctx::new(&world.app, &world.owner);
+        let move_page = |replica: &World, parent: Option<String>, folder: Option<String>| {
+            replica.app.store.write(|w| {
+                let ctx = Ctx::new(&replica.app, &replica.owner);
                 let me = doc_human(&ctx, w, &a)?;
                 Ok(move_with_scopes(
                     &ctx,
@@ -1061,16 +1161,18 @@ mod sync_writer_tests {
                 )?)
             })
         };
-        move_page(Some(b), None).unwrap();
+        move_page(&world, Some(b), None).unwrap();
         let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
         assert!(outbox.values().flatten().any(|record| record.mutation.operations.iter().any(|op| {
             matches!(&op.change, Change::Set { field: Field::Column(name), .. } if name.starts_with(PLACEMENT_INTENT))
         })));
-        let result = move_page(None, Some(restricted.to_owned())).unwrap();
+        let refused = move_page(&peer, None, Some(restricted.to_owned())).unwrap_err();
+        assert!(matches!(refused.downcast_ref(), Some(AppError::App { code: "unavailable", .. })));
+        let result = move_page(&world, None, Some(restricted.to_owned())).unwrap();
         let id = result["docId"].as_str().unwrap();
         assert_ne!(id, a);
         let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
-        let (_, change) = outbox.last_key_value().unwrap();
+        let (sequence, change) = outbox.last_key_value().unwrap();
         let source = change.iter().find(|record| record.mutation.row.id() == a).unwrap();
         let copy = change.iter().find(|record| record.mutation.row.id() == id).unwrap();
         assert!(matches!(source.mutation.operations.as_slice(), [op] if op.change == Change::Delete));
@@ -1078,5 +1180,48 @@ mod sync_writer_tests {
         assert!(copy.before.is_none());
         assert_eq!(copy.after.as_ref().unwrap()["folderId"], restricted);
         assert!(!serde_json::to_string(copy.after.as_ref().unwrap()).unwrap().contains(&a));
+
+        let (source, destination): (Vec<_>, Vec<_>) = change.iter().partition(|record| record.after.is_none());
+        let mutations = |rows: Vec<&krnl_store::CapturedV2Mutation>| {
+            rows.into_iter().map(|record| record.mutation.clone()).collect::<Vec<_>>()
+        };
+        let source_scope = scope_for(&Place::default()).unwrap();
+        let dest_scope = scope_for(&Place { folder_id: Some(restricted.into()), ..Place::default() }).unwrap();
+        apply_docs(&peer, dest_scope, *sequence as u64, &mutations(destination));
+        apply_docs(&peer, source_scope, *sequence as u64, &mutations(source));
+        for replica in [&world, &peer] {
+            let (moved, removed, removed_child) = replica
+                .app
+                .store
+                .read(|r| Ok((r.get(Table::Docs, id)?.unwrap(), r.get(Table::Docs, &a)?, r.get(Table::Docs, &child)?)))
+                .unwrap();
+            assert!(removed.is_none());
+            assert!(removed_child.is_none());
+            assert_eq!(moved["title"], "Move me");
+            assert_eq!(moved.get("tags"), Some(&json!(["field notes"])));
+            assert_eq!(moved["docType"], "procedure");
+            assert_eq!(moved["reviewDueAt"], 2_000_000_000_000_i64);
+            assert_eq!(moved["sourceUrl"], "https://example.com/manual");
+            assert_eq!(moved["sourceId"], "wiki:manual");
+            assert_eq!(moved["sourceHash"], "v1");
+            assert_eq!(moved["icon"], "🧭");
+            assert_eq!(moved["font"], "serif");
+            assert_eq!(moved["status"], "draft");
+            for field in ["reviewedBy", "reviewedAt", "metadataVersion", "sourceRevision", "sourceBaseVersion"] {
+                assert!(!moved.contains_key(field), "copied {field}");
+            }
+            let exported = replica.ok(&replica.owner, "knowledge:exportPage", json!({"docId": id}));
+            assert!(exported["markdown"].as_str().unwrap().contains("A live manual"));
+            let details = replica.ok(&replica.owner, "knowledge:details", json!({"docId": id}));
+            assert_eq!(details["doc"]["tags"], moved["tags"]);
+            assert_eq!(details["doc"]["docType"], moved["docType"]);
+            assert_eq!(details["doc"]["reviewDueAt"], moved["reviewDueAt"]);
+            let descendant = &details["children"][0];
+            assert_ne!(descendant["_id"], child);
+            assert_eq!(moved["supersededBy"], descendant["_id"]);
+            assert_eq!(descendant["status"], "in_review");
+            assert_eq!(descendant["tags"], json!(["child"]));
+            assert!(descendant.get("supersededBy").is_none());
+        }
     }
 }

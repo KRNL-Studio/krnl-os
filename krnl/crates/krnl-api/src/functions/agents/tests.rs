@@ -404,23 +404,20 @@ fn a_named_agent_runs_through_its_device_agent_with_its_instructions() {
 
 // Past HOLD_SCAN rows that are not held, today cannot tell, and says so (agents.ts:181).
 #[test]
-fn an_agent_with_more_runs_than_can_be_checked_is_not_archived() {
+fn queued_runs_with_legacy_release_marks_do_not_block_archive() {
     let m = mac();
-    // Queued with a release secret: in the rows the first read reaches, and not held.
+    // A queued row is outside the outstanding hold index, even with an old release hash.
     m.runs(1001, &m.host, json!({ "releaseHash": "h" }));
     m.archive(&m.scout).unwrap();
-    assert_eq!(
-        refusal(m.archive(&m.host)),
-        "claude-code@mac's device holds more runs than KRNL OS can check at once, so it cannot tell that none of claude-code@mac's is still going. Try again once some have ended."
-    );
+    m.archive(&m.host).unwrap();
+    assert!(m.doc(Table::Members, &m.host)["archivedAt"].is_number());
 }
 
-// Terra's review of #271: the store ends a walk at a row it cannot read and only logs it, so a
-// damaged run before a held one must fail the call, not read as "no run holds the device".
+// A damaged hold in the index must fail the call before archive or a host move can commit.
 #[test]
-fn a_run_the_store_cannot_read_fails_the_archive_and_the_move_rather_than_letting_them_through() {
+fn a_hold_the_store_cannot_read_fails_the_archive_and_the_move() {
     let m = mac();
-    let damaged = m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms() }));
+    let damaged = m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms(), "retained": true }));
     m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms(), "releaseHash": "h" }));
     let queued = m.run(&m.scout, json!({}));
     let studio = m.elsewhere();

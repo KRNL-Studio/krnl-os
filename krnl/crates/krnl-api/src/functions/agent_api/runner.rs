@@ -889,14 +889,38 @@ fn shared_update(
     };
     let resource = run_resource(run);
     let receipt = authority_command(w, pin, (request, claimant), resource.as_bytes(), action, a, |reservation| {
-        if run.get("deviceKeyId") != key_id_of(me) {
+        let finished_check =
+            matches!(action, Action::Check(_)) && reservation.is_some_and(|r| r.phase == Phase::Finished);
+        if !finished_check && run.get("deviceKeyId") != key_id_of(me) {
             return Err(fail("conflict", "The run is held by another device"));
         }
         match action {
             Action::Start(_) => redeem_run(ctx, w, run, agent, me),
-            Action::Check(_) => Ok(json!({
-                "status": run["status"], "phase": reservation.expect("check returns a reservation").phase,
-            })),
+            Action::Check(_) => {
+                let phase = reservation.expect("check returns a reservation").phase;
+                let held = phase != Phase::Finished && held_run(run);
+                if phase == Phase::Started && held {
+                    let tail = clip(a, "tail", TAIL_MAX * 2)?.filter(|tail| !tail.is_empty());
+                    if let Some(tail) = tail {
+                        let previous = text(run, "tail").unwrap_or_default();
+                        let joined = if previous.is_empty() {
+                            tail.to_owned()
+                        } else if previous.ends_with(tail) {
+                            previous.to_owned()
+                        } else {
+                            format!("{previous}\n{tail}")
+                        };
+                        w.patch(
+                            Table::Runs,
+                            id(run),
+                            fields(json!({
+                                "tail": js_slice_end(&joined, TAIL_MAX), "retained": true,
+                            })),
+                        )?;
+                    }
+                }
+                Ok(json!({"status": run["status"], "phase": phase, "held": held}))
+            }
             Action::FinishConfirmed(_) => {
                 let release = str(a, "release", 200)?.map(sha256_hex);
                 if text(run, "releaseHash").is_some_and(|hash| Some(hash) != release.as_deref()) {
@@ -905,6 +929,8 @@ fn shared_update(
                 reconcile_run_mentions(ctx, w, run)?;
                 report_run(ctx, w, a, run, Some(agent))
             }
+            // A progress request sent just before a crash can arrive after recovery.
+            Action::Report(_) if truthy(run.get("retained")) => Ok(json!({"status": run["status"]})),
             Action::Report(_) => report_run(ctx, w, a, run, Some(agent)),
             _ => unreachable!("shared update action"),
         }
@@ -1234,6 +1260,72 @@ mod shared_tests {
         refuses(f.update(nonce, fence, 9, json!({"operation":"redeem"})), "conflict");
         f.move_agent().unwrap();
         f.move_agent().unwrap();
+    }
+
+    #[test]
+    fn recovery_reports_a_redeemed_hold_without_permitting_start_or_release() {
+        let f = Fixture::new("shared-recovered-hold", true);
+        let won = f.claim(FIRST, 0).unwrap();
+        let fence = &won["fence"];
+        let note = "Runner restarted. The run is held.";
+        let recover = json!({"operation": "recover", "tail": note});
+        let reserved = f.update(FIRST, fence, 2, recover.clone()).unwrap();
+        assert_eq!(reserved["phase"], "reserved");
+        assert_eq!(reserved["mayStart"], false);
+        assert!(f.row().get("retained").is_none());
+
+        let redeem = json!({"operation":"redeem"});
+        assert_eq!(f.update(FIRST, fence, 3, redeem.clone()).unwrap()["mayStart"], true);
+        assert_eq!(f.update(FIRST, fence, 3, redeem).unwrap()["mayStart"], false);
+        for request in [4, 4, 5] {
+            let recovered = f.update(FIRST, fence, request, recover.clone()).unwrap();
+            assert_eq!(
+                recovered,
+                json!({
+                    "status": "running", "phase": "started", "held": true, "mayStart": false,
+                })
+            );
+            assert!(f.row()["tail"].as_str().unwrap().ends_with(note));
+            assert_eq!(f.row()["tail"].as_str().unwrap().matches(note).count(), 1);
+        }
+        assert_eq!(f.row()["retained"], true);
+        assert!(f.row().get("releasedAt").is_none());
+        f.update(FIRST, fence, 6, json!({"tail":"progress sent before recovery"})).unwrap();
+        assert!(f.row()["tail"].as_str().unwrap().ends_with(note));
+        refuses(f.update(FIRST, fence, 7, json!({"status":"failed"})), "conflict");
+
+        f.w.ui("runs:release", json!({"runId": f.run}));
+        assert!(!held_run(&f.row()));
+        assert_eq!(f.row()["status"], "cancelled");
+        assert!(f.row()["endedAt"].is_number());
+        let settled = f.update(FIRST, fence, 8, recover).unwrap();
+        assert_eq!(settled["phase"], "finished");
+        assert_eq!(settled["held"], false);
+        f.move_agent().unwrap();
+    }
+
+    #[test]
+    fn device_release_cancels_a_reserved_attempt_and_allows_authority_handoff() {
+        let f = Fixture::new("shared-reserved-release", true);
+        let won = f.claim(FIRST, 0).unwrap();
+        let fence = &won["fence"];
+        let key = f.row()["deviceKeyId"].clone();
+        refuses(f.move_agent(), "conflict");
+        assert_eq!(f.w.ui("runs:releaseDevice", json!({"keyId": key})), json!(1));
+        assert_eq!(f.w.ui("runs:releaseDevice", json!({"keyId": key})), json!(0));
+        assert_eq!(f.row()["status"], "cancelled");
+        assert!(f.row()["endedAt"].is_number());
+        refuses(f.update(FIRST, fence, 5, json!({"operation":"redeem"})), "conflict");
+        let settled = f.update(FIRST, fence, 6, json!({"operation":"recover"})).unwrap();
+        assert_eq!(settled["phase"], "finished");
+        let successor = AuthorityPin { device: [3; 32], epoch: 2, ..PIN };
+        f.w.app
+            .store
+            .write(|tx| {
+                tx.drain_authority(PIN)?;
+                tx.retire_authority(PIN, successor)
+            })
+            .unwrap();
     }
 
     #[test]

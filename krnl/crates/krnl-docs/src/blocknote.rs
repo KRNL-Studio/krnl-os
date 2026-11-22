@@ -468,7 +468,7 @@ const MAX_NOTE_LOOKUPS: usize = 1_000_000;
 /// address of the image it is matched with, and a caption only replaces one it holds all of, in
 /// order. Where the order could still differ (a footnote inside another, a label a call might not
 /// read as one, two labels with one id) or the counts or addresses do (two footnotes with one
-/// label, a table row's extra cell), that part is left as markdown-rs reads it.
+/// label, a table row's extra cell), recover each caption from its own source span.
 /// TS: lib/blocknote.ts:161 (`only.alt`, from mdast-util-from-markdown's `resume`)
 fn restore_nested_captions(tree: &mut Node, source: &str) {
     let mut page = Vec::new();
@@ -478,6 +478,7 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
     let mut calls_written = 0;
     // Each definition's address, the first of a label as both readers take it.
     let mut addresses: HashMap<String, String> = HashMap::new();
+    let mut definitions = String::new();
     let mut stack = vec![(tree, false)];
     while let Some((node, in_note)) = stack.pop() {
         if matches!(node, Node::Image(_) | Node::ImageReference(_)) {
@@ -490,7 +491,13 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         }
         match &*node {
             Node::Definition(d) => {
-                addresses.entry(d.identifier.clone()).or_insert_with(|| d.url.clone());
+                addresses.entry(d.identifier.clone()).or_insert_with(|| {
+                    if let Some(written) = d.position.as_ref().and_then(|p| source.get(p.start.offset..p.end.offset)) {
+                        definitions.push_str(written);
+                        definitions.push_str("\n\n");
+                    }
+                    d.url.clone()
+                });
             }
             Node::FootnoteReference(_) => calls_written += 1,
             Node::FootnoteDefinition(d) => {
@@ -511,9 +518,7 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         return;
     }
     let lookups = |calls: usize| calls.saturating_mul(notes_named.len());
-    if lookups(calls_written) > MAX_NOTE_LOOKUPS {
-        return;
-    }
+    let render_page = lookups(calls_written) <= MAX_NOTE_LOOKUPS;
     let wanted: Vec<String> = notes_named.iter().map(|id| markdown::sanitize(&id.to_lowercase())).collect();
     let distinct = wanted.iter().collect::<HashSet<_>>().len() == wanted.len();
     if !notes_in_order
@@ -521,26 +526,28 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         || lookups(calls_written + notes_named.len()) > MAX_NOTE_LOOKUPS
         || !notes.iter().any(|n| nested(n))
     {
-        notes.clear();
         notes_named.clear();
     }
-    let spans: Vec<(usize, usize)> = page
-        .iter()
-        .chain(&notes)
-        .filter(|n| nested(n))
-        .filter_map(|n| n.position().map(|p| (p.start.offset, p.end.offset)))
-        .collect();
-    let (marked, mark) = marked_breaks(source, &spans);
-    let text = if notes_named.is_empty() {
-        marked
+    let (html, mark) = if render_page {
+        let spans: Vec<(usize, usize)> = page
+            .iter()
+            .chain(&notes)
+            .filter(|n| nested(n))
+            .filter_map(|n| n.position().map(|p| (p.start.offset, p.end.offset)))
+            .collect();
+        let (marked, mark) = marked_breaks(source, &spans);
+        let text = if notes_named.is_empty() {
+            marked
+        } else {
+            let calls: Vec<String> = notes_named.iter().map(|id| format!("[^{id}]")).collect();
+            // A byte order mark is read only at the very start, so the calls go after it.
+            let (bom, rest) = marked.strip_prefix('\u{FEFF}').map_or(("", &*marked), |rest| ("\u{FEFF}", rest));
+            format!("{bom}{}\n\n{rest}", calls.join(" "))
+        };
+        (markdown::to_html_with_options(&text, &Options::gfm()).unwrap_or_default(), mark)
     } else {
-        let calls: Vec<String> = notes_named.iter().map(|id| format!("[^{id}]")).collect();
-        // A byte order mark is read only at the very start, so the calls go after it.
-        let (bom, rest) = marked.strip_prefix('\u{FEFF}').map_or(("", &*marked), |rest| ("\u{FEFF}", rest));
-        format!("{bom}{}\n\n{rest}", calls.join(" "))
+        (String::new(), None)
     };
-    // It fails only on MDX, which these options leave off.
-    let Ok(html) = markdown::to_html_with_options(&text, &Options::gfm()) else { return };
     let (page_html, notes_html) = html.split_once("<section data-footnotes=").unwrap_or((&html, ""));
     // The footnotes as the HTML lists them, by the id markdown-rs's generate_footnote_item writes.
     let listed: Vec<&str> = notes_html
@@ -549,9 +556,9 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         .filter_map(|li| li.split_once('"'))
         .map(|(id, _)| id)
         .collect();
-    if listed != wanted {
-        notes.clear();
-    }
+    let notes_html = if !notes_named.is_empty() && listed == wanted { notes_html } else { "" };
+    // Each source span is disjoint. Bound the total work of appending shared reference definitions to them.
+    let mut remaining = source.len().saturating_mul(2);
     for (images, html) in [(page, page_html), (notes, notes_html)] {
         let shown: Vec<(&str, Option<String>)> = html
             .split("<img src=\"")
@@ -563,17 +570,17 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
                 .iter()
                 .zip(&shown)
                 .all(|(node, (src, _))| image_address(node, &addresses).is_some_and(|url| shown_src(url) == *src));
-        if !matched {
-            continue;
-        }
-        for (node, (_, caption)) in images.into_iter().zip(shown) {
-            let Some(caption) = caption.filter(|_| nested(node)) else { continue };
-            let caption = unmarked(&caption, mark);
-            let read = match &*node {
-                Node::Image(i) => &i.alt,
-                Node::ImageReference(r) => &r.alt,
-                _ => continue,
+        for (index, node) in images.into_iter().enumerate() {
+            if !nested(node) {
+                continue;
+            }
+            let caption = if matched {
+                shown[index].1.as_deref().map(|caption| unmarked(caption, mark))
+            } else {
+                image_caption_from_span(node, source, &definitions, &addresses, &mut remaining)
             };
+            let Some(caption) = caption else { continue };
+            let Some(read) = image_alt(node) else { continue };
             // The HTML's caption adds the inner images' captions to markdown-rs's; one that would
             // lose any of its text (a line ending in code, read as a space) is not taken.
             if !holds_in_order(&caption, read) {
@@ -585,6 +592,49 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
                 _ => {}
             }
         }
+    }
+}
+
+/// Render only this image so that another image at the same address cannot lend it a caption.
+fn image_caption_from_span(
+    node: &Node,
+    source: &str,
+    definitions: &str,
+    addresses: &HashMap<String, String>,
+    remaining: &mut usize,
+) -> Option<String> {
+    let position = node.position()?;
+    let written = source.get(position.start.offset..position.end.offset)?;
+    *remaining = remaining.checked_sub(written.len() + definitions.len())?;
+    let text = format!("{written}\n\n{definitions}");
+    // An isolated label must still parse exactly as it did within its table, quote or footnote.
+    let standalone = markdown::to_mdast(&text, &ParseOptions::gfm()).ok()?;
+    let same_label = match standalone.children().and_then(|nodes| nodes.first()) {
+        Some(Node::Paragraph(p)) => match p.children.as_slice() {
+            [image] => image_alt(image) == image_alt(node),
+            _ => false,
+        },
+        _ => false,
+    };
+    dismantle(standalone);
+    if !same_label {
+        return None;
+    }
+    let (marked, mark) = marked_breaks(&text, &[(0, written.len())]);
+    let html = markdown::to_html_with_options(&marked, &Options::gfm()).ok()?;
+    let image = html.trim_end().strip_prefix("<p><img src=\"")?.strip_suffix(" /></p>")?;
+    let (src, _) = image.split_once('"')?;
+    if image.contains('>') || shown_src(image_address(node, addresses)?) != src {
+        return None;
+    }
+    html_alt(image).map(|caption| unmarked(&caption, mark))
+}
+
+fn image_alt(node: &Node) -> Option<&str> {
+    match node {
+        Node::Image(i) => Some(&i.alt),
+        Node::ImageReference(r) => Some(&r.alt),
+        _ => None,
     }
 }
 

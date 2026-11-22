@@ -1322,10 +1322,16 @@ fn exports_include_owned_metadata_and_only_canonicalize_media_and_link_destinati
     assert_eq!(doc["blocks"][4]["children"][0]["props"]["caption"], old);
     assert!(doc["markdown"].as_str().unwrap().contains(&stable));
     assert_eq!(f.w.app.store.read(|r| r.get(Table::ApiKeys, &f.key_id)).unwrap().unwrap()["revoked"], false);
+    let local = format!("{}?storageId={id}", url.path());
+    let raw = json!([{ "type": "audio", "props": { "url": local }, "content": [link(&local)] }]);
+    let canonical = json!([{ "type": "audio", "props": { "url": stable }, "content": [link(&stable)] }]);
+    assert_eq!(archive_blocks(&raw, std::slice::from_ref(&info)).unwrap(), canonical);
     // Archive traversal preserves every unrecognised URL, property, literal and caption.
     let others = [
         format!("https://foreign.invalid{}?storageId={id}", url.path()),
         format!("//foreign.invalid{}?storageId={id}", url.path()),
+        format!("//archive.invalid{}?storageId={id}", url.path()),
+        format!("/\t\\archive.invalid{}?storageId={id}", url.path()),
         format!("/\\foreign.invalid{}?storageId={id}", url.path()),
         format!("{}/other?storageId={id}", url.origin().ascii_serialization()),
         format!("{}?storageId=unknown", url.path()),

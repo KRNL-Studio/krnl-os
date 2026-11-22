@@ -4,6 +4,32 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026 · Cross-audience moves copy page settings
+
+The signed KOB-466 move copies the live document, title, icon, typeface, document type,
+tags, review due date and source metadata to the new page. A page in review stays in
+review. Approval belongs to the original revision and audience, so the destination
+starts in draft. A successor moving in the same subtree is remapped to its new ID.
+A successor outside the subtree stays in the old audience. A page superseded by
+such a successor starts in draft.
+
+The new page has fresh creation, revision and edit metadata. Import baselines and
+archive provenance describe the old page. A move that carries a source key runs at
+the workspace authority so imports can continue to find the moved page.
+
+## 22 Nov 2026 · Shared source imports use the workspace authority
+
+The sync plan for KOB-464 serializes each workspace and source at its active authority.
+A shared device that cannot reach the authority receives an unavailable response. A source
+retry returns the canonical page at its unedited baseline. A conflicting candidate with
+a different source hash is saved as an editable draft under the authorised destination,
+with its ID returned in the conflict. The draft carries its origin as recovery metadata.
+
+On the next authorised import of a legacy duplicate source, the authority keeps the
+oldest page as canonical, breaking creation-time ties by row ID. It frees the lookup key
+on the other pages and keeps their content, IDs, history and original audience. The
+standalone and hosted source import contract continues to apply outside shared workspaces.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names

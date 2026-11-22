@@ -151,9 +151,22 @@ export const page = httpAction(async (ctx, req) => {
     return success(form, token);
   }
   delete values._atlas_contact;
+  const versioned = encoded(req);
+  const legacyQuestion = !versioned && form.fields.some((field) => field.propertyId === TURNSTILE_FIELD);
   const proof = values[TURNSTILE_FIELD];
-  delete values[TURNSTILE_FIELD];
-  if (encoded(req)) {
+  if (setup || !legacyQuestion) delete values[TURNSTILE_FIELD];
+  // On an old page with the check on, the two values used the same name. Ask again on the new page.
+  if (legacyQuestion && setup)
+    return rerender(
+      ctx,
+      token,
+      400,
+      notice(values, 'Re-enter the marked answer, complete the check and submit again.', {
+        [TURNSTILE_FIELD]: 'Re-enter this answer.',
+      }),
+      setup,
+    );
+  if (versioned) {
     const entries = Object.entries(values).map(([key, value]) => [key.startsWith(FORM_ANSWER_PREFIX) ? key.slice(FORM_ANSWER_PREFIX.length) : key, value] as const);
     values = Object.fromEntries(entries);
     if (Object.keys(values).length !== entries.length) return rerender(ctx, token, 400, notice({}, UNREADABLE), setup);
