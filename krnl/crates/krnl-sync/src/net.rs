@@ -66,7 +66,7 @@ const TAKEN: u32 = 0;
 /// The close code it ends with otherwise.
 const NOT_TAKEN: u32 = 1;
 /// How long a catch-up round with one peer may take.
-const ROUND: Duration = Duration::from_secs(30);
+pub(crate) const ROUND: Duration = Duration::from_secs(30);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
 const CONFIRM: Duration = Duration::from_secs(10 * 60);
 
