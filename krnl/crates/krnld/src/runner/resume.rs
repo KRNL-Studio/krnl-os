@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use serde_json::Value;
 
-use super::api::truthy;
+use super::api::{truthy, AuthorityUpdate, Fence, Operation};
 use super::config::join;
-use super::cwd::{mtime_ms, now_ms, resolve_cwd, resume_cwd, system_ms};
+use super::cwd::{mtime_ms, now_ms, resolve_cwd, resume_cwd, scratch_name, system_ms};
 use super::js::string_number;
+use super::launches::Cleanup;
 use super::tools::Level;
-use super::{Config, Preset, Run};
+use super::{state_dir, Config, Hub, Preset, Report, Run};
 
 // TS: atlas-runner.mjs SESSION_ID, /^[A-Za-z0-9_-]{8,80}$/
 fn session_id(id: &str) -> bool {
@@ -452,6 +453,62 @@ pub(super) async fn session_for(
     let cmd =
         if let Some(id) = &id { [cmd.as_slice(), &["--session-id".into(), id.clone()]].concat() } else { cmd.clone() };
     Ok(SessionPlan { cmd, cwd, session: Session { preset: Some(preset), id, resumed: false, note } })
+}
+
+impl Hub {
+    /// Keep the fence and the redeem request ID in the existing launch journal before sending
+    /// the request. Its cleanup report is only a marker; it claims no exit or release.
+    pub(super) fn remember_redemption(&self, id: &str, nonce: &str, attempt: AuthorityUpdate) -> std::io::Result<()> {
+        let report = Report { authority: Some(attempt), ..Report::default() };
+        self.remember_launch(id, nonce, None, Some(Cleanup { report }))
+    }
+
+    pub(super) fn saved_fence(&self, id: &str, nonce: &str) -> Option<Fence> {
+        let path = state_dir(&self.cfg, false)?.join("launches").join(format!(
+            "{}.{}.json",
+            scratch_name(id),
+            scratch_name(nonce)
+        ));
+        let record: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if record["id"] != id
+            || record["nonce"] != nonce
+            || record["url"] != self.cfg.url
+            || record["device"] != self.cfg.device
+        {
+            return None;
+        }
+        serde_json::from_value(record["cleanup"]["report"]["fence"].clone()).ok()
+    }
+
+    /// The launch scan has already checked that the record belongs to this config and the
+    /// process that owned it is gone. Upgrade its recovery call if this is a fenced attempt.
+    pub(super) fn fenced_recovery<'a>(&self, args: &'a Value) -> Option<(&'a str, &'a str, Value)> {
+        if args.get("recover").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let id = args["id"].as_str()?;
+        let nonce = args["nonce"].as_str()?;
+        let fence = self.saved_fence(id, nonce)?;
+        #[derive(serde::Serialize)]
+        struct Recovery<'a> {
+            id: &'a str,
+            nonce: &'a str,
+            tail: &'a Value,
+            #[serde(flatten)]
+            authority: AuthorityUpdate,
+        }
+        let authority = AuthorityUpdate::new(fence, Some(Operation::Recover), false);
+        let recovery = serde_json::to_value(Recovery { id, nonce, tail: &args["tail"], authority }).ok()?;
+        Some((id, nonce, recovery))
+    }
+
+    pub(super) fn settle_recovery(&self, id: &str, nonce: &str, answer: &Value) {
+        // A reserved reply can race a redeem still in flight. Keep checking until an
+        // acknowledged hold or a terminal phase settles the launch record.
+        if answer["held"].is_boolean() && matches!(answer["phase"].as_str(), Some("started" | "finished")) {
+            self.forget_launch(id, nonce);
+        }
+    }
 }
 
 #[cfg(test)]

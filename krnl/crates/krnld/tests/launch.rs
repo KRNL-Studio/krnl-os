@@ -3,8 +3,9 @@
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -922,4 +923,322 @@ async fn an_executable_with_a_missing_interpreter_is_never_registered_as_started
         assert!(err.to_string().contains("could not start"), "{err}");
         assert!(rig.daemon.list().is_empty(), "a failed exec must not become a published terminal");
     }
+}
+
+const SHARED_RUN: &str = "shared-counted-run";
+
+#[derive(Default)]
+struct Reservation {
+    nonce: Option<String>,
+    redeemed: bool,
+    finished: bool,
+}
+
+#[derive(Default)]
+struct SharedAuthority(Mutex<Reservation>);
+
+fn result(value: Value) -> Answer {
+    Answer::Reply(200, json!({"result": value}))
+}
+
+impl SharedAuthority {
+    fn handle(&self, body: &Value, grant: impl FnOnce() -> Answer) -> Answer {
+        let a = &body["args"];
+        let fence = json!({"epoch": 2, "generation": 4, "claimant": vec![42u8; 32]});
+        let mut reservation = self.0.lock().unwrap();
+        match body["action"].as_str().unwrap() {
+            "runner_poll" => result(json!({
+                // A stale poll remains visible after a crash and must still fail to claim.
+                "runs": [{"id": SHARED_RUN, "agent": "agent@dev", "authorityEpoch": 2, "generation": 3}],
+                "cancelled": [],
+            })),
+            "run_claim" => {
+                assert_eq!(a["id"], SHARED_RUN);
+                assert_eq!(a["authorityEpoch"], 2);
+                assert_eq!(a["generation"], 3);
+                let nonce = a["nonce"].as_str().unwrap();
+                assert!(uuid::Uuid::parse_str(nonce).is_ok());
+                if reservation.nonce.get_or_insert_with(|| nonce.into()) == nonce {
+                    result(json!({"won": true, "fence": fence, "level": "edit"}))
+                } else {
+                    Answer::Reply(409, json!({"error": {"code": "conflict", "message": "claim fenced"}}))
+                }
+            }
+            "run_update" => {
+                assert_eq!(a["fence"], fence);
+                assert_eq!(a["nonce"].as_str(), reservation.nonce.as_deref());
+                assert!(uuid::Uuid::parse_str(a["requestId"].as_str().unwrap()).is_ok());
+                match a["operation"].as_str() {
+                    Some("redeem") if !reservation.redeemed => {
+                        reservation.redeemed = true;
+                        drop(reservation);
+                        grant()
+                    }
+                    Some("redeem") => result(json!({"mayStart": false})),
+                    Some("recover") => {
+                        assert_ne!(a["stopped"], true);
+                        assert!(a.get("release").is_none());
+                        assert!(a["tail"].as_str().unwrap().contains("held"));
+                        let phase = if reservation.finished { "finished" } else { "started" };
+                        result(json!({"mayStart": false, "phase": phase, "held": !reservation.finished}))
+                    }
+                    None if a.get("status").is_some() => {
+                        assert!(reservation.redeemed);
+                        assert_eq!(a["stopped"], true);
+                        reservation.finished = true;
+                        result(json!({"mayStart": false, "status": a["status"]}))
+                    }
+                    None => result(json!({"mayStart": false, "status": "running"})),
+                    _ => panic!("unexpected operation"),
+                }
+            }
+            _ => panic!("unexpected runner call"),
+        }
+    }
+
+    fn redeemed(&self) -> bool {
+        self.0.lock().unwrap().redeemed
+    }
+}
+
+fn shared_permit(foreign: bool) -> Answer {
+    let mut grant =
+        json!({"mayStart": true, "prompt": "prompt from the authority", "token": "a-run-token", "level": "edit"});
+    if foreign {
+        grant["release"] = json!("release-held-run");
+    }
+    result(grant)
+}
+
+fn once_runner(cfg: Config, launcher: Arc<PtyLauncher>) -> Arc<Runner> {
+    let mut runner = Runner::new(cfg, launcher).unwrap();
+    runner.timing.claim_retry = Duration::from_millis(10);
+    runner.once = true;
+    Arc::new(runner)
+}
+
+async fn run_once(runner: Arc<Runner>) {
+    tokio::time::timeout(Duration::from_secs(25), runner.run_loop()).await.expect("runner completed").unwrap();
+}
+
+#[tokio::test]
+async fn two_native_runners_race_a_shared_claim_and_start_one_counted_command() {
+    let authority = Arc::new(SharedAuthority::default());
+    let fake = authority.clone();
+    let dropped_claim = AtomicBool::new(false);
+    let final_attempts = AtomicUsize::new(0);
+    let r = Rig::new(
+        "printf 'start\n' >> starts; printf '%s' \"$1\" > received; test -n \"$ATLAS_RUN_TOKEN\" && test -z \"$ATLAS_KEY\"",
+        true,
+        Options::default(),
+        move |body, _| {
+            let reply = fake.handle(body, || shared_permit(false));
+            let a = &body["args"];
+            if body["action"] == "run_claim"
+                && matches!(reply, Answer::Reply(200, _))
+                && !dropped_claim.swap(true, Ordering::SeqCst)
+            {
+                return Answer::Drop;
+            }
+            if a["stopped"] == true {
+                match final_attempts.fetch_add(1, Ordering::SeqCst) {
+                    0 => return Answer::Reply(400, json!({
+                        "error": {"code": "unavailable", "message": "authority warming up"},
+                    })),
+                    1 => return Answer::Drop,
+                    _ => {}
+                }
+            }
+            reply
+        },
+    )
+    .await;
+    let first = once_runner(r.hub.cfg.clone(), r.launcher.clone());
+    let mut cfg = r.hub.cfg.clone();
+    cfg.path = cfg.path.with_file_name("second.json");
+    let second_daemon = Daemon::open(&r.root.join("second-daemon")).unwrap();
+    let second_launcher =
+        Arc::new(PtyLauncher::new(second_daemon, r.home.clone(), false, PathBuf::from(env!("CARGO_BIN_EXE_krnld"))));
+    let second = once_runner(cfg, second_launcher);
+    tokio::join!(run_once(first), run_once(second));
+    assert_eq!(std::fs::read_to_string(r.code.join("starts")).unwrap(), "start\n");
+    assert_eq!(std::fs::read_to_string(r.code.join("received")).unwrap(), "prompt from the authority");
+    assert_eq!(r.fake.args("run_claim").len(), 3);
+    let updates = r.fake.args("run_update");
+    assert_eq!(updates.len(), 4);
+    assert_eq!(updates[0]["operation"], "redeem");
+    assert_eq!(updates[1]["status"], "done");
+    assert_eq!(updates[1]["stopped"], true);
+    assert_eq!(updates[1], updates[2], "retry after authority unavailable");
+    assert_eq!(updates[1], updates[3], "retry after a lost response");
+}
+
+#[tokio::test]
+async fn an_enrolled_runner_reports_a_replayed_redemption_as_held_without_starting() {
+    let authority = SharedAuthority::default();
+    let r = Rig::new("echo start >> starts", true, Options::default(), move |body, _| {
+        authority.handle(body, || result(json!({"mayStart": false})))
+    })
+    .await;
+    run_once(once_runner(r.hub.cfg.clone(), r.launcher.clone())).await;
+    assert!(!r.code.join("starts").exists());
+    assert!(r.daemon.list().is_empty());
+    let updates = r.fake.args("run_update");
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0]["operation"], "redeem");
+    assert_eq!(updates[1]["operation"], "recover");
+    assert_eq!(updates[1]["fence"], updates[0]["fence"]);
+    assert_ne!(updates[1]["requestId"], updates[0]["requestId"]);
+    assert!(r.reports().iter().all(|a| a["stopped"].is_null()));
+}
+
+#[tokio::test]
+async fn a_verified_pre_spawn_failure_can_release_a_foreign_shared_hold() {
+    let authority = SharedAuthority::default();
+    let r = Rig::new("", false, Options { missing_interpreter: true, ..Options::default() }, move |body, _| {
+        authority.handle(body, || shared_permit(true))
+    })
+    .await;
+    run_once(once_runner(r.hub.cfg.clone(), r.launcher.clone())).await;
+    assert!(r.daemon.list().is_empty());
+    let reports = r.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["status"], "failed");
+    assert_eq!(reports[0]["stopped"], true);
+    assert_eq!(reports[0]["release"], "release-held-run");
+}
+
+#[tokio::test]
+async fn a_shared_run_with_a_live_terminal_job_keeps_its_hold_and_reports_why() {
+    let authority = SharedAuthority::default();
+    let r = Rig::new(
+        "trap '' HUP; set -m; echo start >> starts; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid",
+        true,
+        Options::default(),
+        move |body, _| authority.handle(body, || shared_permit(false)),
+    )
+    .await;
+    run_once(once_runner(r.hub.cfg.clone(), r.launcher.clone())).await;
+    assert_eq!(std::fs::read_to_string(r.code.join("starts")).unwrap(), "start\n");
+    let pid = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
+    assert!(pid_alive(pid));
+    let updates = r.fake.args("run_update");
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["operation"], "recover");
+    assert!(updates[1]["tail"].as_str().unwrap().contains("could not verify that every process stopped"));
+    assert!(updates[1].get("stopped").is_none());
+    assert!(updates[1].get("release").is_none());
+    // SAFETY: this is the process recorded by the test command.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    eventually(|| !pid_alive(pid)).await;
+    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+}
+
+fn serve_shared(r: &Rig, name: &str) -> tokio::process::Child {
+    let cfg = &r.hub.cfg;
+    let json = json!({
+        "url": cfg.url, "key": cfg.key, "device": cfg.device,
+        "agents": {"agent": {"cmd": cfg.agents[0].1}},
+        "dirs": {"default": r.code}, "autoUpdate": false,
+    });
+    std::fs::write(&cfg.path, json.to_string()).unwrap();
+    std::fs::set_permissions(&cfg.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Bind relative to the fixture so Darwin's socket limit is independent of the temp path.
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_krnld"));
+    command
+        .current_dir(&r.root)
+        .arg("serve")
+        .arg("--dir")
+        .arg(r.root.join(name))
+        .arg("--socket")
+        .arg(format!("./{name}.sock"))
+        .arg("--runner")
+        .arg("--config")
+        .arg(&cfg.path)
+        .env("HOME", &r.home)
+        .env("ATLAS_RUNNER_SCOPE", "0")
+        .env("ATLAS_RUNNER_TAIL_MS", "60000")
+        .env("ATLAS_RUNNER_BEAT_MS", "60000")
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn crash_shared_runner(before_spawn: bool) {
+    let authority = Arc::new(SharedAuthority::default());
+    let fake = authority.clone();
+    let first_pid = Arc::new(AtomicU32::new(0));
+    let kill_on_redeem = first_pid.clone();
+    let r = Rig::new(
+        "echo start >> starts; echo \"$PPID\" > exec.pid; echo $$ > left.pid; exec /bin/sleep 60",
+        true,
+        Options::default(),
+        move |body, _| {
+            fake.handle(body, || {
+                if before_spawn {
+                    // The stand-in has committed redemption. Crash the runner before it can
+                    // receive the permit. The test still owns the unreaped runner process.
+                    let pid = kill_on_redeem.load(Ordering::SeqCst) as i32;
+                    assert!(pid > 0);
+                    // SAFETY: pid identifies the subprocess owned by this test.
+                    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                    return Answer::Drop;
+                }
+                shared_permit(false)
+            })
+        },
+    )
+    .await;
+    let mut first = serve_shared(&r, "a");
+    first_pid.store(first.id().unwrap(), Ordering::SeqCst);
+    eventually(|| authority.redeemed() && (before_spawn || r.code.join("left.pid").exists())).await;
+    let updates = r.fake.args("run_update");
+    assert_eq!(updates.len(), 1, "no run report reached the authority before the crash");
+    let redeem = &updates[0];
+    let journal = r
+        .root
+        .join("kit/.agent.json.krnld/launches")
+        .join(format!("{SHARED_RUN}.{}.json", redeem["nonce"].as_str().unwrap()));
+    let record: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(record["cleanup"]["report"]["fence"], redeem["fence"]);
+    assert_eq!(record["cleanup"]["report"]["requestId"], redeem["requestId"]);
+
+    if before_spawn {
+        let status = tokio::time::timeout(Duration::from_secs(5), first.wait()).await.unwrap().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    } else {
+        first.kill().await.unwrap();
+    }
+    let mut recovered = serve_shared(&r, "b");
+    eventually(|| r.fake.args("run_update").iter().any(|a| a["operation"] == "recover") && !journal.exists()).await;
+    let updates = r.fake.args("run_update");
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["operation"], "recover");
+    assert_eq!(updates[1]["nonce"], redeem["nonce"]);
+    assert_eq!(updates[1]["fence"], redeem["fence"]);
+    assert!(!authority.0.lock().unwrap().finished);
+    if before_spawn {
+        assert!(!r.code.join("starts").exists());
+    } else {
+        assert_eq!(std::fs::read_to_string(r.code.join("starts")).unwrap(), "start\n");
+        let pid = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
+        assert!(pid_alive(pid), "the restarted runner held a run that was still alive");
+        // SAFETY: the marker names the only target started by this test.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let wrapper = std::fs::read_to_string(r.code.join("exec.pid")).unwrap().trim().parse().unwrap();
+        eventually(|| !pid_alive(pid) && !pid_alive(wrapper)).await;
+        std::fs::remove_file(r.code.join("left.pid")).unwrap();
+    }
+    recovered.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_runner_crash_after_redeem_and_before_spawn_recovers_without_starting() {
+    crash_shared_runner(true).await;
+}
+
+#[tokio::test]
+async fn a_runner_crash_after_spawn_and_before_reporting_holds_the_only_started_command() {
+    crash_shared_runner(false).await;
 }
