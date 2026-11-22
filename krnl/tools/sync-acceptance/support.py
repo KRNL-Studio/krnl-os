@@ -264,7 +264,7 @@ class Run:
             tempfile.tempdir = original
 
     @contextmanager
-    def native(self, *, rollout=True, trace_path=False, force_relay=False):
+    def native(self, *, rollout=True, trace_path=False, force_relay=False, prepare=None):
         name = "opted-in-core" if rollout else "rollout-off-core"
         if force_relay:
             name += "-forced-relay"
@@ -282,6 +282,8 @@ class Run:
 
         def flags(core):
             if core.name not in roots:
+                if prepare:
+                    prepare(core)
                 roots[core.name] = secrets.token_hex(32)
             return "--sync-loopback", "--device-root-hex", roots[core.name]
 

@@ -125,7 +125,7 @@ def native_launch_fence(run):
             connect(a, b, harness.timeout)
             connect(b, a, harness.timeout)
             eventually("both native cores to finish their pull after authority return", lambda left: all(
-                status(core, left)["state"] == "up_to_date" for core in (a, b)
+                (status(core, left) or {}).get("state") == "up_to_date" for core in (a, b)
             ), harness.timeout)
 
             # Discard the first response body. A's own API is the commit witness before retry.
@@ -158,7 +158,7 @@ def human_queue_race(run):
         _, workspace, project, _, _ = provision(harness)
         attach_invite(harness, a, b)
         eventually("signed queue clients to catch up", lambda left: all(
-            status(core, left)["state"] == "up_to_date" for core in (a, b)
+            (status(core, left) or {}).get("state") == "up_to_date" for core in (a, b)
         ), harness.timeout)
         members = a.rpc("query", "members:list", {"workspaceId": workspace})
         member_ids = {row["member"].get("userId"): row["member"]["_id"] for row in members}
@@ -193,9 +193,11 @@ def human_queue_race(run):
             "issueId": issue_id, "revision": 1, "summary": "Fixture work completed",
             "pullRequest": "https://github.com/example/project/pull/3", "evidenceUrl": "https://example.com/evidence",
         }
-        stale = queue_call("workQueue:submit", submission)
-        require(stale.get("errorData", {}).get("code") == "conflict", "the authority accepted a stale submission")
-        current = queue_call("workQueue:submit", {**submission, "revision": 2})
+        stale = queue_call("workQueue:submit", submission, uuid4().hex)
+        require(stale.get("errorData", {}).get("code") == "conflict",
+                f"the stale submission did not return conflict: {stale!r}")
+        require(issue_row(a, issue_id)["workQueue"]["revision"] == 2, "stale submit changed the authority revision")
+        current = queue_call("workQueue:submit", {**submission, "revision": 2}, uuid4().hex)
         require(current["status"] == "success", "the current signed submission was refused")
         a.rpc("mutation", "workQueue:review", {
             "issueId": issue_id, "revision": 3, "accept": True, "note": "Verified",
