@@ -6,14 +6,14 @@ use krnl_core::sync_types::{Change, Field, RowOrigin, TypedRowId};
 use krnl_core::Table;
 use krnl_identity::State;
 use krnl_store::sync_rebuild::SyncRowStateV2;
-use krnl_store::sync_seed::{BaselineOriginV2, BaselinePageV2, BaselineRowV2};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineRowV2};
 use krnl_store::Read;
 use serde_json::Value;
 
 use super::WelcomeV2;
 
-pub(super) fn is_historical(pin: &WelcomeV2, row: &BaselineRowV2) -> bool {
-    pin.origin.is_some() && row.origin == BaselineOriginV2::Imported
+pub(super) fn is_display_row(pin: &WelcomeV2, row: &BaselineRowV2, archive_people: bool) -> bool {
+    pin.origin.is_some() && (row.origin == BaselineOriginV2::Imported || archive_people)
 }
 
 pub(super) fn validate_member(
@@ -21,6 +21,7 @@ pub(super) fn validate_member(
     pin: &WelcomeV2,
     page: &BaselinePageV2,
     row: &BaselineRowV2,
+    archive_people: bool,
 ) -> Result<()> {
     let field = |name: &str| {
         row.operations.iter().find_map(|op| match &op.change {
@@ -38,7 +39,7 @@ pub(super) fn validate_member(
         let user = text("userId").context("historical person has no user row")?;
         let id = TypedRowId::new(Table::Users, user.into())?;
         ensure!(
-            page.rows.iter().any(|candidate| candidate.row == id && is_historical(pin, candidate))
+            page.rows.iter().any(|candidate| candidate.row == id && is_display_row(pin, candidate, archive_people))
                 || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_)),
             "historical person has no authenticated profile"
         );
@@ -49,12 +50,15 @@ pub(super) fn validate_member(
 /// The source and receiver recorded this origin only from the signed baseline.
 /// This check permits typed author, assignee and mention references, never sign-in.
 pub(in crate::profile) fn has_pinned_member(read: &Read<'_>, state: &State, id: &TypedRowId) -> Result<bool> {
-    let Some(pin) = state.controls.bootstrap.as_ref().and_then(|pin| pin.origin.as_ref()) else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        read.sync_row_state_v2(id)?,
-        SyncRowStateV2::Live(RowOrigin::Imported(origin))
-            if origin.archive_sha256 == pin.archive_sha256 && origin.importer_plan == pin.importer_plan
-    ))
+    let Some(bootstrap) = &state.controls.bootstrap else { return Ok(false) };
+    let Some(pin) = &bootstrap.origin else { return Ok(false) };
+    match read.sync_row_state_v2(id)? {
+        SyncRowStateV2::Live(RowOrigin::Imported(origin)) => {
+            Ok(origin.archive_sha256 == pin.archive_sha256 && origin.importer_plan == pin.importer_plan)
+        }
+        SyncRowStateV2::Live(RowOrigin::LegacyBaseline { manifest }) if manifest == bootstrap.baseline.0 => {
+            Ok(read.baseline_manifest_v2()?.as_ref().is_some_and(BaselineManifestV2::archive_people_format))
+        }
+        _ => Ok(false),
+    }
 }
