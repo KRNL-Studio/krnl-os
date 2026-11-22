@@ -82,7 +82,7 @@ impl Control {
         let state = host.profile().state()?;
         let Some(controls) = state.shared_controls() else { return Ok(None) };
         let Some(w) = controls.backup.as_ref().filter(|w| w.enabled()) else { return Ok(None) };
-        if !controls.authority.is_some_and(|authority| authority.device == host.profile().device.id())
+        if controls.authority.is_none_or(|authority| authority.device != host.profile().device.id())
             || host.enrollment().backup_kit_pending(w.activation)?
         {
             return Ok(None);
