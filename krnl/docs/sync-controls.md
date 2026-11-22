@@ -46,7 +46,7 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue when pausing an already active launch. A paused restart needs resume before writes. |
 | `leave` | Stops this profile permanently and preserves its database. |
 | `devices` | On the pinned owner's device, returns live signed `devices` with `deviceId`, `personId`, `name`, and `local`. |
-| `remove_member` | On the pinned owner's device, `memberId` is the app member ID. Removes the signed person and all their enrolled devices. The shared `members:remove` mutation performs the same operation. |
+| `remove_member` | On the pinned owner's device, `memberId` is the app member ID. Retires the member and any sync devices enrolled to that person. The shared `members:remove` mutation performs the same operation. |
 | `revoke_device` | On the pinned owner's device, `deviceId` is the signed ID from `devices`. Revokes that device and returns the signed `removal` hash. The person and their other devices keep their membership. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
 
@@ -82,10 +82,24 @@ withdrawn when remaining devices receive the removal. A former device can still
 receive its own signed removal and the missing signed entries needed to verify
 it. Once that arrives, its profile reports `removed` and stops accepting app
 requests. Send device revocation to the pinned owner; revoking that device itself
-requires an authority handoff first. The pinned authority can also lower a
-project feature grant through `members:setAccess`. Losing edit access cuts
-the affected streams and advances the epoch. A viewer can still receive the
-new epoch, and a member with no grant is excluded from it.
+requires an authority handoff first.
+
+The pinned owner accepts `members:removeMany` with `workspaceId` and `memberIds`.
+An operation ID returns the same completed and skipped entries on retry. A
+member can use `members:leave` with `workspaceId` while the authority is
+reachable. An agent checked in on the pinned owner's device can use
+`member_remove` with the member's name or ID and their current name as `confirm`.
+
+Use `members:setRole` to change a role and `members:setAccess` to change a
+feature grant. Omit `projectId` to change the workspace-wide grant. The
+authority signs the role, effective scope changes and cuts together. Losing
+edit access cuts the affected streams and advances the epoch. A viewer can
+still receive the new epoch, and a member with no grant is excluded from it.
+A role change preserves the signed audiences of restricted folders.
+
+A returning person can use a fresh invitation with their existing signed
+identity and a new device. The original app member ID remains, and the prior
+membership's device keys and connections stay revoked.
 
 Admission can return these additional errors.
 
@@ -99,7 +113,7 @@ Admission can return these additional errors.
 | 409 | `invitation_expired` | The invitation expired before the signed admission was prepared. |
 | 409 | `invitation_revoked` | The signed graph excludes the invitation, its issuer, or the admitted device. |
 | 409 | `invitation_spent` | A different person already used the invitation. |
-| 409 | `join_device_replay` | The invitation was reserved with a different request for this person, or the person or device already has an admission. |
+| 409 | `join_device_replay` | The invitation was reserved with a different request for this person, or the person is currently admitted or the device has already been enrolled. |
 | 409 | `admission_scope_unavailable` | The new member cannot receive the supported baseline under current signed policy. |
 | 409 | `historical_member_unavailable` | The selected member is unavailable, belongs to a different verified import, or is already bound to a signed person. |
 
