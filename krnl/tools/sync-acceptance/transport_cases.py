@@ -64,7 +64,16 @@ def permissions_and_removal(run):
             eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
                        harness.timeout)
             require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
-            return "real invitation granted Chat read and write; a cutless reduction was refused; promotion replicated"
+            try:
+                a.rpc("mutation", "members:remove", {"memberId": member_id})
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "unavailable" and "signed stream cuts" in error.data.get("message", ""),
+                        "remote removal did not return the missing signed cuts")
+            else:
+                require(False, "production removed the app member without issuing signed stream cuts")
+            require(membership(a)["member"] == membership(b)["member"] and membership(b)["member"]["role"] == "admin",
+                    "refused removal changed the replicated member")
+            return "invited member read and wrote Chat; promotion replicated; cutless reduction and removal were refused"
 
     run.check("invited member Chat grant, refused reduction and signed promotion", invited_member,
               source="krnl-api/src/sync_host.rs:draft_grant")
