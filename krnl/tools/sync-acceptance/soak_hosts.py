@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 import select
 import shlex
@@ -100,7 +101,9 @@ class Host(g5.Client):
         if self.process is None:
             return
         channel, self.process = self.process, None
-        channel.stdin.close()
+        # Closing a buffered pipe can retry the write which discovered the SSH loss.
+        with suppress(BrokenPipeError):
+            channel.stdin.close()
         try:
             channel.wait(timeout=4)
         except subprocess.TimeoutExpired:

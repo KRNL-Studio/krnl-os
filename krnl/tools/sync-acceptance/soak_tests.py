@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from soak_evidence import HEALTH_KEYS, validate
+from soak_hosts import Host
 from soak_peer import reap_owned
 from soak_state import Journal, growth_findings, read, save, stop_hosts
 from soak_work import Work
@@ -91,6 +92,17 @@ class SoakTests(unittest.TestCase):
                 reap_owned(root)
                 kill.assert_not_called()
             self.assertFalse((root / "owned-core.json").exists())
+
+    def test_disconnect_reaps_the_channel_after_its_input_breaks(self):
+        from unittest.mock import Mock
+
+        host = Host("mac", {}, True, 30)
+        channel = host.process = Mock()
+        channel.stdin.close.side_effect = BrokenPipeError
+        host.disconnect()
+        channel.wait.assert_called_once_with(timeout=4)
+        channel.stdout.close.assert_called_once()
+        self.assertIsNone(host.process)
 
     def test_recovery_reads_committed_marker_before_replaying(self):
         with fixture_directory() as root:
