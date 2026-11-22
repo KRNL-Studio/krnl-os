@@ -144,19 +144,25 @@ def attachment_crosses_after_restart(harness, transport, workspace, project, tim
     page = a.rpc("mutation", "docs:create", {
         "workspaceId": workspace, "projectId": project, "title": "Attachment transfer"
     })
-    payload = bytes(range(256)) * 1051
+    payload = bytes(range(251)) * 4181
     started = a.request("POST", "/api/attachments/start", {
         "docId": page, "name": "sync.bin", "contentType": "application/octet-stream",
         "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()
     }, timeout=timeout)
     base = f'/api/attachments/{started["uploadId"]}'
-    upload_headers = {"x-atlas-upload-key": started["uploadKey"], "Authorization": f"Bearer {a._token}"}
+    def upload_request(method, suffix, data=None):
+        headers = {"x-atlas-upload-key": started["uploadKey"], "Authorization": f"Bearer {a._token}"}
+        return raw_request(a, method, f"{base}/{suffix}", timeout=timeout, data=data, headers=headers)
+
     chunk = started["chunkBytes"]
-    for index, offset in enumerate(range(0, len(payload), chunk)):
-        raw_request(a, "PUT", f"{base}/chunk/{index}", timeout=timeout,
-                    data=payload[offset:offset + chunk], headers=upload_headers)
-    attachment = json.loads(raw_request(a, "POST", f"{base}/finish", timeout=timeout,
-                                        headers=upload_headers))
+    assert chunk < len(payload) < 2 * chunk
+    upload_request("PUT", "chunk/0", payload[:chunk])
+    transport.request(a, "stop", timeout=timeout)
+    harness.restart(a)
+    transport.addresses[a.name] = transport.request(a, "start", timeout=timeout)
+    upload_request("PUT", "chunk/0", payload[:chunk])
+    upload_request("PUT", "chunk/1", payload[chunk:])
+    attachment = json.loads(upload_request("POST", "finish"))
     storage = attachment["storageId"]
     harness.flush()
     assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == "Attachment transfer"
@@ -169,7 +175,11 @@ def attachment_crosses_after_restart(harness, transport, workspace, project, tim
     transport.request(b, "stop", timeout=timeout)
     harness.restart(b)
     transport.addresses[b.name] = transport.request(b, "start", timeout=timeout)
-    assert fetch(), "the final part must resume from the durable offset"
+    for _ in range(8):
+        if fetch():
+            break
+    else:
+        raise AssertionError("the receiver did not resume bounded parts after restart")
 
     files = b.rpc("query", "filesAccess:list", {"docId": page})
     assert len(files) == 1 and files[0]["storageId"] == storage and files[0]["size"] == len(payload)
@@ -177,7 +187,7 @@ def attachment_crosses_after_restart(harness, transport, workspace, project, tim
     path = url.path + ("?" + url.query if url.query else "")
     assert raw_request(b, "GET", path, timeout=timeout) == payload
     assert raw_request(b, "GET", path, timeout=timeout, headers={"Range": "bytes=31-103"}, status=206) == payload[31:104]
-    print("PASS: an ordinary uploaded attachment crossed two cores and resumed after restart")
+    print("PASS: resumable upload finished after restarting A, then B resumed transfer after restart")
 
 
 def metadata_and_placement(harness, workspace, project):
