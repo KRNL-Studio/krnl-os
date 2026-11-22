@@ -224,6 +224,15 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         }
         Ok(Reply::Result(result))
     };
+    if action == "member_remove" && app.store.read(|r| Ok(crate::sync_host::is_hosted(app, r)?)).unwrap_or(false) {
+        read_only_refusal()?;
+        take(Limit::AgentWrite, token_hash, false)?;
+        let result = crate::sync_host::remove_agent_member(app, d);
+        if result.is_err() {
+            agent_limits::give_back(Limit::AgentWrite, token_hash);
+        }
+        return answer(result);
+    }
     if action == "db_import_sheet" {
         take(Limit::AgentWrite, token_hash, false)?;
         read_only_refusal()?;
