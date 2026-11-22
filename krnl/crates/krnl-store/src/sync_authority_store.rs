@@ -189,6 +189,16 @@ pub struct AuthorityTransfer {
     receipts: Vec<SavedReceipt>,
 }
 
+impl AuthorityTransfer {
+    pub fn predecessor(&self) -> AuthorityPin {
+        self.from
+    }
+
+    pub fn successor(&self) -> AuthorityPin {
+        self.to
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RetiredEpoch {
     epoch: u64,
@@ -510,6 +520,18 @@ impl Write<'_> {
             (pin.workspace, pin.epoch),
         )?;
         Ok(())
+    }
+
+    /// Retire a quiescent ledger and export it. Failure leaves its previous state intact.
+    /// The enclosing application write may still reject the full transfer before its commit.
+    pub fn prepare_authority_transfer(&self, pin: AuthorityPin, successor: AuthorityPin) -> Result<AuthorityTransfer> {
+        self.sync_atomic(|| {
+            if self.current_authority_epoch(pin)?.state != "retired" {
+                self.drain_authority(pin)?;
+            }
+            self.retire_authority(pin, successor)?;
+            self.authority_transfer(pin, successor)
+        })
     }
 
     /// Persist the only successor this epoch may sign. The host signs after the enclosing

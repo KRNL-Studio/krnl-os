@@ -158,6 +158,9 @@ impl SyncHost {
                 let app = host.app.upgrade().context("sync App has closed")?;
                 let _membership = host.membership.lock().unwrap();
                 host.finish_member_change(&app)?;
+                if let Err(error) = host.resume_authority_handoffs(&app) {
+                    tracing::warn!(%error, "pending authority handoff will need to be resumed");
+                }
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -1182,7 +1185,10 @@ mod policy_commands;
 mod release_feeds;
 mod release_links;
 pub(crate) use release_links::SignedReleaseAction;
+mod authority_handoff;
+mod runner_binding;
 mod runner_forward;
+mod runner_handoff;
 mod runner_move;
 mod work_queue;
 pub(crate) use runner_forward::{accept_shared_queue_revision, forward as forward_agent};

@@ -510,6 +510,8 @@ fn listed(k: Value, more: Value) -> Value {
     row
 }
 
+pub(crate) const RUNNER_BINDING: &str = "syncRunnerBindingV2";
+
 /// The device keys, for owners and admins, newest first. TS: keys.ts:171
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
@@ -520,7 +522,8 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let viewer = viewer_for(&me);
     // Device keys only: workspace API keys have their own list, for owners (workspaceKeys).
     let walk = r.scan(Table::ApiKeys, &[("workspaceId", json!(workspace_id))], Order::Desc, None)?;
-    let device_key = |v: &Viewer, k: &Doc| in_workspace(v, k) && !truthy(k.get("scope"));
+    let device_key =
+        |v: &Viewer, k: &Doc| in_workspace(v, k) && !truthy(k.get("scope")) && !k.contains_key(RUNNER_BINDING);
     let (keys, _) = walk.visible_page(&viewer, &device_key, 100);
     let mut rows = Vec::with_capacity(keys.len());
     for k in keys {
