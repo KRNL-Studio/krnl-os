@@ -341,8 +341,11 @@ pub(crate) fn record_document(
         "blocks": blocks, "updatedAt": js_number(now), "updatedBy": created_by,
     }));
     if kind != RevisionKind::Status {
-        patch
-            .extend(fields(json!({ "status": "draft", "reviewedAt": null, "reviewedBy": null, "supersededBy": null })));
+        patch.extend(fields(json!({ "status": "draft", "reviewedAt": null, "reviewedBy": null })));
+        // The first snapshot records a baseline and keeps a successor that was already saved.
+        if kind != RevisionKind::Created {
+            patch.insert("supersededBy".into(), Value::Null);
+        }
     }
     w.patch(Table::Docs, doc_id, patch)?;
     if kind != RevisionKind::Status {
@@ -1194,3 +1197,27 @@ fn native_save_draft(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 #[cfg(test)]
 mod tests;
+
+// TS: hub/convex/documentEditing.test.ts:214, the first document seed.
+#[cfg(test)]
+#[test]
+fn first_document_seed_preserves_a_successor_saved_before_initialization() {
+    use crate::functions::world::World;
+
+    let w = World::new("seed-preserves-successor");
+    let create = |title| w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": title }));
+    let original = create("Original");
+    let successor = create("Successor");
+    let details = || w.ok(&w.owner, "knowledge:details", json!({ "docId": original }));
+    assert!(details()["doc"].get("revision").is_none());
+    w.ok(&w.owner, "knowledge:updateMetadata", json!({ "docId": original, "supersededBy": successor }));
+    assert_eq!(details()["successor"]["_id"], successor);
+    for job in crate::scheduler::run_due(&w.app, now_ms() + 1.0).unwrap().actions {
+        job.join().unwrap();
+    }
+    let seeded = details();
+    assert_eq!(seeded["successor"]["_id"], successor);
+    assert_eq!(seeded["doc"]["supersededBy"], successor);
+    assert_eq!(seeded["doc"]["revision"], 1);
+    assert_eq!(seeded["doc"]["status"], "draft");
+}

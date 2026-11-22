@@ -211,6 +211,26 @@ test('a delayed seed cannot overwrite imported rich content', async () => {
   });
 });
 
+test('the first document seed preserves a successor saved before initialization', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Seed ordering' });
+  const { me } = (await owner.query(api.workspaces.get, { workspaceId }))!;
+  const docId = await owner.run((ctx) => createDoc(ctx, me, { title: 'Original' }, { seed: false }));
+  const successorId = await owner.mutation(api.docs.create, { workspaceId, title: 'Successor' });
+
+  // Start the real seed after the metadata commit, without depending on the scheduler's timing.
+  expect((await owner.query(api.docs.get, { docId }))!.doc.revision).toBeUndefined();
+  await owner.mutation(api.knowledge.updateMetadata, { docId, supersededBy: successorId });
+  expect((await owner.query(api.knowledge.details, { docId }))!.successor?._id).toBe(successorId);
+  await owner.action(internal.docsNode.seed, { docId, markdown: 'Initial content' });
+
+  const details = (await owner.query(api.knowledge.details, { docId }))!;
+  expect(details.successor?._id).toBe(successorId);
+  expect(details.doc).toMatchObject({ revision: 1, status: 'draft', supersededBy: successorId });
+  expect((await owner.action(internal.docsNode.readDocument, { docId })).markdown).toBe('Initial content\n');
+});
+
 test('snapshot uploads cannot replace accepted content or advance the live version', async () => {
   const { owner, docId, read } = await world();
   const before = await read();
