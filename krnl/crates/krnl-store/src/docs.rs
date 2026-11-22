@@ -28,6 +28,8 @@ pub(crate) const OUTBOX_PLAN_MIGRATION: crate::schema::Migration = crate::schema
           ) without rowid;",
 };
 
+mod archive_capture;
+
 /// Encrypted local outbox data. The sender resolves placement and filters each field through
 /// signed policy before building a wire envelope. These snapshots must stay on the device.
 #[derive(Serialize, Deserialize)]
@@ -685,6 +687,9 @@ impl<'c> Write<'c> {
             return Ok(());
         }
         let Some(device) = self.sync_capture_device_v2()? else { return Ok(()) };
+        if !self.captures_archive_workspace(table, id, before, after)? {
+            return Ok(());
+        }
         let before = before.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
         let after = after.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
         let mut changes = Vec::new();
