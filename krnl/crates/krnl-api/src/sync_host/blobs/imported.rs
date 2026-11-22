@@ -15,23 +15,26 @@ const PUBLISH: &str = "sync:imported-attachment-publish/1";
 const FETCH: &str = "sync:imported-attachment-fetch/1";
 
 const CLAIMS: &str = "with claims(tbl,id,storage) as (
-    select 1,id,doc ->> '$.storageId' from docMedia
-    union all select 2,id,doc ->> '$.storageId' from issueMedia
-    union all select 3,id,doc ->> '$.storageId' from boardMedia
+    select 1,m.id,m.doc ->> '$.storageId' from docMedia m
+      join docs p on p.id=m.doc ->> '$.docId' where p.doc ->> '$.workspaceId' = ?4
+    union all select 2,m.id,m.doc ->> '$.storageId' from issueMedia m
+      join issues p on p.id=m.doc ->> '$.issueId' where p.doc ->> '$.workspaceId' = ?4
+    union all select 3,m.id,m.doc ->> '$.storageId' from boardMedia m
+      join boards p on p.id=m.doc ->> '$.boardId' where p.doc ->> '$.workspaceId' = ?4
 )
 select tbl,id from claims
 where (tbl,id) > (?1,?2) and storage is not null
   and exists(select 1 from _storage s where s.id=claims.storage)=?3
 order by tbl,id limit 32";
 
-fn page(r: &Read<'_>, key: &str, present: bool) -> Result<Vec<(u32, String)>> {
+fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Result<Vec<(u32, String)>> {
     let cursor: Option<String> =
         r.conn().query_row("select value from meta where key=?1", [key], |r| r.get(0)).optional()?;
     let cursor = cursor.as_deref().map(serde_json::from_str::<(u32, String)>).transpose()?.unwrap_or_default();
     let rows = r
         .conn()
         .prepare_cached(CLAIMS)?
-        .query_map((cursor.0, &cursor.1, present), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map((cursor.0, &cursor.1, present, workspace.id()), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<krnl_store::rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -40,7 +43,8 @@ fn save(store: &Store, key: &str, cursor: Option<&(u32, String)>) -> Result<()> 
     store.write(|w| {
         let value = serde_json::to_string(&cursor.cloned().unwrap_or_default())?;
         w.conn().execute(
-            "insert into meta values (?1,?2) on conflict(key) do update set value=excluded.value",
+            "insert into meta values (?1,?2) on conflict(key) do update set value=excluded.value
+             where value <> excluded.value",
             (key, value),
         )?;
         Ok(())
@@ -67,7 +71,8 @@ impl SyncHost {
             if done {
                 return Ok(None);
             }
-            Ok(Some((manifest.workspace, page(r, PUBLISH, true)?)))
+            let rows = page(r, PUBLISH, &manifest.workspace, true)?;
+            Ok(Some((manifest.workspace, rows)))
         })?
         else {
             return Ok(false);
@@ -124,7 +129,8 @@ impl SyncHost {
             let Some(manifest) = active_sync_manifest(r)?.filter(|manifest| manifest.import.is_some()) else {
                 return Ok(None);
             };
-            Ok(Some((manifest.workspace, page(r, FETCH, false)?)))
+            let rows = page(r, FETCH, &manifest.workspace, false)?;
+            Ok(Some((manifest.workspace, rows)))
         })?;
         let Some((workspace, rows)) = snapshot else { return Ok(None) };
         let state = signed_state(&self.profile, &workspace)?;
