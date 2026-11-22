@@ -64,7 +64,7 @@ mod databases;
 mod delete_forever;
 mod deletions;
 pub(crate) mod devmode;
-mod devmode_http;
+pub(crate) mod devmode_http;
 pub(crate) mod doc_content;
 mod doc_mentions;
 pub(crate) mod doc_move_in;
