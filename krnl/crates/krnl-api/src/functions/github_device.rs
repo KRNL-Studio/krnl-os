@@ -25,7 +25,7 @@ pub(crate) use transport::api;
 use transport::{oauth, OAuth, OAuthError, ENDPOINT};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) const PATH: &str = "/api/native/github";
 const VERIFY_URL: &str = "https://github.com/login/device";

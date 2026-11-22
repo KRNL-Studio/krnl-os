@@ -81,7 +81,7 @@ pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
 pub(crate) mod github;
-mod github_actions;
+pub(crate) mod github_actions;
 pub(crate) mod github_device;
 pub(crate) mod github_http;
 mod github_ingest;
