@@ -37,6 +37,7 @@ const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
 const CATCH_UP: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const STOP_STATUS_GRACE: Duration = Duration::from_secs(1);
 const BUDGET: usize = 8;
 
 /// A database has one sync directory, even when there are several databases in its parent.
@@ -191,6 +192,11 @@ struct PullRound {
     peer_offline: bool,
 }
 
+enum ProfileRefresh {
+    Terminal(SyncState),
+    Enrolled { phase: Onboarding, signed: Box<SignedState> },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SealProgress {
     Pending,
@@ -298,24 +304,35 @@ impl Control {
         }
     }
 
-    fn refresh(&self, settings: &Settings, startup: bool) -> Result<Onboarding> {
+    fn load_profile(&self, settings: &Settings, startup: bool) -> Result<ProfileRefresh> {
         if let Some(terminal) = self.terminal(settings)? {
-            self.stopped(terminal, false);
-            return Ok(Onboarding::NotStarted);
+            return Ok(ProfileRefresh::Terminal(terminal));
         }
         let profile = self.host()?.enrollment();
-        let result = if startup { profile.recover()? } else { profile.poll_onboarding()? };
-        if let Some(state) = self.signed(settings)? {
-            let device = self.host()?.profile().device.id();
-            let principal = state.shared_principal(&device);
-            self.status.send_modify(|s| {
-                s.workspace_id = state.controls.bootstrap.as_ref().map(|pin| pin.workspace_row.clone());
-                s.person_id = principal.map(|(person, _)| person.0.hex());
-                s.user_id = principal.map(|(_, user)| user.to_owned());
-                s.active = result == Onboarding::Active;
-            });
-        }
-        Ok(result)
+        let phase = if startup { profile.recover()? } else { profile.poll_onboarding()? };
+        let signed = self.signed(settings)?.context("signed workspace is missing")?;
+        Ok(ProfileRefresh::Enrolled { phase, signed: Box::new(signed) })
+    }
+
+    // Only the running task can publish a refresh. A blocking read that finishes
+    // after cancellation must never restore active status or advertise a peer.
+    fn publish_profile(&self, refresh: ProfileRefresh) -> Result<Option<(Onboarding, Box<SignedState>)>> {
+        let (phase, signed) = match refresh {
+            ProfileRefresh::Terminal(state) => {
+                self.stopped(state, false);
+                return Ok(None);
+            }
+            ProfileRefresh::Enrolled { phase, signed } => (phase, signed),
+        };
+        let device = self.host()?.profile().device.id();
+        let principal = signed.shared_principal(&device);
+        self.status.send_modify(|s| {
+            s.workspace_id = signed.controls.bootstrap.as_ref().map(|pin| pin.workspace_row.clone());
+            s.person_id = principal.map(|(person, _)| person.0.hex());
+            s.user_id = principal.map(|(_, user)| user.to_owned());
+            s.active = phase == Onboarding::Active;
+        });
+        Ok(Some((phase, signed)))
     }
 
     /// Register the member ingress withdrawal that must finish before shutdown or removal.
@@ -351,10 +368,10 @@ impl Control {
         }
         let job = self.clone();
         let settings = session.settings.clone();
-        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings, true)).await??;
-        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
+        let refresh = tokio::task::spawn_blocking(move || job.load_profile(&settings, true)).await??;
+        let Some((phase, _)) = self.publish_profile(refresh)? else {
             return Ok(());
-        }
+        };
         if session.settings.paused || !self.status().rollout_enabled {
             self.stopped(SyncState::Off, phase == Onboarding::Active);
             return Ok(());
@@ -382,13 +399,13 @@ impl Control {
 
     async fn stop(&self, session: &mut Session) -> Result<()> {
         if let Some(run) = session.run.take() {
+            run.stop.send_replace(true);
             let status = self.status();
             let state = match status.state {
                 SyncState::Removed | SyncState::UpgradeRequired => status.state,
                 _ => SyncState::Off,
             };
             self.stopped(state, status.active);
-            run.stop.send_replace(true);
             run.task.await?;
         }
         Ok(())
@@ -418,7 +435,12 @@ impl Control {
         let mut sweep = PeerSweep::default();
         while !*stopped.borrow() {
             if !listening {
-                match host.start_local_admission(net.clone()).await {
+                let result = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
+                    result = host.start_local_admission(net.clone()) => result,
+                };
+                match result {
                     Ok(address) => {
                         listening = true;
                         self.status.send_modify(|s| {
@@ -438,7 +460,12 @@ impl Control {
                 }
             }
             let began = Instant::now();
-            match self.round(&mut settings, &mut sweep, &mut stopped, &mut retries).await {
+            let result = tokio::select! {
+                biased;
+                _ = stopped.changed() => break,
+                result = self.round(&mut settings, &mut sweep, &mut retries) => result,
+            };
+            match result {
                 Ok(None) => break,
                 Ok(Some(round)) => {
                     failures = 0;
@@ -473,7 +500,14 @@ impl Control {
                     tracing::debug!(%error, "sync round will retry");
                     // Retry healthy peers as well, even if another peer stays offline.
                     sweep = PeerSweep::default();
-                    if matches!(self.terminal(&settings), Ok(Some(_))) {
+                    let job = self.clone();
+                    let snapshot = settings.clone();
+                    let terminal = tokio::select! {
+                        biased;
+                        _ = stopped.changed() => break,
+                        result = tokio::task::spawn_blocking(move || job.terminal(&snapshot)) => result,
+                    };
+                    if matches!(terminal, Ok(Ok(Some(_)))) {
                         break;
                     }
                     self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
@@ -488,19 +522,28 @@ impl Control {
         if let Err(error) = sealer.await {
             tracing::warn!(%error, "sync sealer stopped unexpectedly");
         }
-        let terminal = if self.status().state == SyncState::Removed {
-            Some(SyncState::Removed)
-        } else {
-            self.terminal(&settings).ok().flatten()
+        let (state, active) = match self.status().state {
+            terminal @ (SyncState::Removed | SyncState::UpgradeRequired) => (terminal, false),
+            _ => {
+                let job = self.clone();
+                let check = tokio::task::spawn_blocking(move || job.terminal(&settings));
+                match tokio::time::timeout(STOP_STATUS_GRACE, check).await {
+                    Ok(Ok(Ok(Some(terminal)))) => (terminal, false),
+                    Ok(Ok(Ok(None))) => (SyncState::Off, self.status().active),
+                    _ => {
+                        tracing::debug!("signed membership could not be rechecked before stopping sync");
+                        (SyncState::Off, false)
+                    }
+                }
+            }
         };
-        self.stopped(terminal.unwrap_or(SyncState::Off), terminal.is_none() && self.status().active);
+        self.stopped(state, active);
         if let Err(error) = host.stop().await {
             tracing::warn!(%error, "could not close the sync endpoint cleanly");
         }
     }
 
-    // A bounded seal batch can run again while a peer pull is waiting on the network.
-    // SyncHost and V2Profile still serialize and checkpoint each captured transaction.
+    // Seal independently of network reads and yield after each captured transaction.
     async fn run_sealer(
         self: Arc<Self>,
         host: Arc<SyncHost>,
@@ -511,10 +554,11 @@ impl Control {
         while !*stopped.borrow() {
             let status = self.status();
             let delay = if status.active && status.address.is_some() {
-                let host = host.clone();
-                let result = tokio::task::spawn_blocking(move || seal_round(&host))
-                    .await
-                    .unwrap_or_else(|error| Err(error.into()));
+                let result = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
+                    result = seal_round(&host) => result,
+                };
                 match result {
                     Ok(sealed) => {
                         failures = 0;
@@ -543,42 +587,35 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         sweep: &mut PeerSweep,
-        stopped: &mut watch::Receiver<bool>,
         retries: &mut PeerRetries,
     ) -> Result<Option<PullRound>> {
-        let _work = tokio::select! {
-            lock = self.work.lock() => lock,
-            _ = stopped.changed() => return Ok(None),
-        };
+        let _work = self.work.lock().await;
         let job = self.clone();
         let snapshot = settings.clone();
-        let (phase, peers) = tokio::task::spawn_blocking(move || {
-            let phase = job.refresh(&snapshot, false)?;
-            if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-                return Ok::<_, anyhow::Error>((phase, Vec::new()));
-            }
-            let host = job.host()?;
-            let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
-            let peers = state
-                .devices
-                .iter()
-                .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
-                .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if phase == Onboarding::Active {
-                crate::scheduler::start(&job.app);
-            }
-            Ok((phase, peers))
+        let (refresh, stored) = tokio::task::spawn_blocking(move || {
+            let refresh = job.load_profile(&snapshot, false)?;
+            let stored = match &refresh {
+                ProfileRefresh::Terminal(_) => None,
+                ProfileRefresh::Enrolled { .. } => read_meta::<Settings>(&job.app.store, SETTINGS)?,
+            };
+            Ok::<_, anyhow::Error>((refresh, stored))
         })
         .await??;
-        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-            return Ok(None);
-        }
+        let Some((phase, state)) = self.publish_profile(refresh)? else { return Ok(None) };
         // Addresses are hints only. The paged transport verifies the remote signed device.
-        if let Some(current) = read_meta::<Settings>(&self.app.store, SETTINGS)? {
+        if let Some(current) = stored {
             settings.peers = current.peers;
         }
         let host = self.host()?;
+        let peers = state
+            .devices
+            .iter()
+            .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
+            .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if phase == Onboarding::Active {
+            crate::scheduler::start(&self.app);
+        }
         let mut round = RoundProgress { more: phase != Onboarding::Active, changed: false };
         let mut error = None;
         let mut reachable = Vec::with_capacity(peers.len());
@@ -603,10 +640,7 @@ impl Control {
                 reachable.push(peer);
                 continue;
             }
-            let result = tokio::select! {
-                result = host.pull_with_imported_files(addr.clone()) => result,
-                _ = stopped.changed() => return Ok(None),
-            };
+            let result = host.pull_with_imported_files(addr.clone()).await;
             match result {
                 Ok(progress) => {
                     retries.0.remove(&peer);
@@ -621,7 +655,9 @@ impl Control {
                     error = Some(failed);
                 }
             }
-            if let Some(terminal) = self.terminal(settings)? {
+            let job = self.clone();
+            let snapshot = settings.clone();
+            if let Some(terminal) = tokio::task::spawn_blocking(move || job.terminal(&snapshot)).await?? {
                 self.stopped(terminal, false);
                 return Ok(None);
             }
@@ -658,11 +694,13 @@ impl Control {
     }
 }
 
-fn seal_round(host: &SyncHost) -> Result<RoundProgress> {
+async fn seal_round(host: &Arc<SyncHost>) -> Result<RoundProgress> {
     for sealed in 0..BUDGET {
-        if host.seal_next()?.is_none() {
+        let host = host.clone();
+        if tokio::task::spawn_blocking(move || host.seal_next()).await??.is_none() {
             return Ok(RoundProgress { more: false, changed: sealed != 0 });
         }
+        tokio::task::yield_now().await;
     }
     Ok(RoundProgress { more: true, changed: true })
 }
@@ -876,6 +914,61 @@ mod tests {
             assert!(!control.status().active);
             let port = control.app.port.get();
             assert!(port.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_pause_and_shutdown_cancel_round_preparation() {
+        for pause in [true, false] {
+            let control = enrolled().await;
+            let host = control.host().unwrap().clone();
+            let (entered, preparing) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                host.enrollment().with_active_policy(|_| {
+                    entered.send(()).unwrap();
+                    let _ = blocked.blocking_recv();
+                    Ok(())
+                })
+            });
+            preparing.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The poll took its work gate and is now waiting for the profile.
+                while control.work.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let stopping = control.clone();
+            let mut action = tokio::spawn(async move {
+                if pause {
+                    stopping
+                        .execute(enrollment::Action::Pause { paused: true })
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| anyhow::anyhow!("{error:?}"))
+                } else {
+                    stopping.shutdown().await
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), &mut action).await;
+            drop(release);
+            hold.await.unwrap().unwrap();
+            match result {
+                Ok(result) => result.unwrap().unwrap(),
+                Err(_) => {
+                    action.await.unwrap().unwrap();
+                    panic!("pause or shutdown waited for a cancelled sync poll to finish preparing");
+                }
+            }
+            assert!(control.session.lock().await.run.is_none());
+            assert!(control.status().address.is_none());
+            assert_eq!(control.status().state, SyncState::Off);
+            assert_eq!(control.status().paused, pause);
+            assert_eq!(control.status().active, pause);
+            control.shutdown().await.unwrap();
         }
     }
 
