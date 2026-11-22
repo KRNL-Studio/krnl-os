@@ -100,3 +100,93 @@ fn only_the_pinned_owner_can_win_a_removal_race() {
     assert!(state.live_device(&f.b_profile.device.id()).is_none());
     assert_eq!(state.controls.policies[&v2_address(&f.issues)].epoch, 2);
 }
+
+#[tokio::test]
+async fn offline_removed_endpoint_receives_only_missing_causal_controls() {
+    use crate::net::framing::{PageRequest, Target};
+    use crate::net::V2Node;
+
+    let f = Fixture::new(true);
+    let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+    let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+    let b = f.b.start(Net::loopback(), admission.clone()).await.unwrap();
+    let before = f.b.graph().unwrap().0;
+    let mut ended = false;
+    for _ in 0..4 {
+        let page = b.pull(a.addr(), V2Profile::control_request()).await.unwrap();
+        if !page.more {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended);
+    b.shutdown().await.unwrap();
+
+    let ancestor = SignedEntry::sign(
+        Some(before.workspace),
+        before.heads.clone(),
+        now_ms(),
+        &Body::Merge,
+        &f.a_profile.device,
+    );
+    f.a.retain_controls(std::slice::from_ref(&ancestor)).unwrap();
+    let retained = f.issue(&f.b_profile, "retained after removal");
+    f.b.seal_outbox().unwrap();
+    let own_stream = f.stream(&f.b_profile);
+    transfer_route(&f.b, &f.a, V2HistoryRoute::Batch(own_stream.clone())).unwrap();
+    let cut = f.a.db().v2_accepted_head(&own_stream).unwrap();
+    let excluded = f.issue(&f.b_profile, "past the cut");
+    f.b.seal_outbox().unwrap();
+
+    let retired = f.b_profile.device.id();
+    let removal = f.a.author_removal(|_| Ok(RemovalTarget::Device(retired))).unwrap();
+    assert!(transfer_route(&f.b, &f.a, V2HistoryRoute::Batch(own_stream.clone())).is_err());
+    assert!(f.a_profile.store.read(|r| r.get(Table::Issues, &excluded)).unwrap().is_none());
+    let rotations = f.a.graph().unwrap().0.controls.head.unwrap();
+    let after = f.a.graph().unwrap().0;
+    let stranger = SignedEntry::sign(
+        Some(before.workspace), after.heads, now_ms(), &Body::Merge, &f.a_profile.device,
+    );
+    f.a.retain_controls(std::slice::from_ref(&stranger)).unwrap();
+
+    drop(f.b);
+    drop(f.b_profile);
+    let restored = f.b_disk.reopen(f.b_pub);
+    let unknown = DeviceKeys::from_root(DeviceRoot::generate());
+    let unregistered = V2Node::start(
+        &unknown, restored.profile.db.clone(), Net::loopback(), restored.clone(), admission.clone(),
+    ).await.unwrap();
+    assert!(unregistered.pull(a.addr(), V2Profile::control_request()).await.is_err());
+    unregistered.shutdown().await.unwrap();
+    let b = restored.start(Net::loopback(), admission).await.unwrap();
+    let stream = V2Stream { scope: f.issues.clone(), author: f.a_profile.device.id() };
+    let hash = ancestor.hash();
+    let payloads = [
+        Target::History(V2HistoryRoute::Batch(stream.clone())),
+        Target::History(V2HistoryRoute::Key(f.issues.clone(), retired)),
+        Target::History(V2HistoryRoute::Blob(f.issues.clone())),
+        Target::Proof { stream, hash, offset: 0 },
+        Target::Inventory { scope: f.issues.clone(), after: 0 },
+        Target::BlobPart { scope: f.issues, manifest: hash, offset: 0 },
+    ];
+    for target in payloads {
+        let request = PageRequest { targets: vec![target.clone()], start_at: 0 };
+        assert!(b.pull(a.addr(), request).await.is_err());
+        let mixed = PageRequest { targets: vec![Target::History(V2HistoryRoute::Control), target], start_at: 0 };
+        assert!(b.pull(a.addr(), mixed).await.is_err());
+    }
+    assert!(restored.graph().unwrap().0.live_device(&retired).is_some());
+    let page = b.pull(a.addr(), V2Profile::control_request()).await.unwrap();
+    assert_eq!(page.committed, 2, "the missing merge and removal are the only records");
+    assert!(!page.more);
+    let (state, entries) = restored.graph().unwrap();
+    assert_eq!(state.devices[&retired].removed_by, Some(removal));
+    assert!(entries.contains_key(&ancestor.hash()));
+    assert!(!entries.contains_key(&rotations));
+    assert!(!entries.contains_key(&stranger.hash()));
+    assert_eq!(restored.db().v2_accepted_head(&own_stream).unwrap(), cut);
+    assert!(restored.profile.store.read(|r| r.get(Table::Issues, &excluded)).unwrap().is_none());
+    assert!(restored.profile.store.read(|r| r.get(Table::Issues, &retained)).unwrap().is_some());
+    b.shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
+}

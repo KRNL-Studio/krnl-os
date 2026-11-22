@@ -16,6 +16,15 @@ pub(crate) struct RemovalRotation {
 }
 
 impl SyncDb {
+    pub(crate) fn removal_control(&self, hash: Hash32) -> Result<SignedEntry> {
+        let bytes: Vec<u8> =
+            self.db
+                .lock()
+                .unwrap()
+                .query_row("select body from entries where hash = ?1", [hash.0], |row| row.get(0))?;
+        Ok(postcard::from_bytes(&bytes)?)
+    }
+
     pub(crate) fn prepare_v2_removal(&self, intent: &RemovalIntent) -> Result<()> {
         let bytes = postcard::to_stdvec(intent)?;
         self.db.lock().unwrap().execute("insert into kv (k, v) values (?1, ?2)", (INTENT, bytes))?;

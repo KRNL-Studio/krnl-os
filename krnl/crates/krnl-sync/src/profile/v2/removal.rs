@@ -237,3 +237,18 @@ impl RemovalTarget {
         }
     }
 }
+
+impl V2Profile {
+    pub(super) fn removal_for_endpoint(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+        let _gate = self.profile.busy.lock().unwrap();
+        let (state, _) = self.graph()?;
+        ensure!(state.live_device(&self.profile.device.id()).is_some(), "local device is no longer enrolled");
+        let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
+        let id = device.card.device;
+        if state.live_device(&id).is_some() {
+            return Ok(None);
+        }
+        let removed = device.removed_by.context("peer has no effective signed removal")?;
+        Ok(Some((id, removed)))
+    }
+}
