@@ -19,7 +19,7 @@ mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_caller;
-mod agent_dispatch;
+pub(crate) mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
 mod agent_hooks_tests;
@@ -108,6 +108,7 @@ pub(crate) mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
+pub(crate) use runs::{authorize_signed_release, release_from_signed_member};
 mod scan;
 mod search;
 mod session_route;

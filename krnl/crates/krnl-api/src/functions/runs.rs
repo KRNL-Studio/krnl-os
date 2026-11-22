@@ -918,10 +918,14 @@ pub(crate) fn cancel_run(ctx: &Ctx, w: &Write, me: &Doc, run: &Doc) -> AppResult
 /// nothing the run started is still going on that device. A run not yet ended is cancelled too.
 /// TS: hub/convex/runs.ts:374
 pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    release_as(ctx, w, a, None)
+}
+
+fn release_as(ctx: &Ctx, w: &Write, a: Value, signed_member: Option<&Doc>) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)? else { return Err(fail("not_found", "No such run")) };
     let Some(key_id) = release_key_of(&run) else { return Err(fail("not_found", "That run holds no device")) };
-    let me = own_device(ctx, w, key_id)?;
+    let me = own_device(ctx, w, key_id, signed_member)?;
     release_hold(w, &me, &run)?;
     Ok(Value::Null)
 }
@@ -936,9 +940,13 @@ struct DeviceArgs {
 
 /// Release the confirmed runs, or the legacy device batch. TS: hub/convex/runs.ts releaseDevice.
 pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    release_device_as(ctx, w, a, None)
+}
+
+fn release_device_as(ctx: &Ctx, w: &Write, a: Value, signed_member: Option<&Doc>) -> AppResult<Value> {
     let DeviceArgs { key_id, run_ids } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
-    let me = own_device(ctx, w, &key_id)?;
+    let me = own_device(ctx, w, &key_id, signed_member)?;
     let rows = if let Some(run_ids) = run_ids {
         if run_ids.len() > 100 {
             return Err(fail("bad_request", "Release at most 100 runs at a time"));
@@ -973,11 +981,41 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(n))
 }
 
+pub(crate) fn release_from_signed_member(
+    ctx: &Ctx,
+    w: &Write,
+    args: Value,
+    member: &Doc,
+    all: bool,
+) -> AppResult<Value> {
+    if all {
+        release_device_as(ctx, w, args, Some(member))
+    } else {
+        release_as(ctx, w, args, Some(member))
+    }
+}
+
+pub(crate) fn authorize_signed_release(ctx: &Ctx, r: &Read, raw: Value, member: &Doc, all: bool) -> AppResult<()> {
+    let key = if all {
+        let args: DeviceArgs = args(raw)?;
+        id_arg(&args.key_id, Table::ApiKeys, "keyId")?;
+        args.key_id
+    } else {
+        let run = r.get(Table::Runs, &run_arg(raw)?)?.ok_or_else(|| fail("not_found", "No such run"))?;
+        release_key_of(&run).ok_or_else(|| fail("not_found", "That run holds no device"))?.to_owned()
+    };
+    own_device(ctx, r, &key, Some(member))?;
+    Ok(())
+}
+
 /// TS: hub/convex/runs.ts ownDevice
-fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
-    let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
-    let me = require_member(ctx, w, str_of(&key, "workspaceId"))?;
-    if !can_release_device(w, &me, &key)? {
+fn own_device(ctx: &Ctx, r: &Read, key_id: &str, signed_member: Option<&Doc>) -> AppResult<Doc> {
+    let Some(key) = r.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
+    let me = match signed_member {
+        Some(member) => member.clone(),
+        None => require_member(ctx, r, str_of(&key, "workspaceId"))?,
+    };
+    if !can_release_device(r, &me, &key)? {
         return Err(fail("forbidden", "Only the person who owns this device can release its runs"));
     }
     Ok(me)

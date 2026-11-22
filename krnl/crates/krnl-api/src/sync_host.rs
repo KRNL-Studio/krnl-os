@@ -31,6 +31,8 @@ const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
 const IMPORT_PATH: &str = "knowledge:importDocument";
+const RELEASE_PATH: &str = "runs:release";
+const RELEASE_DEVICE_PATH: &str = "runs:releaseDevice";
 const SCOPED_LEVELS: [(ControlFeature, &str); 4] = [
     (ControlFeature::Boards, "boards"),
     (ControlFeature::Chat, "chat"),
@@ -456,14 +458,13 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
             && ctx.user(w)?.as_ref().and_then(|row| row.get("_id")).and_then(Value::as_str) == Some(user),
         AppError::Unauthenticated,
     )?;
-    let checked = std::cell::RefCell::new(Vec::with_capacity(2));
+    let checked = std::cell::RefCell::new(Vec::<Scope>::with_capacity(2));
     knowledge::move_in_signed_scope(ctx, w, args, &|place| {
         let scope = doc_scope(w, &state, &manifest.workspace, place)?;
         let mut checked = checked.borrow_mut();
-        // The move leaf resolves origin and destination before replaying folder lookups.
-        // Content and metadata must both survive before cross-audience copies can be exposed.
+        // The leaf resolves origin and destination before it mutates either audience.
         if checked.len() == 1 && checked[0] != scope {
-            return Err(AppError::app("unavailable", "Moving a page to another shared audience is unavailable"));
+            return Err(knowledge_moves::MovePlan::refusal(checked[0].clone(), scope));
         }
         if checked.len() < 2 {
             checked.push(scope.clone());
@@ -552,7 +553,10 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
     let is_signed_call = |call: &Value| {
         matches!(
             (call["kind"].as_str(), call["path"].as_str()),
-            (Some("mutation"), Some(ROLE_PATH | ACCESS_PATH)) | (Some("action"), Some(IMPORT_PATH))
+            (
+                Some("mutation"),
+                Some(ROLE_PATH | ACCESS_PATH | RELEASE_PATH | RELEASE_DEVICE_PATH | knowledge_moves::MOVE_PATH)
+            ) | (Some("action"), Some(IMPORT_PATH))
         )
     };
     if !calls.iter().any(is_signed_call) {
@@ -597,16 +601,25 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         };
         let host = host.clone();
         let caller = caller.clone();
-        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
         let path = call["path"].as_str().expect("selected signed call").to_owned();
-        if path == IMPORT_PATH {
+        if path == knowledge_moves::MOVE_PATH {
+            results[index] = host.move_from_rpc(caller, call, op.as_deref()).await;
+            continue;
+        }
+        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        let command = match path.as_str() {
+            IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
+            RELEASE_PATH | RELEASE_DEVICE_PATH => {
+                Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
             let request = op.as_deref().map_or_else(rand::random, |op| {
                 krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
             });
-            results[index] = host
-                .forward_command(caller, authority_transport::Command::Import { args }, request)
-                .await
-                .unwrap_or_else(|error| error.to_result());
+            results[index] =
+                host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
             continue;
         }
         results[index] =
@@ -1106,3 +1119,6 @@ mod tests;
 
 mod authority_transport;
 mod blobs;
+mod knowledge_moves;
+mod runner_forward;
+pub(crate) use runner_forward::forward as forward_runner;

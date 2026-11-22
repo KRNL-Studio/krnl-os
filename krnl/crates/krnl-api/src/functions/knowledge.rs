@@ -218,6 +218,25 @@ pub(crate) fn move_in_signed_scope(ctx: &Ctx, w: &Write, args: Value, scope: &ed
     edit::move_rpc(ctx, w, args, Some(scope))
 }
 
+/// The authority host supplies the member from its authenticated signed principal.
+pub(crate) fn move_in_signed_scope_for_member(
+    ctx: &Ctx,
+    w: &Write,
+    member: &Doc,
+    raw: Value,
+    scope: &edit::MoveScope<'_>,
+) -> AppResult<Value> {
+    let a: edit::MoveArgs = args(raw)?;
+    id_arg(&a.doc_id, Table::Docs, "docId")?;
+    if let Some(parent) = &a.parent_id {
+        id_arg(parent, Table::Docs, "parentId")?;
+    }
+    if let Some(Some(folder)) = &a.folder_id {
+        id_arg(folder, Table::Folders, "folderId")?;
+    }
+    edit::move_with_scopes(ctx, w, member, a, Some(scope))
+}
+
 /// Rebuild the local metadata projection after committed sync apply or cut repair.
 #[allow(dead_code)]
 pub(crate) fn project_shared_metadata(w: &Write, id: &str) -> AppResult<()> {
