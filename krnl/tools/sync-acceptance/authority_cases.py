@@ -177,7 +177,7 @@ def human_queue_race(run):
                 call["opId"] = op
             def send(left):
                 (reply,) = core.request("POST", "/api/rpc", {"calls": [call]}, timeout=left)["results"]
-                if core is b and op and reply.get("errorData", {}).get("code") == "unavailable":
+                if core is b and op and run.authority_refused(path, reply.get("errorData", {})):
                     return None
                 return reply
 
@@ -263,7 +263,7 @@ def native_runner_host_move(run):
                 try:
                     return (b.rpc("mutation", path, args, op_id=op_id, timeout=left),)
                 except H1["RpcError"] as error:
-                    if error.data.get("code") == "unavailable":
+                    if run.authority_refused(path, error.data):
                         return None
                     raise
 
@@ -309,9 +309,7 @@ def replica_owned_runner(run):
             def send(left):
                 code, body = runner_call(b, left, key, agent, action, args)
                 error = body.get("error", {})
-                if error.get("code") == "unavailable" and (
-                    error.get("message") == "The shared workspace authority is unavailable"
-                ):
+                if run.authority_refused(action, error):
                     return None
                 return code, body
 
