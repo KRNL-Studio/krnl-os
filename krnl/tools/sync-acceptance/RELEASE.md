@@ -141,8 +141,8 @@ request and reply, independently of the 90-second up-to-date barrier. The first 
 pull comes from its framing trace, normalized with the recorded clock-offset sample. The same
 timers are recorded on pairing runs. The attachment-only rerun uses `--workload attachments
 --blob-timeout 120 --large-blob-timeout 150`. Upload and post-finish receive each get their own
-window. A start refusal records the server error, request ID and sync state independently of
-a receiver that missed a completed upload.
+window. A start refusal copies the response body, request ID and the same-host sync status into its own
+fixture receipt. A receiver deadline after a completed upload has a separate result.
 
 A follow-up burst can use `--late-seed-timeout 180` to give a slow signed seed another window.
 The original seed deadline remains a separate assertion. The burst still measures 90 seconds
