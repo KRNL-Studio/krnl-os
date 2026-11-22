@@ -176,7 +176,7 @@ export function RecoveredCopy({ copy, getToken, onClose }: {
               <pre key={file.path} className="min-w-0 whitespace-pre-wrap break-words rounded-md border p-3 text-sm">{file.text}</pre>
             ))}
             {!loaded.page.files.length && loaded.page.rows.map((row, index) => (
-              <details key={String(row._id ?? index)} className="rounded-md border p-3">
+              <details key={typeof row._id === 'string' ? row._id : index} className="rounded-md border p-3">
                 <summary className="break-words">{rowTitle(row)}</summary>
                 <div className="min-w-0 pt-2 text-sm"><RecoveredFields fields={row} /></div>
               </details>
