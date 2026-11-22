@@ -68,25 +68,24 @@ pub(super) struct AgentCall {
     bearer_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<RunnerBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_token_hash: Option<String>,
     agent: String,
     args: Value,
     session: Option<Session>,
 }
 
-pub(crate) fn accept_shared_queue_revision(app: &App, args: &Value) -> bool {
-    AgentOperation::queue_claim(args) && app.store.read(|r| Ok(is_hosted(app, r)?)).unwrap_or(false)
-}
-
 pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply> {
     let action = AgentOperation::of(call.action, call.args)?;
     let host = app.sync.0.lock().unwrap().upgrade()?;
-    if call.grant_token_hash.is_some() || !app.store.read(|r| Ok(is_hosted(app, r)?)).ok()? {
+    if (action.runner() && call.grant_token_hash.is_some()) || !app.store.read(|r| Ok(is_hosted(app, r)?)).ok()? {
         return None;
     }
     let mut agent_call = AgentCall {
         action,
-        bearer_hash: call.token_hash.to_owned(),
+        bearer_hash: if call.grant_token_hash.is_some() { String::new() } else { call.token_hash.to_owned() },
         binding: None,
+        grant_token_hash: call.grant_token_hash.map(str::to_owned),
         agent: call.agent.to_owned(),
         args: call.args.clone(),
         session: call.session,
@@ -156,7 +155,9 @@ impl SyncHost {
             let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
             let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
             let mut token_hash = agent_call.bearer_hash;
+            let mut authority_member = None;
             if agent_call.action.runner() {
+                ensure!(agent_call.grant_token_hash.is_none(), AppError::forbidden());
                 let direct = app.store.read(|read| match check_runner_key(read, workspace, user, &token_hash) {
                     Ok(_) => Ok(true),
                     Err(AppError::Unauthenticated) => Ok(false),
@@ -173,14 +174,20 @@ impl SyncHost {
                     token_hash = binding.bind(&app.store, workspace, user, device.card.device, &token_hash)?;
                 }
             } else {
-                app.store.read(|r| {
+                let (member, key_hash) = app.store.read(|r| {
                     let member = peer_member(r, workspace, user)?;
+                    let member = str_of(&member, "_id").to_owned();
+                    let key_hash = if let Some(grant) = &agent_call.grant_token_hash {
+                        crate::functions::mcp_oauth::authority_queue_agent(&app, r, grant, &member, &agent_call.agent)?
+                            .ok_or_else(|| AppError::app("forbidden", agent_dispatch::REVOKED_CONNECTION))?
+                            .token_hash
+                    } else {
+                        token_hash
+                    };
                     let ctx = Ctx::new(&app, &app.identity);
-                    let actor =
-                        crate::functions::agent_api::caller_for(&ctx, r, &token_hash, &agent_call.agent, false)?;
+                    let actor = crate::functions::agent_api::caller_for(&ctx, r, &key_hash, &agent_call.agent, false)?;
                     ensure!(
-                        actor.key.get("workspaceId") == member.get("workspaceId")
-                            && actor.key.get("createdBy") == member.get("_id"),
+                        str_of(&actor.key, "workspaceId") == workspace && str_of(&actor.key, "createdBy") == member,
                         AppError::Unauthenticated
                     );
                     ensure!(
@@ -188,8 +195,10 @@ impl SyncHost {
                             || AgentOperation::queue_claim(&agent_call.args),
                         AppError::BadArgs("Send a shared queue claim separately from other issue changes".into())
                     );
-                    Ok(())
+                    Ok((member, key_hash))
                 })?;
+                authority_member = Some(member);
+                token_hash = key_hash;
             }
             let arg_keys = agent_call.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
             let call = Dispatch {
@@ -198,12 +207,16 @@ impl SyncHost {
                 action: agent_call.action.path(),
                 args: &agent_call.args,
                 arg_keys,
-                grant_token_hash: None,
+                grant_token_hash: agent_call.grant_token_hash.as_deref(),
                 session: agent_call.session,
             };
             // The existing R3 ledger owns retry and launch-permit semantics. The transport
             // never replays a cached permit after the authority stops returning it.
-            Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
+            let reply = match (call.grant_token_hash, authority_member.as_deref()) {
+                (Some(_), Some(member)) => agent_dispatch::dispatch_authority_queue(&app, &call, member),
+                _ => agent_dispatch::dispatch(&app, &call),
+            };
+            Ok(serde_json::to_value(reply)?)
         })
         .map_err(crate::rpc::app_error)
     }
