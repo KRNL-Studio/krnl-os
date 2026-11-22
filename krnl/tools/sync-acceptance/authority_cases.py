@@ -133,26 +133,27 @@ def human_queue_race(run):
         })
         require(issue_row(b, issue_id) is None, "the queue was replicated before the authority test")
 
-        def queue_call(path, args, op=None):
+        def queue_call(path, args, op=None, *, core=b):
             call = {"kind": "mutation", "path": path, "args": args}
             if op:
                 call["opId"] = op
-            (reply,) = b.request("POST", "/api/rpc", {"calls": [call]})["results"]
+            (reply,) = core.request("POST", "/api/rpc", {"calls": [call]})["results"]
             return reply
 
         def claim(op):
             return queue_call("workQueue:claim", {"issueId": issue_id, "revision": 1}, op)
 
         requests = (uuid4().hex, uuid4().hex)
-        replies = race(claim, requests, harness.timeout)
-        won = [(op, reply) for op, reply in zip(requests, replies) if reply["status"] == "success"]
-        denied = [reply.get("errorData", {}).get("code") for reply in replies if reply["status"] == "error"]
-        require(len(won) == 1 and denied == ["conflict"], f"expected one claim and one conflict, got {denied}")
-        (winner, first), = won
-        require(first["value"]["revision"] == 2 and claim(winner) == first,
+        first, second = race(claim, requests, harness.timeout)
+        require(first["status"] == "success" and second == first and first["value"]["revision"] == 2,
+                "two claims by the same signed member did not return one revision receipt")
+        require(claim(requests[0]) == first,
                 "retrying the winning signed queue request changed its receipt")
         require(issue_row(a, issue_id)["workQueue"]["attempts"] == 1,
                 "the authority consumed more than one queue attempt")
+        other = queue_call("workQueue:claim", {"issueId": issue_id, "revision": 1}, uuid4().hex, core=a)
+        require(other.get("errorData", {}).get("code") in ("conflict", "forbidden"),
+                "the other signed member acquired the same queue attempt")
         submission = {
             "issueId": issue_id, "revision": 1, "summary": "Fixture work completed",
             "pullRequest": "https://github.com/example/project/pull/3", "evidenceUrl": "https://example.com/evidence",
