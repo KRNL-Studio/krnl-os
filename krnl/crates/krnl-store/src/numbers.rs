@@ -285,6 +285,14 @@ impl Read<'_> {
     }
 }
 
+impl Read<'_> {
+    /// Check the project’s admitted block claims before walking its issue rows.
+    pub fn overlapping_issue_number_blocks(project: &Doc) -> bool {
+        let claims = Claims::read(project);
+        claims.winners.len() < claims.all.len()
+    }
+}
+
 impl Write<'_> {
     /// Allocates a number and supplies the issue's shared placement-independent assignment field.
     pub fn allocate_issue_number(&self, project: &str) -> Result<(i64, Doc)> {

@@ -159,6 +159,7 @@ mod issue_bulk_move_tests;
 mod issue_bulk_tests;
 mod issue_views;
 mod issues;
+pub(crate) use issues::{settle_issue_numbers, ISSUE_NUMBER_SETTLEMENT_PAGE};
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;
