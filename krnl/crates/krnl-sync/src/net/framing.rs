@@ -160,7 +160,8 @@ pub trait V2Host: Send + Sync + 'static {
     /// A durable, exact receipt for a complete item. Used when resuming after a lost ACK.
     fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool>;
     /// On success, a complete item (or an explicit refusal or inventory cursor) is durably
-    /// processed. For chunks the payload is in encrypted staging. This method must be idempotent.
+    /// processed. A single-frame payload arrives in the item. Multi-frame payloads are
+    /// in encrypted staging. This method must be idempotent.
     fn commit(&self, peer: DeviceId, target: &Target, item: &PageItem, staging: &SyncDb) -> Result<()>;
 }
 
@@ -404,6 +405,12 @@ impl Transport {
                 self.discard_stage(&mut stages, peer)?;
             }
             return Ok(());
+        }
+        if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
+            // A complete frame has no prefix to recover. Its durable receipt belongs
+            // to the host commit, and a lost ACK can replay the complete frame.
+            self.discard_stage(&mut stages, peer)?;
+            return self.host.commit(peer, target, item, &self.db);
         }
         if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
             ensure!(chunk.offset == 0, "v2 transfer has no staged prefix");
