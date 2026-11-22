@@ -1232,34 +1232,25 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
         return Err(anyhow!("the first entry is malformed"));
     }
     let mut graph = Graph::new(workspace, opened);
-    // Establish the opt-in using only its signed ancestry. Legacy membership mutations arriving
-    // concurrently cannot change the founder set or bypass the witnessed membership chain.
-    let activation = graph.order.iter().copied().find(|hash| {
-        let entry = &opened[hash];
-        let Some(ControlRecord { change: Control::Backup(change), .. }) = &entry.control else { return false };
-        let backup::Change::Activate(opt_in) = change.as_ref() else { return false };
-        if !graph.receipts.get(hash).is_some_and(|receipts| {
-            receipts.iter().any(|(key, r)| *key == opt_in.receipt_key && r.kind == ReceiptKind::Activate)
-        }) {
-            return false;
-        }
-        let mut ancestry = graph.ancestors[hash].clone();
-        ancestry.insert(*hash);
-        let subset = opened
-            .iter()
-            .filter(|(h, e)| ancestry.contains(h) || e.receipt.as_ref().is_some_and(|(_, r)| r.successor == *hash))
-            .map(|(h, e)| (*h, e.clone()))
-            .collect();
-        let mut historical = Graph::new(workspace, &subset);
-        replay_graph(&mut historical).controls.backup.is_some_and(|w| w.activation == *hash)
-    });
-    if let Some(activation) = activation {
-        graph.activation = Some(activation);
+    loop {
+        graph.activation = graph.verified_activation();
+        let (mut state, authorities) = replay_graph(&mut graph);
+        let terminal = state.controls.backup.as_ref().filter(|w| !w.enabled()).map(|w| w.receipt.successor);
+        let Some(terminal) = terminal.filter(|hash| Some(*hash) == state.controls.head && graph.after_terminal(hash))
+        else {
+            return Ok(state);
+        };
+        // An accepted terminal freezes the old epoch. Its descendants are replayed
+        // from this membership, including devices changed by witnessed controls.
+        // A descendant temporarily refused in the old epoch gets checked afresh.
+        state.refused.retain(|(hash, _)| !graph.follows(hash, &terminal));
+        state.unknown.retain(|hash| !graph.follows(hash, &terminal));
+        state.too_new.retain(|hash| !graph.follows(hash, &terminal));
+        graph.terminal = Some(Terminal { hash: terminal, state, authorities });
     }
-    Ok(replay_graph(&mut graph))
 }
 
-fn replay_graph(graph: &mut Graph<'_>) -> State {
+fn replay_graph(graph: &mut Graph<'_>) -> (State, Vec<(Hash32, DeviceId)>) {
     let (run, voided) = settle_membership(graph);
     run.into_state(graph, voided)
 }
@@ -1358,6 +1349,13 @@ enum Target {
     Device(DeviceId),
 }
 
+#[derive(Clone)]
+struct Terminal {
+    hash: Hash32,
+    state: State,
+    authorities: Vec<(Hash32, DeviceId)>,
+}
+
 /// The entries in one order, with their ancestors and what can be checked once.
 struct Graph<'a> {
     workspace: WorkspaceId,
@@ -1366,6 +1364,7 @@ struct Graph<'a> {
     ancestors: BTreeMap<Hash32, BTreeSet<Hash32>>,
     waiting: Vec<Hash32>,
     activation: Option<Hash32>,
+    terminal: Option<Terminal>,
     receipts: BTreeMap<Hash32, Vec<(SignPub, ControlReceipt)>>,
     /// Signatures inside entries (device cards, joins), checked once per replay however many runs
     /// settling takes. They depend on nothing else in the log.
@@ -1461,6 +1460,7 @@ impl<'a> Graph<'a> {
             ancestors,
             waiting,
             activation: None,
+            terminal: None,
             receipts,
             sound,
             owner_of,
@@ -1471,6 +1471,41 @@ impl<'a> Graph<'a> {
             partners: BTreeMap::new(),
             sealing,
         }
+    }
+
+    fn after_terminal(&self, hash: &Hash32) -> bool {
+        self.terminal.as_ref().is_none_or(|terminal| self.follows(hash, &terminal.hash))
+    }
+
+    /// Validate opt-in against its own ancestry. Concurrent legacy mutations cannot
+    /// change the founder set or cross the next accepted activation.
+    fn verified_activation(&self) -> Option<Hash32> {
+        self.order.iter().copied().filter(|hash| self.after_terminal(hash)).find(|hash| {
+            let entry = &self.opened[hash];
+            let Some(ControlRecord { change: Control::Backup(change), .. }) = &entry.control else { return false };
+            let backup::Change::Activate(opt_in) = change.as_ref() else { return false };
+            if !self.receipts.get(hash).is_some_and(|receipts| {
+                receipts.iter().any(|(key, r)| *key == opt_in.receipt_key && r.kind == ReceiptKind::Activate)
+            }) {
+                return false;
+            }
+            let ancestry = &self.ancestors[hash];
+            let subset = self
+                .opened
+                .iter()
+                .filter(|(h, e)| {
+                    *h == hash
+                        || ancestry.contains(h)
+                        || e.receipt
+                            .as_ref()
+                            .is_some_and(|(_, r)| &r.successor == hash || ancestry.contains(&r.successor))
+                })
+                .map(|(h, e)| (*h, e.clone()))
+                .collect();
+            let mut historical = Graph::new(&self.workspace, &subset);
+            historical.terminal = self.terminal.clone();
+            replay_graph(&mut historical).0.controls.backup.is_some_and(|w| w.activation == *hash)
+        })
     }
 
     /// Ranks the entries that may take rights away, from how each author stood in the log as they
@@ -1493,10 +1528,13 @@ impl<'a> Graph<'a> {
     }
 
     fn rank(&mut self) {
+        self.standing.clear();
+        self.takes.clear();
+        self.partners.clear();
         let candidates: Vec<Hash32> = self
             .order
             .iter()
-            .filter(|h| !self.unwitnessed_membership(h) && self.target(h).is_some())
+            .filter(|h| self.after_terminal(h) && !self.unwitnessed_membership(h) && self.target(h).is_some())
             .copied()
             .collect();
         for h in &candidates {
@@ -1668,7 +1706,11 @@ impl<'a> Graph<'a> {
 
     /// Entries by `target` that neither follow `r` nor are followed by it.
     fn concurrent_by(&self, target: &Target, r: &Hash32) -> Vec<Hash32> {
-        self.order.iter().filter(|e| self.by(target, e) && self.concurrent(e, r)).copied().collect()
+        self.order
+            .iter()
+            .filter(|e| self.after_terminal(e) && self.by(target, e) && self.concurrent(e, r))
+            .copied()
+            .collect()
     }
 
     /// Replay in order, leaving out the entries `leave_out` names.
@@ -1676,8 +1718,8 @@ impl<'a> Graph<'a> {
         let Body::Genesis { name, license, origin, .. } = &self.opened[&self.workspace.0].body else {
             unreachable!("checked before")
         };
-        let mut run = Run {
-            state: State {
+        let mut state = self.terminal.as_ref().map_or_else(
+            || State {
                 workspace: self.workspace,
                 name: name.clone(),
                 license: license.clone(),
@@ -1696,12 +1738,15 @@ impl<'a> Graph<'a> {
                 unknown: vec![],
                 too_new: vec![],
             },
-            took: BTreeSet::new(),
-            before: BTreeMap::new(),
-            fell: BTreeSet::new(),
-        };
+            |terminal| terminal.state.clone(),
+        );
+        state.refused.retain(|(hash, _)| self.opened.contains_key(hash));
+        state.unknown.retain(|hash| self.opened.contains_key(hash));
+        state.too_new.retain(|hash| self.opened.contains_key(hash));
+        state.waiting.clone_from(&self.waiting);
+        let mut run = Run { state, took: BTreeSet::new(), before: BTreeMap::new(), fell: BTreeSet::new() };
         for h in &self.order {
-            if leave_out(h) {
+            if !self.after_terminal(h) || leave_out(h) {
                 continue;
             }
             if let Err(why) = run.apply(self, h) {
@@ -1986,10 +2031,10 @@ impl Run {
         Ok(())
     }
 
-    fn into_state(mut self, graph: &Graph, voided: BTreeMap<Hash32, String>) -> State {
+    fn into_state(mut self, graph: &Graph, voided: BTreeMap<Hash32, String>) -> (State, Vec<(Hash32, DeviceId)>) {
         let refused: BTreeSet<_> = self.state.refused.iter().map(|(hash, _)| *hash).collect();
         let mut successors = BTreeMap::<_, Vec<_>>::new();
-        for hash in &graph.order {
+        for hash in graph.order.iter().filter(|hash| graph.after_terminal(hash)) {
             let entry = &graph.opened[hash];
             if let Some(record) = &entry.control {
                 if !refused.contains(hash) && !voided.contains_key(hash) {
@@ -1998,8 +2043,8 @@ impl Run {
             }
         }
         let mut frontiers = BTreeMap::new();
-        let mut authorities = Vec::new();
-        let mut predecessor = self.state.workspace.0;
+        let mut authorities = graph.terminal.as_ref().map_or_else(Vec::new, |old| old.authorities.clone());
+        let mut predecessor = graph.terminal.as_ref().map_or(self.state.workspace.0, |old| old.hash);
         while let Some(candidates) = successors.remove(&predecessor) {
             let mut valid = Vec::new();
             for (hash, signer, record) in candidates {
@@ -2047,6 +2092,9 @@ impl Run {
                 authorities.push((hash, self.state.controls.authority.expect("applied authority change").device));
             }
             predecessor = hash;
+            if self.state.controls.backup.as_ref().is_some_and(|w| !w.enabled() && w.receipt.successor == hash) {
+                break;
+            }
         }
         self.state.refused.extend(
             successors.into_values().flatten().map(|(hash, ..)| (hash, "control predecessor was not accepted".into())),
@@ -2074,7 +2122,7 @@ impl Run {
         let named: BTreeSet<Hash32> =
             graph.order.iter().flat_map(|h| graph.opened[h].parents.iter().copied()).collect();
         state.heads = graph.order.iter().filter(|h| !named.contains(h)).copied().collect();
-        self.state
+        (self.state, authorities)
     }
 }
 
@@ -2112,7 +2160,15 @@ fn control_admissions(
             return graph.run(|h| !ancestors.contains(h)).state;
         }
         let subset = ancestors.iter().map(|h| (*h, graph.opened[h].clone())).collect();
-        settle_membership(&mut Graph::new(&graph.workspace, &subset)).0.state
+        let mut historical = Graph::new(&graph.workspace, &subset);
+        historical.terminal = graph.terminal.clone();
+        historical.activation = graph.activation;
+        if let Some(activation) = graph.activation {
+            // The causal subset may omit the activation. Its ancestry remains
+            // the same in the full graph, so prefilter excluded changes here.
+            historical.ancestors.entry(activation).or_insert_with(|| graph.ancestors[&activation].clone());
+        }
+        settle_membership(&mut historical).0.state
     });
     ensure!(state.live_device(&author).is_some(), "control author was not enrolled at the frontier");
 
