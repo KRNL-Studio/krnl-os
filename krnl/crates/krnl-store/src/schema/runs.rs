@@ -59,9 +59,41 @@ pub(super) static SCHEMA: Schema = Schema {
                 "create index runs_by_threadQuotaId on runs (ix_threadQuotaId_t, ix_threadQuotaId_v, created, id);",
             ),
         },
+        Migration {
+            name: "runs/005-outstanding-holds",
+            sql: concat!(
+                // Derive the key on every row, including runs written before this migration.
+                "alter table runs add column ix_outstandingHold_t as (3) virtual;\n",
+                "alter table runs add column ix_outstandingHold_v as (",
+                " coalesce(doc ->> '$.status', '') != 'queued'",
+                " and coalesce(doc ->> '$.releasedAt', 0) = 0",
+                " and (coalesce(doc ->> '$.releaseHash', '') != ''",
+                " or coalesce(doc ->> '$.retained', 0) = 1",
+                " or coalesce(doc ->> '$.endedAt', 0) = 0)) virtual;\n",
+                "create index runs_by_heldOn_and_outstandingHold_and_deviceKeyId on runs",
+                " (ix_heldOn_t, ix_heldOn_v, ix_outstandingHold_t, ix_outstandingHold_v,",
+                " ix_deviceKeyId_t, ix_deviceKeyId_v, created, id);\n",
+                "create index runs_by_deviceKeyId_and_outstandingHold on runs",
+                " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_outstandingHold_t, ix_outstandingHold_v, created, id);\n",
+                "create index runs_by_workspaceId_and_outstandingHold on runs",
+                " (ix_workspaceId_t, ix_workspaceId_v, ix_outstandingHold_t, ix_outstandingHold_v, created, id);",
+            ),
+        },
+        Migration {
+            name: "runs/006-agent-holds",
+            sql: "create index runs_by_agentId_and_outstandingHold on runs
+                  (ix_agentId_t, ix_agentId_v, ix_outstandingHold_t, ix_outstandingHold_v, created, id);",
+        },
     ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
+        Index::new(
+            Table::Runs,
+            "by_heldOn_and_outstandingHold_and_deviceKeyId",
+            &["heldOn", "outstandingHold", "deviceKeyId"],
+        ),
+        Index::new(Table::Runs, "by_deviceKeyId_and_outstandingHold", &["deviceKeyId", "outstandingHold"]),
+        Index::new(Table::Runs, "by_workspaceId_and_outstandingHold", &["workspaceId", "outstandingHold"]),
         Index::new(Table::Runs, "by_heldOn", &["heldOn"]),
         Index::new(Table::Runs, "by_deviceKeyId_and_status", &["deviceKeyId", "status"]),
         Index::new(Table::Runs, "by_issueId", &["issueId"]),
@@ -74,6 +106,7 @@ pub(super) static SCHEMA: Schema = Schema {
             &["channelId", "agentId", "status", "threadId"],
         ),
         Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
+        Index::new(Table::Runs, "by_agentId_and_outstandingHold", &["agentId", "outstandingHold"]),
         Index::new(Table::Runs, "by_agentId_and_status", &["agentId", "status"]),
         Index::new(
             Table::Runs,

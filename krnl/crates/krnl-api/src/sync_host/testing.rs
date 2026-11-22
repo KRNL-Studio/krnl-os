@@ -42,6 +42,7 @@ enum TestSync {
     Stop,
     Seal,
     Pull { peer: EndpointAddr },
+    FetchAttachment { peer: EndpointAddr, storage: String },
 }
 
 async fn handle(HttpState(app): HttpState<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -78,6 +79,10 @@ async fn run(app: Arc<App>, command: TestSync) -> Result<Value> {
         TestSync::Pull { peer } => {
             let progress = host.pull_next(peer).await?;
             Ok(json!({"committed": progress.committed, "more": progress.more}))
+        }
+        TestSync::FetchAttachment { peer, storage } => {
+            let storage = TypedRowId::new(Table::Storage, storage)?;
+            Ok(json!({"complete": host.pull_attachment(peer, storage).await?}))
         }
         command => {
             tokio::task::spawn_blocking(move || -> Result<Value> {

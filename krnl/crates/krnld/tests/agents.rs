@@ -7,7 +7,7 @@ mod common;
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{machine, shell};
 use krnld::client::Client;
@@ -52,10 +52,9 @@ impl FakeClaude {
 #[ignore = "started as the fake Claude process by the agent-list tests"]
 fn fake_claude_process() {
     let keep = PathBuf::from(std::env::var_os("KRNL_TEST_CLAUDE_KEEP").unwrap());
-    for _ in 0..60 {
-        if !keep.exists() {
-            return;
-        }
+    // The discovery test can wait once for the session agent and again for the leftover.
+    let stop = Instant::now() + AGENT_DEADLINE * 2 + Duration::from_secs(30);
+    while keep.exists() && Instant::now() < stop {
         std::thread::sleep(Duration::from_secs(1));
     }
 }

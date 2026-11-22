@@ -38,7 +38,7 @@ import { cellMembers } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
-import { TemplateMenu, TemplatesSubmenu, type TemplateActions } from './Templates';
+import { TemplateChoices, TemplateMenu, type TemplateActions } from './Templates';
 import { Forms, WatchDatabase } from './Forms';
 import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
@@ -915,7 +915,16 @@ export function DatabaseView({
               </Button>
             ) : null
           }
-          actions={
+          templateChoices={data.canEdit && !embedded ? (
+            <TemplateChoices
+              database={data.database}
+              actions={{
+                create: (template) => templateActions.current?.create(template),
+                manage: () => templateActions.current?.manage(),
+              }}
+            />
+          ) : null}
+          actions={(templates) => (
             <>
               {data.canEdit && !embedded && (
                 <>
@@ -928,7 +937,7 @@ export function DatabaseView({
                     Properties
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
-                  <TemplatesSubmenu database={data.database} actions={templateActions} />
+                  {templates}
                 </>
               )}
               {/* Always there for an editor, so the menu does not move when there is something to undo. */}
@@ -975,7 +984,7 @@ export function DatabaseView({
                 </>
               )}
             </>
-          }
+          )}
           properties={data.database.properties}
           members={members}
           config={config}

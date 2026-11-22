@@ -22,7 +22,7 @@ pub(crate) use edit::{move_for, update_metadata_for};
 mod page;
 pub(crate) use page::{page_for, PageArgs};
 pub(crate) mod search;
-mod transfer;
+pub(crate) mod transfer;
 pub(crate) use transfer::{export_page_for, import_document_for, ImportArgs};
 #[cfg(test)]
 pub(crate) use transfer::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};

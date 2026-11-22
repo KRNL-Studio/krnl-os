@@ -9,6 +9,66 @@
 use super::*;
 use crate::functions::world::World;
 
+use krnl_core::sync_types::{BatchProvenance, RowMutation, Scope, TypedRowId};
+use krnl_store::sign_in::{self, Via};
+use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+use sha2::{Digest, Sha256};
+
+pub(super) const AUTHORITY_DEVICE: [u8; 32] = [7; 32];
+pub(super) const PEER_DEVICE: [u8; 32] = [8; 32];
+
+pub(super) fn pair(source: &World) -> World {
+    let sha256 = |bytes: &[u8]| Sha256::digest(bytes).into();
+    let workspace = TypedRowId::new(Table::Workspaces, source.ws.clone()).unwrap();
+    let peer = World {
+        ws: source.ws.clone(),
+        me: source.me.clone(),
+        general: source.general.clone(),
+        ..World::new("knowledge-peer")
+    };
+    let (manifest, page) = source
+        .app
+        .store
+        .write(|w| {
+            let rows = w
+                .baseline_workspace_rows_v2(&workspace)?
+                .into_iter()
+                .map(|row| Ok(w.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.unwrap()))
+                .collect::<anyhow::Result<_>>()?;
+            let page = BaselinePageV2::new(0, rows);
+            let manifest = BaselineManifestV2::new(workspace, None, vec![page.digest(sha256)?]);
+            let pin = manifest.digest(sha256)?;
+            let legacy_head = w.baseline_legacy_head_v2()?;
+            w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Source { legacy_head }, sha256)?;
+            w.install_baseline_page_v2(pin, &page, sha256)?;
+            w.activate_baseline_v2(pin, AUTHORITY_DEVICE)?;
+            Ok((manifest, page))
+        })
+        .unwrap();
+    peer.app
+        .store
+        .write(|w| {
+            let pin = manifest.digest(sha256)?;
+            w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, sha256)?;
+            w.install_baseline_page_v2(pin, &page, sha256)?;
+            w.activate_baseline_v2(pin, PEER_DEVICE)?;
+            let member = w.get(Table::Members, &source.me)?.unwrap();
+            sign_in::bind(w, &peer.owner.token_identifier, str_of(&member, "userId"), Via::Ensure)
+        })
+        .unwrap();
+    peer
+}
+
+pub(super) fn apply_docs(peer: &World, scope: Scope, sequence: u64, mutations: &[RowMutation]) {
+    peer.app
+        .store
+        .write(|w| {
+            let batch_hash = Sha256::digest(serde_json::to_vec(&(&scope, sequence, mutations))?).into();
+            w.apply_batch_v2(&BatchProvenance { scope, author: AUTHORITY_DEVICE, sequence, batch_hash }, mutations)
+        })
+        .unwrap();
+}
+
 fn doc(w: &World, title: &str) -> String {
     w.put(Table::Docs, json!({ "workspaceId": w.ws, "title": title }))
 }

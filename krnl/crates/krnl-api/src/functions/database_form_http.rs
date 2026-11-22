@@ -330,8 +330,26 @@ impl Controller {
             return Ok(success(&form, &self.link.token));
         }
         values.remove("_atlas_contact");
-        let proof = values.remove(TURNSTILE_FIELD);
-        // TS: hub/convex/databaseFormHttp.ts:156. Only pages with the encoded action rewrite names.
+        // TS: hub/convex/databaseFormHttp.ts:157. Legacy pages used the same name for both values.
+        let legacy_question = !encoded
+            && form["fields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field["propertyId"] == TURNSTILE_FIELD));
+        let proof = if setup.is_some() || !legacy_question { values.remove(TURNSTILE_FIELD) } else { None };
+        if legacy_question && setup.is_some() {
+            return self
+                .rerender(
+                    StatusCode::BAD_REQUEST,
+                    notice(
+                        values,
+                        "Re-enter the marked answer, complete the check and submit again.",
+                        Map::from_iter([(TURNSTILE_FIELD.into(), Value::String("Re-enter this answer.".into()))]),
+                    ),
+                    site_key,
+                )
+                .await;
+        }
+        // Only pages with the encoded action rewrite names.
         if encoded {
             let answer_count = values.len();
             values = values

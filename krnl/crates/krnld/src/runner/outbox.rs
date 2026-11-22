@@ -105,8 +105,8 @@ impl Hub {
 }
 
 impl Runner {
-    /// One bounded pass for a successful poll. A temporary failure leaves the report for
-    /// a later poll, and the update check and new polls can run while a report is in flight.
+    /// One bounded pass. A temporary failure leaves the report for the next scheduled pass.
+    /// Update checks and polls continue while a report is in flight.
     pub(super) async fn resend_reports(&self, entries: Option<fs::ReadDir>) -> Option<fs::ReadDir> {
         let mut entries = entries.or_else(|| fs::read_dir(outbox(&self.hub.cfg, false)?).ok())?;
         for _ in 0..8 {
