@@ -204,7 +204,9 @@ async function mock(page, fake, core) {
   let accountReads = 0;
   await page.route('**/api/rpc', (route) => {
     const { calls } = route.request().postDataJSON();
-    if (fake.status.state !== 'up_to_date' || !fake.status.userId ||
+    const { state, attachments, userId } = fake.status;
+    const receivingFiles = state === 'catching_up' && (attachments?.pendingFiles ?? 0) > 0;
+    if ((!receivingFiles && state !== 'up_to_date') || !userId ||
         !calls.every((call) => call.kind === 'query' && call.path === 'users:me')) return route.continue();
     accountReads++;
     return route.fulfill({ json: { results: calls.map(() => ({ status: 'success', value: fake.user })) } });
@@ -620,7 +622,16 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await expect.poll(accountReads).toBeGreaterThan(0);
       await status(b, 'Catching up');
       await take(b, 'join-awaiting-signed-account');
+      right.status.state = 'catching_up';
+      right.status.attachments = { pendingFiles: 1, pendingBytes: 0, blockedReason: null };
+      await expect(b.getByText('1 file still to arrive. Checking and saving files.', { exact: true })).toBeVisible();
       right.user = { _id: 'signed-user', name: 'New person' };
+      await expect(b.getByText('Signed in as New person.', { exact: true })).toBeVisible({ timeout: 10_000 });
+      await status(b, 'Catching up');
+      await expect(b.getByRole('link', { name: 'Open workspace' })).toHaveCount(0);
+      await take(b, 'join-signed-in-files-pending');
+      right.status.state = 'up_to_date';
+      right.status.attachments = { pendingFiles: 0, pendingBytes: 0, blockedReason: null };
       await status(b, 'Up to date');
       await expect(b.getByText('Signed in as New person.', { exact: true })).toBeVisible();
       await take(b, 'join-signed-in');

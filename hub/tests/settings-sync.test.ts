@@ -316,7 +316,16 @@ test('join remains in catch-up until the queried account matches the signed user
   expect(text()).not.toContain('Up to date');
   expect(text()).not.toContain(fake.user.name);
   expect(host.querySelector('a[href$="/inbox"]')).toBeNull();
+  fake.status.state = 'catching_up';
+  fake.status.attachments = { pendingFiles: 1, pendingBytes: 0, blockedReason: null };
   fake.user = { _id: 'signed-user', name: 'New member' };
+  await act(() => vi.advanceTimersByTimeAsync(2600));
+  expect(text()).toContain('Catching up');
+  expect(text()).toContain('Signed in as New member.');
+  expect(text()).toContain('1 file still to arrive. Checking and saving files.');
+  expect(host.querySelector('a[href$="/inbox"]')).toBeNull();
+  fake.status.state = 'up_to_date';
+  fake.status.attachments = { pendingFiles: 0, pendingBytes: 0, blockedReason: null };
   await act(() => vi.advanceTimersByTimeAsync(2600));
   expect(text()).toContain('Up to date');
   expect(text()).toContain('Signed in as New member.');

@@ -144,7 +144,10 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   }, [draft, getToken]);
 
   const status = read?.status;
-  const account = useSignedAccount(!workspace && status?.rolloutEnabled && status.state === 'up_to_date' ? status.userId : null);
+  const receivingFiles = status?.state === 'catching_up' && (status.attachments?.pendingFiles ?? 0) > 0;
+  const account = useSignedAccount(
+    !workspace && status?.rolloutEnabled && (status.state === 'up_to_date' || receivingFiles) ? status.userId : null,
+  );
   if (!status?.rolloutEnabled) {
     return !workspace && read ? <Navigate to={back} replace /> : null;
   }
@@ -215,7 +218,9 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
           <div role="status" className="space-y-1">
             <p className="text-md font-medium">{summary}</p>
             <p className="text-muted-foreground">{detail}</p>
-            {signedIn && status.state === 'up_to_date' && <p className="wrap-break-word">Signed in as {signedIn.name}.</p>}
+            {signedIn && (status.state === 'up_to_date' || receivingFiles) && (
+              <p className="wrap-break-word">Signed in as {signedIn.name}.</p>
+            )}
             {attachments && attachments.pendingFiles > 0 && (
               <>
                 <p className="text-muted-foreground">
