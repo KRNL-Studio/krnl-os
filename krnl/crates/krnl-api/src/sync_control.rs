@@ -12,7 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::{routing::post, Router};
 use iroh::{EndpointAddr, EndpointId};
-use krnl_identity::{replay, DeviceRoot, State as SignedState};
+use krnl_identity::{DeviceRoot, State as SignedState};
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::Store;
 use krnl_sync::net::{Net, Relays};
@@ -291,7 +291,7 @@ impl Control {
 
     fn signed(&self, settings: &Settings) -> Result<Option<SignedState>> {
         let Some(workspace) = settings.workspace else { return Ok(None) };
-        Ok(Some(replay(&workspace, &self.host()?.profile().entries()?)?))
+        Ok(Some(self.host()?.profile().state_in(workspace)?))
     }
 
     fn terminal(&self, settings: &Settings) -> Result<Option<SyncState>> {
@@ -454,6 +454,7 @@ impl Control {
                     }
                 }
             }
+            let began = Instant::now();
             match self.round(&mut settings, &mut sweep, &mut stopped, &mut retries).await {
                 Ok(None) => break,
                 Ok(Some(round)) => {
@@ -470,6 +471,16 @@ impl Control {
                         } else {
                             next
                         };
+                        tracing::debug!(
+                            elapsed = ?began.elapsed(),
+                            state = ?s.state,
+                            active = s.active,
+                            peer_changed = round.progress.changed,
+                            peer_pending = round.progress.more,
+                            seal_pending = sealed == SealProgress::Pending,
+                            peer_offline = round.peer_offline,
+                            "sync sweep progress"
+                        );
                     });
                     if wait(&mut stopped, if round.progress.more { CATCH_UP } else { IDLE }).await {
                         break;
