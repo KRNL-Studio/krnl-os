@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use krnl_identity::RecoveryWords;
+use krnl_identity::{DeviceId, RecoveryWords, SignedEntry};
 use krnl_store::sync_authority_store::BackupWorkDecision;
 use krnl_sync::backup::client::{Locator, ServiceError};
 use krnl_sync::backup::format::Reference;
@@ -121,6 +121,12 @@ impl Control {
         let workspace = controls.bootstrap.as_ref().context("backup workspace is unavailable")?;
         status.workspace_id = Some(workspace.workspace_row.clone());
         let local = host.profile().device.id();
+        if signed.devices.get(&local).is_some_and(|device| device.removed_by.is_some())
+            && removed_by_backup_recovery(&signed, local, &host.profile().entries()?)
+        {
+            status.state = "superseded";
+            return Ok(status);
+        }
         let local_owner = controls.authority.is_some_and(|a| a.device == local)
             && signed.live_device(&local).is_some_and(|(_, owner)| owner.role == krnl_identity::Role::Owner);
         let Some(witness) = controls.backup.as_ref().filter(|w| w.enabled()) else {
@@ -266,13 +272,30 @@ impl Control {
         // local keychain after interruption and can be replaced safely on an exact staged retry.
         let keys = LocalBackupKeys::after_restore(&kit);
         keys.save(|record| entry.save(record)).context("backup keychain is unavailable")?;
-        client.restore_checkpoint(kit.activation, &kit.words, device_name, Some(checkpoint)).await?;
+        client.restore_checkpoint(kit.activation, &kit.words, device_name, checkpoint).await?;
         let mut session = self.session.lock().await;
         self.resume_backup_shell(&mut session.settings)?;
         ensure!(session.settings.workspace == Some(kit.workspace), "backup profile did not finish restoring");
         self.start(&mut session).await?;
         Ok(json!({}))
     }
+}
+
+pub(crate) fn removed_by_backup_recovery(
+    state: &krnl_identity::State,
+    local: DeviceId,
+    entries: &[SignedEntry],
+) -> bool {
+    let Some(removal) = state.devices.get(&local).and_then(|device| device.removed_by) else { return false };
+    entries
+        .iter()
+        .find(|entry| entry.hash() == removal)
+        .and_then(|entry| entry.open().ok())
+        .and_then(|entry| entry.control)
+        .is_some_and(|record| {
+            matches!(record.change, krnl_identity::Control::Backup(change)
+            if matches!(change.as_ref(), krnl_identity::backup::Change::Recover { .. }))
+        })
 }
 
 fn parse_words(text: &str) -> Result<RecoveryWords> {
@@ -309,6 +332,8 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "backup_approval"
     } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
+    } else if why.contains("review the signed backup checkpoint") {
+        "review_checkpoint"
     } else if why.contains("required backup attachment") {
         "missing_attachment"
     } else if why.contains("checkpoint part") {

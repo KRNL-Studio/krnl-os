@@ -39,6 +39,13 @@ impl Journal {
         }
     }
 
+    fn expired(&self, now: u64) -> bool {
+        self.finalizing.is_none()
+            && (self.lease.as_ref().is_some_and(|lease| lease.expires_at() <= now)
+                || (self.lease.is_none()
+                    && self.challenge.as_ref().is_some_and(|challenge| challenge.expires_at() <= now)))
+    }
+
     pub(super) async fn reserve<T: Transport>(
         sync: &V2Profile,
         client: &Client<T>,
@@ -50,6 +57,7 @@ impl Journal {
         let target = client.target();
         let saved = sync.restore_journal()?.map(|bytes| serde_json::from_slice::<Self>(&bytes)).transpose()?;
         let mut journal = match saved {
+            Some(saved) if saved.expired(now_ms()) => Self::begin::<T>(target, activation, pin),
             Some(saved) if saved.target == target && saved.pin == pin && saved.activation == activation => saved,
             Some(saved) if saved.lease.is_some() || saved.finalizing.is_some() => {
                 anyhow::bail!("backup kit differs from this staged restore");
@@ -57,13 +65,6 @@ impl Journal {
             _ => Self::begin::<T>(target, activation, pin),
         };
         ensure!(journal.owner.is_none_or(|saved| saved == owner.id()), "wrong recovery words");
-        if journal.finalizing.is_none()
-            && (journal.lease.as_ref().is_some_and(|lease| lease.expires_at() <= now_ms())
-                || (journal.lease.is_none()
-                    && journal.challenge.as_ref().is_some_and(|challenge| challenge.expires_at() <= now_ms())))
-        {
-            journal = Self::begin::<T>(target, activation, pin);
-        }
         if journal.challenge.is_none() {
             journal.challenge = Some(client.challenge(journal.request, now_ms()).await?);
             journal.save(sync)?;

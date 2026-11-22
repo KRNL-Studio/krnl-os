@@ -352,32 +352,62 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
     let staging = Disk::new()?;
     let (stage_app, stage_host) = staging.open()?;
     let mistyped = BackupHost::new(&stage_host, &transport, Locator::generate(), source.workspace, service.pin);
-    let unknown = mistyped.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
+    let unknown = mistyped
+        .preview_restore(activation.successor, &source.words)
+        .await
+        .err()
+        .context("unknown locator was accepted")?;
     assert!(unknown.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "not_found"));
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     let (_, wrong_words) = UserKeys::create();
-    let wrong = restore.restore_into_stage(activation.successor, &wrong_words, "Fresh device").await.unwrap_err();
+    let wrong = restore
+        .preview_restore(activation.successor, &wrong_words)
+        .await
+        .err()
+        .context("different owner words were accepted")?;
     assert!(wrong.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "invalid_signature"));
+    let no_review = restore
+        .restore_checkpoint(activation.successor, &source.words, "Fresh device", checkpoint.checkpoint)
+        .await
+        .unwrap_err();
+    assert!(no_review.to_string().contains("review the signed backup checkpoint"));
     let preview = restore.preview_restore(activation.successor, &source.words).await?;
+    let contender_disk = Disk::new()?;
+    let (_contender_app, contender_host) = contender_disk.open()?;
+    let contender =
+        BackupHost::new(&contender_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
+    let busy = contender
+        .preview_restore(activation.successor, &source.words)
+        .await
+        .err()
+        .context("competing recovery reserved the checkpoint")?;
+    assert!(busy.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "recovery_busy"));
     assert!(preview.can_declare_loss);
     assert_eq!(preview.checkpoint.generation, checkpoint.checkpoint.generation);
     assert_eq!(preview.checkpoint_at, checkpoint.at_ms);
     client.refresh().await?;
+    let retired = host.profile().device.id();
+    drop(client);
+    drop(host);
+    drop(app);
+    let offline = disk.dir.with_extension("offline");
+    std::fs::rename(&disk.dir, &offline)?;
     let changed =
         krnl_sync::backup::format::Reference { generation: preview.checkpoint.generation + 1, ..preview.checkpoint };
-    let refused = restore
-        .restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(changed))
-        .await
-        .unwrap_err();
+    let refused =
+        restore.restore_checkpoint(activation.successor, &source.words, "Fresh device", changed).await.unwrap_err();
     assert!(refused.to_string().contains("confirmed backup checkpoint changed"));
     assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     *transport.truncate_download.lock().unwrap() = true;
-    let truncated = restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
+    let truncated = restore
+        .restore_checkpoint(activation.successor, &source.words, "Fresh device", preview.checkpoint)
+        .await
+        .unwrap_err();
     assert!(truncated.to_string().contains("checkpoint part"));
     assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     *transport.lose_reply.lock().unwrap() = Some("/recovery/finalize");
     let lost = restore
-        .restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(preview.checkpoint))
+        .restore_checkpoint(activation.successor, &source.words, "Fresh device", preview.checkpoint)
         .await
         .unwrap_err();
     assert_eq!(lost.to_string(), "hosted backup transport unavailable");
@@ -389,7 +419,7 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
 
     let (stage_app, stage_host) = staging.open()?;
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
-    restore.restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(preview.checkpoint)).await?;
+    restore.restore_checkpoint(activation.successor, &source.words, "Fresh device", preview.checkpoint).await?;
     assert!(!stage_host.enrollment().backup_kit_pending(activation.successor)?);
     assert!(stage_host.enrollment().backup_checkpoint_progress()?.2);
     let board =
@@ -424,7 +454,11 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
         b"verified board file"
     );
     assert!(restore.with_authority(|_| -> Result<()> { panic!("new authority ran unreconciled work") }).await.is_err());
-    assert!(client.refresh().await.is_err());
+    std::fs::rename(&offline, &disk.dir)?;
+    let (_old_app, host) = disk.open()?;
+    let client = BackupHost::new(&host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
+    let refused = client.refresh().await.err().context("superseded authority was served")?;
+    assert!(refused.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "invalid_signature"));
     let current = AuthorityPin { epoch: 2, device: stage_host.profile().device.id().0 .0, ..pin };
     assert!(!stage_app.store.read(|read| read.backup_authority_reconciled(current))?);
     let observed = stage_host.enrollment().recovery_fences()?;
@@ -433,6 +467,13 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
         .any(|entry| entry.resource == b"run:backup:fixture" && entry.reservation.phase == Phase::Finished));
 
     host.enrollment().retain_controls(&stage_host.profile().entries()?)?;
+    let state = host.profile().state()?;
+    assert!(state.live_device(&retired).is_none());
+    assert!(crate::sync_control::backup_controls::removed_by_backup_recovery(
+        &state,
+        retired,
+        &host.profile().entries()?
+    ));
     let (proof, signature) = host.enrollment().backup_authority_retirement()?;
     let mut altered = proof.clone();
     altered.push(b' ');
@@ -474,8 +515,7 @@ async fn backup_total_loss_cannot_replace_controls_missing_from_the_checkpoint()
     let preview = restore.preview_restore(anchor, &source.words).await?;
     assert_eq!(preview.checkpoint, receipt.checkpoint);
     assert!(!preview.can_declare_loss);
-    let error =
-        restore.restore_checkpoint(anchor, &source.words, "Replacement", Some(preview.checkpoint)).await.unwrap_err();
+    let error = restore.restore_checkpoint(anchor, &source.words, "Replacement", preview.checkpoint).await.unwrap_err();
     assert!(error.to_string().contains("behind the witnessed"));
     assert_eq!(client.refresh().await?.context("old authority was replaced")?.receipt(), &next);
     assert!(app.store.read(|read| read.sync_capture_device_v2())?.is_none());

@@ -8,6 +8,7 @@ export const BACKUP_ERRORS = {
   unavailable: 'Backup is unavailable. Try again in a moment.',
   wrong_kit: 'The recovery kit could not be verified. Paste the full kit you saved when you turned backup on.',
   wrong_words: 'These recovery words do not match the workspace owner.',
+  review_checkpoint: 'Review the signed checkpoint before confirming the restore.',
   restore_incomplete: 'The latest checkpoint is behind the service’s signed history. This profile is still closed.',
   changed_backup: 'The service has a newer backup or authority. Check the other device before retrying.',
   recovery_reserved: 'Another device is restoring this backup. Wait for it to finish before trying again.',
@@ -20,7 +21,7 @@ export const BACKUP_ERRORS = {
   profile_conflict: 'Restore requires an empty profile. Open a separate profile to use this kit.',
 } as const;
 
-const states = ['off', 'ready', 'uploading', 'retrying', 'restoring', 'restored', 'disabled'] as const;
+const states = ['off', 'ready', 'uploading', 'retrying', 'restoring', 'restored', 'disabled', 'superseded'] as const;
 
 export type BackupStatus = {
   state: (typeof states)[number];

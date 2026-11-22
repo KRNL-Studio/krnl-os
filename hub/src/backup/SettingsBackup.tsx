@@ -24,6 +24,7 @@ const titles = {
   restoring: 'Restore in progress',
   restored: 'Workspace restored',
   disabled: 'Backup is off',
+  superseded: 'This device was replaced by a backup restore',
 } satisfies Record<BackupStatus['state'], string>;
 
 type Surface = 'settings' | 'welcome' | 'restore';
@@ -175,6 +176,7 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
             Last checkpoint <time dateTime={new Date(status.checkpointAt).toISOString()}>{new Date(status.checkpointAt).toLocaleString()}</time>
           </p>
         ) : on && <p className="text-muted-foreground">There is no complete checkpoint yet.</p>}
+        {status.state === 'superseded' && <p>Continue using the device that restored this workspace.</p>}
         {status.restartRequired && <p>Quit and reopen this profile, then return here to finish restoring.</p>}
       </div>
       {kit && (

@@ -233,3 +233,10 @@ test('first-screen restore can resume with only the local control API', async ()
   expect(host.textContent).toContain('Review checkpoint');
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+test('an old device that learns the signed recovery shows it was replaced', async () => {
+  mockControl(() => Response.json({ status: { ...off, state: 'superseded', canEnable: false } }));
+  await show();
+  expect(host.textContent).toContain('This device was replaced by a backup restore');
+  expect(host.textContent).toContain('Continue using the device that restored this workspace.');
+});
