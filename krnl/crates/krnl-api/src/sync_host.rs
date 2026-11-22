@@ -552,7 +552,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             },
         }
         .expect("registered signed call");
-        let request = op.as_deref().map_or_else(rand::random, |op| {
+        let legacy_host_move = match &command {
+            authority_transport::Command::RunnerHostMove { args } => {
+                args["authority"]["requestId"].as_str().map(|id| format!("runner-host-move/1/{id}"))
+            }
+            _ => None,
+        };
+        let request = op.as_deref().or(legacy_host_move.as_deref()).map_or_else(rand::random, |op| {
             krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
         });
         results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());

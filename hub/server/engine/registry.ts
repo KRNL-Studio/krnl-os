@@ -96,6 +96,7 @@ export const APP_NUMBERS: Record<string, number> = {
   releaseFeeds: 10260,
   releaseFeedQueue: 10261,
   releaseSends: 10262,
+  releaseCommandAttempts: 10263,
   issueMoves: 10270,
   runIssues: 10271,
   liveSessions: 10280,

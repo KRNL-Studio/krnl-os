@@ -7,6 +7,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { whatChangedLink, whatChangedOpen } from './schema';
 import { access, fail, isAdmin, liveProject, requireMember, visibleProjectIds } from './lib/access';
 import { deciderFor } from './deleteForever';
+import { sha256 } from './keys';
 import { agentMember, caller as callerV, passing, type Caller } from './lib/agentCaller';
 import {
   PROVISION_MESSAGES,
@@ -695,21 +696,77 @@ async function unlinkFor(ctx: ActionCtx, args: { projectId: Id<'projects'>; prod
     return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
   }, by);
 }
+type ProviderReply = Awaited<ReturnType<typeof remote>>;
+type CommandOperation = { operationId: string; intent: string };
+const UNKNOWN_OUTCOME = 'The linked product may have acted. Check its saved state before trying again.';
+const READ_COMMANDS = new Set(['workspace.get', 'release.revisions', 'import.preview']);
+
+async function commandOperation(operationId: string | undefined, parameters: unknown): Promise<CommandOperation> {
+  if (operationId !== undefined && !/^[A-Za-z0-9_-]{16,64}$/.test(operationId))
+    fail('bad_request', 'Invalid release operation ID');
+  const canonical = JSON.stringify(parameters, (_, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
+  return { operationId: operationId ?? crypto.randomUUID(), intent: await sha256(canonical) };
+}
+
+export const beginCommandAttempt = internalMutation({
+  args: { projectId: v.id('projects'), operationId: v.string(), intent: v.string(), command: v.string(), role: v.string(), caller: v.optional(v.object(callerV)) },
+  handler: async (ctx, a): Promise<{ id: Id<'releaseCommandAttempts'> } | { reply: ProviderReply }> => {
+    const r = await rights(ctx, a.projectId, await agentMember(ctx, a.caller));
+    if (a.role !== r.role || !permitted(a.command, r.role))
+      fail('forbidden', 'This operation is not available with your current project access');
+    const prior = await ctx.db.query('releaseCommandAttempts').withIndex('by_memberId_and_operationId',
+      (q) => q.eq('memberId', r.member._id).eq('operationId', a.operationId)).unique();
+    if (prior) {
+      if (prior.intent !== a.intent) fail('bad_request', 'This operation id was already used for a different change.');
+      if (prior.reply === undefined) fail('outcome_unknown', UNKNOWN_OUTCOME);
+      return { reply: prior.reply as ProviderReply };
+    }
+    return { id: await ctx.db.insert('releaseCommandAttempts', {
+      workspaceId: r.project.workspaceId, memberId: r.member._id, operationId: a.operationId, intent: a.intent,
+    }) };
+  },
+});
+
+export const finishCommandAttempt = internalMutation({
+  args: { id: v.id('releaseCommandAttempts'), reply: v.any() },
+  handler: async (ctx, { id, reply }) => { await ctx.db.patch('releaseCommandAttempts', id, { reply }); },
+});
+
 /** The one way a command reaches a linked product: live project rights, the product it names (bound into the
  *  arguments) and that product's sealed credential. */
-async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: string | undefined, command: string, args: unknown, by?: Caller) {
+async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: string | undefined, command: string, args: unknown, by?: Caller, operation?: CommandOperation): Promise<ProviderReply> {
   const r = await ctx.runQuery(internal.whatChanged.authority, { projectId, ...passing(by) });
   const link = linkFor(linksOf(r.project), productId);
   if (!permitted(command, r.role)) fail('forbidden', 'This operation is not available with your current project access');
   if (!args || typeof args !== 'object' || Array.isArray(args) || JSON.stringify(args).length > 1_000_000)
     fail('bad_request', 'Invalid command arguments');
-  const result = await remote(link.origin, unseal(link.credential, projectId), {
+  const token = unseal(link.credential, projectId);
+  const body = {
     command,
     args: boundArgs(args as Record<string, unknown>, link.productId),
     productId: link.productId,
     maxRole: r.role,
     actor: { id: r.member._id, name: r.member.name },
-  });
+  };
+  let result: ProviderReply;
+  if (READ_COMMANDS.has(command)) {
+    result = await remote(link.origin, token, body);
+  } else {
+    const request = operation ?? await commandOperation(undefined, [projectId, productId, command, args]);
+    const attempt = await ctx.runMutation(internal.whatChanged.beginCommandAttempt, {
+      projectId, command, role: r.role, ...request, ...passing(by),
+    });
+    if ('reply' in attempt) return attempt.reply;
+    try {
+      result = await remote(link.origin, token, body, true);
+      await ctx.runMutation(internal.whatChanged.finishCommandAttempt, { id: attempt.id, reply: result });
+    } catch {
+      fail('outcome_unknown', UNKNOWN_OUTCOME);
+    }
+  }
   const called = command === 'workspace.get' && result.ok ? nameOf(result.data, link.productId) : null;
   if (called && (called.name !== link.name || called.slug !== link.slug))
     // Only the switcher reads it, so a name that could not be kept never fails the read.
@@ -717,12 +774,14 @@ async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: st
   return result;
 }
 export const command = action({
-  args: { projectId: v.id('projects'), productId: v.optional(v.string()), command: v.string(), args: v.any() },
+  args: { projectId: v.id('projects'), productId: v.optional(v.string()), command: v.string(), args: v.any(), operationId: v.optional(v.string()) },
   returns: v.any(),
   handler: async (ctx, input): Promise<Awaited<ReturnType<typeof remote>>> => {
     if (input.args && typeof input.args === 'object' && carriesKrnlSource(input.command, input.args))
       fail('bad_request', 'Use Capture completed issues for KRNL OS issues, so the server checks them first');
-    return await dispatch(ctx, input.projectId, input.productId, input.command, input.args);
+    const operation = READ_COMMANDS.has(input.command) ? undefined :
+      await commandOperation(input.operationId, [input.projectId, input.productId, input.command, input.args]);
+    return await dispatch(ctx, input.projectId, input.productId, input.command, input.args, undefined, operation);
   },
 });
 
@@ -751,11 +810,12 @@ export const issueCapture = internalQuery({
 
 /** Same dispatcher as every other command, with the source built here. Capture never approves or publishes. */
 export const captureIssue = action({
-  args: { projectId: v.id('projects'), issueId: v.id('issues'), productId: v.optional(v.string()) },
+  args: { projectId: v.id('projects'), issueId: v.id('issues'), productId: v.optional(v.string()), operationId: v.optional(v.string()) },
   returns: v.any(),
-  handler: async (ctx, { productId, ...args }): Promise<Awaited<ReturnType<typeof remote>>> => {
+  handler: async (ctx, { productId, operationId, ...args }): Promise<Awaited<ReturnType<typeof remote>>> => {
     const entry = await ctx.runQuery(internal.whatChanged.issueCapture, args);
-    return await dispatch(ctx, args.projectId, productId, 'entry.create', entry);
+    const operation = await commandOperation(operationId, [args.projectId, productId, 'captureIssue', args.issueId]);
+    return await dispatch(ctx, args.projectId, productId, 'entry.create', entry, undefined, operation);
   },
 });
 
@@ -840,7 +900,9 @@ export const agentCall = internalAction({
       const issue = text(a, 'issue', 200) ?? fail('bad_request', 'Name the issue: its key, like KOB-3, or its id');
       const t = await target({ issue, ...(project ? { project } : {}), ...(product ? { product } : {}) });
       const entry = await ctx.runQuery(internal.whatChanged.issueCapture, { projectId: t.projectId, issueId: t.issueId!, caller: by });
-      return answered(await dispatch(ctx, t.projectId, t.productId, 'entry.create', entry, by));
+      const key = [t.projectId, t.productId, 'captureIssue', t.issueId];
+      return answered(await dispatch(ctx, t.projectId, t.productId, 'entry.create', entry, by,
+        await commandOperation(await sha256(JSON.stringify(key)), key)));
     }
     if (!project) fail('bad_request', 'Name the project: its name, key or id');
     if (action === 'release_products') return await productsFor(ctx, (await target({ project })).projectId, by);

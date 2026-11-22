@@ -764,3 +764,69 @@ fn unlinking_a_product_stops_what_its_repositories_send_it() {
     assert_eq!(read(Table::ReleaseSends, &[("projectId", json!(project))]), 1);
     assert!(p.f.w.app.store.read(|r| r.get(Table::ReleaseFeeds, &bubble)).unwrap().is_some());
 }
+
+#[test]
+fn manual_release_attempt_survives_lost_reply_and_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = Fixture::new("changed-attempt", "Launch");
+    f.env(&[("ATLAS_PUBLIC_URL", "https://os.krnl.studio")]);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let routes = || {
+        Routes::new().on(URL, {
+            let sends = sends.clone();
+            move |request| {
+                let body: Value = serde_json::from_str(&request.text()).unwrap();
+                if body["command"] == "workspace.get" {
+                    return ok_products(&["launch-product"]);
+                }
+                let n = sends.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => Err(Failure::Network("reply was lost".into())),
+                    1 => Ok(Response::of_json(
+                        400,
+                        &json!({ "ok": false, "error": {"code": "forbidden", "message": "confirmed refusal"} }),
+                    )),
+                    _ => Ok(Response::of_json(200, &json!({ "ok": true, "data": { "id": "entry-one" } }))),
+                }
+            }
+        })
+    };
+    f.w.app.outbound.route(routes());
+    f.link(&f.w.owner, "launch-product", "fixture-token").unwrap();
+    let issue = f.w.ok(
+        &f.w.owner,
+        "issues:create",
+        json!({ "projectId": f.project, "title": "Captured from a saved issue", "status": "done" }),
+    );
+    let command = |id: &str| {
+        json!({
+            "projectId": f.project, "operationId": id, "command": "entry.create", "args": { "title": "Saved once" },
+        })
+    };
+    let pending = command("manual-attempt-lost");
+    let first = f.w.call(&f.w.owner, "whatChanged:command", pending.clone());
+    let path = f.w.app.store.path().to_owned();
+    let identity = f.w.owner.clone();
+    drop(f.w.app);
+    let store = krnl_store::Store::open(&path, &[6; 32]).unwrap();
+    f.w.app = Arc::new(crate::App::new(store, identity, None));
+    f.env(&[("ATLAS_PUBLIC_URL", "https://os.krnl.studio")]);
+    f.w.app.outbound.route(routes());
+    let retry = f.w.call(&f.w.owner, "whatChanged:command", pending);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(said(first).0, "outcome_unknown");
+    assert_eq!(said(retry).0, "outcome_unknown");
+
+    let refused = command("manual-attempt-refused");
+    let reply = f.w.ok(&f.w.owner, "whatChanged:command", refused.clone());
+    assert_eq!(reply["ok"], false);
+    assert_eq!(f.w.ok(&f.w.owner, "whatChanged:command", refused), reply);
+    let capture = json!({
+        "projectId": f.project, "issueId": issue["id"], "operationId": "manual-attempt-capture",
+    });
+    let entry = f.w.ok(&f.w.owner, "whatChanged:captureIssue", capture.clone());
+    assert_eq!(entry["data"]["id"], "entry-one");
+    assert_eq!(f.w.ok(&f.w.owner, "whatChanged:captureIssue", capture), entry);
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
+}

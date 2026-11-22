@@ -257,3 +257,31 @@ test('a write made before a subscription is live still reaches an open query', a
   off();
   await client.close();
 });
+
+test('a release command keeps its operation ID after a dropped response and client restart', async () => {
+  const { projectId, client } = await world();
+  const saved = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => { saved.set(key, value); },
+  });
+  const ids: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (_, init) => {
+    const { calls } = JSON.parse(String(init?.body));
+    ids.push(calls[0].args.operationId);
+    if (ids.length === 1) throw new TypeError('reply lost');
+    return Response.json({ results: [{ status: 'success', value: { ok: true, data: { id: 'entry' } } }] });
+  });
+  const args = { projectId, command: 'entry.create', args: { title: 'Saved once' } };
+  try {
+    await expect(client.action(api.whatChanged.command, args)).rejects.toThrow();
+    const restarted = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
+    await expect(restarted.action(api.whatChanged.command, args)).resolves.toMatchObject({ ok: true });
+    await restarted.action(api.whatChanged.command, args);
+    expect(ids[0]).toHaveLength(64);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

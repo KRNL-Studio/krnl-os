@@ -4,6 +4,25 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026 · Durable manual release commands
+
+A manually dispatched provider mutation records the caller and operation ID with
+the exact submitted intent before sending. A provider reply is stored for replay.
+A lost or unreadable reply stops that operation with `outcome_unknown`. A
+confirmed refusal can be followed by a new operation. KRNL OS carries a pending
+operation ID across browser or desktop-window restarts. Native standalone keeps
+attempts in its encrypted profile, and the signed authority keeps its attempts in
+the transfer ledger. Hosted attempts live with their workspace. Release reads
+continue to run directly.
+
+## 23 Nov 2026 · Forwarded runner host moves keep a receipt
+
+A signed host move binds the forwarded operation ID to the signed person and
+the exact arguments. The authority commits the receipt with the host change
+and checks the named agent's current access before replay. Older callers can
+still use their host-change request ID. The standalone host move remains the
+same.
+
 ## 23 Nov 2026 · Signed release-link receipts
 
 An enrolled link or unlink returns the original receipt when its signed caller
