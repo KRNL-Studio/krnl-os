@@ -2,6 +2,7 @@
 """Exercise the production loopback controls against isolated SQLCipher profiles."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 from queue import Empty
@@ -47,8 +48,8 @@ class Harness(h1["Harness"]):
         return self._start(core)
 
 
-def control(core, action, **args):
-    return core.request("POST", "/api/sync", {"action": action, **args})
+def control(core, action, *, timeout=None, **args):
+    return core.request("POST", "/api/sync", {"action": action, **args}, timeout=timeout)
 
 
 def refuses_unauthenticated_words(core):
@@ -84,9 +85,9 @@ def enroll(harness, core):
     assert status["optedIn"] and status["state"] == "off" and status["address"] is None
 
 
-def pair(a, b):
+def pair(a, b, device_name=None):
     offer = control(a, "pair_offer")["offer"]
-    request = control(b, "pair_request", offer=offer, deviceName=b.name)["request"]
+    request = control(b, "pair_request", offer=offer, deviceName=device_name or b.name)["request"]
     challenge = control(a, "pair_challenge", request=request)["challenge"]
     answered = control(b, "pair_answer", challenge=challenge)
     confirmed = control(a, "pair_compare", answer=answered["answer"])
@@ -95,12 +96,13 @@ def pair(a, b):
     control(b, "pair_accept", approval=approval)
 
 
-def invite(a, b):
-    invitation = control(a, "invite")["invitation"]
-    request = control(b, "accept", invitation=invitation, personName="New Member", deviceName=b.name)["request"]
+def invite(a, b, invitation):
+    request = control(b, "accept", invitation=invitation, personName="New Member", deviceName="Second device")["request"]
+    assert not control(b, "acknowledge_words")["status"]["recoveryWordsPending"]
     welcome = control(a, "accept", request=request)["welcome"]
     assert control(a, "accept", request=request)["welcome"] == welcome
     control(b, "accept", welcome=welcome)
+    assert control(b, "status")["status"]["state"] == "catching_up"
 
 
 def recover(a, b, words):
@@ -111,9 +113,40 @@ def recover(a, b, words):
 
 
 def exchange_addrs(a, b, timeout):
+    addresses = {
+        core: eventually("signed endpoint", lambda: control(core, "status")["status"]["address"], min(timeout, 30))
+        for core in (a, b)
+    }
+
+    def attach(owner, peer):
+        control(owner, "peer", address=addresses[peer])
+        return True
+
     for owner, peer in ((a, b), (b, a)):
-        address = eventually("signed endpoint", lambda: control(peer, "status")["status"]["address"], timeout)
-        control(owner, "peer", address=address)
+        eventually(f"{owner.name} to register {peer.name}", lambda: attach(owner, peer), min(timeout, 20))
+
+
+def settings_catch_up(cores):
+    started = time.monotonic()
+    deadline = started + 45
+    transitions = []
+
+    def poll(core):
+        try:
+            state = control(core, "status", timeout=max(0.1, deadline - time.monotonic()))["status"]["state"]
+        except (HarnessError, TimeoutError):
+            state = "status_unavailable"
+        return core.name, state
+
+    with ThreadPoolExecutor(max_workers=len(cores)) as pool:
+        while time.monotonic() < deadline:
+            states = dict(pool.map(poll, cores))
+            if all(state == "up_to_date" for state in states.values()):
+                return time.monotonic() - started
+            if not transitions or states != transitions[-1]:
+                transitions.append(states)
+            time.sleep(min(2.5, max(0, deadline - time.monotonic())))
+    raise AssertionError(f"Settings catch-up exceeded 45 seconds: {transitions}")
 
 
 def quiescent(cores, timeout):
@@ -126,23 +159,23 @@ def quiescent(cores, timeout):
 
 def world(harness, args, first_enrollment):
     a, b = harness.a, harness.b
-    owner = a.sign_in()
+    owner = a.sign_in(name="Sync Owner")
     workspace = a.rpc("mutation", "workspaces:create", {"name": "Shared"})
     project = a.rpc("mutation", "projects:create", {"workspaceId": workspace, "name": "Follow-ups"})
+    people = {"workspaceId": workspace}
     if first_enrollment is invite:
-        source_member = a.rpc("query", "members:list", {"workspaceId": workspace})[0]["member"]
+        source_member = a.rpc("query", "members:list", people)[0]["member"]
         original_issue = a.rpc("mutation", "issues:create", {
             "projectId": project, "title": "Before sync", "status": "todo", "priority": 2,
             "assigneeId": source_member["_id"],
         })["id"]
     enroll(harness, a)
-    enroll(harness, b)
-    print("PASS: opt-in persisted and both fresh profiles had no sync endpoint")
-    created = control(a, "create", workspaceId=workspace, deviceName="Source")
+    created = control(a, "create", workspaceId=workspace, deviceName="First device")
     words = created["recoveryWords"]
     assert len(words.split()) == 24 and created["status"]["recoveryWordsPending"]
     print("PASS: workspace owner created a signed source")
 
+    assert control(a, "status")["status"]["recoveryWordsPending"]
     harness.restart(a)
     status = control(a, "status")
     assert status["status"]["recoveryWordsPending"]
@@ -150,81 +183,86 @@ def world(harness, args, first_enrollment):
     assert refuses_unauthenticated_words(a)
     assert control(a, "read_pending_words")["recoveryWords"] == words
     assert not control(a, "acknowledge_words")["status"]["recoveryWordsPending"]
-    harness.restart(a)
     assert not control(a, "status")["status"]["recoveryWordsPending"]
-    assert control(a, "read_pending_words")["recoveryWords"] is None
     eventually("source to catch up", lambda: control(a, "status")["status"]["state"] == "up_to_date", args.timeout)
-    print("PASS: pending words survived relaunch, required authentication, and stayed cleared after acknowledgement")
 
-    first_enrollment(a, b)
+    if first_enrollment is invite:
+        invitation = control(a, "invite")["invitation"]
+        enroll(harness, b)
+        invite(a, b, invitation)
+    else:
+        enroll(harness, b)
+        pair(a, b, device_name="Second device")
+    print("PASS: opt-in persisted and both fresh profiles had no sync endpoint")
     exchange_addrs(a, b, args.timeout)
-    b_user = eventually("signed replica sign-in", lambda: b.rpc("query", "users:me"), args.timeout)["_id"]
+    elapsed = settings_catch_up((a, b))
+    assert a.rpc("query", "users:me")["_id"] == owner
+    b_identity = b.rpc("query", "users:me")
+    b_user = b_identity["_id"]
     assert (b_user == owner) == (first_enrollment is pair)
-    if first_enrollment is pair:
-        assert control(a, "status")["status"]["personId"] == control(b, "status")["status"]["personId"]
-    print("PASS: replica activated with the expected signed app user")
+    left, right = (control(core, "status")["status"] for core in (a, b))
+    assert left["personId"] and right["personId"]
+    assert left["userId"] == owner and right["userId"] == b_user
+    assert (left["personId"] == right["personId"]) == (first_enrollment is pair)
+    print(f"PASS: both Settings reached up_to_date in {elapsed:.1f}s before app writes with the expected signed users")
 
-    def create(core, title):
+    def create(core, title, **fields):
         return core.rpc("mutation", "issues:create", {
-            "projectId": project, "title": title, "status": "todo", "priority": 2
+            "projectId": project, "title": title, "status": "todo", "priority": 2, **fields,
         })["id"]
 
     def has(core, issue, title):
         row = core.rpc("query", "issues:get", {"issueId": issue})
         return row and row["issue"]["title"] == title
 
-    for writer, reader in ((a, b), (b, a)):
-        title = f"Write from {writer.name}"
-        issue = create(writer, title)
-        eventually(title, lambda: has(reader, issue, title), args.timeout)
-    quiescent((a, b), args.timeout)
-    print("PASS: ordinary writes crossed in both directions and both replicas quiesced")
+    def b_member(core):
+        rows = core.rpc("query", "members:list", people)
+        return next(row for row in rows if row["member"].get("userId") == b_user)
 
+    admitted = b_member(a)
+    member = admitted["member"]
     if first_enrollment is invite:
-        assert control(a, "status")["status"]["personId"] != control(b, "status")["status"]["personId"]
-
-        def new_member(core):
-            rows = core.rpc("query", "members:list", {"workspaceId": workspace})
-            return next(row for row in rows if row["member"].get("userId") == b_user)
-
         seeded = b.rpc("query", "issues:get", {"issueId": original_issue})
         assert seeded["assignee"]["_id"] == source_member["_id"]
         assert seeded["creator"]["_id"] == source_member["_id"]
-        admitted = new_member(a)
-        member = admitted["member"]
-        assert member == new_member(b)["member"]
+        assert member == b_member(b)["member"]
         assert member["role"] == "member" and member["name"] == "New Member"
-        assert b.rpc("query", "users:me")["name"] == "New Member"
+        assert b_identity["name"] == "New Member"
         assert any(grant.get("projectId") == project and grant["perms"]["issues"] == "edit"
                    for grant in admitted["grants"])
-        people = {"workspaceId": workspace}
         assert a.rpc("query", "members:mentionable", people) == b.rpc("query", "members:mentionable", people)
-        assigned = a.rpc("mutation", "issues:create", {
-            "projectId": project, "title": "Assigned to the new member", "status": "todo",
-            "priority": 2, "assigneeId": member["_id"],
-        })["id"]
+    title = "Change from the first device"
+    assignment = {"assigneeId": member["_id"]} if first_enrollment is invite else {}
+    issue = create(a, title, **assignment)
 
-        def assigned_to_b():
-            row = b.rpc("query", "issues:get", {"issueId": assigned})
-            return (row and row["issue"].get("assigneeId") == member["_id"]
-                    and row.get("assignee", {}).get("_id") == member["_id"])
+    def issue_on_b():
+        rows = b.rpc("query", "issues:list", {"projectId": project})["rows"]
+        return any(row["issue"]["_id"] == issue and row["issue"]["title"] == title for row in rows)
 
-        eventually("new member's assignment", assigned_to_b, args.timeout)
-        b.rpc("mutation", "issues:comment", {"issueId": assigned, "body": "New member reply"})
+    eventually("source issue on the second device", issue_on_b, args.timeout)
+    if first_enrollment is invite:
+        received = b.rpc("query", "issues:get", {"issueId": issue})
+        assert received["issue"]["assigneeId"] == received["assignee"]["_id"] == member["_id"]
+    comment = "Reply from the second device"
+    b.rpc("mutation", "issues:comment", {"issueId": issue, "body": comment})
 
-        def comment_from_b():
-            activity = a.rpc("query", "issues:activity", {
-                "issueId": assigned, "paginationOpts": {"cursor": None, "numItems": 20},
-            })
-            return any(
-                line["entry"].get("body") == "New member reply"
-                and line.get("author", {}).get("_id") == member["_id"]
-                and line["author"].get("name") == "New Member"
-                for line in activity["page"]
-            )
+    def comment_from_b():
+        activity = a.rpc("query", "issues:activity", {
+            "issueId": issue, "paginationOpts": {"cursor": None, "numItems": 20},
+        })
+        return any(
+            line["entry"].get("body") == comment
+            and line.get("author", {}).get("_id") == member["_id"]
+            and line["author"].get("name") == member["name"]
+            for line in activity["page"]
+        )
 
-        eventually("new member's comment and author", comment_from_b, args.timeout)
-        quiescent((a, b), args.timeout)
+    eventually("second device's comment and author on the source", comment_from_b, args.timeout)
+    reverse = create(b, "Write from the second device")
+    eventually("second device's issue on the source", lambda: has(a, reverse, "Write from the second device"), args.timeout)
+    quiescent((a, b), args.timeout)
+    print("PASS: issues crossed in both directions, the comment arrived under the signed author, and both replicas quiesced")
+    if first_enrollment is invite:
         print("PASS: a distinct member signed in, appeared on both cores, received an assignment, and authored a comment")
 
     harness.stop(b)
@@ -248,12 +286,17 @@ def world(harness, args, first_enrollment):
         assert eventually(f"{name} sign-in", lambda: peer.rpc("query", "users:me"), args.timeout)["_id"] == owner
         assert control(peer, "status")["status"]["personId"] == control(a, "status")["status"]["personId"]
         if first_enrollment is invite:
-            assert new_member(peer) == new_member(a)
+            assert b_member(peer) == b_member(a)
         control(peer, "leave")
         status = control(peer, "status")["status"]
         assert status["state"] == "removed" and status["address"] is None
         harness.stop(peer)
         print(f"PASS: {name} device bound the same signed person to the same app user and stopped on leave")
+
+    harness.restart(a)
+    assert not control(a, "status")["status"]["recoveryWordsPending"]
+    assert control(a, "read_pending_words")["recoveryWords"] is None
+    print("PASS: pending words survived relaunch, required authentication, and stayed cleared after acknowledgement")
 
 
 def main():
