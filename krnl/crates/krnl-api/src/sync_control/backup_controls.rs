@@ -17,21 +17,42 @@ use serde_json::{json, Value};
 
 use super::backup_tasks::Progress;
 use super::{write_meta, Control, Settings, SETTINGS};
-use crate::backup_host::{keys, receipt_pin, BackupHost, HostedTransport};
+use crate::backup_host::{acknowledgements, keys, receipt_pin, BackupHost, HostedTransport};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Action {
     Status,
-    Enable { recovery_words: String },
-    ShowKit { recovery_words: String },
+    Enable {
+        recovery_words: String,
+        #[serde(default)]
+        approvals: String,
+    },
+    ApproveBackup {
+        request: String,
+    },
+    ShowKit {
+        recovery_words: String,
+    },
     AcknowledgeKit,
     Checkpoint,
     RecoveryWork,
-    RecordRecoveryWork { epoch: u64, index: usize, decision: BackupWorkDecision },
-    Disable { recovery_words: String },
-    PreviewRestore { kit: String },
-    DeclareTotalLoss { kit: String, device_name: String, checkpoint: Reference },
+    RecordRecoveryWork {
+        epoch: u64,
+        index: usize,
+        decision: BackupWorkDecision,
+    },
+    Disable {
+        recovery_words: String,
+    },
+    PreviewRestore {
+        kit: String,
+    },
+    DeclareTotalLoss {
+        kit: String,
+        device_name: String,
+        checkpoint: Reference,
+    },
 }
 
 #[derive(Serialize)]
@@ -40,6 +61,7 @@ struct Status {
     state: &'static str,
     configured: bool,
     can_enable: bool,
+    can_approve_backup: bool,
     can_restore: bool,
     can_review_work: bool,
     kit_pending: bool,
@@ -79,6 +101,7 @@ impl Control {
             state: if settings.backup_restoring { "restoring" } else { "off" },
             configured,
             can_enable: false,
+            can_approve_backup: false,
             can_restore: false,
             can_review_work: false,
             kit_pending: false,
@@ -101,7 +124,12 @@ impl Control {
         let local_owner = controls.authority.is_some_and(|a| a.device == local)
             && signed.live_device(&local).is_some_and(|(_, owner)| owner.role == krnl_identity::Role::Owner);
         let Some(witness) = controls.backup.as_ref().filter(|w| w.enabled()) else {
-            status.can_enable = self.status().active && local_owner && signed.owners().count() == 1;
+            let single_person = signed.members.values().filter(|member| !member.removed).count() == 1;
+            status.can_enable = self.status().active && local_owner && single_person;
+            status.can_approve_backup = self.status().active
+                && single_person
+                && controls.authority.is_some_and(|a| a.device != local)
+                && signed.live_device(&local).is_some_and(|(_, member)| member.role == krnl_identity::Role::Owner);
             if controls.backup.is_some() {
                 status.state = "disabled";
             }
@@ -137,12 +165,19 @@ impl Control {
         } else {
             let _work = self.backup.work.lock().await;
             match action {
-                Action::Enable { recovery_words } => {
+                Action::Enable { recovery_words, approvals } => {
                     ensure!(self.status().active, "backup profile is closed");
                     let host = self.host()?;
                     let words = parse_words(&recovery_words)?;
-                    let kit = keys::enable(host, entry, words).await?;
-                    json!({"kit": kit.encode().as_str()})
+                    match keys::enable(host, entry, words, acknowledgements::decode_approvals(&approvals)?).await? {
+                        keys::EnableOutcome::Kit(kit) => json!({"kit": kit.encode().as_str()}),
+                        keys::EnableOutcome::Approvals(draft) => json!({"approvalDraft": draft}),
+                    }
+                }
+                Action::ApproveBackup { request } => {
+                    ensure!(self.status().active, "backup profile is closed");
+                    let approval = acknowledgements::approve(self.host()?, &request, receipt_pin()?)?;
+                    json!({"signedApproval": approval})
                 }
                 Action::ShowKit { recovery_words } => {
                     let kit = keys::show_kit(self.host()?, entry, parse_words(&recovery_words)?)?;
@@ -270,6 +305,8 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "profile_conflict"
     } else if why.contains("requires the restored owner") || why.contains("work item is no longer available") {
         "review_unavailable"
+    } else if why.contains("backup approval") || why.contains("backup device approvals") {
+        "backup_approval"
     } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
     } else if why.contains("required backup attachment") {
