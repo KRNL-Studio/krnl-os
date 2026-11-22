@@ -11,6 +11,7 @@ from clock_fixture import local_formula_clocks
 from faults import heal, partition
 from files_fixture import offline_attachment, secrets_in_history
 from hosted import MODE as HOSTED_MODE
+from imported_case import imported_source
 from live import subscription
 from profile_state import caught_up
 from support import (
@@ -192,10 +193,8 @@ def editors_and_imports(run):
     run.check("independent cells through ordinary row RPCs", cells)
     run.check("knowledge source import authority and retry", authority_import_retry,
               source="krnl-api/src/sync_host/authority_transport.rs")
-    run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
-               "m-impsync: native bootstrap cannot admit an imported source baseline with its importer plan")
-    run.record("same-export move-in and restored attachment placeholders", "blocked",
-               "m-impsync: imported-source enrollment is needed to exercise same-export move-in and placeholders")
+    run.check("hosted archive as native sync source and same-export refusal", lambda: imported_source(run),
+              source="krnl/crates/krnl-api/src/sync_control/enrollment/import_source.rs")
 
 
 def files_and_secrets(run):
