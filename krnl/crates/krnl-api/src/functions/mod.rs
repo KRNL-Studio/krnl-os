@@ -77,6 +77,8 @@ mod export_walk;
 mod exports;
 mod file_move_in;
 mod file_sweep;
+#[cfg(feature = "test-identities")]
+pub(crate) mod h4_clock;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
@@ -424,6 +426,10 @@ pub fn str_of<'d>(d: &'d Doc, field: &str) -> &'d str {
 
 /// `Date.now()`.
 pub fn now_ms() -> f64 {
+    #[cfg(feature = "test-identities")]
+    if let Some(now) = h4_clock::injected() {
+        return now;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64
 }
 

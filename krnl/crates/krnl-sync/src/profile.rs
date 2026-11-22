@@ -1046,6 +1046,9 @@ impl Profile {
 mod v2 {
     mod backup_authority;
     mod backup_replay;
+    #[cfg(feature = "test-identities")]
+    mod h4_inspection;
+
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
     use anyhow::{bail, ensure, Context};

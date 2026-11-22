@@ -32,8 +32,15 @@ use sha2::{Digest, Sha256};
 use super::{Arc, Net, SyncHost};
 use crate::{functions::fields, App};
 
+#[cfg(feature = "test-identities")]
+#[path = "h4_fixtures.rs"]
+mod h4_fixtures;
+
 pub(crate) fn router() -> Router<Arc<App>> {
-    Router::new().route("/api/test/sync", post(handle))
+    let router = Router::new().route("/api/test/sync", post(handle));
+    #[cfg(feature = "test-identities")]
+    let router = router.merge(h4_fixtures::router());
+    router
 }
 
 #[derive(Deserialize)]

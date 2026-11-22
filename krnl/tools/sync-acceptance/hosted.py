@@ -1,0 +1,158 @@
+"""Deterministic schedules at the hosted signed-history boundary."""
+
+import json
+
+from support import issue, issue_row, provision_seam, require
+
+
+ROUTE = "/api/test/h4-fixtures"
+MODE = "through the hosted admission seam"
+
+
+def fixture(core, action, **args):
+    return core.request("POST", ROUTE, {"action": action, **args})
+
+
+def following(chunk):
+    offset = chunk["offset"] + len(chunk["bytes"])
+    return {"position": chunk["position"], "offset": offset if offset < chunk["total"] else 0}
+
+
+class History:
+    def __init__(self, harness, route):
+        self.a, self.b = harness.a, harness.b
+        self.endpoint_a = harness.transport.addresses[self.a.name]["id"]
+        self.endpoint_b = harness.transport.addresses[self.b.name]["id"]
+        self.route = route
+
+    def cursor(self):
+        return fixture(self.a, "cursor", peer=self.endpoint_b, route=self.route)
+
+    def next(self, after):
+        return fixture(self.a, "history", peer=self.endpoint_b, route=self.route, after=after)
+
+    def complete_item(self, after):
+        chunks = []
+        while (chunk := self.next(after)) is not None:
+            chunks.append(chunk)
+            after = following(chunk)
+            if after["offset"] == 0:
+                break
+        return chunks
+
+    def deliver(self, chunks, *, duplicate=False):
+        require(bool(chunks), "no signed history item at the requested boundary")
+        for index, chunk in enumerate(chunks):
+            result = fixture(self.b, "deliver", peer=self.endpoint_a, route=self.route, chunk=chunk)
+            require(result == {"duplicate": duplicate, "committed": not duplicate and index == len(chunks) - 1},
+                    f"unexpected receiver receipt at chunk {index}: {result}")
+
+    def ack(self, chunks):
+        return fixture(self.a, "ack", peer=self.endpoint_b, route=self.route, cursor=following(chunks[-1]))
+
+
+def source_stream(core, feature):
+    identity = fixture(core, "routes")
+    streams = [stream for stream in identity["streams"]
+               if stream["author"] == identity["device"] and stream["scope"][1]["feature"] == feature]
+    require(len(streams) == 1, f"expected one source {feature} stream, got {len(streams)}")
+    return streams[0]
+
+
+def delivery_faults(run):
+    with run.seam() as harness:
+        a, b = harness.a, harness.b
+        _, project = provision_seam(harness)
+        row = issue(a, project, "Before the delivery fault")
+        harness.flush()
+        harness.wait_for_quiescence()
+        stream = source_stream(a, "issues")
+        history = History(harness, {"batch": stream})
+        before = history.cursor()
+        for title in ("First signed issue edit", "Second signed issue edit"):
+            a.rpc("mutation", "issues:update", {"issueId": row, "title": title})
+            harness.transport.request(a, "seal", timeout=harness.timeout)
+        first = history.complete_item(before)
+        require(bool(first), "source has no first signed edit")
+        second = history.complete_item(following(first[-1]))
+        require(bool(second) and not history.next(following(second[-1])), "expected exactly two pending edits")
+        require(first[0]["hash"] != second[0]["hash"], "source replayed a single edit instead of two")
+
+        history.deliver(second)
+        require(issue_row(b, row)["title"] == "Before the delivery fault",
+                "the out-of-order descendant applied before its signed ancestor")
+        history.deliver(first)
+        require(issue_row(b, row)["title"] == "First signed issue edit",
+                "the ancestor did not apply on the next bounded reconciliation step")
+        history.deliver(second, duplicate=True)
+        require(issue_row(b, row)["title"] == "Second signed issue edit",
+                "retaining the ancestor did not apply its waiting descendant")
+        run.record("reorder_pages", "pass", "descendant retained first; ancestor unblocked both edits", mode=MODE)
+
+        require(history.cursor() == before, "an acknowledgement was persisted before the sender received it")
+        harness.restart(b)
+        require(issue_row(b, row)["title"] == "Second signed issue edit", "lost acknowledgement undid accepted data")
+        replay = history.complete_item(history.cursor())
+        require(replay == first, "the sender did not replay identical bytes from its prior cursor")
+        history.deliver(replay, duplicate=True)
+        require(history.ack(replay), "replay did not advance the sender acknowledgement")
+        history.deliver(second, duplicate=True)
+        require(history.ack(second) and not history.ack(first), "ACK cursor advanced incorrectly on duplicate or stale delivery")
+        require(issue_row(b, row)["title"] == issue_row(a, row)["title"], "duplicate delivery changed the accepted result")
+        run.record("duplicate_delivery", "pass", "both signed hashes replayed without a second commit", mode=MODE)
+        run.record("lost_acknowledgement", "pass", "B restarted after commit; sender replayed from its old cursor", mode=MODE)
+
+
+def control_and_key_restarts(run):
+    with run.seam() as harness:
+        a, b = harness.a, harness.b
+        workspace, project = provision_seam(harness)
+        b_user = b.rpc("query", "users:me")["_id"]
+        member = next(row["member"]["_id"] for row in a.rpc("query", "members:list", {"workspaceId": workspace})
+                      if row["member"]["userId"] == b_user)
+        channel = a.rpc("mutation", "channels:create", {
+            "workspaceId": workspace, "projectId": project, "name": "checkpoint-chat",
+        })
+        body = "Only available after a verified key checkpoint"
+        message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": body})
+        control = History(harness, "control")
+        cursor = control.cursor()
+        for chat in ("view", "edit"):
+            a.rpc("mutation", "members:setAccess", {
+                "memberId": member, "projectId": project,
+                "perms": {"chat": chat, "issues": "edit", "docs": "edit", "boards": "none", "agents": "none"},
+            })
+        harness.transport.request(a, "seal", timeout=harness.timeout)
+        delivered = 0
+        while (item := control.complete_item(cursor)):
+            require(delivered < 16, "fixture generated more than 16 signed controls")
+            control.deliver(item)
+            harness.restart(b)
+            control.deliver(item, duplicate=True)
+            control.ack(item)
+            cursor = following(item[-1])
+            delivered += 1
+        require(delivered >= 2, "expected multiple signed controls for two distinct grants")
+        run.record("restart in control phase", "pass", f"{delivered} signed controls kept across separate restarts", mode=MODE)
+
+        chat = source_stream(a, "chat")["scope"]
+        key = History(harness, {"key": [chat, fixture(b, "routes")["device"]]})
+        cursor = key.cursor()
+        wraps = 0
+        while (item := key.complete_item(cursor)):
+            require(wraps < 16, "fixture generated more than 16 scoped wraps")
+            key.deliver(item)
+            harness.restart(b)
+            key.deliver(item, duplicate=True)
+            key.ack(item)
+            cursor = following(item[-1])
+            wraps += 1
+        require(wraps > 0, "source generated no recipient-specific Chat wrap")
+        messages = {"channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None}}
+        require(message not in json.dumps(b.rpc("query", "messages:list", messages)),
+                "Chat materialized before its encrypted data page arrived")
+        harness.heal()
+        harness.flush((b,))
+        require(message in json.dumps(b.rpc("query", "messages:list", messages)),
+                "the verified key checkpoint did not unlock the encrypted Chat history after restart")
+        run.record("restart in key phase", "pass", f"{wraps} recipient wraps persisted across restart", mode=MODE)

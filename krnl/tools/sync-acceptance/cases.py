@@ -5,11 +5,14 @@ from io import StringIO
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
-from faults import OFFLINE_DELIVERY, heal, partition
+from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence
+from faults import heal, partition
+from hosted import MODE, delivery_faults
+from integrations import github_import_race, release_send_delete
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
-    Blocked, ControlError, HOST, api_barrier, assert_isolation, attach_pair, connect, control, eventually, issue, issue_row,
+    HOST, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     opted_in, provision, provision_seam, refused, require, status, user_is, wait_issue,
 )
 
@@ -18,27 +21,31 @@ def lifecycle(run):
     def invite():
         with run.native() as harness:
             a, b = harness.a, harness.b
-            owner, _, project, _, _ = provision(harness)
-            opted_in(harness, b)
-            invitation = control(a, "invite")["invitation"]
-            request = control(b, "accept", invitation=invitation, personName="Invited member", deviceName=b.name)["request"]
-            try:
-                welcome = control(a, "accept", request=request)["welcome"]
-            except ControlError as error:
-                if (error.status, error.code) == (503, "principal_unavailable"):
-                    raise Blocked("H3 new-member principal creation: inviter returned HTTP 503 principal_unavailable") from None
-                raise
-            control(b, "accept", welcome=welcome)
-            connect(a, b, harness.timeout)
-            connect(b, a, harness.timeout)
-            api_barrier(harness, project, "invite")
-            user = b.rpc("query", "users:me")["_id"]
-            require(user != owner and status(b)["userId"] == user, "invitations must bind a distinct signed app user")
+            owner, workspace, project, owner_person, _ = provision(harness)
+            invited = attach_invite(harness, a, b)
+            api_barrier(harness, project, "invite", compare_heads=False)
+            user = invited["_id"]
             person = status(b)["personId"]
+            require(user != owner and invited["name"] == "Invited member"
+                    and status(b)["userId"] == user and person != owner_person,
+                    "invitations must bind a distinct signed app user")
+
+            def invitee(core):
+                rows = core.rpc("query", "members:list", {"workspaceId": workspace})
+                return next(row["member"] for row in rows if row["member"].get("userId") == user)
+
+            member = invitee(a)
+            require(member == invitee(b) and member["role"] == "member",
+                    "the signed member projection differs between inviter and invitee")
+            harness.stop(b)
+            title = "Invitee catch-up after restart"
+            marker = issue(a, project, title)
             harness.restart(b)
             connect(a, b, harness.timeout)
             connect(b, a, harness.timeout)
             user_is(b, user, person, harness.timeout)
+            wait_issue(b, marker, title, harness.timeout)
+            require(invitee(b) == member, "the invitee's signed member changed after restart")
 
     def pairing_and_restart():
         with run.native() as harness:
@@ -117,6 +124,12 @@ def lifecycle(run):
 
 def ambiguous_key(harness, workspace, project):
     a, b = harness.a, harness.b
+
+    def project_visible(left):
+        view = b.rpc("query", "workspaces:get", {"workspaceId": workspace}, timeout=left)
+        return view and any(row["project"]["_id"] == project for row in view["projects"])
+
+    eventually("B's scoped project baseline before its first offline write", project_visible, harness.timeout)
     partition(harness)
     first = a.rpc("mutation", "issues:create", {"projectId": project, "title": "First claim"})
     after_first = time.time_ns() // 1_000_000
@@ -207,8 +220,8 @@ def offline_convergence(run):
                 HOST["metadata_and_placement"](harness, workspace, project)
 
     run.check("partition, conflicting metadata and second reopen", converge, source="sync_control.rs:411")
-    for name, schedule in OFFLINE_DELIVERY:
-        run.record(name, "blocked", f"H3 has no frame fault control to {schedule}")
+    run.check("signed history reorder, replay and acknowledgement", lambda: delivery_faults(run), mode=MODE,
+              source="krnl-sync/src/profile.rs:V2Host::commit")
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
@@ -217,16 +230,22 @@ def offline_convergence(run):
 
 
 def exactly_one_start(run):
-    run.record("runner claim, counted launch, lost reply and authority outage", "blocked",
-               "H2 KOB-385 has no authenticated runner claim/redemption forwarding or retired-ledger transfer")
+    run.check("two runner clients race for one authority reservation and launch", lambda: native_launch_fence(run),
+              source="krnl-api/src/functions/agent_api/runner.rs:run_claim")
+    run.record("replica runner claim, lost reply and authority outage", "blocked",
+               "H2 KOB-385's command handler is absent from the native H3 admission listener; "
+               "authority-loss and retired-ledger transfer still need hosted controls")
     run.record("stale sweep and host handoff", "blocked",
-               "H2 KOB-386 has no authority forwarding for reassignment and sweep recovery")
-    run.record("human and agent work-queue attempt race", "blocked",
-               "H2 KOB-448 leaves queue claim, submit, cancel and recovery transitions local")
-    run.record("release send/delete with counted integration stand-in", "blocked",
-               "H2 release link/feed/send/purge forwarding is unwired")
-    run.record("duplicate GitHub imports and lost authority reply", "blocked",
-               "H2 import-page forwarding and duplicate preflight are unwired")
+               "H2 checks forwarded host reassignment against the authority ledger; retired-ledger handoff "
+               "and off-device stale-sweep recovery still need hosted controls")
+    run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
+              mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
+    run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
+              mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
+    run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),
+              mode=MODE, source="krnl-api/src/sync_host/release_feeds.rs")
+    run.check("duplicate GitHub imports and lost HTTP reply", lambda: github_import_race(run),
+              mode=MODE, source="krnl-api/src/sync_host/github_import.rs")
 
 
 CASES = {

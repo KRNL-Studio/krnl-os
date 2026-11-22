@@ -3,15 +3,83 @@
 import json
 import subprocess
 
-from faults import CATCH_UP_RESTARTS, REMOVAL_ORDERS, restart_after_checkpoint
+from faults import REMOVAL_ORDERS, restart_after_checkpoint
+from hosted import MODE, control_and_key_restarts
 from profile_state import caught_up
 from support import (
-    H1, attach_pair, connect, control, eventually, issue, issue_row, opted_in,
+    H1, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
     paired, provision, provision_seam, require, status, user_is, wait_issue,
 )
 
 
 def permissions_and_removal(run):
+    def invited_member():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            _, workspace, project, _, _ = provision(harness)
+            user = attach_invite(harness, a, b)["_id"]
+            marker = "Invited member received the project Issues key"
+            wait_issue(b, issue(a, project, marker), marker, harness.timeout)
+
+            def membership(core):
+                rows = core.rpc("query", "members:list", {"workspaceId": workspace})
+                return next(row for row in rows if row["member"].get("userId") == user)
+
+            initial = membership(a)
+            member_id = initial["member"]["_id"]
+            require(initial["member"]["role"] == "member" and membership(b)["member"] == initial["member"],
+                    "the invited member did not start with the same signed role on both cores")
+            rights = next(row["perms"] for row in initial["grants"] if row["projectId"] == project)
+            require(rights["chat"] == "edit", "the invite did not grant Chat edit for the existing project")
+            channel = a.rpc("mutation", "channels:create", {
+                "workspaceId": workspace, "projectId": project, "name": "invited-member-chat",
+            })
+
+            def messages(core, timeout=None):
+                return core.rpc("query", "messages:list", {
+                    "channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None},
+                }, timeout=timeout)
+
+            message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat read"})
+            eventually("invited member to read the admitted Chat message",
+                       lambda left: message in json.dumps(messages(b, left)), harness.timeout)
+            probe = harness.profile_state
+            if probe:
+                require(probe.admitted_message(b, message, harness.timeout) > 0,
+                        "B read the message without materialized signed batch provenance")
+
+            try:
+                a.rpc("mutation", "members:setAccess", {
+                    "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
+                })
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "unavailable" and "signed stream cut" in error.data.get("message", ""),
+                        "the unsupported reduction did not return the signed-cut requirement")
+            else:
+                raise AssertionError("production accepted a permission reduction without a signed-cut fixture")
+            require(membership(a) == initial, "a refused reduction changed the source's projected grants")
+            reply = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat write"})
+            eventually("invited member's Chat write on A",
+                       lambda left: reply in json.dumps(messages(a, left)), harness.timeout)
+            a.rpc("mutation", "members:setRole", {"memberId": member_id, "role": "admin"})
+            eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
+                       harness.timeout)
+            require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
+            try:
+                a.rpc("mutation", "members:remove", {"memberId": member_id})
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "unavailable"
+                        and error.data.get("message") == "Changing shared access requires a signed control",
+                        f"remote removal did not return the signed-control refusal: {error.data}")
+            else:
+                require(False, "production removed the app member without issuing signed stream cuts")
+            require(membership(a)["member"] == membership(b)["member"] and membership(b)["member"]["role"] == "admin",
+                    "refused removal changed the replicated member")
+            return "invited member read and wrote Chat; promotion replicated; cutless reduction and removal were refused"
+
+    run.check("invited member Chat grant, refused reduction and signed promotion", invited_member,
+              source="krnl-api/src/sync_host.rs:draft_grant")
+
     def permissions():
         with run.seam() as harness:
             a, b = harness.a, harness.b
@@ -125,16 +193,40 @@ def bounded_catch_up(run):
                 round_count += 1
             require(issue_row(b, ids[-1]) is None, "the data checkpoint was already the end of catch-up")
             rss = subprocess.check_output(["ps", "-p", str(b._process.pid), "-o", "rss="], text=True).strip()
+            run.record("durable partial data checkpoint", "pass", f"B RSS at checkpoint {rss} KiB",
+                       mode="through the test seam")
             during = issue(b, project, "B write during data catch-up")
             require(issue_row(b, during) is not None and issue_row(b, ids[-1]) is None,
                     "B did not commit ordinary API work during its partial data catch-up")
             restart_after_checkpoint(harness, b, "data")
             require(issue_row(b, ids[0]) is not None and issue_row(b, ids[-1]) is None,
                     "B lost its checkpoint or finished catch-up without a pull")
+            require(issue_row(b, during) is not None, "B lost the local catch-up write at restart")
+            run.record("data checkpoint and ordinary write survived restart", "pass",
+                       mode="through the test seam")
             harness.heal()
             extra = issue(a, project, "A write after B reopened")
-            harness.flush()
-            harness.wait_for_quiescence()
+            # The stock flush gives all pages and both directions one deadline.
+            # Keep this workload bounded by individual rounds and a round count.
+            receipts = [0, 0]
+            for batch_round in range(32):
+                seals = [transport.request(core, "seal", timeout=harness.timeout) for core in (a, b)]
+                pulls = [
+                    transport.request(receiver, "pull", peer=transport.addresses[sender.name], timeout=harness.timeout)
+                    for receiver, sender in ((b, a), (a, b))
+                ]
+                for direction, reply in enumerate(pulls):
+                    receipts[direction] += reply["committed"]
+                if all(row["idle"] and not row["sealed"] for row in seals) and all(
+                    not row["more"] and not row["committed"] for row in pulls
+                ):
+                    harness.flush()
+                    harness.wait_for_quiescence()
+                    break
+            else:
+                run.record("post-restart round quiescence", "fail",
+                           f"32 round pairs did not drain after restart (B/A commits {receipts}, last pulls {pulls})",
+                           mode="through the test seam", source="krnl-sync/src/profile.rs:1769")
             for core in (a, b):
                 for start in range(0, count, 32):
                     batch = ids[start:start + 32]
@@ -148,14 +240,12 @@ def bounded_catch_up(run):
                     require(received == required, f"{core.name} lost or changed an issue in data batch {start}")
                 require(issue_row(core, during) and issue_row(core, extra),
                         f"{core.name} did not receive a write committed during or after catch-up")
-            return f"{count} distinct commits caught up after a partial data checkpoint; B RSS at checkpoint {rss} KiB"
+            return f"both APIs returned all {count} issues and the during/after writes after {batch_round + 1} round pairs"
 
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
-    for phase, trigger in CATCH_UP_RESTARTS:
-        if phase != "data":
-            detail = ("H2 hosted attachment policy and byte-store callbacks are unwired" if phase == "blob"
-                      else f"H3 has no control to {trigger}")
-            run.record(f"restart in {phase} phase", "blocked", detail)
+    run.check("restart after each retained control and recipient wrap", lambda: control_and_key_restarts(run), mode=MODE,
+              source="krnl-sync/src/profile.rs:V2Host::commit")
+    run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
     run.record("long cut proof", "blocked", "H2 cannot issue a hosted cut with exact stream heads and key rotation")
     run.record("memory, concurrent rounds and encrypted staging caps", "blocked",
                "H3 has no phase or active-round telemetry for testing configured concurrency and staging limits")
@@ -170,9 +260,17 @@ def store_and_forward(run):
             c = harness.add_core("c")
             opted_in(harness, c)
             paired(a, c)
+            for peer in (a, b):
+                connect(c, peer, harness.timeout)
+                connect(peer, c, harness.timeout)
+            user_is(c, owner, person, harness.timeout)
+            warmup = "B and C received the Issues key before A stopped"
+            warmup_id = issue(a, project, warmup)
+            for replica in (b, c):
+                wait_issue(replica, warmup_id, warmup, harness.timeout)
 
-            # The welcome includes A's endpoint. Hold C offline before A
-            # authors the marker, then resume C only after A is stopped.
+            # Establish C's recipient key while A is live, then hold C offline
+            # across the marker write and A's shutdown.
             control(c, "pause", paused=True)
             require(status(c)["address"] is None, "C still serves sync while paused")
             title = "Authored by A, retained by B, read by C"
@@ -207,6 +305,6 @@ def store_and_forward(run):
             return "C caught up through B after A stopped"
 
     run.check("three real cores, source offline before C catches up", offline_source,
-              source="krnl-sync/src/profile.rs:1487")
+              source="krnl-sync/src/profile.rs:pull_next")
     run.record("restricted C audience through intermediate B", "blocked",
-               "H3 cannot grant a new C principal; paired devices inherit the same signed user's grants")
+               "New-person admission exists; H2 still lacks signed restricted-folder permission mapping")

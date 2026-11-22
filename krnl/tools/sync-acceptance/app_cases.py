@@ -1,18 +1,22 @@
 """Application acceptance cases driven through ordinary RPCs."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import http.client
+from io import StringIO
 import json
 import subprocess
 from urllib.parse import urlsplit
 
+from clock_fixture import local_formula_clocks
 from faults import heal, partition
+from files_fixture import offline_attachment, secrets_in_history
+from hosted import MODE as HOSTED_MODE
 from live import subscription
 from profile_state import caught_up
 from support import (
-    Blocked, TOOLS, api_barrier, attach_pair, connect, eventually, issue, issue_row,
-    provision, require, status, user_is, wait_issue,
+    Blocked, HOST, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
+    provision, provision_seam, require, status, user_is, wait_issue,
 )
 
 
@@ -147,6 +151,12 @@ def editors_and_imports(run):
                 "databaseId": database, "rows": [{"title": "Offline row", "left": 1, "right": 2}],
             })["ids"][0]
             api_barrier(harness, project, "cell baseline")
+            for core in (a, b):
+                baseline = core.rpc("query", "databases:row", {"databaseId": database, "rowId": row})
+                require(baseline["_id"] == row and baseline["values"]["title"] == "Offline row",
+                        f"{core.name} did not read the native ordinary row and its title")
+            run.record("ordinary shared row origin and replication", "pass",
+                       "native rowsAdd returned an id and both paired cores rendered that row")
             partition(harness)
             for core, field, value in ((a, "left", 3), (b, "right", 4)):
                 core.rpc("mutation", "databases:rowsUpdate", {
@@ -159,8 +169,20 @@ def editors_and_imports(run):
                 require(shown["values"]["left"] == 3 and shown["values"]["right"] == 4,
                         f"{core.name} did not merge the two offline cells")
 
+    def authority_import_retry():
+        replica_import = HOST.get("replica_source_import")
+        if replica_import is None:
+            raise Blocked("H2 signed knowledge import forwarding has not landed")
+        with run.seam() as harness:
+            workspace, project = provision_seam(harness)
+            with redirect_stdout(StringIO()):
+                replica_import(harness, workspace, project)
+        return "one authority page served two replica attempts and one direct source retry"
+
     run.check("independent editor updates and local draft rebase", independent_edits)
     run.check("independent cells through ordinary row RPCs", cells)
+    run.check("knowledge source import authority and retry", authority_import_retry, mode="through the test seam",
+              source="krnl-api/src/sync_host/authority_transport.rs")
     run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
                "H3 create only admits supported native baselines and has no imported-profile baseline transfer")
     run.record("same-export move-in and restored attachment placeholders", "blocked",
@@ -241,10 +263,17 @@ def files_and_secrets(run):
             })
             a.rpc("mutation", "databaseForms:publish", {"databaseId": database, "formId": form, "enabled": True})
             api_barrier(harness, project, "form publication")
+            b.rpc("mutation", "databaseForms:save", {
+                "databaseId": database, "formId": form, "name": "Renamed through paired B",
+                "defaults": {}, "thankYou": "Thanks",
+                "fields": [{"propertyId": "title", "label": "Name", "help": "", "required": True}],
+            })
+            api_barrier(harness, project, "form edit")
             for core in (a, b):
                 shown = core.rpc("query", "databaseForms:list", {"databaseId": database})
                 form_row = next(row for row in shown if row["_id"] == form)
                 require(form_row["enabled"], f"{core.name} did not project the enabled publication")
+                require(form_row["name"] == "Renamed through paired B", f"{core.name} missed the native peer edit")
                 require(("token" in form_row) == (core is a), f"{core.name} form-token locality was wrong")
                 exported = core.rpc("query", "exports:page", {
                     "workspaceId": workspace, "table": "databaseForms", "cursor": None,
@@ -261,12 +290,11 @@ def files_and_secrets(run):
     run.check("standalone encrypted upload control", lambda: upload_and_range(shared=False))
     run.check("enrolled upload after restart, digest and range", lambda: upload_and_range(shared=True))
     run.check("form publication locality, admitted rows and exports", publication)
-    run.record("peer blob resume and offline attach versus detach/sweep", "blocked",
-               "H2 hosted attachment policy and byte-store callbacks are unwired")
-    run.record("raw signed payload secret inspection", "blocked",
-               "H3 exposes no authorized decrypted-envelope inspection control")
-    run.record("configured product credential export", "blocked",
-               "H2 has no hosted integration forwarding and configured outbound stand-in for these cores")
+    run.check("peer blob resume and range", lambda: blob_restart(run), mode="through the test seam")
+    run.check("offline attach versus remote detach/sweep", lambda: offline_attachment(run), mode=HOSTED_MODE,
+              source="krnl-api/src/functions/file_sweep.rs:sweep")
+    run.check("raw decrypted envelopes and local form, product and sign-in credentials", lambda: secrets_in_history(run),
+              mode=HOSTED_MODE, source="krnl-sync/src/seal.rs:AuthenticatedV2Batch::open_payload")
 
 
 def normal_app_behavior(run):
@@ -360,6 +388,6 @@ def normal_app_behavior(run):
     run.check("rollup and formula view refresh", computed)
     if not run.args.profile_probe:
         run.record("local projection outbox", "blocked", "H3 has no outbox counters; run with --profile-probe")
-    run.record("clock-driven refresh after local clock changes", "blocked",
-               "H2 has no hosted store HLC or scheduler clock injection seam")
+    run.check("clock-driven refresh after local clock changes", lambda: local_formula_clocks(run), mode=HOSTED_MODE,
+              source="krnl-api/src/functions/databases.rs:refresh_time_formulas")
     run.check("single-device side-by-side parity", parity, mode="through the test seam")
