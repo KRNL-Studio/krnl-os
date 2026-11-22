@@ -9,7 +9,7 @@ import os
 import subprocess
 from urllib.parse import urlsplit
 
-from support import HOST, attach_pair, connect, control, eventually, opted_in, refused, require, user_is
+from support import HOST, active_user, attach_pair, connect, control, eventually, opted_in, refused, require, user_is
 
 
 def imported_source(run):
@@ -122,10 +122,9 @@ def imported_source(run):
         control(c, "accept", welcome=welcome)
         for source, target in ((a, c), (c, a), (b, c), (c, b)):
             connect(source, target, harness.timeout)
+        eventual_user = active_user(c, harness.timeout)
         eventually("historical member to read the archived public page",
                    lambda left: doc(c, "publicDoc", left), harness.timeout)
-        eventual_user = eventually("historical member sign-in", lambda left: c.rpc(
-            "query", "users:me", timeout=left), harness.timeout)
         projected = c.rpc("query", "members:list", {"workspaceId": meta["workspaceId"]})
         own_member_ids = [row["member"]["_id"] for row in projected
                           if row["member"].get("userId") == eventual_user["_id"]]

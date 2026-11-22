@@ -180,8 +180,8 @@ def editors_and_imports(run):
             doc = first["docId"]
             require(a.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
                     "the pinned authority did not commit B's import")
-            require(b.rpc("action", "knowledge:importDocument", args, op_id=op_id) == first,
-                    "the repeated native authority import changed its receipt")
+            retry = b.rpc("action", "knowledge:importDocument", args, op_id=op_id)
+            require(retry == first, f"the repeated native authority import changed its receipt: {first!r} -> {retry!r}")
             require(a.rpc("action", "knowledge:importDocument", args)["docId"] == doc,
                     "the same native source name created a second page")
             api_barrier(harness, project, "replica import")

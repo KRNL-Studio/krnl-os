@@ -322,8 +322,8 @@ def bounded_catch_up(run):
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
     run.check("long signed cut proof", lambda: long_cut(run), source="krnl-sync/src/profile/v2/removal/reduction.rs")
-    run.record("memory, concurrent rounds and encrypted staging caps", "blocked",
-               "m-syncs3: transport does not expose active-round and encrypted staging telemetry for this workload")
+    run.record("active round high-water mark during catch-up", "blocked",
+               "m-syncs3: the transport does not expose concurrent live round counts for this workload")
 
 
 def store_and_forward(run):
