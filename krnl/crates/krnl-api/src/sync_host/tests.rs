@@ -611,13 +611,16 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
     let who = call(&f.b, "query", "users:me", json!({})).await;
     let user = who["value"]["_id"].as_str().unwrap();
     let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
-    let member = &member["_id"];
+    let (member, name) = (&member["_id"], &member["name"]);
     let folder = call(&f.a, "mutation", "folders:create", json!({"projectId":f.project,"name":"Shared folder"})).await
         ["value"]
         .clone();
     let mut grant = json!({"memberId":member,"projectId":f.project,
         "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"none","agents":"none"}});
     call(&f.a, "mutation", ACCESS_PATH, grant.clone()).await;
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member,"role":"admin"})).await;
+    pull(&f.bh, &f.a_address).await;
+    assert_eq!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap()["role"], "admin");
     let before = f.ah.profile().state().unwrap();
     grant["perms"]["chat"] = json!("view");
     for (app, path, args) in [
@@ -635,7 +638,36 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
         )
         .await;
         assert_eq!(results["results"][0]["errorData"]["code"], "unavailable", "{path}: {results}");
+        if path == "members:remove" {
+            assert_eq!(
+                results["results"][0]["errorData"]["message"],
+                "Changing shared access requires a signed control"
+            );
+        }
     }
+    let key = "test-cutless-member-agent";
+    let ctx = Ctx::new(&f.a, &f.a.identity);
+    f.a.store
+        .write(|w| {
+            let owner = crate::access::require_member(&ctx, w, &f.workspace)?;
+            w.insert(
+                Table::ApiKeys,
+                crate::functions::fields(json!({
+                    "workspaceId":f.workspace,"createdBy":owner["_id"],"label":"Removal guard agent",
+                    "tokenHash":crate::functions::sha256_hex(key),"perms":crate::access::Perms::ALL_EDIT
+                })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let agent = "codex@revocation";
+    use crate::functions::agent_dispatch::tests::agent_tool;
+    assert_eq!(agent_tool(&f.a, key, agent, "checkin", json!({})).await.0, 200);
+    let (_, removal) = agent_tool(&f.a, key, agent, "member_remove", json!({"member":name,"confirm":name})).await;
+    assert_eq!(
+        removal["error"],
+        json!({"code":"unavailable","message":"Removing a shared member requires signed stream cuts"})
+    );
     assert_eq!(f.ah.profile().state().unwrap().heads, before.heads);
     assert!(f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_ok());
     assert!(f
