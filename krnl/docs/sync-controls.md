@@ -28,7 +28,8 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | --- | --- |
 | `status` | Returns the current status. |
 | `opt_in` | Records opt-in. Relaunch the same profile if `restartRequired` is true. |
-| `create` | `workspaceId`, `deviceName`. Enables a native single-owner workspace with a supported baseline. Returns `recoveryWords` until the owner acknowledges them. |
+| `create` | `workspaceId`, `deviceName`. Enables the selected owner workspace with a supported baseline. Returns `recoveryWords` until the owner acknowledges them. |
+| `repair_import` | Before enrollment, the workspace owner sends `workspaceId` and an absolute local `archivePath` selected with the native file picker. Verifies the original legacy import in place. |
 | `invite` | On the pinned authority device, a workspace administrator can create `invitation`, an opaque, expiring, single-use member invitation. |
 | `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` admits the person, commits their app user and returns `welcome`. Retry the identical request to recover the same welcome. On the receiving profile, `welcome` installs the admission and starts catch-up. The profile signs in as the new person when their user row arrives. |
 | `accept_historical` | On the authority device, `request` and `memberId` admit a signed invitation request for a member from the verified import. The authority selects the member explicitly after confirming the person. The welcome binds the original user and member IDs. Retry with the same request and member ID. |
@@ -86,6 +87,25 @@ requires an authority handoff first. The pinned authority can also lower a
 project feature grant through `members:setAccess`. Losing edit access cuts
 the affected streams and advances the epoch. A viewer can still receive the
 new epoch, and a member with no grant is excluded from it.
+
+### Legacy imports
+
+If `create` returns HTTP 409 `import_provenance_required`, ask the workspace
+owner to select the original export. `repair_import` works before opt-in and
+keeps the selected file on the device. It checks the file against the older
+importer's creation stamps, records the full archive digest and row inventory,
+and preserves later edits and creations as native rows. It changes neither app
+rows nor the sign-in binding. A successful reply contains `repair.state` set
+to `verified`, `workspaceId`, `verifiedRows`, `nativeRows` and
+`alreadyVerified`. Retry `create` after verification.
+
+Refusals return a plain `message`. The repair reports HTTP 409 with
+`import_archive_unavailable`, `import_archive_wrong_workspace`,
+`import_archive_mismatch`, `import_archive_invalid`, `import_row_unverified`
+or `profile_conflict`. A row refusal also returns `row` with `table` and
+`id`. HTTP 403 `import_repair_owner_required` means the owner must make the
+request. A profile without its original file can continue to work locally.
+An export made later cannot prove which rows the original import supplied.
 
 Admission can return these additional errors.
 

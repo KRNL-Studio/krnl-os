@@ -195,7 +195,14 @@ impl SyncHost {
         if self.publish_local_attachments()? {
             return Ok(Some(0));
         }
-        self.sync.seal_outbox()
+        let settled = match self.settle_next_issue_number_page() {
+            Ok(settled) => settled,
+            Err(error) => {
+                tracing::warn!("issue number settlement remains pending: {error:#}");
+                false
+            }
+        };
+        Ok(self.sync.seal_outbox()?.or(settled.then_some(0)))
     }
 
     fn finish_member_change(&self, app: &App) -> Result<()> {
@@ -916,6 +923,7 @@ struct Policy {
 struct Publication {
     writes: Scopes,
     heads: Vec<krnl_identity::Hash32>,
+    settlement_pin: Option<AuthorityPin>,
 }
 
 impl ProfilePolicy for Policy {
@@ -977,12 +985,23 @@ impl Policy {
         let (Some(app), Some(profile)) = (self.app.upgrade(), self.profile.upgrade()) else { return Ok(()) };
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
+        let mut settlement_workspace = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
             let state = signed_state(&profile, &manifest.workspace)?;
-            if state.waiting.is_empty() && state.shared_controls().is_some() && pending.heads != state.heads {
-                let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
-                pending.writes.merge(writes);
-                pending.heads = state.heads;
+            if state.waiting.is_empty() && state.shared_controls().is_some() {
+                let (pin, workspace) = authority(&state)?;
+                if pin.device == profile.device.id().0 .0 {
+                    if pending.settlement_pin != Some(pin) {
+                        app.store.write(|w| number_settlement::seed(w, workspace))?;
+                        pending.settlement_pin = Some(pin);
+                    }
+                    settlement_workspace = Some(manifest.workspace);
+                }
+                if pending.heads != state.heads {
+                    let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
+                    pending.writes.merge(writes);
+                    pending.heads = state.heads;
+                }
             }
         }
         loop {
@@ -991,6 +1010,9 @@ impl Policy {
             }
             let (_, writes) = app.store.write_tracked(|w| {
                 let dirty = w.pending_sync_dirty_v2(DIRTY_PAGE)?;
+                if let Some(workspace) = &settlement_workspace {
+                    number_settlement::enqueue(w, workspace.id(), &dirty)?;
+                }
                 refresh(w, &dirty, &profile, &app)
             })?;
             pending.writes.merge(writes);
@@ -1155,6 +1177,7 @@ mod github_webhook;
 pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_import;
 mod knowledge_moves;
+mod number_settlement;
 mod policy_commands;
 mod release_feeds;
 mod release_links;

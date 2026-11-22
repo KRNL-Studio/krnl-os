@@ -41,6 +41,10 @@ pub(super) enum Action {
         workspace_id: String,
         device_name: String,
     },
+    RepairImport {
+        workspace_id: String,
+        archive_path: std::path::PathBuf,
+    },
     Invite,
     Accept {
         invitation: Option<String>,
@@ -275,7 +279,9 @@ impl ProfileControl {
                 drop(work);
                 (session.settings, session.exchange) = (outcome.1, outcome.2);
                 let result = outcome.0.map_err(|error| {
-                    if let Some(error) = error.downcast_ref::<AdmissionError>() {
+                    if error.is::<super::import_repair::RepairRequired>() {
+                        (StatusCode::CONFLICT, "import_provenance_required")
+                    } else if let Some(error) = error.downcast_ref::<AdmissionError>() {
                         let status = match error {
                             AdmissionError::Invalid => StatusCode::BAD_REQUEST,
                             AdmissionError::Authority | AdmissionError::Role => StatusCode::FORBIDDEN,

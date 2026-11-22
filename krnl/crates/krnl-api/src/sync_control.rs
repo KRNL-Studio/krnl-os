@@ -29,6 +29,7 @@ use crate::{sync_host::SyncHost, App, Identity};
 mod backup_controls;
 mod backup_tasks;
 mod enrollment;
+mod import_repair;
 mod peer_sweep;
 mod removal;
 
@@ -663,6 +664,12 @@ async fn control_request(
     let Ok(action) = serde_json::from_slice::<enrollment::Action>(&body) else {
         return removal::request(control, &body).await;
     };
+    if let enrollment::Action::RepairImport { workspace_id, archive_path } = action {
+        let repair = tokio::spawn(async move { control.repair_import(workspace_id, archive_path).await });
+        return repair
+            .await
+            .unwrap_or_else(|_| crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"unavailable"})));
+    }
     // Let an admitted operation finish even if its window closes before the reply.
     let request = control.clone();
     let result = tokio::spawn(async move { request.execute(action).await }).await;

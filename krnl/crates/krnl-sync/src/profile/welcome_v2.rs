@@ -144,7 +144,7 @@ pub(crate) fn check_native_owner_fields<'a>(
     row: &BaselineRowV2,
 ) -> Result<&'a str> {
     ensure!(
-        state.controls.bootstrap.as_ref().is_some_and(|bootstrap| bootstrap.origin.is_none())
+        state.controls.bootstrap.is_some()
             && row.origin == BaselineOriginV2::Legacy
             && row.row.table() == Table::Members,
         "owner projection must be native"
