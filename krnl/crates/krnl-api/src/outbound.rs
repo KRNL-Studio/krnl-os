@@ -89,6 +89,9 @@ pub(crate) mod decoding;
 #[cfg(feature = "test-identities")]
 #[path = "h4_outbound.rs"]
 pub(crate) mod h4_outbound;
+#[cfg(feature = "test-identities")]
+#[path = "h4_release_fixture.rs"]
+pub(crate) mod h4_release_fixture;
 use decoding::Decoding;
 
 /// The most body a response may have unless the request says otherwise. Today's `res.json()` and
