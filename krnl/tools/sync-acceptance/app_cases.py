@@ -8,7 +8,10 @@ import json
 import subprocess
 from urllib.parse import urlsplit
 
+from clock_fixture import local_formula_clocks
 from faults import heal, partition
+from files_fixture import offline_attachment, secrets_in_history
+from hosted import MODE as HOSTED_MODE
 from live import subscription
 from profile_state import caught_up
 from support import (
@@ -288,12 +291,10 @@ def files_and_secrets(run):
     run.check("enrolled upload after restart, digest and range", lambda: upload_and_range(shared=True))
     run.check("form publication locality, admitted rows and exports", publication)
     run.check("peer blob resume and range", lambda: blob_restart(run), mode="through the test seam")
-    run.record("offline attach versus remote detach/sweep", "blocked",
-               "H2 has no hosted scheduler clock seam to cross the attachment grace interval deterministically")
-    run.record("raw signed payload secret inspection", "blocked",
-               "H3 exposes no authorized decrypted-envelope inspection control")
-    run.record("configured product credential export", "blocked",
-               "H2 has no hosted integration forwarding and configured outbound stand-in for these cores")
+    run.check("offline attach versus remote detach/sweep", lambda: offline_attachment(run), mode=HOSTED_MODE,
+              source="krnl-api/src/functions/file_sweep.rs:sweep")
+    run.check("raw decrypted envelopes and local form, product and sign-in credentials", lambda: secrets_in_history(run),
+              mode=HOSTED_MODE, source="krnl-sync/src/seal.rs:AuthenticatedV2Batch::open_payload")
 
 
 def normal_app_behavior(run):
@@ -387,6 +388,6 @@ def normal_app_behavior(run):
     run.check("rollup and formula view refresh", computed)
     if not run.args.profile_probe:
         run.record("local projection outbox", "blocked", "H3 has no outbox counters; run with --profile-probe")
-    run.record("clock-driven refresh after local clock changes", "blocked",
-               "H2 has no hosted store HLC or scheduler clock injection seam")
+    run.check("clock-driven refresh after local clock changes", lambda: local_formula_clocks(run), mode=HOSTED_MODE,
+              source="krnl-api/src/functions/databases.rs:refresh_time_formulas")
     run.check("single-device side-by-side parity", parity, mode="through the test seam")

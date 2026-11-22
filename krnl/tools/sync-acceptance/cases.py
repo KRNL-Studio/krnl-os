@@ -5,9 +5,10 @@ from io import StringIO
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
-from authority_cases import human_queue_race, native_launch_fence
+from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence
 from faults import heal, partition
 from hosted import MODE, delivery_faults
+from integrations import github_import_race, release_send_delete
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
@@ -239,15 +240,12 @@ def exactly_one_start(run):
                "and off-device stale-sweep recovery still need hosted controls")
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
               mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
-    run.record("human and agent work-queue attempt race", "blocked",
-               "H2 KOB-448 has signed human and agent commands; the native listener, mixed-client race fixture "
-               "and authority recovery remain unwired")
-    run.record("release send/delete with counted integration stand-in", "blocked",
-               "H2 has signed feed configuration and guarded project purge; the native listener, "
-               "counted external send/delete and product-link race fixtures remain unwired")
-    run.record("duplicate GitHub imports and lost authority reply", "blocked",
-               "H2 forwards signed GitHub link and import commands in its integration tests; the native listener "
-               "and two-core counted integration stand-in still need wiring")
+    run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
+              mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
+    run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),
+              mode=MODE, source="krnl-api/src/sync_host/release_feeds.rs")
+    run.check("duplicate GitHub imports and lost HTTP reply", lambda: github_import_race(run),
+              mode=MODE, source="krnl-api/src/sync_host/github_import.rs")
 
 
 CASES = {

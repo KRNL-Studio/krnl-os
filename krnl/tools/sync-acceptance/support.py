@@ -283,12 +283,13 @@ class Run:
             yield harness
 
     @contextmanager
-    def seam(self):
+    def seam(self, *, integrations=False):
         if not self.args.seam_core:
             raise Blocked("H2 test-identities seam requires --seam-core")
         transport = HOST["Loopback"]()
+        launch_args = (lambda _: ("--h4-memory-github",)) if integrations else None
         with H1["Harness"](self.args.seam_core, timeout=self.args.timeout, keep=True,
-                           transport=transport, sync_profile=True) as harness:
+                           transport=transport, sync_profile=True, launch_args=launch_args) as harness:
             harness.profile_state = ProfileState(self.args.profile_probe, {}) if self.args.profile_probe else None
             yield harness
 

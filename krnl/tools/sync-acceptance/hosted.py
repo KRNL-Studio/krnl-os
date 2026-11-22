@@ -1,6 +1,7 @@
 """Deterministic schedules at the hosted signed-history boundary."""
 
 import json
+import shutil
 
 from support import issue, issue_row, provision_seam, require
 
@@ -51,10 +52,15 @@ class History:
         return fixture(self.a, "ack", peer=self.endpoint_b, route=self.route, cursor=following(chunks[-1]))
 
 
-def source_stream(core, feature):
+def source_stream(core, feature, project):
     identity = fixture(core, "routes")
-    streams = [stream for stream in identity["streams"]
-               if stream["author"] == identity["device"] and stream["scope"][1]["feature"] == feature]
+    streams = []
+    for stream in identity["streams"]:
+        scope = stream["scope"][1]
+        place = scope["place"]
+        if (stream["author"] == identity["device"] and scope["feature"] == feature
+                and isinstance(place, dict) and place.get("project", {}).get("id") == project):
+            streams.append(stream)
     require(len(streams) == 1, f"expected one source {feature} stream, got {len(streams)}")
     return streams[0]
 
@@ -66,7 +72,7 @@ def delivery_faults(run):
         row = issue(a, project, "Before the delivery fault")
         harness.flush()
         harness.wait_for_quiescence()
-        stream = source_stream(a, "issues")
+        stream = source_stream(a, "issues", project)
         history = History(harness, {"batch": stream})
         before = history.cursor()
         for title in ("First signed issue edit", "Second signed issue edit"):
@@ -82,6 +88,9 @@ def delivery_faults(run):
         require(issue_row(b, row)["title"] == "Before the delivery fault",
                 "the out-of-order descendant applied before its signed ancestor")
         history.deliver(first)
+        require(issue_row(b, row)["title"] == "First signed issue edit",
+                "the ancestor did not apply on the next bounded reconciliation step")
+        history.deliver(second, duplicate=True)
         require(issue_row(b, row)["title"] == "Second signed issue edit",
                 "retaining the ancestor did not apply its waiting descendant")
         run.record("reorder_pages", "pass", "descendant retained first; ancestor unblocked both edits", mode=MODE)
@@ -100,7 +109,7 @@ def delivery_faults(run):
         run.record("lost_acknowledgement", "pass", "B restarted after commit; sender replayed from its old cursor", mode=MODE)
 
 
-def control_and_key_restarts(run):
+def control_and_key_restarts(run, *, withhold=False):
     with run.seam() as harness:
         a, b = harness.a, harness.b
         workspace, project = provision_seam(harness)
@@ -120,6 +129,26 @@ def control_and_key_restarts(run):
                 "perms": {"chat": chat, "issues": "edit", "docs": "edit", "boards": "none", "agents": "none"},
             })
         harness.transport.request(a, "seal", timeout=harness.timeout)
+        if withhold:
+            first = control.complete_item(cursor)
+            require(first, "missing ancestor control")
+            second = control.complete_item(following(first[-1]))
+            require(second, "missing descendant control")
+            control.deliver(second)
+
+            def chat_grant():
+                rows = b.rpc("query", "members:list", {"workspaceId": workspace})
+                access = next(row["grants"] for row in rows if row["member"]["_id"] == member)
+                return next(grant["perms"]["chat"] for grant in access if grant["projectId"] == project)
+
+            require(chat_grant() == "none", "a signed permission took effect without its ancestor")
+            harness.restart(b)
+            require(chat_grant() == "none", "restart admitted a waiting permission without its ancestor")
+            control.deliver(first)
+            control.deliver(second, duplicate=True)
+            require(chat_grant() == "edit", "retaining the missing control did not apply the authorized descendant")
+            return "descendant control was withheld across restart and applied only after its signed ancestor"
+
         delivered = 0
         while (item := control.complete_item(cursor)):
             require(delivered < 16, "fixture generated more than 16 signed controls")
@@ -132,7 +161,7 @@ def control_and_key_restarts(run):
         require(delivered >= 2, "expected multiple signed controls for two distinct grants")
         run.record("restart in control phase", "pass", f"{delivered} signed controls kept across separate restarts", mode=MODE)
 
-        chat = source_stream(a, "chat")["scope"]
+        chat = source_stream(a, "chat", project)["scope"]
         key = History(harness, {"key": [chat, fixture(b, "routes")["device"]]})
         cursor = key.cursor()
         wraps = 0
@@ -153,3 +182,43 @@ def control_and_key_restarts(run):
         require(message in json.dumps(b.rpc("query", "messages:list", messages)),
                 "the verified key checkpoint did not unlock the encrypted Chat history after restart")
         run.record("restart in key phase", "pass", f"{wraps} recipient wraps persisted across restart", mode=MODE)
+
+
+def competing_branch(run):
+    with run.seam() as harness:
+        a, b = harness.a, harness.b
+        _, project = provision_seam(harness)
+        row = issue(a, project, "Before the signed fork")
+        harness.flush()
+        harness.wait_for_quiescence()
+        history = History(harness, {"batch": source_stream(a, "issues", project)})
+        cursor = history.cursor()
+        files = (a.db, a.db.parent / "test-sync" / "sync.db")
+        snapshot = harness.root / "author-before-fork"
+        snapshot.mkdir()
+        harness.stop(a)
+        for path in files:
+            require(not path.with_name(path.name + "-wal").exists(), "author fixture still has an open WAL")
+            shutil.copyfile(path, snapshot / path.name)
+
+        def signed_edit(title):
+            harness.restart(a)
+            a.rpc("mutation", "issues:update", {"issueId": row, "title": title})
+            harness.transport.request(a, "seal", timeout=harness.timeout)
+            return history.complete_item(cursor)
+
+        first = signed_edit("First signed branch")
+        history.deliver(first)
+        require(issue_row(b, row)["title"] == "First signed branch", "B missed the first valid signed branch")
+        harness.stop(a)
+        for path in files:
+            require(not path.with_name(path.name + "-wal").exists(), "forked author fixture still has an open WAL")
+            shutil.copyfile(snapshot / path.name, path)
+        second = signed_edit("Competing signed branch")
+        require(second and first[0]["hash"] != second[0]["hash"] and first[0]["position"] == second[0]["position"],
+                "fixture did not produce distinct signed histories at the same position")
+        history.deliver(second)
+        require(issue_row(b, row)["title"] == "Before the signed fork", "B kept applying ambiguous signed fork data")
+        harness.restart(b)
+        require(issue_row(b, row)["title"] == "Before the signed fork", "restart materialized an ambiguous signed fork")
+        return "two branch hashes at the same signed position caused B to restore its common accepted row through restart"
