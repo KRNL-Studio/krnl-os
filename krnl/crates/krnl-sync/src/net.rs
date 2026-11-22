@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use iroh::endpoint::{presets, Connection, ConnectionError, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
@@ -66,7 +66,7 @@ const TAKEN: u32 = 0;
 /// The close code it ends with otherwise.
 const NOT_TAKEN: u32 = 1;
 /// How long a catch-up round with one peer may take.
-const ROUND: Duration = Duration::from_secs(30);
+pub(crate) const ROUND: Duration = Duration::from_secs(30);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
 const CONFIRM: Duration = Duration::from_secs(10 * 60);
 
@@ -83,6 +83,12 @@ pub enum Relays {
 }
 
 /// How a node reaches others.
+///
+/// Launch an opted-in profile with `KRNL_SYNC_RELAY_ONLY=1` to disable direct
+/// IP transports for v2 sync. Leave it unset for normal path selection. This
+/// setting is read on endpoint start and is incompatible with loopback mode.
+/// Set `RUST_LOG=krnl_sync::net::framing=debug` to see the selected path at the
+/// end of each completed or bounded partial pull.
 #[derive(Clone, Debug, Default)]
 pub struct Net {
     pub relays: Relays,
@@ -94,6 +100,14 @@ pub struct Net {
 impl Net {
     pub fn loopback() -> Net {
         Net { relays: Relays::Loopback, relay_only: false }
+    }
+
+    fn with_forced_relay(mut self, force: bool) -> Result<Self> {
+        if force {
+            ensure!(!matches!(self.relays, Relays::Loopback), "relay-only sync cannot use loopback");
+            self.relay_only = true;
+        }
+        Ok(self)
     }
 }
 
@@ -114,6 +128,18 @@ fn endpoint_builder(net: &Net) -> Result<iroh::endpoint::Builder> {
         (_, true) => builder.clear_ip_transports(),
     };
     Ok(builder)
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn v2_relay_only_is_explicit_and_refuses_loopback() {
+        assert!(!Net::default().with_forced_relay(false).unwrap().relay_only);
+        assert!(Net::default().with_forced_relay(true).unwrap().relay_only);
+        assert!(Net::loopback().with_forced_relay(true).is_err());
+    }
 }
 
 /// Makes the app's `users` row for a joiner and returns its id.
@@ -379,6 +405,7 @@ impl V2Node {
         host: Arc<dyn V2Host>,
         admission: Arc<dyn V2Admission>,
     ) -> Result<Self> {
+        let net = net.with_forced_relay(std::env::var_os("KRNL_SYNC_RELAY_ONLY").is_some_and(|value| value == "1"))?;
         let transport = Arc::new(Transport {
             db,
             host,

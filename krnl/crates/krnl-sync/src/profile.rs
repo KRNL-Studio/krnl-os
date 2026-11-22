@@ -1086,6 +1086,7 @@ mod v2 {
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
+    const EMPTY_PAGES_PER_PULL: usize = 32;
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
     /// Attachments and optional data need separately verified scope evidence.
@@ -1766,8 +1767,10 @@ mod v2 {
             PageRequest { targets: vec![Target::History(CONTROL)], start_at: 0 }
         }
 
-        /// Pull at most one control and one payload round. Controls always take the first
-        /// round, and a completed sweep that made progress schedules a fresh inventory pass.
+        /// Pull controls before payloads. Empty payload pages share a deadline and a
+        /// page limit, so a quiescent peer can finish an empty sweep in one call.
+        /// The first page with data ends this call and a productive sweep is followed
+        /// by a fresh inventory pass.
         /// The host serializes calls per peer and schedules the next call when `more` is true.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
             let control = node.pull(address.clone(), Self::control_request()).await?;
@@ -1776,7 +1779,7 @@ mod v2 {
             }
             let local = self.clone();
             let endpoint = address.id;
-            let (key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
+            let (peer, key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
                 let peer = local.member(endpoint)?;
                 let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
                 let mut checkpoint = local
@@ -1788,28 +1791,49 @@ mod v2 {
                 let _gate = local.profile.busy.lock().unwrap();
                 let resume_local = local.reconcile_work()?;
                 local.plan_pull(peer, &mut checkpoint)?;
-                Ok::<_, anyhow::Error>((key, checkpoint, resume_local))
+                Ok::<_, anyhow::Error>((peer, key, checkpoint, resume_local))
             })
             .await??;
-            if checkpoint.scope.is_none() {
-                self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
-            }
-            self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            let committed = if let Some(request) = checkpoint.request.clone() {
-                let end = node.pull(address, request).await?;
+            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
+            for empty_pages in 0..EMPTY_PAGES_PER_PULL {
+                if checkpoint.scope.is_none() {
+                    break;
+                }
+                let Some(request) = checkpoint.request.clone() else {
+                    // Planning itself reached its bound before finding an eligible route.
+                    break;
+                };
+                let end = match node.pull_until(address.clone(), request, deadline).await {
+                    Ok(end) => end,
+                    Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
+                    Err(error) => return Err(error),
+                };
                 checkpoint.progressed |= end.committed != 0;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
                 } else {
                     checkpoint.request = None;
                 }
-                end.committed
-            } else {
-                0
-            };
+                if end.committed != 0 || end.more {
+                    self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
+                    return Ok(PullProgress { committed: end.committed, more: true });
+                }
+                // Empty pages can be scanned again after interruption. Receipts,
+                // history cursors and partial fragments persist independently.
+                let local = self.clone();
+                checkpoint = tokio::task::spawn_blocking(move || {
+                    let _gate = local.profile.busy.lock().unwrap();
+                    local.plan_pull(peer, &mut checkpoint)?;
+                    Ok::<_, anyhow::Error>(checkpoint)
+                })
+                .await??;
+            }
+            if checkpoint.scope.is_none() {
+                self.db().kv_delete(&key)?;
+                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
+            }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            Ok(PullProgress { committed, more: true })
+            Ok(PullProgress { committed: 0, more: true })
         }
 
         pub(super) fn plan_pull(&self, peer: DeviceId, checkpoint: &mut PullCheckpoint) -> Result<()> {
@@ -4665,6 +4689,28 @@ mod v2_tests {
             }
         }
         anyhow::bail!("v2 prototype did not quiesce")
+    }
+
+    #[tokio::test]
+    async fn v2_profile_an_empty_sweep_stays_quiescent_when_both_devices_poll() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        catch_up(&a, &b, &f.a).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        let idle = PullProgress { committed: 0, more: false };
+        for _ in 0..2 {
+            assert_eq!(f.b.pull_next(&b, a.addr()).await.unwrap(), idle);
+            assert_eq!(f.a.pull_next(&a, b.addr()).await.unwrap(), idle);
+        }
+        let issue = f.issue(&f.a_profile, "written after the empty sweeps");
+        f.a.seal_outbox().unwrap();
+        assert!(catch_up(&b, &a, &f.b).await.unwrap() > 0);
+        assert!(f.b_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap().is_some());
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 
     #[tokio::test]
