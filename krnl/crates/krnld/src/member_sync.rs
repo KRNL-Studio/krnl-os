@@ -89,7 +89,8 @@ pub(super) async fn run(args: &Args) -> Result<()> {
         name: args.flag("--display-name").unwrap_or_default().into(),
         email: String::new(),
     };
-    let app = sync_control::build_app(store, identity, None, |dir, may_create| {
+    let ui = args.flag("--ui").map(PathBuf::from);
+    let app = sync_control::build_app(store, identity, ui, |dir, may_create| {
         sync_control::device_root(
             root_key.as_ref().or(keys.as_ref()).context("member-sync requires a device root source")?,
             dir,

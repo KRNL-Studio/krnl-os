@@ -39,6 +39,22 @@ An open dev mode stays open for the tab, so a redirect that drops the `#krnl` do
 
 A single-page app that moves to `#krnl` with `history.pushState` raises no `hashchange`, and the loader cannot see it; use the shortcut, or a link that sets `location.hash`.
 
+### Connect to a member's home device
+
+With the member tunnel enabled in KRNL OS, use the publication origin shown in the project's Dev mode page.
+
+```ts
+startDevmode({ site: 'SITE_ID', memberOrigin: 'https://home.example.test' });
+```
+
+For the standalone loader, set `data-member-origin="https://home.example.test"`. The pinned overlay still
+loads from the asset origin. In your policy, `script-src` permits the loader and overlay, and `frame-src`
+permits the home device origin. Set the handler's `krnl.issuer` to the same home device origin so it
+checks passes against that device's public JWKS.
+
+Open Dev mode on the site, select **Connect to KRNL OS**, then enter the displayed code on the home
+device's Dev mode page. Check the site and exact address before approving.
+
 ### Content-Security-Policy
 
 While dev mode is closed your app needs nothing from KRNL OS. While it is open, add these to your policy's matching directives (the Dev mode page shows them with your KRNL OS's address):

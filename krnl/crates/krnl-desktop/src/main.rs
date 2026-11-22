@@ -373,6 +373,7 @@ fn start_core(
     started: Instant,
     profile: Option<&str>,
     configure: impl FnOnce(&mut App, &str),
+    before_serve: impl FnOnce(&Core, &Arc<sync_control::Control>) -> Result<()>,
 ) -> Result<Running, Failure> {
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
@@ -401,6 +402,7 @@ fn start_core(
             sync_control::rollout_enabled(),
         ))?;
         core.sync = Some(control.clone());
+        before_serve(&core, &control)?;
         core.block_on(async { control.serve_on(listener) })?;
     } else {
         core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
@@ -452,8 +454,12 @@ fn start(
     } else {
         "the UI is not built: run `npm run build:desktop` in hub/"
     })?;
-    let Running { core, app, origin, name } =
-        start_core(store, Some(ui), started, walk.is_none().then_some(profile.as_str()), |app, origin| {
+    let Running { core, app, origin, name } = start_core(
+        store,
+        Some(ui),
+        started,
+        walk.is_none().then_some(profile.as_str()),
+        |app, origin| {
             if let Err(error) = window_theme::allow(&handle, origin) {
                 tracing::warn!(%error, "could not enable the native window theme");
             }
@@ -465,7 +471,18 @@ fn start(
             );
             let (opener_handle, opener_origin) = (handle.clone(), origin.to_owned());
             app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
-        })?;
+        },
+        |_core, _control| {
+            #[cfg(unix)]
+            if let Some(config) = arg("--public-ingress") {
+                tauri_app.manage(_core.block_on(krnl_api::public_ingress::DesktopPublication::start(
+                    Path::new(&config),
+                    _control.clone(),
+                ))?);
+            }
+            Ok(())
+        },
+    )?;
     #[cfg(feature = "smoke")]
     if walk.is_none() {
         smoke::announce(&origin, &app.token);
@@ -574,7 +591,7 @@ fn walk_headless(profile: WalkProfile, home: &Path, started: Instant) -> Result<
             krnl_keys::database_key_for(&KeySource::Hex("19".repeat(32)), db)
         },
     )?;
-    let running = start_core(opened.store, None, started, None, |_, _| {})?;
+    let running = start_core(opened.store, None, started, None, |_, _| {}, |_, _| Ok(()))?;
     println!("{}: {} at {}", walk.profile.name(), opened.db.display(), running.origin);
     Ok(())
 }
@@ -649,7 +666,7 @@ mod tests {
         let home = Scratch::new("walk-core");
         let fake_standard = home.path().join("standard.db");
         let standard = open(&fake_standard, 2).unwrap();
-        let standard = start_core(standard.store, None, Instant::now(), None, |_, _| {}).unwrap();
+        let standard = start_core(standard.store, None, Instant::now(), None, |_, _| {}, |_, _| Ok(())).unwrap();
         let profile = WalkProfile::parse("walk-core").unwrap();
         let active = walk_profile::acquire(home.path(), &profile).unwrap();
         assert!(walk_profile::acquire(home.path(), &profile).is_err());
@@ -666,7 +683,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(account, "walk-core");
-        let running = start_core(opened.store, None, Instant::now(), None, |_, _| {}).unwrap();
+        let running = start_core(opened.store, None, Instant::now(), None, |_, _| {}, |_, _| Ok(())).unwrap();
         assert_ne!(running.origin, standard.origin);
         assert!(walk.data.join("krnl.db.krnl-lock").is_file());
         assert!(walk.data.join("krnl.db.port").is_file());

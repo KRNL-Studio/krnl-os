@@ -6,9 +6,14 @@ import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { composing } from '@/lib/keys';
 import { Logo } from '@/shell/Logo';
 import { errorText } from '@/lib/errors';
 import { TAG, type Approval } from './embed/protocol';
+import { memberRequest, nativeDevmodeToken, type MemberReview } from './member';
 import { openerFrame, parseDevmodeRequest, savePendingDevmode, type DevmodeRequest } from './connectRequest';
 
 function Frame({ children }: { children: ReactNode }) {
@@ -65,9 +70,101 @@ export function DevmodeSignIn() {
 export function ConnectDevmode() {
   const { search } = useLocation();
   const request = useMemo(() => parseDevmodeRequest(search), [search]);
+  const token = nativeDevmodeToken();
+  if (token && new URLSearchParams(search).get('member') === '1') return <MemberApproval token={token} />;
   if (!request)
     return <Stop title="This request is not valid">Open dev mode on the site again and press Connect.</Stop>;
   return <Approve key={search} request={request} />;
+}
+
+function MemberApproval({ token }: { token: string }) {
+  const [code, setCode] = useState('');
+  const [review, setReview] = useState<MemberReview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<'approved' | 'refused' | null>(null);
+  const [error, setError] = useState('');
+  async function send(approve?: boolean) {
+    if (busy || !/^\d{8}$/.test(code)) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (approve === undefined) {
+        const result = await memberRequest<MemberReview>(token, { code });
+        if (result) setReview(result);
+        else setError('This code is unavailable. Check the code or start a new request on the site.');
+      } else if (review) {
+        const result = await memberRequest<{ state: 'approved' | 'refused' }>(token, {
+          code, answer: { review: review.review, approve },
+        });
+        setReview(null);
+        if (result) setDone(result.state);
+        else setError('The request ended. Start a new request on the site.');
+      }
+    } catch {
+      setError('KRNL OS could not finish this request. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Frame>
+      <Card variant="padded" className="space-y-4">
+        {done ? (
+          <>
+            <h1 className="text-xl font-semibold">{done === 'approved' ? 'Request approved' : 'Request refused'}</h1>
+            <p className="text-base text-muted-foreground" role="status">
+              {done === 'approved'
+                ? 'Return to the site to finish connecting Dev mode.'
+                : 'The site will see that you refused this request.'}
+            </p>
+            <Button variant="outline" onClick={() => { setDone(null); setCode(''); }}>Enter another code</Button>
+          </>
+        ) : review ? (
+          <>
+            <h1 className="text-xl font-semibold">Connect Dev mode on {review.site}?</h1>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 text-base">
+              <dt className="text-muted-foreground">Site address</dt>
+              <dd className="min-w-0 break-all font-mono text-sm">{review.origin}</dd>
+              <dt className="text-muted-foreground">Project</dt>
+              <dd className="min-w-0 break-words">{review.project}</dd>
+              <dt className="text-muted-foreground">Connecting as</dt>
+              <dd className="min-w-0 break-words">{review.member}</dd>
+            </dl>
+            <p className="text-base text-muted-foreground">
+              This browser can file issues with screenshots and request Dev mode passes for this address.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy} onClick={() => void send(true)}>Approve</Button>
+              <Button variant="outline" disabled={busy} onClick={() => void send(false)}>Refuse</Button>
+            </div>
+          </>
+        ) : (
+          <form onSubmit={(event) => { event.preventDefault(); void send(); }} className="space-y-4">
+            <h1 className="text-xl font-semibold">Connect Dev mode</h1>
+            <p className="text-base text-muted-foreground">
+              Enter the eight-digit code shown by Dev mode on the site you want to connect.
+            </p>
+            <div className="space-y-1.5">
+              <Label htmlFor="devmode-code">Connection code</Label>
+              <Input
+                id="devmode-code"
+                className="font-mono"
+                value={code}
+                onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 8))}
+                onKeyDown={(event) => { if (event.key === 'Enter' && composing(event)) event.preventDefault(); }}
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={8}
+                required
+              />
+            </div>
+            <Button type="submit" disabled={busy || code.length !== 8}>{busy ? 'Checking…' : 'Review request'}</Button>
+          </form>
+        )}
+        {error && <p role="alert" className="text-base text-destructive">{error}</p>}
+      </Card>
+    </Frame>
+  );
 }
 
 function Approve({ request }: { request: DevmodeRequest }) {

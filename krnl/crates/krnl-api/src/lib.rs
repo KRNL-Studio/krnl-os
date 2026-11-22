@@ -7,6 +7,8 @@ pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
 mod attachments;
+#[cfg(unix)]
+mod devmode_handoff;
 pub mod functions;
 mod history_http;
 pub mod live;
@@ -119,6 +121,8 @@ pub struct App {
     pub ui: Option<PathBuf>,
     #[cfg(unix)]
     pub(crate) public_forms: std::sync::Mutex<Option<std::sync::Weak<public_ingress::Profile>>>,
+    #[cfg(unix)]
+    pub(crate) devmode_signing: Option<functions::devmode::pass::DevmodeKeys>,
     /// The port, once bound: requests for any other host are refused.
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
@@ -167,8 +171,13 @@ impl App {
         dir: &Path,
         root: krnl_identity::DeviceRoot,
     ) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        let signing = functions::devmode::pass::device_keys(&root.to_bytes());
         let profile = krnl_sync::profile::Profile::open(dir, root, store)?;
-        Ok(Self::with_store(sync_host::AppStore::profile(Arc::new(profile)), identity, ui))
+        let app = Self::with_store(sync_host::AppStore::profile(Arc::new(profile)), identity, ui);
+        #[cfg(unix)]
+        let app = Self { devmode_signing: Some(signing), ..app };
+        Ok(app)
     }
 
     fn with_store(store: sync_host::AppStore, identity: Identity, ui: Option<PathBuf>) -> Self {
@@ -186,6 +195,8 @@ impl App {
             ui,
             #[cfg(unix)]
             public_forms: Default::default(),
+            #[cfg(unix)]
+            devmode_signing: None,
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             errors: Default::default(),
