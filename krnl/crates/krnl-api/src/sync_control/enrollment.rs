@@ -387,9 +387,14 @@ impl ProfileControl {
                 let request: krnl_identity::Join = decode(&request).map_err(|_| AdmissionError::Invalid)?;
                 let state = self.active_graph(settings)?;
                 let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.ok_or(AdmissionError::Scope)?;
+                let scopes: Vec<_> = baseline
+                    .scopes
+                    .into_iter()
+                    .filter(|scope| !matches!(scope.place, Place::RestrictedFolder(_)))
+                    .collect();
                 let welcome = self
                     .host()?
-                    .admit_person(state.workspace, &request, &baseline.scopes, |next, entries, recipient| {
+                    .admit_person(state.workspace, &request, &scopes, |next, entries, recipient| {
                         let welcome = self.welcome_from_entries(next, recipient, entries)?;
                         seal(recipient, next, &welcome)
                     })
@@ -608,6 +613,8 @@ impl ProfileControl {
                 );
                 if table == Table::Projects {
                     places.push(Place::Project(row.clone()));
+                } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
+                    places.push(Place::RestrictedFolder(row.clone()));
                 }
                 if let Some(common) = common_baseline_row(r, row, BaselineOriginV2::Legacy)? {
                     rows.push(common);
@@ -710,9 +717,13 @@ impl ProfileControl {
     }
 
     fn baseline_for(&self, state: &State, device: DeviceId) -> Result<Baseline> {
-        let baseline: Baseline = read_meta(&self.app.store, BASELINE)?.context("baseline is not on this device")?;
-        // The protocol pins a single baseline. Serve it only to a device approved for every
-        // audience within it. Per-audience baseline transfer belongs to the protocol layer.
+        let mut baseline: Baseline = read_meta(&self.app.store, BASELINE)?.context("baseline is not on this device")?;
+        // The manifest covers the common rows. Restricted rows and keys are pulled separately
+        // under their signed scopes, so an ordinary invitation need not grant those audiences.
+        baseline.scopes.retain(|scope| {
+            !matches!(scope.place, Place::RestrictedFolder(_))
+                || state.scope_right(&device, &v2_address(scope), scope.epoch).is_some()
+        });
         ensure!(
             baseline
                 .scopes
@@ -804,7 +815,14 @@ impl ProfileControl {
 
 fn allowed_baseline_row(table: Table, doc: &krnl_store::Doc, owner: &krnl_store::Doc) -> bool {
     match table {
-        Table::Workspaces | Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueMoves => true,
+        Table::Workspaces
+        | Table::Folders
+        | Table::Docs
+        | Table::DocUpdates
+        | Table::Issues
+        | Table::IssueActivity
+        | Table::IssueDescriptions
+        | Table::IssueMoves => true,
         Table::Projects => !doc.contains_key("whatChanged") && !doc.contains_key("whatsTrue"),
         Table::Channels => !doc.contains_key("restrictedTo"),
         Table::Members => doc["userId"] == owner["_id"] && doc["role"] == "owner",
