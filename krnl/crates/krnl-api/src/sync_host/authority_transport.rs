@@ -152,7 +152,9 @@ impl SyncHost {
             Command::ReleaseProject { operation, args } => {
                 self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
             }
-            Command::ReleaseLink { args, unlink } => self.release_link_on_authority(peer, request.epoch, args, unlink),
+            Command::ReleaseLink { args, unlink } => {
+                self.release_link_on_authority(peer, request.id, request.epoch, args, unlink)
+            }
             Command::Policy { intent, op, args } => self.signed_policy_change(peer, request.epoch, intent, op, args),
         };
         match result {
