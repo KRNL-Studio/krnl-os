@@ -31,6 +31,7 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `create` | `workspaceId`, `deviceName`. Enables a native single-owner workspace with a supported baseline. Returns `recoveryWords` until the owner acknowledges them. |
 | `invite` | On the pinned authority device, a workspace administrator can create `invitation`, an opaque, expiring, single-use member invitation. |
 | `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` admits the person, commits their app user and returns `welcome`. Retry the identical request to recover the same welcome. On the receiving profile, `welcome` installs the admission and starts catch-up. The profile signs in as the new person when their user row arrives. |
+| `accept_historical` | On the authority device, `request` and `memberId` admit a signed invitation request for a member from the verified import. The authority selects the member explicitly after confirming the person. The welcome binds the original user and member IDs. Retry with the same request and member ID. |
 | `pair_offer` | On an enrolled device. Returns an expiring `offer`. |
 | `pair_request` | On the receiving profile, `offer`, `deviceName` returns `request`. |
 | `pair_challenge` | On the enrolled device, `request` returns `challenge`. |
@@ -51,8 +52,19 @@ projects, unrestricted channels, folders, pages and issue rows. The welcome
 carries the workspace descriptor, the owner's public profile and their
 original member ID. Projects, pages and issues use encrypted scope seeds.
 Restricted folders and their rows travel in their own signed scopes. An
-ordinary invitation grants no restricted folder access. Imported profiles
-and larger baselines require additional enrollment support.
+ordinary invitation grants no restricted folder access. An owner can create
+the source from a workspace with a verified archive import. The signed
+bootstrap pins the exact archive digest and importer plan. Shared rows retain
+their own verified origin. The signed baseline preserves historical member IDs
+and public labels for display. Access starts with a signed enrollment. Use
+`accept_historical` to choose the existing member explicitly; the normal
+invitation retains its scope checks.
+
+A replica accepts imported attachment bytes under an authorized media claim
+and retains the archive digest, plan and signed manifest ID with the storage
+receipt. Import into a separate profile when a profile already uses device
+sync. The importer exits with that instruction before applying any rows.
+
 Welcome and approval payloads are encrypted to the recipient's enrolled device. The
 receiving profile verifies the membership graph, principal and baseline hashes
 before activation. Keep the signed request until the receiving profile accepts the welcome. For
@@ -75,6 +87,7 @@ Admission can return these additional errors.
 | 409 | `invitation_spent` | A different person already used the invitation. |
 | 409 | `join_device_replay` | The invitation was reserved with a different request for this person, or the person or device already has an admission. |
 | 409 | `admission_scope_unavailable` | The new member cannot receive the supported baseline under current signed policy. |
+| 409 | `historical_member_unavailable` | The selected member is unavailable, belongs to a different verified import, or is already bound to a signed person. |
 
 On Unix, `krnld member-sync --db PATH --keychain PROFILE` runs the same
 profile without a window. Run it against a profile that is already enrolled.
