@@ -46,8 +46,10 @@ async fn existing_restricted_folder_grant_publishes_keys_and_projects_its_audien
         }]}),
     )
     .await;
-    assert_eq!(reduced["results"][0]["errorData"]["code"], "unavailable", "{reduced}");
-    assert!(audience(&f.a).as_array().unwrap().contains(member));
+    assert_eq!(reduced["results"][0]["status"], "success", "{reduced}");
+    assert!(!audience(&f.a).as_array().unwrap().contains(member));
+    pull(&f.bh, &f.a_address).await;
+    assert_eq!(audience(&f.a), audience(&f.b));
     f.stop().await;
 }
 
@@ -118,5 +120,106 @@ async fn replica_admin_forwards_additive_scope_controls_with_stable_receipts() {
             Some(krnl_identity::ScopeRight::View)
         );
     }
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn narrowing_a_restricted_folder_cuts_nested_streams_and_rotates_keys() {
+    use krnl_identity::{ControlFeature, ControlPlace, CutStream, Hash32, PolicyAddress, ScopeRight};
+
+    let (a, workspace, project) = source(true).await;
+    let root = call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Restricted parent"})).await
+        ["value"]
+        .clone();
+    let child =
+        call(&a, "mutation", "folders:create", json!({"projectId":project,"parentId":root,"name":"Restricted child"}))
+            .await["value"]
+            .clone();
+    for folder in [&root, &child] {
+        call(&a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[]})).await;
+    }
+    let issue = call(
+        &a,
+        "mutation",
+        "issues:create",
+        json!({"projectId":project,"folderId":child,"title":"Before replica edits"}),
+    )
+    .await["value"]["id"]
+        .clone();
+    let f = Enrolled::from_source(a, workspace, project).await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, who["value"]["_id"].as_str().unwrap())?)).unwrap();
+    for folder in [&root, &child] {
+        call(&f.a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[member["_id"]]})).await;
+    }
+    pull(&f.bh, &f.a_address).await;
+    let update = |app: &Arc<App>, title: &str| {
+        dispatch_rpc(
+            app.clone(),
+            app.identity.clone(),
+            json!({"calls":[{
+                "kind":"mutation", "path":"issues:update", "args":{"issueId":issue,"title":title}
+            }]}),
+        )
+    };
+    let title = |app: &Arc<App>| {
+        app.store.read(|r| Ok(r.get(Table::Issues, issue.as_str().unwrap())?.map(|row| row["title"].clone()))).unwrap()
+    };
+
+    assert_eq!(update(&f.b, "Accepted B edit").await["results"][0]["status"], "success");
+    seal(&f.bh);
+    pull(&f.ah, &f.b_address).await;
+    assert_eq!(title(&f.a), Some(json!("Accepted B edit")));
+    assert_eq!(update(&f.b, "B suffix beyond the cut").await["results"][0]["status"], "success");
+    seal(&f.bh);
+    assert_eq!(title(&f.b), Some(json!("B suffix beyond the cut")));
+
+    let workspace = TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap();
+    let device = f.bh.profile().device.id();
+    let child_scope = PolicyAddress {
+        place: ControlPlace::RestrictedFolder(child.as_str().unwrap().to_owned()),
+        feature: ControlFeature::Issues,
+    };
+    let root_scope = PolicyAddress {
+        place: ControlPlace::RestrictedFolder(root.as_str().unwrap().to_owned()),
+        feature: ControlFeature::Workspace,
+    };
+    let before = signed_state(f.ah.profile(), &workspace).unwrap();
+    assert_eq!(before.scope_right(&device, &child_scope, 1), Some(ScopeRight::Edit));
+
+    let request = json!({"calls":[{
+        "kind":"mutation","path":"folders:setAccess","opId":"signed-folder-reduction-0001",
+        "args":{"folderId":root,"members":[]}
+    }]});
+    let result = dispatch_rpc(f.a.clone(), f.a.identity.clone(), request.clone()).await;
+    assert_eq!(result["results"][0]["status"], "success", "{result}");
+    let after = signed_state(f.ah.profile(), &workspace).unwrap();
+    for scope in [&root_scope, &child_scope] {
+        assert_eq!(after.controls.policies[scope].epoch, 2);
+        assert_eq!(after.scope_right(&device, scope, 2), None);
+    }
+    let cut = &after.controls.cuts[&CutStream { address: child_scope.clone(), epoch: 1, device }];
+    assert_eq!(cut.sequence, 1);
+    assert_ne!(cut.head, Hash32([0; 32]));
+    assert_eq!(dispatch_rpc(f.a.clone(), f.a.identity.clone(), request).await, result);
+    assert_eq!(signed_state(f.ah.profile(), &workspace).unwrap().controls.head, after.controls.head);
+
+    pull(&f.bh, &f.a_address).await;
+    assert_eq!(title(&f.a), Some(json!("Accepted B edit")));
+    assert_eq!(title(&f.b), title(&f.a));
+    assert_eq!(update(&f.b, "Forbidden after cut").await["results"][0]["status"], "error");
+    let secret = call(
+        &f.a,
+        "mutation",
+        "issues:create",
+        json!({"projectId":f.project,"folderId":child,"title":"Private after rotation"}),
+    )
+    .await["value"]["id"]
+        .clone();
+    seal(&f.ah);
+    pull(&f.bh, &f.a_address).await;
+    assert!(f.b.store.read(|r| r.get(Table::Issues, secret.as_str().unwrap())).unwrap().is_none());
+    let replica_state = signed_state(f.bh.profile(), &workspace).unwrap();
+    assert_eq!(replica_state.controls.cuts[&cut.stream], *cut);
     f.stop().await;
 }
