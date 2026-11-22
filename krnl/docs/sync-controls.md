@@ -25,6 +25,8 @@ With the rollout off, an authenticated `opt_in` returns this error. An
 authenticated `status` still returns HTTP 200 with `rolloutEnabled: false`.
 `409 profile_conflict` means this operation or enrollment was refused.
 `503 unavailable` means the core could not complete the operation.
+The `workspace_already_enrolled` and `profile_left` refusals also include a
+plain `message`.
 
 | Action | Request fields and result |
 | --- | --- |
@@ -145,6 +147,16 @@ or `profile_conflict`. A row refusal also returns `row` with `table` and
 request. A profile without its original file can continue to work locally.
 An export made later cannot prove which rows the original import supplied.
 
+For an attachment the older importer promoted from a page, issue or board
+without a recorded archive checksum, repair checks the complete original
+file bytes against the bytes stored in the profile. If a file cannot be
+matched, `import_row_unverified` names its `_storage` row. Use the original
+export containing those bytes or continue with the profile locally.
+
+An already verified import keeps the plan that produced its rows. A profile
+imported under plan 2 keeps that plan when a newer core verifies its original
+export and when it turns sync on. Legacy repair records plan 1.
+
 ### People shared by two archives
 
 A selected workspace can use an existing person introduced by another
@@ -157,6 +169,18 @@ signed scopes. Older devices refuse the version 3 welcome before enrollment.
 One workspace can be active for sync in a profile. Other verified imported
 workspaces remain local. Selecting either as the initial source keeps the
 other's rows and keys out of the shared workspace.
+
+### Switching the enrolled workspace
+
+Calling `create` for another workspace returns HTTP 409
+`workspace_already_enrolled`. The first workspace keeps its enrollment and
+the other workspace stays available locally. Pausing sync stops the endpoint
+and retains that enrollment. To sync the other workspace, create a separate
+profile for it.
+
+`leave` permanently stops sync and withdraws app access for that profile.
+The profile's database is kept. A subsequent `create` returns HTTP 409
+`profile_left`, including after restart.
 
 Admission can return these additional errors.
 
