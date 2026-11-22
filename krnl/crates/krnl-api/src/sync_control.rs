@@ -26,6 +26,8 @@ use tokio::task::JoinHandle;
 use crate::{sync_host::SyncHost, App, Identity};
 
 mod enrollment;
+mod peer_sweep;
+use peer_sweep::PeerSweep;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
@@ -371,6 +373,7 @@ impl Control {
         let Ok(host) = self.host() else { return };
         let mut failures = 0;
         let mut listening = false;
+        let mut sweep = PeerSweep::default();
         while !*stopped.borrow() {
             if !listening {
                 match host.start_local_admission(net.clone()).await {
@@ -392,7 +395,7 @@ impl Control {
                     }
                 }
             }
-            match self.round(&mut settings, &mut stopped).await {
+            match self.round(&mut settings, &mut sweep, &mut stopped).await {
                 Ok(None) => break,
                 Ok(Some(progress)) => {
                     failures = 0;
@@ -403,6 +406,8 @@ impl Control {
                 }
                 Err(error) => {
                     tracing::debug!(%error, "sync round will retry");
+                    // Retry healthy peers as well, even if another peer stays offline.
+                    sweep = PeerSweep::default();
                     if matches!(self.terminal(&settings), Ok(Some(_))) {
                         break;
                     }
@@ -428,6 +433,7 @@ impl Control {
     async fn round(
         self: &Arc<Self>,
         settings: &mut Settings,
+        sweep: &mut PeerSweep,
         stopped: &mut watch::Receiver<bool>,
     ) -> Result<Option<RoundProgress>> {
         let _work = tokio::select! {
@@ -471,7 +477,10 @@ impl Control {
             Err(error) => (RoundProgress::default(), Some(error)),
         };
         round.more |= phase != Onboarding::Active;
-        for peer in peers {
+        for &peer in &peers {
+            if sweep.visited(peer) {
+                continue;
+            }
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
                 None if self.loopback => {
@@ -487,7 +496,7 @@ impl Control {
             match result {
                 Ok(progress) => {
                     round.changed |= progress.committed > 0;
-                    round.more |= progress.more || progress.committed > 0;
+                    sweep.observe(peer, progress);
                 }
                 Err(failed) => error = Some(failed),
             }
@@ -499,6 +508,7 @@ impl Control {
         if let Some(error) = error {
             return Err(error);
         }
+        round.more |= sweep.pending(&peers);
         Ok(Some(round))
     }
 
