@@ -244,8 +244,7 @@ async fn sync_admission_refuses_invalid_spent_replayed_expired_revoked_or_overpo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_admitted_profile_refuses_writes_after_receiving_a_signed_removal() {
-    // This test needs membership and a real catch-up, with no project payload.
-    let a = TestProfile::new().open_fixture(true, false).await;
+    let a = TestProfile::new().open(true).await;
     let b = TestProfile::new().open(false).await;
     let invitation = a.execute(Action::Invite).await.unwrap();
     let request = b
@@ -269,8 +268,8 @@ async fn sync_admitted_profile_refuses_writes_after_receiving_a_signed_removal()
     })
     .await
     .unwrap();
-    // The welcome includes A's address. B must finish a real pull from A before
-    // removal. Starting a reciprocal pull contends for the same control/key pages.
+    let address = b.status().address.unwrap();
+    a.execute(Action::Peer { address }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut status = b.subscribe();
         status.wait_for(|value| value.state == SyncState::UpToDate).await.unwrap();
