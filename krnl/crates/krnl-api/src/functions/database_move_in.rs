@@ -442,6 +442,10 @@ pub(super) fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &st
         tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
         return Ok(false);
     }
+    // Local edges have no journal entry. A duplicate archive copy is consumed if the edge is here.
+    if table == Table::DatabaseRelationEdges && w.get(table, id)?.is_some() {
+        return Ok(true);
+    }
     if w.moved_in_already(id)? {
         if w.sync_capture_device_v2()?.is_some() {
             if let Some(origin) = kept_origin(w, table, id)? {

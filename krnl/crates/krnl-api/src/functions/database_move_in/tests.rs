@@ -56,8 +56,8 @@ fn logged(w: &World, id: &str) -> i64 {
         .unwrap()
 }
 
-/// KOB-426: a database, its view, rows, relation edge, history and comment move in with the ids and
-/// creation times they came with, through the change log, and the database reads as any other.
+/// KOB-426: a database, its view, rows, relation edge, history and comment retain their ids and
+/// creation times. The shared rows move through the change log, and the edge stays local.
 #[test]
 fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     let w = World::new("database-move-in");
@@ -150,10 +150,10 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
         get(table, id);
     }
     assert_eq!(get(Table::DatabaseRelationEdges, &edge)["targetId"], json!(acme));
-    // Each is in the change log, so sync sends it on.
-    for id in [&db, &view, &acme, &lead, &edge, &change, &comment] {
+    for id in [&db, &view, &acme, &lead, &change, &comment] {
         assert!(logged(&w, id) > 0, "{id}");
     }
+    assert_eq!(logged(&w, &edge), 0);
     // The database reads as any other: its rows, its relation, and its history.
     let row = w.ok(&w.owner, "databases:row", json!({ "databaseId": db, "rowId": lead }));
     assert_eq!(row["relations"]["company"]["rows"][0]["title"], "Acme");
@@ -166,9 +166,17 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     // A copy of a row that has moved in already (here, or on a device sync brought it from) goes,
     // and the row is left as it is.
     kept(&w, "databases", &db, 1793927225000.0, json!({ "workspaceId": w.ws, "name": "Older name" }));
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &edge,
+        1793927225009.0,
+        json!({ "sourceId": lead, "propertyId": "company", "targetId": acme, "databaseId": db }),
+    );
     w.ok(&w.owner, "databases:update", json!({ "databaseId": db, "name": "Renamed" }));
     run(&w, json!({}));
     assert_eq!(get(Table::Databases, &db)["name"], "Renamed");
+    assert_eq!(get(Table::DatabaseRelationEdges, &edge)["_creationTime"], json!(1793927225006_i64));
     assert_eq!(still_kept(&w), [format!("databaseRows {stray}"), format!("databaseTemplates {template}")]);
 }
 

@@ -980,11 +980,12 @@ mod issue_key_tests {
 
     #[test]
     fn agent_and_github_choose_the_older_claim_before_settlement() {
+        use crate::functions::doc_content::tests::activate_shared_baseline;
         use crate::functions::github::tests::{pr, Pr, PR};
         use crate::functions::github_lib::digest;
         let world = World::new("number-claim-readers");
-        world.app.store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
         let studio = world.studio("Issue readers");
+        world.app.store.write(|w| activate_shared_baseline(w, &studio.ws, None, [], [1; 32])).unwrap();
         let project = world.project(&studio, "Atlas");
         world.ui("projects:update", json!({"projectId":project,"key":"ATL"}));
         let (older, younger) = (claim(1), claim(2));
@@ -1003,7 +1004,7 @@ mod issue_key_tests {
                 "fullName":"krnl/atlas","defaultBranch":"main","automation":true
             }),
         );
-        let mut payload = pr(Pr { branch: "atl-2-older", title: "ATL-2 work", ..PR });
+        let mut payload = pr(Pr { branch: "atl-2-older", title: "ATL-2 work", body: "Fixes ATL-2", ..PR });
         payload["installation"] = json!({"id":77});
         payload["repository"] = json!({"id":501,"full_name":"krnl/atlas","default_branch":"main"});
         let event = digest("pull_request", &payload, now_ms()).unwrap();
