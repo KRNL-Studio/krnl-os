@@ -6,11 +6,12 @@ use iroh::{EndpointAddr, EndpointId};
 use krnl_core::{sync_types::TypedRowId, Table};
 use krnl_store::{rusqlite::OptionalExtension, Read, Store};
 use krnl_sync::{net::framing::PageRequest, profile::PullProgress};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::{
-    active, claim_scope, describe_attachment, signed_state, storage_id, unique_claim, AttachmentParts, SyncHost,
+    active, attachment_route, claim_scope, describe_attachment, disk_blocked, signed_state, storage_id,
+    AttachmentParts, AttachmentStatus, SyncHost,
 };
 use crate::{functions::doc_content::active_sync_manifest, storage};
 
@@ -19,7 +20,6 @@ const PUBLISH: &str = "sync:imported-attachment-publish/1";
 const FETCH: &str = "sync:imported-attachment-fetch/1";
 // Sixteen encrypted parts fit comfortably inside one framed round's byte and item limits.
 const FETCH_PARTS: usize = 16;
-const FETCH_SLICE: Duration = Duration::from_secs(3);
 
 struct AttachmentPage {
     parts: Vec<AttachmentParts>,
@@ -50,16 +50,12 @@ type ClaimCursor = (u32, String);
 
 const CLAIMS: &str = "with claims(tbl,id,storage) as (
     select 1,m.id,m.doc ->> '$.storageId' from docMedia m
-      join docs p on p.id=m.doc ->> '$.docId' where p.doc ->> '$.workspaceId' = ?4
+      join docs p on p.id=m.doc ->> '$.docId' where p.doc ->> '$.workspaceId' = ?1
     union all select 2,m.id,m.doc ->> '$.storageId' from issueMedia m
-      join issues p on p.id=m.doc ->> '$.issueId' where p.doc ->> '$.workspaceId' = ?4
+      join issues p on p.id=m.doc ->> '$.issueId' where p.doc ->> '$.workspaceId' = ?1
     union all select 3,m.id,m.doc ->> '$.storageId' from boardMedia m
-      join boards p on p.id=m.doc ->> '$.boardId' where p.doc ->> '$.workspaceId' = ?4
-)
-select tbl,id from claims
-where (tbl,id) > (?1,?2) and storage is not null
-  and exists(select 1 from _storage s where s.id=claims.storage)=?3
-order by tbl,id limit 32";
+      join boards p on p.id=m.doc ->> '$.boardId' where p.doc ->> '$.workspaceId' = ?1
+)";
 
 fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Result<(ClaimCursor, Vec<ClaimCursor>)> {
     let cursor: Option<String> =
@@ -67,8 +63,14 @@ fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Resul
     let cursor = cursor.as_deref().map(serde_json::from_str::<ClaimCursor>).transpose()?.unwrap_or_default();
     let rows = r
         .conn()
-        .prepare_cached(CLAIMS)?
-        .query_map((cursor.0, &cursor.1, present, workspace.id()), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .prepare_cached(&format!(
+            "{CLAIMS}
+             select tbl,id from claims
+             where (tbl,id) > (?2,?3) and storage is not null
+               and exists(select 1 from _storage s where s.id=claims.storage)=?4
+             order by tbl,id limit 32"
+        ))?
+        .query_map((workspace.id(), cursor.0, &cursor.1, present), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<krnl_store::rusqlite::Result<_>>()?;
     Ok((cursor, rows))
 }
@@ -91,6 +93,60 @@ fn claim(row: &ClaimCursor) -> Result<TypedRowId> {
 }
 
 impl SyncHost {
+    /// Snapshot for the sync controller. Call on a blocking thread after applying signed rows.
+    /// Pending files count even when the last bytes are staged but publication is still blocked.
+    pub fn attachment_status(&self) -> Result<AttachmentStatus> {
+        let store = &self.profile.store;
+        let Some(manifest) = store.read(|r| Ok(active_sync_manifest(r)?))? else {
+            return Ok(AttachmentStatus::default());
+        };
+        let workspace = &manifest.workspace;
+        let state = signed_state(&self.profile, workspace)?;
+        let reader = self.profile.device.id();
+        if state.live_device(&reader).is_none() {
+            return Ok(AttachmentStatus::default());
+        }
+        let mut status = store.read(|r| {
+            let stages = storage::staged_sync_blobs(r)?
+                .into_iter()
+                .map(|(spec, offset)| (spec.storage_id.clone(), (spec, offset)))
+                .collect::<BTreeMap<_, _>>();
+            let mut query = r.conn().prepare_cached(&format!(
+                "{CLAIMS}
+                 select tbl,id,storage from claims where storage is not null
+                  and not exists(select 1 from _storage s where s.id=claims.storage)"
+            ))?;
+            let mut rows = query.query([workspace.id()])?;
+            let mut status = AttachmentStatus::default();
+            while let Some(entry) = rows.next()? {
+                let claim = claim(&(entry.get(0)?, entry.get(1)?))?;
+                let id = match TypedRowId::new(Table::Storage, entry.get::<_, String>(2)?) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                let Some(route) = attachment_route(r, &state, &reader, workspace, &id)? else { continue };
+                if route.claim != claim {
+                    continue;
+                }
+                let staged = stages.get(id.id()).filter(|(spec, _)| spec.route.as_ref() == Some(&route));
+                let missing = match staged {
+                    Some((spec, offset)) => spec.size.saturating_sub(*offset),
+                    None => r
+                        .get(claim.table(), claim.id())?
+                        .and_then(|row| row.get("size").and_then(|size| size.as_u64()))
+                        .unwrap_or(0),
+                };
+                status.pending_files += 1;
+                status.pending_bytes = status.pending_bytes.saturating_add(missing);
+            }
+            Ok(status)
+        })?;
+        if status.pending_files > 0 && disk_blocked(&self.profile) {
+            status.blocked_reason = Some("disk_full");
+        }
+        Ok(status)
+    }
+
     pub(super) fn publish_imported_seed_attachments(&self) -> Result<bool> {
         let store = &self.profile.store;
         let Some((workspace, rows)) = store.read(|r| {
@@ -145,8 +201,8 @@ impl SyncHost {
 
     pub(crate) async fn pull_with_imported_files(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
         let mut progress = self.pull_next(peer.clone()).await?;
-        // Share one bounded page among claims. Return to row traffic between pages,
-        // including when a slow peer cannot complete this attachment slice.
+        // Share one bounded page among claims and return to rows before requesting
+        // another attachment page. The transport owns the round deadline and lease.
         let node = self.node.lock().await;
         let node = node.as_ref().context("sync transport is stopped")?;
         let host = self.clone();
@@ -154,32 +210,14 @@ impl SyncHost {
         let Some(page) = tokio::task::spawn_blocking(move || host.attachment_page(endpoint)).await?? else {
             return Ok(progress);
         };
-        let page = Arc::new(page);
         let targets = page.parts.iter().flat_map(AttachmentParts::targets).take(FETCH_PARTS).collect::<Vec<_>>();
         let mut completed_page = false;
         if !targets.is_empty() {
             let requested = targets.len();
             let started = std::time::Instant::now();
             let request = PageRequest { targets, start_at: 0 };
-            let mut transfer = std::pin::pin!(node.pull(peer, request));
-            let result = match tokio::time::timeout(FETCH_SLICE, transfer.as_mut()).await {
-                Ok(result) => Some(result),
-                Err(_) => {
-                    let host = self.clone();
-                    let page = page.clone();
-                    let (advanced, _) =
-                        tokio::task::spawn_blocking(move || page.observed(&host.profile.store)).await??;
-                    // A slow path may need longer than one slice to deliver its first part.
-                    // Keep that original exchange alive under the transport's deadline.
-                    if advanced {
-                        None
-                    } else {
-                        Some(transfer.await)
-                    }
-                }
-            };
-            match result {
-                Some(Ok(round)) => {
+            match node.pull(peer, request).await {
+                Ok(round) => {
                     progress.committed = progress.committed.saturating_add(round.committed);
                     completed_page = round.committed > 0;
                     tracing::debug!(
@@ -188,15 +226,10 @@ impl SyncHost {
                         "attachment page finished"
                     );
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     tracing::debug!("attachment page deferred: {error:#}");
-                }
-                None => {
-                    tracing::debug!(
-                        peer = %endpoint.fmt_short(), requested,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "attachment page yielded to row sync"
-                    );
+                    let host = self.clone();
+                    tokio::task::spawn_blocking(move || host.record_attachment_failure(endpoint, &error)).await??;
                 }
             }
         }
@@ -228,6 +261,7 @@ impl SyncHost {
         })?;
         let Some((workspace, previous, rows)) = snapshot else { return Ok(None) };
         let state = signed_state(&self.profile, &workspace)?;
+        self.reap_staged_attachments(&workspace, &state)?;
         let device = state.device_by_endpoint(endpoint.as_bytes()).context("peer is not enrolled")?.card.device;
         let mut page = AttachmentPage {
             parts: Vec::new(),
@@ -241,13 +275,11 @@ impl SyncHost {
             let routed = store.read(|r| {
                 let Some(row) = r.get(claim.table(), claim.id())?.filter(active) else { return Ok(None) };
                 let storage = storage_id(&row)?;
-                if unique_claim(r, &storage)?.is_none_or(|(unique, _)| unique != claim) {
-                    return Ok(None);
-                }
-                Ok(Some((storage, claim_scope(r, &state, &workspace, &claim, &row)?)))
+                let route = attachment_route(r, &state, &self.profile.device.id(), &workspace, &storage)?;
+                Ok(route.filter(|route| route.claim == claim).map(|route| (storage, route.scope)))
             })?;
             if let Some((storage, scope)) = routed {
-                match self.attachment_parts(device, &state, storage, &claim, scope) {
+                match self.attachment_parts(device, endpoint, &state, storage, &claim, scope) {
                     Ok(Some(part)) => {
                         let count = part.targets().take(remaining).count();
                         if count == 0 {
