@@ -1874,7 +1874,8 @@ mod v2 {
         }
 
         pub async fn start(self: &Arc<Self>, net: Net, admission: Arc<dyn V2Admission>) -> Result<V2Node> {
-            self.recover()?;
+            let profile = self.clone();
+            tokio::task::spawn_blocking(move || profile.recover()).await??;
             V2Node::start(&self.profile.device, self.profile.db.clone(), net, self.clone(), admission).await
         }
 
@@ -4907,6 +4908,43 @@ mod v2_tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_profile_dropping_a_pull_closes_its_open_connection() {
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = Arc::new(f.a.start(Net::loopback(), admission).await.unwrap());
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(iroh::SecretKey::from_bytes(&f.b_profile.device.endpoint_seed()))
+            .alpns(vec![crate::net::SYNC_V2_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = server.addr();
+        let (opened, pending) = tokio::sync::oneshot::channel();
+        let remote = server.clone();
+        let waiting = tokio::spawn(async move {
+            let connection = remote.accept().await.unwrap().await.unwrap();
+            let _streams = connection.accept_bi().await.unwrap();
+            opened.send(()).unwrap();
+            connection.closed().await
+        });
+        let node = a.clone();
+        let pull = tokio::spawn(async move { node.pull(addr, V2Profile::control_request()).await });
+        tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        pull.abort();
+        assert!(pull.await.unwrap_err().is_cancelled());
+        let close = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(matches!(close, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.reason.as_ref() == b"pull stopped"));
+        Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+        server.close().await;
     }
 
     #[tokio::test]
