@@ -304,9 +304,15 @@ class Run:
     def seam(self, *, integrations=False):
         if not self.args.seam_core:
             raise Blocked("H2 test-identities seam requires --seam-core")
+        launcher = self.root / "h4-seam-core"
+        launcher.write_text(
+            '#!/bin/sh\nRUST_LOG=error,krnl_api::sync_control=debug,krnl_sync::net::framing=debug '
+            f'exec {shlex.quote(str(self.args.seam_core))} "$@"\n', encoding="utf-8",
+        )
+        launcher.chmod(0o700)
         transport = HOST["Loopback"]()
         launch_args = (lambda _: ("--h4-memory-github",)) if integrations else None
-        with H1["Harness"](self.args.seam_core, timeout=self.args.timeout, keep=True,
+        with H1["Harness"](launcher, timeout=self.args.timeout, keep=True,
                            transport=transport, sync_profile=True, launch_args=launch_args) as harness:
             harness.profile_state = ProfileState(self.args.profile_probe, {}) if self.args.profile_probe else None
             yield harness
@@ -322,7 +328,9 @@ class Run:
         self.checks.append(result)
         if source and state == "fail" and self.args.findings:
             with self.args.findings.open("a", encoding="utf-8") as output:
-                output.write(f"{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
+                build = getattr(self.args, "build_head", None)
+                prefix = f"{build[:8]} | " if build else ""
+                output.write(f"{prefix}{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
 
     def check(self, name, operation, *, mode="production controls", source=None):
         first = len(self.authority_refusals)

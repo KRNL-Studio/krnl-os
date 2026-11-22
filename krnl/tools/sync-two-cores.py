@@ -19,6 +19,7 @@ def publish(args, results):
         "format": 1,
         "core": str(args.core),
         "seam_core": str(args.seam_core) if args.seam_core else None,
+        "build_head": args.build_head,
         "complete": len(results) == len(set(args.case or CASES)),
         "counts": {state: sum(r["status"] == state for r in results) for state in ("pass", "fail", "blocked")},
         "cases": results,
@@ -31,6 +32,7 @@ def publish(args, results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-head", help="Production source commit for evidence and findings")
     parser.add_argument("--core", required=True, type=Path, help="Production krnl-serve binary")
     parser.add_argument("--seam-core", type=Path, help="Optional krnl-serve built with test-identities")
     parser.add_argument("--profile-probe", type=Path, help="Optional read-only SQLCipher fixture probe")

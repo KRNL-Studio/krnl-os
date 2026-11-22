@@ -1,0 +1,179 @@
+"""Exercise the release authority and independently read the provider and app ledgers."""
+
+import json
+from uuid import uuid4
+
+from authority_cases import race
+from files_fixture import ORIGIN, PRODUCT, PRODUCT_SECRET, arm_product
+from hosted import fixture
+from integrations import REPO, configure_github, github_routes, reply, send_merge_webhook
+from support import H1, eventually, provision_seam, require
+
+
+SECOND = "h4-second-release-product"
+
+
+def release_fixture(core, action, **args):
+    return core.request("POST", "/api/test/h4-release-fixture", {"action": action, **args})
+
+
+def setup_feeds(harness, products):
+    a, b = harness.a, harness.b
+    workspace, project = provision_seam(harness)
+    fixture(a, "armOutbound", replies=[
+        reply("POST", ORIGIN + "/api/integration/krnl", {
+            "ok": True, "data": {"products": [{"id": product, "name": product} for product in products]},
+        }, command="workspace.get"),
+        *github_routes(),
+    ])
+    repo = configure_github(harness, project, workspace)
+    for product in products:
+        a.rpc("action", "whatChanged:link", {
+            "projectId": project, "origin": ORIGIN, "productId": product, "token": PRODUCT_SECRET,
+        })
+        a.rpc("mutation", "releaseFeeds:set", {
+            "projectId": project, "githubRepoId": repo, "productId": product, "mode": "pulls",
+        }, op_id=uuid4().hex)
+    harness.flush((b, a))
+    harness.wait_for_quiescence()
+    return project, repo
+
+
+def reply_after_authority_ready(run, core, kind, path, args, op_id, timeout):
+    def request(left):
+        try:
+            return (core.rpc(kind, path, args, op_id=op_id, timeout=left),)
+        except H1["RpcError"] as error:
+            if run.authority_refused(path, error.data):
+                return None
+            raise
+
+    return eventually(f"authority reply to {path}", request, timeout)[0]
+
+
+def lost_external_send(run):
+    with run.seam(integrations=True) as harness:
+        a, b = harness.a, harness.b
+        project, repo = setup_feeds(harness, (PRODUCT,))
+        harness.transport.request(a, "stop", timeout=harness.timeout)
+        harness.launch_args = lambda core: () if core is a else ("--h4-memory-github",)
+        harness.restart(a)
+        arm_product(a)
+        release_fixture(a, "loseCaptureReply")
+        harness.heal()
+        harness.flush((b, a))
+
+        def snapshot():
+            return release_fixture(a, "snapshot", project=project)
+
+        delivery = "h4-release-provider-accepted-without-reply"
+        send_merge_webhook(a, delivery, harness.timeout)
+        try:
+            eventually("the provider to accept the first capture durably",
+                       lambda _: release_fixture(a, "providerLedger"), harness.timeout)
+            started = snapshot()
+            require(len(started["queue"]) == 1, "the first webhook did not create exactly one owner queue row")
+            original, = started["queue"]
+            fence = started["fence"]
+            require(original["sendId"] and fence and fence["phase"] == "started",
+                    "the first capture was accepted without a started authority fence")
+        finally:
+            release_fixture(a, "dropReply")
+
+        def stopped(_):
+            rows = snapshot()["queue"]
+            return len(rows) == 1 and rows[0]["state"] == "stopped"
+
+        eventually("the lost reply to stop its original send", stopped, harness.timeout)
+        send_merge_webhook(a, delivery, harness.timeout)
+        try:
+            hint = b.rpc("mutation", "releaseFeeds:retry", {
+                "projectId": project, "githubRepoId": repo, "productId": PRODUCT,
+            }, op_id=uuid4().hex)
+        except H1["RpcError"] as error:
+            run.authority_refused("releaseFeeds:retry", error.data)
+            hint = error.data
+        require(isinstance(hint, dict) and hint.get("code") == "retry_on_device"
+                and hint.get("device") == a.name, f"replica retry did not point back to the original authority: {hint!r}")
+        release_fixture(a, "sweep")
+        harness.wait_for_quiescence()
+
+        expected_key = {"productId": PRODUCT, "repository": REPO, "pull": 4}
+        ledger = release_fixture(a, "providerLedger")
+        final = snapshot()
+        (run.root / "lost-release-send.json").write_text(json.dumps({
+            "provider": ledger, "before": started, "after": final, "replica_retry_hint": hint,
+        }, indent=2) + "\n")
+        require(ledger == [{"key": expected_key, "accepted": True}],
+                f"the provider did not record exactly one attempt and one acceptance: {ledger!r}")
+        require(final["queue"] == [{**original, "state": "stopped"}],
+                "the authority changed the original stopped queue row or send ID")
+        require(final["fence"] == fence, "the authority retired or replaced the uncertain send fence")
+        feed, = final["feeds"]
+        require(feed["last"] and feed["last"]["ok"] is False and "unknown" in feed["last"]["message"],
+                "the feed did not report the original send outcome as unknown")
+        return "provider accepted exactly one attempt; the original queue row, send ID and started fence survived replay and sweep"
+
+
+def concurrent_product_unlink(run):
+    with run.seam(integrations=True) as harness:
+        a, b = harness.a, harness.b
+        project, _ = setup_feeds(harness, (PRODUCT, SECOND))
+
+        def snapshot():
+            return release_fixture(a, "snapshot", project=project)
+
+        before = snapshot()
+        feeds = {row["productId"]: row["id"] for row in before["feeds"]}
+        require(set(feeds) == {PRODUCT, SECOND}, "setup did not create both feeds")
+        queue = {product: release_fixture(a, "queueWaiting", feed=feed) for product, feed in feeds.items()}
+        before = snapshot()
+        require(set(before["links"]) == {PRODUCT, SECOND}
+                and {row["productId"] for row in before["credentials"] if row["present"]} == {PRODUCT, SECOND}
+                and {row["id"] for row in before["queue"] if row["state"] == "waiting" and not row["sendId"]}
+                == set(queue.values())
+                and (before["fence"] is None or before["fence"]["phase"] == "finished"),
+                "fixture dispatch had already started or one product was missing")
+
+        unlink = {"projectId": project, "productId": PRODUCT}
+
+        def execute(item):
+            core, operation = item
+            try:
+                return "success", core.rpc("action", "whatChanged:unlink", unlink, op_id=operation)
+            except H1["RpcError"] as error:
+                if core is b and run.authority_refused("whatChanged:unlink", error.data):
+                    return "authority unavailable", error.data
+                return "refused", error.data
+
+        operations = ((a, uuid4().hex), (b, uuid4().hex))
+        outcomes = race(execute, operations, harness.timeout)
+        winners = [index for index, (state, _) in enumerate(outcomes) if state == "success"]
+        require(len(winners) == 1, f"expected one successful unlink, got {outcomes!r}")
+        winner, = winners
+        state, loser = outcomes[1 - winner]
+        require(state == "authority unavailable"
+                or state == "refused" and loser.get("code") in ("conflict", "not_found"),
+                f"the other unlink returned an unexpected result: {loser!r}")
+        core, operation = operations[winner]
+        replay = reply_after_authority_ready(
+            run, core, "action", "whatChanged:unlink", unlink, operation, harness.timeout,
+        )
+        require(replay == outcomes[winner][1], "replaying the winning operation changed its receipt")
+
+        after = snapshot()
+        require(after["links"] == [SECOND] and after["credentials"] == [{"productId": SECOND, "present": 1}]
+                and after["feeds"] == [row for row in before["feeds"] if row["id"] == feeds[SECOND]]
+                and after["queue"] == [row for row in before["queue"] if row["id"] == queue[SECOND]],
+                "authority unlink left P behind or changed Q's original link, credential, feed or queue")
+
+        harness.flush((b, a))
+        harness.wait_for_quiescence()
+        remote = b.rpc("query", "whatChanged:status", {"projectId": project})
+        replica_products = [item["productId"] for item in remote["products"]]
+        (run.root / "concurrent-product-unlink.json").write_text(json.dumps({
+            "before": before, "after": after, "replica_products": replica_products, "loser": loser,
+        }, indent=2) + "\n")
+        require(replica_products == [SECOND],
+                "the replica did not project exactly the untouched product")
+        return f"one unlink and stable replay; Q retained its original authority rows and replica descriptor; loser {state}"

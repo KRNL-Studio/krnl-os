@@ -96,6 +96,8 @@ def github_import_race(run):
         from authority_cases import race
         def retry(_):
             (result,) = b.request("POST", "/api/rpc", {"calls": [call]}, timeout=harness.timeout)["results"]
+            if result["status"] == "error":
+                run.authority_refused("github:importIssues", result.get("errorData", {}))
             return result
         first, second = race(retry, (1, 2), harness.timeout)
         require(first["status"] == "success" and second == first
@@ -109,6 +111,30 @@ def github_import_race(run):
             require(sum(row.get("title") == TITLE for row in rows["rows"]) == 1,
                     f"{core.name} did not end with exactly one imported issue")
         return f"first HTTP reply discarded; two retries shared the same receipt and one imported row ({reads} provider reads)"
+
+
+def send_merge_webhook(core, delivery, timeout):
+    payload = json.dumps({
+        "action": "closed", "installation": {"id": 77},
+        "repository": {"id": 501, "full_name": REPO, "default_branch": "main", "private": True},
+        "pull_request": {
+            "number": 4, "title": "Merged H4 fixture", "body": "Signed release input",
+            "html_url": f"https://github.com/{REPO}/pull/4", "user": {"login": "h4-fixture"},
+            "head": {"ref": "h4", "sha": "abcdef"}, "draft": False, "merged": True,
+            "merged_at": "2026-11-21T10:00:00Z", "state": "closed", "updated_at": "2026-11-21T10:00:00Z",
+        },
+    }).encode()
+    signature = hmac.new(b"h4-local-webhook-fixture", payload, hashlib.sha256).hexdigest()
+    headers = {"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": delivery,
+               "X-Hub-Signature-256": f"sha256={signature}"}
+    connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=timeout)
+    try:
+        connection.request("POST", "/api/github/webhook", payload, headers)
+        with connection.getresponse() as response:
+            require(response.status == 200, f"synthetic webhook returned HTTP {response.status}")
+            response.read()
+    finally:
+        connection.close()
 
 
 def release_send_delete(run):
@@ -135,28 +161,8 @@ def release_send_delete(run):
         arm_product(a, capture)
         harness.heal()
         harness.flush()
-        payload = json.dumps({
-            "action": "closed", "installation": {"id": 77},
-            "repository": {"id": 501, "full_name": REPO, "default_branch": "main", "private": True},
-            "pull_request": {
-                "number": 4, "title": "Merged H4 fixture", "body": "Signed release input",
-                "html_url": f"https://github.com/{REPO}/pull/4", "user": {"login": "h4-fixture"},
-                "head": {"ref": "h4", "sha": "abcdef"}, "draft": False, "merged": True,
-                "merged_at": "2026-11-21T10:00:00Z", "state": "closed", "updated_at": "2026-11-21T10:00:00Z",
-            },
-        }).encode()
-        signature = hmac.new(b"h4-local-webhook-fixture", payload, hashlib.sha256).hexdigest()
-        headers = {"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "h4-release-send-delete",
-                   "X-Hub-Signature-256": f"sha256={signature}"}
         for _ in range(2):
-            connection = http.client.HTTPConnection("127.0.0.1", a.port, timeout=harness.timeout)
-            try:
-                connection.request("POST", "/api/github/webhook", payload, headers)
-                with connection.getresponse() as response:
-                    require(response.status == 200, f"synthetic webhook returned HTTP {response.status}")
-                    response.read()
-            finally:
-                connection.close()
+            send_merge_webhook(a, "h4-release-send-delete", harness.timeout)
         try:
             eventually("release capture to enter its counted provider", lambda _: fixture(a, "outboundCounts")[-2] == 1,
                        min(10, harness.timeout))
@@ -164,6 +170,7 @@ def release_send_delete(run):
             try:
                 b.rpc("action", "whatChanged:unlink", unlink, op_id=uuid4().hex)
             except H1["RpcError"] as error:
+                run.authority_refused("whatChanged:unlink", error.data)
                 require(error.data.get("code") == "conflict" and "in progress" in error.data.get("message", ""),
                         f"concurrent product unlink returned an unexpected refusal: {error.data}")
             else:
@@ -174,6 +181,7 @@ def release_send_delete(run):
                     "target": {"kind": "project", "id": project}, "confirm": "Signed project",
                 }, op_id=uuid4().hex)
             except H1["RpcError"] as error:
+                run.authority_refused("deleteForever:remove", error.data)
                 message = error.data.get("message", "")
                 require((error.data.get("code") == "conflict" and "in flight" in message)
                         or (error.data.get("code") == "bad_request" and "Unlink the project" in message),
