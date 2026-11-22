@@ -134,7 +134,13 @@ impl<'a> ActionCtx<'a> {
         if let Some(transaction) = self.transaction {
             return transaction.sync_atomic(|| Ok(f(transaction)?)).map_err(app_error);
         }
-        let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
+        let write = |w: &Write<'_>| f(w).map_err(anyhow::Error::from);
+        let committed = if self.identity.is_some() && self.signed_release.is_none() {
+            self.app.store.write_tracked_for_request(write)
+        } else {
+            self.app.store.write_tracked(write)
+        };
+        let (v, writes) = committed.map_err(app_error)?;
         crate::scheduler::announce(self.app, &writes);
         self.writes.borrow_mut().merge(writes);
         Ok(v)
@@ -227,7 +233,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
                 }
             }
             let owner = &caller.token_identifier;
-            let ran = app.store.write_tracked(|w| {
+            let ran = app.store.write_tracked_for_request(|w| {
                 if let Some(op) = op_id {
                     if let Some((v, scopes)) = replay(w, owner, op, path).map_err(anyhow::Error::from)? {
                         return Ok((v, Some(scopes)));

@@ -65,7 +65,8 @@ impl V2Profile {
         checkpoint: impl Fn(Stage) -> Result<()>,
     ) -> Result<Vec<Hash32>> {
         let _gate = self.profile.busy.lock().unwrap();
-        let (state, mut log) = self.graph()?;
+        let (state, log) = self.graph()?;
+        let mut log = log.as_ref().clone();
         self.reconcile()?;
         let (targets, agents) = select(&state)?;
         let local = self.profile.device.id();
