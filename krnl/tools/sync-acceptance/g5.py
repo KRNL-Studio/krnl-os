@@ -99,7 +99,8 @@ class Client:
 
     def control(self, action, **args):
         # Enrollment creates and validates a new encrypted replica before returning.
-        timeout = self.startup_timeout if action in {"create", "invite", "pair_approve", "pair_accept", "accept"} else 20
+        enrollment = action in {"create", "invite", "accept"} or action.startswith("pair_")
+        timeout = self.startup_timeout if enrollment else 20
         start = time.monotonic()
         try:
             http, body = self.request("http", method="POST", path="/api/sync", timeout=timeout,
@@ -393,7 +394,8 @@ class Scenario:
             if last.get("ready"):
                 require(last == expected, "attachment bytes differed at the receiving host")
                 require(page(), "the receiving host read bytes without their attachment page")
-                return {"bytes": size, "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
+                return {"bytes": size, "sha256": result["sha256"],
+                        "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
             time.sleep(0.5)
         raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
                          f"within {self.args.blob_timeout:g}s after source finish; last {last}")

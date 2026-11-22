@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from io import StringIO
+import runpy
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
@@ -12,7 +13,7 @@ from integrations import github_import_race, release_send_delete
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
-    HOST, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    HOST, TOOLS, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     opted_in, provision, provision_seam, refused, require, status, user_is, wait_issue,
 )
 
@@ -244,8 +245,9 @@ def exactly_one_start(run):
               source="krnl-api/src/sync_host/runner_move.rs")
     run.check("replica runner claim with its own device-local credential", lambda: replica_owned_runner(run),
               source="krnl-api/src/sync_host/runner_forward.rs:check_runner_key")
-    run.record("stale sweep and host handoff", "blocked",
-               "m-h2: runner authority handoff does not yet transfer the retired ledger for stale-sweep recovery")
+    handoff = runpy.run_path(str(TOOLS / "sync-native-authority-acceptance.py"))["transfer_runner_authority"]
+    run.check("signed runner authority handoff and retired ledger", lambda: handoff(run),
+              source="krnl-api/src/sync_host/runner_handoff.rs")
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
               source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
