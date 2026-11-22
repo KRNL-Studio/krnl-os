@@ -29,6 +29,7 @@ import { deployedCommit } from './version';
 import { callersOwn, handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { isDocsTool } from '../convex/lib/whatsTrue';
+import { githubSetupCookie } from '../convex/lib/github';
 import { appModules, moduleLoaders } from './modules';
 
 // `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
@@ -411,7 +412,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
         done.map(async ({ root, r }, i) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, accessFor(calls[i])) } : r)),
       );
       // `receipts` tells the client it may resend a write with an opId after a lost response.
-      return json({ results, receipts: true });
+      const response = json({ results, receipts: true });
+      const setup = results.slice().reverse().find((r, i) => identity && calls[results.length - 1 - i]?.path === 'github:connectUrl' && r.status === 'success' && 'value' in r && typeof r.value === 'string');
+      if (setup && typeof identity?.sessionId === 'string' && identity.sessionId && 'value' in setup && typeof setup.value === 'string') {
+        const cookie = githubSetupCookie(setup.value, { user: identity.subject, sid: identity.sessionId }, url.protocol === 'https:');
+        if (cookie) response.headers.append('set-cookie', cookie);
+      }
+      return response;
     }
     if (path === '/api/client-error' && req.method === 'POST') return await handleClientError(req, { sql: db, schema: engineSchema(), ip: client.ip });
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
@@ -426,6 +433,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       const ran = await runDueJobs();
       await runMutation(newRoot(null), { component: '', udfPath: 'deletions:sweep' }, {}).catch((error) =>
         console.error('purge recovery failed', error),
+      );
+      await runMutation(newRoot(null), { component: '', udfPath: 'runs:repairLegacyQueue' }, {}).catch((error) =>
+        console.error('legacy run queue repair failed', error),
       );
       // Changes on their way to what changed? whose try was lost with the server that ran it (convex/releaseFeeds.ts).
       await runMutation(newRoot(null), { component: '', udfPath: 'releaseFeeds:sweep' }, {}).catch((error) =>

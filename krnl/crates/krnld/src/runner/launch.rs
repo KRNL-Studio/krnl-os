@@ -5,10 +5,10 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -16,8 +16,9 @@ use tokio::task::JoinHandle;
 use super::boxes::{self, RunBox, KILL_GRACE};
 use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
+use super::launches::Cleanup;
 use super::plan::{plan, tail_of, Plan};
-use super::resume::{self, Attempt, SessionEnv};
+use super::resume::{self, SessionEnv};
 use super::tools::Level;
 use super::{ApiError, Claim, Config, Hub, Preset, Run};
 use crate::daemon::Daemon;
@@ -66,8 +67,7 @@ pub trait Launcher: Send + Sync {
         Some(Box::new(()))
     }
 
-    /// TS: shutdown's `stopping`, as the launcher sees it: a run whose conversation could not be
-    /// resumed is not started again.
+    /// TS: shutdown's `stopping`, as the launcher sees it before starting a run.
     fn stop(&self) {}
 }
 
@@ -84,7 +84,7 @@ impl Launcher for Unported {
 }
 
 /// What a run_update says about a run that has ended.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Report {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,7 +94,27 @@ pub struct Report {
     pub session: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retain: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("launch authorisation was not confirmed")]
+struct LaunchHeld;
+
+#[derive(Debug, thiserror::Error)]
+#[error("target startup could not be confirmed. The run is held.")]
+struct LaunchUnconfirmed;
+
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled")]
+struct LaunchCancelled;
+
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled before its runner started it")]
+struct LaunchSettled;
 
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
@@ -132,18 +152,38 @@ impl Hub {
     /// the release secret, unless `let_go` is false. It is kept on disk until it has been
     /// answered, and a runner that stops before then sends it when it next starts (outbox.rs).
     pub async fn final_report(&self, run: &Run, claim: &Claim, mut args: Report, let_go: bool) -> Option<Value> {
+        args.nonce.clone_from(&claim.nonce);
         let held = claim.release.as_deref().is_some_and(|r| !r.is_empty());
         if let_go && held {
             args.release.clone_from(&claim.release);
         }
-        self.send_final(&run.id, &args).await
+        let answer = self.send_final(&run.id, &args).await;
+        if let Some(nonce) = claim.nonce.as_deref().filter(|_| let_go && answer.is_some()) {
+            self.forget_launch(&run.id, nonce);
+        }
+        answer
     }
 
     /// TS: what launch reports when it cannot start a run (`run X refused`).
     pub(super) async fn refused(&self, run: &Run, claim: &Claim, e: &anyhow::Error) {
+        if e.is::<LaunchHeld>() {
+            tracing::info!("run {} held: {e}", run.id);
+            return;
+        }
+        if e.is::<LaunchSettled>() {
+            tracing::info!("run {}: {e}", run.id);
+            return;
+        }
         tracing::info!("run {} refused: {e:#}", run.id);
-        let args = Report { status: "failed".into(), tail: format!("[atlas-runner] {e:#}"), ..Report::default() };
-        self.final_report(run, claim, args, true).await;
+        let status = if e.is::<LaunchCancelled>() { "cancelled" } else { "failed" };
+        let uncertain = e.is::<LaunchUnconfirmed>();
+        let args = Report {
+            status: status.into(),
+            tail: format!("[atlas-runner] {e:#}"),
+            retain: uncertain.then_some(true),
+            ..Report::default()
+        };
+        self.final_report(run, claim, args, !uncertain).await;
     }
 }
 
@@ -155,7 +195,6 @@ struct LaunchTiming {
     tail: Duration,
     beat: Duration,
     left_grace: Duration,
-    resume_fail_ms: f64,
 }
 
 impl LaunchTiming {
@@ -166,7 +205,6 @@ impl LaunchTiming {
             tail: env("ATLAS_RUNNER_TAIL_MS", 15_000.0),
             beat: env("ATLAS_RUNNER_BEAT_MS", 4.0 * 60_000.0),
             left_grace: boxes::left_grace(),
-            resume_fail_ms: resume::resume_fail_ms(),
         }
     }
 }
@@ -183,19 +221,21 @@ struct LaunchState {
     home: PathBuf,
     env: SessionEnv,
     scopes: bool,
+    executable: PathBuf,
     timing: LaunchTiming,
     active: Mutex<HashMap<String, Arc<Entry>>>,
     stopping: AtomicBool,
 }
 
 impl PtyLauncher {
-    pub fn new(daemon: Arc<Daemon>, home: PathBuf, scopes: bool) -> Self {
+    pub fn new(daemon: Arc<Daemon>, home: PathBuf, scopes: bool, executable: PathBuf) -> Self {
         Self {
             inner: Arc::new(LaunchState {
                 daemon,
                 home,
                 env: SessionEnv::from_env(),
                 scopes,
+                executable,
                 timing: LaunchTiming::from_env(),
                 active: Mutex::new(HashMap::new()),
                 stopping: AtomicBool::new(false),
@@ -205,7 +245,7 @@ impl PtyLauncher {
 
     /// TS: shutdown's stopping flag. The caller also stops the runner's poll loop.
     pub fn stop(&self) {
-        // Under the lock a fresh start is decided and registered under, so a shutdown that
+        // A start and its registration use the same lock, so a shutdown that
         // stops the runs going sees that one, or it does not start.
         let _active = lock(&self.inner.active);
         self.inner.stopping.store(true, Ordering::SeqCst);
@@ -215,7 +255,7 @@ impl PtyLauncher {
 impl Launcher for PtyLauncher {
     // TS: atlas-runner.mjs launch
     fn launch(&self, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
-        launch(self.inner.clone(), hub, run, claim, Attempt::default())
+        launch(self.inner.clone(), hub, run, claim)
     }
 
     fn work(&self) -> Option<Box<dyn Send>> {
@@ -235,6 +275,7 @@ struct Entry {
     held: bool,
     session: Mutex<resume::Session>,
     started: f64,
+    nonce: String,
     owner: Weak<LaunchState>,
     /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
     /// not read back from the session's log, so a full disk cannot keep it out of the report.
@@ -242,6 +283,30 @@ struct Entry {
     /// TS: entry.secrets, what a tail never carries: the run's token and the device key (KOB-401).
     secrets: Vec<String>,
     state: Mutex<EntryState>,
+}
+
+/// An End can arrive after the daemon publishes its terminal but before the runner has
+/// registered it. Remember the request through that interval.
+#[derive(Default)]
+struct ManualEnd {
+    requested: AtomicBool,
+    entry: OnceLock<Weak<Entry>>,
+}
+
+impl ManualEnd {
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        if let Some(entry) = self.entry.get().and_then(Weak::upgrade) {
+            terminate(&entry, Stop::Cancelled);
+        }
+    }
+
+    fn attach(&self, entry: &Arc<Entry>) {
+        let _ = self.entry.set(Arc::downgrade(entry));
+        if self.requested.load(Ordering::SeqCst) {
+            terminate(entry, Stop::Cancelled);
+        }
+    }
 }
 
 struct EntryState {
@@ -260,7 +325,6 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Active for Entry {
     fn terminate(&self, why: Stop) {
-        // Runner keeps the first Started handle while a fresh retry replaces the active entry.
         let owner = self.owner.upgrade();
         let current = owner.as_ref().and_then(|owner| lock(&owner.active).get(&self.run.id).cloned());
         if let Some(entry) = current {
@@ -269,10 +333,7 @@ impl Active for Entry {
     }
 
     fn cwd(&self) -> Option<PathBuf> {
-        // A fresh retry may work elsewhere, and it is the run now.
-        let owner = self.owner.upgrade();
-        let current = owner.as_ref().and_then(|owner| lock(&owner.active).get(&self.run.id).cloned());
-        Some(current.map_or_else(|| self.cwd.clone(), |e| e.cwd.clone()))
+        Some(self.cwd.clone())
     }
 }
 
@@ -297,22 +358,10 @@ fn terminate(entry: &Arc<Entry>, why: Stop) {
 // TS: atlas-runner.mjs terminate.kill
 fn kill(entry: &Entry, signal: Signal, done: bool) {
     entry.processes.signal(signal);
-    if !done {
+    if !done && entry.processes.scope().is_some() {
         let _ = entry.child.signal(signal);
     }
 }
-
-/// The shell that gives a run its standard input, which a terminal session cannot (TS writes the
-/// prompt to the child's stdin pipe).
-const SHELL: &str = "/bin/sh";
-
-/// What the shell does before it becomes the run's process. TS starts a run with pipes, so no
-/// terminal ever hangs up the run or what it leaves going (a dev server the person asked for,
-/// atlas-runner.mjs:972). In a terminal the system hangs up the run's process group when the
-/// run's process exits, so the run starts with hangups ignored, which what it starts inherits
-/// (KOB-410). A run is still stopped with TERM and KILL (terminate), and `Session::end` follows
-/// its hangup with those.
-const NO_HANGUP: &str = "trap '' HUP; ";
 
 struct StdinFile(Option<PathBuf>);
 
@@ -324,9 +373,8 @@ impl Drop for StdinFile {
     }
 }
 
-async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, StdinFile)> {
-    let mut args = vec!["-c".into()];
-    let stdin = if let Some(text) = &p.stdin {
+async fn prompt_file(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<StdinFile> {
+    if let Some(text) = &p.stdin {
         let root = scratch(cfg);
         tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
         let name = format!("{}.stdin", scratch_name(&run.id));
@@ -344,26 +392,19 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
         }
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
-        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\""));
-        guard
+        Ok(guard)
     } else {
-        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < /dev/null"));
-        StdinFile(None)
-    };
-    args.push(p.file.clone());
-    args.extend(p.args.clone());
-    // The shell by its full path: a PATH lookup could find a relative entry's `sh` in the run's
-    // own folder (a repository's bin/sh) and hand it the run's token.
-    Ok((Plan { file: SHELL.into(), args, stdin: None }, stdin))
+        Ok(StdinFile(None))
+    }
 }
 
 // TS: atlas-runner.mjs launch
-fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attempt: Attempt) -> Launch {
+fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
     Box::pin(async move {
         let held = claim.release.as_ref().is_some_and(|s| !s.is_empty());
         let agent = hub.mine(run.runs_as()).unwrap_or("undefined");
         let level = if claim.level.as_deref() == Some("edit") { Level::Edit } else { Level::Chat };
-        let prepared = resume::session_for(&hub.cfg, &owner.home, &owner.env, agent, &run, &attempt, level).await?;
+        let prepared = resume::session_for(&hub.cfg, &owner.home, &owner.env, agent, &run, level).await?;
         let p = plan(&hub.cfg, &prepared.cmd, &run.prompt, &run.agent)?;
         let mut env = vec![
             ("ATLAS_AGENT".into(), run.agent.clone()),
@@ -378,12 +419,18 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             env.push(("ATLAS_KEY".into(), hub.cfg.key.clone()));
             Vec::new()
         };
-        let (wrapped, stdin) =
-            stdin_plan(&hub.cfg, &run, &p).await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", p.file))?;
-        if let Some(path) = &stdin.0 {
-            env.push(("KRNLD_RUN_STDIN".into(), path.to_string_lossy().into_owned()));
-        }
-        let processes = boxes::box_for(&run, &wrapped, if attempt.fresh { "-fresh" } else { "" }, owner.scopes);
+        let stdin =
+            prompt_file(&hub.cfg, &run, &p).await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", p.file))?;
+        let ready = super::exec::Confirmation::new()?;
+        let mut args = vec![
+            "--runner-exec".into(),
+            ready.path().to_string_lossy().into_owned(),
+            stdin.0.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| path.to_string_lossy().into_owned()),
+            p.file.clone(),
+        ];
+        args.extend(p.args.iter().cloned());
+        let wrapped = Plan { file: owner.executable.to_string_lossy().into_owned(), args, stdin: None };
+        let mut processes = boxes::box_for(&run, &wrapped, owner.scopes);
         let kind = match prepared.session.preset {
             Some(Preset::Claude) => Kind::Claude,
             Some(Preset::Codex) => Kind::Codex,
@@ -419,17 +466,40 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             tap: Some(tap),
             keep_open: true,
         };
+        // TS: atlas-runner.mjs launch. Only a one-time authorisation lets this claim spawn.
+        let nonce = claim.nonce.as_deref().ok_or(LaunchHeld)?;
+        hub.remember_launch(&run.id, nonce, processes.scope(), None)
+            .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
+        let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
+        if permit.as_ref().is_ok_and(|answer| answer["cancelled"] == true) {
+            hub.forget_launch(&run.id, nonce);
+            return Err(LaunchSettled.into());
+        }
+        if !permit.is_ok_and(|answer| answer["launched"] == true) {
+            return Err(LaunchHeld.into());
+        }
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
-        // No attempt is made once the runner has begun stopping, a first one included: the
-        // shutdown would miss it, and it would do the run's work after it was told to stop. The
-        // run is reported as a run stopped then is ("runner stopped").
+        if claim.cancelled() {
+            return Err(LaunchCancelled.into());
+        }
+        // Once shutdown begins, refuse any run that has yet to start.
         if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");
         }
-        let child =
-            owner.daemon.spawn(command).map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
-        processes.set_pid(child.view().pid);
+        let manual_end = Arc::new(ManualEnd::default());
+        let on_end = manual_end.clone();
+        let child = match owner.daemon.spawn_with_end(
+            command,
+            Some(Arc::new(move || on_end.request())),
+            Some(&|| ready.confirm()),
+        ) {
+            Ok(child) => child,
+            Err(_) if ready.uncertain() => return Err(LaunchUnconfirmed.into()),
+            Err(e) => anyhow::bail!("could not start {}: {}", p.file, e.message),
+        };
+        drop(ready);
+        processes.set_leader(child.clone());
         let started = now_ms();
         let entry = Arc::new(Entry {
             run: run.clone(),
@@ -439,6 +509,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             held,
             session: Mutex::new(prepared.session),
             started,
+            nonce: nonce.to_owned(),
             owner: Arc::downgrade(&owner),
             ring,
             secrets: claim.token.iter().cloned().chain([hub.cfg.key.clone()]).collect(),
@@ -454,6 +525,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         });
         active.insert(run.id.clone(), entry.clone());
         drop(active);
+        manual_end.attach(&entry);
         tracing::info!(
             "▸ {} started {}run {} in {}",
             run.agent,
@@ -508,9 +580,9 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         }
         state.last_sent = now_ms();
         let args = if fresh {
-            serde_json::json!({ "id": entry.run.id, "tail": tail })
+            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce, "tail": tail })
         } else {
-            serde_json::json!({ "id": entry.run.id })
+            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce })
         };
         let (hub, entry) = (hub.clone(), entry.clone());
         let task = tokio::spawn(async move {
@@ -631,35 +703,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         .as_ref()
         .and_then(|e| e.signal_number.and_then(node_signal_name).or(e.signal.as_deref()))
         .unwrap_or("null");
-    let resumed = lock(&entry.session).resumed;
-    let killed = lock(&entry.state).killed;
-    let ring = lock(&entry.ring).clone();
-    if resumed
-        && killed.is_none()
-        && !owner.stopping.load(Ordering::SeqCst)
-        && code != Some(0)
-        && now_ms() - entry.started < owner.timing.resume_fail_ms
-        && resume::resume_failed(&hub, &entry.run, &ring).await
-        && (!entry.processes.alive().await || boxes::reap(&entry.processes, owner.timing.left_grace).await)
-    {
-        let reason = code.map_or_else(|| format!("killed by {signal}"), |c| format!("exit {c}"));
-        let why = format!("could not resume its conversation ({reason}); started a fresh one");
-        tracing::info!("run {} {why}", entry.run.id);
-        match launch(
-            owner.clone(),
-            hub.clone(),
-            entry.run.clone(),
-            claim.clone(),
-            Attempt { fresh: true, note: Some(why) },
-        )
-        .await
-        {
-            Ok(started) => started.ended.await,
-            Err(e) => hub.refused(&entry.run, &claim, &e).await,
-        }
-        finish(&owner, &entry).await;
-        return;
-    }
+    // TS: atlas-runner.mjs launch.end. A resumed command's exit ends the run.
     let (preset, mut id, resumed) = {
         let session = lock(&entry.session);
         (session.preset, session.id.clone(), session.resumed)
@@ -715,23 +759,47 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         exit.map_or_else(String::new, |c| format!(" (exit {c})")),
         ((now_ms() - entry.started) / 1000.0).round()
     );
-    let report = Report { status: status.into(), exit, tail: out, session: kept, release: None };
-    if !entry.processes.alive().await {
+    let report = Report { status: status.into(), exit, tail: out, session: kept, ..Report::default() };
+    let retain = || {
+        let message = "could not verify that every process stopped. The run is held.";
+        tracing::info!("run {}: {message}", entry.run.id);
+        Report {
+            retain: Some(true),
+            tail: format!("{outcome}\n[atlas-runner] {message}", outcome = report.tail),
+            ..report.clone()
+        }
+    };
+    if entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
+        tokio::join!(
+            hub.final_report(&entry.run, &claim, retain(), false),
+            boxes::reap(&entry.processes, owner.timing.left_grace)
+        );
+    } else if !entry.processes.alive().await {
         hub.final_report(&entry.run, &claim, report, true).await;
     } else if !entry.held && killed.is_none() {
         tracing::info!("run {} left processes going in {}; they keep running", entry.run.id, entry.processes.what);
         hub.final_report(&entry.run, &claim, report, true).await;
     } else if !entry.held {
-        tokio::join!(
-            hub.final_report(&entry.run, &claim, report, true),
-            boxes::reap(&entry.processes, owner.timing.left_grace)
-        );
+        if boxes::reap(&entry.processes, owner.timing.left_grace).await {
+            hub.final_report(&entry.run, &claim, report, true).await;
+        } else {
+            hub.final_report(&entry.run, &claim, retain(), false).await;
+        }
     } else {
         tracing::info!(
             "run {} left processes going in {}; letting go of it once they end",
             entry.run.id,
             entry.processes.what
         );
+        // TS: atlas-runner.mjs launch.end. Save the release before starting cleanup.
+        let cleanup = Cleanup { report: Report { release: claim.release.clone(), ..report.clone() } };
+        if hub.remember_launch(&entry.run.id, &entry.nonce, entry.processes.scope(), Some(cleanup)).is_err() {
+            let message = "could not keep its pending release; the run stays held";
+            tracing::info!("run {}: {message}", entry.run.id);
+            hub.final_report(&entry.run, &claim, Report { tail: note(message), ..report }, false).await;
+            finish(&owner, &entry).await;
+            return;
+        }
         let (_, gone) = tokio::join!(biased; hub.final_report(&entry.run, &claim, report.clone(), false), boxes::reap(&entry.processes, owner.timing.left_grace));
         if gone {
             hub.final_report(&entry.run, &claim, report, true).await;

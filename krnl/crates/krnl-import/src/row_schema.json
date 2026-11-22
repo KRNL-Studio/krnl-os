@@ -5,15 +5,15 @@
     "@convex-dev/rate-limiter": "0.4.0"
   },
   "sources": {
-    "hub/convex/lib/purge.ts": "8d9532e1377a0ea8fb6055d019b19cfbc9aa29d188c725846572c3b56e3db477",
-    "hub/convex/schema.ts": "b7d75ec201b5050ec7a5c1daf77e9f630c0927dccc94e88debbad282a865548e",
+    "hub/convex/lib/purge.ts": "2921d821c3adc15b2b4b6a18185bfd8d115bbf2b11dd8d7e70292b9417d4ffa9",
+    "hub/convex/schema.ts": "d38b8fb512cc3f2e440536ad0b69d788f3c0234d556371ea77109c45247e45dd",
     "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
     "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",
     "hub/shared/databases.ts": "cf7046bed3909c73435f2af9f87419fe402d675804ef917afceded4992a9c2f2",
     "hub/shared/issueView.ts": "40fd7b06cf46fa70aba077761651deea3e2cc3d9ac74292b2b6f0503219f8d4d",
-    "krnl/tools/export/export.mts": "8fe704ce22848d1a9a84a2afc5a5c3f882f2347625465c63af4b6e5c62336e65",
+    "krnl/tools/export/export.mts": "829904f606bad01a34d034f990cf98b8ced2844b8b1ecbd0a8f8195cf1232d74",
     "krnl/tools/export/schema-digest.mts": "750da584e6b196fc1a3e56867c64e25e22c674fbd8658e087340bacc4903b434"
   },
   "dependencySources": {
@@ -22,7 +22,7 @@
     "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
-  "digest": "27e6c845e946dddeb3aca914976cc0e9a815fd42472e113fce1a8d8ecf65afbe",
+  "digest": "85e6fb68ad01d43faa937de3214b7fc6d2058f861d83378233f553beb51d022a",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,
@@ -960,6 +960,12 @@
           "pending": {
             "fieldType": {
               "type": "boolean"
+            },
+            "optional": true
+          },
+          "relationDatabaseId": {
+            "fieldType": {
+              "type": "string"
             },
             "optional": true
           }
@@ -1953,6 +1959,47 @@
               "type": "number"
             },
             "optional": true
+          },
+          "retainedPlace": {
+            "fieldType": {
+              "type": "object",
+              "value": {
+                "projectId": {
+                  "fieldType": {
+                    "type": "id",
+                    "tableName": "projects"
+                  },
+                  "optional": true
+                },
+                "folderId": {
+                  "fieldType": {
+                    "type": "union",
+                    "value": [
+                      {
+                        "type": "id",
+                        "tableName": "folders"
+                      },
+                      {
+                        "type": "literal",
+                        "value": "unresolved"
+                      }
+                    ]
+                  },
+                  "optional": true
+                },
+                "restrictedTo": {
+                  "fieldType": {
+                    "type": "array",
+                    "value": {
+                      "type": "id",
+                      "tableName": "members"
+                    }
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "optional": true
           }
         }
       },
@@ -2932,6 +2979,13 @@
               "type": "string"
             },
             "optional": false
+          },
+          "relatedIssueId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "issues"
+            },
+            "optional": true
           }
         }
       },
@@ -5144,6 +5198,12 @@
             },
             "optional": true
           },
+          "requeuedAt": {
+            "fieldType": {
+              "type": "number"
+            },
+            "optional": true
+          },
           "prompt": {
             "fieldType": {
               "type": "string"
@@ -5210,6 +5270,13 @@
             "optional": true
           },
           "threadId": {
+            "fieldType": {
+              "type": "id",
+              "tableName": "messages"
+            },
+            "optional": true
+          },
+          "threadQuotaId": {
             "fieldType": {
               "type": "id",
               "tableName": "messages"
@@ -5362,6 +5429,28 @@
             "optional": true
           },
           "unstarted": {
+            "fieldType": {
+              "type": "boolean"
+            },
+            "optional": true
+          },
+          "launchState": {
+            "fieldType": {
+              "type": "union",
+              "value": [
+                {
+                  "type": "literal",
+                  "value": "pending"
+                },
+                {
+                  "type": "literal",
+                  "value": "authorized"
+                }
+              ]
+            },
+            "optional": true
+          },
+          "retained": {
             "fieldType": {
               "type": "boolean"
             },

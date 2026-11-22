@@ -28,7 +28,7 @@ use crate::functions::agent_boards::{
 use crate::functions::board_comments::{
     board_threads, comment_on_card, remove_board_comment, reply_in_thread, resolve_thread,
 };
-use crate::functions::board_ops::{replay_board, Node, MAX_BOARD};
+use crate::functions::board_ops::{parse_board_snapshot, replay_board, Node, MAX_BOARD};
 use crate::functions::boards::{create_board, update_board, CreateBoard};
 use crate::functions::files_access::claims_of;
 use crate::functions::js::{js_len, js_number, js_trim, truthy};
@@ -171,7 +171,9 @@ fn fill_lookups(
             )));
         }
         // A board mid-migration may not parse.
-        let key = Node::parse(str_of(&target, "board")).ok().and_then(|n| n.get("id").str().map(str::to_owned));
+        let key = parse_board_snapshot(str_of(&target, "board"), "Invalid board snapshot")
+            .ok()
+            .and_then(|n| n.get("id").str().map(str::to_owned));
         let Some(key) = key.filter(|k| !k.is_empty()) else {
             return Err(bad(format!("{}: that board cannot be linked to yet; open it in KRNL OS once first", l.at)));
         };
@@ -664,7 +666,7 @@ pub(super) fn board_comment_delete(
     Ok(plain(json!({ "ok": true })))
 }
 
-// TS: hub/convex/agentApi.ts:3038 (board_update)
+// TS: hub/convex/agentApi.ts:3039 (board_update)
 pub(super) fn board_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let archived = bool(a, "archived")?;
     // Read here too, as board_for reads it: a restore by id never reaches board_for.

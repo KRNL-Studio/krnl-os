@@ -92,7 +92,14 @@ fn enrich(message: Visible<Doc>, people: &mut People) -> AppResult<Visible<Value
     let mentions =
         message.get().get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let names = people.names(mentions)?;
-    Ok(message.map(|message| json!({ "author": author, "message": message, "names": names })))
+    Ok(message.map(|mut message| {
+        let body = message_body(&message);
+        if body != str_of(&message, "body") {
+            message.insert("body".to_owned(), json!(body));
+            message.remove("issueId");
+        }
+        json!({ "author": author, "message": message, "names": names })
+    }))
 }
 
 // Arguments are checked as their validators check them: a field the validator does not name is refused.
@@ -1010,6 +1017,16 @@ fn has_replies(w: &Write, viewer: &Viewer, id: &str) -> AppResult<bool> {
     let (first, _) =
         w.scan(Table::Messages, &[("parentId", json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, 1);
     Ok(!first.is_empty())
+}
+
+/// Old system refusals recorded details in chat. TS: hub/convex/messages.ts:583
+pub(crate) fn message_body(message: &Doc) -> &str {
+    let body = str_of(message, "body");
+    if str_of(message, "kind") == "system" && body.starts_with("Run not started: ") {
+        super::agent_hooks::RUN_REFUSAL_ACK
+    } else {
+        body
+    }
 }
 
 #[cfg(test)]

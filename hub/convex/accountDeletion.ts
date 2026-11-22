@@ -118,6 +118,7 @@ export const cancel = mutation({
   handler: async (ctx) => {
     const user = await requireUser(ctx);
     if (!user.deletion) return null;
+    if (user.deletion.at <= Date.now()) fail('conflict', 'The cancellation period has ended');
     await ctx.scheduler.cancel(user.deletion.job);
     await ctx.db.patch('users', user._id, { deletion: undefined });
     return null;

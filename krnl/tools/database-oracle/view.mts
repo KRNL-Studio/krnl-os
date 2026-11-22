@@ -187,6 +187,14 @@ for (const limit of [0, 501, 1.5, null, '5', 500, 1]) ask({ limit });
 for (const cursor of ['garbage', '', 'e30', 'bnVsbA', encodeCursor('nope', [1, row(1)])]) ask({ limit: 5, cursor });
 ask({ limit: 5, cursor: encodeCursor('', []) });
 ask({ ...today, limit: 50, filters: leaf('num', 'gt', 'x') });
+ask({ filters: leaf('text', 'equals', 'a\0b') });
+ask({ filters: leaf('multi', 'any_of', ['o0\0x']) });
+ask({ filters: leaf('files', 'not_contains', 'f\0x') });
+ask({ filters: { op: 'or', filters: [{ op: 'and', filters: [] }, leaf('text', 'equals', '\0')] } });
+ask({ filters: { op: 'or', filters: [leaf('text', 'equals', '\0'), { op: 'and', filters: [] }] } });
+ask({ filters: { op: 'and', filters: [{ op: 'or', filters: [] }, leaf('text', 'equals', '\0')] } });
+ask({ filters: { op: 'and', filters: [leaf('text', 'equals', '\0'), { op: 'or', filters: [] }] } });
+ask({ filters: leaf('text', 'equals', 'a\\u0000b') });
 ask({ ...today, limit: 50, today: '2026-02-30' });
 // Nested views: roots with their children, and children that match without their parents.
 ask({ nested: true, limit: 50 });

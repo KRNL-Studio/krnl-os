@@ -503,6 +503,7 @@ fn removed_at_falsy_values_differ_between_archive_and_detail_filters() {
 #[test]
 fn stored_cells_keep_their_exact_json_and_only_computed_and_deleted_properties_are_omitted() {
     let f = fixture("export-cell-kinds");
+    let related = f.w.put(Table::DatabaseRows, json!({"databaseId":f.db,"sequence":2,"values":{"title":"Related"}}));
     let values = json!({
         "title":"Smith, John", "text":"Quoted ₹20,000\nNext line", "number":0.125,
         "select":"new", "status":"open", "multi_select":["big","new"],
@@ -510,10 +511,20 @@ fn stored_cells_keep_their_exact_json_and_only_computed_and_deleted_properties_a
         "person":[f.w.me], "checkbox":false, "url":"https://example.com/a,b",
         "email":"lead@example.com", "phone":"+91 9999999999", "files":[{"name":"Quote, final"}],
         "created_time":123, "created_by":f.w.me, "edited_time":456, "edited_by":f.w.me,
-        "unique_id":1, "relation":[krnl_core::id::new_id(Table::DatabaseRows)]
+        "unique_id":1, "relation":[related]
     });
-    let properties: Vec<_> =
-        values.as_object().unwrap().keys().map(|kind| json!({"id":kind,"name":kind,"type":kind})).collect();
+    let properties: Vec<_> = values
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|kind| {
+            let mut property = json!({"id":kind,"name":kind,"type":kind});
+            if kind == "relation" {
+                property["settings"] = json!({"relation":{"databaseId":f.db,"twoWay":false}});
+            }
+            property
+        })
+        .collect();
     f.w.patch(Table::Databases, f.db.as_str().unwrap(), json!({"properties":properties}));
     let mut stored = fields(values.clone());
     stored.insert("removed".into(), json!("stale secret"));

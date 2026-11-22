@@ -372,6 +372,23 @@ const pair = (address: string | null, headers: Record<string, string> = {}) =>
   );
 const message = async (res: Response) => ((await res.json()) as { error: { message: string } }).error.message;
 
+test('pairing rejects oversized JSON and unmatched surrogate escapes on either backend', async () => {
+  const pairBody = (body: string) => handle(new Request('https://atlas.test/api/pair', { method: 'POST', body }));
+  const tooLarge = await pairBody(JSON.stringify({ code: 'ABCD', device: 'rog', pad: 'x'.repeat(2 * 1024 * 1024) }));
+  expect(tooLarge.status).toBe(413);
+  expect(await tooLarge.json()).toEqual({ error: { code: 'bad_request', message: 'Request body is too large' } });
+  for (const body of [
+    String.raw`{"code":"ABCD","device":"rog","extra":"\uD800"}`,
+    String.raw`{"code":"ABCD","device":"rog","\uDC00":0}`,
+  ]) {
+    const invalid = await pairBody(body);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: { code: 'bad_request', message: 'Body must be JSON' } });
+  }
+  const valid = await pairBody(String.raw`{"code":"ABCD","device":"rog","literal":"\\uD800","paired":"\uD83D\uDE00"}`);
+  expect(valid.status).toBe(403);
+});
+
 test('pairing attempts are limited per address, so a flood from one address leaves others alone', async () => {
   for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
   expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
@@ -528,6 +545,45 @@ test('the same write sent twice at once commits once', async () => {
   }
 });
 
+test('a Dev Mode connection receipt keeps only the operation marker and refuses to replay a secret', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  const who = 'test|receipt-dev';
+  try {
+    await writeAs(who, [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt Dev' } }]);
+    const change = async (path: string, args: object) => (await writeAs(who, [{ kind: 'mutation', path, args }])).results[0].value;
+    const workspaceId = await change('workspaces:create', { name: 'Dev Mode receipts' });
+    const projectId = await change('projects:create', { workspaceId, name: 'Receipt project' });
+    const origin = 'https://app.test';
+    const siteId = await change('devmode:saveSite', { projectId, name: 'Receipt site', origins: [origin] });
+    const call = { kind: 'mutation', path: 'devmode:connect', args: { siteId, origin }, opId: opId() };
+    const first = (await writeAs(who, [call])).results[0];
+    expect(first.status).toBe('success');
+    expect(typeof first.value).toBe('string');
+    const [receipt] = await sql.unsafe(`select result = 'null'::jsonb as redacted from ${SCHEMA}.write_receipts where op_id = $1`, [call.opId]);
+    expect(receipt?.redacted).toBe(true);
+
+    // A receipt from before this rule must give the same refusal.
+    await sql.unsafe(`update ${SCHEMA}.write_receipts set result = '"old-token"'::jsonb where op_id = $1`, [call.opId]);
+    const malformed = (await writeAs(who, [{ ...call, args: { siteId } }])).results[0];
+    expect(malformed).toMatchObject({ status: 'error', errorMessage: 'Server Error' });
+    expect(malformed.errorData).toBeUndefined();
+
+    const replay = (await writeAs(who, [call])).results[0];
+    expect({ status: replay.status, code: replay.errorData?.code }).toEqual({ status: 'error', code: 'conflict' });
+    expect(replay.value === undefined).toBe(true);
+    expect(await sql.unsafe(`select 1 from ${SCHEMA}.documents where tbl = 'siteConnections' and doc->>'siteId' = $1`, [siteId as string])).toHaveLength(1);
+    const { cleanupWriteReceipts } = await import('./engine/runtime');
+    await cleanupWriteReceipts(sql as never, SCHEMA);
+    const [cleaned] = await sql.unsafe(`select result = 'null'::jsonb as redacted from ${SCHEMA}.write_receipts where op_id = $1`, [call.opId]);
+    expect(cleaned?.redacted).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+    await sql.end();
+  }
+});
+
 test('a failed write keeps no receipt, and ids are checked', async () => {
   const previous = process.env.ATLAS_DEV_AS;
   const sql = postgres(DB, { max: 1, onnotice: () => {} });
@@ -594,5 +650,71 @@ test('sign-in codes are counted per address before WorkOS is asked: the fourth i
   } finally {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  }
+});
+
+test('GitHub setup uses the cookie from RPC and refuses it after sign-out or account switch', async () => {
+  const settings = {
+    ATLAS_DEV_AS: 'test|githubowner', WORKOS_API_KEY: 'test-key', GITHUB_APP_ID: '123',
+    GITHUB_APP_SLUG: 'krnl', GITHUB_APP_PRIVATE_KEY: 'unused-key', GITHUB_APP_CLIENT_ID: 'github-client',
+    GITHUB_APP_CLIENT_SECRET: 'test-secret', GITHUB_WEBHOOK_SECRET: 'test-webhook',
+  };
+  for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+  let revoked = false;
+  let githubCalls = 0;
+  const fakeAccessToken = 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify({ sid: 'dev' })).toString('base64url') + '.';
+  vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/user_management/authenticate') {
+      if (typeof init?.body !== 'string') throw new Error('Missing sign-in request body');
+      const { email } = JSON.parse(init.body);
+      return Response.json({ user: { id: email.split('@')[0], email }, access_token: fakeAccessToken, refresh_token: 'refresh-test' });
+    }
+    if (url.pathname === '/user_management/sessions/revoke') {
+      revoked = true;
+      return Response.json({});
+    }
+    if (url.pathname === '/user_management/users/githubowner/sessions')
+      return Response.json({ data: revoked ? [] : [{ id: 'dev', status: 'active' }] });
+    if (url.hostname === 'github.com' || url.hostname === 'api.github.com') {
+      githubCalls++;
+      return Response.json(url.hostname === 'github.com' ? { access_token: 'user-token' } : { installations: [{ id: 77 }] });
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  const auth = (route: string, body: unknown, cookie = '', authorization = '') =>
+    handle(new Request(`https://atlas.test/api/auth/${route}`, {
+      method: 'POST', headers: { origin: 'https://atlas.test', 'content-type': 'application/json', cookie, authorization },
+      body: JSON.stringify(body),
+    }));
+  const cookie = (res: Response, name: string) =>
+    res.headers.getSetCookie().find((value) => value.startsWith(`${name}=`))?.split(';')[0] ?? '';
+  try {
+    await signedRpc('mutation', 'users:ensure', {});
+    const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'GitHub setup' });
+    const projectId = await signedRpc<string>('mutation', 'projects:create', { workspaceId, name: 'Repo' });
+    const login = await auth('verify', { email: 'githubowner@example.test', code: '123456' });
+    expect(login.status).toBe(200);
+    const session = cookie(login, 'krnl_github_session');
+    const start = await rpc([{ kind: 'mutation', path: 'github:connectUrl', args: { projectId } }], { authorization: 'Bearer dev' });
+    const proof = cookie(start, 'krnl_github_setup');
+    expect(proof).toMatch(/^krnl_github_setup=.+/);
+    const { results } = await start.json();
+    const state = new URL(results[0].value).searchParams.get('state')!;
+    const callback = (active: string) => handle(new Request(
+      `https://atlas.test/api/github/setup?installation_id=77&code=abc&state=${encodeURIComponent(state)}`,
+      { headers: { cookie: [proof, active].filter(Boolean).join('; ') } },
+    ));
+    expect((await callback(session)).headers.get('location')).toMatch(/github=connected$/);
+    const other = await auth('verify', { email: 'other@example.test', code: '123456' });
+    expect.soft((await callback(cookie(other, 'krnl_github_session'))).headers.get('location')).toBe('/');
+    const out = await auth('signout', {}, session, `Bearer ${fakeAccessToken}`);
+    expect(out.status).toBe(200);
+    expect.soft((await callback(cookie(out, 'krnl_github_session'))).headers.get('location')).toBe('/');
+    expect.soft((await callback(session)).headers.get('location')).toBe('/');
+    expect(githubCalls).toBe(2);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   }
 });

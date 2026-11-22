@@ -10,7 +10,7 @@ import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, perms: ALL_EDIT });

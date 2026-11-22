@@ -1,15 +1,19 @@
 // Adversarial storage checks against disposable, local Postgres only.
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
 import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
 import { attachFile } from '../convex/filesAccess';
+import { deleteForeverFor } from '../convex/deleteForever';
+import { removeFolder } from '../convex/folders';
 import { blocksNode } from '../convex/lib/document';
+import { purge } from '../convex/lib/purge';
 import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
+import { createBlobs, reserveStorage } from './blobs';
 import { moduleLoaders } from './modules';
 import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 
@@ -226,6 +230,82 @@ test('a file another page or its revision shows stays when it is taken off its o
   expect((await download(third.url)).status).not.toBe(200);
 });
 
+test('detach skips unrelated revisions and ignores file references in another workspace (KOB-441)', async () => {
+  const { file } = await uploaded();
+  await sql.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+    select 'unrelated-' || n, 'docRevisions', n, jsonb_build_object('workspaceId', $1::text, 'docId', $2::text,
+      'revision', n, 'markdown', 'Unrelated') from generate_series(1, 2000) n`, [ws, otherDocId]);
+  await edit(outsider, async ctx => {
+    await ctx.db.insert('docRevisions', { docId: foreignDocId, workspaceId: foreignWs, revision: 1,
+      markdown: `![](atlas://file/${file.storageId})`, createdBy: outsiderId, createdAt: Date.now(), kind: 'edit' });
+  });
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
+  expect((await download(file.url)).status).not.toBe(200);
+});
+
+function uploadLatch<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+test('a deletion cannot release an uncommitted upload reservation in another workspace', async () => {
+  const blobs = createBlobs(sql, schema, null, { ceilingBytes: 100 });
+  const put = (tx: Parameters<typeof blobs.reserveCeiling>[0], id: string, workspaceId: string, size: number) =>
+    tx.unsafe(`insert into ${schema}.documents (id, tbl, creation_time, doc)
+      values ($1, '_storage', 1, jsonb_build_object('workspaceId', $2::text, 'size', $3::int))`, [id, workspaceId, size]);
+  await put(sql, 'old-ceiling-file', foreignWs, 20);
+  const reserved = uploadLatch<void>();
+  const resume = uploadLatch<void>();
+  const first = sql.begin('read write', async (tx) => {
+    await reserveStorage(tx, schema, blobs, ws, 60);
+    reserved.resolve();
+    await resume.promise;
+    await put(tx, 'first-ceiling-file', ws, 60);
+  });
+  try {
+    await Promise.race([reserved.promise, first]);
+    await sql.unsafe(`delete from ${schema}.documents where id = 'old-ceiling-file'`);
+    const pid = uploadLatch<number>();
+    const second = sql.begin('read write', async (tx) => {
+      const [row] = await tx.unsafe('select pg_backend_pid() as pid');
+      pid.resolve(Number(row.pid));
+      await reserveStorage(tx, schema, blobs, foreignWs, 60);
+      await put(tx, 'second-ceiling-file', foreignWs, 60);
+    }).then(() => null, (error: unknown) => error);
+    const backend = await pid.promise;
+    await Promise.race([
+      second,
+      vi.waitFor(async () => {
+        const [row] = await sql.unsafe('select cardinality(pg_blocking_pids($1)) as blockers', [backend]);
+        expect(Number(row.blockers)).toBeGreaterThan(0);
+      }),
+    ]);
+    resume.resolve();
+    await first;
+    expect(await second).toMatchObject({ data: { code: 'storage_full' } });
+  } finally {
+    resume.resolve();
+    await first;
+  }
+});
+
+test('a committed file deletion and upload expiry release the ceiling immediately', async () => {
+  const { file } = await uploaded(Buffer.from('abc'));
+  const blobs = createBlobs(sql, schema, null, { ceilingBytes: 3 });
+  await blobs.reserveCeiling(sql, schema, 0);
+  await expect(blobs.reserveCeiling(sql, schema, 1)).rejects.toThrow(/storage is full/);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  await expect(blobs.reserveCeiling(sql, schema, 3)).resolves.toBeUndefined();
+
+  const upload = await start(Buffer.from('abc'));
+  const pending = createBlobs(sql, schema, null, { ceilingBytes: 3 });
+  await expect(pending.reserveCeiling(sql, schema, 1)).rejects.toThrow(/storage is full/);
+  await sql.unsafe(`update ${schema}.file_uploads set expires_at = now() - interval '1 second' where id = $1`, [upload.uploadId]);
+  await cleanupExpiredUploads(sql, schema);
+  await expect(pending.reserveCeiling(sql, schema, 3)).resolves.toBeUndefined();
+});
+
 test('a page cannot newly show a file another page holds, and keeps one it already showed (KOB-406)', async () => {
   const { file } = await uploaded();
   const me = async (ctx: Parameters<Parameters<typeof edit>[1]>[0]) => (await ctx.db.get('members', ownerId))!;
@@ -245,19 +325,21 @@ test('a page cannot newly show a file another page holds, and keeps one it alrea
   expect(await write(otherDocId, showing(held, 'Edited around the file'))).toMatchObject({ markdown: expect.stringContaining('Edited around the file') });
 });
 
-test('a link with an escaped or nested file id names the file all the same (KOB-406)', async () => {
+test('only an app file URL claims an escaped storage id', async () => {
   const { file } = await uploaded();
   const id = file.storageId;
   // The browser reads `storageId=%6b...` as `storageId=k...`.
   const escaped = `%${id.charCodeAt(0).toString(16)}${id.slice(1)}`;
   const loose = await legacyUpload(ownerId, ws);
   await edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(loose)));
-  const write = (content: string) => edit(owner, async ctx => {
+  const write = (url: string) => edit(owner, async ctx => {
     const live = await liveDocument(ctx, otherDocId);
+    const content = JSON.stringify(blocksNode([{ type: 'image', props: { url } }]).toJSON());
     return commitPreparedDocument(ctx, await ctx.db.get('members', ownerId), { docId: otherDocId, content, baseVersion: live.version });
   });
-  await expect(write(showing(loose, `https://atlas.test/api/storage/x?storageId=${escaped}`))).rejects.toThrow(/attached to another page/);
-  await expect(write(showing(loose, `storageId=atlas://file/${id}`))).rejects.toThrow(/attached to another page/);
+  await expect(write(`https://atlas.test/api/storage/x?storageId=${escaped}`)).rejects.toThrow(/attached to another page/);
+  for (const url of [`storageId=atlas://file/${id}`, `https://example.com/api/storage/x?storageId=${id}`, `/other?storageId=${id}`])
+    await expect(write(url)).resolves.toMatchObject({ markdown: expect.stringContaining(url) });
   // A page that came to show it through an escaped link keeps it when it is taken off its own page.
   await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `![](https://atlas.test/api/storage/x?storageId=${escaped})` }));
   expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id })).toBeNull();
@@ -284,7 +366,13 @@ test('detach first records typing not yet in the page row (KOB-406)', async () =
 test('a file stays while typing on another page is not yet recorded (KOB-406)', async () => {
   const { file } = await uploaded();
   // The other page took the file in by typing while no page held it; its row has not settled yet.
-  await edit(owner, ctx => ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 }));
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, otherDocId, ownerId, showing(file.storageId), 'legacy content', 'restore');
+    await ctx.db.patch('docs', otherDocId, { markdown: '', blocks: [] });
+    for await (const revision of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', otherDocId)))
+      await ctx.db.delete('docRevisions', revision._id);
+    await ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 });
+  });
   expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
   expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
   expect((await download(file.url)).status).toBe(200);
@@ -512,4 +600,211 @@ test('a Files property of a row keeps its attachment until the cell is cleared',
   await mutate('databases:rowsUpdate', { databaseId, edits: [{ rowId, values: { files: [] } }] });
   expect(await detach()).toBeNull();
   expect((await download(file.url)).status).not.toBe(200);
+});
+
+test('attachments kept for revision reads leave room at the active attachment limit', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.insert('docRevisions', { docId, workspaceId: ws, revision: 1, markdown: `![](atlas://file/${file.storageId})`, createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+    for (let i = 0; i < 499; i++) {
+      const path = `active-${i}`;
+      const storageId = await recordUpload({ path, store: 'postgres', key: path, workspaceId: ws, owner: ownerId, contentType: 'application/pdf', size: 1, sha256: 'unused' }) as Id<'_storage'>;
+      await ctx.db.insert('docMedia', { docId, workspaceId: ws, storageId, createdBy: ownerId, name: 'active.pdf', size: 1, contentType: 'application/pdf' });
+    }
+  });
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  const attach = (storageId: Id<'_storage'>) => runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:attach' }, { docId, storageId, name: 'new.pdf' });
+  const fresh = await legacyUpload(ownerId, ws);
+  await expect(attach(fresh)).resolves.toMatchObject({ storageId: fresh });
+  await expect(attach(await legacyUpload(ownerId, ws))).rejects.toThrow('Document has too many attachments');
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('purging a page keeps a shared file within the original access scope', async () => {
+  const { file: shared } = await uploaded();
+  const { file: onlyHere } = await uploaded();
+  const { file: foreign } = await uploaded();
+  const image = (id: string) => `![](atlas://file/${id})`;
+  await edit(owner, async ctx => {
+    await ctx.db.patch('folders', folderId, { restrictedTo: [] });
+    await ctx.db.patch('docs', docId, { archived: true, markdown: [shared, onlyHere, foreign].map(f => image(f.storageId)).join('\n') });
+    await ctx.db.patch('docs', otherDocId, { markdown: image(shared.storageId) });
+    await ctx.db.patch('docs', foreignDocId, { markdown: image(foreign.storageId) });
+  });
+  expect(await query(viewer, 'filesAccess:read', { storageId: shared.storageId })).toBeNull();
+  expect((await download(shared.url)).status).toBe(200);
+  const result = await edit(owner, ctx => purge(ctx, { kind: 'doc', id: docId }));
+  expect(result.done).toBe(true);
+  expect(result.removed.files).toBe(2);
+  const kept = await query(owner, 'filesAccess:read', { storageId: shared.storageId });
+  expect(kept).toMatchObject({ storageId: shared.storageId });
+  expect((await download(kept.url)).status).toBe(200);
+  expect(await query(viewer, 'filesAccess:read', { storageId: shared.storageId })).toBeNull();
+  expect(await query(outsider, 'filesAccess:read', { storageId: foreign.storageId })).toBeNull();
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', shared.storageId)).unique();
+    expect(claim?.docId).toBe(otherDocId);
+    expect(await ctx.db.system.get('_storage', onlyHere.storageId)).toBeNull();
+    expect(await ctx.db.system.get('_storage', foreign.storageId)).toBeNull();
+  });
+});
+
+test('workspace purge advances past files independently claimed by another workspace', async () => {
+  const { file: shared } = await uploaded();
+  const { file: foreign } = await uploaded();
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', shared.storageId)).unique();
+    await ctx.db.patch('docMedia', claim!._id, { docId: foreignDocId, workspaceId: foreignWs, createdBy: outsiderId });
+    await ctx.db.patch('docs', foreignDocId, { markdown: [shared, foreign].map(f => `![](atlas://file/${f.storageId})`).join('\n') });
+  });
+  const kept = await query(outsider, 'filesAccess:read', { storageId: shared.storageId });
+  expect((await download(kept.url)).status).toBe(200);
+  const root = newRoot(owner);
+  const result = await runStorageMutation(root, ctx => purge(ctx, { kind: 'workspace', id: ws }, { budget: { left: 2 } }));
+  expect(result.done).toBe(false);
+  await Promise.all(root.background);
+  expect((await download(kept.url)).status).toBe(200);
+  expect(await query(outsider, 'filesAccess:read', { storageId: foreign.storageId })).toBeNull();
+  await edit(owner, async ctx => {
+    expect(await ctx.db.get('workspaces', ws)).toBeNull();
+    expect(await ctx.db.system.get('_storage', foreign.storageId)).toBeNull();
+    const meta = await ctx.db.system.get('_storage', shared.storageId);
+    expect(meta).toMatchObject({ workspaceId: foreignWs });
+    expect(meta).not.toHaveProperty('owner');
+  });
+});
+
+test('purging an active row keeps its shared page file across a continuation', async () => {
+  const mutate = (name: string, args: Record<string, unknown>) =>
+    runMutation(newRoot(owner), { component: '', udfPath: name }, args);
+  const databaseId = await mutate('databases:create', { workspaceId: ws, name: 'Database', projectId, folderId });
+  const { ids: [rowId] } = await mutate('databases:rowsAdd', { databaseId, rows: [{ title: 'Row' }] });
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.patch('databaseRows', rowId, { pageId: docId });
+    await ctx.db.patch('docs', docId, { databaseRowId: rowId });
+    await ctx.db.patch('docs', otherDocId, { markdown: `![](atlas://file/${file.storageId})` });
+    for (let revision = 1; revision <= 500; revision++)
+      await ctx.db.insert('docRevisions', { docId, workspaceId: ws, revision, markdown: '', createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+  });
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toMatchObject({ storageId: file.storageId });
+  const root = newRoot(owner);
+  const first = await runStorageMutation(root, async (ctx: MutationCtx) => {
+    const me = (await ctx.db.get('members', ownerId))!;
+    const progress = await deleteForeverFor(ctx, me, { kind: 'row', id: rowId }, 'Row');
+    // A folder can be deleted before the next batch of the row purge starts.
+    await removeFolder(ctx, me, folderId);
+    return progress;
+  });
+  expect(first).toEqual({ done: false });
+  await Promise.all(root.background);
+  await edit(owner, async ctx => { expect(await ctx.db.get('databaseRows', rowId)).toBeNull(); });
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toMatchObject({ storageId: file.storageId });
+});
+
+test.each([false, true])('folder deletion preserves a retained file audience (restricted = %s) until its project ends', async (restricted) => {
+  const { file } = await uploaded();
+  const canRead = () => query(viewer, 'filesAccess:read', { storageId: file.storageId });
+  await edit(owner, async ctx => {
+    if (restricted) await ctx.db.patch('folders', folderId, { restrictedTo: [] });
+    await ctx.db.patch('docs', otherDocId, { markdown: `![](atlas://file/${file.storageId})` });
+    await purge(ctx, { kind: 'doc', id: docId });
+  });
+  expect(!!await canRead()).toBe(!restricted);
+  await runMutation(newRoot(owner), { component: '', udfPath: 'folders:remove' }, { folderId });
+  expect(!!await canRead()).toBe(!restricted);
+  expect((await download(file.url)).status).toBe(200);
+  await edit(owner, async (ctx: MutationCtx) => {
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', file.storageId)).unique();
+    expect(claim?.retainedPlace).not.toHaveProperty('folderId');
+    await purge(ctx, { kind: 'project', id: projectId });
+    expect(await ctx.db.system.get('_storage', file.storageId)).toBeNull();
+    expect(await ctx.db.get('docMedia', claim!._id)).toBeNull();
+    expect(await ctx.db.get('docs', otherDocId)).not.toBeNull();
+  });
+});
+
+test('workspace purge never grants access to an ambiguous file as a claim disappears', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async ctx => {
+    await ctx.db.insert('docMedia', {
+      docId: foreignDocId, workspaceId: foreignWs, storageId: file.storageId,
+      createdBy: outsiderId, name: file.name, size: file.size, contentType: file.contentType,
+    });
+  });
+  const read = () => query(outsider, 'filesAccess:read', { storageId: file.storageId });
+  expect(await read()).toBeNull();
+  const root = newRoot(owner);
+  const first = await runStorageMutation(root, ctx => purge(ctx, { kind: 'workspace', id: ws }, { budget: { left: 2 } }));
+  expect(first.done).toBe(false);
+  await Promise.all(root.background);
+  expect(await read()).toBeNull();
+  await edit(outsider, async ctx => {
+    expect(await ctx.db.system.get('_storage', file.storageId)).toBeNull();
+    expect(await ctx.db.get('docs', foreignDocId)).not.toBeNull();
+  });
+});
+
+test('workspace purge preserves an archived board’s independent claim but only restoration gives access', async () => {
+  const { file } = await uploaded();
+  const boardId = await edit(owner, async (ctx: MutationCtx) => {
+    const board = await ctx.db.insert('boards', { workspaceId: foreignWs, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: outsiderId, updatedBy: outsiderId, updatedAt: Date.now(), archived: true });
+    const claim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', file.storageId)).unique();
+    await ctx.db.delete('docMedia', claim!._id);
+    await ctx.db.insert('boardMedia', { boardId: board, storageId: file.storageId, name: 'image.png' });
+    return board;
+  });
+  const read = () => query(outsider, 'filesAccess:read', { storageId: file.storageId });
+  expect(await read()).toBeNull();
+  await edit(owner, ctx => purge(ctx, { kind: 'workspace', id: ws }));
+  expect(await read()).toBeNull();
+  await edit(outsider, async ctx => {
+    expect(await ctx.db.system.get('_storage', file.storageId)).toMatchObject({ workspaceId: foreignWs });
+    await ctx.db.patch('boards', boardId, { archived: false });
+  });
+  const kept = await read();
+  expect((await download(kept.url)).status).toBe(200);
+});
+
+test.each(['detach', 'purge'])('%s ignores external and literal file-like references', async action => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const external = `https://example.com/api/storage/image?storageId=${id}`;
+  await edit(owner, async ctx => {
+    await ctx.db.patch('docs', otherDocId, { markdown: `![external](${external})\n\n\`atlas://file/${id}\`` });
+    await ctx.db.insert('docRevisions', {
+      docId: otherDocId, workspaceId: ws, revision: 1, createdBy: ownerId, createdAt: Date.now(), kind: 'edit',
+      blocks: [{ type: 'image', props: { url: external } }],
+    });
+  });
+  if (action === 'purge') await edit(owner, ctx => purge(ctx, { kind: 'doc', id: docId }));
+  else await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id });
+  expect(await query(owner, 'filesAccess:read', { storageId: id })).toBeNull();
+  expect((await download(file.url)).status).toBe(403);
+});
+
+test('purge keeps a real URL in pending blocks after URL whitespace normalisation', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const url = `https://atlas.test/api/storage/image?storageId=${id.slice(0, 2)}\t${id.slice(2)}`;
+  const content = JSON.stringify(blocksNode([{ type: 'image', props: { url } }]).toJSON());
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, otherDocId, ownerId, content, 'legacy content', 'restore');
+    await ctx.db.patch('docs', otherDocId, { markdown: '', blocks: [] });
+    for await (const revision of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', otherDocId)))
+      await ctx.db.delete('docRevisions', revision._id);
+    await ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 });
+    await purge(ctx, { kind: 'doc', id: docId });
+  });
+  expect(await query(owner, 'filesAccess:read', { storageId: id })).toMatchObject({ storageId: id });
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('a legacy Markdown reference link keeps a file after detachment', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  const escapedId = `&#${id.charCodeAt(0)};${id.slice(1)}`;
+  await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `[Open the file][download]\n\n[download]: atlas://file/${escapedId}` }));
+  await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id });
+  expect((await download(file.url)).status).toBe(200);
 });

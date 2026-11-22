@@ -134,6 +134,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let end = place(opts.end_cursor.as_deref())?;
     let range = Index::get(Table::McpGrants, "by_userId")?.eq("userId", viewer.user_id.as_str());
     let ix = range.index();
+    let end = r.resolve_index_end(&range, Order::Desc, end)?;
     let walk = r.walk(&range, Order::Desc, after.as_ref())?;
     let (rows, done, cursor) = match end {
         Some(end) => (
@@ -816,7 +817,7 @@ enum JoinAs {
 // TS: mcpOAuth.ts:203-212
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConsentArgs {
+pub(super) struct ConsentArgs {
     client_id: String,
     redirect_uri: String,
     resource: String,
@@ -836,6 +837,14 @@ struct ConsentArgs {
     agent_perms: Option<PermsArg>,
 }
 
+impl ConsentArgs {
+    pub(super) fn checked(value: Value) -> AppResult<Self> {
+        let a: Self = args(value)?;
+        id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+        Ok(a)
+    }
+}
+
 /// The person approves the request for one workspace, as themself or as an agent, and the client is given
 /// a code for it. TS: mcpOAuth.ts:203-257 consent
 pub(crate) fn consent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -849,8 +858,7 @@ fn consent_at(
     now: &dyn Fn() -> f64,
     mcp_resource: &dyn Fn() -> AppResult<String>,
 ) -> AppResult<Value> {
-    let a: ConsentArgs = args(a)?;
-    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    let a = ConsentArgs::checked(a)?;
     let user = require_user(ctx, w)?;
     let member = require_member(ctx, w, &a.workspace_id)?;
     if str_of(&member, "kind") != "human"

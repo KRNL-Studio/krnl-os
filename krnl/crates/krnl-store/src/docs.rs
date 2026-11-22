@@ -45,6 +45,12 @@ pub(crate) fn field(name: &str) -> String {
     format!("doc ->> '$.{name}'")
 }
 
+/// A JSON document with only the named fields. IDs and creation times are separate columns.
+pub(crate) fn projection(fields: &[&str]) -> String {
+    let keys = fields.iter().map(|key| format!("'{}'", key.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    format!("(select json_group_object(key, doc -> fullkey) from json_each(doc) where key in ({keys}))")
+}
+
 fn to_sql(v: &Value) -> Sql {
     match v {
         Value::Null => Sql::Null,
@@ -88,7 +94,7 @@ fn body_of(doc: &Doc) -> Doc {
 }
 
 /// Drops U+0000 from every string in a value, at any depth, as today's backend stores a row:
-/// Postgres cannot hold it (hub/server/engine/runtime.ts:100, storedJson). Keys are left as they
+/// Postgres cannot hold it (hub/server/engine/runtime.ts:98, storedJson). Keys are left as they
 /// are. Returns whether a string changed.
 pub fn strip_nul(v: &mut Value) -> bool {
     match v {
@@ -104,7 +110,7 @@ pub fn strip_nul(v: &mut Value) -> bool {
 
 /// Checks what Postgres JSONB can represent. Writes can clean string values, but object
 /// keys and values used in raw queries or read from a hosted export must be representable as is.
-// TS: hub/server/engine/runtime.ts:100 and hub/server/engine/sql.ts:172.
+// TS: hub/server/engine/runtime.ts:98 and hub/server/engine/sql.ts:174.
 pub fn refuse_nul(value: &Value, strings: bool) -> Result<()> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -145,6 +151,33 @@ fn query_eq(eq: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
             Ok(((*field).to_owned(), value.clone()))
         })
         .collect()
+}
+
+/// A whole float and an integer can represent the same JSON number. Compare with the exact integer,
+/// as rounding it to a float could also make two different large numbers compare equal.
+fn same_integer(float: &serde_json::Number, integer: &serde_json::Number) -> bool {
+    let Some(float) = float.as_f64() else { return false };
+    float.fract() == 0.0
+        && integer.as_i64().map(i128::from).or_else(|| integer.as_u64().map(i128::from)) == Some(float as i128)
+}
+
+fn same_json(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) if a.is_f64() != b.is_f64() => {
+            if a.is_f64() {
+                same_integer(a, b)
+            } else {
+                same_integer(b, a)
+            }
+        }
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| same_json(Some(v), b.get(k)))
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(Some(a), Some(b)))
+        }
+        _ => a == b,
+    }
 }
 
 /// Rows along an index, fetched a batch at a time, in creation order.
@@ -190,7 +223,7 @@ fn ordered_expression(table: Table, eq: &[(String, Value)]) -> bool {
     })
 }
 
-// TS: hub/server/engine/sql.ts:172 compares exact JSON kinds, including absent fields.
+// TS: hub/server/engine/sql.ts:174 compares exact JSON kinds, including absent fields.
 // Equality includes the JSON kind, whether a seek uses generated keys or an expression index.
 fn conditions(keyed: bool, eq: &[(String, Value)], sql: &mut String, params: &mut Vec<Sql>) {
     for (f, v) in eq {
@@ -294,6 +327,15 @@ impl Iterator for Scan<'_, '_> {
 impl<'c> Read<'c> {
     /// One row by id, if it is in `table`.
     pub fn get(&self, table: Table, id: &str) -> Result<Option<Doc>> {
+        let doc = self.get_untracked(table, id)?;
+        if let Some(doc) = &doc {
+            track::note_doc_read(self, table, doc)?;
+        }
+        Ok(doc)
+    }
+
+    /// A lookup for an access check. The caller adds an ID-free dependency when needed.
+    pub fn get_untracked(&self, table: Table, id: &str) -> Result<Option<Doc>> {
         if !krnl_core::id::is_id_of(id, table) {
             return Ok(None);
         }
@@ -303,9 +345,13 @@ impl<'c> Read<'c> {
             .query_row([id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)))
             .optional()?;
         let Some((created, body)) = row else { return Ok(None) };
-        let doc = row_to_doc(id.to_owned(), created, &body)?;
-        track::note_doc_read(self, table, &doc)?;
-        Ok(Some(doc))
+        Ok(Some(row_to_doc(id.to_owned(), created, &body)?))
+    }
+
+    // TS: hub/server/engine/runtime.ts:322 readDatabaseForAccess
+    pub fn database_for_access(&self, workspace_id: &str, id: &str) -> Result<Option<Doc>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace_id}"), "databaseAccess");
+        self.get_untracked(Table::Databases, id)
     }
 
     /// Rows by id within one parent, in creation order. The read is pinned to that parent,
@@ -388,8 +434,8 @@ pub struct Tracked<'r, 'c> {
 pub(crate) enum Rows<'r, 'c> {
     Scan(Scan<'r, 'c>),
     Index(IndexScan<'r, 'c>),
-    /// A search's rows, all found before the first is given (search.rs).
-    Search(std::vec::IntoIter<Doc>),
+    /// Ranked ids. Read a document only when the walk reaches it (search.rs).
+    Search(std::vec::IntoIter<crate::search::Hit>, String),
 }
 
 impl<'r, 'c> Tracked<'r, 'c> {
@@ -422,7 +468,7 @@ impl Iterator for Tracked<'_, '_> {
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
-            Rows::Search(s) => s.next().map(Ok),
+            Rows::Search(s, body) => s.next().map(|hit| self.read.search_row(self.table, hit, body)),
         };
         match next? {
             Ok(d) => {
@@ -506,7 +552,7 @@ impl<'c> Write<'c> {
     }
 
     /// Replaces the whole body, keeping explicit nulls and removing omitted fields.
-    // TS: hub/server/engine/runtime.ts:571 (replaceDocuments).
+    // TS: hub/server/engine/runtime.ts:607 (replaceDocuments).
     pub fn replace(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
         self.write_fields(table, id, fields, true)
     }
@@ -514,39 +560,45 @@ impl<'c> Write<'c> {
     fn write_fields(&self, table: Table, id: &str, fields: Doc, replace: bool) -> Result<Doc> {
         let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
         let mut after = before.clone();
-        if replace {
-            after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
-        }
+        let mut changed = Vec::new();
         for (k, v) in &fields {
             if k.starts_with('_') {
                 bail!("{k} cannot be changed");
             }
             own_field(table, k)?;
             check_key(k)?;
-            if v.is_null() && !replace {
-                after.remove(k);
+            let value = if v.is_null() && !replace {
+                None
             } else {
                 refuse_nul(v, false)?;
                 let mut v = v.clone();
                 strip_nul(&mut v);
+                Some(v)
+            };
+            if same_json(before.get(k), value.as_ref()) {
+                continue;
+            }
+            if let Some(v) = value {
                 after.insert(k.clone(), v);
+            } else {
+                after.remove(k);
+            }
+            changed.push(k);
+        }
+        if replace {
+            for k in before.keys().filter(|k| !k.starts_with('_') && !fields.contains_key(*k)) {
+                after.remove(k);
+                changed.push(k);
             }
         }
-        if after == before {
-            return Ok(after);
+        if changed.is_empty() {
+            return Ok(before);
         }
         self.conn
             .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
             .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        for k in fields.keys() {
-            if before.get(k) != after.get(k) {
-                self.log_change(table, id, k, before.get(k), after.get(k))?;
-            }
-        }
-        if replace {
-            for (key, value) in before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k)) {
-                self.log_change(table, id, key, Some(value), None)?;
-            }
+        for k in changed {
+            self.log_change(table, id, k, before.get(k), after.get(k))?;
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
         Ok(after)
@@ -576,7 +628,7 @@ impl<'c> Write<'c> {
                 }
             };
             for (k, v) in new {
-                if old.get(k) != Some(v) {
+                if !same_json(old.get(k), Some(v)) {
                     let hlc = self.tick();
                     self.log(&hlc, table, id, &key_field(field, k), Some(v))?;
                 }
@@ -684,6 +736,31 @@ mod tests {
         let store = Store::open(&path, &[3u8; 32]).unwrap();
         let found = store.read(|r| r.first(Table::Users, &[("email", json!("r@example.com"))])).unwrap().unwrap();
         assert_eq!(found["_id"], id.as_str());
+    }
+
+    #[test]
+    fn a_legacy_float_does_not_clock_a_field_or_cell_again() {
+        let store = Store::open(&temp_db("number-equality"), &[3u8; 32]).unwrap();
+        let id = store
+            .write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"old": [1.0, -0.0], "edit": 2}}))))
+            .unwrap();
+        let (_, start) = store.ops_since(0, 100).unwrap();
+        let patch = |values| store.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":values})))).unwrap();
+        let same = patch(json!({"old": [1, 0], "edit": 2.0}));
+        assert!(same["values"]["old"][0].is_f64());
+        assert!(store.ops_since(start, 100).unwrap().0.is_empty());
+
+        patch(json!({"old": [1, 0], "edit": "2"}));
+        let (ops, next) = store.ops_since(start, 100).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].field, "values.edit");
+        assert_eq!(ops[0].value, Some(json!("2")));
+
+        patch(json!({"old": [0, 1], "edit": "2"}));
+        let (ops, _) = store.ops_since(next, 100).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].field, "values.old");
+        assert!(!same_json(Some(&json!(9_007_199_254_740_993u64)), Some(&json!(9_007_199_254_740_992.0))));
     }
 
     /// A row whose stored fields SQLite reads (JSON5, with a trailing comma) but the store cannot
@@ -927,7 +1004,7 @@ mod tests {
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
-    // TS: hub/server/engine/sql.ts:172 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
+    // TS: hub/server/engine/sql.ts:174 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
     #[test]
     fn scans_first_and_count_use_typed_equality_across_batches_and_cursors() {
         let store = Store::open(&temp_db("docs-scan-typed"), &[9u8; 32]).unwrap();
@@ -1050,7 +1127,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Today's backend drops U+0000 from every string as it stores a row (runtime.ts:100,
+    /// Today's backend drops U+0000 from every string as it stores a row (runtime.ts:98,
     /// storedJson): at the top, nested and inside lists, whatever wrote it. Keys containing NUL are refused.
     // TS: hub/server/engine/nulCharacter.test.ts:10
     #[test]
@@ -1083,6 +1160,23 @@ mod tests {
         let moved = new_id(Table::Messages);
         store.write(|w| w.insert_moved(Table::Messages, &moved, 5.0, obj(with.clone()))).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&stored(&store, Table::Messages, &moved)).unwrap(), without);
+    }
+
+    #[test]
+    fn replace_keeps_explicit_null_and_skips_equivalent_cleaned_numbers() {
+        let store = Store::open(&temp_db("replace-cleaned"), &[5u8; 32]).unwrap();
+        let table = Table::DatabaseRows;
+        let id = store.write(|w| w.insert(table, obj(json!({"values":{"cell":[1, "ab"]},"title":"old"})))).unwrap();
+        let before = store.ops_since(0, 100).unwrap();
+        let fields = obj(json!({"values":{"cell":[1.0, "a\u{0}b"]},"archivedAt":null}));
+        store.write(|w| w.replace(table, &id, fields.clone())).unwrap();
+        let after = store.ops_since(0, 100).unwrap();
+        let changes: Vec<_> = after.0[before.0.len()..].iter().map(|op| (op.field.as_str(), &op.value)).collect();
+        assert_eq!(changes, [("archivedAt", &Some(Value::Null)), ("title", &None)]);
+        let stored = stored(&store, table, &id);
+        assert_eq!(stored, r#"{"archivedAt":null,"values":{"cell":[1,"ab"]}}"#);
+        store.write(|w| w.replace(table, &id, fields)).unwrap();
+        assert_eq!(store.ops_since(0, 100).unwrap(), after);
     }
 
     /// A row with no U+0000 is stored byte for byte as before, and nothing in it is rewritten.
@@ -1137,7 +1231,7 @@ mod tests {
         assert_eq!(store.write(|w| w.apply(&[again])).unwrap(), 0);
     }
 
-    // TS: hub/server/engine/sql.ts:172 compare casts raw query values to JSONB.
+    // TS: hub/server/engine/sql.ts:174 compare casts raw query values to JSONB.
     #[test]
     fn scans_first_and_count_refuse_raw_nul_query_values() {
         let store = Store::open(&temp_db("scan-nul-query"), &[27u8; 32]).unwrap();

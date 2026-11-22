@@ -18,8 +18,8 @@ use super::run_policy::{
 };
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    ask_page, assert_can, current_members, device_for, directory_of, foreign_run, heard_at, held_runs, key_agents,
-    require_member, seen_member, unique, Feature, Level, STALE_RUN_MS,
+    ask_page, assert_can, current_members, device_for, device_release_runs, directory_of, foreign_run, heard_at,
+    key_agents, require_member, seen_member, unique, Feature, Level, RUNS_READ, STALE_RUN_MS,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -116,20 +116,14 @@ pub fn availability(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
-/// Someone else's runs held on the device, and any whose runner has gone quiet: why the device is
-/// narrowed. TS: hub/convex/runLimits.ts:60
-fn held_on(ctx: &Ctx, r: &Read, key: &Doc) -> AppResult<Value> {
-    let Some(rows) = held_runs(ctx, r, str_of(key, "_id"))? else {
-        return Ok(json!({ "unreadable": true, "runs": [] }));
-    };
+/// The runs the owner can release, including their own. TS: hub/convex/runLimits.ts:60
+fn held_on(r: &Read, key: &Doc) -> AppResult<Value> {
+    let rows = device_release_runs(r, str_of(key, "_id"), RUNS_READ)?;
     let now = now_ms();
     let mut runs = Vec::new();
     for run in rows.iter() {
         let quiet = heard_at(run) < now - STALE_RUN_MS;
         let foreign = foreign_run(run, key);
-        if !foreign && !quiet {
-            continue;
-        }
         let agent = r.get(Table::Members, str_of(run, "agentId"))?;
         let by_id = run.get("starterId").filter(|v| !v.is_null()).or_else(|| run.get("requestedBy"));
         let by = match by_id.and_then(Value::as_str) {
@@ -148,7 +142,7 @@ fn held_on(ctx: &Ctx, r: &Read, key: &Doc) -> AppResult<Value> {
         }
         runs.push(held);
     }
-    Ok(json!({ "unreadable": false, "runs": runs }))
+    Ok(json!({ "unreadable": rows.len() == RUNS_READ, "runs": runs }))
 }
 
 /// A device's settings as its owner edits them: every allowed person with a level, those allowed
@@ -179,7 +173,7 @@ fn agents_on(r: &Read, key: &Doc, workspace_id: &str) -> AppResult<Value> {
 }
 
 /// The workspace's devices, with each one's policy as it applies to the caller and, for the owner,
-/// to everyone they allowed. TS: hub/convex/runLimits.ts:86
+/// to everyone they allowed. TS: hub/convex/runLimits.ts:84
 pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
@@ -190,10 +184,13 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let Some(d) = &sees else { return Ok(true) };
         any_row(key_agents(r, str_of(key, "_id"), &workspace_id)?, |agent| d.sees(ctx, r, agent))
     };
-    // Revoked keys, and keys whose owner has gone, are passed over without using up the 200.
+    // Only the owner sees a disconnected key, and only while a run still holds it.
     let owners: RefCell<HashMap<String, Doc>> = RefCell::default();
+    let disconnected: RefCell<HashMap<String, Value>> = RefCell::default();
     let range = index(Table::ApiKeys, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
-    let live = r.walk(&range, Order::Asc, None)?.filter(|k| k.get("revoked") == Some(&Value::Bool(false)));
+    let live = r
+        .walk(&range, Order::Asc, None)?
+        .filter(|k| k.get("revoked") == Some(&Value::Bool(false)) || k.get("createdBy") == me.get("_id"));
     let keep = |key: &Doc| -> AppResult<bool> {
         let Some(owner) = r.get(Table::Members, str_of(key, "createdBy"))? else { return Ok(false) };
         if truthy(owner.get("removed"))
@@ -202,7 +199,16 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         {
             return Ok(false);
         }
-        if !hosts_seen(key)? {
+        if truthy(key.get("revoked")) {
+            if owner.get("_id") != me.get("_id") {
+                return Ok(false);
+            }
+            let held = held_on(r, key)?;
+            if held["runs"].as_array().is_none_or(Vec::is_empty) {
+                return Ok(false);
+            }
+            disconnected.borrow_mut().insert(str_of(key, "_id").to_owned(), held);
+        } else if !hosts_seen(key)? {
             return Ok(false);
         }
         owners.borrow_mut().insert(str_of(key, "_id").to_owned(), owner);
@@ -210,11 +216,24 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     };
     let (keys, _) = ask_page(live, &viewer, keep, 200)?;
     let owners = owners.into_inner();
+    let mut disconnected = disconnected.into_inner();
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let k = key.get();
         let owner = owners.get(str_of(k, "_id")).expect("every key kept has its owner");
         let own = str_of(owner, "_id") == str_of(me, "_id");
+        if let Some(held) = disconnected.remove(str_of(k, "_id")) {
+            let mut access = device_access(r, k, owner, me)?.to_value();
+            access["allowed"] = json!(false);
+            access["reason"] = json!("This device was disconnected.");
+            out.push(key.map(|k| {
+                json!({
+                    "keyId": k["_id"], "label": k["label"], "ownerId": owner["_id"], "ownerName": owner["name"],
+                    "access": access, "usage": [], "revoked": true, "held": held,
+                })
+            }));
+            continue;
+        }
         let mut usage = Vec::new();
         if own {
             let mut ids = vec![str_of(owner, "_id")];
@@ -234,7 +253,7 @@ pub fn devices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         // Never expose the key, its hash, or other people's quotas to a non-owner.
         let settings = own.then(|| owner_settings(k));
         let access = device_access(r, k, owner, me)?.to_value();
-        let held = if own { Some(held_on(ctx, r, k)?) } else { None };
+        let held = if own { Some(held_on(r, k)?) } else { None };
         let agent_runs = if own { Some(agent_runs_on(r, k)?.to_value()) } else { None };
         let agents = if own { Some(agents_on(r, k, &workspace_id)?) } else { None };
         let (owner_id, owner_name) = (owner["_id"].clone(), owner["name"].clone());

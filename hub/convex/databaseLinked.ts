@@ -10,6 +10,7 @@ import { cleanConfig, validateConfig } from './lib/databaseValues';
 import { blocksToMarkdown, type Block } from './lib/blocknote';
 import { withCurrentNames } from './lib/docMentions';
 import { requestForView } from '../shared/databaseViewRequest';
+import { projectDatabase, visibleRelationQuery } from './lib/databaseRelations';
 import type { ViewConfig } from '../shared/databases';
 
 export const picker = query({
@@ -26,8 +27,8 @@ export const picker = query({
     );
     const results = [];
     for (const database of databases) {
-      const views = await viewsOf(ctx, database._id);
-      results.push({ database, views: views.filter((view) => visibleView(view, me)) });
+      const { database: shown, hidden } = await projectDatabase(ctx, me, database);
+      results.push({ database: shown, views: (await viewsOf(ctx, database._id)).filter((view) => visibleView(view, me)).map((view) => ({ ...view, config: visibleRelationQuery(view.config, hidden) })) });
     }
     return results;
   },
@@ -48,9 +49,12 @@ export const open = query({
     const view = await ctx.db.get('databaseViews', a.viewId);
     if (!view || view.databaseId !== database._id) return { status: 'missing_view' };
     if (!visibleView(view, me)) return { status: 'no_access' };
+    const { database: shown, hidden } = await projectDatabase(ctx, me, database);
+    // A requested computed filter or sort still goes through its existing refusal.
+    const hiddenRelations = new Set(database.properties.filter((p) => p.type === 'relation' && hidden.has(p.id)).map((p) => p.id));
     let config: ViewConfig;
     try {
-      config = cleanConfig(database.properties, a.config as ViewConfig);
+      config = visibleRelationQuery(cleanConfig(database.properties, a.config as ViewConfig), hiddenRelations);
       validateConfig(database.properties, config);
     } catch {
       return { status: 'invalid_config' };
@@ -64,7 +68,7 @@ export const open = query({
     const perms = await access(ctx, me).at(database);
     return {
       status: 'ready',
-      database,
+      database: shown,
       memberId: me._id,
       views: [{ ...view, config }],
       request,

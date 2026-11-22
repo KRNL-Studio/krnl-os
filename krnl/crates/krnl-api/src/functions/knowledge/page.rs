@@ -235,6 +235,7 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
                 let mut item = doc.clone();
                 item.remove("markdown");
                 item.remove("blocks");
+                super::project_doc_successor(r, &ac, me, &mut item)?;
                 item.insert("docType".into(), json!(doc.get("docType").and_then(Value::as_str).unwrap_or("note")));
                 item.insert("status".into(), json!(doc.get("status").and_then(Value::as_str).unwrap_or("draft")));
                 item.insert("shownStatus".into(), shown_status(doc, now));

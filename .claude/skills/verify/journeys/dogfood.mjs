@@ -99,7 +99,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
     return body.result;
   };
-  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-dogfood' });
+  // What today's runner sends: a poll without `authorize` is told to update and is offered nothing.
+  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, levels: true, authorize: true, platform: 'linux', kit: 'verify-dogfood' });
   try {
     await poll();
     await page.goto(url(state.routes.agents));
@@ -131,10 +132,13 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.equal(run.run.projectId, projectId, 'the run lost its project context');
     assert.equal(runs.filter((row) => row.run.prompt.includes(prompt)).length, 1);
     assert.ok((await poll()).runs.some((item) => item.id === run.run._id), 'runner cannot see the queued run');
-    const claim = await agent('run_claim', { id: run.run._id, device, runner: 'synthetic-dogfood', hold: true, nonce: `dogfood-${stamp}` });
+    const nonce = `dogfood-${stamp}`;
+    const claim = await agent('run_claim', { id: run.run._id, device, runner: 'synthetic-dogfood', hold: true, levels: true, nonce, authorize: true });
     assert.equal(claim.won, true);
-    assert.equal((await agent('run_claim', { id: run.run._id, device, runner: 'second-synthetic-runner' })).won, false, 'a second runner claimed the same run');
-    await agent('run_update', { id: run.run._id, status: 'done', exit: 0, tail: 'Synthetic dogfood completed without launching a process.', ...(claim.release ? { release: claim.release } : {}) });
+    assert.equal((await agent('run_claim', { id: run.run._id, device, runner: 'second-synthetic-runner', hold: true, levels: true, nonce: `${nonce}-second`, authorize: true })).won, false, 'a second runner claimed the same run');
+    // The runner asks leave to start before it launches anything, and reports under the claim's nonce.
+    assert.equal((await agent('run_update', { id: run.run._id, nonce, launch: true })).launched, true, 'the claimed run was not let start');
+    await agent('run_update', { id: run.run._id, nonce, status: 'done', exit: 0, tail: 'Synthetic dogfood completed without launching a process.', ...(claim.release ? { release: claim.release } : {}) });
     const completed = (await rpc('query', 'runs:list', { workspaceId })).find((row) => row.run._id === run.run._id);
     assert.equal(completed.run.status, 'done');
     assert.equal(completed.run.exit, 0);

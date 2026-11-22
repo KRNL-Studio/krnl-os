@@ -1,11 +1,10 @@
 //! hub/convex/search.ts: `search:all`, the command menu's search on the device. Everything matching that the member
-//! can see: issues, docs, database rows, folders and chat, each checked where it is filed, so nothing in a folder that
+//! can see: issues, docs, database rows, boards, folders and chat, each checked where it is filed, so nothing in a folder that
 //! shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
 //! today's backend ranks them.
 //!
-//! Board names are still missing from command-menu search (KOB-500, TS: search.ts:79), and kept database rows
-//! appear after move-in puts them in the searched table. Template pages are placed by their database through
-//! `Access::list_place` (TS: lib/access.ts:580-585).
+//! Kept database rows appear after move-in puts them in the searched table. Template pages are placed by their database through
+//! `Access::list_place` (TS: hub/convex/lib/access.ts:581-586,606-612).
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.
@@ -15,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, SearchIndex, SearchQuery};
+use krnl_store::{Doc, Index, Order, Read, SearchIndex, SearchQuery};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -116,7 +115,10 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
     // Each kind walks its matches and keeps the first few the member can see, so hits they cannot see do not crowd
     // them out, within the search index's 1024 candidates (as in TS).
-    let issues = r.search(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?)?;
+    let issues = r.search_projected(
+        &matching(Table::Issues, "search_title", "title", text, &workspace_id)?,
+        &["workspaceId", "projectId", "folderId", "title", "number"],
+    )?;
     let (issues, _) = ask_page(issues, &viewer, |i| Ok(at(i)?.issues >= Level::View), 10)?;
     for i in issues {
         let (name, key) = projects.get(r, str_of(i.get(), "projectId"))?;
@@ -141,13 +143,25 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
         Ok(ac.at(&ac.list_place(d, None)?)?.docs >= Level::View)
     };
-    let titled = r.search(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?)?;
+    let doc_fields = [
+        "workspaceId",
+        "projectId",
+        "folderId",
+        "parentId",
+        "databaseRowId",
+        "databaseTemplateId",
+        "archived",
+        "title",
+    ];
+    let titled =
+        r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
     let (by_title, _) =
         ask_page(titled, &viewer, |d| Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?), 5)?;
     for d in &by_title {
         seen.borrow_mut().insert(str_of(d.get(), "_id").to_owned());
     }
-    let written = r.search(&matching(Table::Docs, "search_markdown", "markdown", text, &workspace_id)?)?;
+    let written =
+        r.search_projected(&matching(Table::Docs, "search_markdown", "markdown", text, &workspace_id)?, &doc_fields)?;
     let (by_text, _) = ask_page(written, &viewer, doc_visible, 10)?;
     for d in by_title.into_iter().chain(by_text) {
         let row = d.get();
@@ -181,6 +195,33 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let rows = page.map(|_| row_hits);
     let before = Visible::from_rows(std::mem::take(&mut out)).flatten();
 
+    // TS: hub/convex/search.ts:77. Only active boards count towards the scan budget.
+    let range = Index::get(Table::Boards, "by_workspaceId_and_archived")?
+        .eq("workspaceId", workspace_id.as_str())
+        .eq("archived", false);
+    let mut active = 0;
+    let boards =
+        r.walk_projected(&range, Order::Asc, &["workspaceId", "projectId", "folderId", "name"])?.take_while(|_| {
+            active += 1;
+            active <= 2000
+        });
+    let (boards, _) = ask_page(
+        boards,
+        &viewer,
+        |b| Ok(str_of(b, "name").to_lowercase().contains(&lower) && at(b)?.boards >= Level::View),
+        5,
+    )?;
+    for b in boards {
+        let row = b.get();
+        let project_id = opt(row, "projectId");
+        let sub = match project_id {
+            Some(p) => projects.name(r, p)?,
+            None => "Board".to_owned(),
+        };
+        let shown = hit("board", str_of(row, "_id"), str_of(row, "name"), &sub, &[("projectId", project_id)]);
+        out.push(b.map(|_| shown));
+    }
+
     let folders = ac.folders()?;
     let mut shown = 0;
     for f in folders.iter() {
@@ -203,7 +244,10 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
 
     let channels: RefCell<HashMap<String, Doc>> = RefCell::default();
-    let said = r.search(&matching(Table::Messages, "search_body", "body", text, &workspace_id)?)?;
+    let said = r.search_projected(
+        &matching(Table::Messages, "search_body", "body", text, &workspace_id)?,
+        &["workspaceId", "channelId"],
+    )?;
     let (messages, _) = ask_page(
         said,
         &viewer,
@@ -220,10 +264,12 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     )?;
     let channels = channels.into_inner();
     for m in messages {
-        let row = m.get();
-        let id = str_of(row, "_id");
+        let id = str_of(m.get(), "_id");
+        let row = r
+            .get(Table::Messages, id)?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Search result disappeared")))?;
         let channel = &channels[id];
-        let author = r.get(Table::Members, str_of(row, "authorId"))?;
+        let author = r.get(Table::Members, str_of(&row, "authorId"))?;
         let mut names = HashMap::new();
         for x in row.get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             if let Some(member) = r.get(Table::Members, x)? {
@@ -235,7 +281,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             None => format!("#{}", str_of(channel, "name")),
         };
         let who = author.as_ref().and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("someone");
-        let title = one_line(&plain(str_of(row, "body"), &names));
+        let title = one_line(&plain(str_of(&row, "body"), &names));
         let shown = hit(
             "message",
             id,
@@ -244,7 +290,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             &[
                 ("projectId", opt(channel, "projectId")),
                 ("channelId", Some(str_of(channel, "_id"))),
-                ("threadId", Some(opt(row, "parentId").unwrap_or(id))),
+                ("threadId", Some(opt(&row, "parentId").unwrap_or(id))),
             ],
         );
         out.push(m.map(|_| shown));
@@ -253,7 +299,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(before.zip(rows).zip(after).map(|((mut all, rows), after)| {
         all.extend(rows);
         all.extend(after);
-        // TS: hub/convex/search.ts:125
+        // TS: hub/convex/search.ts:128-129
         all.sort_by_key(|hit| js_trim(hit["title"].as_str().unwrap_or_default()).to_lowercase() != lower);
         Value::from(all)
     }))

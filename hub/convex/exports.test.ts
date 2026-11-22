@@ -13,7 +13,7 @@ import { describe, expect, test } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { cascade } from './lib/purge';
-import { PAGE_BYTES, PAGE_ROWS } from './lib/exportWalk';
+import { decodeCursor, encodeCursor, PAGE_BYTES, PAGE_ROWS, posOf, walk, type Db, type Hop, type Row } from './lib/exportWalk';
 import { HISTORY_EXPORT } from './history';
 import { recordUpload } from '../server/engine/runtime';
 import { setup, signIn } from '../tests/setup';
@@ -23,6 +23,39 @@ import { NOT_A_SECRET, SECRET_NAME } from '../tests/exportSecrets';
 const A = 'ZX9EXPORTA';
 const B = 'ZX9EXPORTB';
 const C = 'ZX9EXPORTC';
+
+test('an export cursor at a null sort key does not revisit rows with an absent key', async () => {
+  const hop: Hop = { table: 'projects', index: 'by_workspaceId_and_order', eq: [], extra: 'order' };
+  const absent = { _id: 'missing', _creationTime: 3 };
+  const explicitNull = { _id: 'null', _creationTime: 1, order: null };
+  const following = { _id: 'next', _creationTime: 2, order: null };
+  const db: Db = {
+    get: async (_table, id) => id === explicitNull._id ? explicitNull : null,
+    query: () => ({
+      withIndex: (_, addBounds) => {
+        let lower: unknown;
+        addBounds({ gte: (_field: string, value: unknown) => { lower = value; } });
+        return {
+          async *[Symbol.asyncIterator]() {
+            if (lower === undefined) yield absent;
+            yield explicitNull;
+            yield following;
+          },
+        };
+      },
+    }),
+  };
+  const encoded = encodeCursor('test', [posOf(hop, explicitNull)]);
+  expect(JSON.parse(encoded).v).toBe(2);
+  const legacy = JSON.stringify({ v: 1, scope: 'test', pos: [[null, explicitNull._creationTime, explicitNull._id]] });
+  const root: Row = { _id: 'workspace', _creationTime: 0 };
+  for (const serialized of [encoded, legacy]) {
+    const cursor = decodeCursor(serialized, 'test');
+    const ids = [];
+    for await (const step of walk(db, [hop], root, cursor, () => Promise.resolve(true))) ids.push(step.row._id);
+    expect(ids).toEqual(['next']);
+  }
+});
 
 type Page = {
   rows: Record<string, any>[];
@@ -973,6 +1006,21 @@ async function lightWorld(n: number) {
 }
 
 describe('paging', () => {
+  test('a workspace export emits replies with a missing root as standalone messages (KOB-405)', async () => {
+    const w = await lightWorld(2);
+    const [gone, kept] = w.made;
+    const reply = await w.alice.mutation(api.messages.send, {
+      channelId: w.channelId, body: 'After the purge', parentId: gone,
+    });
+    const linked = await w.alice.mutation(api.messages.send, {
+      channelId: w.channelId, body: 'Root still here', parentId: kept,
+    });
+    await w.t.run((ctx) => ctx.db.delete('messages', gone));
+    const page = await w.alice.query(api.exports.page, { workspaceId: w.W, table: 'messages', cursor: null });
+    expect(page.rows.find((row) => row._id === reply)).not.toHaveProperty('parentId');
+    expect(page.rows.find((row) => row._id === linked)).toMatchObject({ parentId: kept });
+  });
+
   test('a cursor resumes where a page stopped, whatever happens to the rows around it', async () => {
     const w = await lightWorld(2 * PAGE_ROWS + 50);
     const ask = (cursor: string | null) =>

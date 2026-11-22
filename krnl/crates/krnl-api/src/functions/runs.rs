@@ -27,8 +27,9 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, active_deletion, assert_can, device_for, foreign_run, held_run, in_workspace, lets, live_project, perms_at,
-    require_member, sealed_run, seen_member, starter_for, unique, widens, workspace_key_of, Feature, Level, Place,
+    access, active_deletion, assert_can, device_for, device_release_runs, foreign_run, held_run, in_workspace, lets,
+    live_project, perms_at, require_member, run_lineage, sealed_run, seen_member, starter_for, unique,
+    workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -45,7 +46,10 @@ pub const FUNCTIONS: Functions = &[
 
 /// `checkQueued`, which the scheduler runs. `queue` is internal too, and only `start` runs it, as its
 /// caller, so it is a function here rather than a job.
-pub const JOBS: Jobs = &[("runs:checkQueued", Job::Mutation(check_queued))];
+pub const JOBS: Jobs = &[
+    ("runs:checkQueued", Job::Mutation(check_queued)),
+    ("runs:repairLegacyQueue", Job::Mutation(repair_legacy_queue)),
+];
 
 pub(crate) const TAIL_MAX: usize = 4000;
 
@@ -77,8 +81,6 @@ fn device_full(label: &str, limit: f64) -> String {
         js_number_text(limit)
     )
 }
-
-const WIDER: &str = "That issue is in a folder more people can see than this run’s. Ask a person to hand it on.";
 
 /* ------------------------------------------------------------------ reading rows */
 
@@ -148,6 +150,7 @@ fn issue_key(project: &Doc, issue: &Doc) -> String {
 struct Chain {
     depth: f64,
     thread_id: Option<String>,
+    thread_quota_id: Option<String>,
     parent_run_id: Option<String>,
     chain_root_id: Option<String>,
     requester_key_id: Option<String>,
@@ -182,6 +185,7 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
         let chain = Chain {
             depth: 0.0,
             thread_id: a.thread_id.clone(),
+            thread_quota_id: None,
             parent_run_id: None,
             chain_root_id: None,
             requester_key_id: None,
@@ -190,9 +194,11 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
     }
     let parent = sealed_run(ctx, by);
     let depth = parent.as_ref().and_then(|p| given(p, "depth")).and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
-    // A hand-off made with summon from a run stays in its parent's thread, so the backstop still counts it.
-    let thread_id =
-        a.thread_id.clone().or_else(|| parent.as_ref().and_then(|p| given(p, "threadId")).and_then(as_string));
+    let parent_thread = parent.as_ref().and_then(|p| text(p, "threadId"));
+    let thread_id = a.thread_id.clone().or_else(|| parent_thread.map(str::to_owned));
+    // A hand-off can report in another conversation, while the parent's thread keeps the charge.
+    let quota = parent.as_ref().and_then(|p| text(p, "threadQuotaId")).or(parent_thread).or(thread_id.as_deref());
+    let thread_quota_id = quota.filter(|thread| Some(*thread) != thread_id.as_deref()).map(str::to_owned);
     if depth > MAX_HANDOFFS {
         return Ok(Err(Refused::new("forbidden", HANDED_OFF)));
     }
@@ -205,16 +211,23 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
         }
     }
     let since = now_ms() - DAY;
-    let started = match (thread_id.as_deref().filter(|t| !t.is_empty()), a.issue_id.as_deref()) {
-        (Some(thread), _) => Some(index(Table::Runs, "by_threadId")?.eq("threadId", thread)),
-        (None, Some(issue)) => Some(index(Table::Runs, "by_issueId")?.eq("issueId", issue)),
-        (None, None) => None,
+    let recent_count = |range: IndexRange, limit, keep: &dyn Fn(&Doc) -> bool| -> AppResult<usize> {
+        let recent = r
+            .walk(&range, Order::Desc, None)?
+            .take_while(|run| created(run) > since)
+            .filter(|run| handed_on(run) && keep(run));
+        Ok(rows_of(recent, limit).len())
     };
-    if let Some(range) = started {
-        // `.gt('_creationTime', since)`: walked newest first, to the first run older than that. Only the
-        // count is used, which is the same either way.
-        let recent = r.walk(&range, Order::Desc, None)?.take_while(|run| created(run) > since).filter(handed_on);
-        if rows_of(recent, THREAD_RUNS_MAX).len() >= THREAD_RUNS_MAX {
+    if let Some(quota) = quota {
+        let forwarded = index(Table::Runs, "by_threadQuotaId")?.eq("threadQuotaId", quota);
+        let remaining = THREAD_RUNS_MAX - recent_count(forwarded, THREAD_RUNS_MAX, &|_| true)?;
+        let here = index(Table::Runs, "by_threadId")?.eq("threadId", quota);
+        if remaining == 0 || recent_count(here, remaining, &|run| !run.contains_key("threadQuotaId"))? >= remaining {
+            return Ok(Err(Refused::new("rate_limited", THREAD_FULL)));
+        }
+    } else if let Some(issue) = a.issue_id.as_deref() {
+        let about = index(Table::Runs, "by_issueId")?.eq("issueId", issue);
+        if recent_count(about, THREAD_RUNS_MAX, &|_| true)? >= THREAD_RUNS_MAX {
             return Ok(Err(Refused::new("rate_limited", THREAD_FULL)));
         }
     }
@@ -229,6 +242,7 @@ fn chain_for(ctx: &Ctx, r: &Read, by: &Doc, a: &SummonArgs) -> AppResult<Result<
     Ok(Ok(Chain {
         depth,
         thread_id,
+        thread_quota_id,
         parent_run_id: parent.as_ref().map(|p| id(p).to_owned()),
         chain_root_id,
         requester_key_id: device.map(|d| id(&d.key).to_owned()),
@@ -355,7 +369,13 @@ pub(crate) struct SummonArgs {
 
 /// Queue a run for an agent. A runner on its device picks it up. Returns the run's id, or why no run
 /// was queued. TS: hub/convex/runs.ts:135
-pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResult<Result<String, Refused>> {
+pub(crate) fn summon(
+    ctx: &Ctx,
+    w: &Write,
+    by: &Doc,
+    a: &SummonArgs,
+    join: Option<(&Doc, &str)>,
+) -> AppResult<Result<String, Refused>> {
     let agent = w.get(Table::Members, &a.agent_id)?.filter(|g| {
         str_of(g, "kind") == "agent" && !truthy(g.get("removed")) && g.get("workspaceId") == by.get("workspaceId")
     });
@@ -372,6 +392,14 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     }
     let ac = access(ctx, w, by);
     let ours = |d: &Doc| d.get("workspaceId") == by.get("workspaceId");
+    // TS: hub/convex/runs.ts:140-142
+    let parent = if str_of(by, "kind") == "agent" { sealed_run(ctx, by) } else { None };
+    let inherited = parent
+        .as_ref()
+        .and_then(|p| text(p, "issueId"))
+        .filter(|_| a.issue_id.as_deref().is_none_or(str::is_empty))
+        .map(|issue_id| SummonArgs { issue_id: Some(issue_id.to_owned()), ..a.clone() });
+    let a = inherited.as_ref().unwrap_or(a);
     let issue = get(w, Table::Issues, a.issue_id.as_deref())?;
     if a.issue_id.is_some() {
         let found = match &issue {
@@ -382,10 +410,6 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
             return Err(fail("not_found", "No such issue"));
         }
     }
-    // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
-    // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
-    // channel, and it may not be about an issue more people can see. A mention is already in a channel.
-    let parent = if str_of(by, "kind") == "agent" && a.channel_id.is_none() { sealed_run(ctx, by) } else { None };
     let channel_id =
         a.channel_id.clone().or_else(|| parent.as_ref().and_then(|p| given(p, "channelId")).and_then(as_string));
     // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what
@@ -431,22 +455,22 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
     {
         return Err(fail("forbidden", format!("{agent_name} is not in the folder this is in")));
     }
-    if let Some(about_id) = parent.as_ref().and_then(|p| text(p, "issueId")) {
-        let about = w.get(Table::Issues, about_id)?;
-        let about_folder = folder_of(&about);
-        if about.is_none() || !lets(ctx, w, &folders, about_folder.as_deref(), &agent)? {
-            return Err(fail("forbidden", format!("{agent_name} is not in the folder this run is in")));
+    // TS: hub/convex/runs.ts:158
+    if let Some(parent) = &parent {
+        let Some(chain) = run_lineage(w, parent)? else { return Err(fail("not_found", "No such run")) };
+        for from in &chain {
+            let issue_id = text(from, "issueId");
+            let channel_id = text(from, "channelId");
+            let about = get(w, Table::Issues, issue_id)?;
+            let place = get(w, Table::Channels, channel_id)?;
+            if (issue_id.is_some() && about.is_none())
+                || (channel_id.is_some() && place.is_none())
+                || !lets(ctx, w, &folders, folder_of(&about).as_deref(), &agent)?
+                || !lets(ctx, w, &folders, folder_of(&place).as_deref(), &agent)?
+            {
+                return Err(fail("forbidden", format!("{agent_name} is not in the folder this run is in")));
+            }
         }
-        if issue.is_some() && widens(&folders, about_folder.as_deref(), issue_folder.as_deref()) {
-            return Err(fail("forbidden", WIDER));
-        }
-    }
-    if parent.is_some()
-        && asked.is_some()
-        && issue.is_some()
-        && widens(&folders, asked_folder.as_deref(), issue_folder.as_deref())
-    {
-        return Err(fail("forbidden", WIDER));
     }
     let project_id =
         a.project_id.clone().or_else(|| issue.as_ref().and_then(|i| given(i, "projectId")).and_then(as_string));
@@ -541,6 +565,27 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
         place_folder_id: place_folder.as_deref(),
         issue_folder_id: issue_folder.as_deref(),
     });
+    // TS: hub/convex/runs.ts:135 (summon): a join passes the policy for a new run and keeps its attribution and scope.
+    if let Some((r, joined)) = join.filter(|_| !a.fresh && a.session.is_none()) {
+        if text(r, "requestedBy") == Some(id(by))
+            && text(r, "starterId") == Some(id(starter))
+            && text(r, "deviceKeyId") == Some(id(&device.key))
+            && text(r, "projectId") == project_id.as_deref()
+            && text(r, "issueId") == a.issue_id.as_deref()
+            && text(r, "channelId") == channel_id.as_deref()
+            && text(r, "threadId") == chain.thread_id.as_deref()
+            && text(r, "threadQuotaId") == chain.thread_quota_id.as_deref()
+            && text(r, "parentRunId") == chain.parent_run_id.as_deref()
+            && text(r, "requesterKeyId") == chain.requester_key_id.as_deref()
+            && text(r, "conversation") == session.as_ref().map(|s| s.conversation.as_str())
+            && text(r, "audience") == session.as_ref().map(|s| s.audience.as_str())
+        {
+            if joined != str_of(r, "prompt") {
+                w.patch(Table::Runs, id(r), fields(json!({ "prompt": joined })))?;
+            }
+            return Ok(Ok(id(r).to_owned()));
+        }
+    }
     let named = if a.session.is_some() && !a.fresh { get(w, Table::LiveSessions, a.session.as_deref())? } else { None };
     let resume = match (&named, &session) {
         (Some(named), _) if may_resume_live(Some(named), id(&agent), &device.key, &people) => {
@@ -583,6 +628,7 @@ pub(crate) fn summon(ctx: &Ctx, w: &Write, by: &Doc, a: &SummonArgs) -> AppResul
         ("parentRunId", text_of(&chain.parent_run_id)),
         ("depth", (chain.depth != 0.0 && !chain.depth.is_nan()).then(|| js_number(chain.depth))),
         ("threadId", text_of(&chain.thread_id)),
+        ("threadQuotaId", text_of(&chain.thread_quota_id)),
         ("chainRootId", text_of(&chain.chain_root_id)),
         ("requesterKeyId", text_of(&chain.requester_key_id)),
         ("conversation", session.as_ref().map(|s| json!(s.conversation))),
@@ -644,11 +690,18 @@ pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResu
 /// Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone
 /// quiet. TS: hub/convex/runs.ts:274
 fn device_gone(r: &Read, run: &Doc, now: f64) -> AppResult<Option<&'static str>> {
-    let key = get(r, Table::ApiKeys, text(run, "deviceKeyId"))?;
+    let agent = r.get(Table::Members, str_of(run, "agentId"))?;
+    let key_id = agent
+        .as_ref()
+        .and_then(|a| a.get("agent"))
+        .and_then(|a| a.get("keyId"))
+        .and_then(Value::as_str)
+        .or_else(|| text(run, "deviceKeyId"));
+    let key = get(r, Table::ApiKeys, key_id)?;
     if key.is_none_or(|k| truthy(k.get("revoked"))) {
         return Ok(Some(DISCONNECTED));
     }
-    let status = match r.get(Table::Members, str_of(run, "agentId"))? {
+    let status = match agent {
         Some(agent) => {
             let host = agent.get("agent").and_then(|g| g.get("hostId")).filter(|h| !h.is_null()).cloned();
             unique(r, Table::AgentStatus, &[("memberId", host.unwrap_or_else(|| json!(id(&agent))))])?
@@ -677,22 +730,58 @@ fn run_arg(a: Value) -> AppResult<String> {
 /// A queued run's check on its device: ended if the device is gone or its time is up, otherwise
 /// checked again later. TS: hub/convex/runs.ts:284
 fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
-    let run_id = run_arg(a)?;
-    let Some(run) = w.get(Table::Runs, &run_id)?.filter(|r| str_of(r, "status") == "queued") else {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CheckArgs {
+        run_id: String,
+        #[serde(default, deserialize_with = "optional")]
+        requeued_at: Option<f64>,
+    }
+    let CheckArgs { run_id, requeued_at } = args(a)?;
+    id_arg(&run_id, Table::Runs, "runId")?;
+    let Some(run) = w
+        .get(Table::Runs, &run_id)?
+        .filter(|r| str_of(r, "status") == "queued" && r.get("requeuedAt").and_then(Value::as_f64) == requeued_at)
+    else {
         return Ok(Value::Null);
     };
-    let now = now_ms();
+    check_queued_run(app, w, &run, now_ms(), requeued_at)?;
+    Ok(Value::Null)
+}
+
+// TS: hub/convex/runs.ts:310 (checkQueuedRun).
+fn check_queued_run(app: &App, w: &Write, run: &Doc, now: f64, requeued_at: Option<f64>) -> AppResult<()> {
     let expires = run.get("expiresAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
-    let why = match device_gone(w, &run, now)? {
+    let why = match device_gone(w, run, now)? {
         Some(why) => Some(why),
         None => (expires <= now).then_some(EXPIRED),
     };
     match why {
         // A scheduled job runs as nobody; tellLeft reads access as the run's requester.
-        Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, &run, why)?,
+        Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, run, why)?,
         None => {
-            run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", json!({ "runId": run_id }))?;
+            let mut next = json!({ "runId": id(run) });
+            if let Some(at) = requeued_at {
+                next["requeuedAt"] = js_number(at);
+            }
+            run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", next)?;
         }
+    }
+    Ok(())
+}
+
+// TS: hub/convex/runs.ts:319 (repairLegacyQueue).
+fn repair_legacy_queue(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    super::args::no_args(a)?;
+    let range = index(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", Value::Null).eq("status", "queued");
+    let walk = w.walk(&range, Order::Asc, None)?.filter(|run| !run.contains_key("requeuedAt"));
+    let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let queued = walk.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, 100);
+    let now = now_ms();
+    for run in queued {
+        let run = run.into_inner();
+        w.patch(Table::Runs, id(&run), fields(json!({ "requeuedAt": js_number(now) })))?;
+        check_queued_run(app, w, &run, now, Some(now))?;
     }
     Ok(Value::Null)
 }
@@ -737,7 +826,7 @@ fn queue(ctx: &Ctx, w: &Write, a: &StartArgs) -> AppResult<Result<String, Refuse
         channel_id: a.channel_id.clone(),
         ..SummonArgs::default()
     };
-    summon(ctx, w, &me, &summoned)
+    summon(ctx, w, &me, &summoned, None)
 }
 
 /// The queue mutation commits refusal notifications before the caller hears an error. The run itself
@@ -848,15 +937,14 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DeviceArgs { key_id } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
     own_device(ctx, w, &key_id)?;
-    let held = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
-    let running =
-        index(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", key_id.as_str()).eq("status", "running");
-    let mut rows = rows_of(w.walk(&held, Order::Asc, None)?, 100);
-    rows.extend(rows_of(w.walk(&running, Order::Asc, None)?, 100));
-    // `new Map(rows.map((r) => [r._id, r]))`: each run once, where it first came.
-    let mut seen = std::collections::HashSet::new();
+    let rows = device_release_runs(w, &key_id, 100)?;
+    // Clear old marks on already-ended runs without counting them as releases.
+    let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
+    for run in rows_of(w.walk(&range, Order::Asc, None)?, 100).iter().filter(|run| !held_run(run)) {
+        let_go(w, run)?;
+    }
     let mut n = 0;
-    for run in rows.iter().filter(|r| seen.insert(id(r).to_owned())) {
+    for run in &rows {
         if let_go(w, run)? {
             n += 1;
         }
@@ -957,7 +1045,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             let resumed = truthy(run.get("resume"));
             // The hashes of a run's secrets stay on the server.
             // So do who a run's session is for, and where on the device it lives.
-            for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "resume"] {
+            for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume"] {
                 run.remove(hidden);
             }
             let agent_id = run.get("agentId").cloned();
@@ -974,6 +1062,9 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// Where a run reports when it ends: where it was asked, if that is no wider than its issue
 /// (folders.ts `reportChannel`). TS: hub/convex/folders.ts:309
 fn report_channel(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<String>> {
+    if text(run, "parentRunId").is_some() {
+        return Ok(None);
+    }
     let issue = get(r, Table::Issues, text(run, "issueId"))?;
     let asked = get(r, Table::Channels, text(run, "channelId"))?;
     // TS: `asked ? asked.projectId : ...`, so a channel in no project names none, whatever the issue's is.
@@ -1249,7 +1340,7 @@ mod tests {
                 if let Some(run) = sealed {
                     seal_to(ctx, &by, &w.get(Table::Runs, run)?.unwrap());
                 }
-                summon(ctx, w, &by, &a)
+                summon(ctx, w, &by, &a, None)
             })
         }
 
@@ -1560,6 +1651,118 @@ mod tests {
             .contains("An agent you mention will not start: tell a person instead."));
     }
 
+    // TS: hub/convex/handoffs.test.ts:331
+    #[test]
+    fn a_runs_hand_off_that_names_no_issue_is_about_the_runs_issue() {
+        let x = World::new("inherit-issue");
+        let issue = x.issue(None);
+        let parent = x.run(json!({ "issueId": issue }));
+        let child = x.summon(&x.agent, x.ask(&x.other, "Check the bands"), Some(parent.as_str())).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["parentRunId"], parent);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["projectId"], x.project);
+        x.mutate(
+            &x.rohit,
+            crate::functions::members::set_access,
+            json!({ "memberId": x.person, "perms": { "chat": "view", "issues": "none", "docs": "edit", "boards": "edit", "agents": "edit" } }),
+        )
+        .unwrap();
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+    }
+
+    // TS: hub/convex/handoffs.test.ts:363
+    #[test]
+    fn a_chat_hand_off_carries_its_issue_and_legacy_children_keep_parent_access() {
+        let x = World::new("chat-hand-off");
+        let issue = x.issue(None);
+        let channel = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "general" }));
+        let parent = x.run(json!({ "issueId": issue }));
+        let a = SummonArgs { channel_id: Some(channel.clone()), ..x.ask(&x.other, "Go ahead") };
+        let child = x.summon(&x.agent, a, Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["parentRunId"], parent);
+        x.patch(Table::Runs, &child, json!({ "issueId": null }));
+        x.mutate(
+            &x.rohit,
+            crate::functions::members::set_access,
+            json!({ "memberId": x.person, "perms": { "chat": "view", "issues": "none", "docs": "edit", "boards": "edit", "agents": "edit" } }),
+        )
+        .unwrap();
+        assert!(x.list(&x.rohit).iter().any(|row| row["run"]["_id"] == child));
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+        let row = x.row(Table::Runs, &child);
+        x.write(&x.rohit, |ctx, w| finish(ctx, w, &row, "done", None, Some("Private output"))).unwrap();
+        assert!(x.rows(Table::Messages, "channelId", &channel).is_empty());
+        assert_eq!(x.row(Table::Runs, &child)["tail"], "Private output");
+    }
+
+    // TS: hub/convex/handoffs.test.ts:382
+    #[test]
+    fn a_hand_off_can_keep_an_open_issue_and_its_restricted_channel() {
+        let x = World::new("combined-audience");
+        let folder = x.restricted("Private", &[&x.agent, &x.other]);
+        let channel = x.put(
+            Table::Channels,
+            json!({ "workspaceId": x.ws, "projectId": x.project, "folderId": folder, "name": "private" }),
+        );
+        let issue = x.issue(None);
+        let parent = x.run(json!({ "issueId": issue, "channelId": channel }));
+        let child = x.summon(&x.agent, x.ask(&x.other, "Take over"), Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["issueId"], issue);
+        assert_eq!(row["channelId"], channel);
+        assert_eq!(row["parentRunId"], parent);
+    }
+
+    // TS: hub/convex/handoffs.test.ts:397
+    #[test]
+    fn a_hand_off_to_another_project_keeps_the_source_project_restriction() {
+        let x = World::new("cross-project-handoff");
+        let source = x.issue(None);
+        let other = x.put(
+            Table::Projects,
+            json!({
+                "workspaceId": x.ws, "name": "Another", "key": "AN", "status": "active"
+            }),
+        );
+        let destination = x.put(
+            Table::Issues,
+            json!({
+                "workspaceId": x.ws, "projectId": other, "number": 1, "title": "Follow-up work", "status": "todo"
+            }),
+        );
+        let parent = x.run(json!({ "issueId": source }));
+        let a = SummonArgs { issue_id: Some(destination.clone()), ..x.ask(&x.other, "Take over") };
+        let child = x.summon(&x.agent, a, Some(&parent)).unwrap().unwrap();
+        assert_eq!(x.row(Table::Runs, &child)["issueId"], destination);
+        let grant = |member: &str, project: Option<&str>, perms: Value| {
+            x.mutate(
+                &x.rohit,
+                crate::functions::members::set_access,
+                match project {
+                    Some(project) => json!({ "memberId": member, "projectId": project, "perms": perms }),
+                    None => json!({ "memberId": member, "perms": perms }),
+                },
+            )
+            .unwrap()
+        };
+        grant(&x.person, None, Value::Null);
+        grant(&x.person, Some(&other), json!(Perms::ALL_EDIT));
+        assert!(x.list(&x.priya).iter().all(|row| row["run"]["_id"] != child));
+        grant(&x.other, None, Value::Null);
+        grant(&x.other, Some(&other), json!(Perms::ALL_EDIT));
+        x.write(&x.rohit, |ctx, w| {
+            let agent = w.get(Table::Members, &x.other)?.unwrap();
+            let run = w.get(Table::Runs, &child)?.unwrap();
+            let folders = access(ctx, w, &agent).folders()?;
+            assert!(!crate::functions::agent_api::still_visible(ctx, w, &run, &agent, &folders)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a_chain_hands_off_three_times_at_most() {
         let x = World::new("handed-off");
@@ -1580,6 +1783,25 @@ mod tests {
         assert!(x.summon(&x.agent, x.ask(&x.other, "Go"), Some(parent.as_str())).unwrap().is_ok());
         let r = x.summon(&x.agent, x.ask(&x.other, "Go"), Some(parent.as_str()));
         assert_eq!(refused(r), ("rate_limited", CHAIN_FULL.to_owned()));
+    }
+
+    // TS: hub/convex/agentRuns.test.ts:289 (a sealed hand-off uses its parent thread quota).
+    #[test]
+    fn a_sealed_handoff_uses_the_parent_threads_quota() {
+        let x = World::new("handoff-thread-quota");
+        let root = new_id(Table::Messages);
+        let parent = x.run(json!({ "threadId": root }));
+        for _ in 0..9 {
+            x.run(json!({ "depth": 1, "threadId": root }));
+        }
+        let mut a = x.ask(&x.other, "Please help");
+        let reply = new_id(Table::Messages);
+        a.thread_id = Some(reply.clone());
+        let child = x.summon(&x.agent, a.clone(), Some(&parent)).unwrap().unwrap();
+        let row = x.row(Table::Runs, &child);
+        assert_eq!(row["threadId"], reply);
+        assert_eq!(row["threadQuotaId"], root);
+        assert_eq!(refused(x.summon(&x.agent, a, Some(&parent))), ("rate_limited", THREAD_FULL.to_owned()));
     }
 
     #[test]
@@ -1691,6 +1913,32 @@ mod tests {
         assert!(x.jobs().is_empty());
         let told: Vec<Value> = x.inbox(&x.owner).iter().map(|n| n["title"].clone()).collect();
         assert_eq!(told, [json!("codex@rog did not start"), json!("codex@rog did not start")]);
+    }
+
+    // TS: hub/convex/agentRuns.test.ts:273 (queue maintenance checks a legacy requeue).
+    #[test]
+    fn maintenance_checks_a_legacy_requeue_and_rearms_a_live_device_once() {
+        let x = World::new("repair-legacy-queue");
+        let run = x.run(json!({ "status": "running" }));
+        x.app.store.write(|w| Ok(check_queued(&x.app, w, json!({ "runId": run }))?)).unwrap();
+        assert!(x.jobs().is_empty());
+        x.patch(Table::Runs, &run, json!({ "status": "queued", "deviceKeyId": null }));
+        x.patch(Table::AgentStatus, &x.status, json!({ "lastSeen": now_ms() - 2.0 * QUEUE_CHECK_MS }));
+        let repair = || x.app.store.write(|w| Ok(repair_legacy_queue(&x.app, w, json!({}))?)).unwrap();
+        repair();
+        assert_eq!(x.row(Table::Runs, &run)["tail"], SILENT);
+        assert_eq!(x.inbox(&x.owner).len(), 1);
+
+        x.patch(Table::AgentStatus, &x.status, json!({ "lastSeen": now_ms() }));
+        let live = x.run(json!({}));
+        x.patch(Table::Runs, &live, json!({ "deviceKeyId": null }));
+        repair();
+        repair();
+        let row = x.row(Table::Runs, &live);
+        assert_eq!(row["status"], "queued");
+        let jobs = x.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["args"][0], json!({ "runId": live, "requeuedAt": row["requeuedAt"] }));
     }
 
     /// An issue of Vale numbered `number`, assigned to `assignee`.
@@ -1880,7 +2128,7 @@ mod tests {
         let rows = x.list(&x.rohit);
         assert_eq!(rows.iter().map(|r| r["run"]["_id"].clone()).collect::<Vec<_>>(), vec![json!(newer), json!(older)]);
         assert_eq!(rows[0]["requestedBy"], json!("someone"));
-        for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "resume"] {
+        for hidden in ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume"] {
             assert!(rows[1]["run"].get(hidden).is_none(), "{hidden}");
         }
         assert_eq!((&rows[1]["resumed"], &rows[0]["resumed"]), (&json!(true), &json!(false)));

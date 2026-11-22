@@ -8,7 +8,7 @@ import type { Id } from '../convex/_generated/dataModel';
 import { configure, newRoot, runMutation, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
 import { newId } from './engine/ids';
-import { createBlobs, r2ConfigFromEnv, blobsFromEnv, ceilingFromEnv, noteBlob, storedFileOf, STORAGE_CEILING_BYTES, STORAGE_FULL, type Blobs, type Db } from './blobs';
+import { createBlobs, r2ConfigFromEnv, blobsFromEnv, ceilingFromEnv, noteBlob, storedFileOf, STORAGE_CEILING_BYTES, STORAGE_FULL, type Blobs } from './blobs';
 import { fileStorage, byteRange, handleAttachment, handleUpload, serveFile, sweepFiles, ATTACHMENT_CHUNK_BYTES, ORPHAN_AFTER_MS } from './files';
 import { migrateFilesToR2, purgePostgres } from './files-migrate';
 import { moduleLoaders } from './modules';
@@ -30,7 +30,7 @@ const storeDoc = async (storageId: string) => ((await sql.unsafe(`select doc fro
 const count = async (q: string) => Number((await sql.unsafe(q))[0].count);
 
 /** The engine and the file layer on `quotaBytes` of R2 (or Postgres when `r2` is false). */
-function useBlobs(quotaBytes = 1000, r2 = true, more: { ceilingBytes?: number; totalTtlMs?: number } = {}): Blobs {
+function useBlobs(quotaBytes = 1000, r2 = true, more: { ceilingBytes?: number } = {}): Blobs {
   blobs = createBlobs(sql, schema, r2 ? { endpoint: fake.endpoint, bucket: fake.bucket, ...fake.credentials } : null, { quotaBytes, ...more });
   configure({ sql, schema, modules: modulesFor(), topicSecret: secret, storage: fileStorage(sql, schema, secret, blobs), notify: async () => {} });
   return blobs;
@@ -252,7 +252,7 @@ test('the workspace quota refuses what would exceed it, before any bytes are sen
 /* KOB-28: open sign-up needs a ceiling over every workspace together, or enough accounts add up to an open-ended bill. */
 
 test('the storage ceiling refuses uploads from every workspace once all of them together would pass it', async () => {
-  useBlobs(10 * MB, true, { ceilingBytes: 1000, totalTtlMs: 0 });
+  useBlobs(10 * MB, true, { ceilingBytes: 1000 });
   // A second workspace, as another account's.
   const other = await edit(async (ctx) => {
     const user = await ctx.db.insert('users', { tokenIdentifier: 'test|other', name: 'Other' });
@@ -295,27 +295,10 @@ test('the storage ceiling refuses uploads from every workspace once all of them 
 });
 
 test('a chunked upload that fitted when it started is not refused when it finishes', async () => {
-  useBlobs(10 * MB, true, { ceilingBytes: 600, totalTtlMs: 0 });
+  useBlobs(10 * MB, true, { ceilingBytes: 600 });
   const file = await attach(Buffer.alloc(600, 7));
   expect(file.size).toBe(600);
   expect((await legacyUpload('board-f', Buffer.alloc(1))).status).toBe(507);
-});
-
-test('the total of stored bytes is read once and not for every upload', async () => {
-  const reads: string[] = [];
-  const db = { unsafe: async (query: string) => (reads.push(query), [{ stored: '900' }]) } as unknown as Db;
-  const small = createBlobs(sql, schema, null, { ceilingBytes: 1000, totalTtlMs: 60_000 });
-  await small.reserveCeiling(db, schema, 50);
-  await small.reserveCeiling(db, schema, 40);
-  // What this process has accepted counts at once, without another read.
-  await expect(small.reserveCeiling(db, schema, 20)).rejects.toMatchObject({ data: { code: 'storage_full' } });
-  expect(reads).toHaveLength(1);
-  expect(reads[0]).toMatch(/sum\(/);
-  // A read per `totalTtlMs`, so deletions elsewhere show up.
-  const fresh = createBlobs(sql, schema, null, { ceilingBytes: 1000, totalTtlMs: 0 });
-  await fresh.reserveCeiling(db, schema, 1);
-  await fresh.reserveCeiling(db, schema, 1);
-  expect(reads).toHaveLength(3);
 });
 
 test('ATLAS_STORAGE_CEILING_BYTES sets the ceiling, 50 GiB without it or with something unreadable', () => {

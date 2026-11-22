@@ -8,6 +8,10 @@ const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"
 const splitPrefix = 'p'.repeat(79);
 const splitLabel = `${splitPrefix}😀`;
 const splitName = `${'n'.repeat(119)}😀`;
+const deep = '['.repeat(300) + ']'.repeat(300);
+// A fixture time greater than the operations on both backends, so the saved value can be compared exactly.
+const snapshotAt = Number.MAX_SAFE_INTEGER - 1;
+const boundary = `{"id":"side-board","cards":[],"metadata":${'['.repeat(200)}0${']'.repeat(200)}}`;
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
@@ -29,6 +33,7 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`)] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-surrogate-not-written'), noop(`${splitPrefix}😀`)] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`), { ...noop('invalid-before-surrogate'), inv: '{' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('deep'), op: `{"type":"noop","metadata":${deep}}` }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('one')] })),
   // A sent ID skips its invalid sliced label; new IDs validate labels only at insertion.
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('one'), label: splitLabel }] })),
@@ -40,7 +45,13 @@ export default [
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: splitName, archived: true })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
-  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: s.boardsAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: snapshotAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: snapshotAt })),
+  q('boards:load', (s) => ({ boardId: s.boardsPlan })),
+  q('knowledge:search', (s) => ({
+    workspaceId: s.ws, projectId: s.boardsProject, q: 'Side plan', type: 'board',
+    paginationOpts: { numItems: 10, cursor: null },
+  })),
   // Older malformed snapshots are ignored before JSON validation.
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: -1 })),
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: 'Renamed plan' })),
@@ -60,10 +71,12 @@ export default [
   m('boards:create', (s) => ({ workspaceId: s.ws, projectId: missing(10012) })),
   m('boards:create', (s) => ({ workspaceId: s.ws, folderId: s.boardsFolder })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: '{' })),
+  m('boards:create', (s) => ({ workspaceId: s.ws, board: `{"cards":[],"metadata":${deep}}` })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: 'x'.repeat(900001) })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: Array.from({ length: 201 }, () => noop('many')) })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('large'), op: 'x'.repeat(200001) }] })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: '{', at: Number.MAX_SAFE_INTEGER })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: `{"cards":[],"metadata":${deep}}`, at: Number.MAX_SAFE_INTEGER })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: 'x'.repeat(900001), at: Number.MAX_SAFE_INTEGER })),
   m('boards:update', () => ({ boardId: missing(10003), name: 'Gone' })),
 ];

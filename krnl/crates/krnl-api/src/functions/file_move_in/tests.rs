@@ -299,6 +299,32 @@ async fn actual_import_to_registered_job_and_public_app_bytes() {
     assert_eq!(got, (StatusCode::OK, fx.bytes[1].clone()));
 }
 
+#[test]
+fn a_kept_board_claim_uses_the_import_workspace_stamp() {
+    let fx = fixture();
+    let foreign = fx.w.put(
+        Table::Boards,
+        json!({
+            "workspaceId": new_id(Table::Workspaces), "name": "Foreign board",
+        }),
+    );
+    let claim = fx.media[0].as_deref().unwrap();
+    fx.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update importedRows set doc = json_set(doc, '$.boardId', ?2) where id = ?1",
+                params![claim, foreign],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    promote(&fx);
+    assert!(stored(&fx, &fx.files[0]).is_none());
+    assert!(kept_rows(&fx).iter().any(|(id, ..)| id == claim));
+    assert!(stored(&fx, &fx.files[1]).is_some());
+}
+
 #[tokio::test]
 async fn every_file_moves_in_with_its_ids_times_and_claims_and_a_second_run_changes_nothing() {
     let fx = fixture();
@@ -566,8 +592,8 @@ fn a_board_image_added_again_after_the_import_is_dropped_as_add_media_drops_it()
     assert!(fx.files[1..].iter().all(|file| stored(&fx, file).is_some()));
 }
 
-#[tokio::test]
-async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
+#[test]
+fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     let fx = fixture();
     let file = &fx.files[1];
     let second = new_id(Table::IssueMedia);
@@ -587,9 +613,10 @@ async fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
     for _ in 0..5 {
         crate::scheduler::run_due(&fx.w.app, now_ms() + 60_000.0).unwrap();
     }
-    assert!(!here(Table::IssueMedia, &second) && stored(&fx, file).is_some());
-    let read = fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file}));
-    assert_eq!(get(&fx.w.app, read["url"].as_str().unwrap(), None).await, (StatusCode::OK, fx.bytes[1].clone()));
+    assert!(!here(Table::IssueMedia, &second) && here(Table::DocMedia, first));
+    // TS: filesAccess.ts and lib/purge.ts. Losing a claim cannot grant read access.
+    assert_eq!(stored(&fx, file).unwrap()["ambiguousClaims"], true);
+    assert!(fx.w.ok(&fx.w.owner, "filesAccess:read", json!({"storageId":file})).is_null());
 
     // Taking it off the page, its one claim left, takes its bytes too (TS: filesAccess.ts:272). The
     // exported claim was taken off the page in the list before; here it is shown in the list again.

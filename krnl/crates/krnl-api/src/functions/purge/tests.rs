@@ -22,6 +22,33 @@ use crate::functions::{find, job, now_ms, Job};
 
 type Rows = BTreeMap<String, (Table, Value)>;
 
+// TS: hub/convex/lib/purge.ts children. Project issues follow status and rank before creation.
+#[test]
+fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
+    let w = World::new("purge-index-order");
+    let project = w.put(Table::Projects, json!({ "workspaceId": w.ws, "name": "Project" }));
+    let issue = |rank: i64| {
+        w.put(
+            Table::Issues,
+            json!({
+                "workspaceId": w.ws, "projectId": project, "status": "todo", "rank": rank, "title": "Issue",
+            }),
+        )
+    };
+    let earlier = issue(2);
+    let later = issue(1);
+    w.app
+        .store
+        .write(|tx| {
+            let mut counts = Counts::default();
+            assert!(!pass(tx, &root(RootKind::Project, &project), &mut counts, 1, None, None)?);
+            assert!(tx.get(Table::Issues, &earlier)?.is_some());
+            assert!(tx.get(Table::Issues, &later)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app
@@ -695,7 +722,7 @@ fn named<'a>(before: &Rows, ids: impl Iterator<Item = &'a String>) -> Vec<String
 }
 
 /// Purge a root to the end, and check the tags against what went. `changes` are rows outside the root
-/// the purge is meant to change: a reply's thread root, whose count drops. TS: purge.test.ts:1010
+/// the purge is meant to change, such as a reply's thread root or an ambiguous file. TS: purge.test.ts:1000
 fn purge_and_check(
     x: &Atlas,
     root: Root,
@@ -811,15 +838,17 @@ fn root(kind: RootKind, id: &str) -> Root {
 fn a_doc_takes_its_child_pages_revisions_edits_links_files_and_inbox_items_and_its_editor_text() {
     let x = atlas("purge-doc");
     let s = &x.sets["p1"];
-    let (before, _, log) =
-        purge_and_check(&x, root(RootKind::Doc, &s.d), "doc:p1", &["docs.supersededBy"], &x.w.me, &[]);
+    let (before, after, log) =
+        purge_and_check(&x, root(RootKind::Doc, &s.d), "doc:p1", &["docs.supersededBy"], &x.w.me, &[&s.shared]);
     assert_eq!(log["workspaceId"], json!(x.w.ws));
     // The editor text was really there to go: two pages' worth.
     let editor =
         x.owned["doc:p1"].iter().filter(|id| before.get(*id).is_some_and(|r| r.0 == Table::DocUpdates)).count();
     assert!(editor >= 2, "{editor}");
     // The file two pages claimed stays while one still does.
-    assert!(snapshot(&x.w).contains_key(&s.shared));
+    let mut expected = before[&s.shared].1.clone();
+    expected["ambiguousClaims"] = json!(true);
+    assert_eq!(after[&s.shared].1, expected);
 }
 
 // TS: purge.test.ts:1112
@@ -874,7 +903,12 @@ fn a_message_takes_its_inbox_items_and_the_runs_of_its_thread_once_its_last_repl
     // One reply is still there.
     refused(&x, root(RootKind::Message, &s.root), "This message has replies");
     purge_and_check(&x, root(RootKind::Message, &s.replies[1]), "reply2:p1", &[], &x.w.me, &[s.root.as_str()]);
-    let (_, after, _) = purge_and_check(&x, root(RootKind::Message, &s.root), "message:p1", &[], &x.w.me, &[]);
+    // A hand-off reporting elsewhere retains its original quota.
+    let forwarded =
+        x.w.app.store.read(|r| r.first(Table::Runs, &[("threadId", json!(x.sets["p2"].root))])).unwrap().unwrap();
+    x.w.patch(Table::Runs, str_of(&forwarded, "_id"), json!({"threadQuotaId": s.root}));
+    let (_, after, _) =
+        purge_and_check(&x, root(RootKind::Message, &s.root), "message:p1", &["runs.threadQuotaId"], &x.w.me, &[]);
     // The rest of the channel is as it was.
     assert!(after.contains_key(&s.channel) && after.contains_key(&s.other));
 }
@@ -883,7 +917,19 @@ fn a_message_takes_its_inbox_items_and_the_runs_of_its_thread_once_its_last_repl
 #[test]
 fn an_issue_takes_its_descriptions_activity_pull_request_link_runs_and_inbox_items() {
     let x = atlas("purge-issue");
-    let pointers = ["messages.issueId", "changelogEntries.issueIds"];
+    // The family activity is owned by the issue it was written on.
+    let activity =
+        x.w.app
+            .store
+            .read(|r| r.first(Table::IssueActivity, &[("issueId", json!(x.sets["p2"].issue))]))
+            .unwrap()
+            .unwrap();
+    x.w.patch(
+        Table::IssueActivity,
+        str_of(&activity, "_id"),
+        json!({"kind": "change", "body": "removed sub-issue KRNL-1", "relatedIssueId": x.sets["p1"].issue}),
+    );
+    let pointers = ["messages.issueId", "changelogEntries.issueIds", "issueActivity.relatedIssueId"];
     purge_and_check(&x, root(RootKind::Issue, &x.sets["p1"].issue), "issue:p1", &pointers, &x.w.me, &[]);
 }
 
@@ -1524,7 +1570,6 @@ fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
     let want = [
         "issues.parentId",
         "messages.parentId",
-        "databaseRows.parentId",
         "databaseRows.pageId",
         "databaseTemplates.pageId",
         "databaseForms.actorId",

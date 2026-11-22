@@ -21,7 +21,8 @@ import {
 import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
-import { leaveFamily } from './lib/subIssues';
+import { assertMayLeaveFamily, leaveFamily } from './lib/subIssues';
+import { assertMayMoveClaimed } from './lib/claims';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
@@ -92,7 +93,7 @@ export const update = mutation({
   handler: async (ctx, { workspaceId, ...args }) => await updateManyFor(ctx, await requireMember(ctx, workspaceId), args),
 });
 
-export type BulkUpdate = Pick<UpdateIssueArgs, 'status' | 'priority' | 'assigneeId' | 'dueDate' | 'sessionId'> & {
+export type BulkUpdate = Pick<UpdateIssueArgs, 'status' | 'priority' | 'assigneeId' | 'dueDate' | 'runId' | 'sessionId'> & {
   issueIds: Id<'issues'>[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -116,7 +117,7 @@ export async function updateManyFor(ctx: MutationCtx, me: Doc<'members'>, { runs
 async function changeIssues(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  { addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>,
+  { addLabels, removeLabels, runId, sessionId, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>,
   ids: Id<'issues'>[],
   told: Told,
 ) {
@@ -129,7 +130,7 @@ async function changeIssues(
   for (const id of ids) if ((await ctx.db.get('issues', id))?.children) parents.add(id);
   for (const issueId of [...ids.filter((id) => !parents.has(id)), ...parents]) {
     const was = await ctx.db.get('issues', issueId);
-    const change: UpdateIssueArgs = { ...set };
+    const change: UpdateIssueArgs = { ...set, runId, sessionId };
     if (was && (addLabels?.length || off.size))
       change.labels = [...was.labels, ...(addLabels ?? [])].filter((l) => !off.has(l.trim().toLowerCase()));
     try {
@@ -146,7 +147,7 @@ async function changeIssues(
   return { updated: undo.length, skipped, undo };
 }
 
-function nothingToChange({ addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>) {
+function nothingToChange({ addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds' | 'runId' | 'sessionId'>) {
   if (Object.values(set).every((x) => x === undefined) && !addLabels?.length && !removeLabels?.length)
     fail('bad_request', 'Choose what to change');
 }
@@ -166,16 +167,16 @@ export const undo = mutation({
   handler: async (ctx, { workspaceId, items }) => await undoManyFor(ctx, await requireMember(ctx, workspaceId), items),
 });
 
-export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[]) {
+export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], caller?: Pick<UpdateIssueArgs, 'runId' | 'sessionId'>) {
   if (items.length > BULK_MAX) fail('bad_request', `Undo at most ${BULK_MAX} issues at once, not ${items.length}`);
   const told: Told = { assigned: [], done: [] };
-  const result = await restoreIssues(ctx, me, items, told);
+  const result = await restoreIssues(ctx, me, items, told, caller);
   // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
   await tellAll(ctx, me, told, false);
   return result;
 }
 
-async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], told: Told) {
+async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], told: Told, caller?: Pick<UpdateIssueArgs, 'runId' | 'sessionId'>) {
   const skipped: Skip[] = [];
   let restored = 0;
   let kept = 0;
@@ -197,7 +198,7 @@ async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoIt
     const back: UpdateIssueArgs = Object.fromEntries(changed.map((f) => [f, before[f]]));
     if (!Object.keys(back).length) continue;
     try {
-      await updateIssue(ctx, me, issueId, back, false, told);
+      await updateIssue(ctx, me, issueId, { ...back, ...caller }, false, told);
       restored++;
     } catch (e) {
       skipped.push({ issueId, reason: reason(e) });
@@ -484,6 +485,7 @@ async function movable(
     // Its own code: the person may edit it, so the reason can be said in full.
     if (!here || !wanted || [...wanted].some((m) => !here.has(m))) fail('wider', WIDER);
   }
+  await assertMayLeaveFamily(ctx, me, issue);
   return issue;
 }
 
@@ -494,7 +496,7 @@ async function movable(
 async function moveIssue(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  issue: Doc<'issues'>,
+  { issue, unassigned }: { issue: Doc<'issues'>; unassigned?: string },
   projectId: Id<'projects'>,
   folderId: Id<'folders'> | undefined,
   repos: Doc<'githubRepos'>[],
@@ -502,18 +504,9 @@ async function moveIssue(
   const project = (await ctx.db.get('projects', projectId))!;
   const from = (await ctx.db.get('projects', issue.projectId))!;
   const number = project.nextIssueNumber;
+  // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
+  await leaveFamily(ctx, (await ctx.db.get('issues', issue._id))!, me, `moved to ${project.name}`);
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
-  let assigneeId = issue.assigneeId;
-  let unassigned: string | undefined;
-  if (assigneeId) {
-    try {
-      await validAssignee(ctx, project, folderId, assigneeId);
-    } catch (e) {
-      reason(e);
-      unassigned = (await ctx.db.get('members', assigneeId))?.name ?? 'its assignee';
-      assigneeId = undefined;
-    }
-  }
   await ctx.db.insert('issueMoves', {
     workspaceId: issue.workspaceId,
     projectId: from._id,
@@ -521,15 +514,14 @@ async function moveIssue(
     issueId: issue._id,
     key: `${from.key.toUpperCase()}-${issue.number}`,
   });
-  // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
-  await leaveFamily(ctx, issue, me._id, `moved to ${project.name}`);
   const key = `${project.key}-${number}`;
   await ctx.db.patch('issues', issue._id, {
     projectId: project._id,
     number,
     folderId,
     rank: await nextRank(ctx, project._id, issue.status),
-    assigneeId,
+    assigneeId: unassigned === undefined ? issue.assigneeId : undefined,
+    ...(unassigned !== undefined ? { claim: undefined } : {}),
   });
   // A pull request's link goes with it where the new project is connected to that repository (`repos`), so its
   // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
@@ -565,7 +557,7 @@ export const move = mutation({
   },
 });
 
-export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, project, folderId }: { issueIds: Id<'issues'>[]; project: Doc<'projects'>; folderId?: Id<'folders'> }) {
+export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, project, folderId }: { issueIds: Id<'issues'>[]; project: Doc<'projects'>; folderId?: Id<'folders'> }, caller: Pick<UpdateIssueArgs, 'runId' | 'sessionId'> = {}) {
   const projectId = project._id;
   if (project.status === 'archived')
     fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
@@ -579,11 +571,22 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
     .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
     .take(100);
   // What may go is decided first, so an issue that stays (held by the Work queue, say) counts for nothing below.
-  const going: Doc<'issues'>[] = [];
+  const going: { issue: Doc<'issues'>; unassigned?: string }[] = [];
   const skipped: Skip[] = [];
   for (const issueId of ids) {
     try {
-      going.push(await movable(ctx, me, issueId, project, folderId, audience));
+      const issue = await movable(ctx, me, issueId, project, folderId, audience);
+      let unassigned: string | undefined;
+      if (issue.assigneeId) {
+        try {
+          await validAssignee(ctx, project, folderId, issue.assigneeId);
+        } catch (e) {
+          reason(e);
+          if (issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, caller.runId, caller.sessionId);
+          unassigned = (await ctx.db.get('members', issue.assigneeId))?.name ?? 'its assignee';
+        }
+      }
+      going.push({ issue, unassigned });
     } catch (e) {
       skipped.push({ issueId, reason: reason(e) });
     }
@@ -591,7 +594,7 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
   // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
   // Only links to a repository the project is connected to go; the rest stay and count for nothing.
   let links = 0;
-  for (const issue of going)
+  for (const { issue } of going)
     for (const repoId of new Set(repos.map((r) => r.repoId))) {
       const rows = await ctx.db
         .query('githubLinks')
@@ -602,11 +605,11 @@ export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueI
         fail('bad_request', `These issues have more than ${LINKS_MOVED} GitHub links between them. Move fewer at once.`);
     }
   const moved: { issueId: Id<'issues'>; key: string }[] = [];
-  for (const issue of going) {
+  for (const plan of going) {
     try {
-      moved.push({ issueId: issue._id, key: await moveIssue(ctx, me, issue, projectId, folderId, repos) });
+      moved.push({ issueId: plan.issue._id, key: await moveIssue(ctx, me, plan, projectId, folderId, repos) });
     } catch (e) {
-      skipped.push({ issueId: issue._id, reason: reason(e) });
+      skipped.push({ issueId: plan.issue._id, reason: reason(e) });
     }
   }
   return { moved, skipped };

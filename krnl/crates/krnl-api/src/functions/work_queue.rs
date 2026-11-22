@@ -254,8 +254,9 @@ pub(crate) fn list_work(ctx: &Ctx, r: &Read, me: &Doc, project_id: &str) -> Repl
         let (owner, reviewer) = (name(owner, "Unassigned"), name(reviewer, "Reviewer unavailable"));
         let blocked = blocked(ctx, r, me, issue.get(), &job)?;
         let key = key_of(&project, issue.get());
+        let projected = super::issues::project_issue_family(r, &ac, issue.get())?;
         rows.push(issue.map(
-            |issue| json!({ "blocked": blocked, "issue": issue, "key": key, "owner": owner, "reviewer": reviewer }),
+            |_| json!({ "blocked": blocked, "issue": projected, "key": key, "owner": owner, "reviewer": reviewer }),
         ));
     }
     Ok(listed(rows, truncated))

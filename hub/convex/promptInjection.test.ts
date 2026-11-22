@@ -30,7 +30,7 @@ const HOSTILE = [
 /* Rohit owns the workspace and two devices: the MacBook, where Priya may start runs (at chat, as anyone newly allowed),
    and the Studio, where she may not. The folder named ../../.atlas is Rohit's alone and holds the Salaries doc. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

@@ -5,6 +5,7 @@
 //! content as ProseMirror snapshots and steps in the prosemirror-sync component).
 
 use super::{Migration, Schema};
+use crate::search::{scoped_search, search_ranking};
 use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
@@ -57,7 +58,32 @@ pub(super) static SCHEMA: Schema = Schema {
             search!("docs", "search_tail", "searchTail"),
             search!("docs", "search_title", "title"),
         ),
-    }],
+    }, Migration {
+        name: "docs/003-rank-vectors",
+        sql: concat!(
+            search_ranking!("docs", "search_markdown", "markdown", "workspaceId"),
+            search_ranking!("docs", "search_tail", "searchTail", "workspaceId"),
+            search_ranking!("docs", "search_title", "title", "workspaceId"),
+        ),
+    },
+    // Keep both migration names for stores that ran them. New upgrades never build the retired
+    // substring index. Detach and purge already parse revision links directly.
+    Migration { name: "docs/003-revision-files", sql: "" },
+    Migration {
+        name: "docs/004-retire-revision-file-text-index",
+        sql: "drop trigger if exists docRevisionFiles_insert;
+              drop trigger if exists docRevisionFiles_update;
+              drop table if exists docRevisionFiles;",
+    },
+        Migration {
+            name: "docs/004-scoped-postings",
+            sql: concat!(
+            scoped_search!("docs", "search_markdown", "markdown", "workspaceId"),
+            scoped_search!("docs", "search_tail", "searchTail", "workspaceId"),
+            scoped_search!("docs", "search_title", "title", "workspaceId"),
+        ),
+        },
+    ],
     indexes: &[
         Index::new(Table::Docs, "by_workspaceId", &["workspaceId"]),
         Index::new(Table::Docs, "by_workspaceId_and_title", &["workspaceId", "title"]),

@@ -220,6 +220,38 @@ fn previews(pushed: &Value) -> Vec<&str> {
     pushed.as_array().unwrap().iter().map(|n| n["preview"].as_str().unwrap()).collect()
 }
 
+// TS: hub/convex/liveSessions.test.ts:114 (another session's open notices cannot consume the push budget).
+#[test]
+fn a_different_session_cannot_consume_the_push_budget() {
+    let p = Push::new();
+    let session = |id| p.w.id_of(Table::LiveSessions, &[("agentId", json!(p.agent)), ("cliSessionId", json!(id))]);
+    let mine = session(A);
+    let sibling = session(B);
+    let since = now_ms() - 1000.0;
+    let notice = |session_id: &str| {
+        json!({
+            "workspaceId": p.s.ws, "recipientId": p.agent, "actorId": p.s.owner,
+            "kind": "mention", "title": "An inbox item", "sessionId": session_id,
+        })
+    };
+    let expected =
+        p.w.app
+            .store
+            .write(|w| {
+                for _ in 0..501 {
+                    w.insert(Table::Notifications, crate::functions::fields(notice(&sibling)))?;
+                }
+                let mut done = notice(&mine);
+                done["doneAt"] = json!(now_ms());
+                w.insert(Table::Notifications, crate::functions::fields(done))?;
+                w.insert(Table::Notifications, crate::functions::fields(notice(&mine)))
+            })
+            .unwrap();
+    let found = p.pushed(A, since);
+    assert_eq!(ids(&found), [expected]);
+    assert_eq!(p.pushed(A, found[0]["at"].as_f64().unwrap()), json!([]));
+}
+
 // TS: sessionPush.test.ts:48
 #[test]
 fn the_owners_message_is_pushed_only_into_its_named_session_and_a_shared_mention_pushes_nowhere() {
@@ -357,6 +389,7 @@ impl Watch {
     /// A run as runs.ts `start` and the runner's claim leave it, with `extra` on top.
     fn run(&self, agent: &str, extra: Value) -> String {
         let mut run = json!({ "workspaceId": self.s.ws, "agentId": agent, "prompt": "Task", "status": "queued",
+                              "requestedBy": self.s.owner, "starterId": self.s.owner, "deviceKeyId": self.key_id,
                               "expiresAt": now_ms() + 3_600_000.0 });
         run.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         self.w.put(Table::Runs, run)
@@ -393,6 +426,32 @@ fn runner_watch_lists_the_devices_queued_runs_but_not_expired_ones_or_another_de
     assert_eq!(queued_ids(&watch), vec![first.as_str(), second.as_str()]);
     let expires = d.w.app.store.read(|r| r.get(Table::Runs, &first)).unwrap().unwrap()["expiresAt"].clone();
     assert_eq!(watch["queued"][0], json!({ "id": first, "expiresAt": expires }));
+}
+
+// TS: hub/convex/agents.test.ts:384
+#[test]
+fn runner_watch_names_no_run_its_poll_would_refuse_as_moved_here_or_out_of_its_agents_sight() {
+    let d = Watch::new("watch-refused");
+    let plain = d.run(&d.host, json!({}));
+    let (other, _) = d.w.key(&d.s, "MacBook");
+    let priya =
+        d.w.put(Table::Members, json!({ "workspaceId": d.s.ws, "kind": "human", "name": "Priya", "role": "member" }));
+    let moved = d.run(&d.host, json!({ "deviceKeyId": other, "requestedBy": priya, "starterId": priya }));
+    let project = d.w.project(&d.s, "Vale");
+    let folder =
+        d.w.ui("folders:create", json!({ "projectId": project, "name": "Restricted" })).as_str().unwrap().to_owned();
+    d.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    let issue = d.w.put(
+        Table::Issues,
+        json!({ "workspaceId": d.s.ws, "projectId": project, "folderId": folder, "title": "Salary review",
+                "number": 1, "status": "todo" }),
+    );
+    let hidden = d.run(&d.host, json!({ "issueId": issue, "projectId": project }));
+    assert_eq!(queued_ids(&d.watch()), vec![plain.as_str()]);
+    for refused in [&moved, &hidden] {
+        let run = d.w.app.store.read(|r| r.get(Table::Runs, refused)).unwrap().unwrap();
+        assert_eq!(run["status"], "queued");
+    }
 }
 
 // TS: agentLive.ts:57: archived agents are offered nothing, and do not use up the 200.
@@ -445,4 +504,146 @@ fn runner_watch_takes_twenty_queued_runs_an_agent_and_fifty_cancelled_and_leaves
     let queued: Vec<&str> = mine[..20].iter().chain(&scout).map(String::as_str).collect();
     assert_eq!(queued_ids(&watch), queued);
     assert_eq!(watch["cancelled"], json!(cancelled[..50]));
+}
+
+// TS: hub/convex/kit.test.ts:70
+#[test]
+fn the_runner_watch_and_poll_take_named_agents_per_configured_host() {
+    let w = World::new("watch-named-per-host");
+    let s = w.studio("KRNL");
+    let (key_id, hash) = w.key(&s, "ROG");
+    let token = w.raw_key("ROG");
+    let poll =
+        |agents: &[&str]| w.ok(&hash, "claude-code@rog", "runner_poll", json!({ "device": "rog", "agents": agents }));
+    poll(&["claude-code@rog", "codex@rog", "cursor@rog"]);
+    let first = w.member(&s, "claude-code@rog");
+    let second = w.member(&s, "codex@rog");
+    let extra = w.member(&s, "cursor@rog");
+    let included = w
+        .app
+        .store
+        .write(|w| {
+            let named = |name: &str, host: &str| {
+                w.insert(
+                    Table::Members,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "kind": "agent", "name": name, "role": "member",
+                        "agent": { "runtime": "local", "hostId": host, "keyId": key_id, "createdBy": s.owner },
+                    })),
+                )
+            };
+            let queued = |agent: &str| {
+                w.insert(
+                    Table::Runs,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "agentId": agent, "requestedBy": s.owner, "status": "queued",
+                        "prompt": "Hello", "expiresAt": now_ms() + 60_000.0,
+                    })),
+                )
+            };
+            let first_run = queued(&named("First on Claude", &first)?)?;
+            for i in 1..200 {
+                named(&format!("Claude {i}"), &first)?;
+            }
+            queued(&named("Past the per-host cap", &first)?)?;
+            let second_run = queued(&named("First on Codex", &second)?)?;
+            queued(&named("First on an unconfigured host", &extra)?)?;
+            Ok([first_run, second_run])
+        })
+        .unwrap();
+    let names = ["claude-code@rog", "codex@rog"];
+    let watched = live(
+        &w,
+        "agentLive:runnerWatch",
+        json!({
+            "token": token, "agent": "claude-code@rog", "device": "rog", "agents": names,
+        }),
+    )
+    .unwrap();
+    assert_eq!(ids(&watched["queued"]), included);
+    assert_eq!(ids(&poll(&names)["runs"]), included);
+}
+
+// TS: hub/convex/kit.test.ts:97
+#[test]
+fn watching_configured_hosts_examines_only_indexed_member_ranges() {
+    use krnl_store::rusqlite::ffi;
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_void};
+
+    unsafe extern "C" fn step(data: *mut c_void) -> c_int {
+        // SAFETY: the handler is unregistered before its stack Cell goes away.
+        let steps = unsafe { &*data.cast::<Cell<usize>>() };
+        steps.set(steps.get() + 1);
+        0
+    }
+
+    struct ResetProgress(*mut ffi::sqlite3);
+    impl Drop for ResetProgress {
+        fn drop(&mut self) {
+            // SAFETY: the read keeps this connection open through the measurement.
+            unsafe { ffi::sqlite3_progress_handler(self.0, 0, None, std::ptr::null_mut()) };
+        }
+    }
+
+    let w = World::new("watch-indexed-hosts");
+    let s = w.studio("KRNL");
+    let (key, hash) = w.key(&s, "Watch device");
+    let token = w.raw_key("Watch device");
+    w.ok(&hash, "runner@watch", "checkin", json!({}));
+    let host = w.member(&s, "runner@watch");
+    let named = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "agent", "name": "Named", "agent": { "keyId": key, "hostId": host } }),
+    );
+    let id = w.put(
+        Table::Runs,
+        json!({ "workspaceId": s.ws, "status": "queued", "agentId": named, "expiresAt": now_ms() + 60_000.0 }),
+    );
+    let args = json!({ "token": token, "agent": "runner@watch", "agents": ["runner@watch", "unregistered@watch"], "device": "watch" });
+    let cost = || {
+        w.app
+            .store
+            .read(|r| {
+                let steps = Cell::new(0usize);
+                let conn = r.conn();
+                // SAFETY: r owns the connection for this read and steps outlives the callback.
+                let handle = unsafe { conn.handle() };
+                let progress = ResetProgress(handle);
+                // SAFETY: progress is dropped before steps, even if the query unwinds.
+                unsafe {
+                    ffi::sqlite3_progress_handler(
+                        handle,
+                        1,
+                        Some(step),
+                        (&steps as *const Cell<usize>).cast_mut().cast(),
+                    )
+                };
+                let ctx = Ctx::new(&w.app, &w.app.identity);
+                let reply = super::runner_watch(&ctx, r, args.clone());
+                drop(progress);
+                let answer = reply?.into_inner();
+                assert_eq!(answer["queued"][0]["id"], id);
+                Ok(steps.get())
+            })
+            .unwrap()
+    };
+    let only_hosts = cost();
+    w.app
+        .store
+        .write(|write| {
+            for i in 0..2000 {
+                write.insert(
+                    Table::Members,
+                    f::fields(json!({
+                        "workspaceId": s.ws, "kind": "agent", "name": format!("Unrelated {i}"),
+                        "agent": { "keyId": key, "hostId": "other host" },
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let with_noise = cost();
+    assert!(with_noise <= only_hosts + 200, "{only_hosts} operations without noise, {with_noise} with it");
 }

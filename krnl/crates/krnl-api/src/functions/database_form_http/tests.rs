@@ -318,7 +318,7 @@ async fn streaming_size_fatal_utf8_and_body_shapes_are_visible_errors() {
         assert!(html.contains("could not read your submission"));
         assert!(!html.contains("We will be in touch."));
     }
-    // TS: hub/convex/databaseFormHttp.ts:56 compares the header's first part exactly, after Headers has trimmed the
+    // TS: hub/convex/databaseFormHttp.ts:51 compares the header's first part exactly, after Headers has trimmed the
     // value's ends.
     for kind in ["text/plain", "Application/JSON", "application/json ;charset=utf-8", ""] {
         assert_eq!(f.request("POST", &path, kind, Body::from("{}"), "192.0.2.1", &[]).await.0, 400, "{kind:?}");
@@ -421,7 +421,7 @@ async fn retry_keeps_escaped_answers_current_options_and_all_widgets() {
     assert_eq!(own["__proto__"], json!(["one", "two"]));
     assert_eq!(own["constructor"], "own");
     assert_eq!(own["toString"], "own");
-    // TS: hub/convex/databaseFormHttp.ts:58 `new URLSearchParams(text)` drops one leading "?", and only one.
+    // TS: hub/convex/databaseFormHttp.ts:53 `new URLSearchParams(text)` drops one leading "?", and only one.
     let leading = read_values(
         Request::builder()
             .header("content-type", "application/x-www-form-urlencoded")
@@ -530,6 +530,82 @@ async fn full_attempt_and_failed_save_keep_answers_and_rollback_daily_budget() {
     }
 }
 
+// TS: hub/convex/databaseForms.test.ts:827. A question and the check can have the same underlying name.
+#[tokio::test]
+async fn a_question_named_after_the_proof_field_is_saved_separately() {
+    let mut f = fixture("form-http-answer-prefix");
+    let database = f.ui("databases:get", json!({}));
+    let mut properties = database["database"]["properties"].as_array().unwrap().clone();
+    properties.push(json!({"id":TURNSTILE_FIELD,"name":"Notes","type":"text"}));
+    f.ui("databases:properties", json!({"properties":properties}));
+    let forms = f.ui("databaseForms:list", json!({}));
+    let mut fields = forms[0]["fields"].as_array().unwrap().clone();
+    fields.push(json!({"propertyId":TURNSTILE_FIELD,"label":"Notes","required":true,"help":""}));
+    f.ui(
+        "databaseForms:save",
+        json!({"formId":f.form,"name":"Contact us","fields":fields,"defaults":{},"thankYou":"Thanks"}),
+    );
+    let path = format!("/api/forms/{}", f.token);
+    let (_, _, html) = f.get(&path, "192.0.2.1").await;
+    assert!(html.contains("name=\"answer.cf-turnstile-response\""));
+    assert!(html.contains("name=\"answer.title\""));
+    let path = format!("{path}?answers=1");
+    assert!(html.contains(&format!("action=\"{path}\"")));
+    let kind = "application/x-www-form-urlencoded";
+    let plain =
+        Body::from("answer.title=Plain&answer.email=ok%40example.com&answer.cf-turnstile-response=Without+proof");
+    assert_eq!(f.request("POST", &path, kind, plain, "192.0.2.1", &[]).await.0, 200);
+
+    f.configure(
+        "site",
+        "secret",
+        Arc::new(|_, proof| {
+            assert_eq!(proof, "proof-1");
+            Ok((200, br#"{"success":true}"#.to_vec()))
+        }),
+    );
+    let checked = Body::from("answer.title=Checked&answer.email=ok%40example.com&answer.cf-turnstile-response=With+proof&cf-turnstile-response=proof-1");
+    assert_eq!(f.request("POST", &path, kind, checked, "192.0.2.2", &[]).await.0, 200);
+    let values: Vec<_> = f.rows().into_iter().map(|row| row["values"][TURNSTILE_FIELD].clone()).collect();
+    assert_eq!(values, [json!("Without proof"), json!("With proof")]);
+}
+
+// TS: hub/convex/databaseForms.test.ts:55
+#[tokio::test]
+async fn legacy_names_and_versioned_encoding_accept_submissions_at_the_old_byte_limit() {
+    let f = fixture("form-encoding-limit");
+    let properties = json!([
+        {"id":"title","name":"Name","type":"title"},
+        {"id":"one","name":"One","type":"text"},
+        {"id":"two","name":"Two","type":"text"},
+    ]);
+    f.ui("databases:properties", json!({"properties":properties}));
+    let fields: Vec<_> = ["title", "one", "two"]
+        .into_iter()
+        .map(|id| json!({"propertyId":id,"label":id,"required":true,"help":""}))
+        .collect();
+    f.ui(
+        "databaseForms:save",
+        json!({"formId":f.form,"name":"Lengths","fields":fields,"defaults":{},"thankYou":"Thanks"}),
+    );
+    let path = format!("/api/forms/{}", f.token);
+    let kind = "application/x-www-form-urlencoded";
+    let text = "%E2%82%AC".repeat(14_000);
+    let mut old = format!("title=Old&answer.title=Ignored&one={text}&two={text}&ignored=");
+    let fill = "x".repeat(FORM_BODY_LIMIT - old.len());
+    old.push_str(&fill);
+    assert_eq!(old.len(), FORM_BODY_LIMIT);
+    assert_eq!(f.request("POST", &path, kind, Body::from(old), "192.0.2.1", &[]).await.0, 200);
+    let new = format!("answer.title=New&answer.one={text}&answer.two={text}&ignored={fill}{}", "x".repeat(30));
+    assert!(new.len() > FORM_BODY_LIMIT);
+    let action = format!("{path}?answers=1");
+    assert_eq!(f.request("POST", &action, kind, Body::from(new), "192.0.2.2", &[]).await.0, 200);
+    assert_eq!(
+        f.rows().iter().map(|row| row["values"]["title"].clone()).collect::<Vec<_>>(),
+        [json!("Old"), json!("New")]
+    );
+}
+
 // TS: hub/convex/databaseForms.test.ts:688,725,758,772. Configured proofs here are fixtures, never live Cloudflare calls.
 #[tokio::test]
 async fn configured_proof_missing_pass_failed_and_unavailable_preserve_source_order() {
@@ -622,7 +698,7 @@ async fn incomplete_settings_take_no_answers_or_body_bytes() {
     }
 }
 
-// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:139,163,173,207. Revocation after read, at body or proof, never redirects or saves.
+// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:134,163,173,207. Revocation after read, at body or proof, never redirects or saves.
 #[tokio::test]
 async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     let f = fixture("form-http-revoke-body");
@@ -680,7 +756,7 @@ async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     assert!(f.bucket(&FORM_IP, &caller_key(Some("192.0.2.1"))).is_some());
 }
 
-// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:109. Limit before form lookup; only socket addresses count.
+// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:104. Limit before form lookup; only socket addresses count.
 #[tokio::test]
 async fn page_turn_is_private_address_scoped_and_precedes_lookup() {
     let f = fixture("form-http-page-limit");

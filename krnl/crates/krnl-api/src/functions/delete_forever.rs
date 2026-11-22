@@ -19,15 +19,15 @@ use super::database_relations::random_uuid;
 use super::database_runtime::database_descendants;
 use super::database_shared::display_value;
 use super::databases::{update_for, RowEdit};
-use super::issues::leave_family;
+use super::issues::{assert_may_leave_family, leave_family};
 use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::many::{each_once, MANY_MAX};
-use super::purge::{census, purge_within, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
+use super::purge::{census, purge_from, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
 use super::what_changed::links_of;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, active_deletion, assert_can_at, decider_for, is_admin, require_member, seen_member, visible_project_ids,
-    Decision, Feature, Level, Place,
+    Access, Decision, Feature, Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -498,6 +498,9 @@ fn allowed(ctx: &Ctx, r: &Read, me: &Doc, t: &Target) -> AppResult<Item> {
         _ => return Err(fail("not_found", format!("No such {}", t.kind()))),
     };
     right_to(ctx, r, me, t, &item)?;
+    if let Target::Issue(_) = t {
+        assert_may_leave_family(ctx, r, me, &item.row)?;
+    }
     Ok(item)
 }
 
@@ -524,6 +527,7 @@ fn delete_allowed(
 ) -> AppResult<bool> {
     let log = active_deletion(w, t.id())?;
     let options = Options { by: Some(id_of(me).to_owned()), deletion_id: log.as_ref().map(|l| id_of(l).to_owned()) };
+    let origin = crate::storage::file_origin(ctx.app);
     if let Target::Project(project_id) = t {
         // A project can take more than one call to go. Until it has, it is closed to everyone (access) and
         // nothing restores it or moves into it. Asked again after a batch failed, it carries on from its log.
@@ -545,7 +549,7 @@ fn delete_allowed(
                 format!("A change from GitHub may still be on its way to what changed?. Try again in {minutes}."),
             ));
         }
-        let progress = purge_within(w, &t.root(), options, budget)?;
+        let progress = purge_from(w, &t.root(), options, budget, None, Some(&origin))?;
         if !progress.done {
             let deleting_at = project.get("deletingAt").filter(|v| !v.is_null()).cloned();
             w.patch(
@@ -561,12 +565,12 @@ fn delete_allowed(
     }
     // Its parent counts one fewer, and its sub-issues stay as issues of their own.
     if matches!(t, Target::Issue(_)) && log.is_none() {
-        leave_family(w, &item.row, id_of(me), "deleted for good")?;
+        leave_family(ctx, w, &item.row, me, "deleted for good")?;
     }
     if let Target::Row(_) = t {
         return delete_row(ctx, w, me, &item.row, budget);
     }
-    Ok(purge_within(w, &t.root(), options, budget)?.done)
+    Ok(purge_from(w, &t.root(), options, budget, None, Some(&origin))?.done)
 }
 
 /// A row goes with its sub-items. Each is archived first, as Archive does it, so other rows' relations to it
@@ -578,24 +582,43 @@ fn delete_row(ctx: &Ctx, w: &Write, me: &Doc, row: &Doc, mut budget: Option<&mut
         Value::Object(w.get(Table::Databases, database_id)?.ok_or_else(|| fail("not_found", "No such row"))?);
     let batch_id = random_uuid();
     let archive = RowEdit { order: None, archived: Some(true), archive_children: Some(true) };
+    let mut below = database_descendants(w, database_id, id_of(row))?;
+    let depth = |r: &Value| r.get("ancestors").and_then(Value::as_array).map_or(0, Vec::len);
+    below.sort_by_key(|r| std::cmp::Reverse(depth(r)));
+    let ids: Vec<&str> = below.iter().filter_map(|r| r["_id"].as_str()).chain([id_of(row)]).collect();
+    let mut places = std::collections::HashMap::new();
+    for &id in &ids {
+        let Some(before) = w.get(Table::DatabaseRows, id)?.filter(|r| !truthy(r.get("archived"))) else { continue };
+        let Some(page_id) = before.get("pageId").and_then(Value::as_str) else { continue };
+        let Some(page) = w.get(Table::Docs, page_id)? else { continue };
+        if !truthy(page.get("parentId"))
+            && !truthy(page.get("databaseTemplateId"))
+            && str_of(&page, "databaseRowId") == id
+            && page.get("workspaceId") == database.get("workspaceId")
+            && page.get("projectId") == database.get("projectId")
+            && !truthy(database.get("archived"))
+        {
+            let place = Access::resolve_doc_place(w, &page, None)?;
+            let mut scope = fields(json!({ "docId": page_id }));
+            scope.extend(place.project_id.map(|id| ("projectId".into(), json!(id))));
+            scope.extend(place.folder_id.map(|id| ("folderId".into(), json!(id))));
+            places.insert(id, scope);
+        }
+    }
     if !truthy(row.get("archived")) {
         update_for(ctx, w, me, &database, id_of(row), &json!({}), &batch_id, archive)?;
     }
-    let mut below = database_descendants(w, database_id, id_of(row))?;
-    let depth = |r: &Value| r.get("ancestors").and_then(Value::as_array).map_or(0, Vec::len);
-    // Stable, as Array.prototype.sort is.
-    below.sort_by_key(|r| std::cmp::Reverse(depth(r)));
-    let ids: Vec<String> = below.iter().map(|r| r["_id"].as_str().unwrap_or_default().to_owned()).collect();
-    for id in &ids {
+    for id in &ids[..ids.len() - 1] {
         if !w.get(Table::DatabaseRows, id)?.is_some_and(|r| truthy(r.get("archived"))) {
             update_for(ctx, w, me, &database, id, &json!({}), &batch_id, archive)?;
         }
     }
+    let origin = crate::storage::file_origin(ctx.app);
     let mut done = true;
-    for id in ids.iter().map(String::as_str).chain([id_of(row)]) {
+    for id in ids {
         let root = Root { kind: RootKind::Row, id: id.to_owned() };
         let by = Options { by: Some(id_of(me).to_owned()), deletion_id: None };
-        done = purge_within(w, &root, by, budget.as_deref_mut())?.done && done;
+        done = purge_from(w, &root, by, budget.as_deref_mut(), places.remove(id), Some(&origin))?.done && done;
     }
     Ok(done)
 }

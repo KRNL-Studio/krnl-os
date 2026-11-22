@@ -563,6 +563,7 @@ fn remove_rest(app: &App, w: &Write, a: Value) -> AppResult<Value> {
 
 // TS: folders.ts:262 `removeBatch`
 fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
+    super::files_access::rebase_retained_files(w, f, all)?;
     let project_id = str_of(f, "projectId");
     let up = opt(f, "parentId");
     let mut moved = 0;

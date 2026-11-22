@@ -39,7 +39,7 @@ export function verifySignature(secret: string, body: string, header: string | n
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
-export type State = { w: string; m: string; p: string; exp: number };
+export type State = { w: string; m: string; p: string; exp: number; nonce?: string };
 
 const stateKey = (secret: string) => hmac(secret, 'atlas-github-state').toString('hex');
 
@@ -61,6 +61,45 @@ export function readState(secret: string, raw: string | null, now = Date.now()):
   } catch {
     return null;
   }
+}
+
+export const GITHUB_SETUP_COOKIE = 'krnl_github_setup';
+export const GITHUB_SESSION_COOKIE = 'krnl_github_session';
+export type SetupSession = { user: string; sid: string };
+const sessionValue = (session: SetupSession) => Buffer.from(JSON.stringify([session.user, session.sid])).toString('base64url');
+const browserProof = (secret: string, state: string, session: SetupSession) =>
+  hmac(secret, `krnl-github-browser:${sessionValue(session)}:${state}`);
+
+export function githubSessionCookie(session: SetupSession | null, maxAge: number) {
+  const secret = process.env.GITHUB_WEBHOOK_SECRET;
+  const body = session && secret ? sessionValue(session) : '';
+  const value = body && secret ? `${body}.${hmac(secret, `krnl-github-session:${body}`).toString('hex')}` : '';
+  return `${GITHUB_SESSION_COOKIE}=${value}; Path=/api/github/setup; Max-Age=${value ? maxAge : 0}; HttpOnly; SameSite=Lax; Secure`;
+}
+
+export function readGithubSession(secret: string, value: string | null): SetupSession | null {
+  const [body, proof, extra] = (value ?? '').split('.');
+  if (!body || extra !== undefined || !proof || !/^[0-9a-f]{64}$/.test(proof) ||
+    !timingSafeEqual(hmac(secret, `krnl-github-session:${body}`), Buffer.from(proof, 'hex'))) return null;
+  try {
+    const [user, sid] = JSON.parse(Buffer.from(body, 'base64url').toString());
+    return typeof user === 'string' && user && typeof sid === 'string' && sid ? { user, sid } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Issued only for a successful, authenticated connectUrl RPC. The URL never carries the proof. */
+export function githubSetupCookie(url: string, session: SetupSession, secure: boolean) {
+  const secret = githubConfig()?.webhookSecret;
+  const raw = new URL(url).searchParams.get('state');
+  if (!secret || !raw || !readState(secret, raw)?.nonce) return null;
+  return `${GITHUB_SETUP_COOKIE}=${browserProof(secret, raw, session).toString('hex')}; Path=/api/github/setup; Max-Age=3600; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+}
+
+export function verifySetupCookie(secret: string, raw: string, session: SetupSession, cookie: string | null) {
+  if (!cookie || !/^[0-9a-f]{64}$/.test(cookie)) return false;
+  return timingSafeEqual(browserProof(secret, raw, session), Buffer.from(cookie, 'hex'));
 }
 
 const KEY_RE = new RegExp(`(?<![A-Za-z0-9])([A-Za-z0-9]{1,${KEY_MAX}})-(\\d{1,7})(?![0-9])`, 'g');

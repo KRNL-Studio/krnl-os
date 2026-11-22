@@ -8,7 +8,7 @@ import { setup, signIn } from '../tests/setup';
 
 /* Rohit owns the workspace and the MacBook, whose runner hosts lead, scout and codex. */
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });
@@ -92,8 +92,65 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
   expect(await offered()).toContain(runs[1]._id);
 });
 
+test('a queued mention uses the sender’s current run policy and keeps different starters separate', async () => {
+  const w = await world();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  const samId = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'Sam')!.member._id;
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.ids.lead}> first request` });
+  const ask = (body: string) => sam.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.lead}> ${body}` });
+  const [own] = await w.runsOf(w.ids.lead);
+  await ask('denied request');
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(1);
+  expect((await w.runOf(own._id)).prompt).toBe(own.prompt);
+
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [samId], dailyLimit: 1, overrides: [] } });
+  await ask('allowed request');
+  const runs = await w.runsOf(w.ids.lead);
+  expect(runs).toHaveLength(2);
+  const hers = runs.find((r) => r.starterId === samId);
+  expect(hers).toMatchObject({ afterRunId: own._id, accountableStarterIds: [samId] });
+  expect(hers.prompt).toContain('allowed request');
+  await ask('over quota');
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(2);
+  expect((await w.runOf(hers._id)).prompt).toBe(hers.prompt);
+});
+
+test('summon records its reply thread and mentions find it past older queued runs', async () => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Launch notes' });
+  const reply = await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: 'Add the date' });
+  await w.t.run(async (ctx) => {
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', {
+      workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, projectId: w.res,
+      channelId: w.general, prompt: `Unrelated request ${n}`, status: 'queued', expiresAt: Date.now() + 60_000,
+    });
+  });
+  const started = await w.http(w.key, 'summon', { to: 'cursor@mac', prompt: 'Draft the release notes', thread: reply }, 'claude-code@mac');
+  expect(started).toMatchObject({ status: 200, result: { run: expect.any(String) } });
+  expect(await w.runOf(started.result.run)).toMatchObject({ threadId: root, channelId: w.general });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.scout}> send a summary too` });
+  expect((await w.runsOf(w.ids.scout)).find((r) => r.afterRunId === started.result.run)).toMatchObject({ threadId: root });
+});
+
+test.each([true, false])('a mention finds a legacy summon with recorded channel %s', async (hasChannel) => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Launch notes' });
+  const legacy = await w.t.run(async (ctx) => {
+    const r = { workspaceId: w.ws, agentId: w.ids.scout, requestedBy: w.ids.rohit, channelId: hasChannel ? w.general : undefined, status: 'queued' as const, expiresAt: Date.now() + 60_000 };
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Unrelated request ${n}` });
+    const id = await ctx.db.insert('runs', { ...r, prompt: `Reply in thread ${root}` });
+    for (let n = 0; n < 51; n++) await ctx.db.insert('runs', { ...r, prompt: `Other request ${n}` });
+    return id;
+  });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: root, body: `<@${w.ids.scout}> send a summary too` });
+  const followUp = await w.t.run((ctx) => ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', root)).first());
+  expect(followUp).toMatchObject({ afterRunId: legacy });
+});
+
 test('3. pairing a device with the same name does not take over someone else’s agents', async () => {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, role: 'admin' });
@@ -211,4 +268,40 @@ test('an issue mention goes to the live claim session without starting a duplica
   const notices = await w.t.run((ctx) => ctx.db.query('notifications')
     .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.lead)).take(2));
   expect(notices).toHaveLength(1);
+});
+
+test('queue maintenance checks a legacy requeue whose original job already ran', async () => {
+  const w = await world();
+  const runId = await w.owner.action(api.runs.start, { agentId: w.ids.lead, prompt: 'Legacy' });
+  await w.t.run((ctx) => ctx.db.patch('runs', runId, { status: 'running' }));
+  await w.t.mutation(internal.runs.checkQueued, { runId });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('runs', runId, { status: 'queued', deviceKeyId: undefined });
+    const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', w.ids.lead)).unique();
+    await ctx.db.patch('agentStatus', status!._id, { lastSeen: Date.now() - 60 * 60_000 });
+  });
+
+  await w.t.mutation(internal.runs.repairLegacyQueue, {});
+  expect(await w.runOf(runId)).toMatchObject({ status: 'failed', tail: expect.stringContaining('has not been heard from') });
+  expect((await w.inbox()).map((entry) => entry.n.title)).toContain('claude-code@mac did not start');
+});
+
+test('a sealed hand-off uses its parent thread quota when given another thread', async () => {
+  const w = await world();
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.ids.lead}> work here` });
+  const other = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Other conversation' });
+  const parent = (await w.lastRun(w.ids.lead))!;
+  const token = await w.claim(parent._id);
+  await w.t.run(async (ctx) => {
+    for (let i = 0; i < 9; i++) await ctx.db.insert('runs', {
+      workspaceId: w.ws, agentId: w.ids.codex, requestedBy: w.ids.lead, threadId: root,
+      depth: 1, prompt: 'Earlier hand-off', status: 'done', expiresAt: Date.now() + 60_000,
+    });
+  });
+  expect(await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'Please help', thread: other })).toMatchObject({ status: 200 });
+  expect(await w.lastRun(w.ids.scout)).toMatchObject({ threadId: other, threadQuotaId: root });
+  expect(await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'One more', thread: other })).toMatchObject({
+    status: 429, error: { code: 'rate_limited', message: expect.stringContaining('10 runs here') },
+  });
+  expect(await w.runsOf(w.ids.scout)).toHaveLength(1);
 });

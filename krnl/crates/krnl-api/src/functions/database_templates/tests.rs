@@ -167,6 +167,7 @@ fn dynamic_tokens_resolve_at_creation_time() {
 #[test]
 fn template_attachments_are_privately_copied_and_survive_template_removal() {
     let d = fixture("template-files");
+    d.w.app.port.set(32123).unwrap();
     let id = d.save("With image", json!({}));
     let source = d.templates()[0]["pageId"].clone();
     let storage_id =
@@ -191,12 +192,21 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
             })
             .unwrap();
     d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":source,"storageId":storage_id,"name":"Image","size":3,"contentType":"image/png","createdBy":d.w.me}));
-    d.body(&source,json!([
-        {"type":"image","props":{"url":format!("atlas://file/{storage_id}")}},
-        {"type":"image","props":{"url":format!("https://atlas.test/api/storage/template-image?storageId={storage_id}&token=old-token")}},
-        {"type":"image","props":{"url":format!("https://example.com/image?storageId={storage_id}")}},
-        {"type":"paragraph","content":format!("Literal storageId={storage_id}")}
-    ]));
+    let origin = crate::storage::public_origin(&d.w.app);
+    let escaped = format!("%{:x}{}", storage_id.as_bytes()[0], &storage_id[1..]);
+    let external = format!("https://example.com/api/storage/template-image?storageId={storage_id}&mode=1#image");
+    d.body(
+        &source,
+        json!([
+            {"type":"image","props":{"url":format!("atlas://file/{storage_id}")}},
+            {"type":"image","props":{"url":format!("{origin}/api/storage/template-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":format!("http://localhost:32123/api/storage/template-image?storageId={storage_id}")}},
+            {"type":"image","props":{"url":format!("/api/storage/template-image?storageId={escaped}")}},
+            {"type":"image","props":{"url":external}},
+            {"type":"image","props":{"url":format!("https://example.com/image?storageId={storage_id}")}},
+            {"type":"paragraph","content":format!("Literal storageId={storage_id}")}
+        ]),
+    );
     d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"files":[storage_id]}}));
     let other = d.w.ok(
         &d.w.owner,
@@ -230,12 +240,25 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
     assert_eq!(history["page"][0]["kind"], "created");
     let markdown = d.markdown(&row["pageId"]);
     let copied = str_of(&attachment, "storageId");
-    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 2);
-    assert!(!markdown.contains("/api/storage/template-image"));
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 4);
+    assert!(markdown.contains(&external));
     assert!(!markdown.contains("old-token"));
-    assert!(markdown.contains(&format!("https://example.com/image?storageId={copied}")));
-    assert!(markdown.contains(&format!("Literal storageId={copied}")));
-    assert!(!markdown.contains(&storage_id));
+    assert!(markdown.contains(&format!("https://example.com/image?storageId={storage_id}")));
+    assert!(markdown.contains(&format!("Literal storageId={storage_id}")));
+    // TS: databaseTemplates.test.ts:212. Duplicating a row uses its page and values, even with a default template.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"text":"Default note"}}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    let copies = d.call("databaseRowCopies:duplicate", json!({"rowIds":added["ids"]}));
+    let row_copy = d.row(&copies["ids"][0]);
+    let copy_files = d.w.ok(&d.w.owner, "filesAccess:list", json!({"docId":row_copy["pageId"]}));
+    assert_eq!(copy_files.as_array().unwrap().len(), 1);
+    assert_ne!(copy_files[0]["storageId"], attachment["storageId"]);
+    assert_eq!(row_copy["values"]["files"], json!([copy_files[0]["storageId"]]));
+    assert!(row_copy["values"].get("text").is_none());
+    let duplicated_page = d.markdown(&row_copy["pageId"]);
+    let copied_id = copy_files[0]["storageId"].as_str().unwrap();
+    assert_eq!(duplicated_page.matches(&format!("atlas://file/{copied_id}")).count(), 4);
+    assert!(duplicated_page.contains(&external));
     d.call("databaseTemplates:remove", json!({"templateId":id}));
     assert!(!d.w.ok(&d.w.owner, "docs:get", json!({"docId":row["pageId"]})).is_null());
     let count: i64 =
@@ -243,10 +266,10 @@ fn template_attachments_are_privately_copied_and_survive_template_removal() {
             .store
             .read(|r| Ok(r.conn().query_row("select count(distinct id) from fileChunks", [], |r| r.get(0))?))
             .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
 }
 
-// TS: databaseTemplates.test.ts:225 "viewers cannot write templates or their bodies; current private folders govern every template path"
+// TS: databaseTemplates.test.ts:228 "viewers cannot write templates or their bodies; current private folders govern every template path"
 #[test]
 fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern_every_template_path() {
     let d = fixture("template-viewer");
@@ -289,7 +312,7 @@ fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern
     d.w.refused(&viewer, "prosemirror:getSnapshot", json!({"id":template["pageId"]}));
 }
 
-// TS: databaseTemplates.test.ts:268 "schema changes drop presets the new schema rejects, so rows still create and import"
+// TS: databaseTemplates.test.ts:271 "schema changes drop presets the new schema rejects, so rows still create and import"
 #[test]
 fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_import() {
     let d = fixture("template-schema");
@@ -308,7 +331,7 @@ fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_i
     assert_eq!(d.templates()[0]["values"], json!({"title":"Preset"}));
 }
 
-// TS: databaseTemplates.test.ts:295 "email addresses that contain a token are literal text, while standalone tokens still expand"
+// TS: databaseTemplates.test.ts:298 "email addresses that contain a token are literal text, while standalone tokens still expand"
 #[test]
 fn email_addresses_that_contain_a_token_are_literal_text_while_standalone_tokens_still_expand() {
     let me = fields(json!({"name":"Rohit","_id":"member-1"}));

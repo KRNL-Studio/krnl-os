@@ -214,8 +214,12 @@ fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() 
     assert_eq!(read(&w, &w.owner, &project, opts), b, "deleting the cursor row must not move the boundary");
     remove(&w, &tied[0]);
     let c = read(&w, &w.owner, &project, json!({ "numItems": 2, "cursor": b["continueCursor"] }));
-    assert_eq!(ids(&c), [published, oldest]);
-    assert_eq!((c["isDone"].clone(), c["continueCursor"].clone()), (json!(true), json!("_end_cursor")));
+    // TS: hub/server/engine/runtime.ts:884-900. With no anchor, the wider bound can repeat a tie.
+    assert_eq!(ids(&c), [tied[1].clone(), published]);
+    assert_eq!(c["isDone"], false);
+    let d = read(&w, &w.owner, &project, json!({ "numItems": 2, "cursor": c["continueCursor"] }));
+    assert_eq!(ids(&d), [oldest]);
+    assert_eq!((d["isDone"].clone(), d["continueCursor"].clone()), (json!(true), json!("_end_cursor")));
     assert!(ids(&read(
         &w,
         &w.owner,

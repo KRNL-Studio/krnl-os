@@ -19,7 +19,7 @@ async function world() {
     return id;
   };
   const stateOf = async (id: string) => (await sql.unsafe(`select doc from ${t.schema}.documents where id = $1`, [id]))[0]?.doc;
-  return { t, job, stateOf };
+  return { t, job, stateOf, userId };
 }
 
 test('a job whose instance died mid-run is run again, or failed if it is an action, and a live one is left alone', async () => {
@@ -51,6 +51,27 @@ test('a running job renews its lease, and a finished one records when it finishe
   const doc = await stateOf(row.id);
   expect(doc.state.kind).toBe('success');
   expect(doc.completedTime).toBeGreaterThanOrEqual(before);
+});
+
+test('a scheduled mutation rolls back if writing its success fails', async () => {
+  const { t, userId, job, stateOf } = await world();
+  const session = await t.run((ctx) => ctx.db.insert('historySessions', {
+    userId, source: 'claude', sourceId: 'kept', title: 'Keep on rollback', project: 'Test',
+    startedAt: 1, endedAt: 2, messageCount: 0, searchText: '',
+  }));
+  const id = await job('history:clearBatch', { kind: 'pending' });
+  await sql.unsafe(`
+    create function ${t.schema}.refuse_success() returns trigger language plpgsql as $$
+    begin
+      if new.doc->'state'->>'kind' = 'success' then raise exception 'could not settle the scheduled mutation'; end if;
+      return new;
+    end $$;
+    create trigger refuse_success before update on ${t.schema}.documents
+      for each row when (old.tbl = '_scheduled_functions') execute function ${t.schema}.refuse_success();
+  `);
+  await t.withEngine(() => runDueJobs());
+  expect(await t.run((ctx) => ctx.db.get('historySessions', session))).not.toBeNull();
+  expect((await stateOf(id)).state.kind).toBe('failed');
 });
 
 test('the sweep reads due jobs through an index, and purges finished jobs past the retention', async () => {

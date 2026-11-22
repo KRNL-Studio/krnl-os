@@ -9,7 +9,7 @@ const A = '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40';
 const MINUTE = 60_000;
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Resume' });

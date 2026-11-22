@@ -7,7 +7,7 @@
  * long is refused with its path (`cards[2].title`), never cut short or ignored.
  */
 import { fail } from './access';
-import { applyBoardOp, findCard, findPart, MAX_BOARD, MAX_OP, type BoardNode, type BoardOp } from './boardOps';
+import { applyBoardOp, findCard, findPart, MAX_BOARD, MAX_OP, stringifyBoard, type BoardNode, type BoardOp } from './boardOps';
 
 export { MAX_BOARD };
 
@@ -514,12 +514,12 @@ export class BoardWriter {
   apply(op: BoardOp, label = LABELS[op.type] ?? 'Change') {
     // The op is written down before it is applied: applying it puts its card or part on the board,
     // and a later edit in the same call must not change what was recorded.
-    const text = JSON.stringify(op);
+    const text = stringifyBoard(op);
     const inverse = applyBoardOp(this.board, op);
     if (!inverse) fail('bad_request', `That change cannot be made to this board (${op.type})`);
     // A patch lists a field it adds in `unset` (boardOps.ts). Elsewhere a value that was missing, a card's
     // place before it was placed, is stored as null, which the canvas reads as missing: JSON would drop it.
-    const inv = JSON.stringify(inverse, (_key, value: unknown) => (value === undefined ? null : value));
+    const inv = stringifyBoard(inverse, true);
     if (text.length + inv.length > MAX_OP) fail('bad_request', 'One change is too large; make the card smaller');
     this.ops.push({ op: text, inv, label });
   }
@@ -528,7 +528,7 @@ export class BoardWriter {
   checkSize() {
     const unplaced = countCards(this.board, (c) => c.x === undefined);
     // The canvas adds a position to each card it places; leave room for it.
-    const size = JSON.stringify(this.board).length + unplaced * 40;
+    const size = stringifyBoard(this.board).length + unplaced * 40;
     if (size > MAX_BOARD)
       fail(
         'bad_request',
@@ -553,15 +553,16 @@ export class BoardWriter {
 
 function countCards(board: BoardNode, test: (c: Obj) => boolean) {
   let n = 0;
-  const walk = (cards: unknown) => {
-    if (!Array.isArray(cards)) return;
+  const pending = [board.cards];
+  while (pending.length) {
+    const cards = pending.pop();
+    if (!Array.isArray(cards)) continue;
     for (const c of cards)
       if (isObject(c)) {
         if (test(c)) n++;
-        walk(c.children);
+        pending.push(c.children);
       }
-  };
-  walk(board.cards);
+  }
   return n;
 }
 

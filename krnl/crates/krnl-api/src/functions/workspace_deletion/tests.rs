@@ -13,7 +13,7 @@ fn end(w: &World) {
     w.app.store.write(|tx| Ok(end_runs(tx, &w.ws)?)).unwrap();
 }
 
-// TS: hub/convex/workspaceDeletion.ts:123-136; workspaceDeletion.test.ts:127-185, queued/running
+// TS: hub/convex/workspaceDeletion.ts:124-137; workspaceDeletion.test.ts:127-185, queued/running
 // subset only. The hosted test's scheduling, purge and byte-removal assertions are not ported.
 #[test]
 fn end_runs_drains_queued_then_running_batches_with_one_time_and_preserves_other_rows() {
@@ -85,7 +85,7 @@ fn end_runs_drains_queued_then_running_batches_with_one_time_and_preserves_other
     }
 }
 
-// TS: hub/convex/accountDeletion.ts:153-154 ends the membership before endRuns.
+// TS: hub/convex/accountDeletion.ts:154-155 ends the membership before endRuns.
 #[test]
 fn end_runs_keeps_prior_membership_failure_tail_and_time() {
     let w = World::new("end-runs-member-first");

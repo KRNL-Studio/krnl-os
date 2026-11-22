@@ -1,7 +1,7 @@
 //! A member's own access: their membership, their grants and projects, and the refusals
 //! (lib/access.ts:37-402, 665-684).
 
-use krnl_core::access::Walk;
+use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
@@ -71,6 +71,19 @@ pub(crate) fn key_agents<'r, 'c>(
     let walk = r.scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?;
     let key_id = key_id.to_owned();
     Ok(walk.filter(move |m| m.get("agent").and_then(|a| a.get("keyId")) == Some(&json!(key_id)) && not_removed(m)))
+}
+
+// TS: hub/convex/lib/access.ts:701
+pub(crate) fn named_runner_agents(r: &Read, key: &Doc, host: &Doc, viewer: &Viewer) -> AppResult<Vec<Visible<Doc>>> {
+    let range = Index::get(Table::Members, "by_workspaceId_and_agentKeyId_and_hostId")?
+        .eq("workspaceId", workspace(host))
+        .eq("agent.keyId", id(key))
+        .eq("agent.hostId", id(host));
+    Ok(r.walk(&range, Order::Asc, None)?.filter(|m| not_removed(m) && !m.contains_key("archivedAt")).visible_take(
+        viewer,
+        &super::in_workspace,
+        200,
+    ))
 }
 
 pub fn is_admin(m: &Doc) -> bool {

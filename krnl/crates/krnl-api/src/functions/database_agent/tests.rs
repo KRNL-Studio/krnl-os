@@ -24,13 +24,8 @@ impl Fixture {
             crate::rpc::Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.w.app, &identity);
         let args = self.args(more);
-        let call = crate::functions::agent_api::Call {
-            token_hash: &self.key,
-            agent: AS,
-            action,
-            args: &args,
-            session_id: None,
-        };
+        let call =
+            crate::functions::agent_api::Call { token_hash: &self.key, agent: AS, action, args: &args, session: None };
         self.w
             .app
             .store
@@ -125,7 +120,7 @@ fn typed_databases_paging_and_guarded_rich_pages() {
                         agent: AS,
                         action: "db_row_page",
                         args: &read_args,
-                        session_id: None,
+                        session: None,
                     },
                 )
                 .err()
@@ -1719,7 +1714,7 @@ fn multi_select_contains_refuses_unknown_label() {
     );
 }
 
-// TS: hub/convex/agentApi.ts:3148. The route prepares computed values in a mutation, then reads them in a snapshot.
+// TS: hub/convex/agentApi.ts:3149. The route prepares computed values in a mutation, then reads them in a snapshot.
 #[test]
 fn prepared_query_through_agent_route_writes_and_plain_query_uses_read_path() {
     use crate::functions::agent_api::{handle_read, Answered, Call};
@@ -1753,7 +1748,7 @@ fn prepared_query_through_agent_route_writes_and_plain_query_uses_read_path() {
                 let result = handle_read(
                     &ctx,
                     r,
-                    &Call { token_hash: &key, agent: "query-route", action: "db_query", args: &args, session_id: None },
+                    &Call { token_hash: &key, agent: "query-route", action: "db_query", args: &args, session: None },
                 )?;
                 let Answered::Done(value) = result else { panic!("the route did not make its first member") };
                 Ok(value.into_inner())

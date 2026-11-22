@@ -198,7 +198,11 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         folder_ids: None,
     };
     let result = page_for(ctx, r, me, &args)?;
-    Ok(result.map(|mut v| {
+    try_map(result, |mut v| {
+        // TS: hub/convex/knowledge.ts:1247 agentPageFor
+        for doc in v["page"].as_array_mut().into_iter().flatten() {
+            project_agent_doc(doc);
+        }
         let documents: Vec<Value> = v["page"]
             .as_array()
             .into_iter()
@@ -212,8 +216,8 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         let done = v["isDone"] == true;
         v["documents"] = json!(documents);
         v["nextCursor"] = if done { Value::Null } else { v["continueCursor"].clone() };
-        v
-    }))
+        Ok(v)
+    })
 }
 
 /// TS: agentApi.ts:2066 docs: the docs of a project (or the workspace's own), each with its folder.
@@ -379,13 +383,27 @@ pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible
     let doc = doc_for(ctx, r, me, a, false)?;
     let result =
         details_for(ctx, r, me, id(doc.get()))?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
+    // TS: hub/convex/knowledge.ts:1267 projectAgentDetails
     Ok(result.map(|mut v| {
-        if let Some(d) = v["doc"].as_object_mut() {
-            d.remove("markdown");
-            d.remove("blocks");
+        for field in ["doc", "parent", "successor"] {
+            project_agent_doc(&mut v[field]);
+        }
+        for field in ["children", "links", "backlinks"] {
+            for doc in v[field].as_array_mut().into_iter().flatten() {
+                project_agent_doc(doc);
+            }
         }
         v
     }))
+}
+
+/// Agent metadata keeps the page content out too. TS: hub/convex/knowledge.ts:1257.
+fn project_agent_doc(doc: &mut Value) {
+    if let Some(doc) = doc.as_object_mut() {
+        doc.remove("markdown");
+        doc.remove("blocks");
+        doc.remove("searchTail");
+    }
 }
 
 /// `Number.isSafeInteger(v) && v >= min` for an untyped argument.
@@ -430,6 +448,11 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
         Some(v) if whole_at_least(v, 0.0) => v.as_f64(),
         Some(_) => return Err(bad("Invalid expectedRevision")),
     };
+    let expected_metadata_version = match a.get("expectedMetadataVersion") {
+        None => None,
+        Some(v) if whole_at_least(v, 0.0) => v.as_f64(),
+        Some(_) => return Err(bad("Invalid metadata version")),
+    };
     let tags = match a.get("tags") {
         None => None,
         Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
@@ -437,6 +460,9 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
         }
         Some(_) => return Err(bad("tags must be an array of text")),
     };
+    if tags.is_some() && expected_metadata_version.is_none() {
+        return Err(bad("expectedMetadataVersion is required when replacing tags"));
+    }
     let review_due_at = match a.get("reviewDueAt") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -470,12 +496,12 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
             doc_id: id(doc.get()).to_owned(),
             doc_type,
             expected_revision,
+            expected_metadata_version,
             status,
             tags,
             review_due_at,
             source_url,
             superseded_by,
-            ..Default::default()
         },
     )?;
     Ok(doc.map(|d| json!({ "ok": true, "docId": d["_id"] })))

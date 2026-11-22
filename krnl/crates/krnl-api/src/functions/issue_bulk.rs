@@ -12,6 +12,7 @@ use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
+use super::agent_api::Verified;
 use super::args::{args, id_arg, nullable, optional, required};
 use super::issues::{runs_to_start, status_arg, tell_all, update_issue_told, Finished, Given, Told, UpdateIssueArgs};
 use super::js::{js_number, js_trim, truthy};
@@ -226,6 +227,7 @@ fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         remove_labels: a.remove_labels,
         runs: a.runs,
         session_id: None,
+        run_id: None,
     };
     let done = update_many_for(ctx, w, &me, change)?;
     Ok(json!({
@@ -247,6 +249,7 @@ pub(crate) struct BulkUpdate {
     pub(crate) remove_labels: Option<Vec<String>>,
     pub(crate) runs: Option<f64>,
     pub(crate) session_id: Option<String>,
+    pub(crate) run_id: Option<String>,
 }
 
 /// What a bulk change did: how many issues it changed, those it skipped, and each changed one for Undo.
@@ -307,6 +310,7 @@ fn change_issues(
             assignee_id: change.assignee_id.clone(),
             due_date: change.due_date.clone(),
             session_id: change.session_id.clone(),
+            run_id: change.run_id.clone(),
             ..UpdateIssueArgs::default()
         };
         if let Some(was) = &was {
@@ -334,8 +338,7 @@ fn nothing_to_change(change: &BulkUpdate) -> AppResult<()> {
     let set = change.status.is_none()
         && change.priority.is_none()
         && change.assignee_id.is_none()
-        && change.due_date.is_none()
-        && change.session_id.is_none();
+        && change.due_date.is_none();
     let labels = |l: &Option<Vec<String>>| l.as_ref().is_some_and(|l| !l.is_empty());
     if set && !labels(&change.add_labels) && !labels(&change.remove_labels) {
         return Err(AppError::app("bad_request", "Choose what to change"));
@@ -370,7 +373,7 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         item.check()?;
     }
     let me = require_member(ctx, w, &a.workspace_id)?;
-    let done = undo_many_for(ctx, w, &me, &a.items)?;
+    let done = undo_many_for(ctx, w, &me, &a.items, &Verified::default())?;
     Ok(json!({
         "restored": done.restored,
         "kept": done.kept,
@@ -387,7 +390,13 @@ pub(crate) struct Restored {
 }
 
 // TS: hub/convex/issueBulk.ts:169 (undoManyFor)
-pub(crate) fn undo_many_for(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem]) -> AppResult<Restored> {
+pub(crate) fn undo_many_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    items: &[UndoItem],
+    caller: &Verified,
+) -> AppResult<Restored> {
     if items.len() > BULK_MAX {
         return Err(AppError::app(
             "bad_request",
@@ -395,14 +404,21 @@ pub(crate) fn undo_many_for(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem]) 
         ));
     }
     let mut told = Told::default();
-    let result = restore_issues(ctx, w, me, items, &mut told)?;
+    let result = restore_issues(ctx, w, me, items, &mut told, caller)?;
     // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
     tell_all(ctx, w, me, &told, false)?;
     Ok(result)
 }
 
 // TS: hub/convex/issueBulk.ts:178 (restoreIssues)
-fn restore_issues(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem], told: &mut Told) -> AppResult<Restored> {
+fn restore_issues(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    items: &[UndoItem],
+    told: &mut Told,
+    caller: &Verified,
+) -> AppResult<Restored> {
     let mut skipped = Vec::new();
     let mut restored = 0;
     let mut kept = 0;
@@ -433,7 +449,12 @@ fn restore_issues(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem], told: &mut
             continue;
         }
         let before = &item.before;
-        let mut back = UpdateIssueArgs { issue_id: item.issue_id.clone(), ..UpdateIssueArgs::default() };
+        let mut back = UpdateIssueArgs {
+            issue_id: item.issue_id.clone(),
+            run_id: caller.run.clone(),
+            session_id: caller.session.clone(),
+            ..UpdateIssueArgs::default()
+        };
         for f in &changed {
             match f {
                 Field::Status => back.status = Some(before.status.clone()),
@@ -715,7 +736,7 @@ fn work(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         })));
     } else {
         let items: Vec<UndoItem> = serde_json::from_str(piece.get("undo").and_then(Value::as_str).unwrap_or("[]"))?;
-        let done = restore_issues(&ctx, w, &me, &items, &mut told)?;
+        let done = restore_issues(&ctx, w, &me, &items, &mut told, &Verified::default())?;
         w.patch(Table::IssueBulkPieces, piece_id, fields(json!({ "told": serde_json::to_string(&told_ids(&told))? })))?;
         more.extend(fields(json!({
             "processed": js_number(number(&job, "processed") + items.len() as f64),

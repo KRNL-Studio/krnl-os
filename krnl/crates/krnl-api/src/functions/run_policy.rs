@@ -337,7 +337,7 @@ pub(crate) fn agent_runs_on(r: &Read, key: &Doc) -> AppResult<AgentRuns> {
 /* ------------------------------------------------------------------ refusals */
 
 /// Ends a run as failed, saying why.
-fn fail_run(w: &Write, run: &Doc, tail: String) -> AppResult<()> {
+fn fail_run(w: &Write, run: &Doc, tail: &str) -> AppResult<()> {
     let end = json!({ "status": "failed", "endedAt": js_number(now_ms()), "tail": tail });
     w.patch(Table::Runs, str_of(run, "_id"), fields(end))?;
     Ok(())
@@ -350,16 +350,33 @@ fn fail_run(w: &Write, run: &Doc, tail: String) -> AppResult<()> {
 /// in the count would refuse it. Returns whether the run was refused. TS: hub/convex/lib/runPolicy.ts:109
 #[allow(dead_code, reason = "T4's agent API port (run_claim) is its first caller")]
 pub(crate) fn refuse_moved_run(w: &Write, viewer: &Viewer, key: &Doc, run: &Doc) -> AppResult<bool> {
+    let Some(refused) = moved_run_refusal(w, key, run)? else { return Ok(false) };
+    fail_run(w, run, &refused.tail)?;
+    if let Some((owner, person)) = &refused.to {
+        notify_refusal(w, viewer, key, owner, person, &refused.tail)?;
+    }
+    Ok(true)
+}
+
+/// Why `refuse_moved_run` refuses a run, and whom it tells.
+pub(crate) struct MovedRefusal {
+    tail: String,
+    /// The device's owner and the person whose request was refused.
+    to: Option<(Doc, Doc)>,
+}
+
+/// A read-only check of whether this device can start a moved run. TS: hub/convex/lib/runPolicy.ts:119
+pub(crate) fn moved_run_refusal(r: &Read, key: &Doc, run: &Doc) -> AppResult<Option<MovedRefusal>> {
     if run.get("deviceKeyId").and_then(Value::as_str) == Some(str_of(key, "_id")) {
-        return Ok(false);
+        return Ok(None);
     }
     let label = str_of(key, "label");
-    let owner = w.get(Table::Members, str_of(key, "createdBy"))?.filter(|o| {
+    let refused = |tail| Some(MovedRefusal { tail, to: None });
+    let owner = r.get(Table::Members, str_of(key, "createdBy"))?.filter(|o| {
         str_of(o, "kind") == "human" && !truthy(o.get("removed")) && o.get("workspaceId") == key.get("workspaceId")
     });
     let Some(owner) = owner else {
-        fail_run(w, run, format!("{label} has no active owner, so it cannot start this run."))?;
-        return Ok(true);
+        return Ok(refused(format!("{label} has no active owner, so it cannot start this run.")));
     };
     let starters: Vec<&str> = match given(run, "accountableStarterIds") {
         Some(ids) => ids.as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
@@ -371,23 +388,21 @@ pub(crate) fn refuse_moved_run(w: &Write, viewer: &Viewer, key: &Doc, run: &Doc)
         if id == str_of(&owner, "_id") {
             continue;
         }
-        let person = w
+        let person = r
             .get(Table::Members, id)?
             .filter(|p| !truthy(p.get("removed")) && p.get("workspaceId") == key.get("workspaceId"));
         let Some(person) = person else {
-            let tail = format!("Someone behind this run is no longer in the workspace, so {label} cannot start it.");
-            fail_run(w, run, tail)?;
-            return Ok(true);
+            return Ok(refused(format!(
+                "Someone behind this run is no longer in the workspace, so {label} cannot start it."
+            )));
         };
-        let access = device_access(w, key, &owner, &person)?;
+        let access = device_access(r, key, &owner, &person)?;
         if !access.allowed {
-            let reason = access.reason.unwrap_or_default();
-            fail_run(w, run, reason.clone())?;
-            notify_refusal(w, viewer, key, &owner, &person, &reason)?;
-            return Ok(true);
+            let tail = access.reason.unwrap_or_default();
+            return Ok(Some(MovedRefusal { tail, to: Some((owner, person)) }));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Called before returning a refusal, so the receipt and the notification commit together. Writes
@@ -430,6 +445,17 @@ pub(crate) fn notify_refusal(
         ..Notice::default()
     };
     notify(w, viewer, str_of(owner, "_id"), notice)
+}
+
+/// TS: hub/convex/lib/runPolicy.ts:147
+pub(crate) fn starters_live(r: &Read, run: &Doc) -> AppResult<bool> {
+    for id in crate::access::starters_of(run) {
+        let member = r.get(Table::Members, &id)?;
+        if member.is_none_or(|m| truthy(m.get("removed")) || m.get("workspaceId") != run.get("workspaceId")) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

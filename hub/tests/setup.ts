@@ -18,10 +18,10 @@ aroundEach(async (runTest) => {
 });
 
 /** A fresh Atlas on the real engine and a real Postgres (see server/testing.ts). */
-export function setup() {
+export function setup(options?: Parameters<typeof pgTest>[0]) {
   const fixtures = fixtureScope.getStore()?.fixtures;
   if (!fixtures) throw new Error('setup() must run inside an active test');
-  const fixture = pgTest();
+  const fixture = pgTest(options);
   fixtures.push(fixture);
   return fixture;
 }

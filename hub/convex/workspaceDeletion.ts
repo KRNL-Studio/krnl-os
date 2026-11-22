@@ -93,6 +93,7 @@ export const cancel = mutation({
     const me = await requireOwner(ctx, workspaceId);
     const ws = (await ctx.db.get('workspaces', workspaceId))!;
     if (!ws.deletion) return null;
+    if (ws.deletion.at <= Date.now()) fail('conflict', 'The cancellation period has ended');
     await ctx.scheduler.cancel(ws.deletion.job);
     await ctx.db.patch('workspaces', workspaceId, { deletion: undefined });
     await tellOwners(

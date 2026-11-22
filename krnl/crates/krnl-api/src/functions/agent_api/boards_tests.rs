@@ -30,7 +30,7 @@ fn world(name: &str) -> (World, Studio, String) {
 fn read(w: &World, key: &str, agent: &str, action: &str, args: Value) -> Result<Value, String> {
     let nobody = crate::Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
     let ctx = crate::rpc::Ctx::new(&w.app, &nobody);
-    let call = super::Call { token_hash: key, agent, action, args: &args, session_id: None };
+    let call = super::Call { token_hash: key, agent, action, args: &args, session: None };
     match w.app.store.read(|r| Ok(super::handle_read(&ctx, r, &call))).unwrap() {
         Ok(super::Answered::Done(v)) => Ok(v.into_inner()),
         Ok(super::Answered::NeedsMember) => panic!("{action}: no member yet"),

@@ -24,8 +24,8 @@ const args = {
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
 };
-type RestoreArgs = Infer<ReturnType<typeof validator>>;
-function validator() {
+type RestoreArgs = Infer<ReturnType<typeof _validator>>;
+function _validator() {
   return v.object(args);
 }
 type ArchiveDocument = {
@@ -209,10 +209,10 @@ async function state(ctx: MutationCtx, a: RestoreArgs) {
 
 export const authorize = internalMutation({
   args,
-  returns: v.null(),
+  returns: v.union(v.null(), v.number()),
   handler: async (ctx, a) => {
-    await state(ctx, a);
-    return null;
+    const { target } = await state(ctx, a);
+    return target ? (target.metadataVersion ?? 0) : null;
   },
 });
 
@@ -351,10 +351,13 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
 
 /** Authorization, current scope, version checks, mappings, and writes share this transaction. */
 export const commit = internalMutation({
-  args: { ...args, content: v.string() },
+  args: { ...args, content: v.string(), expectedMetadataVersion: v.optional(v.number()) },
   returns: result,
   handler: async (ctx, a): Promise<RestoreResult> => {
     const s = await state(ctx, a);
+    const metadataVersion = s.target && (s.target.metadataVersion ?? 0);
+    if (a.expectedMetadataVersion !== undefined && a.expectedMetadataVersion !== metadataVersion)
+      fail('conflict', 'These details changed since you opened them; review the current details before saving');
     if (a.phase === 'links') {
       const mapped = await remap(ctx, a, s, documentBlocks(parseDocument(a.content)));
       const written = await commitPreparedDocument(ctx, s.me, {
@@ -431,6 +434,7 @@ export const commit = internalMutation({
       sourceBaseVersion: undefined,
       updatedAt: Date.now(),
       updatedBy: s.me._id,
+      metadataVersion: metadataVersion === undefined ? undefined : metadataVersion + 1,
     });
     return { documentId: id, revision: written.revision, baseVersion: written.baseVersion };
   },
@@ -441,11 +445,11 @@ export const call = internalAction({
   returns: result,
   handler: async (ctx, a): Promise<RestoreResult> => {
     const d = archive(a);
-    await ctx.runMutation(internal.knowledgeRestore.authorize, a);
+    const expectedMetadataVersion = await ctx.runMutation(internal.knowledgeRestore.authorize, a);
     const prepared = await ctx.runAction(
       internal.docsNode.prepareDocument,
       d.blocks !== undefined ? { blocks: d.blocks } : { markdown: d.markdown! },
     );
-    return await ctx.runMutation(internal.knowledgeRestore.commit, { ...a, content: prepared.content });
+    return await ctx.runMutation(internal.knowledgeRestore.commit, { ...a, content: prepared.content, expectedMetadataVersion: expectedMetadataVersion ?? undefined });
   },
 });

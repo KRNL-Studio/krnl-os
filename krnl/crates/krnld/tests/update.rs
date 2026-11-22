@@ -458,17 +458,53 @@ async fn with_automatic_updates_off_a_scheduled_check_only_says_a_release_is_out
 }
 
 #[tokio::test]
-async fn each_update_press_is_acted_on_once_across_a_restart() {
+async fn a_pending_update_press_is_recovered_across_a_restart() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
     let m = common::machine();
     let updates = update::Updates::new(&m.dir, true);
     assert!(!updates.requested(0.0), "no press");
     assert!(updates.requested(5.0));
     assert!(!updates.requested(5.0) && !updates.requested(4.0));
-    // krnld starts again, on the same state folder.
-    let again = update::Updates::new(&m.dir, true);
-    assert!(!again.requested(5.0));
-    assert!(again.requested(6.0));
-    assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "6");
+    let marker = m.dir.join("update-request");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-5");
+    // krnld starts again, without another runner poll. The stored press starts the check.
+    let updates = update::Updates::new(&m.dir, true);
+    assert!(!updates.requested(5.0));
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let (version, held) = tokio::time::timeout(
+        Duration::from_secs(15),
+        update::keep_current_on(&m.daemon, &source, &here.exe, &updates, &schedule),
+    )
+    .await
+    .unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "5");
+    assert!(!update::Updates::new(&m.dir, true).requested(5.0));
+    drop(held);
+}
+
+#[tokio::test]
+async fn an_update_press_waits_for_a_durable_request_then_retries_without_another_poll() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let marker = m.dir.join("update-request");
+    std::fs::create_dir(&marker).unwrap();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(!updates.requested(1.0));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.asked("/krnld.json"), 0);
+    std::fs::remove_dir(&marker).unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(10), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "1");
+    drop(held);
 }
 
 #[tokio::test]
@@ -546,6 +582,31 @@ async fn a_scheduled_check_does_not_call_off_a_pressed_update_waiting_to_be_trie
 // TS: updateRequested while a kit waits for the running work: it checks again, and a newer
 // release goes in in its place.
 #[tokio::test]
+async fn a_pressed_retry_checks_again_while_a_scheduled_release_waits_for_idle() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let updates = Arc::new(update::Updates::new(&m.dir, true));
+    let schedule = update::Schedule { first: 1..1, retry_after: Duration::from_millis(2500), ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(updates.requested(1.0));
+    eventually("the press looks", || server.asked("/krnld.json") == 1).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    eventually("the scheduled check fetches a release", || server.asked("/krnld-new.tar.gz") >= 1).await;
+    server.release("99.2.0", &says("99.2.0"), &key);
+    eventually("the pressed retry takes priority before the session ends", || updates.holds_runs()).await;
+    assert!(here.is_old());
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.2.0"));
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
     let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
     let source = server.release("99.1.0", &says("99.1.0"), &key);
@@ -569,4 +630,65 @@ async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
     assert_eq!(version, v("99.2.0"));
     assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.2.0"));
     drop(held);
+}
+
+#[tokio::test]
+async fn becoming_idle_and_receiving_a_second_press_together_applies_the_newer_release() {
+    for _ in 0..6 {
+        let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+        let source = server.release("99.1.0", &says("99.1.0"), &key);
+        let m = common::machine();
+        let work = m.daemon.work().unwrap();
+        let updates = Arc::new(update::Updates::new(&m.dir, false));
+        let schedule = update::Schedule { first: 3600..3600, ..soon() };
+        let keeping = tokio::spawn({
+            let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+            async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+        });
+        assert!(updates.requested(1.0));
+        eventually("the first release waits for idle", || updates.holds_runs()).await;
+        server.release("99.2.0", &says("99.2.0"), &key);
+        drop(work);
+        assert!(updates.requested(2.0));
+        let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+        assert_eq!(version, v("99.2.0"));
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_pressed_refresh_waits_for_retry_instead_of_installing_a_stale_release() {
+    for failed_archive in [false, true] {
+        let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+        let source = server.release("99.1.0", &says("99.1.0"), &key);
+        let m = common::machine();
+        let work = m.daemon.work().unwrap();
+        let updates = Arc::new(update::Updates::new(&m.dir, false));
+        let schedule = update::Schedule { first: 3600..3600, retry_after: Duration::from_millis(600), ..soon() };
+        let keeping = tokio::spawn({
+            let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+            async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+        });
+        assert!(updates.requested(1.0));
+        eventually("the first release waits for idle", || updates.holds_runs()).await;
+        let failed_path = if failed_archive {
+            server.release("99.2.0", &says("99.2.0"), &key);
+            "/krnld-new.tar.gz"
+        } else {
+            "/krnld.json"
+        };
+        server.put(failed_path, b"unavailable".to_vec());
+        let before = server.asked(failed_path);
+        assert!(updates.requested(2.0));
+        eventually("the newer release is requested", || server.asked(failed_path) > before).await;
+        drop(work);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(here.is_old());
+        assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "-2");
+        server.release("99.2.0", &says("99.2.0"), &key);
+        let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+        assert_eq!(version, v("99.2.0"));
+        assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "2");
+        drop(held);
+    }
 }

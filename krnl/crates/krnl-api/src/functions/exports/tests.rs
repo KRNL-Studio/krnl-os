@@ -56,6 +56,29 @@ fn refuse(w: &World, who: &Identity, path: &str, a: Value, code: &str, message: 
 fn add_messages(w: &World, n: usize, author: &str) -> Vec<String> {
     w.app.store.write(|t|(0..n).map(|i|t.insert(Table::Messages,fields(json!({"workspaceId":w.ws,"channelId":w.general,"authorId":author,"body":format!("Message {i} ZX9EXPORTA"),"kind":"note","mentions":[]})))).collect()).unwrap()
 }
+// TS: hub/convex/exports.test.ts:1004, KOB-405.
+#[test]
+fn a_reply_whose_root_was_purged_exports_as_a_standalone_message() {
+    let w = World::new("export-purged-thread");
+    let roots = add_messages(&w, 2, &w.me);
+    let reply = |root: &str| {
+        w.put(
+            Table::Messages,
+            json!({
+                "workspaceId": w.ws, "channelId": w.general, "authorId": w.me,
+                "body": "A reply", "kind": "note", "parentId": root,
+            }),
+        )
+    };
+    let standalone = reply(&roots[0]);
+    let linked = reply(&roots[1]);
+    w.app.store.write(|tx| tx.delete(Table::Messages, &roots[0])).unwrap();
+    let export = page(&w, &w.owner, "messages", None);
+    let row = |id: &str| export["rows"].as_array().unwrap().iter().find(|row| row["_id"] == id).unwrap();
+    assert!(row(&standalone).get("parentId").is_none());
+    assert_eq!(row(&linked)["parentId"], roots[1]);
+}
+
 struct Fixture {
     w: World,
     seeded: HashMap<String, String>,
@@ -1095,6 +1118,46 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
 
 // Direct refusal gaps: table refusal precedes root lookup, and only fileLinks catches read errors.
 #[test]
+fn staged_messages_can_link_to_a_root_deleted_between_pages_without_exposing_its_id() {
+    let w = World::new("export-staged-thread");
+    let channel = w.put(Table::Channels, json!({ "workspaceId": w.ws, "name": "Thread" }));
+    let body = |text| {
+        json!({ "workspaceId": w.ws, "channelId": channel, "authorId": w.me,
+        "kind": "note", "body": text, "mentions": [] })
+    };
+    let root = w.put(Table::Messages, body("Root".to_string()));
+    w.app
+        .store
+        .write(|tx| {
+            for n in 0..super::super::export_walk::PAGE_ROWS {
+                tx.insert(Table::Messages, fields(body(format!("Message {n}"))))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut reply_body = body("Reply".to_string());
+    reply_body["parentId"] = json!(root);
+    let reply = w.put(Table::Messages, reply_body);
+    let staged = |cursor: Value| {
+        w.ok(
+            &w.owner,
+            "exports:page",
+            json!({
+                "workspaceId": w.ws, "table": "messages", "cursor": cursor, "stageMessages": true,
+            }),
+        )
+    };
+    let first = staged(Value::Null);
+    let root_idx = first["rows"].as_array().unwrap().iter().position(|row| row["_id"] == root).unwrap();
+    w.app.store.write(|tx| tx.delete(Table::Messages, &root)).unwrap();
+    let later = staged(first["cursor"].clone());
+    let reply_idx = later["rows"].as_array().unwrap().iter().position(|row| row["_id"] == reply).unwrap();
+    assert!(later["rows"][reply_idx].get("parentId").is_none());
+    assert_eq!(later["messageStaging"][reply_idx]["parent"], first["messageStaging"][root_idx]["key"]);
+    assert_eq!(later["files"], json!([]));
+}
+
+#[test]
 fn orphan_membership_refusals_and_required_argument_shape() {
     let w = World::new("exports-refusal-order");
     let user = w.app.store.read(|r| require_user(&Ctx::new(&w.app, &w.owner), r).map_err(anyhow::Error::from)).unwrap();
@@ -1186,6 +1249,125 @@ fn kept_media_is_exported_but_kept_file_bytes_get_no_unauthorised_link() {
             .unwrap(),
         b"PNG"
     );
+}
+
+#[test]
+fn kept_only_docs_and_databases_are_visible_with_their_owned_children() {
+    let w = World::new("export-kept-parents");
+    let doc = kept(
+        &w,
+        "docs",
+        Table::Docs.number(),
+        json!({
+            "workspaceId": w.ws, "title": "Kept page", "markdown": "The page", "updatedAt": 1,
+        }),
+    );
+    let media_data = |doc_id: &str| {
+        json!({
+            "workspaceId": w.ws, "docId": doc_id, "storageId": krnl_core::new_id(Table::Storage), "name": "Kept.png",
+        })
+    };
+    let media = kept(&w, "docMedia", Table::DocMedia.number(), media_data(&doc));
+    let foreign = kept(
+        &w,
+        "docs",
+        Table::Docs.number(),
+        json!({
+            "workspaceId": krnl_core::new_id(Table::Workspaces), "title": "Foreign page", "markdown": "private", "updatedAt": 1,
+        }),
+    );
+    let foreign_media = kept(&w, "docMedia", Table::DocMedia.number(), media_data(&foreign));
+    let database = kept(
+        &w,
+        "databases",
+        Table::Databases.number(),
+        json!({
+            "workspaceId": w.ws, "name": "Kept database", "archived": false,
+        }),
+    );
+    let row =
+        kept(&w, "databaseRows", Table::DatabaseRows.number(), json!({ "workspaceId": w.ws, "databaseId": database }));
+
+    let docs = ids(&page(&w, &w.owner, "docs", None));
+    assert!(docs.contains(&doc));
+    assert!(!docs.contains(&foreign));
+    let claims = ids(&page(&w, &w.owner, "docMedia", None));
+    assert!(claims.contains(&media));
+    assert!(!claims.contains(&foreign_media));
+    assert!(ids(&page(&w, &w.owner, "databases", None)).contains(&database));
+    assert!(ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
+}
+
+#[test]
+fn a_tombstone_suppresses_a_kept_database_and_its_exported_children() {
+    let w = World::new("exports-kept-tombstone");
+    let body = json!({ "workspaceId": w.ws, "name": "Old database", "archived": false });
+    let database = w.put(Table::Databases, body.clone());
+    let row = kept(
+        &w,
+        "databaseRows",
+        Table::DatabaseRows.number(),
+        json!({ "workspaceId": w.ws, "databaseId": database, "archived": false }),
+    );
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'databases', 2, ?2, ?3)",
+                params![database, body.to_string(), w.ws],
+            )?;
+            tx.delete(Table::Databases, &database)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!ids(&page(&w, &w.owner, "databases", None)).contains(&database));
+    assert!(!ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
+    w.app
+        .store
+        .read(|r| {
+            let ctx = Ctx::new(&w.app, &w.owner);
+            let me = crate::access::require_member(&ctx, r, &w.ws)?;
+            let exporter = super::super::export_rows::Exporter::new(&ctx, r, me)?;
+            assert!(!exporter.sees("databases", &fields(json!({ "_id": database })))?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn issue_markdown_includes_kept_activity_once_and_in_creation_order() {
+    let f = fixture("export-kept-activity");
+    let issue = &f.seeded["issues"];
+    let w = &f.w;
+    let live = w.put(
+        Table::IssueActivity,
+        json!({
+            "issueId": issue, "authorId": w.me, "kind": "comment", "body": "LIVE_NEWER_COMMENT",
+        }),
+    );
+    kept(
+        w,
+        "issueActivity",
+        Table::IssueActivity.number(),
+        json!({
+            "issueId": issue, "authorId": w.me, "kind": "comment", "body": "KEPT_OLDER_COMMENT",
+        }),
+    );
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+            "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'issueActivity', 2.0, ?2, ?3)",
+            params![live, json!({ "issueId": issue, "body": "STALE_KEPT_COPY" }).to_string(), w.ws],
+        )?;
+            Ok(())
+        })
+        .unwrap();
+    let files = page(w, &w.owner, "issues", None)["files"].to_string();
+    let older = files.find("KEPT_OLDER_COMMENT").expect("kept comment in Markdown");
+    assert!(older < files.find("LIVE_NEWER_COMMENT").unwrap());
+    assert_eq!(files.matches("LIVE_NEWER_COMMENT").count(), 1);
+    assert!(!files.contains("STALE_KEPT_COPY"));
 }
 
 // Direct native integration gap: a mixed live/kept index must merge in the store's SQL order.

@@ -2,8 +2,9 @@ import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { storedFilesIn } from '../../server/engine/runtime';
 import { activeDeletion } from './access';
+import { blockAmbiguousFile, moveStoredFileWorkspace, storedFilesIn } from '../../server/engine/runtime';
+import { claimedFileWorkspace, retainPageFile } from '../filesAccess';
 import { claimsOf } from './media';
 import { stalled } from './moves';
 import { takeVisible } from './scan';
@@ -246,7 +247,13 @@ export const cascade: Record<TableNames, Entry> = {
     },
   },
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
-  issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
+  issueActivity: {
+    export: sharedRows(),
+    parents: [under('issues', 'by_issueId', 'issueId')],
+    references: {
+      relatedIssueId: 'the activity stays with its own issue; only administrators see it once the related issue is gone',
+    },
+  },
   issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
   reviews: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_round', 'issueId')] },
   // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the key
@@ -359,7 +366,7 @@ export const cascade: Record<TableNames, Entry> = {
   },
   docMedia: {
     export: workspaceRows(),
-    files: ['storageId'],
+    files: ['storageId'], references: { retainedPlace: 'folder removal carries the restrictions forward, and project purge removes its claims' },
     parents: [inWorkspace('by_workspaceId'), under('docs', 'by_docId', 'docId')],
   },
 
@@ -448,6 +455,9 @@ export const cascade: Record<TableNames, Entry> = {
       under('channels', 'by_channelId', 'channelId'),
       under('messages', 'by_threadId', 'threadId'),
     ],
+    references: {
+      threadQuotaId: 'the inherited quota stays with the run, which belongs to the conversation where it reports',
+    },
   },
 
   runIssues: {
@@ -485,7 +495,10 @@ export const cascade: Record<TableNames, Entry> = {
   deletions: {
     export: leftOut('the log of what was deleted: ids and counts only'),
     parents: [inWorkspace('by_workspaceId')],
-    references: { by: 'who asked is kept as an id, even once that person or workspace is gone' },
+    references: {
+      by: 'who asked is kept as an id, even once that person or workspace is gone',
+      rowPlace: 'the verified page scope is used during a row purge and cleared when it finishes',
+    },
   },
 
   // The roots at the top: a workspace, and a person.
@@ -619,6 +632,11 @@ async function dropFile(ctx: MutationCtx, storageId: Id<'_storage'>, counts: Cou
 }
 
 async function removeRow(ctx: MutationCtx, table: TableNames, row: Row, counts: Counts) {
+  // Removing one claim must not authorise any of the others, even between purge batches.
+  for (const field of cascade[table].files ?? []) {
+    const id = row[field] as Id<'_storage'> | undefined;
+    if (id && (await claimsOf(ctx, id)).count > 1) await blockAmbiguousFile(id);
+  }
   await loose(ctx).delete(table, row._id);
   counts.rows++;
   // The text a page is being edited into is kept by the editor component, apart from the page row.
@@ -628,13 +646,19 @@ async function removeRow(ctx: MutationCtx, table: TableNames, row: Row, counts: 
 }
 
 /**
- * Files recorded against a workspace that no media row claims: uploaded and never attached. They are
- * in none of the tables the walk goes through. True when there are none left.
+ * Sweep files recorded against the workspace. Move surviving claims' storage accounting out of the
+ * workspace so the next batch advances past them. True when there are none left to examine.
  */
 async function dropUnclaimedFiles(ctx: MutationCtx, workspaceId: string, counts: Counts, room: number) {
   const files = await storedFilesIn(workspaceId, room);
   for (const file of files) {
-    await ctx.storage.delete(file.id as Id<'_storage'>);
+    const id = file.id as Id<'_storage'>;
+    const claimedIn = await claimedFileWorkspace(ctx, id);
+    if (claimedIn && claimedIn !== workspaceId && await ctx.db.get('workspaces', claimedIn)) {
+      await moveStoredFileWorkspace(id, claimedIn);
+      continue;
+    }
+    await ctx.storage.delete(id);
     counts.files++;
     counts.bytes += file.size;
   }
@@ -648,7 +672,7 @@ async function dropUnclaimedFiles(ctx: MutationCtx, workspaceId: string, counts:
  * by a pass that found every link beneath it empty, and a row written under it meanwhile is caught
  * by the pass that comes after. True when the root has been removed.
  */
-async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: number): Promise<boolean> {
+async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: number, rowPlace?: Doc<'deletions'>['rowPlace']): Promise<boolean> {
   const db = loose(ctx);
   const room = () => batch - counts.rows - counts.files;
   const rootTable = ROOTS[root.kind];
@@ -665,6 +689,15 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: nu
     const below = edgesOf(frame.table);
     if (frame.edge >= below.length) {
       // Everything beneath is gone: the row goes too.
+      if (room() < cost(frame.table)) return false;
+      if (frame.table === 'projects' && frame.row) {
+        const projectId = frame.id as Id<'projects'>;
+        const claims = ctx.db.query('docMedia').withIndex('by_retained_project', q => q.eq('workspaceId', frame.row!.workspaceId).eq('retainedPlace.projectId', projectId));
+        for await (const claim of claims) {
+          if (room() < cost('docMedia')) return false;
+          await removeRow(ctx, 'docMedia', claim, counts);
+        }
+      }
       if (room() < cost(frame.table)) return false;
       if (frame.table === 'workspaces' && frame.row && !(await dropUnclaimedFiles(ctx, frame.id, counts, room() - 1)))
         return false;
@@ -699,6 +732,12 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: nu
       }
       for (const row of rows) {
         if (room() < cost(child)) return false;
+        const scope = rowPlace && stack[1]?.table === 'docs' && stack[1].id === rowPlace.docId && stack[1].row?.workspaceId === row.workspaceId
+          ? { projectId: rowPlace.projectId, folderId: rowPlace.folderId, restrictedTo: rowPlace.restrictedTo } : undefined;
+        if (child === 'docMedia' && await retainPageFile(ctx, row as Doc<'docMedia'>, stack, scope)) {
+          batch--;
+          continue;
+        }
         await removeRow(ctx, child, row, counts);
       }
       continue;
@@ -890,6 +929,7 @@ export async function purge(
   options: {
     by?: Id<'members'> | Id<'users'>;
     deletionId?: Id<'deletions'>;
+    rowPlace?: Doc<'deletions'>['rowPlace'];
     /** What is left of PURGE_BATCH when one call deletes several things (KOB-146): they share it, and what does
      *  not fit carries on in the background as a big one does. */
     budget?: { left: number };
@@ -916,6 +956,7 @@ export async function purge(
       workspaceId,
       by: options.by,
       startedAt: Date.now(),
+      rowPlace: options.rowPlace,
       rows: 0,
       files: 0,
       bytes: 0,
@@ -937,7 +978,7 @@ export async function purge(
   // A reply's row goes last, in whichever call finishes it; its thread is seen to then (replyGone).
   const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
-  const done = logs.length <= MERGE_LOGS && await pass(ctx, root, removed, options.budget?.left ?? PURGE_BATCH);
+  const done = logs.length <= MERGE_LOGS && await pass(ctx, root, removed, options.budget?.left ?? PURGE_BATCH, log.rowPlace);
   if (options.budget) options.budget.left -= removed.rows + removed.files;
   // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
   const step = done ? { next: undefined, retryAt: undefined, finishedAt: Date.now() } : await queuePurgeStep(ctx, log._id);
@@ -946,6 +987,7 @@ export async function purge(
     files: totals.files + removed.files,
     bytes: totals.bytes + removed.bytes,
     ...step,
+    ...(done ? { rowPlace: undefined } : {}),
   });
   if (done && parentId) await replyGone(ctx, parentId, options.by ?? log.by);
   return { deletionId: log._id, done, removed };

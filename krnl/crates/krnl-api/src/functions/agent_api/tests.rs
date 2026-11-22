@@ -139,11 +139,33 @@ impl World {
         )
     }
 
-    /// `internal.agentApi.call`.
-    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
+    /// `internal.agentApi.call` from a current runner. Protocol tests can send exact wire arguments.
+    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, mut args: Value) -> AppResult<Value> {
+        if let Some(fields) = args.as_object_mut() {
+            if matches!(action, "runner_poll" | "run_claim") {
+                fields.entry("authorize").or_insert(json!(true));
+            }
+            if let Some(id) = fields.get("id").and_then(Value::as_str) {
+                let needs_nonce = action == "run_claim"
+                    || (action == "run_update"
+                        && self
+                            .app
+                            .store
+                            .read(|r| r.get(Table::Runs, id))?
+                            .is_some_and(|row| row.contains_key("launchState")));
+                if needs_nonce {
+                    let nonce = format!("test-runner:{id}");
+                    fields.entry("nonce").or_insert(json!(nonce));
+                }
+            }
+        }
+        self.call_wire(token_hash, agent, action, args)
+    }
+
+    pub(crate) fn call_wire(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
-        let call = Call { token_hash, agent, action, args: &args, session_id: None };
+        let call = Call { token_hash, agent, action, args: &args, session: None };
         self.app
             .store
             .write(|w| handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner).map_err(anyhow::Error::from))
@@ -1205,6 +1227,40 @@ fn the_knowledge_details_and_changes_leave_out_a_page_the_agent_cannot_open() {
     }
     assert!(doc_row(&w, &secret).get("tags").is_none());
     assert_eq!(doc_row(&w, &secret)["folderId"], json!(private));
+}
+
+/// kob-475: a page's details name its successor only to an agent that may see it, and carry none of the
+/// page's text. TS: agentParity.test.ts:1907
+#[test]
+fn doc_details_names_a_successor_only_when_the_agent_may_see_it_and_never_its_search_text() {
+    let w = World::new("knowledge-successor");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let private =
+        w.ui("folders:create", json!({ "projectId": vale, "name": "Restricted" })).as_str().unwrap().to_owned();
+    let old = written_page(&w, &s, &vale, None, "Old plan", "Ship on Friday");
+    let next = written_page(&w, &s, &vale, Some(&private), "New plan", "Ship on Monday");
+    w.patch(Table::Docs, &old, json!({ "supersededBy": next, "searchTail": "the end of the old plan" }));
+    let (_, key) = w.key(&s, "Test device");
+    let details = || answered(w.dispatch(&key, "codex@test", "doc_details", json!({ "id": old })));
+    let seen = details();
+    assert_eq!((&seen["successor"]["_id"], &seen["doc"]["supersededBy"]), (&json!(next), &json!(next)));
+    assert!(seen["doc"].get("searchTail").is_none(), "{seen}");
+    w.ui("folders:setAccess", json!({ "folderId": private, "members": [] }));
+    let hidden = details();
+    assert_eq!(hidden["successor"], Value::Null);
+    assert!(hidden["doc"].get("supersededBy").is_none() && hidden["doc"].get("searchTail").is_none(), "{hidden}");
+
+    let child = written_page(&w, &s, &vale, None, "Child", "Supporting material");
+    w.patch(Table::Docs, &child, json!({ "parentId": old }));
+    let child_details = answered(w.dispatch(&key, "codex@test", "doc_details", json!({ "id": child })));
+    let page = answered(w.dispatch(&key, "codex@test", "docs_page", json!({ "project": "Vale" })));
+    for row in std::iter::once(&child_details["parent"]).chain(
+        ["page", "documents"].map(|field| page[field].as_array().unwrap().iter().find(|d| d["_id"] == old).unwrap()),
+    ) {
+        assert_eq!(row["_id"], old);
+        assert!(row.get("supersededBy").is_none() && row.get("searchTail").is_none(), "{row}");
+    }
 }
 
 /// A read-only key reads a page's details and revisions but cannot change them.

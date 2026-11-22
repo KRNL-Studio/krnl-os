@@ -2,8 +2,8 @@ import { ConvexError } from 'convex/values';
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import { attachmentPath, readme, slug, type ExportPlan } from '../../shared/exportFormat';
-import type { Chunk, Run, Staging } from './staging';
+import { attachmentPath, messageBlock, messageThreadKey, readme, slug, type ExportPlan } from '../../shared/exportFormat';
+import type { Chunk, Run, StagedMessage, Staging, ThreadRef } from './staging';
 
 /*
  * Taking an export, in the browser. The server answers one page of one table at a time (convex/exports.ts);
@@ -18,6 +18,7 @@ type Page = {
   attachments: { storageId: string; name: string }[];
   warnings: string[];
   cursor: string | null;
+  messageStaging?: ThreadRef[];
 };
 type Link = { storageId: string; url: string | null };
 
@@ -103,6 +104,40 @@ export function describeError(e: unknown) {
 const sum = (counts: Record<string, number>) => Object.values(counts).reduce((a, b) => a + b, 0);
 const missingPath = (storageId: string) => `missing/${storageId}`;
 const tableOf = (table: string) => `tables/${table}.json`;
+
+/** Rewind only the active table. Its first row chunk precedes every other chunk the table wrote. */
+async function restartTable(run: Run, staging: Staging, table: string) {
+  let first = run.seq;
+  for await (const chunk of staging.read(run, tableOf(table))) {
+    first = chunk.seq;
+    break;
+  }
+  const texts: string[] = [];
+  for (const path of run.texts) {
+    for await (const chunk of staging.read(run, path)) {
+      if (chunk.seq < first) texts.push(path);
+      break;
+    }
+  }
+  if (['boardMedia', 'docMedia', 'issueMedia'].includes(table)) {
+    const retained = new Set<string>();
+    for (const earlier of run.plan.tables.slice(0, run.table)) {
+      if (!['boardMedia', 'docMedia', 'issueMedia'].includes(earlier)) continue;
+      for await (const chunk of staging.read(run, tableOf(earlier))) {
+        if (chunk.kind !== 'text') continue;
+        const rows = JSON.parse(`[${chunk.text}]`) as { storageId: string }[];
+        for (const row of rows) retained.add(row.storageId);
+      }
+    }
+    run.attachments = run.attachments.filter((a) => retained.has(a.storageId));
+  }
+  run.texts = texts;
+  run.warnings = run.warnings.filter((w) => !w.startsWith(`${table} `));
+  run.counts[table] = 0;
+  run.cursor = null;
+  run.seq = first;
+  await staging.rewind(run, first);
+}
 
 /**
  * Takes an export from the first page, or from where a saved run stopped, and returns the ZIP. Resolves once
@@ -198,21 +233,49 @@ export async function runExport(
       current.phase = workspaceId ? 'files' : 'building';
       break;
     }
-    const page: Page = await retrying(() =>
-      workspaceId
-        ? deps.query(api.exports.page, { workspaceId, table, cursor: current.cursor })
-        : deps.query(api.exports.personalPage, { table, cursor: current.cursor }),
-    );
+    const stageMessages = table === 'messages';
+    let page: Page;
+    try {
+      page = await retrying(() =>
+        workspaceId
+          ? deps.query(api.exports.page, { workspaceId, table, cursor: current.cursor, ...(stageMessages ? { stageMessages } : {}) })
+          : deps.query(api.exports.personalPage, { table, cursor: current.cursor, ...(stageMessages ? { stageMessages } : {}) }),
+      );
+    } catch (error) {
+      if (!current.cursor || !(error instanceof ConvexError) || error.data?.code !== 'export_cursor_expired') throw error;
+      await restartTable(current, staging, table);
+      report();
+      continue;
+    }
     const chunks: Chunk[] = [];
-    if (page.rows.length) {
+    if (page.messageStaging) {
+      current.stagedMessages = true;
+      const messages = page.rows.map((row, index) => ({
+        row: row as StagedMessage['row'], thread: page.messageStaging![index],
+      }));
+      if (messages.length) chunks.push({ kind: 'messages', path: tableOf(table), seq: current.seq++, messages });
+      const byPath = new Map<string, StagedMessage[]>();
+      for (const message of messages) {
+        const { author, channelDir } = message.thread;
+        if (author === undefined || channelDir === undefined) continue;
+        const path = messageBlock(message.row, { author, channelDir }).path;
+        const group = byPath.get(path) ?? [];
+        group.push(message);
+        byPath.set(path, group);
+      }
+      for (const [path, grouped] of byPath) {
+        chunks.push({ kind: 'messages', path, seq: current.seq++, messages: grouped });
+        if (!current.texts.includes(path)) current.texts.push(path);
+      }
+    } else if (page.rows.length) {
       chunks.push({
         kind: 'text',
         path: tableOf(table),
         seq: current.seq++,
         text: page.rows.map((r) => JSON.stringify(r, null, 2)).join(',\n'),
       });
-      current.counts[table] = (current.counts[table] ?? 0) + page.rows.length;
     }
+    if (page.rows.length) current.counts[table] = (current.counts[table] ?? 0) + page.rows.length;
     for (const f of page.files) {
       chunks.push({ kind: 'text', path: f.path, seq: current.seq++, text: f.text });
       if (!current.texts.includes(f.path)) current.texts.push(f.path);
@@ -328,6 +391,37 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
 
   push(text('README.md'), readme(run.plan, { exportedAt: at, counts: run.counts, warnings: warningsOf(run) }), true);
 
+  // Index only roots that survived staging. Use the same match for JSON and Markdown.
+  const roots = new Map<string, { id: string; author?: string; at: number }>();
+  if (run.stagedMessages) {
+    let memberNames: Map<string, string> | undefined;
+    for await (const chunk of staging.read(run, tableOf('messages'))) {
+      if (signal.aborted) throw aborted();
+      if (chunk.kind === 'messages') {
+        for (const { row, thread } of chunk.messages) {
+          if (!thread.parent) roots.set(thread.key, { id: row._id, author: thread.author, at: row.createdAt ?? row._creationTime });
+        }
+      } else if (chunk.kind === 'text') {
+        // A browser can resume a run with roots staged before message references were added.
+        if (!memberNames) {
+          memberNames = new Map();
+          for await (const part of staging.read(run, tableOf('members'))) {
+            if (part.kind !== 'text') continue;
+            const rows = JSON.parse(`[${part.text}]`) as { _id: string; name: string }[];
+            for (const row of rows) memberNames.set(row._id, row.name);
+          }
+        }
+        type Legacy = StagedMessage['row'] & { workspaceId: string; channelId: string; authorId: string; parentId?: string };
+        for (const row of JSON.parse(`[${chunk.text}]`) as Legacy[]) {
+          if (row.parentId) continue;
+          const key = await messageThreadKey(row.workspaceId, row.channelId, row._id);
+          roots.set(key, { id: row._id, author: memberNames.get(row.authorId) ?? 'Someone', at: row.createdAt ?? row._creationTime });
+        }
+      }
+    }
+  }
+  const rootOf = (thread: ThreadRef) => thread.parent ? roots.get(thread.parent) : undefined;
+
   for (const table of run.plan.tables) {
     if (signal.aborted) throw aborted();
     const path = tableOf(table);
@@ -335,8 +429,12 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
     let first = true;
     push(file, '[');
     for await (const chunk of staging.read(run, path)) {
-      if (chunk.kind !== 'text') continue;
-      push(file, `${first ? '\n' : ',\n'}${chunk.text}`);
+      if (chunk.kind === 'file') continue;
+      const data = chunk.kind === 'text' ? chunk.text : chunk.messages.map(({ row, thread }) => {
+        const root = rootOf(thread);
+        return JSON.stringify(root ? { ...row, parentId: root.id } : row, null, 2);
+      }).join(',\n');
+      push(file, `${first ? '\n' : ',\n'}${data}`);
       first = false;
     }
     push(file, first ? ']\n' : '\n]\n', true);
@@ -346,7 +444,16 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
   for (const path of [...run.texts].sort()) {
     if (signal.aborted) throw aborted();
     const file = text(path);
-    for await (const chunk of staging.read(run, path)) if (chunk.kind === 'text') push(file, chunk.text);
+    for await (const chunk of staging.read(run, path)) {
+      if (chunk.kind === 'text') push(file, chunk.text);
+      if (chunk.kind === 'messages') for (const { row, thread } of chunk.messages) {
+        const root = rootOf(thread);
+        push(file, messageBlock(row, {
+          author: thread.author ?? 'Someone', channelDir: thread.channelDir ?? '',
+          replyTo: root?.author !== undefined ? { author: root.author, at: root.at } : undefined,
+        }).text);
+      }
+    }
     push(file, '', true);
     await tick();
   }

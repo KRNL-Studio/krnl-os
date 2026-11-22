@@ -26,13 +26,16 @@ use crate::{Index, SearchIndex};
 /// (0 when absent or null). Strings compare by their bytes (SQLite's binary collation).
 macro_rules! key {
     ($table:literal, $field:literal) => {
+        key!($table, $field, $field)
+    };
+    ($table:literal, $field:literal, $path:literal) => {
         concat!(
             "alter table ",
             $table,
             " add column ix_",
             $field,
             "_t as (case json_type(doc, '$.",
-            $field,
+            $path,
             "')",
             " when 'null' then 1 when 'integer' then 2 when 'real' then 2 when 'false' then 3 when 'true' then 3",
             " when 'text' then 4 when 'array' then 5 when 'object' then 6 else 0 end) virtual;\n",
@@ -41,7 +44,7 @@ macro_rules! key {
             " add column ix_",
             $field,
             "_v as (ifnull(doc ->> '$.",
-            $field,
+            $path,
             "', 0)) virtual;\n"
         )
     };
@@ -91,7 +94,7 @@ mod database_forms;
 mod database_imports;
 mod database_relations;
 mod databases;
-mod deletions;
+pub(crate) mod deletions;
 mod device_sign_ins;
 mod devmode;
 mod docs;

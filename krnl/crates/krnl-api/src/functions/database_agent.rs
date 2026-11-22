@@ -7,7 +7,9 @@ use super::agent_api::{
 };
 use super::database_computed::{computed_references, prepare_local_computed, properties};
 use super::database_forms as forms;
-use super::database_relations::{random_uuid, resolve_relations};
+use super::database_relations::{
+    project_database, random_uuid, relation_properties, resolve_relations, restricted_relations, visible_relation_query,
+};
 use super::database_runtime::{database_descendants, database_rows_for, RowSelector};
 use super::database_shared::{automatic, field, join_known, parse_cell, stable_serialize};
 use super::database_subitems::set_parent_for;
@@ -650,7 +652,7 @@ fn row_in(value: &str) -> AppResult<&str> {
     }
 }
 
-// TS: hub/convex/databaseAgent.ts:483 (databaseAction)
+// TS: hub/convex/databaseAgent.ts:487 (databaseAction)
 pub(crate) fn database_action(
     ctx: &Ctx,
     r: &Read,
@@ -779,7 +781,9 @@ pub(crate) fn database_action(
 
     let p = properties(&database);
     if action == "db_templates" {
-        return Ok(json!(templates::list_templates_for(ctx,r,me,id)?.iter().map(|t| {
+        let hidden = restricted_relations(ctx, r, me, p)?;
+        return Ok(json!(templates::list_templates_for(ctx,r,me,id)?.into_iter().map(|mut t| {
+            super::database_relations::redact_relation_values(&mut t, "values", &hidden);
             let presets:Args=t.get("values").and_then(Value::as_object).into_iter().flatten().map(|(key,v)|(p.iter().find(|p|p["id"]==*key).and_then(|p|p["name"].as_str()).unwrap_or(key).into(),v.clone())).collect();
             let mut out=json!({"id":t["_id"],"name":t["name"],"default":database.get("defaultTemplateId")==t.get("_id"),"presets":presets});
 if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
@@ -874,9 +878,13 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         return Ok(json!({"ok":true}));
     }
     if action == "db_forms" {
+        let hidden = restricted_relations(ctx, r, me, p)?;
         return Ok(json!(forms::list_forms_for(ctx, r, me, id)?
             .into_iter()
-            .map(|f| form_shown(&database, &Value::Object(f)))
+            .map(|mut f| {
+                super::database_relations::redact_relation_values(&mut f, "defaults", &hidden);
+                form_shown(&database, &Value::Object(f))
+            })
             .collect::<Vec<_>>()));
     }
     if action == "db_form_save" || action == "db_form_delete" {
@@ -891,6 +899,8 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
             forms::remove_form_for(ctx, w, me, &database, form["_id"].as_str().unwrap_or_default())?;
             return Ok(json!({"ok":true}));
         }
+        let hidden = restricted_relations(ctx, r, me, p)?;
+        let visible = relation_properties(p, &hidden);
         if form.is_none() && !a.contains_key("questions") {
             return Err(bad("Give a new form its questions"));
         }
@@ -911,7 +921,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                         }
                         _ => only_known(q, "A question", &["property", "label", "help", "required"])?.clone(),
                     };
-                    let property = property_for(p, question.get("property"))?;
+                    let property = property_for(&visible, question.get("property"))?;
                     Ok(forms::FormField {
                         property_id: property["id"].as_str().unwrap_or_default().into(),
                         label: match question.get("label") {
@@ -936,7 +946,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         };
         let defaults = match a.get("defaults") {
             None => form.and_then(|f| f.get("defaults")).cloned().unwrap_or(json!({})),
-            Some(v) => values_for(p, Some(v), &members, false)?,
+            Some(v) => values_for(&visible, Some(v), &members, false)?,
         };
         let thank_you = match a.get("thank_you") {
             None => form.and_then(|f| f["thankYou"].as_str()).unwrap_or_default(),
@@ -967,15 +977,28 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                 daily_limit,
             },
         )?;
-        let row = w.get(Table::DatabaseForms, &saved)?.ok_or_else(|| fail("not_found", "No such form"))?;
+        let mut row = w.get(Table::DatabaseForms, &saved)?.ok_or_else(|| fail("not_found", "No such form"))?;
+        super::database_relations::redact_relation_values(&mut row, "defaults", &hidden);
         return Ok(form_shown(&database, &Value::Object(row)));
     }
     if action == "db_schema" {
-        let views = views_of(r, id)?;
-        let mut out = json!({"id":id,"name":database["name"],"properties":database["properties"],"rowCount":database["rowCount"],"views":views.iter().filter(|v|visible_view(v,me)).map(view_shown).collect::<Vec<_>>()});
+        let (shown, hidden) = project_database(ctx, r, me, database.clone())?;
+        let props = properties(&shown);
+        let views: Vec<_> = views_of(r, id)?
+            .into_iter()
+            .filter(|v| visible_view(v, me))
+            .map(|mut view| {
+                if let Some(config) = view.get_mut("config") {
+                    *config = visible_relation_query(config.take(), &hidden);
+                }
+                view_shown(&view)
+            })
+            .collect();
+        let mut out =
+            json!({"id":id,"name":database["name"],"properties":props,"rowCount":database["rowCount"],"views":views});
         if let Some(c) = database.get("conversion").filter(|v| truthy(Some(v))) {
             let mut conversion = json!({"type":c["target"]["type"],"batch_id":c["batchId"],"cursor":c["cursor"]});
-            if let Some(prop) = p.iter().find(|p| p["id"] == c["propertyId"]) {
+            if let Some(prop) = props.iter().find(|p| p["id"] == c["propertyId"]) {
                 conversion["property"] = prop["name"].clone();
             }
             out["conversion"] = conversion;
@@ -983,7 +1006,9 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         return Ok(out);
     }
     if action == "db_query" {
-        let request = request_for(p, a, &members)?;
+        let hidden = restricted_relations(ctx, r, me, p)?;
+        let props = relation_properties(p, &hidden);
+        let request = visible_relation_query(request_for(&props, a, &members)?, &hidden);
         if a.get("prepare").map(|v| yes_no(v, "prepare")).transpose()?.unwrap_or(false) {
             prepare_local_computed(ctx, writing(w)?, me, &database, &request)?;
         } else {
@@ -1009,15 +1034,15 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
             }
         }
         let mut result = query_for(ctx, r, me, id, request.clone())?;
-        result["aggregates"] = named_values(p, result.get("aggregates"));
+        result["aggregates"] = named_values(&props, result.get("aggregates"));
         if let Some(groups) = result["groups"].as_array_mut() {
             for g in groups {
-                g["value"] = shown(p.iter().find(|p| p["id"] == request["groupBy"]), g.get("value"));
+                g["value"] = shown(props.iter().find(|p| p["id"] == request["groupBy"]), g.get("value"));
             }
         }
         let rows=result["rows"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|row|{
-            let values:Args=p.iter().map(|p|(p["name"].as_str().unwrap_or_default().into(),shown(Some(p),row["values"].get(p["id"].as_str().unwrap_or_default())))).collect();
-            let mut out=json!({"id":row["_id"],"values":values,"relations":named_values(p,row.get("relations")),"errors":named_values(p,row.get("computedErrors"))});
+            let values:Args=props.iter().filter(|p| !hidden.contains(p["id"].as_str().unwrap_or_default())).map(|p|(p["name"].as_str().unwrap_or_default().into(),shown(Some(p),row["values"].get(p["id"].as_str().unwrap_or_default())))).collect();
+            let mut out=json!({"id":row["_id"],"values":values,"relations":named_values(&props,row.get("relations")),"errors":named_values(&props,row.get("computedErrors"))});
 for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
 }}out
         }).collect::<Vec<_>>();
@@ -1247,7 +1272,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
             }
         };
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
-        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"].clone());
+        return Ok(json!(current_properties(ctx, r, me, id)?));
     }
     if action == "db_properties_update" {
         let changes = a
@@ -1273,17 +1298,16 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
             next[at] = changed_property(target, change)?;
         }
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
-        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"].clone());
+        return Ok(json!(current_properties(ctx, r, me, id)?));
     }
     if action == "db_property_add" {
         let property = property_input(a.get("property").unwrap_or(&Value::Null))?;
         let mut next = p.to_vec();
         next.push(property.clone());
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
-        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"]
-            .as_array()
-            .and_then(|p| p.iter().find(|p| p["id"] == property["id"]))
-            .cloned()
+        return Ok(current_properties(ctx, r, me, id)?
+            .into_iter()
+            .find(|p| p["id"] == property["id"])
             .expect("added property"));
     }
     if action == "db_row_page" {
@@ -1319,6 +1343,13 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
 fn writing<'a, 'c>(w: Option<&'a Write<'c>>) -> AppResult<&'a Write<'c>> {
     w.ok_or_else(|| AppError::Internal(anyhow::anyhow!("a database write needs a write transaction")))
 }
+// TS: hub/convex/databaseAgent.ts:49 (currentProperties)
+fn current_properties(ctx: &Ctx, r: &Read, me: &Doc, id: &str) -> AppResult<Vec<Value>> {
+    let database = r.get(Table::Databases, id)?.expect("database");
+    let props = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    Ok(relation_properties(props, &restricted_relations(ctx, r, me, props)?))
+}
+
 fn named_values(p: &[Value], value: Option<&Value>) -> Value {
     json!(value
         .and_then(Value::as_object)

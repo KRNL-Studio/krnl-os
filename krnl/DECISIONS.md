@@ -4,6 +4,36 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: a native terminal is published after target exec succeeds
+
+Decided in KOB-396. The kit receives the target's exec result directly for pipe runs
+and through a helper in a systemd scope. Native runs use the helper inside their
+terminal, including without a scope. The daemon publishes the terminal only after the
+target's positive reply. If startup cannot be verified, the launch record preserves
+the hold.
+
+## 21 Nov 2026: restart requires a verified process container to release a run
+
+Decided in KOB-419. Both runners tag their process container in the saved launch record.
+The native runner starts PTY sessions. The kit runner starts process groups. Either can
+recover a systemd scope. An empty leading process group cannot establish that an
+uncontained run is gone, so both runners preserve its hold for its owner.
+
+## 21 Nov 2026: an unverified terminal cleanup stays held
+
+Decided in KOB-404. Stopping a macOS run can signal the leader's group while it still owns
+the process ID. A terminal job can move into another group, so an uncontained run that
+requires cleanup ends with a hold and a message asking its device owner to verify the
+remaining processes before releasing it.
+
+## 21 Nov 2026: End on a native run terminal cancels the run
+
+Decided in KOB-418. Ending a live run from its native terminal enters the same stop path as
+cancelling the run. Without a systemd scope, krnld on Linux also stops jobs in the terminal's
+other process groups using process handles opened while the session ID is pinned. The Node
+runner has no native terminal End command. If ownership cannot be verified, a held run stays
+held.
+
 ## 2026-11-21 · Member-device public ingress (KOB-187)
 
 A designated member device can explicitly bind an ingress-only Unix socket for one configured HTTPS
@@ -56,6 +86,161 @@ administrator challenge. Without the policy or a session agent, both schedules s
 The same profile-bound proof and deletion schedules apply on macOS and Linux. See
 [Linux deletion authentication](../docs/linux-deletion-auth.md) for package setup and checks.
 
+## 21 Nov 2026: imported open work queue snapshots stay inert
+
+A workspace export can be followed by hosted claims, recoveries and completions.
+Without a source cutover, native import keeps queued, working and in-review job
+fields under `issues.workQueue`. Native cannot claim or recover these snapshots.
+A locally configured job uses the usual queue rules.
+
+## 21 Nov 2026: native file references use both loopback hostnames
+
+KOB-443 applies the native server's host check to file links in pages and revisions.
+Both `localhost` and `127.0.0.1` are valid over HTTP on the app's bound port. The
+hosted backend recognises only its configured origin. Both accept durable
+`atlas://file/…` references.
+
+## 21 Nov 2026: issue export Markdown includes kept activity
+
+Native issue Markdown uses the same merged activity scan as the native table export.
+Kept activity shares the live ordering and count limit, and a live copy takes precedence.
+The hosted exporter reads the same activity from its live index.
+
+## 21 Nov 2026: exports check kept document and database parents
+
+A legacy native export can read a kept parent after checking its workspace stamp and the
+same project and folder access used for a live parent. A live copy takes precedence.
+An unresolved kept page stays out of the export. The hosted backend reads live parents.
+
+## 21 Nov 2026: a table port includes move-in for its kept rows
+
+Every workspace table carried by the hosted export must have a native table at release
+(`krnl/crates/krnl-import/src/tests.rs`, `carried_follows_the_cascade_maps_export_rules`).
+A later release that adds a carried table also moves compatible rows kept by existing
+installs through the native change log, with their original ids and creation times.
+
+## 21 Nov 2026: imported keys and incomplete work stay inert
+
+`krnl-import` keeps API key rows aside because an export leaves out the token hash and hint.
+A key made on the hosted app cannot authenticate against the core from this data.
+
+An unfinished run stays kept because its claim, resume and execution state cannot be
+recreated. Ended runs import as history. A scheduled function supplied by a legacy file stays
+kept because workspace exports exclude scheduler state and the function may already have run.
+Keeping these records neither restores an authority nor schedules new work.
+
+## 21 Nov 2026: hierarchy edits include kept database descendants
+
+Before changing a row's parent, order or archive state, the core moves in its verified
+descendants from the same database and workspace. They then use the existing depth, archive
+and relation rules. A legacy row whose ownership cannot be verified stays kept. The hosted
+backend already has these rows in its database tables.
+
+## 21 Nov 2026: deletion follows kept row ownership and file claims
+
+The hosted backend walks live rows. The core also checks kept sub-items and their incoming edges
+during a purge, within the original workspace and database. Move-in checks the same ownership
+before it promotes a row or claim. A file still claimed in a surviving workspace keeps its bytes
+and moves its storage accounting to that workspace, following the live-file deletion rule.
+
+## 21 Nov 2026: Purging a page preserves existing file access
+
+Decided in KOB-431 and KOB-501 for both backends. A surviving page in the same workspace can
+keep a file it already shows in its body, pending edits or revisions. The sole claim moves as a
+detached claim and keeps the original page's project and folder access. A reference in another
+workspace needs its own existing claim to keep the file. Workspace purge moves the storage
+accounting to that claim's workspace so later batches can finish.
+
+## 21 Nov 2026: Yjs compares table widths by array position
+
+Decided in KOB-454. The upstream `y-prosemirror` writer compares arrays as objects and skips null
+values. The core's writer (`krnl/crates/krnl-docs/src/yjs.rs`) compares array lengths and positions so
+a change from `[120]` to `[120, null]` reaches Yjs. It still skips null fields in attribute objects.
+
+## 21 Nov 2026: kept databases move in while the core serves (KOB-500)
+
+Hosted reads its database tables directly. The desktop starts serving health and the UI while
+its scheduler promotes legacy imports. Queries can find a kept database and its rows once their
+transaction commits. The promotion reads bounded pages inside that transaction, so a query
+cannot see a newly promoted database before its rows and views arrive.
+
+## 21 Nov 2026: GitHub setup follows the native sign-in (KOB-187)
+
+Hosted checks the browser's active WorkOS session. The core uses the running app's launch
+token and local sign-in binding to constrain the browser proof. Restarting the app or replacing
+the binding invalidates the proof. The callback checks the binding again when it saves the
+installation.
+
+## 21 Nov 2026: device pairing stays on the desktop loopback listener (KOB-478)
+
+The desktop binds to `127.0.0.1` and accepts only its own loopback Host header
+(`krnl-api/src/lib.rs`, `bind` and `local_only`). Its `/api/pair` route serves callers on the
+same machine. Hosted pairing serves its public origin. Keeping the desktop listener local
+preserves the trust boundary of the app's other routes. Remote device pairing needs a transport
+that expressly exposes pairing without exposing the rest of the desktop API.
+
+## 21 Nov 2026: desktop health checks the local store (m-routes-leftovers)
+
+TypeScript checks Postgres and the core checks the local store. Both report the database status,
+timing on success and the commit if known. A cron-authorized `?deep=1` also checks hosted
+configuration on TypeScript. On the core that check returns an empty configuration list because
+the hosted services are absent. Builds with test identities still report `people: true` for the
+side-by-side runner (`krnl/tools/side-by-side/run.mjs:316`).
+
+## 21 Nov 2026: native OS proof supports the 64-bit release targets (m-os-proof-32bit)
+
+The desktop releases support 64-bit Linux and macOS. The native clock conversion
+(`krnl-api/src/native_auth.rs`, `continuous_time`) uses the clock types on those targets.
+Some 32-bit Linux ABIs would need an explicit widening conversion. Revisit that with the
+first 32-bit release target. Hosted sign-in uses the service session and has no native clock.
+
+## 21 Nov 2026: board JSON keeps the core's number and text limits (m-js-values)
+
+Keep the current desktop behaviour for v0.1.0. Revisit an individual case when a supported
+client or saved board depends on it.
+
+The hosted board and agent code uses JavaScript numbers and UTF-16. The core's JSON parser
+refuses a lone surrogate escape or a number outside the supported range
+(`board_ops.rs`, `parse_board_json`). Board output already uses JavaScript-style number
+rendering, including zero and rounding to a double (`Node::json`).
+The core's 40-unit diagnostic truncation stops at a whole character (`agent_boards.rs`,
+`shown`, and `js.rs`, `js_slice`). Resize undo spreads a string into Unicode characters
+(`board_ops.rs`, `assign`), where the hosted spread uses UTF-16 units.
+Field handling keeps the existing own-property checks and board ID rules. The base64 decoder
+for a stored board image digest can accept partial padding that hosted `atob` refuses
+(`agent_api/boards.rs`, `digest_hex`).
+
+## 21 Nov 2026: relation settings compare by key and value (KOB-430)
+
+Keep the core's sorted JSON maps. Reordering keys in a relation setting preserves its target,
+direction and paired property. The core accepts the reorder and emits no schema change for it
+(`database_relations.rs`, `prepare_relations`, and `krnl-store/src/track.rs`).
+The hosted write checks compare JSON text, so a reorder can be refused as a relation target change
+or counted as a schema change (`hub/convex/lib/databaseRelations.ts:115` and
+`hub/server/engine/runtime.ts:285`). Changing an actual relation setting still requires removing
+and recreating the relation.
+
+## 21 Nov 2026: unusual database view requests keep the desktop evaluator's limits (KOB-409)
+
+Keep the following differences for requests and stored rows the hub client does not produce.
+The stored-data cases would widen the desktop query or require a fuller PostgreSQL cast implementation.
+
+- Node's base64url decoder can stop at characters the core skips (`cursor_keys` and
+  `base64_lenient`). A hand-written view cursor can therefore decode on the core alone.
+- A valid cursor sent with `rowIds` passes the core's cursor checks and the IDs select the
+  rows. The hosted query refuses its unused cursor parameters. The client sends a null
+  cursor with changed row IDs.
+- For a nested view with sorts, PostgreSQL can join a first ancestor from another database.
+  The core reads only this database's rows and falls back to the child's sort values
+  (`database_view` and `view`).
+- PostgreSQL accepts text array literals as cursor paths and some float spellings, such as
+  hexadecimal floats, inside paths. The core accepts JSON arrays and its decimal and
+  special float syntax (`key_param` and `float8`).
+- PostgreSQL can compute calendar days outside the core's timezone and epoch range. The
+  core answers “timestamp out of range” for those values (`micros_of_seconds` and `zone_day`).
+
+The hosted reference is `hub/server/engine/databaseQuery.ts` in `compileDatabaseView`.
+
 ## 21 Nov 2026: batch run links can arrive before their runs
 
 KOB-387 keeps a `runIssues` link until the core sees a terminal run status or the run's
@@ -65,20 +250,6 @@ When the core's claim check reaches its cleanup budget, an indexed lookup checks
 run in the same transaction. A retained link alone cannot hold the claim, and older unresolved
 links cannot hide a run that would block it. The core can grant the claim on that check when the
 hosted walk would wait for another cleanup batch.
-
-## 21 Nov 2026: the native title bar follows the app's appearance setting
-
-Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
-page colours. System clears the native override so the operating system can drive both.
-Only the desktop windows on the launched loopback origin may call the appearance command.
-Open desktop windows on that origin also follow each other's saved appearance changes.
-
-## 21 Nov 2026: the macOS application menu opens workspace settings
-
-Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
-the current workspace's Settings in the focused window. The Help menu opens the existing
-command menu. The native menu sends these actions to the same React shell that the hosted app uses.
-Settings opens only when the current window has no open modal.
 
 ## 21 Nov 2026: an MCP connection is reviewed in the app, not the browser
 
@@ -121,6 +292,20 @@ custom header that cross-origin pages cannot send
 without CORS permission. Responses are served with `no-store`. The hosted consent flow still sends
 the signed-in browser directly to the OAuth client. In the desktop app, a consent link pasted
 directly into the window tells the person to start from their MCP client and use the browser hand-off.
+
+## 21 Nov 2026: the native title bar follows the app's appearance setting
+
+Decided in the KOB-187 UI walk. Light and Dark set the native app appearance along with the
+page colours. System clears the native override so the operating system can drive both.
+Only the desktop windows on the launched loopback origin may call the appearance command.
+Open desktop windows on that origin also follow each other's saved appearance changes.
+
+## 21 Nov 2026: the macOS application menu opens workspace settings
+
+Decided in the KOB-187 UI walk. Settings in the macOS application menu and Command-comma open
+the current workspace's Settings in the focused window. The Help menu opens the existing
+command menu. The native menu sends these actions to the same React shell that the hosted app uses.
+Settings opens only when the current window has no open modal.
 
 ## 21 Nov 2026: the per-caller call limit is counted in memory
 
@@ -166,15 +351,16 @@ turned off, and its reader takes a stack frame for every level: text nested deep
 thread out of stack (serde_json's own documentation of `disable_recursion_limit` warns of it), which
 stops the whole app, not the one call.
 
-Board text that nests deeper than 512 levels is now refused before it is read, as JSON that does not
-parse: "Invalid board snapshot", "Invalid board change", "Board is not valid JSON" or "That change is
-not valid JSON", by where it arrived. It is the limit pages already have
-(`krnl/crates/krnl-docs/src/document.rs`, `MAX_STORED_JSON_DEPTH`), counted without parsing. Between
-201 and 512 levels the answer is still `main`'s "Board nesting is too deep". Past 512, `main` would say
-"Board nesting is too deep" where its other checks pass, and the core says the text is not valid. No
-board the app makes nests past a few dozen levels.
+New board text is refused without deserializing it when it exceeds 201 container levels.
+From 202 through 512 levels the core and hosted say "Board nesting is too deep". Above
+512, the core keeps the original invalid-JSON refusal for new input. The iterative
+desktop snapshot reader can now read older snapshots beyond both limits without
+growing the stack. A checkpoint of a legacy snapshot may keep or reduce its depth.
+The existing board and replay size limits still apply.
 
 ## 21 Nov 2026: an open work queue job comes back as it was
+
+The decision “imported open work queue snapshots stay inert” above superseded this earlier policy.
 
 Decided by the orchestrator.
 
@@ -245,6 +431,8 @@ process without a hosted cron request. The hosted pass also purges RPC rate-limi
 receipts.
 
 ## 21 Nov 2026: desktop health reports local liveness
+
+This earlier decision was superseded by “desktop health checks the local store” above.
 
 TypeScript checks Postgres reachability and reports the deployed commit and database timing on
 success. A cron-authorized `?deep=1` also checks hosted configuration

@@ -2,14 +2,14 @@
 // instead of every session polling: a query re-runs only when something it read changes,
 // so an idle workspace costs nothing, and news arrives in about a second.
 //
-// These are public queries that take the device key itself; it is hashed here and checked
-// exactly as the HTTP API checks it. Nothing in them writes.
+// These public, read-only queries check the device key as the HTTP API checks it.
 import { v } from 'convex/values';
 import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
-import { existingAgent, feedMessages } from './agentApi';
+import { existingAgent, feedMessages, fitsDevice, stillVisible } from './agentApi';
 import { sha256 } from './keys';
-import { access, fail, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
+import { access, fail, foldersOf, keyAgents, namedRunnerAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
+import { movedRunRefusal, startersLive } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
 import { mayPush } from './lib/sessionRoute';
 
@@ -35,7 +35,7 @@ export const feed = query({
  *  when someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the
  *  runner then calls runner_poll to fetch and claim them. */
 export const runnerWatch = query({
-  args: { token: v.string(), agent: v.string(), device: v.string() },
+  args: { token: v.string(), agent: v.string(), device: v.string(), agents: v.optional(v.array(v.string())) },
   returns: v.object({
     queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })),
     cancelled: v.array(v.id('runs')),
@@ -44,23 +44,26 @@ export const runnerWatch = query({
   handler: async (ctx, a) => {
     // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
     const { key, me } = await liveAgent(ctx, a.token, a.agent, true);
-    return await runnerWork(ctx, key, me, a.device);
+    return await runnerWork(ctx, key, me, a.device, a.agents);
   },
 });
 
 /** What runnerWatch returns, exported so tests can measure it. */
-export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
-    // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
-    const { rows: agents } = await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt);
-    // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
+export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string, names?: string[]) {
+    // Older kits omit the host list. Their watch still uses the device-wide window.
+    const agents = names ? await watchedAgents(ctx, key, names) : (await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt)).rows;
+    // Like runner_poll, skip expired runs and runs that fail its visibility or moved-device checks.
+    // Runs skipped by these checks do not use up the 20.
     const now = Date.now();
     const queued = [];
     for (const agent of agents) {
-      const rows = await ctx.db
-        .query('runs')
-        .withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued'))
-        .filter((q) => q.gt(q.field('expiresAt'), now))
-        .take(20);
+      const { rows } = await takeVisible(
+        ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)),
+        20, async (r) => {
+          const folders = await foldersOf(ctx, me.workspaceId);
+          return (await startersLive(ctx, r)) && (await stillVisible(ctx, r, agent, folders)) && !(await movedRunRefusal(ctx, key, r)) && (await fitsDevice(ctx, key, folders, r));
+        }, 100,
+      );
       for (const r of rows) queued.push({ id: r._id, expiresAt: r.expiresAt });
     }
     // This key's cancelled runs that have not ended, filtered before the limit (see runner_poll).
@@ -106,10 +109,10 @@ export const sessionPush = query({
     const { rows } = await takeVisible(
       ctx.db
         .query('notifications')
-        .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined).gt('_creationTime', a.since))
+        .withIndex('by_recipientId_and_sessionId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('sessionId', session._id).eq('doneAt', undefined).gt('_creationTime', a.since))
         .order('asc'),
       20,
-      async (n) => n.sessionId === session._id && (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
+      async (n) => (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
       500,
     );
     return rows.map((n) => ({
@@ -123,3 +126,12 @@ export const sessionPush = query({
     }));
   },
 });
+
+async function watchedAgents(ctx: QueryCtx, key: Doc<'apiKeys'>, names: string[]) {
+  const agents = [];
+  for (const name of names.slice(0, 20)) {
+    const { me: host } = await existingAgent(ctx, key.tokenHash, name, true);
+    if (host && !host.archivedAt) agents.push(host, ...await namedRunnerAgents(ctx, key, host));
+  }
+  return agents;
+}

@@ -1,4 +1,5 @@
 import { unknownArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 
 export { validRedirect } from './mcpConfig';
 
@@ -262,6 +263,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   const malformedId = req.headers.get('mcp-protocol-version') === MCP_VERSION ? {} : { id: null };
   try {
     body = JSON.parse(await limitedBody(req));
+    if (!wellFormedJsonStrings(body)) throw new SyntaxError('Invalid JSON string');
   } catch (error) {
     return reply(
       {
@@ -391,6 +393,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   if (!tool) return err(-32602, 'Unknown or unavailable tool');
   const args = params.arguments ?? {};
   if (!object(args)) return err(-32602, 'Arguments must be an object');
+  if (!validArgumentFields(args)) return err(-32602, INVALID_ARGUMENT_FIELD);
   // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
   const unknown = unknownArguments(tool, args);
   if (unknown.length) return ok({ isError: true, content: [{ type: 'text', text: unknownArgumentsError(tool, unknown) }] });

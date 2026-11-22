@@ -875,13 +875,13 @@ async fn the_board_moves_cards_as_todays_backend_does() {
     );
     assert_eq!(l.lines(&e).await, vec!["moved it from Backlog to Todo"]);
     assert!(l.lines(b).await.is_empty());
-    // Sixty drops into one gap run out of room between ranks, and the column is renumbered.
+    // Sixty drops into one gap exhaust the precision. TS issues.ts reorders the neighbouring ranks only.
     for i in 0..60 {
         done(&l.drag(if i % 2 == 1 { a } else { &e }, "todo", json!({ "before": c })).await);
     }
     assert_eq!(
         l.column(&project, "todo").await,
-        vec!["BOA-2@1024/r1", "BOA-3@2048/r1", "BOA-1@2049/r31", "BOA-5@2050/r31"]
+        vec!["BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-1@1664.0000000000002/r31", "BOA-5@2688/r31"]
     );
 }
 

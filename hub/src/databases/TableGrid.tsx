@@ -366,6 +366,7 @@ export function TableGrid({
       </div>
     );
   }
+  const hasTotals = !!config.totals && Object.keys(config.totals).length > 0;
   return (
     <div className="db-table">
       {group && <GroupChips metadata={metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />}
@@ -619,7 +620,7 @@ export function TableGrid({
             engaged={engaged}
             tree={tree}
           />
-          {config.totals && Object.keys(config.totals).length > 0 && (
+          {hasTotals && (
             <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
               {visibleColumns.map((i) => (
                 <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>

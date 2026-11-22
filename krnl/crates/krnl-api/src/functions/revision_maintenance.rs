@@ -72,14 +72,16 @@ fn legacy_source(reason: Option<&str>) -> f64 {
 }
 
 /// A bounded internal index read. Nothing here is returned to a viewer.
-// TS: hub/convex/revisionMaintenance.ts:22-27, 54-59 paginate
+// TS: hub/server/engine/runtime.ts, revisionPage
 fn page(r: &Read, range: &IndexRange, cursor: Option<&str>) -> AppResult<(Vec<Doc>, bool, String)> {
     if cursor == Some("_end_cursor") {
         return Ok((Vec::new(), true, "_end_cursor".into()));
     }
     let after = match cursor {
         None | Some("") => None,
-        Some(c) => Some(Cursor::decode(c).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))?),
+        Some(c) => {
+            Some(Cursor::decode_exact(c).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))?)
+        }
     };
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
     let (rows, more) =

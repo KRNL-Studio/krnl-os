@@ -29,7 +29,7 @@ import {
   type Hop,
   type Row,
 } from './lib/exportWalk';
-import { exporter, readerOf, without, type X } from './lib/exportRows';
+import { exporter, readerOf, stageMessage, without, type X } from './lib/exportRows';
 import { exportHistoryPage, isHistoryExport } from './history';
 import { readFileFor } from './filesAccess';
 import type { ExportFile, ExportPlan } from '../shared/exportFormat';
@@ -94,6 +94,7 @@ export type ExportPage = {
   warnings: string[];
   /** Where the next page starts, or null when the table is done. */
   cursor: string | null;
+  messageStaging?: Awaited<ReturnType<typeof stageMessage>>[];
 };
 const only = (rows: Row[]): ExportPage => ({ rows, files: [], attachments: [], warnings: [], cursor: null });
 
@@ -106,22 +107,27 @@ type Source = {
   enter: (depth: number, row: Row) => Promise<boolean>;
   /** `sees`: rows the exporter can read. `mine`: of those, the ones that are theirs. */
   allow: 'sees' | 'mine';
+  stageMessages?: boolean;
 };
 
 /** One page of a table: the walk, the check on each row, what is sent of it, and the Markdown and files it makes. */
 async function serve(ctx: QueryCtx, table: TableNames, cursor: string | null, src: Source): Promise<ExportPage> {
   const { never } = cascade[table].export as Open;
   const reader = readerOf(table);
+  const stageThreads = table === 'messages' && src.stageMessages;
   const warnings: string[] = [];
+  const check = src.allow === 'sees' ? reader.sees : (reader.mine ?? (() => false));
+  const sees = async (row: Row) => !check || await check(row as never, src.x());
   const page = await pageOf(
-    walk(ctx.db as unknown as Db, src.hops, src.root, decodeCursor(cursor, src.scope), src.enter),
+    walk(ctx.db as unknown as Db, src.hops, src.root, decodeCursor(cursor, src.scope), src.enter, sees),
     async (step) => {
       const x = src.x();
       const row = step.row as never;
       // A table with no `mine` has nothing of a person's in it, whatever else it holds.
-      const check = src.allow === 'sees' ? reader.sees : (reader.mine ?? (() => false));
-      if (check && !(await check(row, x))) return null;
-      const sent = without((reader.shape ? await reader.shape(row, x) : step.row) as Row, never);
+      if (!(await sees(step.row))) return null;
+      const sent = stageThreads
+        ? without(step.row, [...never, 'parentId'])
+        : without((reader.shape ? await reader.shape(row, x) : step.row) as Row, never);
       const chars = JSON.stringify(sent).length;
       if (chars > ROW_MAX) {
         warnings.push(`${table} ${step.row._id}: too large to export (${Math.ceil(chars / 1024)} KB)`);
@@ -133,7 +139,7 @@ async function serve(ctx: QueryCtx, table: TableNames, cursor: string | null, sr
   const files = new Map<string, string>();
   const attachments: ExportPage['attachments'] = [];
   // Markdown and files are made for a workspace export only, under its one exporter.
-  if (src.allow === 'sees')
+  if (src.allow === 'sees' && !stageThreads)
     for (const { step } of page.rows) {
       const row = step.row as never;
       for (const f of (await reader.text?.(row, src.x())) ?? []) files.set(f.path, (files.get(f.path) ?? '') + f.text);
@@ -146,6 +152,11 @@ async function serve(ctx: QueryCtx, table: TableNames, cursor: string | null, sr
     attachments,
     warnings,
     cursor: page.cursor && encodeCursor(src.scope, page.cursor),
+    ...(stageThreads ? {
+      messageStaging: await Promise.all(page.rows.map(({ step }) =>
+        stageMessage(step.row as unknown as Doc<'messages'>, src.x(), src.allow === 'sees'),
+      )),
+    } : {}),
   };
 }
 
@@ -171,9 +182,9 @@ export const plan = query({
 
 /** One page of one table of a workspace, read as the signed-in admin. Pass the last page's `cursor` for the next. */
 export const page = query({
-  args: { workspaceId: v.id('workspaces'), table: v.string(), cursor: cursorV },
+  args: { workspaceId: v.id('workspaces'), table: v.string(), cursor: cursorV, stageMessages: v.optional(v.boolean()) },
   returns: v.any(),
-  handler: async (ctx, { workspaceId, table, cursor }): Promise<ExportPage> => {
+  handler: async (ctx, { workspaceId, table, cursor, stageMessages }): Promise<ExportPage> => {
     const me = await admin(ctx, workspaceId);
     const t = tableIn('workspace', table);
     const workspace = await ctx.db.get('workspaces', workspaceId);
@@ -192,7 +203,7 @@ export const page = query({
       scope: `workspace:${workspaceId}:${me._id}:${t}`,
       x: () => x,
       enter: sees,
-      allow: 'sees',
+      allow: 'sees', stageMessages,
     });
   },
 });
@@ -244,9 +255,9 @@ async function memberships(ctx: QueryCtx, user: Doc<'users'>) {
 
 /** One page of one table of the signed-in person's own data. Nothing of anyone else's is reachable from here. */
 export const personalPage = query({
-  args: { table: v.string(), cursor: cursorV },
+  args: { table: v.string(), cursor: cursorV, stageMessages: v.optional(v.boolean()) },
   returns: v.any(),
-  handler: async (ctx, { table, cursor }): Promise<ExportPage> => {
+  handler: async (ctx, { table, cursor, stageMessages }): Promise<ExportPage> => {
     const user = await requireUser(ctx);
     const t = tableIn('personal', table);
     const { never } = cascade[t].export as Open;
@@ -292,7 +303,7 @@ export const personalPage = query({
         const reader = readerOf(hops[depth].table);
         return reader.sees ? await reader.sees(row as never, current!) : true;
       },
-      allow: 'mine',
+      allow: 'mine', stageMessages,
     });
   },
 });

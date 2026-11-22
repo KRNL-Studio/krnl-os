@@ -87,7 +87,7 @@ async function world() {
     });
     return { storageId, userId: me.userId! };
   });
-  return { t, alice, mia, W, made, key };
+  return { t, alice, mia, W, made, key, channelId };
 }
 
 type Caller = Awaited<ReturnType<typeof signIn>>;
@@ -116,6 +116,76 @@ const unzip = async (blob: Blob) => unzipSync(new Uint8Array(await blob.arrayBuf
 const text = (files: Record<string, Uint8Array>, path: string) => strFromU8(files[path]!);
 const tableRows = (files: Record<string, Uint8Array>, table: string) =>
   JSON.parse(text(files, `tables/${table}.json`)) as Record<string, any>[];
+
+test('an expired cursor replaces only the staged table and its Markdown', async () => {
+  const staging = memoryStaging();
+  const workspaceId = 'workspace' as Id<'workspaces'>;
+  const key = 'workspace:workspace';
+  const startedAt = Date.now();
+  await staging.save({
+    key, scope: 'workspace', workspaceId, startedAt, phase: 'tables', table: 1,
+    plan: { scope: 'workspace', name: 'Test', by: 'Alice', tables: ['docs', 'issues'], skipped: [], removed: [] },
+    cursor: 'expired legacy cursor', counts: { docs: 1, issues: 1 }, warnings: [], moreWarnings: 0,
+    texts: ['docs/previous.md', 'issues/old.md'], attachments: [], seq: 4,
+  }, [
+    { kind: 'text', path: 'tables/docs.json', seq: 0, text: '{"title":"Saved page"}' },
+    { kind: 'text', path: 'docs/previous.md', seq: 1, text: 'Saved page' },
+    { kind: 'text', path: 'tables/issues.json', seq: 2, text: '{"title":"Old issue"}' },
+    { kind: 'text', path: 'issues/old.md', seq: 3, text: 'Old issue' },
+  ]);
+  const asks: unknown[] = [];
+  const out = await runExport({ scope: 'workspace', workspaceId }, {
+    staging, paceMs: 0, fetchFile: async () => { throw new Error('Unexpected attachment'); },
+    query: async (_ref, args) => {
+      asks.push([args.table, args.cursor]);
+      if (args.cursor) throw new ConvexError({ code: 'export_cursor_expired', message: 'The export must restart this table' });
+      return { rows: [{ title: 'Current issue' }], files: [{ path: 'issues/new.md', text: 'Current issue' }],
+        attachments: [], warnings: [], cursor: null };
+    },
+  }, new AbortController().signal);
+  const files = await unzip(out.blob);
+  expect(asks).toEqual([['issues', 'expired legacy cursor'], ['issues', null]]);
+  expect(out.counts).toEqual({ docs: 1, issues: 1 });
+  expect(tableRows(files, 'docs')).toEqual([{ title: 'Saved page' }]);
+  expect(tableRows(files, 'issues')).toEqual([{ title: 'Current issue' }]);
+  expect(text(files, 'docs/previous.md')).toBe('Saved page');
+  expect(files['issues/old.md']).toBeUndefined();
+  expect(text(files, 'issues/new.md')).toBe('Current issue');
+});
+
+test.each([false, true])('a reply uses its staged root after live deletion (legacy first page: %s)', async (legacy) => {
+  const { t, alice, W, channelId } = await world();
+  const { root, reply } = await t.run(async (ctx) => {
+    const member = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', W).eq('kind', 'human')).first())!;
+    const existing = await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', channelId)).take(PAGE_ROWS + 60);
+    const base = { channelId: channelId, workspaceId: W, authorId: member._id, kind: 'note' as const, mentions: [] };
+    const root = existing[0]!._id;
+    const reply = await ctx.db.insert('messages', { ...base, parentId: root, body: 'A reply using its staged root' });
+    return { root, reply };
+  });
+  let removed = false;
+  const { d } = deps(alice, undefined, {
+    query: async (ref, args) => {
+      const inputs = { ...args };
+      if (legacy && !removed && args.table === 'messages') delete inputs.stageMessages;
+      const response = await alice.query(ref, inputs as never);
+      if (args.table === 'messages' && !removed && response.rows?.some((row: { _id: string }) => row._id === root)) {
+        expect(response.cursor).toBeTruthy();
+        await t.run((ctx) => ctx.db.delete('messages', root));
+        removed = true;
+      }
+      return response;
+    },
+  });
+  const result = await runExport({ scope: 'workspace', workspaceId: W }, d, new AbortController().signal);
+  const files = await unzip(result.blob);
+  const messages = tableRows(files, 'messages');
+  expect(removed).toBe(true);
+  expect(messages.find((row) => row._id === root)).toBeDefined();
+  expect(messages.find((row) => row._id === reply)?.parentId).toBe(root);
+  const markdown = Object.keys(files).filter((p) => p.startsWith('channels/')).map((p) => text(files, p)).join('');
+  expect(markdown).toMatch(/↳ \*\*Alice\*\*[^\n]*replying to Alice[^\n]*\n\nA reply using its staged root/);
+});
 
 describe('the export runner', () => {
   test('writes a ZIP with a README, a JSON file for every table, Markdown, and the files', async () => {

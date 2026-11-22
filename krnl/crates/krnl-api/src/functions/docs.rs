@@ -218,17 +218,18 @@ fn mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
-// TS: hub/convex/docs.ts:127 get
+// TS: hub/convex/docs.ts:128 get
 fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DocIdArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let Some(doc) = r.get(Table::Docs, &a.doc_id)? else { return Ok(Visible::empty()) };
+    let Some(mut doc) = r.get(Table::Docs, &a.doc_id)? else { return Ok(Visible::empty()) };
     let Some(me) = member_of(ctx, r, str_of(&doc, "workspaceId"))? else { return Ok(Visible::empty()) };
     let ac = access(ctx, r, &me);
     let p = ac.at(&ac.doc_place(&doc, None)?)?;
     if p.docs < Level::View {
         return Ok(Visible::empty());
     }
+    super::knowledge::project_doc_successor(r, &ac, &me, &mut doc)?;
     let Some(doc) = check(&viewer_for(&me), doc, &in_workspace) else { return Ok(Visible::empty()) };
     Ok(doc.map(|mut doc| {
         if let Some(blocks) = doc.get("blocks").and_then(Value::as_array) {
@@ -474,6 +475,20 @@ fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+// TS: hub/convex/docs.ts patchDocTitle.
+pub(super) fn patch_doc_title(w: &Write, id: &str, mut patch: Doc) -> AppResult<()> {
+    if let Some(title) = patch.get("title") {
+        if let Some(doc) = w.get(Table::Docs, id)? {
+            if doc.get("title") != Some(title) {
+                let version = doc.get("metadataVersion").and_then(Value::as_f64).unwrap_or(0.0);
+                patch.insert("metadataVersion".into(), js_number(version + 1.0));
+            }
+        }
+    }
+    w.patch(Table::Docs, id, patch)?;
+    Ok(())
+}
+
 // TS: hub/convex/docs.ts:275 updateDoc
 pub(crate) fn update_doc(ctx: &Ctx, w: &Write, me: &Doc, doc: &Doc, mut change: DocChange) -> AppResult<()> {
     let doc_id = str_of(doc, "_id");
@@ -546,6 +561,12 @@ pub(crate) fn update_doc(ctx: &Ctx, w: &Write, me: &Doc, doc: &Doc, mut change: 
                 Font::Serif => json!("serif"),
             },
         );
+    }
+    let changed_title = patch.get("title").is_some_and(|title| Some(title) != doc.get("title"));
+    let changed_icon = patch.get("icon").is_some_and(|icon| icon.as_str() != doc.get("icon").and_then(Value::as_str));
+    if changed_title || changed_icon {
+        let version = doc.get("metadataVersion").and_then(Value::as_f64).unwrap_or(0.0);
+        patch.insert("metadataVersion".into(), js_number(version + 1.0));
     }
     w.patch(Table::Docs, doc_id, patch)?;
     Ok(())

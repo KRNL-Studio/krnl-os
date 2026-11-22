@@ -3,13 +3,14 @@ import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
+import { limiter } from './agentLimits';
 import { setup, signIn } from '../tests/setup';
 
 const A = '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40';
 const B = '7f3a0b11-9e2d-4c3f-8a5b-1d6e7f8a9b20'; // the same first four characters as A
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'KRNL OS' });
@@ -30,7 +31,7 @@ async function world() {
 test('two sessions on one key are two sessions under one agent, each with its own short handle', async () => {
   const w = await world();
   expect((await w.http({ action: 'checkin', session: { cli: 'claude', id: A, cwd: '/home/rohit/Coding/atlas' } })).status).toBe(200);
-  // A read is a query and cannot write, so the session is noted before it.
+  // The query succeeds and notes the session separately.
   expect((await w.http({ action: 'issues', session: { cli: 'claude', id: B, cwd: 'what-changed' } })).status).toBe(200);
 
   const rows = await w.rows();
@@ -90,6 +91,43 @@ test('a call with no session works as before and adds none; a malformed one is r
   expect(await w.rows()).toEqual([]);
 });
 
+test('refused or throttled calls leave the session heartbeat alone', async () => {
+  const w = await world();
+  const session = { cli: 'claude', id: A, cwd: 'atlas' };
+  await w.http({ action: 'checkin', session });
+  const [first] = await w.rows();
+  const old = first.lastSeenAt - 3 * 60_000;
+  const keyHash = await sha256(w.key);
+  await w.t.run(async (ctx: any) => ctx.db.patch('liveSessions', first._id, { lastSeenAt: old }));
+  expect((await w.http({ action: 'issue_update', args: { id: 'MISSING-1', status: 'done' }, session })).status).toBe(404);
+  expect((await w.rows())[0].lastSeenAt).toBe(old);
+
+  const { key } = await w.owner.mutation(api.keys.createWorkspaceKey, { workspaceId: w.ws, name: 'Reader', projectIds: [w.projectId], level: 'read', days: 1 });
+  expect((await w.http({ agent: 'Reader', action: 'issue_update', args: { id: 'MISSING-1', status: 'done' }, session: { ...session, id: B } }, key)).status).toBe(403);
+  expect(await w.rows()).toHaveLength(1);
+
+  await w.t.run(async (ctx) => limiter.limit(ctx, 'agentRead', { key: keyHash, count: 60 }));
+  expect((await w.http({ action: 'issues', session })).status).toBe(429);
+  expect((await w.rows())[0].lastSeenAt).toBe(old);
+});
+
+test('another session’s open notices cannot consume the session push budget', async () => {
+  const w = await world();
+  for (const id of [A, B]) await w.http({ action: 'checkin', session: { cli: 'claude', id } });
+  const sessions = await w.rows();
+  const mine = sessions.find((s) => s.cliSessionId === A);
+  const sibling = sessions.find((s) => s.cliSessionId === B);
+  const since = Date.now() - 1000;
+  const expected = await w.t.run(async (ctx) => {
+    const notice = { workspaceId: w.ws, recipientId: mine.agentId, actorId: mine.ownerId, kind: 'mention' as const, title: 'An inbox item' };
+    for (let i = 0; i < 501; i++) await ctx.db.insert('notifications', { ...notice, sessionId: sibling._id });
+    await ctx.db.insert('notifications', { ...notice, sessionId: mine._id, doneAt: Date.now() });
+    return await ctx.db.insert('notifications', { ...notice, sessionId: mine._id });
+  });
+  const pushed = await w.t.query(api.agentLive.sessionPush, { token: w.key, agent: 'claude-code@rog', session: A, since });
+  expect(pushed.map((n) => n.id)).toEqual([expected]);
+});
+
 test('only the device owner is shown its sessions', async () => {
   const w = await world();
   await w.http({ action: 'checkin', session: { cli: 'claude', id: A, cwd: 'atlas' } });
@@ -146,4 +184,28 @@ test('a run, which has its own token, records no session', async () => {
   const { token } = await runner('run_claim', { id: run._id, device: 'rog', runner: 'r1', hold: true, levels: true });
   expect((await w.http({ agent: 'lead@rog', action: 'checkin', session: { cli: 'claude', id: A } }, token)).status).toBe(200);
   expect(await w.rows()).toEqual([]);
+});
+
+test('done and reopen use the same live session routing as checkin', async () => {
+  const w = await world();
+  const session = (id: string) => ({ cli: 'claude', id });
+  for (const id of [A, B]) await w.http({ action: 'checkin', session: session(id) });
+  const own = (await w.rows()).find((s) => s.cliSessionId === A);
+  const [open, done] = await w.t.run(async (ctx) => {
+    const notice = { workspaceId: w.ws, recipientId: own.agentId, sessionId: own._id, kind: 'mention' as const, title: 'Routed to A' };
+    return [await ctx.db.insert('notifications', notice), await ctx.db.insert('notifications', { ...notice, doneAt: Date.now() })];
+  });
+  for (const [id, mark] of [[open, true], [done, false]] as const) {
+    expect(await w.http({ action: 'done', session: session(B), args: { id, done: mark } })).toMatchObject({
+      status: 404, error: { message: 'No such inbox item' },
+    });
+    expect(await w.http({ action: 'done', session: session(B), args: { ids: [id], done: mark } })).toMatchObject({
+      status: 200, result: mark ? { done: 0 } : { reopened: 0 },
+    });
+  }
+  expect(await w.http({ action: 'done', session: session(A), args: { id: open } })).toMatchObject({ status: 200 });
+  await w.http({ action: 'session_end', session: session(A) });
+  expect(await w.http({ action: 'done', session: session(B), args: { ids: [done], done: false } })).toMatchObject({
+    status: 200, result: { reopened: 1 },
+  });
 });

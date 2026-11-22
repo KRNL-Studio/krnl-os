@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::agent_api::args::string_to_number;
 use super::args::{args, id_arg, optional};
+use super::database_relations::{project_database, visible_relation_query};
 use super::database_shared::{computed, field, js_string};
 use super::databases::{database_for, paginate, views_of, visible_view};
 use super::js::{js_number, truthy};
@@ -41,6 +42,8 @@ fn archive_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let db = r.get(Table::Databases, &a.database_id)?.ok_or_else(|| AppError::app("not_found", "No such database"))?;
     let me = require_member(ctx, r, str_of(&db, "workspaceId"))?;
     let database = database_for(ctx, r, &me, &a.database_id, Level::View)?;
+    let props = database.get("properties").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let (shown, hidden) = project_database(ctx, r, &me, Value::Object(database.clone()))?;
     if truthy(database.get("conversion")) {
         return Err(AppError::app("conflict", "Finish the property conversion before exporting"));
     }
@@ -92,12 +95,8 @@ fn archive_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             .into_iter()
             .flatten()
             .filter(|(id, _)| {
-                database
-                    .get("properties")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .any(|p| field(p, "id") == id.as_str() && !computed(field(p, "type")))
+                !hidden.contains(*id)
+                    && props.iter().any(|p| field(p, "id") == id.as_str() && !computed(field(p, "type")))
             })
             .map(|(id, v)| (id.clone(), v.clone()))
             .collect::<serde_json::Map<_, _>>();
@@ -124,8 +123,17 @@ fn archive_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     };
     let mut out = json!({"rows": rows, "cursor": cursor});
     if a.cursor.is_none() {
-        let views: Vec<_> = views_of(r, &a.database_id)?.into_iter().filter(|v| visible_view(v, &me)).collect();
-        out["database"] = json!(database);
+        let views: Vec<_> = views_of(r, &a.database_id)?
+            .into_iter()
+            .filter(|v| visible_view(v, &me))
+            .map(|mut v| {
+                if let Some(config) = v.get_mut("config") {
+                    *config = visible_relation_query(config.take(), &hidden);
+                }
+                v
+            })
+            .collect();
+        out["database"] = shown;
         out["views"] = json!(views);
     }
     check(&viewer, database, &in_workspace)

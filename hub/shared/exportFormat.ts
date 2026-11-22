@@ -168,6 +168,13 @@ export type MessageMeta = {
   replyTo?: { author: string; at: number };
 };
 
+/** A reply can match only a root from its own workspace and channel. */
+export async function messageThreadKey(workspaceId: string, channelId: string, id: string) {
+  const bytes = new TextEncoder().encode(`${workspaceId}\n${channelId}\n${id}`);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /** One message as a block of a channel's month file. */
 export function messageBlock(
   m: { _id: string; body: string; kind: string; createdAt?: number; _creationTime: number },

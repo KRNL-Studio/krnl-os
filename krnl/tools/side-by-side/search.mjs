@@ -1,9 +1,7 @@
-/* search: the command menu's search (search:all) over issues, docs, database rows, folders and chat, each
+/* search: the command menu's search (search:all) over issues, docs, database rows, boards, folders and chat, each
    hit checked where it is filed. The words searched for are ones only this script writes. Ranking, the first
    ten (or five) of each kind, short and empty words, archived channels, a second member shut out of a folder
-   and let in again, and someone in no workspace.
-   Boards are left out: the core has no boards table yet (T7). Database rows are searched, but no script can
-   make one on the core yet (databases.ts is T7's), so none is found on either side. */
+   and let in again, and someone in no workspace. */
 
 import { by, jobs, m, missing, q, signIn, step } from './lib.mjs';
 
@@ -20,6 +18,13 @@ function writing() {
     issue('A note about zephyrines'),
     m('docs:create', (s) => ({ workspaceId: s.ws, projectId: s.project, title: 'Zephyrine handbook' }), 'zHandbook'),
     m('docs:create', (s) => ({ workspaceId: s.ws, title: 'Zephyrine loose page' })),
+    m('boards:create', (s) => ({ workspaceId: s.ws, projectId: s.project, name: 'Zephyrine board' }), 'zBoard'),
+    m('boards:create', (s) => ({ workspaceId: s.ws, name: 'Zephyrine archived board' }), 'zOldBoard'),
+    m('boards:update', (s) => ({ boardId: s.zOldBoard, archived: true })),
+    m('databases:create', (s) => ({ workspaceId: s.ws, projectId: s.project, name: 'Search leads', properties: [{ id: 'title', name: 'Name', type: 'title' }] }), 'zDatabase'),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.zDatabase, batchId: 'search-row', rows: [{ title: 'Zephyrine lead' }] }), 'zRow', (v) => v.ids[0]),
+    m('databaseTemplates:save', (s) => ({ databaseId: s.zDatabase, name: 'Zephyrine intake template', values: {} }), 'zTemplate'),
+    q('databaseTemplates:list', (s) => ({ databaseId: s.zDatabase }), 'zTemplatePage', (v) => v[0].pageId),
     m('docs:create', (s) => ({ workspaceId: s.ws, projectId: s.project, title: 'Feeding notes' }), 'zNotes'),
     jobs(),
     step('action', 'docs:write', (s) => ({
@@ -85,6 +90,8 @@ function others() {
     sola(m('channels:create', (s) => ({ workspaceId: s.sws, projectId: s.sPay, folderId: s.sAdmin, name: 'lichen' }), 'sChannel')),
     sola(m('messages:send', (s) => ({ channelId: s.sChannel, body: 'lichen salary bands are in' }))),
     sola(m('docs:create', (s) => ({ workspaceId: s.sws, projectId: s.sPay, folderId: s.sAdmin, title: 'Lichen salaries' }))),
+    sola(m('boards:create', (s) => ({ workspaceId: s.sws, projectId: s.sPay, folderId: s.sAdmin, name: 'Lichen restricted board' })), 'sClosedBoard'),
+    sola(m('boards:create', (s) => ({ workspaceId: s.sws, projectId: s.sPay, name: 'Lichen open board' })), 'sOpenBoard'),
     find('sola', 'lichen'),
     find('sven', 'lichen'),
     find('sven', 'salary'),

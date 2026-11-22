@@ -177,33 +177,6 @@ pub(crate) fn js_round(x: f64) -> f64 {
         floor
     }
 }
-/// `JSON.stringify(x, (_k, v) => v === undefined ? null : v)`: a missing value stays, as null.
-pub(crate) fn json_keeping_undefined(n: &Node) -> String {
-    match n {
-        Node::Undefined => "null".into(),
-        Node::Array(a) => format!(
-            "[{}]",
-            a.iter()
-                .map(|x| if matches!(x, Node::Function) { "null".into() } else { json_keeping_undefined(x) })
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Node::Object(o) => {
-            let mut keys: Vec<_> = o.iter().filter(|(_, v)| !matches!(v, Node::Function)).collect();
-            keys.sort_by_key(|(k, _)| {
-                k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == *k).map_or((1, 0), |n| (0, n))
-            });
-            format!(
-                "{{{}}}",
-                keys.iter()
-                    .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), json_keeping_undefined(v)))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        other => other.json(),
-    }
-}
 /// `String(x)`, for an id.
 pub(crate) fn js_string(x: &Node) -> String {
     match x {

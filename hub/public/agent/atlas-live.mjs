@@ -75,18 +75,23 @@ export async function live(cfg, log = () => {}) {
   // Channels are private: Realtime admits this device only with a pass from Atlas, which names
   // the key's workspace and lasts ten minutes. It is renewed before it runs out.
   let pass = null;
-  const freshPass = async () => {
-    if (pass && pass.expiresAt - Date.now() > 120_000) return pass.token;
-    const res = await fetch(`${apiBase(cfg)}/api/realtime-token`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${cfg.key}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    pass = (await res.json()).pass;
-    if (!pass?.token) throw new Error('no pass');
-    return pass.token;
+  let refreshing = null;
+  const freshPass = async (force = false) => {
+    if (!force && pass && pass.expiresAt - Date.now() > 120_000) return pass.token;
+    refreshing ??= (async () => {
+      const res = await fetch(`${apiBase(cfg)}/api/realtime-token`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${cfg.key}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = (await res.json()).pass;
+      if (!next?.token) throw new Error('no pass');
+      pass = next;
+      return pass.token;
+    })().finally(() => { refreshing = null; });
+    return refreshing;
   };
   try {
     await freshPass();
@@ -96,26 +101,48 @@ export async function live(cfg, log = () => {}) {
   }
 
   const watches = new Set();
-  const topics = new Map(); // topic -> number of watches on it
+  const topics = new Map();
   let ws = null;
+  let readyToJoin = false;
   let ref = 0;
   let heartbeat = null;
+  let reconnect = null;
   let backoff = 1000;
   let closed = false;
 
-  const send = (msg) => ws?.readyState === 1 && ws.send(JSON.stringify({ ...msg, ref: String(++ref) }));
-  const join = (topic) =>
-    send({
+  const send = (msg) => {
+    if (closed || ws?.readyState !== 1) return null;
+    const sent = String(++ref);
+    ws.send(JSON.stringify({ ...msg, ref: sent }));
+    return sent;
+  };
+  function join(topic, state) {
+    if (!readyToJoin) return;
+    state.pending = send({
       topic: `realtime:${topic}`,
       event: 'phx_join',
       join_ref: String(ref + 1),
       payload: { config: { broadcast: { self: false }, presence: { key: '' }, private: true }, access_token: pass?.token },
     });
+    if (state.pending) state.timer = setTimeout(() => retryJoin(topic, state), 10_000);
+  }
+
+  function retryJoin(topic, state) {
+    clearTimeout(state.timer);
+    state.pending = null;
+    state.joined = null;
+    const socket = ws;
+    const delay = Math.min(60_000, 1000 * 2 ** Math.min(state.failures++, 6));
+    state.timer = setTimeout(async () => {
+      await renew(true);
+      if (ws === socket && topics.get(topic) === state) join(topic, state);
+    }, delay);
+  }
   // A renewed pass goes to every channel, as Supabase's own client does.
-  const renew = async () => {
+  const renew = async (force = false) => {
     const before = pass?.token;
     try {
-      const token = await freshPass();
+      const token = await freshPass(force);
       if (token !== before) for (const t of topics.keys()) send({ topic: `realtime:${t}`, event: 'access_token', payload: { access_token: token } });
     } catch {
       // Keep the current pass; the next heartbeat tries again.
@@ -123,11 +150,15 @@ export async function live(cfg, log = () => {}) {
   };
 
   function connect() {
-    ws = new WebSocket(`${rt.url.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(rt.key)}&vsn=1.0.0`);
-    ws.onopen = async () => {
+    if (closed) return;
+    const socket = new WebSocket(`${rt.url.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(rt.key)}&vsn=1.0.0`);
+    ws = socket;
+    socket.onopen = async () => {
       backoff = 1000;
       await renew();
-      for (const t of topics.keys()) join(t);
+      if (ws !== socket || closed) return;
+      readyToJoin = true;
+      for (const [topic, state] of topics) join(topic, state);
       heartbeat = setInterval(() => {
         send({ topic: 'phoenix', event: 'heartbeat', payload: {} });
         void renew();
@@ -135,37 +166,69 @@ export async function live(cfg, log = () => {}) {
       // Anything may have happened while disconnected.
       for (const w of watches) w.refresh();
     };
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (ws !== socket || closed) return;
       let m;
       try {
         m = JSON.parse(ev.data);
       } catch {
         return;
       }
-      if (m.event !== 'broadcast' || m.payload?.event !== 'changed') return;
       const topic = String(m.topic).replace(/^realtime:/, '');
+      const state = topics.get(topic);
+      if (m.event === 'phx_error' || m.event === 'phx_close') {
+        const ref = m.join_ref ?? m.ref;
+        // The first Phoenix serializer can send a channel error without a reference.
+        if (state && (ref == null ? state.joined !== null : String(ref) === (state.joined ?? state.pending)))
+          retryJoin(topic, state);
+        return;
+      }
+      if (m.event === 'phx_reply') {
+        if (!state?.pending || state.pending !== String(m.ref)) return;
+        if (m.payload?.status !== 'ok') return retryJoin(topic, state);
+        clearTimeout(state.timer);
+        state.joined = state.pending;
+        state.pending = null;
+        state.failures = 0;
+        // A change may have landed after the query but before this subscription started.
+        for (const w of watches) if (w.dependsOn(topic)) void w.refresh();
+        return;
+      }
+      if (m.event !== 'broadcast' || m.payload?.event !== 'changed') return;
       const tables = m.payload.payload?.tables ?? [];
       for (const w of watches) if (w.hears(topic, tables)) w.refresh();
     };
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      ws = null;
+      readyToJoin = false;
       clearInterval(heartbeat);
+      for (const state of topics.values()) {
+        clearTimeout(state.timer);
+        state.joined = null;
+        state.pending = null;
+      }
       if (closed) return;
-      setTimeout(connect, backoff);
+      reconnect = setTimeout(connect, backoff);
       backoff = Math.min(backoff * 2, 60_000);
     };
-    ws.onerror = () => {};
+    socket.onerror = () => {};
   }
   connect();
 
   function track(deps, delta) {
     for (const d of deps) {
-      const n = (topics.get(d.topic) ?? 0) + delta;
-      if (n <= 0) {
+      const state = topics.get(d.topic);
+      if (state && state.count + delta <= 0) {
+        clearTimeout(state.timer);
         topics.delete(d.topic);
         send({ topic: `realtime:${d.topic}`, event: 'phx_leave', payload: {} });
-      } else {
-        if (!topics.has(d.topic)) join(d.topic);
-        topics.set(d.topic, n);
+      } else if (state) {
+        state.count += delta;
+      } else if (delta > 0) {
+        const first = { count: 1, pending: null, joined: null, failures: 0, timer: null };
+        topics.set(d.topic, first);
+        join(d.topic, first);
       }
     }
   }
@@ -182,9 +245,10 @@ export async function live(cfg, log = () => {}) {
       let failures = 0;
       let retry = null;
       const w = {
+        dependsOn: (topic) => deps.some((d) => d.topic === topic),
         hears: (topic, tables) => deps.some((d) => d.topic === topic && d.tables.some((t) => tables.includes(t))),
         refresh: async () => {
-          if (stopped) return;
+          if (stopped || closed) return;
           if (running) return void (again = true);
           running = true;
           do {
@@ -194,13 +258,19 @@ export async function live(cfg, log = () => {}) {
               failures = 0;
               clearTimeout(retry);
               retry = null;
-              track(r.deps ?? [], +1);
+              if (stopped || closed) break;
+              const next = r.deps ?? [];
+              // A broadcast on an already joined topic may have reached only other watches.
+              if (next.some((d) => topics.get(d.topic)?.joined != null
+                && d.tables.some((table) => !deps.some((old) => old.topic === d.topic && old.tables.includes(table)))))
+                again = true;
+              track(next, +1);
               track(deps, -1);
-              deps = r.deps ?? [];
+              deps = next;
               if (!stopped) onUpdate(r.value);
             } catch (e) {
               onError(e);
-              if (!stopped && !retry) {
+              if (!stopped && !closed && !retry) {
                 failures += 1;
                 const wait = Math.min(60_000, 1000 * 2 ** Math.min(failures, 6));
                 retry = setTimeout(() => {
@@ -225,6 +295,10 @@ export async function live(cfg, log = () => {}) {
     },
     close() {
       closed = true;
+      clearInterval(heartbeat);
+      clearTimeout(reconnect);
+      for (const state of topics.values()) clearTimeout(state.timer);
+      topics.clear();
       ws?.close();
     },
   };

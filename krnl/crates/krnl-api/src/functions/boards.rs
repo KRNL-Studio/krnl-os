@@ -1,6 +1,8 @@
 //! Board snapshots, operations, history and media. TS: hub/convex/boards.ts.
 use super::args::{args, id_arg, optional};
-use super::board_ops::{BOARD_OP_TYPES, MAX_BOARD, MAX_OP};
+use super::board_ops::{
+    assert_board_depth, parse_board_json, parse_board_snapshot, Node, BOARD_OP_TYPES, MAX_BOARD, MAX_OP,
+};
 use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
 use super::prosemirror::take_rows;
@@ -32,16 +34,6 @@ pub const FUNCTIONS: Functions = &[
     ("boards:addMedia", Run::Mutation(add_media)),
     ("boards:media", Run::Query(media)),
 ];
-fn parse_json(text: &str) -> serde_json::Result<Value> {
-    if let Some(refused) = super::board_ops::too_deep(text) {
-        return Err(refused);
-    }
-    let mut de = serde_json::Deserializer::from_str(text);
-    de.disable_recursion_limit();
-    let value = Value::deserialize(&mut de)?;
-    de.end()?;
-    Ok(value)
-}
 fn bad(s: &str) -> AppError {
     AppError::app("bad_request", s)
 }
@@ -155,48 +147,56 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let who = r.get(Table::Members, str_of(b, "updatedBy"))?;
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
-        if let Ok(parsed) = parse_json(str_of(b, "board")) {
-            let cards = parsed.get("cards").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]));
-            let count = if let Some(cards) = cards.as_array() {
-                Some(json!(cards.len()))
-            } else if let Some(cards) = cards.as_str() {
+        if let Ok(parsed) = parse_board_snapshot(str_of(b, "board"), "Board is not valid JSON") {
+            let cards = parsed.get("cards");
+            let count = if cards.array() || matches!(cards, Node::Undefined | Node::Scalar(Value::Null)) {
+                Some(json!(cards.arr().len()))
+            } else if let Some(cards) = cards.str() {
                 Some(json!(js_len(cards)))
             } else {
-                cards.get("length").cloned()
+                cards.get("length").scalar().cloned()
             };
             if let Some(count) = count {
                 o["cards"] = count;
             } else {
                 o.as_object_mut().unwrap().remove("cards");
             }
-            o["key"] = parsed.get("id").filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
-            if let Some(cards) = cards.as_array() {
+            o["key"] = parsed.get("id").scalar().filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
+            if cards.array() {
                 let mut previews = vec![];
                 let mut valid = true;
-                for c in cards.iter().take(24) {
-                    if c.is_null() {
+                for c in cards.arr().iter().take(24) {
+                    if matches!(c, Node::Scalar(Value::Null)) {
                         valid = false;
                         break;
                     }
-                    let (Some(x), Some(y)) = (c.get("x").and_then(Value::as_f64), c.get("y").and_then(Value::as_f64))
+                    let (Some(x), Some(y)) =
+                        (c.get("x").scalar().and_then(Value::as_f64), c.get("y").scalar().and_then(Value::as_f64))
                     else {
                         continue;
                     };
-                    let w = c.pointer("/width/value").filter(|v| !v.is_null()).cloned().unwrap_or(json!(380));
-                    let h = c.pointer("/height/value").filter(|v| !v.is_null()).cloned().unwrap_or(json!(180));
-                    let label = c
-                        .pointer("/components/0/text")
-                        .filter(|v| !v.is_null())
-                        .or_else(|| c.pointer("/components/0/title").filter(|v| !v.is_null()));
+                    let dimension = |key, default| {
+                        let value = c.get(key).get("value");
+                        if matches!(value, Node::Undefined | Node::Scalar(Value::Null)) {
+                            return default;
+                        }
+                        let json = serde_json::from_str::<Value>(&value.json()).ok();
+                        super::agent_api::args::js_to_number(json.as_ref())
+                    };
+                    let label = c.get("components").arr().first().and_then(|component| {
+                        [component.get("text"), component.get("title")]
+                            .into_iter()
+                            .find(|v| !matches!(v, Node::Undefined | Node::Scalar(Value::Null)))
+                    });
                     let label = match label {
                         None => "",
-                        Some(Value::String(s)) => s,
+                        Some(Node::Scalar(Value::String(s))) => s,
                         _ => {
                             valid = false;
                             break;
                         }
                     };
-                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(super::agent_api::args::js_to_number(Some(&w)).clamp(100.0,760.0)),"h":js_number(super::agent_api::args::js_to_number(Some(&h)).clamp(80.0,500.0)),"label":js_slice(label,36)}));
+                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(dimension("width",380.0).clamp(100.0,760.0)),"h":js_number(dimension("height",180.0).clamp(80.0,500.0)),"label":js_slice(label,36)}));
                 }
                 if valid {
                     o["preview"] = json!(previews);
@@ -298,15 +298,16 @@ fn clean_name(s: &str) -> AppResult<String> {
 fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
     // An explicit theme short-circuits JSON.parse in createBoard.
     if explicit {
+        assert_board_depth(board, None, "Board is not valid JSON")?;
         return Ok(fallback);
     }
-    let parsed: Value = parse_json(board).map_err(|_| bad("Board is not valid JSON"))?;
+    let parsed: Value = parse_board_json(board, "Board is not valid JSON")?;
     if parsed.is_null() {
         return Err(bad("Board is not valid JSON"));
     }
     Ok(parsed.get("theme").filter(|t| !t.is_null()).cloned().unwrap_or(fallback))
 }
-// TS: hub/convex/boards.ts:155 (create)
+// TS: hub/convex/boards.ts:156 (create)
 fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -337,7 +338,7 @@ fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         CreateBoard { project_id: a.project_id, folder_id: a.folder_id, name: a.name, board: a.board, theme: None }
     )?))
 }
-// TS: hub/convex/boards.ts:166 (load)
+// TS: hub/convex/boards.ts:167 (load)
 fn load(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let b = board_arg(a)?;
     let Some((b, me, edit)) = readable(ctx, r, &b)? else { return Ok(Visible::empty()) };
@@ -354,7 +355,7 @@ struct HistoryArgs {
 fn step_of(hid: &str) -> Option<&str> {
     hid.split_once('~').map(|(s, _)| s)
 }
-// TS: hub/convex/boards.ts:193 (history)
+// TS: hub/convex/boards.ts:194 (history)
 fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let HistoryArgs { board_id, at } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
@@ -380,7 +381,7 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .collect();
     shown(ctx, r, &b, json!(out))
 }
-// TS: hub/convex/boards.ts:213 (ops)
+// TS: hub/convex/boards.ts:214 (ops)
 fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -402,9 +403,9 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .collect();
     shown(ctx, r, &b, json!(out))
 }
-// TS: hub/convex/boards.ts:228 (checkOpJson)
+// TS: hub/convex/boards.ts:229 (checkOpJson)
 fn check_op_json(s: &str) -> AppResult<()> {
-    let p: Value = parse_json(s).map_err(|_| bad("That change is not valid JSON"))?;
+    let p: Value = parse_board_json(s, "That change is not valid JSON")?;
     if !p.is_object() || !p.get("type").and_then(Value::as_str).is_some_and(|t| BOARD_OP_TYPES.contains(&t)) {
         return Err(bad("That change is not a board operation"));
     }
@@ -475,11 +476,16 @@ fn save_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if js_len(&board) > MAX_BOARD {
         return Err(bad("That board is too large"));
     }
-    let theme = theme_of(&board, b["theme"].clone(), false)?;
+    assert_board_depth(&board, Some(str_of(&b, "board")), "Board is not valid JSON")?;
+    let parsed = parse_board_snapshot(&board, "Board is not valid JSON")?;
+    if matches!(parsed, Node::Scalar(Value::Null)) {
+        return Err(bad("Board is not valid JSON"));
+    }
+    let theme = parsed.get("theme").scalar().filter(|v| !v.is_null()).cloned().unwrap_or_else(|| b["theme"].clone());
     w.patch(Table::Boards, &board_id, fields(json!({"board":board,"snapshotAt":js_number(at),"theme":theme})))?;
     Ok(Value::Null)
 }
-// TS: hub/convex/boards.ts:276 (update)
+// TS: hub/convex/boards.ts:277 (update)
 fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -497,7 +503,7 @@ fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     update_board(ctx, w, &me, &b, name.as_deref(), archived)?;
     Ok(Value::Null)
 }
-// TS: hub/convex/boards.ts:288 (updateBoard)
+// TS: hub/convex/boards.ts:289 (updateBoard)
 pub(crate) fn update_board(
     ctx: &Ctx,
     w: &Write,
@@ -517,7 +523,7 @@ pub(crate) fn update_board(
     w.patch(Table::Boards, id(b), patch)?;
     Ok(())
 }
-// TS: hub/convex/boards.ts:304 (uploadUrl)
+// TS: hub/convex/boards.ts:305 (uploadUrl)
 fn upload_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let b = board_arg(a)?;
     let (_, me) = editable(ctx, w, &b)?;
@@ -526,7 +532,7 @@ fn upload_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         &UploadGrant { target: b, owner: id(&me).into(), workspace: str_of(&me, "workspaceId").into() }
     )))
 }
-// TS: hub/convex/boards.ts:313 (addMedia)
+// TS: hub/convex/boards.ts:314 (addMedia)
 fn add_media(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -573,7 +579,7 @@ fn add_media(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let storage_id = existing.as_ref().map_or(storage_id.as_str(), |e| str_of(e, "storageId"));
     Ok(json!(storage::get_url(ctx.app, w, storage_id, Some(&storage::context_for(ctx.identity)))?))
 }
-// TS: hub/convex/boards.ts:336 (media)
+// TS: hub/convex/boards.ts:337 (media)
 fn media(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let b = board_arg(a)?;
     let Some((b, _, _)) = readable(ctx, r, &b)? else { return Ok(Visible::empty().map(|_: Value| json!({}))) };

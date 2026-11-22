@@ -29,7 +29,7 @@ fn signed(secret: &str, body: &str) -> String {
 }
 
 fn state(w: &str, exp: f64) -> State {
-    State { w: w.into(), m: "m1".into(), p: "p1".into(), exp }
+    State { w: w.into(), m: "m1".into(), p: "p1".into(), exp, nonce: None }
 }
 
 // TS: github.test.ts:129-152

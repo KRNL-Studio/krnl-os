@@ -8,7 +8,7 @@ import { DECIDE_IN_A_RUN } from './deleteForever';
 import { setup, signIn } from '../tests/setup';
 
 async function world() {
-  const t = setup();
+  const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });

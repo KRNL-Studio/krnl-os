@@ -3,11 +3,13 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
-import type { SessionRef } from './liveSessions';
+import type { SessionRef } from './lib/sessionRoute';
 import { page as formPage } from './databaseFormHttp';
-import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
+import { digest, gh, githubConfig, userToken, readState, verifySignature, GITHUB_SESSION_COOKIE, GITHUB_SETUP_COOKIE, readGithubSession, verifySetupCookie } from './lib/github';
+import { githubSessionActive, readCookie } from '../server/session';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
+import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
 
 const http = httpRouter();
@@ -55,6 +57,7 @@ http.route({
     let body: unknown;
     try {
       body = await req.json();
+      if (!wellFormedJsonStrings(body)) throw new SyntaxError('Invalid JSON string');
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
@@ -66,6 +69,7 @@ http.route({
     const session = sessionOf(b.session);
     if (session === false)
       return json({ error: { code: 'bad_request', message: 'session must be { cli: "claude" or "codex", id, cwd? }' } }, 400);
+    if (!validArgumentFields(b.args)) return json({ error: { code: 'bad_request', message: INVALID_ARGUMENT_FIELD } }, 400);
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
@@ -171,7 +175,9 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     let b: { code?: unknown; device?: unknown; found?: unknown };
     try {
-      b = (await req.json()) ?? {};
+      const text = await readPairBody(req);
+      if (text === null) return json({ error: { code: 'bad_request', message: 'Request body is too large' } }, 413);
+      b = pairJson(text) ?? {};
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
@@ -223,9 +229,11 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const url = new URL(req.url);
     const c = githubConfig();
-    const state = c ? readState(c.webhookSecret, url.searchParams.get('state')) : null;
+    const raw = url.searchParams.get('state'), state = c ? readState(c.webhookSecret, raw) : null;
     // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
-    if (!c || !state) return new Response(null, { status: 302, headers: { location: '/' } });
+    const session = c && readGithubSession(c.webhookSecret, readCookie(req, GITHUB_SESSION_COOKIE));
+    const home = () => new Response(null, { status: 302, headers: { location: '/' } });
+    if (!c || !state?.nonce || !raw || !session || !verifySetupCookie(c.webhookSecret, raw, session, readCookie(req, GITHUB_SETUP_COOKIE)) || !(await githubSessionActive(session))) return home();
     const back = (outcome: string) =>
       new Response(null, { status: 302, headers: { location: `/w/${state.w}/p/${state.p}/changelog?github=${outcome}` } });
     const installationId = Number(url.searchParams.get('installation_id'));
@@ -241,6 +249,7 @@ http.route({
         if (r.installations.length < 100) break;
       }
       if (!found) return back('not-yours');
+      if (!(await githubSessionActive(session))) return home();
       await ctx.runMutation(internal.github.saveInstallation, {
         workspaceId: state.w,
         memberId: state.m,
@@ -411,5 +420,48 @@ http.route({
     return json(result.body, result.status, { 'cache-control': 'no-store' });
   }),
 });
+
+const PAIR_BODY_LIMIT = 2 * 1024 * 1024;
+
+async function readPairBody(req: Request): Promise<string | null> {
+  const reader = req.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > PAIR_BODY_LIMIT) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join('');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Apply the native JSON reader's string, nesting and finite number rules to the entire body. */
+function pairJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  let depth = 0;
+  for (const [token] of text.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token.startsWith('"')) {
+      // Each token is a complete JSON string, so overwritten keys and unused values are checked too.
+      if (/[\uD800-\uDFFF]/u.test(JSON.parse(token) as string)) throw new Error('Unpaired JSON surrogate');
+    } else if (token === '{' || token === '[') {
+      if (++depth >= 128) throw new Error('JSON depth limit');
+    } else if (token === '}' || token === ']') {
+      depth--;
+    } else if (!Number.isFinite(Number(token))) throw new Error('JSON number out of range');
+  }
+  return value;
+}
 
 export default http;
