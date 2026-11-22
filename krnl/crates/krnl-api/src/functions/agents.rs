@@ -232,16 +232,11 @@ fn holds_run(r: &Read, agent: &Doc) -> AppResult<bool> {
             return Ok(true);
         }
     }
-    // Read the same equality range as by_agentId_and_outstandingHold and propagate any
-    // read error. A failed read must never allow a host move or archive.
-    Ok(r.conn()
-        .query_row(
-            "select exists (select 1 from runs where ix_agentId_t = 4 and ix_agentId_v = ?1
-                         and ix_outstandingHold_t = 3 and ix_outstandingHold_v = 1)",
-            [id(agent)],
-            |row| row.get(0),
-        )
-        .map_err(anyhow::Error::from)?)
+    let range = krnl_store::Index::get(Table::Runs, "by_agentId_and_outstandingHold")?
+        .eq("agentId", id(agent))
+        .eq("outstandingHold", true);
+    // A broken hold row makes the store roll back the enclosing write.
+    Ok(!rows(r.walk(&range, Order::Asc, None)?, 1, |_| true).is_empty())
 }
 
 /// Fails the call when a walk ended before its last row. The store ends a walk at a row it cannot
