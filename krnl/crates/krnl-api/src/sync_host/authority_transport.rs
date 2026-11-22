@@ -42,6 +42,7 @@ pub(super) enum Command {
     Import { args: Value },
     Runner { runner: super::runner_forward::Runner },
     Release { args: Value, all: bool },
+    Move { args: Value, plan: super::knowledge_moves::MovePlan },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -112,6 +113,7 @@ impl SyncHost {
             Command::Import { args } => self.import_at_authority(peer, request.epoch, args),
             Command::Runner { runner } => self.run_on_authority(peer, request.epoch, runner),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
+            Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
