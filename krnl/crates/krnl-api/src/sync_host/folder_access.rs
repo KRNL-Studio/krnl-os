@@ -124,7 +124,10 @@ pub(super) fn folder_policies(
             policy.grants.retain(|user, _| !removed.contains(user));
             let parent = feature_scope(w, state, &workspace, &location, feature)?;
             for user in &selected {
-                if let Some(right) = current_right(state, *user, &v2_address(&parent), parent.epoch) {
+                let address = v2_address(&parent);
+                if let Some(right) = current_right(state, *user, &address, parent.epoch)
+                    .and_then(|right| super::member_access::inherited_folder_right(state, *user, &address, right))
+                {
                     policy.grants.entry(*user).and_modify(|old| *old = (*old).max(right)).or_insert(right);
                 } else if feature == Feature::Workspace {
                     return Err(AppError::app("forbidden", "That member cannot read the folder's parent").into());
