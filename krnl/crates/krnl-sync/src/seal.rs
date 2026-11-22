@@ -11,6 +11,7 @@
 //! the scope key with the header's hash (which holds a random salt) as salt, so a crash that
 //! reseals a batch number never reuses a key and nonce.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -353,6 +354,14 @@ impl V2Batch {
         current: &State,
         log: &BTreeMap<Hash32, Entry>,
     ) -> std::result::Result<AuthenticatedV2Batch<'a>, V2Refusal> {
+        self.authenticate_with(current, |frontier| replay_at(&current.workspace, log, frontier))
+    }
+
+    pub(crate) fn authenticate_with<'a, S: Borrow<State>>(
+        &'a self,
+        current: &State,
+        replay_frontier: impl FnOnce(&[Hash32]) -> Result<Option<S>>,
+    ) -> std::result::Result<AuthenticatedV2Batch<'a>, V2Refusal> {
         if self.header.len() > V2_HEADER_BYTES
             || self.ciphertext.len() < GCM_TAG_BYTES
             || self.ciphertext.len() > V2_BATCH_BYTES - self.header.len()
@@ -379,17 +388,16 @@ impl V2Batch {
         if header.workspace != current.workspace || header.scope.workspace.id() != bootstrap.workspace_row {
             return Err(V2Refusal::Rejected("batch belongs to another workspace".into()));
         }
-        let past = replay_at(&header.workspace, log, &header.frontier)
-            .map_err(V2Refusal::rejected)?
-            .ok_or(V2Refusal::WaitingFrontier)?;
-        if v2_bootstrap(&past)? != bootstrap {
+        let past = replay_frontier(&header.frontier).map_err(V2Refusal::rejected)?.ok_or(V2Refusal::WaitingFrontier)?;
+        let past = past.borrow();
+        if v2_bootstrap(past)? != bootstrap {
             return Err(V2Refusal::Rejected("batch uses another bootstrap".into()));
         }
         let address = v2_address(&header.scope);
         if past.scope_right(&header.author, &address, header.scope.epoch) != Some(ScopeRight::Edit) {
             return Err(V2Refusal::Rejected("author had no edit grant at the signed frontier".into()));
         }
-        let author = V2Author::at(&past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
+        let author = V2Author::at(past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
         let pinned_baseline = current
             .controls
             .baseline_batches
