@@ -665,7 +665,7 @@ pub(crate) struct NewFile<'a> {
 }
 
 // TS: hub/server/files.ts:131
-fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits) -> Result<String> {
+pub(crate) fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits) -> Result<String> {
     reserve_storage(w, app, f.workspace_id, bytes.len() as u64, f.upload_id, limits)?;
     let path = new_path();
     put_bytes(w, &path, bytes)?;

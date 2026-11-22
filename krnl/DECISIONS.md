@@ -16,6 +16,10 @@ HTTPS publication origin as issuer, and are signed under a separate purpose deri
 device root. JWKS publishes only the public P-256 coordinates. The ordinary app listener still
 uses its existing Dev mode routes and pass configuration.
 
+Member screenshots use a separate one-minute ticket, spent with its connection bearer. The upload
+controller checks the site, member, workspace and current Issues access again before storing bytes.
+It accepts up to 8 MiB. Generic upload and download routes remain on the private listener.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names

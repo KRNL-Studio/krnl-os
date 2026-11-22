@@ -52,6 +52,7 @@ pub(crate) struct Profile {
     accepting: AtomicBool,
     transactions: RwLock<()>,
     pub(crate) devmode: Handoff,
+    pub(crate) devmode_shots: member::Tickets,
 }
 
 struct Admitted {
@@ -190,6 +191,7 @@ impl PublicIngress {
                 accepting: AtomicBool::new(true),
                 transactions: RwLock::new(()),
                 devmode: Handoff::default(),
+                devmode_shots: Default::default(),
             });
             *profile.app.public_forms.lock().unwrap() = Some(Arc::downgrade(&profile));
             profile
@@ -421,8 +423,11 @@ impl Ingress {
         // Identity travels as a Rust value. Only a Dev mode controller receives its own
         // Origin and bearer headers, and their spelling and uniqueness are checked there.
         let mut forwarded = HeaderMap::new();
-        for name in [header::CONTENT_TYPE, header::ORIGIN, header::AUTHORIZATION] {
-            if member.is_some() || handoff || name == header::CONTENT_TYPE {
+        for name in [header::CONTENT_TYPE, header::ORIGIN, header::AUTHORIZATION, member::SHOT_PROOF] {
+            if name == header::CONTENT_TYPE
+                || (name == member::SHOT_PROOF && path == member::SHOT)
+                || (name != member::SHOT_PROOF && (member.is_some() || handoff))
+            {
                 for value in request.headers().get_all(&name) {
                     forwarded.append(name.clone(), value.clone());
                 }

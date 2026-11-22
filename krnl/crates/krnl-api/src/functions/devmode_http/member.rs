@@ -12,12 +12,16 @@ const FRAME_SCRIPT: &str = "/devmode-frame.js";
 const CALL: &str = "/api/devmode/call";
 const JWKS: &str = "/.well-known/devmode-jwks.json";
 const CALL_LIMIT: usize = 64 * 1024;
+pub(crate) use shots::{Tickets, SHOT, SHOT_PROOF};
+#[path = "member/shots.rs"]
+mod shots;
 
 pub(crate) fn body_limit(method: &Method, uri: &Uri) -> Option<usize> {
     match (method, uri.path(), uri.query()) {
         (&Method::GET, FRAME, Some(query)) if site_id(query).is_some() => Some(0),
         (&Method::GET, FRAME_SCRIPT | JWKS, None) => Some(0),
         (&Method::POST, CALL, None) => Some(CALL_LIMIT),
+        (&Method::POST, SHOT, None) => Some(shots::LIMIT),
         _ => None,
     }
 }
@@ -41,6 +45,7 @@ pub(crate) async fn serve(app: Arc<App>, request: Request) -> Response {
             reply(200, app.devmode_signing.as_ref().map_or_else(|| json!({"keys":[]}), |keys| keys.jwks.clone()))
         }
         (&Method::POST, CALL, None) => call(app, context, request).await,
+        (&Method::POST, SHOT, None) => shots::upload(app, context, request).await,
         _ => crate::no_route(),
     }
 }
@@ -137,7 +142,14 @@ async fn call(app: Arc<App>, context: RequestContext, request: Request) -> Respo
             let result = match action.as_str() {
                 "hello" | "pins" => devmode::frame_read(&ctx, w, &hash, &origin, &action, &args)?,
                 "pass" => devmode::frame_pass(&ctx, w, &hash, &origin)?,
-                "upload" => return Ok(error(400, "bad_request", "Screenshot uploads are unavailable")),
+                "upload" => {
+                    let Some((connection, site, me)) =
+                        devmode::member_connection(&ctx, w, context.workspace(), &hash, &origin, Level::Edit)?
+                    else {
+                        return Ok(error(403, "forbidden", "You can see pins here but not add them"));
+                    };
+                    return Ok(context.profile().devmode_shots.mint(&hash, &origin, &connection, &site, &me));
+                }
                 _ => devmode::frame_write(&ctx, w, &hash, &origin, &action, &args)?,
             };
             if let Some(response) = refusal(&result) {

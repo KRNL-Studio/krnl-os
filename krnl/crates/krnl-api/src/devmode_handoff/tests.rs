@@ -263,3 +263,62 @@ async fn chunked_call_json_is_capped_before_dispatch() {
     let body = Body::from_stream(futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)));
     assert_eq!(f.exchange(request, body).await.0, 413);
 }
+
+#[tokio::test]
+async fn screenshot_spends_a_connection_bound_ticket_and_rechecks_access() {
+    use crate::functions::devmode_http::member::{SHOT, SHOT_PROOF};
+
+    let f = Fixture::new();
+    let token = f.connect().await;
+    let other = f.connect().await;
+    let mint = || async {
+        let (status, reply) = f.call(&token, PARENT, "upload", json!({})).await;
+        assert_eq!(status, 200);
+        assert_eq!(reply["result"]["url"], SHOT);
+        reply["result"]["ticket"].as_str().unwrap().to_owned()
+    };
+    let request = |connection: &str, ticket: &str| {
+        HttpRequest::post(SHOT)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::ORIGIN, HOME)
+            .header(header::AUTHORIZATION, format!("Bearer {connection}"))
+            .header(SHOT_PROOF, ticket)
+    };
+
+    let proof = mint().await;
+    assert_eq!(f.exchange(request(&other, &proof), Body::from("fixture")).await.0, 403);
+    let (status, _, answer) = f.exchange(request(&token, &proof), Body::from("fixture")).await;
+    assert_eq!(status, 200);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    let storage =
+        f.world.app.store.read(|r| r.get(Table::Storage, answer["storageId"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(storage["grant"], json!({"target":f.site,"owner":f.world.me,"workspace":f.world.ws}));
+    assert_eq!(storage["size"], 7);
+    assert_eq!(f.exchange(request(&token, &proof), Body::from("fixture")).await.0, 403);
+
+    let proof = mint().await;
+    f.world.patch(Table::Members, &f.world.me, json!({"removed":true}));
+    assert_eq!(f.exchange(request(&token, &proof), Body::from("fixture")).await.0, 403);
+    f.world.patch(Table::Members, &f.world.me, json!({"removed":false}));
+    assert_eq!(f.exchange(request(&token, &proof), Body::from("fixture")).await.0, 403);
+}
+
+#[tokio::test]
+async fn chunked_screenshot_cannot_exceed_eight_mebibytes() {
+    use crate::functions::devmode_http::member::{SHOT, SHOT_PROOF};
+
+    let f = Fixture::new();
+    let token = f.connect().await;
+    let (status, reply) = f.call(&token, PARENT, "upload", json!({})).await;
+    assert_eq!(status, 200);
+    let proof = reply["result"]["ticket"].as_str().unwrap();
+    let request = HttpRequest::post(SHOT)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::ORIGIN, HOME)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(SHOT_PROOF, proof);
+    let chunk = bytes::Bytes::from(vec![0; 1024 * 1024]);
+    let body =
+        Body::from_stream(futures_util::stream::iter(std::iter::repeat_n(chunk, 9).map(Ok::<_, std::io::Error>)));
+    assert_eq!(f.exchange(request, body).await.0, 413);
+}
