@@ -11,8 +11,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).with_name("sync-acceptance")))
 from authority_cases import race, runner_call
 from support import (
-    Run, api_barrier, attach_invite, attach_pair, control, eventually, issue, issue_row, provision, refused, require,
-    status,
+    H1, Run, api_barrier, attach_invite, attach_pair, control, eventually, issue, issue_row, provision, refused, require,
+    status, user_is,
 )
 
 
@@ -113,9 +113,20 @@ def transfer_runner_authority(run):
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
 
         def runner(action, args):
-            code, body = runner_call(b, harness.timeout, key, agent, action, args)
-            require(code == 200, f"{action} returned HTTP {code}")
-            return body["result"]
+            def send(left):
+                code, body = runner_call(b, left, key, agent, action, args)
+                error = body.get("error", {})
+                if action in ("runner_poll", "run_claim") and error.get("code") == "unavailable" and (
+                    error.get("message") == "The shared workspace authority is unavailable"
+                ):
+                    return None
+                require(code == 200, f"{action} returned HTTP {code} ({error.get('code')}): {error.get('message', '')}")
+                return body["result"]
+
+            if action in ("runner_poll", "run_claim"):
+                # Check-in is idempotent and a claim reuses its nonce. Preserve the first redeem result.
+                return eventually(f"{action} to reach the signed authority", send, harness.timeout)
+            return send(harness.timeout)
 
         poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
         revoked = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": "Revoked replica probe"})
@@ -142,7 +153,18 @@ def transfer_runner_authority(run):
         held = runner("run_claim", claim)
         require(held["won"] is True, "the replica key did not reserve the run on epoch one")
         refused(a, "handoff_authority", 409, "profile_conflict", **route)
-        b.rpc("mutation", "runs:release", {"runId": first})
+        release_op = uuid4().hex
+
+        def release(left):
+            try:
+                b.rpc("mutation", "runs:release", {"runId": first}, op_id=release_op, timeout=left)
+            except H1["RpcError"] as error:
+                if error.data.get("code") == "unavailable":
+                    return False
+                raise
+            return True
+
+        eventually("release to reach the signed authority", release, harness.timeout)
         api_barrier(harness, project, "released runner")
         ticket = control(a, "handoff_authority", **route)["transfer"]
         require(control(a, "handoff_authority", **route)["transfer"] == ticket,
@@ -154,7 +176,8 @@ def transfer_runner_authority(run):
                 "the recipient could not replay the committed handoff")
         harness.stop(a)
         harness.restart(b)
-        eventually("successor reopened its enrolled profile", lambda left: status(b, left)["address"], harness.timeout)
+        eventually("successor reopened its signed endpoint", lambda left: status(b, left)["address"], harness.timeout)
+        user_is(b, owner, person, harness.timeout)
         previous_code, previous = runner_call(b, harness.timeout, key, agent, "run_claim", claim)
         require(previous_code != 200 or previous.get("result", {}).get("won") is not True,
                 "the retired claim could still win after restart")
