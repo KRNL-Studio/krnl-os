@@ -215,11 +215,11 @@ async function settingsFromWelcome(page, profile) {
   await expect(page.getByRole('heading', { name: 'Device sync', exact: true })).toBeVisible();
 }
 
-async function shot(page, width, name, requiredStatus, section = 'Device sync') {
+async function shot(page, width, name, requiredStatus, section = 'Device sync', focus) {
   const heading = page.getByRole('heading', { name: section, exact: true });
   const region = page.getByRole('region', { name: section, exact: true });
   if (await heading.count()) {
-    await region.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+    await region.evaluate((node) => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
     const fits = await region.evaluate((el) => {
       const panel = el.getBoundingClientRect();
       return el.scrollWidth <= el.clientWidth + 2 &&
@@ -247,6 +247,10 @@ async function shot(page, width, name, requiredStatus, section = 'Device sync') 
     if (bounds.left < -2 || bounds.right > viewportWidth + 2 || bounds.top < -2 || bounds.bottom > viewportHeight + 2) {
       throw new Error(`${width}px ${name} overlaps the viewport edge: ${JSON.stringify(bounds)}`);
     }
+  }
+  if (focus) {
+    await focus.evaluate((node) => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await expect(focus).toBeInViewport();
   }
   const capture = () => page.screenshot({ path: path.join(values.out, `${width}-${name}.png`), animations: 'disabled' });
   if (!requiredStatus) {
@@ -430,9 +434,10 @@ async function checkImportRepair(page, fake, take) {
   await page.route('**/api/sync', delayedRepair);
   try {
     await press(page, choose);
-    await expect(page.getByText('Verifying original export…', { exact: true })).toBeVisible();
+    const verifying = page.getByText('Verifying original export…', { exact: true });
+    await expect(verifying).toBeVisible();
     await expect(button(page, choose)).toBeDisabled();
-    await take(page, 'legacy-import-verifying');
+    await take(page, 'legacy-import-verifying', verifying);
     finishReply();
     await expect(page.getByText('Original export verified. Your local edits are unchanged.', { exact: true })).toBeVisible();
     await expect(box(page, 'Device name')).toHaveValue('First device');
@@ -460,10 +465,10 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
     const b = await tab(browser, bCore, width);
     const pageErrors = [];
     for (const page of [a, b]) page.on('pageerror', (err) => pageErrors.push(err.name));
-    const take = async (page, name) => {
+    const take = async (page, name, focus) => {
       const heading = screenContents[name];
       if (heading) await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible();
-      await shot(page, width, name);
+      await shot(page, width, name, undefined, 'Device sync', focus);
     };
     const left = fakeSync({ rolloutEnabled: false }, true, workspaceId);
     const right = fakeSync({}, false, workspaceId);
