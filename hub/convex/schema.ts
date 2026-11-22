@@ -1381,6 +1381,7 @@ export default defineSchema({
     unstarted: v.optional(v.boolean()), // the claim nonce can still recover a lost answer
     // A missing value is a legacy claim whose process may have started. Only pending claims can be swept.
     launchState: v.optional(v.union(v.literal('pending'), v.literal('authorized'))),
+    outstandingHold: v.optional(v.boolean()), // an index key derived from the run in the engine, including legacy rows
     retained: v.optional(v.boolean()), // the runner could not verify cleanup; only the owner can release it
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
     heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
@@ -1396,11 +1397,14 @@ export default defineSchema({
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
     // The runs of an agent that hold its device, whichever key they were claimed with (agents.ts holdsRun).
-    .index('by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt', ['agentId', 'releasedAt', 'releaseHash', 'status', 'endedAt'])
+    .index('by_agentId_and_outstandingHold', ['agentId', 'outstandingHold'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.
     .index('by_heldOn', ['heldOn'])
+    .index('by_heldOn_and_outstandingHold_and_deviceKeyId', ['heldOn', 'outstandingHold', 'deviceKeyId'])
+    .index('by_deviceKeyId_and_outstandingHold', ['deviceKeyId', 'outstandingHold'])
+    .index('by_workspaceId_and_outstandingHold', ['workspaceId', 'outstandingHold'])
     .index('by_heldOn_and_foreignHold', ['heldOn', 'foreignHold'])
     .index('by_heldOn_and_starterId', ['heldOn', 'starterId'])
     .index('by_deviceKeyId_and_status', ['deviceKeyId', 'status'])
@@ -1507,7 +1511,8 @@ export default defineSchema({
     ),
   })
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_workspaceId_and_revoked', ['workspaceId', 'revoked']),
 
   // One receipt per person and device, regardless of how often a run is refused.
   runRefusals: defineTable({

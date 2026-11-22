@@ -13,6 +13,7 @@
 //   as a channel, or global) and table, and
 //   every committed write is announced on the matching Realtime topics, so a
 //   client re-runs a query only when something it read may have changed.
+import { heldRun } from '../../shared/runHolds';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -802,6 +803,7 @@ type Stream = {
 const decodeValue = (v: any): Value | undefined => (v !== null && typeof v === 'object' && '$undefined' in v ? undefined : jsonToConvex(v));
 
 function fieldValue(doc: Record<string, any>, path: string): any {
+  if (path === 'outstandingHold') return heldRun(doc);
   let r: any = doc;
   for (const p of path.split('.')) r = r !== null && typeof r === 'object' && !Array.isArray(r) ? r[p] : undefined;
   return r;
